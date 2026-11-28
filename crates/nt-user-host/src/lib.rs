@@ -127,6 +127,9 @@ pub mod thread_binding;
 pub mod hosted_priority;
 pub mod thread_priority_transition;
 pub mod thread_physical_placement;
+pub mod processor_route;
+#[cfg(test)]
+mod processor_route_tests;
 pub mod main_spawn_publication;
 pub mod one_shot_thread_retirement;
 pub mod thread_alias_journal;

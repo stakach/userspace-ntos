@@ -1,0 +1,377 @@
+use crate::process_identity::{ProcessGeneration, ProcessIdentity};
+use crate::processor_route::{ProcessorReadRoute, ProcessorRouteError};
+use crate::thread_binding::ThreadBinding;
+use crate::thread_physical_placement::{
+    PhysicalPlacementOwner, PlacementIdentity, PlacementReadOwner,
+};
+use nt_component_suspension::executor_local::{
+    PhysicalTcbClaim, PhysicalWorkerEndpointClaim, TcbIdentity,
+};
+use nt_component_suspension::RootReplySlotTable;
+use nt_component_suspension::{
+    ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorResume, ExecutorRun,
+    ExecutorState, ExecutorTable, LiveHostedReplySettlementObservation, LiveJobId,
+    LiveNormalTerminal, RootReplyIdentity,
+};
+
+fn binding() -> ThreadBinding<u8> {
+    ThreadBinding {
+        pi: 3,
+        process: ProcessIdentity {
+            pid: 42,
+            generation: ProcessGeneration::Hosted(7),
+        },
+        tid: 512,
+        badge: 0x44,
+        role: 1,
+        tcb: 0x100,
+        reservations: None,
+    }
+}
+
+fn placement() -> PlacementIdentity {
+    let binding = binding();
+    PlacementIdentity {
+        process: binding.process,
+        tid: binding.tid,
+        tcb: binding.tcb,
+        sched_context: 0x200,
+    }
+}
+
+struct JobFixture {
+    table: ExecutorTable,
+    run: ExecutorRun,
+    _tcb: PhysicalTcbClaim,
+    endpoint: PhysicalWorkerEndpointClaim,
+    _private_owner: RootReplySlotTable,
+    _supervisor_owner: RootReplySlotTable,
+    private_reply: RootReplyIdentity,
+    hosted_owner: RootReplySlotTable,
+    hosted_reply: RootReplyIdentity,
+    job: LiveJobId,
+}
+
+fn job() -> JobFixture {
+    let (mut table, token) = ExecutorTable::try_new(1).unwrap();
+    // SAFETY: the fixture represents a bootstrapped worker at its private receive.
+    let _executor = unsafe { table.register(&token).unwrap() };
+    let run = table.resume(token, ExecutorResume::Unrouted).ok().unwrap();
+    let tcb = unsafe { PhysicalTcbClaim::new(TcbIdentity::new(0x20, 7), 0x120).unwrap() };
+    let mut private_owner = RootReplySlotTable::new(1).unwrap();
+    let private_reply = private_owner.insert_used(0x130).unwrap();
+    let mut supervisor_owner = RootReplySlotTable::new(1).unwrap();
+    let supervisor_reply = supervisor_owner.insert_used(0x140).unwrap();
+    let fault = unsafe {
+        ExecutorFaultBinding::from_native(run.executor(), &tcb, private_reply, supervisor_reply)
+            .unwrap()
+    };
+    table.bind_fault(&run, fault).unwrap();
+    let endpoint = unsafe { PhysicalWorkerEndpointClaim::from_native(&tcb, 0x180, 1).unwrap() };
+    let mut hosted_owner = RootReplySlotTable::new(1).unwrap();
+    let hosted_reply = hosted_owner.insert_used(0x150).unwrap();
+    let job = table
+        .bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint)
+        .unwrap();
+    JobFixture {
+        table,
+        run,
+        _tcb: tcb,
+        endpoint,
+        _private_owner: private_owner,
+        _supervisor_owner: supervisor_owner,
+        private_reply,
+        hosted_owner,
+        hosted_reply,
+        job,
+    }
+}
+
+fn read_owner() -> PlacementReadOwner {
+    PlacementReadOwner::try_new(PhysicalPlacementOwner::new(placement(), 2, 4).unwrap()).unwrap()
+}
+
+#[test]
+fn route_admission_requires_exact_binding_placement_and_job_nonce() {
+    let fixture = job();
+    assert_ne!(fixture.job.nonce(), 0);
+    for wrong in 0..6 {
+        let mut caller = binding();
+        let mut claimed_placement = placement();
+        match wrong {
+            0 => caller.pi += 1,
+            1 => caller.tid += 1,
+            2 => caller.badge += 1,
+            3 => caller.process.generation = ProcessGeneration::Hosted(8),
+            4 => claimed_placement.tcb += 1,
+            _ => claimed_placement.sched_context += 1,
+        }
+        let mut owner = read_owner();
+        let result = unsafe {
+            ProcessorReadRoute::acquire(
+                &mut owner,
+                caller,
+                binding(),
+                placement(),
+                claimed_placement,
+                fixture.job,
+            )
+        };
+        assert!(matches!(result, Err(ProcessorRouteError::WrongIdentity)));
+        assert!(owner.may_retire());
+    }
+    let mut owner = read_owner();
+    let route = unsafe {
+        ProcessorReadRoute::acquire(
+            &mut owner,
+            binding(),
+            binding(),
+            placement(),
+            placement(),
+            fixture.job,
+        )
+    }
+    .unwrap();
+    assert_eq!(route.result(), 2);
+    assert!(!owner.may_retire());
+    route.retain_unresolved(&mut owner).unwrap();
+    assert!(!owner.may_retire());
+}
+
+#[test]
+fn private_terminal_and_hosted_reply_both_precede_placement_loan_release() {
+    let mut fixture = job();
+    let mut owner = read_owner();
+    let route = unsafe {
+        ProcessorReadRoute::acquire(
+            &mut owner,
+            binding(),
+            binding(),
+            placement(),
+            placement(),
+            fixture.job,
+        )
+    }
+    .unwrap();
+    let executor = fixture.run.executor();
+    let rearm = unsafe {
+        ExactPassiveReceiveProof::after_checked_query(
+            executor,
+            &fixture.endpoint,
+            fixture.private_reply,
+        )
+        .unwrap()
+    };
+    let terminal = unsafe {
+        LiveNormalTerminal::acknowledged(fixture.job, route.result(), fixture.private_reply, rearm)
+            .unwrap()
+    };
+    let (token, result) = fixture
+        .table
+        .accept_live_terminal(fixture.run, terminal)
+        .ok()
+        .unwrap();
+    assert_eq!(result, 2);
+    assert_eq!(
+        fixture.table.state(executor),
+        Ok(ExecutorState::AwaitingHostedReply)
+    );
+    assert!(!owner.may_retire());
+    let observed = unsafe {
+        LiveHostedReplySettlementObservation::after_checked_native_completion(
+            &mut fixture.hosted_owner,
+            fixture.hosted_reply,
+        )
+        .unwrap()
+    };
+    let settled = fixture
+        .table
+        .observe_live_hosted_reply_settlement(&token, executor, fixture.job, observed)
+        .unwrap();
+    route.settle_checked_normal(&mut owner, settled).unwrap();
+    assert!(owner.may_retire());
+    assert_eq!(fixture.table.state(executor), Ok(ExecutorState::Idle));
+}
+
+#[test]
+fn wrong_private_reply_or_endpoint_quarantines_without_releasing_placement() {
+    for wrong_reply in [true, false] {
+        let mut fixture = job();
+        let mut owner = read_owner();
+        let route = unsafe {
+            ProcessorReadRoute::acquire(
+                &mut owner,
+                binding(),
+                binding(),
+                placement(),
+                placement(),
+                fixture.job,
+            )
+        }
+        .unwrap();
+        let executor = fixture.run.executor();
+        let mut foreign_owner = RootReplySlotTable::new(1).unwrap();
+        let foreign_reply = foreign_owner.insert_used(0x131).unwrap();
+        let (reply, proof) = if wrong_reply {
+            let proof = unsafe {
+                ExactPassiveReceiveProof::after_checked_query(
+                    executor,
+                    &fixture.endpoint,
+                    fixture.private_reply,
+                )
+                .unwrap()
+            };
+            (foreign_reply, proof)
+        } else {
+            // SAFETY: a distinct endpoint claim is submitted as an adversarial proof.
+            let tcb = unsafe { PhysicalTcbClaim::new(TcbIdentity::new(0x20, 7), 0x120).unwrap() };
+            let wrong =
+                unsafe { PhysicalWorkerEndpointClaim::from_native(&tcb, 0x181, 2).unwrap() };
+            let proof = unsafe {
+                ExactPassiveReceiveProof::after_checked_query(
+                    executor,
+                    &wrong,
+                    fixture.private_reply,
+                )
+                .unwrap()
+            };
+            (fixture.private_reply, proof)
+        };
+        let terminal = unsafe {
+            LiveNormalTerminal::acknowledged(fixture.job, route.result(), reply, proof).unwrap()
+        };
+        let (error, _, _) = fixture
+            .table
+            .accept_live_terminal(fixture.run, terminal)
+            .err()
+            .unwrap();
+        assert_eq!(error, ExecutorError::LiveJobIdentityMismatch);
+        assert_eq!(
+            fixture.table.state(executor),
+            Ok(ExecutorState::Quarantined)
+        );
+        assert_eq!(fixture.table.live_job(executor), Ok(Some(fixture.job)));
+        route.retain_unresolved(&mut owner).unwrap();
+        assert!(!owner.may_retire());
+    }
+}
+
+#[test]
+fn absent_post_replyrecv_proof_or_uncertain_call_retains_the_original_loan() {
+    let mut fixture = job();
+    let mut owner = read_owner();
+    let route = unsafe {
+        ProcessorReadRoute::acquire(
+            &mut owner,
+            binding(),
+            binding(),
+            placement(),
+            placement(),
+            fixture.job,
+        )
+    }
+    .unwrap();
+    // The native result or its post-ReplyRecv receive query is uncertain: no checked rearm
+    // proof can be constructed, and neither the hosted Reply nor loan may be settled.
+    let executor = fixture.run.executor();
+    let terminal =
+        unsafe { LiveNormalTerminal::uncertain(fixture.job, fixture.private_reply).unwrap() };
+    let (error, _, _) = fixture
+        .table
+        .accept_live_terminal(fixture.run, terminal)
+        .err()
+        .unwrap();
+    assert_eq!(error, ExecutorError::LiveTerminalUncertain);
+    assert_eq!(fixture.table.live_job(executor), Ok(Some(fixture.job)));
+    assert_eq!(
+        fixture.hosted_owner.state(fixture.hosted_reply),
+        Ok(nt_component_suspension::RootReplySlotState::Used)
+    );
+    route.retain_unresolved(&mut owner).unwrap();
+    assert!(!owner.may_retire());
+}
+
+#[test]
+fn a_different_jobs_settlement_cannot_release_this_placement_loan() {
+    let first = job();
+    let mut second = job();
+    let mut owner = read_owner();
+    let route = unsafe {
+        ProcessorReadRoute::acquire(
+            &mut owner,
+            binding(),
+            binding(),
+            placement(),
+            placement(),
+            first.job,
+        )
+    }
+    .unwrap();
+    let executor = second.run.executor();
+    let proof = unsafe {
+        ExactPassiveReceiveProof::after_checked_query(
+            executor,
+            &second.endpoint,
+            second.private_reply,
+        )
+        .unwrap()
+    };
+    let terminal = unsafe {
+        LiveNormalTerminal::acknowledged(second.job, 2, second.private_reply, proof).unwrap()
+    };
+    let (token, _) = second
+        .table
+        .accept_live_terminal(second.run, terminal)
+        .ok()
+        .unwrap();
+    let observed = unsafe {
+        LiveHostedReplySettlementObservation::after_checked_native_completion(
+            &mut second.hosted_owner,
+            second.hosted_reply,
+        )
+        .unwrap()
+    };
+    let settlement = second
+        .table
+        .observe_live_hosted_reply_settlement(&token, executor, second.job, observed)
+        .unwrap();
+    let (error, route, _) = route
+        .settle_checked_normal(&mut owner, settlement)
+        .err()
+        .unwrap();
+    assert_eq!(error, ProcessorRouteError::WrongJob);
+    assert!(!owner.may_retire());
+    route.retain_unresolved(&mut owner).unwrap();
+    assert!(!owner.may_retire());
+    assert_eq!(
+        first.table.live_job(first.run.executor()),
+        Ok(Some(first.job))
+    );
+}
+
+#[test]
+fn worker_uses_the_shared_processor_result_policy_for_unknown_placement() {
+    let fixture = job();
+    let mut physical = PhysicalPlacementOwner::new(placement(), 2, 4).unwrap();
+    let _pending = physical.begin(placement(), 3, 4).unwrap();
+    let mut owner = PlacementReadOwner::try_new(physical).unwrap();
+    let route = unsafe {
+        ProcessorReadRoute::acquire(
+            &mut owner,
+            binding(),
+            binding(),
+            placement(),
+            placement(),
+            fixture.job,
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        route.result(),
+        crate::thread_physical_placement::processor_query_result(Err(
+            crate::thread_physical_placement::PlacementError::Busy
+        ),)
+    );
+    route.retain_unresolved(&mut owner).unwrap();
+    assert!(!owner.may_retire());
+}

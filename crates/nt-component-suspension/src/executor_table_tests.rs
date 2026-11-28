@@ -787,9 +787,10 @@ fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
             &mut hosted_owner, hosted_reply,
         ).unwrap()
     };
-    root.table.observe_live_hosted_reply_settlement(
+    let settlement = root.table.observe_live_hosted_reply_settlement(
         root.token.as_ref().unwrap(), executor, first_job, settled,
     ).unwrap();
+    assert_eq!(settlement.job(), first_job);
     assert_eq!(root.state(executor), ExecutorState::Idle);
     assert_eq!(root.table.live_job(executor), Ok(None));
 
@@ -897,9 +898,10 @@ fn stale_fault_nonce_cannot_fault_a_later_call_on_the_same_worker_and_private_re
             &mut first_owner, first_reply,
         ).unwrap()
     };
-    root.table.observe_live_hosted_reply_settlement(
+    let settlement = root.table.observe_live_hosted_reply_settlement(
         root.token.as_ref().unwrap(), executor, first_job, settled,
     ).unwrap();
+    assert_eq!(settlement.job(), first_job);
 
     let second_run = root.resume(Unrouted);
     bind_fault(&mut root, &second_run, &claim, replies.root, replies.supervisor);

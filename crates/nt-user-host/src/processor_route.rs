@@ -1,0 +1,128 @@
+//! Exact, move-only placement read for the first production executor syscall route.
+//!
+//! Root checks the hosted caller against the published runtime before lending the read. The
+//! worker sees only the immutable loan and job identity. The loan stays pinned until the executor
+//! table proves both its private terminal/rearm and the hosted Reply owner's completion.
+
+use nt_component_suspension::{LiveJobId, LiveJobSettlement};
+
+use crate::thread_binding::ThreadBinding;
+use crate::thread_physical_placement::{
+    processor_query_result, PlacementError, PlacementIdentity, PlacementReadLoan,
+    PlacementReadOwner,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessorRouteError {
+    WrongIdentity,
+    WrongJob,
+    Placement(PlacementError),
+}
+
+/// This is the only authority a live worker needs for `NtGetCurrentProcessorNumber`.
+/// It cannot mutate placement or release the hosted Reply.
+#[must_use = "settle after the hosted Reply or retain after an uncertain effect"]
+#[derive(Debug)]
+pub struct ProcessorReadRoute {
+    loan: PlacementReadLoan,
+    placement: PlacementIdentity,
+    job: LiveJobId,
+}
+
+impl ProcessorReadRoute {
+    /// Root must call this after binding the exact live job and while holding the published
+    /// runtime and its physical TCB/SC. `worker_placement` is the identity sent with the Call.
+    ///
+    /// # Safety
+    /// The owner, runtime row, TCB and SC remain retained until the route is settled or
+    /// explicitly quarantined. Root serializes placement mutation while the worker can read.
+    pub unsafe fn acquire<R: Copy + Eq>(
+        owner: &mut PlacementReadOwner,
+        caller: ThreadBinding<R>,
+        published: ThreadBinding<R>,
+        published_placement: PlacementIdentity,
+        worker_placement: PlacementIdentity,
+        job: LiveJobId,
+    ) -> Result<Self, ProcessorRouteError> {
+        if caller != published
+            || !published.process.is_valid()
+            || published.tid == 0
+            || published.tcb <= 1
+            || published_placement != worker_placement
+            || published_placement.process != published.process
+            || published_placement.tid != published.tid
+            || published_placement.tcb != published.tcb
+            || published_placement.sched_context <= 1
+        {
+            return Err(ProcessorRouteError::WrongIdentity);
+        }
+        let loan = unsafe { owner.acquire(published_placement, job.nonce()) }
+            .map_err(ProcessorRouteError::Placement)?;
+        Ok(Self {
+            loan,
+            placement: published_placement,
+            job,
+        })
+    }
+
+    /// The worker reads the authoritative physical placement, then applies the same NT result
+    /// policy as the root path. Pending or uncertain placement produces the shared refusal code.
+    pub fn result(&self) -> u32 {
+        processor_query_result(self.loan.current_core(self.placement, self.job.nonce()))
+    }
+
+    /// A private worker terminal alone is insufficient. This proof can only be issued after
+    /// the exact hosted Reply was settled against the table's live job record.
+    pub fn settle_checked_normal(
+        self,
+        owner: &mut PlacementReadOwner,
+        settlement: LiveJobSettlement,
+    ) -> Result<(), (ProcessorRouteError, Self, LiveJobSettlement)> {
+        if settlement.job() != self.job {
+            return Err((ProcessorRouteError::WrongJob, self, settlement));
+        }
+        let Self {
+            loan,
+            placement,
+            job,
+        } = self;
+        // SAFETY: the table-issued move-only proof is available only after exact normal terminal,
+        // next-receive proof, and Reply-owner completion for this same job.
+        match unsafe { owner.settle_checked_normal(loan, placement, job.nonce()) } {
+            Ok(()) => Ok(()),
+            Err((error, loan)) => Err((
+                ProcessorRouteError::Placement(error),
+                Self {
+                    loan,
+                    placement,
+                    job,
+                },
+                settlement,
+            )),
+        }
+    }
+
+    /// Keep the original loan and owner pinned after fault, mismatch or uncertain Call.
+    /// Physical retirement and Reply teardown are separate checked native effects.
+    pub fn retain_unresolved(
+        self,
+        owner: &mut PlacementReadOwner,
+    ) -> Result<(), (ProcessorRouteError, Self)> {
+        let Self {
+            loan,
+            placement,
+            job,
+        } = self;
+        match owner.retain_unresolved(loan, placement, job.nonce()) {
+            Ok(()) => Ok(()),
+            Err((error, loan)) => Err((
+                ProcessorRouteError::Placement(error),
+                Self {
+                    loan,
+                    placement,
+                    job,
+                },
+            )),
+        }
+    }
+}

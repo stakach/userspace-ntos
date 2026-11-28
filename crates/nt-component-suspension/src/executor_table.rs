@@ -355,6 +355,21 @@ impl LiveHostedReplySettlementObservation {
     }
 }
 
+/// One-use proof that the exact live job reached a normal terminal, rearmed at its private
+/// receive, and had its hosted Reply settled by the Reply owner. Consumers may now release
+/// resources retained solely for this job, such as its hosted placement read loan.
+#[must_use = "settle the exact live job's retained resources"]
+#[derive(Debug)]
+pub struct LiveJobSettlement {
+    job: LiveJobId,
+}
+
+impl LiveJobSettlement {
+    pub const fn job(&self) -> LiveJobId {
+        self.job
+    }
+}
+
 struct FaultRecord {
     binding: ExecutorFaultBinding,
     tcb_retired: bool,
@@ -970,7 +985,7 @@ impl ExecutorTable {
         executor: ExecutorHandle,
         job: LiveJobId,
         observation: LiveHostedReplySettlementObservation,
-    ) -> Result<(), (ExecutorError, LiveHostedReplySettlementObservation)> {
+    ) -> Result<LiveJobSettlement, (ExecutorError, LiveHostedReplySettlementObservation)> {
         if root.table != self.id {
             return Err((ExecutorError::WrongTable, observation));
         }
@@ -987,7 +1002,7 @@ impl ExecutorTable {
         }
         slot.live = None;
         slot.state = ExecutorState::Idle;
-        Ok(())
+        Ok(LiveJobSettlement { job })
     }
 
     /// A checked supervisor terminal returns the unique run token. Any wrong or uncertain
