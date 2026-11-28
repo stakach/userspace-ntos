@@ -465,6 +465,7 @@ pub(super) unsafe fn ordinary_ready(instance_index: usize) -> bool {
     let Some(index) = index_for(instance_index) else { return false; };
     let row = &(&*core::ptr::addr_of!(LANES))[index];
     row.phase == Phase::Ready && row.current_irp.admits_new()
+        && worker(instance_index, row.ordinal).is_some()
         && row.route.is_some_and(|route|
             matches!(runtime::ready_for_admission(route), Ok(true)))
 }

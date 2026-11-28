@@ -78611,14 +78611,17 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     // A class START can synchronously open its own registered interface. The resulting CREATE
     // resolves to the same stack while its primary physical Call and request bank still belong
     // to START. Admit that distinct canonical IRP through the already prepared class worker.
-    // An absent, occupied, or uncertain worker still refuses admission below.
+    // With no ready worker, ordinary parked-primary preparation starts one instead.
     let nested_class_create = dispatch_request.is_some()
         && major == major::IRP_MJ_CREATE as u64
         && provider_route.is_none()
         && hosted_ingress_sources::primary_route(dispatch_index).is_some_and(|route| {
-            matches!(
-                crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
-                Ok(false)
+            nt_hosted_runtime::nested_create_uses_ready_worker(
+                matches!(
+                    crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
+                    Ok(false)
+                ),
+                hosted_class_irp_lane::ordinary_ready(dispatch_index),
             )
         });
     // #427: NT runs a driver's dispatches concurrently, one per calling thread. condrv's

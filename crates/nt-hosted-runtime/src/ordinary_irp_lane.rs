@@ -35,6 +35,12 @@ pub const fn select_ordinary_irp_lane(
     }
 }
 
+/// The native adapter's special CREATE path uses an already prepared worker when the primary
+/// cannot admit its Call. The provider-route check remains with the native adapter.
+pub const fn nested_create_uses_ready_worker(primary_busy: bool, worker_ready: bool) -> bool {
+    primary_busy && worker_ready
+}
+
 /// Where a copy, ACK or cancel control of an entered IRP runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlLane {

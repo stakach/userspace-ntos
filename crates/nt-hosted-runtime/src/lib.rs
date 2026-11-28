@@ -51,8 +51,9 @@ mod provider_export_worker;
 pub mod retained_dispatch_context;
 mod ordinary_irp_lane;
 pub use ordinary_irp_lane::{
-    in_flight_caller_reply, parks_file_caller, DispatchProgress, InFlightCallers, InFlightReply,
-    queued_admission_candidates, select_ordinary_irp_lane, OrdinaryIrpLane, QueuedIrp,
+    in_flight_caller_reply, nested_create_uses_ready_worker, parks_file_caller,
+    queued_admission_candidates, select_ordinary_irp_lane, DispatchProgress, InFlightCallers,
+    InFlightReply, OrdinaryIrpLane, QueuedIrp,
     select_control_lane, worker_claim_after_return, worker_lane_dispatches_major,
     ClaimAfterReturn, ControlLane, WorkerIrpClaim,
 };
