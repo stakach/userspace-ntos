@@ -18,6 +18,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use nt_types::ProcessIdentity;
 
 static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 
@@ -415,17 +416,51 @@ impl ExecutorRun {
     }
 }
 
-/// Table-issued identity for one native worker Call. Its sequence never wraps or repeats.
-/// This is a selector for checking a terminal; root retains the physical claims and Replies.
+/// Exact hosted-thread selectors that root authenticates before binding a live worker job.
+/// The table retains this origin in its issued job identity alongside the nonwrapping nonce.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostedJobOrigin {
+    pi: usize,
+    process: ProcessIdentity,
+    tid: u64,
+    badge: u64,
+    tcb: u64,
+    sched_context: u64,
+}
+
+impl HostedJobOrigin {
+    /// Construct only from the authenticated, revalidated hosted caller and published runtime.
+    /// Badge zero is a valid selector; physical TCB and SC caps must be real capabilities.
+    pub fn new(
+        pi: usize,
+        process: ProcessIdentity,
+        tid: u64,
+        badge: u64,
+        tcb: u64,
+        sched_context: u64,
+    ) -> Option<Self> {
+        (process.is_valid() && tid != 0 && tcb > 1 && sched_context > 1).then_some(Self {
+            pi, process, tid, badge, tcb, sched_context,
+        })
+    }
+}
+
+/// Table-issued identity for one native worker Call, including its authenticated hosted origin.
+/// The private fields prevent a caller from splicing a valid nonce onto another thread's origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LiveJobId {
     table: u64,
     sequence: u64,
+    origin: HostedJobOrigin,
 }
 
 impl LiveJobId {
     pub const fn nonce(self) -> u64 {
         self.sequence
+    }
+
+    pub const fn origin(self) -> HostedJobOrigin {
+        self.origin
     }
 }
 
@@ -887,6 +922,8 @@ impl ExecutorTable {
 
     /// Retain the hosted Reply and exact worker endpoint before native Call. The unique job
     /// identity may be sent to the worker only after this record and its fault binding exist.
+    /// `origin` must come from the authenticated caller after the published hosted runtime was
+    /// revalidated; it is retained in the table-issued job identity for placement-loan admission.
     /// The native route must retain the physical hosted Reply capability and its owner table
     /// entry, the endpoint claim, and both private Replies until exact settlement or teardown.
     /// These copied owner-issued identities are selectors; the model cannot own native caps.
@@ -896,6 +933,7 @@ impl ExecutorTable {
         hosted_owner: &RootReplySlotTable,
         hosted_reply: RootReplyIdentity,
         endpoint: &PhysicalWorkerEndpointClaim,
+        origin: HostedJobOrigin,
     ) -> Result<LiveJobId, ExecutorError> {
         if run.token.table != self.id {
             return Err(ExecutorError::WrongTable);
@@ -924,6 +962,7 @@ impl ExecutorTable {
         let id = LiveJobId {
             table: self.id,
             sequence: self.next_job_sequence,
+            origin,
         };
         self.next_job_sequence = next;
         self.slots[run.executor.index as usize].live = Some(LiveJobRecord {

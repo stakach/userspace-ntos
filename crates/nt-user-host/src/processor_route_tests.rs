@@ -10,7 +10,7 @@ use nt_component_suspension::executor_local::{
 use nt_component_suspension::RootReplySlotTable;
 use nt_component_suspension::{
     ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorResume, ExecutorRun,
-    ExecutorState, ExecutorTable, LiveHostedReplySettlementObservation, LiveJobId,
+    ExecutorState, ExecutorTable, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId,
     LiveNormalTerminal, RootReplyIdentity,
 };
 
@@ -52,7 +52,7 @@ struct JobFixture {
     job: LiveJobId,
 }
 
-fn job() -> JobFixture {
+fn job_with_origin(origin: HostedJobOrigin) -> JobFixture {
     let (mut table, token) = ExecutorTable::try_new(1).unwrap();
     // SAFETY: the fixture represents a bootstrapped worker at its private receive.
     let _executor = unsafe { table.register(&token).unwrap() };
@@ -71,7 +71,7 @@ fn job() -> JobFixture {
     let mut hosted_owner = RootReplySlotTable::new(1).unwrap();
     let hosted_reply = hosted_owner.insert_used(0x150).unwrap();
     let job = table
-        .bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint)
+        .bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, origin)
         .unwrap();
     JobFixture {
         table,
@@ -85,6 +85,23 @@ fn job() -> JobFixture {
         hosted_reply,
         job,
     }
+}
+
+fn origin() -> HostedJobOrigin {
+    let binding = binding();
+    HostedJobOrigin::new(
+        binding.pi,
+        binding.process,
+        binding.tid,
+        binding.badge,
+        binding.tcb,
+        placement().sched_context,
+    )
+    .unwrap()
+}
+
+fn job() -> JobFixture {
+    job_with_origin(origin())
 }
 
 fn read_owner() -> PlacementReadOwner {
@@ -136,6 +153,51 @@ fn route_admission_requires_exact_binding_placement_and_job_nonce() {
     assert!(!owner.may_retire());
     route.retain_unresolved(&mut owner).unwrap();
     assert!(!owner.may_retire());
+}
+
+#[test]
+fn a_valid_job_for_thread_b_cannot_borrow_thread_a_placement() {
+    for mismatch in 0..6 {
+        let mut thread_b = binding();
+        let mut sc_b = placement().sched_context;
+        match mismatch {
+            0 => thread_b.pi += 1,
+            1 => thread_b.process.generation = ProcessGeneration::Hosted(8),
+            2 => thread_b.tid += 1,
+            3 => thread_b.badge += 1,
+            4 => thread_b.tcb += 1,
+            _ => sc_b += 1,
+        }
+        let origin_b = HostedJobOrigin::new(
+            thread_b.pi,
+            thread_b.process,
+            thread_b.tid,
+            thread_b.badge,
+            thread_b.tcb,
+            sc_b,
+        )
+        .unwrap();
+        let fixture = job_with_origin(origin_b);
+        let mut owner_a = read_owner();
+        let result = unsafe {
+            ProcessorReadRoute::acquire(
+                &mut owner_a,
+                binding(),
+                binding(),
+                placement(),
+                placement(),
+                fixture.job,
+            )
+        };
+        assert!(
+            matches!(result, Err(ProcessorRouteError::WrongIdentity)),
+            "mismatch {mismatch}"
+        );
+        assert!(
+            owner_a.may_retire(),
+            "foreign job must not acquire A's placement loan"
+        );
+    }
 }
 
 #[test]

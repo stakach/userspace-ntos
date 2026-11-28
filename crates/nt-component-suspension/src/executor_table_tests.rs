@@ -705,6 +705,20 @@ fn hosted_reply_owner() -> (RootReplySlotTable, RootReplyIdentity) {
     (owner, reply)
 }
 
+fn hosted_origin() -> HostedJobOrigin {
+    HostedJobOrigin::new(
+        3,
+        nt_types::ProcessIdentity {
+            pid: 42,
+            generation: nt_types::ProcessGeneration::Hosted(7),
+        },
+        512,
+        0x44,
+        0x100,
+        0x200,
+    ).unwrap()
+}
+
 fn worker_endpoint(
     claim: &PhysicalTcbClaim,
     cap: u64,
@@ -733,7 +747,7 @@ fn exhausted_live_job_sequence_refuses_before_loaning_a_call() {
     let endpoint = worker_endpoint(&claim, 0x180, 1);
     root.table.next_job_sequence = u64::MAX;
     assert_eq!(
-        root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint).unwrap_err(),
+        root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_origin()).unwrap_err(),
         ExecutorError::IdentityExhausted
     );
     assert_eq!(root.table.live_job(executor), Ok(None));
@@ -748,8 +762,8 @@ fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     let (mut hosted_owner, hosted_reply) = hosted_reply_owner();
     let (_foreign_hosted_owner, foreign_hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
-    assert!(root.table.bind_live_job(&run, &hosted_owner, foreign_hosted_reply, &endpoint).is_err());
-    let first_job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint).unwrap();
+    assert!(root.table.bind_live_job(&run, &hosted_owner, foreign_hosted_reply, &endpoint, hosted_origin()).is_err());
+    let first_job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_origin()).unwrap();
 
     let (error, run) = root.refused_yield(run, Idle);
     assert_eq!(error, ExecutorError::LiveJobOutstanding);
@@ -798,7 +812,7 @@ fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     bind_fault(&mut root, &next_run, &claim, replies.root, replies.supervisor);
     let (next_hosted_owner, next_hosted_reply) = hosted_reply_owner();
     let next_job = root.table.bind_live_job(
-        &next_run, &next_hosted_owner, next_hosted_reply, &endpoint,
+        &next_run, &next_hosted_owner, next_hosted_reply, &endpoint, hosted_origin(),
     ).unwrap();
     assert_ne!(first_job, next_job, "a late terminal must not match a later Call");
     let stale_terminal = unsafe {
@@ -824,7 +838,7 @@ fn live_terminal_rejects_wrong_private_reply_or_rearm_identity_without_replay() 
         let (hosted_owner, hosted_reply) = hosted_reply_owner();
         let endpoint = worker_endpoint(&claim, 0x180, 1);
         let wrong_endpoint = worker_endpoint(&claim, 0x181, 2);
-        let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint).unwrap();
+        let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_origin()).unwrap();
         let other_replies = FaultReplyOwners::new();
         let foreign_root = Root::new(1, 1);
         let foreign_claim = unsafe {
@@ -852,7 +866,7 @@ fn uncertain_live_terminal_retains_the_run_job_and_hosted_reply() {
     let (mut root, run, executor, _, claim, replies) = active_fault_binding();
     let (hosted_owner, hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
-    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint).unwrap();
+    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_origin()).unwrap();
     // A partial or indeterminate native ReplyRecv is not a checked result or rearm proof.
     let terminal = unsafe { LiveNormalTerminal::uncertain(job, replies.root).unwrap() };
     let (_, returned_run, _) = root.table.accept_live_terminal(run, terminal).err().unwrap();
@@ -869,7 +883,7 @@ fn checked_fault_retains_the_live_job_and_hosted_reply() {
     let (mut root, run, executor, tcb, claim, replies) = active_fault_binding();
     let (hosted_owner, hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
-    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint).unwrap();
+    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_origin()).unwrap();
     let report = live_fault_report(executor, tcb, 0x120, replies.root, replies.supervisor, job);
     root.token = Some(root.table.accept_fault_terminal(run, report).unwrap());
     assert_eq!(root.state(executor), ExecutorState::Faulted);
@@ -884,7 +898,7 @@ fn stale_fault_nonce_cannot_fault_a_later_call_on_the_same_worker_and_private_re
     let endpoint = worker_endpoint(&claim, 0x180, 1);
     let (mut first_owner, first_reply) = hosted_reply_owner();
     let first_job = root.table.bind_live_job(
-        &first_run, &first_owner, first_reply, &endpoint,
+        &first_run, &first_owner, first_reply, &endpoint, hosted_origin(),
     ).unwrap();
     let terminal = unsafe {
         LiveNormalTerminal::acknowledged(
@@ -907,7 +921,7 @@ fn stale_fault_nonce_cannot_fault_a_later_call_on_the_same_worker_and_private_re
     bind_fault(&mut root, &second_run, &claim, replies.root, replies.supervisor);
     let (second_owner, second_reply) = hosted_reply_owner();
     let second_job = root.table.bind_live_job(
-        &second_run, &second_owner, second_reply, &endpoint,
+        &second_run, &second_owner, second_reply, &endpoint, hosted_origin(),
     ).unwrap();
     assert_ne!(first_job, second_job);
     let stale = live_fault_report(
@@ -927,7 +941,7 @@ fn faulted_live_job_waits_for_exact_hosted_reply_settlement_before_slot_reuse() 
     let (mut root, run, executor, tcb, claim, mut replies) = active_fault_binding();
     let (mut hosted_owner, hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
-    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint).unwrap();
+    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_origin()).unwrap();
     let report = live_fault_report(executor, tcb, 0x120, replies.root, replies.supervisor, job);
     root.token = Some(root.table.accept_fault_terminal(run, report).unwrap());
 
@@ -988,7 +1002,7 @@ fn uncertain_fault_terminal_quarantines_the_live_job_and_hosted_reply() {
     let (mut root, run, executor, tcb, claim, replies) = active_fault_binding();
     let (hosted_owner, hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
-    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint).unwrap();
+    let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_origin()).unwrap();
     let uncertain = unsafe {
         ExecutorFaultReport::uncertain_live(
             executor, tcb, 0x120, replies.root, replies.supervisor, job,
