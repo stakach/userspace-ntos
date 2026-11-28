@@ -46,32 +46,31 @@ def keys(batches):
 
 
 class ParseScriptTests(unittest.TestCase):
-    def test_desktop_profiles_focus_search_edit_before_typing(self):
-        # Run 46167804958 reached Explorer, but the Start menu search edit
-        # still showed its placeholder after keyboard class received "command".
+    def test_desktop_profiles_click_visible_command_prompt_shortcut(self):
+        # Runs 46167804958 and 46170539017 show a Command Prompt shortcut
+        # near (100, 260), far from the Start-button cursor at (28, 743).
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
                      "kvm_processor_route_interaction_steps.json"):
             with self.subTest(profile=name):
                 profile = Path(__file__).resolve().parents[1] / name
                 script = load_script(profile)
                 names = [step.name for step in script.steps]
-                search_index = names.index("command-prompt-search")
-                focus = script.steps[search_index - 1]
-                search = script.steps[search_index]
-                self.assertEqual(focus.name, "search-focus")
-                self.assertEqual(len(focus.actions), 1)
-                kind, (x, y) = focus.actions[0]
+                start_index = names.index("start-menu")
+                launch = script.steps[start_index + 1]
+                self.assertEqual(launch.name, "command-prompt")
+                self.assertEqual(len(launch.actions), 1)
+                kind, (x, y) = launch.actions[0]
                 self.assertEqual(kind, "verified_click")
-                self.assertTrue(17 <= x <= 210 and 683 <= y <= 702)
-                self.assertGreaterEqual(focus.wait_seconds, 2.0)
-                self.assertEqual(search.actions, (("type", "command"),))
+                self.assertTrue(50 <= x <= 200 and 245 <= y <= 280)
+                self.assertGreater(abs(y - 743), 128 + 40)
+                self.assertEqual(launch.readiness_poll_seconds, 4.0)
 
     def test_default_script_parses(self):
         script = load_script(DEFAULT_SCRIPT)
         self.assertEqual(script.screen, (1024, 768))
         self.assertEqual(script.steps[0].name, "baseline")
-        # Prove cursor aim and a real click on neutral wallpaper. Focus the
-        # Start menu edit explicitly after it becomes visible.
+        # Prove cursor aim and a real click on neutral wallpaper before opening
+        # Start. The pinned Command Prompt shortcut is then clicked directly.
         self.assertEqual(script.steps[1].actions,
                          (("verified_click", (925, 100)),))
         self.assertEqual(script.steps[2].actions, (("click", (28, 743)),))
@@ -79,16 +78,13 @@ class ParseScriptTests(unittest.TestCase):
         # still absent; 45425894277 had a visible menu after a 60 s settle.
         self.assertEqual(script.steps[2].wait_seconds, 60.0)
         self.assertEqual([step.readiness_poll_seconds for step in script.steps],
-                         [None, None, 2.0, None, 2.0, 4.0, None])
-        # The Start menu searches shortcut names, so "command" can find
-        # Command Prompt; the result must be visible before Enter launches it.
+                         [None, None, 2.0, 4.0, None])
+        # A ready console screenshot is required after the shortcut click.
         self.assertEqual([step.name for step in script.steps],
-                         ["baseline", "desktop-pointer", "start-menu", "search-focus",
-                          "command-prompt-search", "command-prompt", "ver"])
-        self.assertEqual(script.steps[3].actions, (("verified_click", (100, 690)),))
-        self.assertEqual(script.steps[4].actions, (("type", "command"),))
-        self.assertEqual(script.steps[5].actions, (("key", ("ret",)),))
-        self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
+                         ["baseline", "desktop-pointer", "start-menu",
+                          "command-prompt", "ver"])
+        self.assertEqual(script.steps[3].actions, (("verified_click", (100, 260)),))
+        self.assertEqual(script.steps[4].actions, (("type", "ver\n"),))
 
     def test_document_parses_to_ordered_steps(self):
         script = parse_script(DOCUMENT)

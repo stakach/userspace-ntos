@@ -59,7 +59,7 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                       for event in events if event["type"] == "key"]
             self.assertTrue(set(qcodes) <= SCAN_CODES.keys())
             if name == "kvm_filebasic_interaction_steps.json":
-                self.assertEqual(len(qcodes), 540)
+                self.assertEqual(len(qcodes), 524)
 
 
 if __name__ == "__main__":
