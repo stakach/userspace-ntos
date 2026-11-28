@@ -62,7 +62,9 @@ class ParseScriptTests(unittest.TestCase):
                 launch = script.steps[start_index + 3]
                 self.assertEqual(focus.name, "search-focus")
                 self.assertEqual(focus.actions, (("click", (100, 690)),))
-                self.assertGreaterEqual(focus.wait_seconds, 2.0)
+                self.assertEqual(focus.readiness_poll_seconds, 1.5)
+                self.assertTrue(focus.retry_actions_once)
+                self.assertGreaterEqual(focus.wait_seconds, 2 * focus.readiness_poll_seconds)
                 self.assertEqual(search.name, "command-prompt-search")
                 self.assertEqual(search.actions, (("type", "command"),))
                 self.assertEqual(search.readiness_poll_seconds, 2.0)
@@ -83,7 +85,7 @@ class ParseScriptTests(unittest.TestCase):
         # still absent; 45425894277 had a visible menu after a 60 s settle.
         self.assertEqual(script.steps[2].wait_seconds, 60.0)
         self.assertEqual([step.readiness_poll_seconds for step in script.steps],
-                         [None, None, 2.0, None, 2.0, 4.0, None])
+                         [None, None, 2.0, 1.5, 2.0, 4.0, None])
         # A ready console screenshot is required after the real Enter.
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",
@@ -290,6 +292,84 @@ class InteractionRunnerTests(unittest.TestCase):
     def runner(self, perform=None, capture=None):
         return InteractionRunner(parse_script(DOCUMENT), perform or self.performed.append,
                                  capture or self.captured.append, self.log, self.clock)
+
+    def test_search_focus_retries_one_settled_click_before_typing(self):
+        # 46199510408: QMP accepted click [100,690] inside the edit, but the
+        # captured placeholder had no insertion caret and typing missed it.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "search-focus", "actions": [{"click": [100, 690]}],
+                                    "wait_seconds": 8, "readiness_poll_seconds": 2,
+                                    "retry_actions_once": True},
+                                   {"name": "command-prompt-search",
+                                    "actions": [{"type": "command"}], "wait_seconds": 0}]})
+        proofs = iter(((False, "unfocused-sha"), (True, "focused-sha")))
+        def prove(name):
+            passed, digest = next(proofs)
+            return VisualProof(passed, image_name=name, image_sha256=digest)
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock, checks={"search-focus": prove})
+        runner.arm(0)
+        runner.advance(0)
+        self.clock.now = 2
+        runner.advance(2)
+        self.assertEqual(len(self.performed), 2, "retry only after no-caret frame")
+        self.assertEqual(runner.index, 0, "do not type while focus remains unproven")
+        self.clock.now = 4
+        runner.advance(4)
+        self.assertEqual(len(self.performed), 3, "proven caret permits query typing")
+        self.assertEqual(runner.failures, 0)
+        self.assertEqual([entry["name"] for entry in map(json.loads,
+                        self.log.read_text().splitlines()) if entry["event"] == "checkpoint"],
+                         ["search-focus", "search-focus"])
+
+    def test_search_focus_still_halts_before_query_after_failed_retry(self):
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "search-focus", "actions": [{"click": [100, 690]}],
+                                    "wait_seconds": 6, "readiness_poll_seconds": 2,
+                                    "retry_actions_once": True},
+                                   {"name": "command-prompt-search",
+                                    "actions": [{"type": "command"}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock,
+                                   checks={"search-focus": lambda name: VisualProof(
+                                       False, error="caret absent", image_name=name,
+                                       image_sha256="frame-sha")})
+        runner.arm(0)
+        runner.advance(0)
+        for second in (2, 4, 6):
+            self.clock.now = second
+            runner.advance(second)
+        self.assertTrue(runner.halted)
+        self.assertEqual(runner.failures, 1)
+        self.assertEqual(len(self.performed), 2, "one retry, never type query")
+        self.assertEqual(runner.index, 0)
+
+    def test_search_focus_rejects_unchanged_frame_after_retry(self):
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "search-focus", "actions": [{"click": [100, 690]}],
+                                    "wait_seconds": 8, "readiness_poll_seconds": 2,
+                                    "retry_actions_once": True},
+                                   {"name": "command-prompt-search",
+                                    "actions": [{"type": "command"}], "wait_seconds": 0}]})
+        proofs = iter((False, True))
+        def prove(name):
+            return VisualProof(next(proofs), image_name=name,
+                               image_sha256="unchanged-frame-sha")
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock, checks={"search-focus": prove})
+        runner.arm(0)
+        runner.advance(0)
+        for second in (2, 4):
+            self.clock.now = second
+            runner.advance(second)
+        self.assertTrue(runner.halted)
+        self.assertEqual(runner.failures, 1)
+        self.assertEqual(len(self.performed), 2, "unchanged frame cannot type query")
+        self.assertEqual(runner.checkpoints["search-focus"].error,
+                         "focus frame unchanged after click retry")
 
     def test_serial_offsets_bracket_input_and_screenshot(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,

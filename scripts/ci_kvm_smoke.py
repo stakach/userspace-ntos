@@ -26,7 +26,8 @@ if __package__:
                                       prove_basicproof_directory,
                                       prove_command_prompt_search_result,
                                       prove_readonly_attribute, prove_ready_prompt,
-                                      prove_start_menu_search_box, prove_ver_result)
+                                      prove_search_focus, prove_start_menu_search_box,
+                                      prove_ver_result)
 else:
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_cursor import prove_cursor_position
@@ -41,7 +42,8 @@ else:
                                     prove_basicproof_directory,
                                     prove_command_prompt_search_result,
                                     prove_readonly_attribute, prove_ready_prompt,
-                                    prove_start_menu_search_box, prove_ver_result)
+                                    prove_search_focus, prove_start_menu_search_box,
+                                    prove_ver_result)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1078,6 +1080,7 @@ def main():
         if interaction_script is not None:
             checks = {
                 "start-menu": lambda name: prove_start_menu_search_box(ROOT / name),
+                "search-focus": lambda name: prove_search_focus(ROOT / name),
                 "command-prompt-search": lambda name: prove_command_prompt_search_result(ROOT / name),
                 "command-prompt": lambda name: prove_ready_prompt(ROOT / name),
                 "basicproof-create-input": lambda name: prove_basicproof_create_input(ROOT / name),

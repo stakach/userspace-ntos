@@ -7,9 +7,9 @@ import re
 import subprocess
 
 try:
-    from .ci_kvm_ppm import crop_ppm
+    from .ci_kvm_ppm import crop_ppm, read_ppm
 except ImportError:
-    from ci_kvm_ppm import crop_ppm
+    from ci_kvm_ppm import crop_ppm, read_ppm
 
 
 OCR_PUNCT_PREFIX = r"[ \t]*[^\w\s]{0,3}[ \t]*"
@@ -42,6 +42,11 @@ SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut down[ \t
 # Pinned 1024x768 LiberNT Start edit interior. The full-frame sparse OCR has
 # misread its tiny text; a doubled crop reads the exact query on saved frames.
 SEARCH_QUERY_CROP = (17, 683, 210, 702)
+# On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
+# caret at x=19, y=684..699 inside the Start search edit. Both successful
+# boots of KVM 46193293774 show it; the unfocused 46199510408 frame does not.
+SEARCH_CARET_X = 19
+SEARCH_CARET_ROWS = range(684, 700)
 # The top console input row and the next returned prompt row in the pinned
 # 1024x768 FileBasic frame. Each crop is read from the original captured PPM.
 CREATE_INPUT_CROP = (70, 216, 600, 243)
@@ -189,6 +194,24 @@ def contains_attrib_help_completion(text):
 def contains_start_menu_search_box(text):
     """Require the visible Start menu before targeting its search field."""
     return START_PROGRAMS.search(text) is not None and START_SEARCH_BOX.search(text) is not None
+
+
+def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0)):
+    """Require the narrow insertion caret, not a pointer or QMP acknowledgement."""
+    left, top = origin
+    x = SEARCH_CARET_X - left
+    rows = [y - top for y in SEARCH_CARET_ROWS]
+    if not (1 <= x < width - 1 and rows[0] >= 0 and rows[-1] < height):
+        return False
+
+    def pixel(column, row):
+        offset = (row * width + column) * 3
+        return pixels[offset:offset + 3]
+
+    bright = sum(min(pixel(x, row)) >= 170 for row in rows)
+    left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
+    right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)
+    return bright >= 14 and left_dark >= 14 and right_dark >= 14
 
 
 def contains_command_prompt_search_result(text):
@@ -396,6 +419,24 @@ def prove_start_menu_search_box(image):
     """Require the original frame to show the Start menu search control."""
     return _prove_image(image, contains_start_menu_search_box,
                         "Start menu search box not visible")
+
+
+def prove_search_focus(image):
+    """Gate query input on an insertion caret in the captured Start search edit."""
+    image = Path(image)
+    try:
+        frame = image.read_bytes()
+        digest = hashlib.sha256(frame).hexdigest()
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"search focus framebuffer unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    if (width, height) != (1024, 768):
+        return VisualProof(False, error="unexpected search focus framebuffer dimensions",
+                           image_name=image.name, image_sha256=digest, fatal=True)
+    focused = contains_search_focus_caret(width, height, pixels)
+    return VisualProof(focused, error="" if focused else "search insertion caret absent",
+                       image_name=image.name, image_sha256=digest)
 
 
 def prove_command_prompt_search_result(image):

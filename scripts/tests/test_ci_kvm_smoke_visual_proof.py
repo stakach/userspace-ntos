@@ -21,6 +21,31 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          prove_ver_result)
 
 
+class SearchFocusFrameTests(unittest.TestCase):
+    def test_recorded_unfocused_placeholder_cannot_prove_focus(self):
+        # Exact source frames, cropped to x=17..23, y=683..700. The failed
+        # 46199510408 click landed inside the edit but left its placeholder and
+        # no caret; both 46193293774 successful boots show the insertion caret.
+        # Original SHA-256: failed f56cf2fb78b1d04b6af801a6782b68b9f746ae1e419ee51857b6adb6cc57b1bc;
+        # boot1 97505438002601f5b9af0f1eb0684c7691bf1d7529caf49b9c9334ab694242f8;
+        # boot2 d1ff66cf61b4a0f81a7de590c988e07f93d941741c1ed73704694ac23e168953.
+        fixture = Path(__file__).parent / "fixtures"
+        cases = (
+            ("search_focus_unfocused_46199510408.ppm.gz", False),
+            ("search_focus_focused_boot1_46193293774.ppm.gz", True),
+            ("search_focus_focused_boot2_46193293774.ppm.gz", True),
+        )
+        for name, expected in cases:
+            with self.subTest(frame=name):
+                crop = gzip.decompress((fixture / name).read_bytes())
+                magic, dimensions, max_value, pixels = crop.split(b"\n", 3)
+                self.assertEqual((magic, dimensions, max_value),
+                                 (b"P6", b"7 18", b"255"))
+                self.assertEqual(
+                    ci_kvm_visual_proof.contains_search_focus_caret(
+                        7, 18, pixels, origin=(17, 683)), expected)
+
+
 BOOT1_OCR = ("C:\\Windows\\svstem32\\cmd.exe\n"
              "LiberNT [Version 0.4.17-amd64-dev 26261013-8e478a2]\n"
              "C:\\Users\\User>ver\n"
