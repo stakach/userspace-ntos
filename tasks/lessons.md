@@ -1002,10 +1002,12 @@ diagnosis-free failure.
   the on-disk file before delegating. A stale checkout can inject old workflow text into a
   child as if it were a fresh instruction; check history and communicate the authoritative
   user-supplied version explicitly.
-- The current workflow records plans and progress on milestone issues, commits verified
-  increments on a feature branch, keeps their history in a pull request, runs crate CI and
-  native/desktop validation, then squash merges a ready PR. Merge `main` into a moving branch
-  normally; do not force push or rebase away review history. Preserve unrelated edits.
+- When the user replaces that workflow again, change the repository instructions and active
+  integration path before starting another increment. The current workflow records plans and
+  verification on milestone issues, tests focused crates and the native build before a
+  fast-forward push to `main`, then checks CI at the exact pushed commit and fixes forward if
+  it fails. Preserve unrelated edits and do not start a new PR or feature branch while this
+  direct-main instruction applies.
 
 ## Read The Pinned Guest Source Before Explaining A Boot Trace
 - A current LiberNT branch used a different `cmd.exe` implementation from the pinned released
