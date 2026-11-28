@@ -34,10 +34,10 @@ on:
         type: boolean
         default: true
       interaction_profile:
-        description: Select the desktop command proof or the FileBasic attribute before/after proof
+        description: Select the desktop command, processor route, or FileBasic attribute proof
         type: choice
         default: desktop
-        options: [desktop, filebasic]
+        options: [desktop, processor-route, filebasic]
       multicore:
         description: Place worker threads on their affinity cores (the default); clear to build with NTOS_GUEST_WORKER_MULTICORE=0 and keep every guest thread on core 0
         type: boolean
@@ -80,6 +80,26 @@ jobs:
           persist-credentials: false
           submodules: true
           fetch-depth: 0
+      - name: Validate executor probe and interaction inputs
+        env:
+          PROCESSOR_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '' }}
+          PASSIVE_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '' }}
+          FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
+          INTERACT: ${{ inputs.interact && '1' || '' }}
+          INTERACTION_PROFILE: ${{ inputs.interaction_profile || 'desktop' }}
+        run: |
+          if [ -n "$PROCESSOR_ROUTE" ] && { [ -n "$PASSIVE_PROBE" ] || [ -n "$FAULT_SUPERVISOR_PROBE" ]; }; then
+            echo 'executor_processor_number_route cannot be combined with diagnostic passive/fault probes: route startup does not emit their PASS markers' >&2
+            exit 1
+          fi
+          if [ "$INTERACTION_PROFILE" = processor-route ] && [ -z "$INTERACT" ]; then
+            echo 'processor-route interaction profile requires interact=true' >&2
+            exit 1
+          fi
+          if [ "$INTERACTION_PROFILE" = processor-route ] && [ -z "$PROCESSOR_ROUTE" ]; then
+            echo 'processor-route interaction profile requires executor_processor_number_route=true' >&2
+            exit 1
+          fi
       - name: Validate disk continuation mode
         env:
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
@@ -292,6 +312,7 @@ jobs:
           if [ -n "$INTERACT" ]; then
             case "$INTERACTION_PROFILE" in
               desktop) interact_args=(--interact) ;;
+              processor-route) interact_args=(--interact scripts/kvm_processor_route_interaction_steps.json) ;;
               filebasic) interact_args=(--interact scripts/kvm_filebasic_interaction_steps.json) ;;
               *) echo "unknown interaction profile: $INTERACTION_PROFILE" >&2; exit 1 ;;
             esac

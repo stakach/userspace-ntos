@@ -1,8 +1,11 @@
 use crate::process_identity::{ProcessGeneration, ProcessIdentity};
+use crate::processor_deferred_query::{
+    DeferredProcessorError, DeferredProcessorQuery, PreparedProcessorQuery,
+};
 use crate::processor_route::{ProcessorReadRoute, ProcessorRouteError};
 use crate::thread_binding::ThreadBinding;
 use crate::thread_physical_placement::{
-    PhysicalPlacementOwner, PlacementIdentity, PlacementReadOwner,
+    PhysicalPlacementOwner, PlacementEffect, PlacementIdentity, PlacementReadOwner,
 };
 use nt_component_suspension::executor_local::{
     PhysicalTcbClaim, PhysicalWorkerEndpointClaim, TcbIdentity,
@@ -152,7 +155,7 @@ fn route_admission_requires_exact_binding_placement_and_job_nonce() {
         )
     }
     .unwrap();
-    assert_eq!(route.result(), 2);
+    assert_eq!(route.result(), Ok(2));
     assert_eq!(route.result(), root_result);
     assert!(!owner.may_retire());
     route.retain_unresolved(&mut owner).unwrap();
@@ -246,7 +249,7 @@ fn private_terminal_and_hosted_reply_both_precede_placement_loan_release() {
         .unwrap()
     };
     let terminal = unsafe {
-        LiveNormalTerminal::acknowledged(fixture.job, route.result(), fixture.private_reply, rearm)
+        LiveNormalTerminal::acknowledged(fixture.job, route.result().unwrap(), fixture.private_reply, rearm)
             .unwrap()
     };
     let (token, result) = fixture
@@ -322,7 +325,7 @@ fn wrong_private_reply_or_endpoint_quarantines_without_releasing_placement() {
             (fixture.private_reply, proof)
         };
         let terminal = unsafe {
-            LiveNormalTerminal::acknowledged(fixture.job, route.result(), reply, proof).unwrap()
+            LiveNormalTerminal::acknowledged(fixture.job, route.result().unwrap(), reply, proof).unwrap()
         };
         let (error, _, _) = fixture
             .table
@@ -435,12 +438,12 @@ fn a_different_jobs_settlement_cannot_release_this_placement_loan() {
 }
 
 #[test]
-fn worker_uses_the_shared_processor_result_policy_for_unknown_placement() {
+fn unknown_placement_cannot_enter_a_processor_worker_call() {
     let fixture = job();
     let mut physical = PhysicalPlacementOwner::new(placement(), 2, 4).unwrap();
-    let _pending = physical.begin(placement(), 3, 4).unwrap();
+    let pending = physical.begin(placement(), 3, 4).unwrap();
     let mut owner = PlacementReadOwner::try_new(physical).unwrap();
-    let route = unsafe {
+    let result = unsafe {
         ProcessorReadRoute::acquire(
             &mut owner,
             binding(),
@@ -449,14 +452,134 @@ fn worker_uses_the_shared_processor_result_policy_for_unknown_placement() {
             placement(),
             fixture.job,
         )
-    }
-    .unwrap();
-    assert_eq!(
-        route.result(),
-        crate::thread_physical_placement::processor_query_result(Err(
-            crate::thread_physical_placement::PlacementError::Busy
-        ),)
-    );
-    route.retain_unresolved(&mut owner).unwrap();
-    assert!(!owner.may_retire());
+    };
+    assert!(matches!(result, Err(ProcessorRouteError::Placement(
+        crate::thread_physical_placement::PlacementError::Busy
+    ))));
+    // Refusal did not acquire a read loan, so the pending physical transition can settle.
+    owner.settle(pending, PlacementEffect::Applied).unwrap();
+    assert_eq!(owner.current_core(placement()), Ok(3));
+    assert!(owner.may_retire());
+}
+
+fn deferred(fixture: &JobFixture) -> DeferredProcessorQuery<u8> {
+    // The fixture represents a CALLS row storing the prepared intent before native park.
+    let prepared = unsafe { PreparedProcessorQuery::prepare_exact_hosted(
+        binding(), binding(), placement(), &fixture.hosted_owner, fixture.hosted_reply, 41,
+        fixture.hosted_reply.cap(),
+    ) }.unwrap();
+    prepared.after_checked_native_park(&fixture.hosted_owner, 0).unwrap()
+}
+
+#[test]
+fn deferred_processor_query_keeps_exact_caller_and_reply_on_refusal() {
+    let fixture = job_with_identity(binding(), placement().sched_context, false);
+    let mut owner = deferred(&fixture);
+    let mut foreign_caller = binding();
+    foreign_caller.process.generation = ProcessGeneration::Hosted(8);
+    let (error, retained) = owner.redrive_once(foreign_caller, placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, 0, Some(fixture.job), Ok(2)).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::WrongIdentity);
+    owner = retained;
+    let mut foreign_replies = RootReplySlotTable::new(1).unwrap();
+    let foreign_reply = foreign_replies.insert_used(0x151).unwrap();
+    let (error, retained) = owner.redrive_once(binding(), placement(),
+        &fixture.hosted_owner, foreign_reply, 41, 0, Some(fixture.job), Ok(2)).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::WrongReply);
+    owner = retained;
+    let mut foreign_thread = binding();
+    foreign_thread.tid += 1;
+    let foreign_job = job_with_identity(foreign_thread, placement().sched_context, false);
+    let (error, retained) = owner.redrive_once(binding(), placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, 0, Some(foreign_job.job), Ok(2)).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::WrongJob);
+    owner = retained;
+    let (error, retained) = owner.redrive_once(binding(), placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 42, 0, Some(fixture.job), Ok(2)).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::WrongIngress);
+    assert_eq!(retained.caller(), binding());
+    assert_eq!(retained.reply(), fixture.hosted_reply);
+    assert_eq!(retained.admission_sequence(), 41);
+    assert_eq!(fixture.hosted_owner.state(fixture.hosted_reply),
+        Ok(nt_component_suspension::RootReplySlotState::Used));
+}
+
+#[test]
+fn deferred_processor_query_redrives_once_after_known_placement_and_worker_job() {
+    let mut fixture = job_with_identity(binding(), placement().sched_context, false);
+    let mut owner = deferred(&fixture);
+    let (error, retained) = owner.redrive_once(binding(), placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, 0, None, Ok(2)).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::WorkerUnavailable);
+    owner = retained;
+    let (error, retained) = owner.redrive_once(binding(), placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, 0, Some(fixture.job),
+        Err(crate::thread_physical_placement::PlacementError::Busy)).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::Placement(
+        crate::thread_physical_placement::PlacementError::Busy));
+    owner = retained;
+    let ready = owner.redrive_once(binding(), placement(), &fixture.hosted_owner,
+        fixture.hosted_reply, 41, 0, Some(fixture.job), Ok(2)).unwrap();
+    assert_eq!(ready.core(), 2);
+    assert_eq!(ready.job(), fixture.job);
+    assert_eq!(ready.reply(), fixture.hosted_reply);
+    let (_token, no_effect) = unsafe { fixture.table.abort_live_job_before_native(
+        fixture.run, fixture.job, &fixture.hosted_owner, fixture.hosted_reply,
+        &fixture.endpoint,
+    ) }.unwrap();
+    let deferred_again = ready.defer_no_effect(no_effect).unwrap();
+    assert_eq!(deferred_again.reply(), fixture.hosted_reply);
+    assert_eq!(fixture.hosted_owner.state(fixture.hosted_reply),
+        Ok(nt_component_suspension::RootReplySlotState::Used));
+}
+
+#[test]
+fn foreign_no_effect_receipt_cannot_rearm_a_deferred_processor_query() {
+    let mut fixture = job_with_identity(binding(), placement().sched_context, false);
+    let mut other = job_with_identity(binding(), placement().sched_context, false);
+    let ready = deferred(&fixture).redrive_once(binding(), placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, 0, Some(fixture.job), Ok(2)).unwrap();
+    let (_other_token, foreign_no_effect) = unsafe { other.table.abort_live_job_before_native(
+        other.run, other.job, &other.hosted_owner, other.hosted_reply, &other.endpoint,
+    ) }.unwrap();
+    let (error, ready, _) = ready.defer_no_effect(foreign_no_effect).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::WrongJob);
+    let (_token, no_effect) = unsafe { fixture.table.abort_live_job_before_native(
+        fixture.run, fixture.job, &fixture.hosted_owner, fixture.hosted_reply,
+        &fixture.endpoint,
+    ) }.unwrap();
+    assert_eq!(ready.defer_no_effect(no_effect).unwrap().reply(), fixture.hosted_reply);
+}
+
+#[test]
+fn processor_deferral_requires_zero_selector_and_retains_used_reply() {
+    let fixture = job_with_identity(binding(), placement().sched_context, false);
+    let deferred = deferred(&fixture);
+    // The exact physical CALLS row owns this delivered Call while main selector is zero.
+    // A selected main Reply must not be redriven as a second worker job.
+    let (error, deferred) = deferred.redrive_once(binding(), placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, fixture.hosted_reply.cap(),
+        Some(fixture.job), Ok(2)).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::ReplyStillSelected);
+    assert_eq!(fixture.hosted_owner.state(fixture.hosted_reply),
+        Ok(nt_component_suspension::RootReplySlotState::Used));
+    assert_eq!(deferred.redrive_once(binding(), placement(), &fixture.hosted_owner,
+        fixture.hosted_reply, 41, 0, Some(fixture.job), Ok(2)).unwrap().core(), 2);
+}
+
+#[test]
+fn prepared_processor_deferral_survives_uncertain_park_and_cancels_only_no_effect() {
+    let fixture = job_with_identity(binding(), placement().sched_context, false);
+    let prepared = unsafe { PreparedProcessorQuery::prepare_exact_hosted(
+        binding(), binding(), placement(), &fixture.hosted_owner, fixture.hosted_reply, 41,
+        fixture.hosted_reply.cap(),
+    ) }.unwrap();
+    let (error, prepared) = prepared.after_checked_native_park(
+        &fixture.hosted_owner, fixture.hosted_reply.cap()).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::ReplyStillSelected);
+    let (error, prepared) = prepared.cancel_no_effect(&fixture.hosted_owner, 0).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::ReplyStillSelected);
+    prepared.cancel_no_effect(&fixture.hosted_owner, fixture.hosted_reply.cap()).unwrap();
+    assert_eq!(fixture.hosted_owner.state(fixture.hosted_reply),
+        Ok(nt_component_suspension::RootReplySlotState::Used));
 }

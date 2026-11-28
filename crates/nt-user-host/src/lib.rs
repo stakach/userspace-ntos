@@ -128,6 +128,7 @@ pub mod hosted_priority;
 pub mod thread_priority_transition;
 pub mod thread_physical_placement;
 pub mod processor_route;
+pub mod processor_deferred_query;
 #[cfg(test)]
 mod processor_route_tests;
 pub mod main_spawn_publication;

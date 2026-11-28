@@ -64,6 +64,7 @@ pub enum PlacementError {
     SameCore,
     Busy,
     Uncertain,
+    InconsistentCore,
     StaleAttempt,
     SequenceExhausted,
 }
@@ -76,9 +77,22 @@ pub fn placement_error_status(error: PlacementError) -> u32 {
     }
 }
 
-/// `NtGetCurrentProcessorNumber` returns the core in the result register, not a success status.
-pub fn processor_query_result(result: Result<u8, PlacementError>) -> u32 {
-    result.map_or_else(placement_error_status, u32::from)
+/// A processor-number syscall can only return a known core, never an NTSTATUS in its ULONG slot.
+pub fn processor_query_result(result: Result<u8, PlacementError>) -> Result<u32, PlacementError> {
+    result.map(u32::from)
+}
+
+/// The worker must independently observe the same core that root admitted before its loan.
+/// A changed or unreadable placement is an unresolved job, never a processor-number result.
+pub fn checked_processor_query_result(
+    admitted: u8,
+    observed: Result<u8, PlacementError>,
+) -> Result<u32, PlacementError> {
+    match observed {
+        Ok(core) if core == admitted => Ok(u32::from(core)),
+        Ok(_) => Err(PlacementError::InconsistentCore),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -682,17 +696,15 @@ mod tests {
     fn processor_number_query_returns_the_published_core_as_its_result() {
         // NtGetCurrentProcessorNumber returns a processor number in the syscall result field,
         // unlike services whose result field is an NTSTATUS success code.
-        assert_eq!(processor_query_result(Ok(0)), 0);
-        assert_eq!(processor_query_result(Ok(63)), 63);
+        assert_eq!(processor_query_result(Ok(0)), Ok(0));
+        assert_eq!(processor_query_result(Ok(63)), Ok(63));
     }
 
     #[test]
-    fn processor_number_query_preserves_busy_and_identity_refusals() {
+    fn processor_number_query_never_returns_status_as_a_core() {
         for error in [PlacementError::Busy, PlacementError::Uncertain] {
-            assert_eq!(
-                processor_query_result(Err(error)),
-                nt_process::STATUS_DEVICE_BUSY,
-            );
+            assert_eq!(processor_query_result(Err(error)), Err(error),
+                "{error:?} must remain a deferred error, not an ULONG processor index");
         }
         for error in [
             PlacementError::InvalidIdentity,
@@ -701,12 +713,19 @@ mod tests {
             PlacementError::SameCore,
             PlacementError::StaleAttempt,
             PlacementError::SequenceExhausted,
+            PlacementError::InconsistentCore,
         ] {
-            assert_eq!(
-                processor_query_result(Err(error)),
-                nt_process::STATUS_INVALID_HANDLE,
-            );
+            assert_eq!(processor_query_result(Err(error)), Err(error),
+                "{error:?} must remain a refusal, not an ULONG processor index");
         }
+    }
+
+    #[test]
+    fn worker_read_must_match_the_preflight_core() {
+        assert_eq!(checked_processor_query_result(2, Ok(2)), Ok(2));
+        assert_eq!(checked_processor_query_result(2, Ok(3)), Err(PlacementError::InconsistentCore));
+        assert_eq!(checked_processor_query_result(2, Err(PlacementError::Uncertain)),
+            Err(PlacementError::Uncertain));
     }
 
     #[test]

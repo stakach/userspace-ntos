@@ -6,6 +6,7 @@
 ## Project The Caller Core, Not The Service Core
 - A native syscall handled by the executive observes the executive TCB if it executes CPUID there. `NtGetCurrentProcessorNumber{Ex}` must use the exact guest caller's generation-checked TCB and SC placement; an executive-local APIC read cannot report a migrated caller's CPU.
 - Keep a physical placement owner with the published runtime. Record an attempted SC migration before invocation, expose a core only when its effect is known, and retain uncertain effects without replay or retirement. A driver callback may observe its own executing core, but that does not identify an unrelated user caller.
+- `NtGetCurrentProcessorNumber` returns a `ULONG`, so a placement refusal cannot be encoded as an NTSTATUS in its result register. Preflight a known caller core, then make the worker read its exact active loan and compare it with that preflight value. Retain errors and mismatches without a guest Reply; a cached value echoed by the worker is not an independent physical-read proof.
 
 ## Trace The Executed Thread API Path
 - An application call to `CreateThread` does not identify which NT thread syscall the staged `ntdll.dll` uses. Reconcile the exact serial trace, ntdll export and service number, and native dispatch before designing a diagnostic or regression. In the pinned LiberNT installer, `CreateThread` reaches legacy `NtCreateThread` (SSN 55), not `NtCreateThreadEx`.

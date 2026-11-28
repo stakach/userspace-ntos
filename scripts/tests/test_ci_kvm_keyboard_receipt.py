@@ -49,7 +49,8 @@ class KeyboardClassReceiptTests(unittest.TestCase):
             self.receipt.wait_for(event, 0.01)
 
     def test_both_desktop_scripts_use_mapped_keyboard_qcodes(self):
-        for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json"):
+        for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
+                     "kvm_processor_route_interaction_steps.json"):
             script = load_script(Path(__file__).parents[1] / name)
             qcodes = [event["data"]["key"]["data"]
                       for step in script.steps for action in step.actions

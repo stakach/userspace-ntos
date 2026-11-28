@@ -8,7 +8,7 @@ use nt_component_suspension::{LiveJobId, LiveJobNoEffect, LiveJobSettlement};
 
 use crate::thread_binding::ThreadBinding;
 use crate::thread_physical_placement::{
-    processor_query_result, PlacementError, PlacementIdentity, PlacementReadLoan,
+    checked_processor_query_result, PlacementError, PlacementIdentity, PlacementReadLoan,
     PlacementReadOwner,
 };
 
@@ -27,6 +27,7 @@ pub struct ProcessorReadRoute {
     loan: PlacementReadLoan,
     placement: PlacementIdentity,
     job: LiveJobId,
+    core: u8,
 }
 
 impl ProcessorReadRoute {
@@ -64,19 +65,24 @@ impl ProcessorReadRoute {
         {
             return Err(ProcessorRouteError::WrongIdentity);
         }
+        // Root alone mutates this placement owner. A pending physical transition cannot
+        // produce a processor number and must not enter the private worker Call.
+        let core = owner.current_core(published_placement)
+            .map_err(ProcessorRouteError::Placement)?;
         let loan = unsafe { owner.acquire(published_placement, job.nonce()) }
             .map_err(ProcessorRouteError::Placement)?;
         Ok(Self {
             loan,
             placement: published_placement,
             job,
+            core,
         })
     }
 
-    /// The worker reads the authoritative physical placement, then applies the same NT result
-    /// policy as the root path. Pending or uncertain placement produces the shared refusal code.
-    pub fn result(&self) -> u32 {
-        processor_query_result(self.loan.current_core(self.placement, self.job.nonce()))
+    /// The worker reads its own exact loan and checks that root's admitted core stayed stable.
+    pub fn result(&self) -> Result<u32, PlacementError> {
+        checked_processor_query_result(self.core,
+            self.loan.current_core(self.placement, self.job.nonce()))
     }
 
     /// Return the loan before a worker Call has entered the kernel. The hosted Reply stays with
@@ -90,13 +96,13 @@ impl ProcessorReadRoute {
         if no_effect.job() != self.job {
             return Err((ProcessorRouteError::WrongJob, self, no_effect));
         }
-        let Self { loan, placement, job } = self;
+        let Self { loan, placement, job, core } = self;
         // SAFETY: the move-only receipt can only follow an exact table abort before native Call.
         match unsafe { owner.cancel_no_effects(loan, placement, job.nonce()) } {
             Ok(()) => Ok(()),
             Err((error, loan)) => Err((
                 ProcessorRouteError::Placement(error),
-                Self { loan, placement, job },
+                Self { loan, placement, job, core },
                 no_effect,
             )),
         }
@@ -112,22 +118,14 @@ impl ProcessorReadRoute {
         if settlement.job() != self.job {
             return Err((ProcessorRouteError::WrongJob, self, settlement));
         }
-        let Self {
-            loan,
-            placement,
-            job,
-        } = self;
+        let Self { loan, placement, job, core } = self;
         // SAFETY: the table-issued move-only proof is available only after exact normal terminal,
         // next-receive proof, and Reply-owner completion for this same job.
         match unsafe { owner.settle_checked_normal(loan, placement, job.nonce()) } {
             Ok(()) => Ok(()),
             Err((error, loan)) => Err((
                 ProcessorRouteError::Placement(error),
-                Self {
-                    loan,
-                    placement,
-                    job,
-                },
+                Self { loan, placement, job, core },
                 settlement,
             )),
         }
@@ -139,20 +137,12 @@ impl ProcessorReadRoute {
         self,
         owner: &mut PlacementReadOwner,
     ) -> Result<(), (ProcessorRouteError, Self)> {
-        let Self {
-            loan,
-            placement,
-            job,
-        } = self;
+        let Self { loan, placement, job, core } = self;
         match owner.retain_unresolved(loan, placement, job.nonce()) {
             Ok(()) => Ok(()),
             Err((error, loan)) => Err((
                 ProcessorRouteError::Placement(error),
-                Self {
-                    loan,
-                    placement,
-                    job,
-                },
+                Self { loan, placement, job, core },
             )),
         }
     }
