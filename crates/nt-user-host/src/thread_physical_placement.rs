@@ -418,6 +418,20 @@ impl PlacementReadOwner {
         Ok(())
     }
 
+    fn release_active_loan(
+        &mut self,
+        loan: PlacementReadLoan,
+        identity: PlacementIdentity,
+        nonce: u64,
+    ) -> Result<(), (PlacementError, PlacementReadLoan)> {
+        if let Err(error) = self.check_loan(&loan, identity, nonce) {
+            return Err((error, loan));
+        }
+        self.state().nonce.store(0, Ordering::Relaxed);
+        self.state().phase.store(ReadPhase::Idle as u8, Ordering::Release);
+        Ok(())
+    }
+
     /// Release only after the exact normal worker terminal, next-receive proof, and hosted
     /// Reply settlement have all been checked by their native owners.
     ///
@@ -430,12 +444,21 @@ impl PlacementReadOwner {
         identity: PlacementIdentity,
         nonce: u64,
     ) -> Result<(), (PlacementError, PlacementReadLoan)> {
-        if let Err(error) = self.check_loan(&loan, identity, nonce) {
-            return Err((error, loan));
-        }
-        self.state().nonce.store(0, Ordering::Relaxed);
-        self.state().phase.store(ReadPhase::Idle as u8, Ordering::Release);
-        Ok(())
+        self.release_active_loan(loan, identity, nonce)
+    }
+
+    /// Cancel a placement read only when the private worker Call provably had no effect.
+    ///
+    /// # Safety
+    /// The caller must have retained the exact hosted Reply and proved that the worker Call
+    /// was never invoked. An entered or uncertain Call must retain this loan instead.
+    pub unsafe fn cancel_no_effects(
+        &mut self,
+        loan: PlacementReadLoan,
+        identity: PlacementIdentity,
+        nonce: u64,
+    ) -> Result<(), (PlacementError, PlacementReadLoan)> {
+        self.release_active_loan(loan, identity, nonce)
     }
 
     /// Consume the move-only loan into a retained unresolved job. Dropping the loan alone does

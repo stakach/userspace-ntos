@@ -778,6 +778,96 @@ fn exhausted_live_job_sequence_refuses_before_loaning_a_call() {
 }
 
 #[test]
+fn pre_call_abort_requires_exact_job_reply_and_endpoint_and_keeps_hosted_reply_used() {
+    let (mut root, run, executor, _, claim, _) = active_fault_binding();
+    let (hosted_owner, hosted_reply) = hosted_reply_owner();
+    let endpoint = worker_endpoint(&claim, 0x180, 1);
+    let wrong_endpoint = worker_endpoint(&claim, 0x181, 2);
+    let job = root.table.bind_live_job(
+        &run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply),
+    ).unwrap();
+    let (error, run) = root.table.accept_yield(run, Idle).unwrap_err();
+    assert_eq!(error, ExecutorError::LiveJobOutstanding);
+    // A refused generic yield returns its original run for a checked no-effect abort.
+    let (mut other, other_run, _, _, other_claim, _) = active_fault_binding();
+    let (other_owner, other_reply) = hosted_reply_owner();
+    let other_endpoint = worker_endpoint(&other_claim, 0x182, 1);
+    let other_job = other.table.bind_live_job(
+        &other_run, &other_owner, other_reply, &other_endpoint, hosted_claim(other_reply),
+    ).unwrap();
+    let (error, run) = unsafe {
+        root.table.abort_live_job_before_native(
+            run, other_job, &hosted_owner, hosted_reply, &endpoint,
+        )
+    }.unwrap_err();
+    assert_eq!(error, ExecutorError::LiveJobIdentityMismatch);
+    let (error, run) = unsafe {
+        root.table.abort_live_job_before_native(
+            run, job, &hosted_owner, hosted_reply, &wrong_endpoint,
+        )
+    }.unwrap_err();
+    assert_eq!(error, ExecutorError::LiveJobIdentityMismatch);
+    let (foreign_owner, foreign_reply) = hosted_reply_owner();
+    let (error, run) = unsafe {
+        root.table.abort_live_job_before_native(
+            run, job, &foreign_owner, foreign_reply, &endpoint,
+        )
+    }.unwrap_err();
+    assert_eq!(error, ExecutorError::LiveJobIdentityMismatch);
+    let (token, no_effect) = unsafe {
+        root.table.abort_live_job_before_native(
+            run, job, &hosted_owner, hosted_reply, &endpoint,
+        )
+    }.unwrap();
+    assert_eq!(no_effect.job(), job);
+    assert_eq!(root.table.state(executor), Ok(ExecutorState::Idle));
+    assert_eq!(root.table.live_job(executor), Ok(None));
+    assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
+    root.token = Some(token);
+}
+
+#[test]
+fn entered_private_call_cannot_use_no_effect_abort() {
+    let (mut root, run, executor, _, claim, _) = active_fault_binding();
+    let (hosted_owner, hosted_reply) = hosted_reply_owner();
+    let endpoint = worker_endpoint(&claim, 0x180, 1);
+    let job = root.table.bind_live_job(
+        &run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply),
+    ).unwrap();
+    root.table.mark_live_job_call_entered(
+        &run, job, &hosted_owner, hosted_reply, &endpoint,
+    ).unwrap();
+    let (error, _run) = unsafe {
+        root.table.abort_live_job_before_native(
+            run, job, &hosted_owner, hosted_reply, &endpoint,
+        )
+    }.unwrap_err();
+    assert_eq!(error, ExecutorError::LiveJobOutstanding);
+    assert_eq!(root.table.state(executor), Ok(ExecutorState::Running));
+    assert_eq!(root.table.live_job(executor), Ok(Some(job)));
+    assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
+}
+
+#[test]
+fn normal_terminal_cannot_settle_a_job_that_never_entered_private_call() {
+    let (mut root, run, executor, _, claim, replies) = active_fault_binding();
+    let (hosted_owner, hosted_reply) = hosted_reply_owner();
+    let endpoint = worker_endpoint(&claim, 0x180, 1);
+    let job = root.table.bind_live_job(
+        &run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply),
+    ).unwrap();
+    let terminal = unsafe {
+        LiveNormalTerminal::acknowledged(
+            job, 2, replies.root, exact_rearm(executor, &endpoint, replies.root),
+        ).unwrap()
+    };
+    let (error, _run, _terminal) = root.table.accept_live_terminal(run, terminal).unwrap_err();
+    assert_eq!(error, ExecutorError::LiveTerminalUncertain);
+    assert_eq!(root.table.live_job(executor), Ok(Some(job)));
+    assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
+}
+
+#[test]
 fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     let (mut root, run, executor, _, claim, replies) = active_fault_binding();
     let (hosted_owner, hosted_reply) = hosted_reply_owner();
@@ -785,6 +875,7 @@ fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     let endpoint = worker_endpoint(&claim, 0x180, 1);
     assert!(root.table.bind_live_job(&run, &hosted_owner, foreign_hosted_reply, &endpoint, hosted_claim(foreign_hosted_reply)).is_err());
     let first_job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply)).unwrap();
+    root.table.mark_live_job_call_entered(&run, first_job, &hosted_owner, hosted_reply, &endpoint).unwrap();
 
     let (error, run) = root.refused_yield(run, Idle);
     assert_eq!(error, ExecutorError::LiveJobOutstanding);
@@ -855,6 +946,9 @@ fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     let next_job = root.table.bind_live_job(
         &next_run, &next_hosted_owner, next_hosted_reply, &endpoint, hosted_claim(next_hosted_reply),
     ).unwrap();
+    root.table.mark_live_job_call_entered(
+        &next_run, next_job, &next_hosted_owner, next_hosted_reply, &endpoint,
+    ).unwrap();
     assert_ne!(first_job, next_job, "a late terminal must not match a later Call");
     let stale_terminal = unsafe {
         LiveNormalTerminal::acknowledged(
@@ -880,6 +974,7 @@ fn live_terminal_rejects_wrong_private_reply_or_rearm_identity_without_replay() 
         let endpoint = worker_endpoint(&claim, 0x180, 1);
         let wrong_endpoint = worker_endpoint(&claim, 0x181, 2);
         let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply)).unwrap();
+        root.table.mark_live_job_call_entered(&run, job, &hosted_owner, hosted_reply, &endpoint).unwrap();
         let other_replies = FaultReplyOwners::new();
         let foreign_root = Root::new(1, 1);
         let foreign_claim = unsafe {
@@ -908,6 +1003,7 @@ fn uncertain_live_terminal_retains_the_run_job_and_hosted_reply() {
     let (hosted_owner, hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
     let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply)).unwrap();
+    root.table.mark_live_job_call_entered(&run, job, &hosted_owner, hosted_reply, &endpoint).unwrap();
     // A partial or indeterminate native ReplyRecv is not a checked result or rearm proof.
     let terminal = unsafe { LiveNormalTerminal::uncertain(job, replies.root).unwrap() };
     let (_, returned_run, _) = root.table.accept_live_terminal(run, terminal).err().unwrap();
@@ -940,6 +1036,9 @@ fn stale_fault_nonce_cannot_fault_a_later_call_on_the_same_worker_and_private_re
     let (first_owner, first_reply) = hosted_reply_owner();
     let first_job = root.table.bind_live_job(
         &first_run, &first_owner, first_reply, &endpoint, hosted_claim(first_reply),
+    ).unwrap();
+    root.table.mark_live_job_call_entered(
+        &first_run, first_job, &first_owner, first_reply, &endpoint,
     ).unwrap();
     let terminal = unsafe {
         LiveNormalTerminal::acknowledged(

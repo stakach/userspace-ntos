@@ -166,7 +166,7 @@ pub use executor_table::{
     ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorFaultReport,
     ExecutorHandle, ExecutorResume, ExecutorRun, ExecutorState, ExecutorTable, ExecutorWait,
     ExecutorYield, FaultReplyRetirementObservation, FaultRetirementObservation,
-    HostedIngressClaim, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId, LiveJobSettlement, LiveNormalTerminal, RunToken,
+    HostedIngressClaim, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId, LiveJobNoEffect, LiveJobSettlement, LiveNormalTerminal, RunToken,
 };
 pub mod executor_local;
 pub use executor_local::PhysicalWorkerEndpointClaim;

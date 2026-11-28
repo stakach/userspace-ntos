@@ -365,6 +365,20 @@ pub struct LiveJobSettlement {
     job: LiveJobId,
 }
 
+/// Move-only proof that a bound job was abandoned before its private Call entered the kernel.
+/// Its exact placement loan may be cancelled; the hosted Reply remains with its owner.
+#[must_use = "cancel only this job's no-effect placement loan"]
+#[derive(Debug)]
+pub struct LiveJobNoEffect {
+    job: LiveJobId,
+}
+
+impl LiveJobNoEffect {
+    pub const fn job(&self) -> LiveJobId {
+        self.job
+    }
+}
+
 impl LiveJobSettlement {
     pub const fn job(&self) -> LiveJobId {
         self.job
@@ -521,6 +535,7 @@ struct LiveJobRecord {
     id: LiveJobId,
     hosted_reply: RootReplyIdentity,
     endpoint: WorkerEndpointIdentity,
+    call_entered: bool,
     hosted_reply_settled: bool,
 }
 
@@ -1005,9 +1020,85 @@ impl ExecutorTable {
             id,
             hosted_reply,
             endpoint: endpoint_identity,
+            call_entered: false,
             hosted_reply_settled: false,
         });
         Ok(id)
+    }
+
+    /// Record private Call entry before invoking the kernel. A later no-effect abort is then
+    /// forbidden even if the syscall returns an uncertain result.
+    pub fn mark_live_job_call_entered(
+        &mut self,
+        run: &ExecutorRun,
+        job: LiveJobId,
+        hosted_owner: &RootReplySlotTable,
+        hosted_reply: RootReplyIdentity,
+        endpoint: &PhysicalWorkerEndpointClaim,
+    ) -> Result<(), ExecutorError> {
+        if run.token.table != self.id {
+            return Err(ExecutorError::WrongTable);
+        }
+        if self.state(run.executor) != Ok(ExecutorState::Running) {
+            return Err(ExecutorError::FaultBindingState);
+        }
+        let live = self.slots[run.executor.index as usize]
+            .live
+            .as_mut()
+            .ok_or(ExecutorError::LiveJobIdentityMismatch)?;
+        if live.id != job
+            || live.hosted_reply != hosted_reply
+            || live.endpoint != WorkerEndpointIdentity::from_claim(endpoint)
+            || live.call_entered
+            || hosted_owner.state(hosted_reply) != Ok(RootReplySlotState::Used)
+        {
+            return Err(ExecutorError::LiveJobIdentityMismatch);
+        }
+        live.call_entered = true;
+        Ok(())
+    }
+
+    /// Undo a fully bound job before its private Call has entered the kernel. The hosted Reply
+    /// remains Used with its original owner; this only returns the executor's run token.
+    ///
+    /// # Safety
+    /// The native caller must prove that it has not invoked the private endpoint for this job.
+    /// Once Call is entered or its effect is uncertain, the job, run, Replies and placement loan
+    /// stay retained until a checked terminal or exact physical retirement. This method must
+    /// never be used to retry an uncertain Call.
+    pub unsafe fn abort_live_job_before_native(
+        &mut self,
+        run: ExecutorRun,
+        job: LiveJobId,
+        hosted_owner: &RootReplySlotTable,
+        hosted_reply: RootReplyIdentity,
+        endpoint: &PhysicalWorkerEndpointClaim,
+    ) -> Result<(RunToken, LiveJobNoEffect), (ExecutorError, ExecutorRun)> {
+        if run.token.table != self.id {
+            return Err((ExecutorError::WrongTable, run));
+        }
+        if self.state(run.executor) != Ok(ExecutorState::Running) {
+            return Err((ExecutorError::FaultBindingState, run));
+        }
+        let slot = &mut self.slots[run.executor.index as usize];
+        let Some(live) = slot.live.as_ref() else {
+            return Err((ExecutorError::LiveJobIdentityMismatch, run));
+        };
+        if live.id != job
+            || live.hosted_reply != hosted_reply
+            || live.endpoint != WorkerEndpointIdentity::from_claim(endpoint)
+            || slot.fault.is_none()
+            || hosted_owner.state(hosted_reply) != Ok(RootReplySlotState::Used)
+        {
+            return Err((ExecutorError::LiveJobIdentityMismatch, run));
+        }
+        if live.call_entered {
+            return Err((ExecutorError::LiveJobOutstanding, run));
+        }
+        slot.live = None;
+        slot.fault = None;
+        slot.state = ExecutorState::Idle;
+        Ok((run.token, LiveJobNoEffect { job }))
     }
 
     /// Accept a normal worker result only after its exact private Reply and next receive are
@@ -1025,6 +1116,7 @@ impl ExecutorTable {
             return Err((ExecutorError::FaultBindingState, run, terminal));
         }
         let slot = &mut self.slots[run.executor.index as usize];
+        let call_entered = slot.live.as_ref().is_some_and(|live| live.call_entered);
         let exact = slot
             .live
             .as_ref()
@@ -1032,6 +1124,7 @@ impl ExecutorTable {
             .zip(terminal.rearm.as_ref())
             .is_some_and(|((job, fault), proof)| {
                 terminal.job == job.id
+                    && job.call_entered
                     && terminal.private_reply == fault.binding.root_reply
                     && proof.reply == fault.binding.root_reply
                     && proof.executor == run.executor
@@ -1039,7 +1132,7 @@ impl ExecutorTable {
             });
         if !exact || terminal.result.is_none() {
             slot.state = ExecutorState::Quarantined;
-            let error = if terminal.result.is_none() || terminal.rearm.is_none() {
+            let error = if !call_entered || terminal.result.is_none() || terminal.rearm.is_none() {
                 ExecutorError::LiveTerminalUncertain
             } else {
                 ExecutorError::LiveJobIdentityMismatch

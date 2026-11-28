@@ -52,7 +52,7 @@ struct JobFixture {
     job: LiveJobId,
 }
 
-fn job_with_identity(thread: ThreadBinding<u8>, sched_context: u64) -> JobFixture {
+fn job_with_identity(thread: ThreadBinding<u8>, sched_context: u64, entered: bool) -> JobFixture {
     let (mut table, token) = ExecutorTable::try_new(1).unwrap();
     // SAFETY: the fixture represents a bootstrapped worker at its private receive.
     let _executor = unsafe { table.register(&token).unwrap() };
@@ -81,6 +81,11 @@ fn job_with_identity(thread: ThreadBinding<u8>, sched_context: u64) -> JobFixtur
     let job = table
         .bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, ingress)
         .unwrap();
+    if entered {
+        table.mark_live_job_call_entered(
+            &run, job, &hosted_owner, hosted_reply, &endpoint,
+        ).unwrap();
+    }
     JobFixture {
         table,
         run,
@@ -96,7 +101,7 @@ fn job_with_identity(thread: ThreadBinding<u8>, sched_context: u64) -> JobFixtur
 }
 
 fn job() -> JobFixture {
-    job_with_identity(binding(), placement().sched_context)
+    job_with_identity(binding(), placement().sched_context, true)
 }
 
 fn read_owner() -> PlacementReadOwner {
@@ -151,6 +156,32 @@ fn route_admission_requires_exact_binding_placement_and_job_nonce() {
 }
 
 #[test]
+fn pre_call_refusal_cancels_exact_placement_loan_without_retiring_hosted_reply() {
+    let mut fixture = job_with_identity(binding(), placement().sched_context, false);
+    let mut owner = read_owner();
+    let route = unsafe {
+        ProcessorReadRoute::acquire(
+            &mut owner, binding(), binding(), placement(), placement(), fixture.job,
+        )
+    }.unwrap();
+    assert!(!owner.may_retire());
+    let executor = fixture.run.executor();
+    let (_token, no_effect) = unsafe {
+        fixture.table.abort_live_job_before_native(
+            fixture.run, fixture.job, &fixture.hosted_owner,
+            fixture.hosted_reply, &fixture.endpoint,
+        )
+    }.unwrap();
+    route.cancel_before_native(&mut owner, no_effect).unwrap();
+    assert!(owner.may_retire());
+    assert_eq!(fixture.table.live_job(executor), Ok(None));
+    assert_eq!(
+        fixture.hosted_owner.state(fixture.hosted_reply),
+        Ok(nt_component_suspension::RootReplySlotState::Used)
+    );
+}
+
+#[test]
 fn a_valid_job_for_thread_b_cannot_borrow_thread_a_placement() {
     for mismatch in 0..6 {
         let mut thread_b = binding();
@@ -163,7 +194,7 @@ fn a_valid_job_for_thread_b_cannot_borrow_thread_a_placement() {
             4 => thread_b.tcb += 1,
             _ => sc_b += 1,
         }
-        let fixture = job_with_identity(thread_b, sc_b);
+        let fixture = job_with_identity(thread_b, sc_b, true);
         let mut owner_a = read_owner();
         let result = unsafe {
             ProcessorReadRoute::acquire(

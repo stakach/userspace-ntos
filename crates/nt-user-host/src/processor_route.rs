@@ -4,7 +4,7 @@
 //! worker sees only the immutable loan and job identity. The loan stays pinned until the executor
 //! table proves both its private terminal/rearm and the hosted Reply owner's completion.
 
-use nt_component_suspension::{LiveJobId, LiveJobSettlement};
+use nt_component_suspension::{LiveJobId, LiveJobNoEffect, LiveJobSettlement};
 
 use crate::thread_binding::ThreadBinding;
 use crate::thread_physical_placement::{
@@ -77,6 +77,29 @@ impl ProcessorReadRoute {
     /// policy as the root path. Pending or uncertain placement produces the shared refusal code.
     pub fn result(&self) -> u32 {
         processor_query_result(self.loan.current_core(self.placement, self.job.nonce()))
+    }
+
+    /// Return the loan before a worker Call has entered the kernel. The hosted Reply stays with
+    /// its original owner and must be answered or retained separately.
+    ///
+    pub fn cancel_before_native(
+        self,
+        owner: &mut PlacementReadOwner,
+        no_effect: LiveJobNoEffect,
+    ) -> Result<(), (ProcessorRouteError, Self, LiveJobNoEffect)> {
+        if no_effect.job() != self.job {
+            return Err((ProcessorRouteError::WrongJob, self, no_effect));
+        }
+        let Self { loan, placement, job } = self;
+        // SAFETY: the move-only receipt can only follow an exact table abort before native Call.
+        match unsafe { owner.cancel_no_effects(loan, placement, job.nonce()) } {
+            Ok(()) => Ok(()),
+            Err((error, loan)) => Err((
+                ProcessorRouteError::Placement(error),
+                Self { loan, placement, job },
+                no_effect,
+            )),
+        }
     }
 
     /// A private worker terminal alone is insufficient. This proof can only be issued after
