@@ -16,9 +16,9 @@ import re
 import time
 
 try:
-    from .ci_kvm_cursor import cursor_is_at_target
+    from .ci_kvm_cursor import SEARCH_RADIUS, cursor_is_at_target
 except ImportError:
-    from ci_kvm_cursor import cursor_is_at_target
+    from ci_kvm_cursor import SEARCH_RADIUS, cursor_is_at_target
 
 
 DEFAULT_SCRIPT = Path(__file__).with_name("kvm_interaction_steps.json")
@@ -202,6 +202,16 @@ def pointer_batches(point, screen):
     batches += [(_rel(dx, dy), MOVE_PAUSE)
                 for dx, dy in relative_deltas(point[0], point[1] - (height - 1), POINTER_STEP)]
     return batches
+
+
+def neutral_cursor_point(target, screen):
+    """Choose a corner whose cursor cannot overlap the target's probe area."""
+    width, height = screen
+    point = (width - 1 if target[0] < width // 2 else 0,
+             height - 1 if target[1] < height // 2 else 0)
+    if max(abs(point[0] - target[0]), abs(point[1] - target[1])) <= SEARCH_RADIUS + 40:
+        raise RuntimeError("frame too small to isolate the cursor before a verified click")
+    return point
 
 
 def chord_batches(codes):
@@ -435,6 +445,15 @@ class InteractionRunner:
     def _verified_click(self, step, target):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
+        # The prior frame can contain the old cursor inside the target's search region
+        # (Start button and search edit are close together). Move without clicking and
+        # capture a baseline with the old cursor safely outside that region.
+        neutral = neutral_cursor_point(target, self.script.screen)
+        self.perform(pointer_batches(neutral, self.script.screen))
+        baseline = screenshot_name(self.index + 1, step).removesuffix(".ppm") + "-neutral.ppm"
+        self.capture(baseline)
+        self._record({"event": "cursor-baseline", "step": self.index + 1,
+                      "requested": list(neutral), "file": baseline})
         self.perform(pointer_batches(target, self.script.screen))
         previous_position = None
         previous_correction = None
@@ -442,10 +461,11 @@ class InteractionRunner:
             name = screenshot_name(self.index + 1, step).removesuffix(".ppm")
             name += f"-aim-{attempt}.ppm"
             self.capture(name)
-            proof = self.cursor_probe(self.last_capture, name, target)
+            proof = self.cursor_probe(baseline, name, target)
             receipt = {"event": "cursor-aim", "step": self.index + 1,
                        "attempt": attempt, "target": list(target),
                        "position": list(proof.position) if proof.position else None,
+                       "baseline_file": baseline,
                        "file": proof.image_name, "image_sha256": proof.image_sha256}
             self.cursor_receipts.append(receipt)
             self._record(receipt)

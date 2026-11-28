@@ -723,15 +723,40 @@ class InteractionRunnerTests(unittest.TestCase):
         runner.advance(0)
         self.assertTrue(runner.finished)
         self.assertEqual(runner.failures, 0)
-        self.assertEqual(len(self.performed), 4)  # aim, two measured corrections, then click
-        self.assertEqual([rel_sum(batches) for batches in self.performed[1:3]],
+        self.assertEqual(len(self.performed), 5)  # neutral, aim, two corrections, then click
+        self.assertEqual([rel_sum(batches) for batches in self.performed[2:4]],
                          [(0, 12), (0, 12)])
         self.assertEqual([events[0]["data"]["down"]
-                          for events, _pause in self.performed[3]],
+                          for events, _pause in self.performed[4]],
                          [True, False])
-        self.assertGreaterEqual(self.performed[3][0][1], 0.15)
+        self.assertGreaterEqual(self.performed[4][0][1], 0.15)
         self.assertEqual([receipt["position"] for receipt in runner.cursor_receipts],
                          [[37, 446], [37, 458], [37, 470]])
+
+    def test_search_focus_uses_neutral_frame_before_measuring_cursor(self):
+        # KVM 46188636535 left the old cursor at Start inside the search-focus
+        # probe region. Comparing that frame with the aim image merges both
+        # cursor silhouettes and returns no measurable hotspot.
+        target = (100, 690)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        def probe(before, after, _target):
+            position = target if before.endswith("-neutral.ppm") else None
+            return CursorProof(position, after, "recorded-image-sha")
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock, cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.finished)
+        self.assertIn("native-kvm-interact-02-search-focus-neutral.ppm", self.captured)
+        self.assertEqual(runner.cursor_receipts[-1]["position"], list(target))
+        self.assertEqual([event["data"]["down"]
+                          for events, _pause in self.performed[-1] for event in events
+                          if event["type"] == "btn"], [True, False])
 
     def test_verified_click_retries_one_pixel_opposite_drift_without_early_press(self):
         # KVM run 46141984183: the first correction from (957,78) toward
@@ -756,7 +781,7 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual(runner.failures, 0)
         self.assertEqual([receipt["position"] for receipt in runner.cursor_receipts],
                          [list(position) for position in measured])
-        self.assertEqual(len(self.performed), len(measured) + 1)
+        self.assertEqual(len(self.performed), len(measured) + 2)
         self.assertTrue(all(not any(event["type"] == "btn"
                                     for events, _pause in batches for event in events)
                             for batches in self.performed[:-1]))
@@ -780,7 +805,7 @@ class InteractionRunnerTests(unittest.TestCase):
         runner.advance(0)
         self.assertEqual(runner.failures, 1)
         self.assertEqual(len(runner.cursor_receipts), 2)
-        self.assertEqual(len(self.performed), 2)
+        self.assertEqual(len(self.performed), 3)
         self.assertIn("opposite the correction", self.log.read_text())
 
     def test_verified_click_converges_with_measured_threefold_guest_acceleration(self):
@@ -798,7 +823,7 @@ class InteractionRunnerTests(unittest.TestCase):
 
         def perform(batches):
             calls.append(batches)
-            if len(calls) == 1:  # initial corner pin and target aim
+            if len(calls) <= 2:  # neutral corner, then initial target aim
                 return
             dx, dy = rel_sum(batches)
             if (dx, dy) != (0, 0):
@@ -815,7 +840,7 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual(runner.failures, 0)
         self.assertLessEqual(len(runner.cursor_receipts), 6)
         self.assertTrue(cursor_is_at_target(tuple(position), target))
-        corrections = calls[1:-1]
+        corrections = calls[2:-1]
         self.assertGreaterEqual(len(corrections), 1)
         self.assertTrue(all(max(map(abs, rel_sum(batches))) <= 12
                             for batches in corrections))
@@ -851,7 +876,7 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual(runner.failures, 0)
         self.assertEqual([receipt["position"] for receipt in runner.cursor_receipts],
                          [list(position) for position in measured])
-        self.assertEqual(len(self.performed), 8)  # aim, six corrections, proven click
+        self.assertEqual(len(self.performed), 9)  # neutral, aim, six corrections, proven click
         self.assertEqual(rel_sum(self.performed[-2]), (-6, 4))
         self.assertTrue(all(not any(event["type"] == "btn"
                                     for events, _pause in batches for event in events)
@@ -874,7 +899,7 @@ class InteractionRunnerTests(unittest.TestCase):
         runner.advance(0)
         self.assertTrue(runner.finished)
         self.assertEqual(runner.failures, 1)
-        self.assertEqual(len(self.performed), 1)  # aim only; no button packet
+        self.assertEqual(len(self.performed), 2)  # neutral and aim; no button packet
 
     def test_bounded_correction_never_clicks_when_cursor_stays_off_target(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
@@ -891,7 +916,7 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertTrue(runner.finished)
         self.assertEqual(runner.failures, 1)
         self.assertEqual(len(runner.cursor_receipts), 7)
-        self.assertEqual(len(self.performed), 7)  # initial aim and six corrections, no click
+        self.assertEqual(len(self.performed), 8)  # neutral, aim and six corrections; no click
 
     def test_missing_search_result_halts_before_enter(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
