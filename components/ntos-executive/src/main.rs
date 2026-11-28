@@ -29659,10 +29659,17 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                 // The one durable root handle is published before any capability is acquired.
                 // No other thread accesses this owner during the proof-only bootstrap.
                 let owner = unsafe { &mut *raw };
-                match unsafe { owner.start() } {
+                #[cfg(feature = "executor-processor-number-route")]
+                let start = unsafe { owner.start_production() };
+                #[cfg(not(feature = "executor-processor-number-route"))]
+                let start = unsafe { owner.start() };
+                match start {
                     Ok(()) => {
+                        #[cfg(not(feature = "executor-processor-number-route"))]
                         print_str(b"[executor-passive-worker-probe] PASS\n");
-                        #[cfg(feature = "executor-fault-supervisor-probe")]
+                        #[cfg(feature = "executor-processor-number-route")]
+                        print_str(b"[executor-production-worker] PASS\n");
+                        #[cfg(all(feature = "executor-fault-supervisor-probe", not(feature = "executor-processor-number-route")))]
                         let production_allowed = match unsafe { owner.prove_supervised_fault_once() } {
                             Ok(()) => {
                                 print_str(b"[executor-fault-supervisor-probe] PASS\n");
@@ -29677,7 +29684,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                                 false
                             }
                         };
-                        #[cfg(feature = "executor-fault-supervisor-probe")]
+                        #[cfg(all(feature = "executor-fault-supervisor-probe", not(feature = "executor-processor-number-route")))]
                         if production_allowed {
                             match unsafe { owner.start_production() } {
                                 Ok(()) => print_str(b"[executor-production-worker] PASS\n"),
@@ -29692,7 +29699,10 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         }
                     }
                     Err(error) => {
+                        #[cfg(not(feature = "executor-processor-number-route"))]
                         print_str(b"[executor-passive-worker-probe] FAIL stage=");
+                        #[cfg(feature = "executor-processor-number-route")]
+                        print_str(b"[executor-production-worker] FAIL stage=");
                         print_str(error.stage);
                         print_str(b" status=");
                         print_hex_u64(error.status);

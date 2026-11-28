@@ -54,6 +54,10 @@ on:
         description: Prove the diagnostic fault terminal and a distinct supervised production worker
         type: boolean
         default: false
+      executor_processor_number_route:
+        description: Require a checked NtGetCurrentProcessorNumber production worker receipt on each boot
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -208,6 +212,7 @@ jobs:
           NTOS_EXECUTOR_LOCAL_FS_PROBE: ${{ inputs.executor_local_fs_probe && '1' || '0' }}
           NTOS_EXECUTOR_PASSIVE_WORKER_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '0' }}
           NTOS_EXECUTOR_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '0' }}
+          NTOS_EXECUTOR_PROCESSOR_NUMBER_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '0' }}
         run: |
           set -o pipefail
           bash rust-micro/scripts/test_simpleboot_source.sh
@@ -276,11 +281,13 @@ jobs:
           INTERACTION_PROFILE: ${{ inputs.interaction_profile || 'desktop' }}
           REQUIRE_PASSIVE_WORKER_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '' }}
           REQUIRE_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
+          REQUIRE_PROCESSOR_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '' }}
         run: |
           set -euo pipefail
           probe_args=()
           if [ -n "$REQUIRE_PASSIVE_WORKER_PROBE" ]; then probe_args+=(--require-passive); fi
           if [ -n "$REQUIRE_FAULT_SUPERVISOR_PROBE" ]; then probe_args+=(--require-supervisor); fi
+          if [ -n "$REQUIRE_PROCESSOR_ROUTE" ]; then probe_args+=(--require-processor-route); fi
           interact_args=()
           if [ -n "$INTERACT" ]; then
             case "$INTERACTION_PROFILE" in

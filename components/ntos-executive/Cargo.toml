@@ -29,6 +29,8 @@ executor-local-fs-probe = []
 # Opt-in checked bootstrap of one native passive executor; includes the FS selection probe.
 executor-passive-worker-probe = ["executor-local-fs-probe"]
 executor-fault-supervisor-probe = ["executor-passive-worker-probe"]
+# Stage the first production syscall route while retaining the checked fault supervisor.
+executor-processor-number-route = ["executor-fault-supervisor-probe"]
 
 [dependencies]
 # Kernel ABI + SURT transport.

@@ -11,6 +11,25 @@ PRODUCTION = b"[executor-production-worker] PASS"
 
 
 class ExecutorProbeMarkerTests(unittest.TestCase):
+    def test_processor_route_requires_checked_real_syscall_on_each_boot(self):
+        route = (b"[executor-processor-route] pi=3 pid=42 tid=512 "
+                 b"badge=68 result=0x0000000000000002")
+        self.assertEqual(verify_probe_markers(PRODUCTION + b"\n" + route + b"\n",
+                                              require_processor_route=True), [])
+        self.assertTrue(verify_probe_markers(PRODUCTION + b"\n", require_processor_route=True))
+        self.assertTrue(verify_probe_markers(
+            route + b"\n" + PRODUCTION + b"\n", require_processor_route=True,
+        ))
+        self.assertTrue(verify_probe_markers(
+            route + b"\n[executor-processor-route] FAIL stage=precall-reply\n",
+            require_processor_route=True,
+        ))
+        self.assertTrue(verify_probe_markers(
+            PRODUCTION + b"\n" + route + b"\n"
+            + b"[executor-processor-route] FAIL stage=selector-retained\n",
+            require_processor_route=True,
+        ))
+
     def test_unflagged_desktop_boot_has_no_probe_requirement(self):
         self.assertEqual(verify_probe_markers(b"ordinary desktop log\n"), [])
 

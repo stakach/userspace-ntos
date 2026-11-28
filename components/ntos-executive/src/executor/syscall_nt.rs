@@ -246,6 +246,47 @@ pub(super) unsafe fn syscall_nt_route(
     } else {
         Ok(false)
     };
+    #[cfg(feature = "executor-processor-number-route")]
+    let processor_route_refusal = if stack_args_valid
+        && table_entry.is_some_and(|entry| entry.service
+            == nt_syscall::NativeService::NtGetCurrentProcessorNumber)
+    {
+        let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
+        let outcome = if owner.is_null() {
+            crate::executor::ProcessorDispatch::Refused(
+                nt_status::NtStatus::DEVICE_BUSY.raw() as u32)
+        } else {
+            // The root loop is the sole owner of both the published worker and this exact
+            // revalidated caller. The worker never borrows LoopState or this stack frame.
+            unsafe { (&mut *owner).dispatch_processor_number(&mut nt_handler, event_runtime) }
+        };
+        match outcome {
+            crate::executor::ProcessorDispatch::Refused(status) => Some(status),
+            crate::executor::ProcessorDispatch::RetainedFailure => {
+                print_str(b"[executor-processor-route] FAIL stage=selector-retained\n");
+                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                lp.exit.stop_ssn = lp.msg.m0;
+                lp.exit.record(b"processor-route-retained");
+                return ControlFlow::Break(Turn::Exit);
+            }
+            crate::executor::ProcessorDispatch::Owned => {
+                sc.handled = true;
+                let _ = finalize_service_loop_state(&mut nt_handler);
+                // The old hosted Reply was explicitly sent or retained. Shared ingress
+                // imports a fresh exact Reply for the next Call; never reoffer the old one.
+                let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || 0,
+                )?;
+                lp.msg.badge = nb;
+                lp.msg.mi = nmi;
+                lp.msg.m0 = nm0;
+                lp.msg.m1 = nm1;
+                lp.msg.m2 = nm2;
+                lp.msg.m3 = nm3;
+                return ControlFlow::Break(Turn::Next);
+            }
+        }
+    } else { None };
     if matches!(writeback_preflight, Ok(true)) {
         thread_wait_state_park_badge_waiting(&mut nt_handler, lp.msg.badge);
         {
@@ -335,6 +376,14 @@ pub(super) unsafe fn syscall_nt_route(
             );
         }
         sc.result = 0xC000_0005;
+    } else if let Some(status) = {
+        #[cfg(feature = "executor-processor-number-route")]
+        { processor_route_refusal }
+        #[cfg(not(feature = "executor-processor-number-route"))]
+        { None::<u32> }
+    } {
+        sc.handled = true;
+        sc.result = status as u64;
     } else if nt_handler.active_synchronous_file_retry.as_ref()
         .is_some_and(|ingress| !ingress.matches_handle(argv[0]))
     {

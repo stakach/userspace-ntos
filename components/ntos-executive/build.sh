@@ -29,6 +29,9 @@ fi
 if [ "${NTOS_EXECUTOR_FAULT_SUPERVISOR_PROBE:-0}" = 1 ]; then
   set -- "$@" --features executor-fault-supervisor-probe
 fi
+if [ "${NTOS_EXECUTOR_PROCESSOR_NUMBER_ROUTE:-0}" = 1 ]; then
+  set -- "$@" --features executor-processor-number-route
+fi
 
 # Extra args are forwarded to cargo — e.g. `./build.sh --features debug-trace` to enable
 # the grind-era verbose trace diagnostics. The DEFAULT build (no args) is feature-off = ships.

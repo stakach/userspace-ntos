@@ -969,6 +969,43 @@ impl ExecutorTable {
         Ok(())
     }
 
+    /// Undo only the exact fault binding after a live-job bind refusal and before any private
+    /// Call. This restores the run token without leaving a stale binding in an Idle slot.
+    ///
+    /// # Safety
+    /// Root must prove that no private Call was invoked for this run. An attempted or uncertain
+    /// native effect forbids this path, even if no live job was recorded.
+    pub unsafe fn abort_fault_binding_before_native(
+        &mut self,
+        run: ExecutorRun,
+        binding: ExecutorFaultBinding,
+    ) -> Result<RunToken, (ExecutorError, ExecutorRun, ExecutorFaultBinding)> {
+        if run.token.table != self.id {
+            return Err((ExecutorError::WrongTable, run, binding));
+        }
+        if self.state(run.executor) != Ok(ExecutorState::Running) {
+            return Err((ExecutorError::FaultBindingState, run, binding));
+        }
+        let slot = &mut self.slots[run.executor.index as usize];
+        if slot.live.is_some() {
+            return Err((ExecutorError::LiveJobOutstanding, run, binding));
+        }
+        if !slot.fault.as_ref().is_some_and(|fault| {
+            fault.binding.executor == binding.executor
+                && fault.binding.tcb == binding.tcb
+                && fault.binding.target_cap == binding.target_cap
+                && fault.binding.root_reply == binding.root_reply
+                && fault.binding.supervisor_reply == binding.supervisor_reply
+                && !fault.tcb_retired && !fault.root_reply_retired
+                && !fault.supervisor_reply_retired
+        }) {
+            return Err((ExecutorError::FaultIdentityMismatch, run, binding));
+        }
+        slot.fault = None;
+        slot.state = ExecutorState::Idle;
+        Ok(run.token)
+    }
+
     /// Retain the hosted Reply and exact worker endpoint before native Call. The unique job
     /// identity may be sent to the worker only after this record and its fault binding exist.
     /// The claim comes from the checked native ingress and published hosted runtime; its Reply

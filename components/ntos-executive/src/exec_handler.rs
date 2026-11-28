@@ -33487,10 +33487,17 @@ impl ExecNtHandler {
         _out: &mut alloc::vec::Vec<u8>,
     ) -> u32 {
         match ctx.service {
+            #[cfg(not(feature = "executor-processor-number-route"))]
             NativeService::NtGetCurrentProcessorNumber => {
                 nt_user_host::thread_physical_placement::processor_query_result(
                     self.known_current_caller_physical_core(),
                 )
+            }
+            #[cfg(feature = "executor-processor-number-route")]
+            NativeService::NtGetCurrentProcessorNumber => {
+                // This service is admitted only by the native worker route before table
+                // dispatch. A bypass has no worker terminal or hosted Reply authority.
+                nt_status::NtStatus::DEVICE_BUSY.raw() as u32
             }
             NativeService::NtGetCurrentProcessorNumberEx => {
                 let core = match self.known_current_caller_physical_core() {

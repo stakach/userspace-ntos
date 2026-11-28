@@ -25,3 +25,5 @@ pub(crate) use local::{local, TransientLane, REPLY_MAIN_SLOT, RECEIVE_TRACE_DEPT
 pub(crate) use local::{install_root, probe_fs_selection, ExecutorLocal};
 #[cfg(feature = "executor-passive-worker-probe")]
 pub(crate) use native_worker::NativeWorkerProbe;
+#[cfg(feature = "executor-processor-number-route")]
+pub(crate) use native_worker::ProcessorDispatch;

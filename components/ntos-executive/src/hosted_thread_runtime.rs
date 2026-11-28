@@ -900,6 +900,84 @@ impl HostedThreadRuntimeTable {
             .current_core(identity)
     }
 
+    /// Borrow only the exact published placement owner. Root holds this table exclusively
+    /// while one passive executor runs, and the owner keeps its state in a stable allocation.
+    #[cfg(feature = "executor-processor-number-route")]
+    fn processor_placement_mut(
+        &mut self,
+        caller: HostedThreadRuntime,
+    ) -> Result<&mut nt_user_host::thread_physical_placement::PlacementReadOwner,
+        nt_user_host::processor_route::ProcessorRouteError> {
+        use nt_user_host::processor_route::ProcessorRouteError;
+        let slot = self.entries.iter_mut()
+            .find(|slot| slot.owner().is_some_and(|owner| owner.binding() == caller.binding()))
+            .ok_or(ProcessorRouteError::WrongIdentity)?;
+        if slot.executable().is_none_or(|owner| {
+            owner.runtime.binding() != caller.binding()
+                || owner.runtime.mechanism.sched_context
+                    != caller.mechanism.sched_context
+        }) {
+            return Err(ProcessorRouteError::WrongIdentity);
+        }
+        slot.ordinary_mut()
+            .and_then(|owner| owner.physical_placement.as_mut())
+            .ok_or(ProcessorRouteError::WrongIdentity)
+    }
+
+    /// Root's revalidated native ingress lends the exact hosted placement to one table job.
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) unsafe fn acquire_processor_route(
+        &mut self,
+        caller: HostedThreadRuntime,
+        job: nt_component_suspension::LiveJobId,
+    ) -> Result<nt_user_host::processor_route::ProcessorReadRoute,
+        nt_user_host::processor_route::ProcessorRouteError> {
+        use nt_user_host::thread_physical_placement::PlacementIdentity;
+        let placement = PlacementIdentity {
+            process: caller.process,
+            tid: caller.tid,
+            tcb: caller.tcb,
+            sched_context: caller.mechanism.sched_context,
+        };
+        let owner = self.processor_placement_mut(caller)?;
+        // SAFETY: root retains the published row and exact TCB/SC while this run token is lent.
+        unsafe { nt_user_host::processor_route::ProcessorReadRoute::acquire(
+            owner, caller.binding(), caller.binding(), placement, placement, job,
+        ) }
+    }
+
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) fn settle_processor_route(
+        &mut self,
+        caller: HostedThreadRuntime,
+        route: nt_user_host::processor_route::ProcessorReadRoute,
+        settlement: nt_component_suspension::LiveJobSettlement,
+    ) -> Result<(), (nt_user_host::processor_route::ProcessorRouteError,
+        nt_user_host::processor_route::ProcessorReadRoute,
+        nt_component_suspension::LiveJobSettlement)> {
+        let owner = match self.processor_placement_mut(caller) {
+            Ok(owner) => owner,
+            Err(error) => return Err((error, route, settlement)),
+        };
+        route.settle_checked_normal(owner, settlement)
+    }
+
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) fn cancel_processor_route(
+        &mut self,
+        caller: HostedThreadRuntime,
+        route: nt_user_host::processor_route::ProcessorReadRoute,
+        no_effect: nt_component_suspension::LiveJobNoEffect,
+    ) -> Result<(), (nt_user_host::processor_route::ProcessorRouteError,
+        nt_user_host::processor_route::ProcessorReadRoute,
+        nt_component_suspension::LiveJobNoEffect)> {
+        let owner = match self.processor_placement_mut(caller) {
+            Ok(owner) => owner,
+            Err(error) => return Err((error, route, no_effect)),
+        };
+        route.cancel_before_native(owner, no_effect)
+    }
+
     /// Guard the first physical stop and its later delete against an exact live read loan.
     pub(crate) fn placement_may_retire(&self, tid: u64, tcb: u64) -> bool {
         use nt_user_host::thread_physical_placement::PlacementIdentity;
@@ -1267,6 +1345,40 @@ impl HostedThreadRuntimes {
         sched_context: u64,
     ) -> Result<u8, nt_user_host::thread_physical_placement::PlacementError> {
         unsafe { (&*self.table).known_physical_core(binding, sched_context) }
+    }
+
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) unsafe fn acquire_processor_route(
+        &mut self,
+        caller: HostedThreadRuntime,
+        job: nt_component_suspension::LiveJobId,
+    ) -> Result<nt_user_host::processor_route::ProcessorReadRoute,
+        nt_user_host::processor_route::ProcessorRouteError> {
+        unsafe { (&mut *self.table).acquire_processor_route(caller, job) }
+    }
+
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) fn settle_processor_route(
+        &mut self,
+        caller: HostedThreadRuntime,
+        route: nt_user_host::processor_route::ProcessorReadRoute,
+        settlement: nt_component_suspension::LiveJobSettlement,
+    ) -> Result<(), (nt_user_host::processor_route::ProcessorRouteError,
+        nt_user_host::processor_route::ProcessorReadRoute,
+        nt_component_suspension::LiveJobSettlement)> {
+        unsafe { (&mut *self.table).settle_processor_route(caller, route, settlement) }
+    }
+
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) fn cancel_processor_route(
+        &mut self,
+        caller: HostedThreadRuntime,
+        route: nt_user_host::processor_route::ProcessorReadRoute,
+        no_effect: nt_component_suspension::LiveJobNoEffect,
+    ) -> Result<(), (nt_user_host::processor_route::ProcessorRouteError,
+        nt_user_host::processor_route::ProcessorReadRoute,
+        nt_component_suspension::LiveJobNoEffect)> {
+        unsafe { (&mut *self.table).cancel_processor_route(caller, route, no_effect) }
     }
 
     pub(crate) fn placement_may_retire(&self, tid: u64, tcb: u64) -> bool {

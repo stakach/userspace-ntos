@@ -31,6 +31,12 @@ use super::native_supervisor::{NativeSupervisorProbe, TERMINAL_INFO, TERMINAL_ST
 use super::{local, ExecutorLocal};
 use crate::*;
 
+#[cfg(feature = "executor-processor-number-route")]
+#[path = "native_processor_route.rs"]
+mod processor_route;
+#[cfg(feature = "executor-processor-number-route")]
+pub(crate) use processor_route::ProcessorDispatch;
+
 const WORKER_SLOT: nt_executive_layout::root::ExecutorWorkerSlot =
     match nt_executive_layout::root::executor_worker_slot(0) {
         Some(slot) => slot,
@@ -50,6 +56,11 @@ struct WorkerEntryArgs {
     endpoint: u64,
     reply: u64,
     expected_local: *const ExecutorLocal,
+    production: bool,
+    #[cfg(feature = "executor-processor-number-route")]
+    processor_route: core::sync::atomic::AtomicPtr<nt_user_host::processor_route::ProcessorReadRoute>,
+    #[cfg(feature = "executor-processor-number-route")]
+    processor_nonce: core::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -131,6 +142,8 @@ pub(crate) struct NativeWorkerProbe {
     production_supervisor: Option<Box<NativeSupervisorProbe>>,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_call: Option<FaultCallOwner>,
+    #[cfg(feature = "executor-processor-number-route")]
+    processor_call: Option<Box<processor_route::ProcessorCallOwner>>,
 }
 
 impl NativeWorkerProbe {
@@ -158,6 +171,8 @@ impl NativeWorkerProbe {
                 production_supervisor: None,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_call: None,
+                #[cfg(feature = "executor-processor-number-route")]
+                processor_call: None,
             },
             b"owner-alloc",
         )
@@ -174,9 +189,11 @@ impl NativeWorkerProbe {
         unsafe { self.start_one(false) }
     }
 
-    /// Admit a distinct idle worker while the diagnostic worker remains faulted and retained.
+    /// Admit the production worker independently of the diagnostic worker's state. The two
+    /// physical TCB/Reply/endpoint owners and address slots remain distinct when both exist.
     #[cfg(feature = "executor-fault-supervisor-probe")]
     pub(crate) unsafe fn start_production(&mut self) -> Result<(), ProbeFailure> {
+        #[cfg(not(feature = "executor-processor-number-route"))]
         if self.diagnostic.executor
             .and_then(|executor| self.table.state(executor).ok())
             != Some(ExecutorState::Faulted)
@@ -338,6 +355,11 @@ impl NativeWorkerProbe {
                 endpoint,
                 reply,
                 expected_local: base,
+                production,
+                #[cfg(feature = "executor-processor-number-route")]
+                processor_route: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                #[cfg(feature = "executor-processor-number-route")]
+                processor_nonce: core::sync::atomic::AtomicU64::new(0),
             },
             b"entry-alloc",
         )?);
@@ -704,6 +726,10 @@ extern "C" fn worker_entry(args: *const WorkerEntryArgs) -> ! {
     let args = unsafe { &*args };
     if selected != args.expected_local || local() as *const ExecutorLocal != args.expected_local {
         unsafe { core::arch::asm!("ud2", options(noreturn)) }
+    }
+    #[cfg(feature = "executor-processor-number-route")]
+    if args.production {
+        processor_route::worker_loop(args)
     }
     unsafe {
         core::arch::asm!(

@@ -778,6 +778,35 @@ fn exhausted_live_job_sequence_refuses_before_loaning_a_call() {
 }
 
 #[test]
+fn refused_live_bind_unwinds_exact_pre_call_fault_binding() {
+    let (mut root, run, executor, _, claim, replies) = active_fault_binding();
+    let (hosted_owner, hosted_reply) = hosted_reply_owner();
+    let endpoint = worker_endpoint(&claim, 0x180, 1);
+    root.table.next_job_sequence = u64::MAX;
+    assert!(root.table.bind_live_job(
+        &run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply),
+    ).is_err());
+    let fault_binding = unsafe { ExecutorFaultBinding::from_native(
+        executor, &claim, replies.root, replies.supervisor,
+    ).unwrap() };
+    let foreign = FaultReplyOwners::new();
+    let wrong_binding = unsafe { ExecutorFaultBinding::from_native(
+        executor, &claim, foreign.root, replies.supervisor,
+    ).unwrap() };
+    let (error, run, _) = unsafe {
+        root.table.abort_fault_binding_before_native(run, wrong_binding)
+    }.unwrap_err();
+    assert_eq!(error, ExecutorError::FaultIdentityMismatch);
+    assert_eq!(root.state(executor), ExecutorState::Running);
+    let token = unsafe { root.table.abort_fault_binding_before_native(run, fault_binding) }
+        .expect("no live job or native Call entered");
+    root.token = Some(token);
+    assert_eq!(root.state(executor), ExecutorState::Idle);
+    assert_eq!(root.table.live_job(executor), Ok(None));
+    assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
+}
+
+#[test]
 fn pre_call_abort_requires_exact_job_reply_and_endpoint_and_keeps_hosted_reply_used() {
     let (mut root, run, executor, _, claim, _) = active_fault_binding();
     let (hosted_owner, hosted_reply) = hosted_reply_owner();

@@ -138,6 +138,9 @@ fn route_admission_requires_exact_binding_placement_and_job_nonce() {
         assert!(owner.may_retire());
     }
     let mut owner = read_owner();
+    let root_result = crate::thread_physical_placement::processor_query_result(
+        owner.current_core(placement()),
+    );
     let route = unsafe {
         ProcessorReadRoute::acquire(
             &mut owner,
@@ -150,6 +153,7 @@ fn route_admission_requires_exact_binding_placement_and_job_nonce() {
     }
     .unwrap();
     assert_eq!(route.result(), 2);
+    assert_eq!(route.result(), root_result);
     assert!(!owner.may_retire());
     route.retain_unresolved(&mut owner).unwrap();
     assert!(!owner.may_retire());
