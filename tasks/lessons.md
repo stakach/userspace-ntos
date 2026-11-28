@@ -997,14 +997,14 @@ diagnosis-free failure.
   separate mounted-executor measurement.
 
 ## Apply Replacement Repository Instructions Before Choosing A Workflow
-- When the user supplies replacement `AGENTS.md` instructions, check the current main
-  checkout before starting a branch or PR. The latest instructions in this project require
-  verified increments directly on `main` until the kernel is functional. Record plans and
-  review evidence on issues, run focused crate tests and a native build before a fast-forward
-  push, then inspect main CI. Do not continue an older PR workflow from a stale worktree.
-- For an existing draft whose code is already validated, transfer its commits to `main`,
-  compare the resulting Git tree with the tested source, and close the draft with an exact
-  main commit and evidence link. Preserve unrelated edits and avoid duplicate integration.
+- When the user supplies replacement `AGENTS.md` instructions, follow that version and align
+  the on-disk file before delegating. A stale checkout can inject old workflow text into a
+  child as if it were a fresh instruction; check history and communicate the authoritative
+  user-supplied version explicitly.
+- The current workflow records plans and progress on milestone issues, commits verified
+  increments on a feature branch, keeps their history in a pull request, runs crate CI and
+  native/desktop validation, then squash merges a ready PR. Merge `main` into a moving branch
+  normally; do not force push or rebase away review history. Preserve unrelated edits.
 
 ## Read The Pinned Guest Source Before Explaining A Boot Trace
 - A current LiberNT branch used a different `cmd.exe` implementation from the pinned released
