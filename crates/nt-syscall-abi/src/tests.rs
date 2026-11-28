@@ -30,6 +30,66 @@ fn native_request_keeps_exact_arguments_when_nested_ipc_reuses_receive_buffer() 
     assert!(NativeSyscallRequest::capture(0, [77, 0, 0, 0], |_| unreachable!()).is_none());
 }
 
+#[test]
+fn zero_arg_processor_ingress_never_turns_a_refusal_into_a_ulong_reply() {
+    // Production syscall ingress must decide this before its generic File-owner status replies;
+    // only ParkExactCall may enter the processor worker route.
+    let ssn = ssn_of("NtGetCurrentProcessorNumber").unwrap() as u64;
+    assert_eq!(ssn, NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64);
+    let exact = NativeSyscallRequest::capture(
+        native_syscall_message_info(0),
+        [ssn, 0x7000, 0, 0],
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(
+        zero_arg_processor_ingress(Some(&exact), ssn, false),
+        ZeroArgProcessorIngress::ParkExactCall,
+    );
+    assert_eq!(
+        zero_arg_processor_ingress(Some(&exact), ssn, true),
+        ZeroArgProcessorIngress::BlockedByPriorOwner,
+    );
+
+    // The native stub expects exactly the SSN and stack pointer. Neither a truncated
+    // envelope nor an extra word can be answered with an NTSTATUS-shaped processor index.
+    for info in [
+        (NT_NATIVE_SYSCALL_LABEL << 12) | 1,
+        native_syscall_message_info(1),
+    ] {
+        let malformed = NativeSyscallRequest::capture(info, [ssn, 0x7000, 0, 0],
+            |_| unreachable!()).unwrap();
+        assert_eq!(
+            zero_arg_processor_ingress(Some(&malformed), ssn, false),
+            ZeroArgProcessorIngress::RejectMalformed,
+        );
+    }
+    let wrong_service = NativeSyscallRequest::capture(
+        native_syscall_message_info(0), [ssn + 1, 0x7000, 0, 0], |_| unreachable!(),
+    ).unwrap();
+    for prior_owner_conflict in [false, true] {
+        assert_eq!(
+            zero_arg_processor_ingress(Some(&wrong_service), ssn, prior_owner_conflict),
+            ZeroArgProcessorIngress::NotTarget,
+        );
+    }
+    // A zero-word native envelope has no MR0, so this service-specific classifier cannot
+    // identify the target. The common native ingress validator must reject it separately.
+    let no_ssn = NativeSyscallRequest::capture(
+        NT_NATIVE_SYSCALL_LABEL << 12, [ssn, 0x7000, 0, 0], |_| unreachable!(),
+    ).unwrap();
+    assert_eq!(
+        zero_arg_processor_ingress(Some(&no_ssn), ssn, false),
+        ZeroArgProcessorIngress::NotTarget,
+    );
+    // No native envelope can also be a legitimate raw UnknownSyscall fault. It belongs to
+    // that route's own admission rules, rather than a processor-number-specific refusal.
+    assert_eq!(
+        zero_arg_processor_ingress(None, ssn, false),
+        ZeroArgProcessorIngress::NotTarget,
+    );
+}
+
 /// The exact count of `Nt*` services in the shared table: the current hosted ReactOS import set,
 /// ntdll-internal services (`NtSecureConnectPort`, `NtCallbackReturn`,
 /// `NtCreateProcessExWithHandleList`), and registry hive
@@ -414,6 +474,21 @@ fn native_alpc_ingress_precedes_dispatcher_table_lookup() {
     );
     assert_eq!(NativeIngressRoute::select(u64::from(ALPC_SSN_BASE + 3), false, false), None);
     assert_eq!(NativeIngressRoute::select(0x32, true, true), Some(NativeIngressRoute::Table));
+}
+
+#[test]
+fn processor_scalar_route_is_independent_of_status_service_registration() {
+    let ssn = NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64;
+    for native_call in [false, true] {
+        assert_eq!(NativeIngressRoute::select_with_processor_route(
+            ssn, native_call, false, true), Some(NativeIngressRoute::ProcessorNumber));
+        assert_eq!(NativeIngressRoute::select_with_processor_route(
+            ssn, native_call, true, true), Some(NativeIngressRoute::ProcessorNumber));
+        assert_eq!(NativeIngressRoute::select_with_processor_route(
+            ssn, native_call, false, false), None);
+    }
+    assert_eq!(NativeIngressRoute::select_with_processor_route(
+        ssn + 1, true, false, true), None);
 }
 
 #[test]

@@ -26821,7 +26821,10 @@ fn build_nt_table() -> NativeServiceTable {
                 NativeService::NtGetDevicePowerState,
                 SSN_NT_GET_DEVICE_POWER_STATE as u32,
             ),
-            (NativeService::NtGetCurrentProcessorNumber, 0x446),
+            // The routed ULONG service must never enter the status-returning dispatcher.
+            #[cfg(not(feature = "executor-processor-number-route"))]
+            (NativeService::NtGetCurrentProcessorNumber,
+                nt_syscall_abi::NT_GET_CURRENT_PROCESSOR_NUMBER_SSN),
             (NativeService::NtGetCurrentProcessorNumberEx, 0x447),
             (NativeService::NtCancelIoFileEx, 0x300),
             (NativeService::NtPowerInformation, 139),

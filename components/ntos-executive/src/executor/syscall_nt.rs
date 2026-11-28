@@ -66,6 +66,7 @@ pub(super) unsafe fn syscall_nt_route(
     argv[3] = get_recv_mr(8); // R9
     let n = match route {
         nt_syscall_abi::NativeIngressRoute::Alpc(service) => service.argument_count(),
+        nt_syscall_abi::NativeIngressRoute::ProcessorNumber => 0,
         nt_syscall_abi::NativeIngressRoute::Table => table_entry
             .expect("table route lost registered service").max_args as usize,
     }.min(argv.len());
@@ -247,10 +248,24 @@ pub(super) unsafe fn syscall_nt_route(
         Ok(false)
     };
     #[cfg(feature = "executor-processor-number-route")]
-    if stack_args_valid
-        && table_entry.is_some_and(|entry| entry.service
-            == nt_syscall::NativeService::NtGetCurrentProcessorNumber)
+    let processor_number_target = route == nt_syscall_abi::NativeIngressRoute::ProcessorNumber;
+    #[cfg(feature = "executor-processor-number-route")]
+    if processor_number_target && native_call_transport
+        && nt_syscall_abi::zero_arg_processor_ingress(
+            native_ingress_request.as_ref(),
+            nt_syscall_abi::NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64,
+            false,
+        ) != nt_syscall_abi::ZeroArgProcessorIngress::ParkExactCall
     {
+        // The service returns ULONG, so argument-capture errors cannot use the normal
+        // NTSTATUS reply arm. Contain this Call's Reply instead of reaching table dispatch.
+        return ControlFlow::Break(lp.reject_hosted_ingress());
+    }
+    #[cfg(feature = "executor-processor-number-route")]
+    if processor_number_target {
+        if !stack_args_valid {
+            return ControlFlow::Break(lp.reject_hosted_ingress());
+        }
         let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
         let outcome = if owner.is_null() {
             match unsafe { crate::executor::park_current_processor_number(event_runtime) } {

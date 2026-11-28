@@ -103,12 +103,24 @@ impl NativeAlpcService {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NativeIngressRoute {
     Alpc(NativeAlpcService),
+    /// A scalar service whose native reply is an ULONG, owned by its physical worker route.
+    ProcessorNumber,
     Table,
 }
 
 impl NativeIngressRoute {
     pub const fn select(ssn: u64, native_call_transport: bool,
         table_registered: bool) -> Option<Self> {
+        Self::select_with_processor_route(ssn, native_call_transport, table_registered, false)
+    }
+
+    /// Keep scalar routing independent of the status-returning native service table. With the
+    /// route enabled, this SSN is intentionally absent from that table.
+    pub const fn select_with_processor_route(ssn: u64, native_call_transport: bool,
+        table_registered: bool, processor_route_enabled: bool) -> Option<Self> {
+        if processor_route_enabled && ssn == NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64 {
+            return Some(Self::ProcessorNumber);
+        }
         if let Some(service) = NativeAlpcService::from_call(ssn, native_call_transport) {
             Some(Self::Alpc(service))
         } else if table_registered {
@@ -133,6 +145,10 @@ pub const NT_CREATE_PROCESS_EX_WITH_HANDLE_LIST_SSN: u32 = LIBERNT_BASE_SSN + 12
 /// Reserved native SSNs for the remaining pinned LiberNT ntdll syscall export names.
 /// These stay below the executive's 0x1000 win32k shadow-table routing boundary.
 pub const LIBERNT_FULL_EXPORT_SSN_BASE: u32 = 0x400;
+
+/// Zero-argument ULONG service. A refusal must be handled at ingress rather than replied as
+/// an NTSTATUS-shaped processor index.
+pub const NT_GET_CURRENT_PROCESSOR_NUMBER_SSN: u32 = LIBERNT_FULL_EXPORT_SSN_BASE + 70;
 
 /// Translate a released LiberNT raw `syscall` number into our registered native
 /// service number. The released `ntdll_vista.dll` threadpool calls its private
@@ -218,6 +234,33 @@ impl NativeSyscallRequest {
     pub fn argument(&self, index: usize) -> Option<u64> {
         index.checked_add(NT_NATIVE_SYSCALL_PREFIX_WORDS as usize)
             .and_then(|word| self.word(word))
+    }
+}
+
+/// The native-call ingress disposition for the zero-argument processor-number service.
+/// Only an exact request may enter its deferred physical worker route. A blocked or malformed
+/// request must retain or cancel its own Reply; neither is an NTSTATUS-shaped ULONG result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZeroArgProcessorIngress {
+    NotTarget,
+    ParkExactCall,
+    BlockedByPriorOwner,
+    RejectMalformed,
+}
+
+pub fn zero_arg_processor_ingress(
+    request: Option<&NativeSyscallRequest>,
+    target_ssn: u64,
+    prior_owner_conflict: bool,
+) -> ZeroArgProcessorIngress {
+    let Some(request) = request else { return ZeroArgProcessorIngress::NotTarget; };
+    if request.word(0) != Some(target_ssn) { return ZeroArgProcessorIngress::NotTarget; }
+    if request.length() != native_syscall_request_len(0) as usize {
+        ZeroArgProcessorIngress::RejectMalformed
+    } else if prior_owner_conflict {
+        ZeroArgProcessorIngress::BlockedByPriorOwner
+    } else {
+        ZeroArgProcessorIngress::ParkExactCall
     }
 }
 
@@ -689,7 +732,7 @@ pub const NT_SYSCALLS: &[NtSyscall] = &[
     n("NtFlushWriteBuffer", LIBERNT_FULL_EXPORT_SSN_BASE + 67),
     n("NtFreezeRegistry", LIBERNT_FULL_EXPORT_SSN_BASE + 68),
     n("NtFreezeTransactions", LIBERNT_FULL_EXPORT_SSN_BASE + 69),
-    n("NtGetCurrentProcessorNumber", LIBERNT_FULL_EXPORT_SSN_BASE + 70),
+    n("NtGetCurrentProcessorNumber", NT_GET_CURRENT_PROCESSOR_NUMBER_SSN),
     n("NtGetCurrentProcessorNumberEx", LIBERNT_FULL_EXPORT_SSN_BASE + 71),
     n("NtGetMUIRegistryInfo", LIBERNT_FULL_EXPORT_SSN_BASE + 72),
     n("NtGetNextProcess", LIBERNT_FULL_EXPORT_SSN_BASE + 73),
@@ -1235,7 +1278,7 @@ pub const ZW_ALIASES: &[ZwAlias] = &[
     z("ZwFlushWriteBuffer", "NtFlushWriteBuffer", LIBERNT_FULL_EXPORT_SSN_BASE + 67),
     z("ZwFreezeRegistry", "NtFreezeRegistry", LIBERNT_FULL_EXPORT_SSN_BASE + 68),
     z("ZwFreezeTransactions", "NtFreezeTransactions", LIBERNT_FULL_EXPORT_SSN_BASE + 69),
-    z("ZwGetCurrentProcessorNumber", "NtGetCurrentProcessorNumber", LIBERNT_FULL_EXPORT_SSN_BASE + 70),
+    z("ZwGetCurrentProcessorNumber", "NtGetCurrentProcessorNumber", NT_GET_CURRENT_PROCESSOR_NUMBER_SSN),
     z("ZwGetCurrentProcessorNumberEx", "NtGetCurrentProcessorNumberEx", LIBERNT_FULL_EXPORT_SSN_BASE + 71),
     z("ZwGetMUIRegistryInfo", "NtGetMUIRegistryInfo", LIBERNT_FULL_EXPORT_SSN_BASE + 72),
     z("ZwGetNextProcess", "NtGetNextProcess", LIBERNT_FULL_EXPORT_SSN_BASE + 73),

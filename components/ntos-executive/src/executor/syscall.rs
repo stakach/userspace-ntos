@@ -239,6 +239,13 @@ pub(super) unsafe fn syscall(
     // before admission and dispatch, after preserving the original fault/reply frame.
     let raw_external_ssn = lp.msg.m0;
     lp.msg.m0 = nt_syscall_abi::normalize_external_raw_ssn(lp.msg.m0, native_call_transport);
+    // Every native Call needs its two captured prefix words. In particular, a zero-word
+    // envelope cannot borrow a stale MR0 and enter a zero-argument ULONG service.
+    if native_call_transport && ev.native_ingress_request.as_ref().is_none_or(|request| {
+        request.word(0) != Some(raw_external_ssn) || request.word(1).is_none()
+    }) {
+        return ControlFlow::Break(lp.reject_hosted_ingress());
+    }
     // The admitted binding is the only caller identity; a missing or changed thread is
     // refused rather than dispatched as a placeholder TID.
     let caller = match revalidated_syscall_caller(&nt_handler, event_runtime, lp.msg.badge) {
@@ -253,7 +260,7 @@ pub(super) unsafe fn syscall(
     crate::registry_mutation_work::trace_next_hosted_syscall(
         event_runtime.binding(), raw_external_ssn, lp.msg.m0,
     );
-    if {
+    let prior_owner_conflict = {
         let waiters = &*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS);
         waiters.has_retry_delivery_for_thread(current_tid)
             || waiters.has_cancellation_for_thread(current_tid)
@@ -265,8 +272,27 @@ pub(super) unsafe fn syscall(
             || crate::section_metadata_work::has_thread(current_tid)
             || crate::process_image_snapshot_work::has_thread(current_tid)
             || crate::hosted_spawn_uncertainty::has_thread(current_tid)
-    }
+    };
+    #[cfg(feature = "executor-processor-number-route")]
+    let processor_ingress = nt_syscall_abi::zero_arg_processor_ingress(
+        ev.native_ingress_request.as_ref(),
+        nt_syscall_abi::NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64,
+        prior_owner_conflict,
+    );
+    #[cfg(feature = "executor-processor-number-route")]
+    let raw_processor_target = !native_call_transport
+        && lp.msg.m0 == nt_syscall_abi::NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64;
+    #[cfg(feature = "executor-processor-number-route")]
+    if matches!(processor_ingress,
+        nt_syscall_abi::ZeroArgProcessorIngress::BlockedByPriorOwner
+        | nt_syscall_abi::ZeroArgProcessorIngress::RejectMalformed)
+        || (raw_processor_target && prior_owner_conflict)
     {
+        // This ULONG service has no NTSTATUS result channel. Stop/cancel this distinct
+        // Call's exact Reply; never answer it with a generic File-owner status word.
+        return ControlFlow::Break(lp.reject_hosted_ingress());
+    }
+    if prior_owner_conflict {
         // An uncertain earlier retry is not a fresh File acquisition. Reject only this
         // new request; its distinct main Reply cannot retire the old grant or reply.
         let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
@@ -841,6 +867,11 @@ pub(super) unsafe fn syscall(
     )).begin_ingress(pi as u32, current_tid, lp.msg.badge, lp.msg.m0 as u32) {
         Ok(ingress) => ingress,
         Err(_) => {
+            #[cfg(feature = "executor-processor-number-route")]
+            if processor_ingress == nt_syscall_abi::ZeroArgProcessorIngress::ParkExactCall
+                || raw_processor_target {
+                return ControlFlow::Break(lp.reject_hosted_ingress());
+            }
             // A mismatched request cannot consume an existing thread's grant.
             let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
             assert!(reply_parked_syscall(reply_main, 0xC000_00A3),
@@ -868,8 +899,9 @@ pub(super) unsafe fn syscall(
         native_call_transport, resume_ip, sp, flags, lsa_logon_trace_seq,
         syscall_reply_context, current_tid, caller, table_entry,
     };
-    if let Some(route) = nt_syscall_abi::NativeIngressRoute::select(
-        lp.msg.m0, native_call_transport, table_entry.is_some()) {
+    if let Some(route) = nt_syscall_abi::NativeIngressRoute::select_with_processor_route(
+        lp.msg.m0, native_call_transport, table_entry.is_some(),
+        cfg!(feature = "executor-processor-number-route")) {
         loop_syscall_nt::syscall_nt_route(lp, ev, &call, &mut sc, route)?;
     } else if lp.msg.m0 >= win32k_subsystem::WIN32K_SERVICE_BASE
         && (hosted_non_native_top_level_badge(&nt_handler, lp.msg.badge)
