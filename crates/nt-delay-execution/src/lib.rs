@@ -101,18 +101,32 @@ pub struct WaitDiagnostic {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WaitActivation {
+    pub process: nt_types::ProcessIdentity,
+    pub thread_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Waiter {
     pub deadline: Deadline,
     pub sequence: u64,
     pub reply_cap: u64,
     pub thread_id: u64,
     pub badge: u64,
+    /// Required lifetime authority. The diagnostic below is optional timing only.
+    pub activation: WaitActivation,
     /// Copied timing only; queue ordering and wake admission never inspect it.
     pub observation: Option<WaitDiagnostic>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WaitPhase { Waiting, DueEntered, CancelEntered }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WaitSlot { waiter: Waiter, phase: WaitPhase }
+
 pub struct Queue {
-    slots: Vec<Option<Waiter>>,
+    slots: Vec<Option<WaitSlot>>,
     next_sequence: u64,
     allocation_failures: u64,
     store_failures: u64,
@@ -149,7 +163,7 @@ impl Queue {
         if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
             waiter.sequence = self.next_sequence;
             self.next_sequence = next_sequence;
-            *slot = Some(waiter);
+            *slot = Some(WaitSlot { waiter, phase: WaitPhase::Waiting });
             return Ok(());
         }
         if self.slots.len() == self.slots.capacity() && self.slots.try_reserve(1).is_err() {
@@ -159,7 +173,7 @@ impl Queue {
         }
         waiter.sequence = self.next_sequence;
         self.next_sequence = next_sequence;
-        self.slots.push(Some(waiter));
+        self.slots.push(Some(WaitSlot { waiter, phase: WaitPhase::Waiting }));
         Ok(())
     }
 
@@ -167,28 +181,66 @@ impl Queue {
         self.slots
             .iter()
             .flatten()
-            .filter_map(|waiter| waiter.deadline.monotonic_target(now))
+            .filter(|slot| slot.phase == WaitPhase::Waiting)
+            .filter_map(|slot| slot.waiter.deadline.monotonic_target(now))
             .min()
     }
 
-    pub fn pop_due(&mut self, now: TimeSnapshot) -> Option<Waiter> {
-        let index = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, waiter)| waiter.map(|waiter| (index, waiter)))
+    /// Claim the oldest due waiter's Reply without releasing the queue owner. A failed or
+    /// uncertain native Reply keeps this phase and cannot rearm or resend it.
+    pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<Waiter> {
+        let index = self.slots.iter().enumerate()
+            .filter_map(|(index, slot)| slot.filter(|slot| slot.phase == WaitPhase::Waiting)
+                .map(|slot| (index, slot.waiter)))
             .filter(|(_, waiter)| waiter.deadline.is_due(now))
             .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
             .map(|(index, _)| index)?;
-        self.slots[index].take()
+        let slot = self.slots[index].as_mut()?;
+        slot.phase = WaitPhase::DueEntered;
+        Some(slot.waiter)
     }
 
-    pub fn pop_thread(&mut self, thread_id: u64) -> Option<Waiter> {
-        let index = self.slots.iter().position(|slot| {
-            slot.map(|waiter| waiter.thread_id == thread_id)
-                .unwrap_or(false)
-        })?;
-        self.slots[index].take()
+    /// Select only the lifetime currently being torn down, even if its TID was recycled.
+    pub fn oldest_thread_exact(&self, thread_id: u64, activation: WaitActivation) -> Option<Waiter> {
+        self.slots.iter().flatten()
+            .filter(|slot| slot.waiter.thread_id == thread_id
+                && slot.waiter.activation == activation
+                && slot.phase != WaitPhase::CancelEntered)
+            .min_by_key(|slot| slot.waiter.sequence)
+            .map(|slot| slot.waiter)
+    }
+
+    /// A native Stop may cancel a due Reply that was already entered. Its exact owner stays
+    /// retained until cancellation is positively acknowledged.
+    pub fn begin_cancel_exact(&mut self, waiter: Waiter) -> bool {
+        let Some(slot) = self.slots.iter_mut().flatten()
+            .find(|slot| slot.waiter == waiter) else { return false; };
+        if slot.phase == WaitPhase::CancelEntered { return false; }
+        slot.phase = WaitPhase::CancelEntered;
+        true
+    }
+
+    /// Only a positive result for the same entered activation permits Reply and slot reuse.
+    pub fn finish_exact(&mut self, waiter: Waiter, completed: bool) -> Option<Waiter> {
+        if !completed { return None; }
+        let slot = self.slots.iter_mut().find(|slot| slot.as_ref()
+            .is_some_and(|slot| slot.waiter == waiter
+                && slot.phase != WaitPhase::Waiting))?;
+        slot.take().map(|slot| slot.waiter)
+    }
+
+    pub fn has_thread_exact(&self, waiter: Waiter) -> bool {
+        self.slots.iter().flatten().any(|slot| slot.waiter == waiter)
+    }
+
+    /// Read-only teardown preflight: a thread with no delay owner needs no activation lookup.
+    pub fn has_thread_id(&self, thread_id: u64) -> bool {
+        self.slots.iter().flatten().any(|slot| slot.waiter.thread_id == thread_id)
+    }
+
+    pub fn has_thread_activation(&self, thread_id: u64, activation: WaitActivation) -> bool {
+        self.slots.iter().flatten().any(|slot| slot.waiter.thread_id == thread_id
+            && slot.waiter.activation == activation)
     }
 
     pub fn len(&self) -> usize {
@@ -219,7 +271,7 @@ impl Queue {
         self.slots
             .iter()
             .flatten()
-            .any(|waiter| waiter.badge != badge)
+            .any(|slot| slot.waiter.badge != badge)
     }
 }
 
@@ -229,9 +281,32 @@ impl Default for Queue {
     }
 }
 
+// Existing ordering and capacity tests use positively acknowledged transitions. These helpers
+// keep that fixture concise while production must enter and finish an exact effect separately.
+#[cfg(test)]
+impl Queue {
+    fn pop_due(&mut self, now: TimeSnapshot) -> Option<Waiter> {
+        let waiter = self.begin_due(now)?;
+        self.finish_exact(waiter, true)
+    }
+
+    fn pop_thread(&mut self, thread_id: u64) -> Option<Waiter> {
+        let waiter = self.slots.iter().flatten()
+            .filter(|slot| slot.phase == WaitPhase::Waiting
+                && slot.waiter.thread_id == thread_id)
+            .min_by_key(|slot| slot.waiter.sequence)?.waiter;
+        self.begin_cancel_exact(waiter).then_some(())?;
+        self.finish_exact(waiter, true)
+    }
+}
+
 #[cfg(test)]
 #[path = "queue_reservation_tests.rs"]
 mod queue_reservation_tests;
+
+#[cfg(test)]
+#[path = "queue_owner_red_tests.rs"]
+mod queue_owner_red_tests;
 
 #[cfg(test)]
 mod tests {
@@ -252,6 +327,9 @@ mod tests {
             reply_cap: thread_id + 100,
             thread_id,
             badge: thread_id + 10,
+            activation: WaitActivation { process: nt_types::ProcessIdentity { pid: 4,
+                generation: nt_types::ProcessGeneration::Hosted(1) },
+                thread_generation: thread_id },
             observation: None,
         }
     }

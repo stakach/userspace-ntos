@@ -17823,6 +17823,20 @@ fn trace_subsystem_delay_observation(
     print_str(b"\n");
 }
 
+fn delay_wait_activation(
+    handler: &ExecNtHandler, pi: usize, thread_id: u64,
+) -> Option<nt_delay_execution::WaitActivation> {
+    let process = handler.capture_thread_process_identity(pi, thread_id)?;
+    let lifetime = handler.pm.thread_lifetime(u32::try_from(thread_id).ok()?)?;
+    if lifetime.process_id() != process.pid || lifetime.generation() == 0 {
+        return None;
+    }
+    Some(nt_delay_execution::WaitActivation {
+        process,
+        thread_generation: lifetime.generation(),
+    })
+}
+
 unsafe fn delay_park(
     handler: &mut ExecNtHandler,
     queue: &mut nt_delay_execution::Queue,
@@ -17834,6 +17848,12 @@ unsafe fn delay_park(
     if reply_cap == 0 || !delay_timer_init() {
         return false;
     }
+    let Some(pi) = handler.hosted_thread_pi_for_badge(badge)
+        .filter(|_| handler.hosted_thread_tid_for_badge(badge) == Some(thread_id))
+    else { return false; };
+    let Some(activation) = delay_wait_activation(handler, pi, thread_id) else {
+        return false;
+    };
     let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
         return false;
     };
@@ -17843,20 +17863,18 @@ unsafe fn delay_park(
         reply_cap,
         thread_id,
         badge,
-        observation: handler.hosted_thread_pi_for_badge(badge)
-            .filter(|pi| handler.hosted_thread_tid_for_badge(badge) == Some(thread_id)
-                && handler.hosted_process_observation_role(*pi)
-                    == Some(nt_exe_image::HostedProcessRole::Win32Subsystem))
-            .and_then(|pi| {
-                let process_id = handler.pm_pid_for_pi(pi)?;
-                let process_generation = handler.hosted_process_generation(pi)?;
-                let thread = handler.pm.thread_lifetime(u32::try_from(thread_id).ok()?)?;
-                (thread.process_id() == process_id).then_some(nt_delay_execution::WaitDiagnostic {
-                    process_id: u64::from(process_id), process_generation,
-                    thread_generation: thread.generation(), process_index: pi,
+        activation,
+        observation: (handler.hosted_process_observation_role(pi)
+            == Some(nt_exe_image::HostedProcessRole::Win32Subsystem)).then_some(
+                nt_delay_execution::WaitDiagnostic {
+                    process_id: u64::from(activation.process.pid),
+                    process_generation: match activation.process.generation {
+                        nt_types::ProcessGeneration::Hosted(generation)
+                        | nt_types::ProcessGeneration::Temporary(generation) => generation,
+                    },
+                    thread_generation: activation.thread_generation, process_index: pi,
                     parked_at_100ns: monotonic_time_100ns(),
-                })
-            }),
+                }),
     };
     if queue.insert(waiter).is_err() {
         return false;
@@ -17878,24 +17896,26 @@ unsafe fn delay_wake_due(
     now: nt_time::TimeSnapshot,
 ) -> u64 {
     let mut woken = 0;
-    while let Some(waiter) = queue.pop_due(now) {
+    while let Some(waiter) = queue.begin_due(now) {
         let other_started = disk_census_ticks();
-        DELAY_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
         DELAY_WAKE_LAST_BADGE.store(waiter.badge, Ordering::Relaxed);
         let reply_started = disk_census_ticks();
         let replied = reply_parked_syscall(waiter.reply_cap, 0);
         trace_subsystem_delay_observation(waiter, now.monotonic_100ns, 1, replied);
         let reply_done = disk_census_ticks();
         DELAY_WAKE_REPLY_TICKS.fetch_add(reply_done.wrapping_sub(reply_started), Ordering::Relaxed);
-        release_reply_pool_cap(waiter.reply_cap);
-        thread_wait_state_clear_badge_ready(handler, waiter.badge);
+        if queue.finish_exact(waiter, replied).is_some() {
+            release_reply_pool_cap(waiter.reply_cap);
+            thread_wait_state_clear_badge_ready(handler, waiter.badge);
+            DELAY_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
+            woken += 1;
+        }
         DELAY_WAKE_OTHER_TICKS.fetch_add(
             disk_census_ticks()
                 .wrapping_sub(other_started)
                 .wrapping_sub(reply_done.wrapping_sub(reply_started)),
             Ordering::Relaxed,
         );
-        woken += 1;
     }
     woken
 }
@@ -18422,12 +18442,17 @@ unsafe fn delay_cancel_thread(
     queue: &mut nt_delay_execution::Queue,
     handler: &ExecNtHandler,
     thread_id: u64,
-) {
-    while let Some(waiter) = queue.pop_thread(thread_id) {
+) -> bool {
+    if !queue.has_thread_id(thread_id) { return true; }
+    let Some(activation) = handler.hosted_thread_pi_for_tid(thread_id)
+        .and_then(|pi| delay_wait_activation(handler, pi, thread_id))
+    else { return false; };
+    while let Some(waiter) = queue.oldest_thread_exact(thread_id, activation) {
+        if !queue.begin_cancel_exact(waiter) { return false; }
         let cap = waiter.reply_cap;
         let cancelled = cancel_parked_reply_transport(cap);
         trace_subsystem_delay_observation(waiter, monotonic_time_100ns(), 2, cancelled);
-        if cancelled {
+        if queue.finish_exact(waiter, cancelled).is_some() {
             release_reply_pool_cap(cap);
         }
         print_str(b"[delay] CANCEL tid=");
@@ -18437,8 +18462,10 @@ unsafe fn delay_cancel_thread(
         print_str(b" cancelled=");
         print_u64(cancelled as u64);
         print_str(b"\n");
+        if !cancelled { return false; }
     }
     delay_timer_rearm(queue, handler);
+    !queue.has_thread_activation(thread_id, activation)
 }
 
 unsafe fn io_completion_cancel_thread(handler: &mut ExecNtHandler, thread_id: u64) -> bool {
@@ -19480,7 +19507,7 @@ unsafe fn terminate_hosted_thread_mechanism(
     if handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId) {
         return false;
     }
-    delay_cancel_thread(delay_queue, handler, tid);
+    if !delay_cancel_thread(delay_queue, handler, tid) { return false; }
     if !thread_alert::cancel_thread(handler, tid) { return false; }
     if !io_completion_cancel_thread(handler, tid) { return false; }
     let _ = handler.user_timer_cancel_thread(tid);
@@ -34680,8 +34707,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             == Deadline::Relative {
                 monotonic_100ns: 1500,
             };
-        // Park/wake: a waiter is NOT due before its deadline (parked) and pops exactly at/after it
-        // (woken), leaving the queue empty.
+        // Park/wake: a waiter is NOT due before its deadline; positive completion retires it.
         let mut q = Queue::new();
         let w = Waiter {
             deadline: Deadline::Relative {
@@ -34691,12 +34717,20 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             reply_cap: 1,
             thread_id: 7,
             badge: 3,
+            activation: nt_delay_execution::WaitActivation {
+                process: nt_types::ProcessIdentity {
+                    pid: 4, generation: nt_types::ProcessGeneration::Hosted(1),
+                },
+                thread_generation: 1,
+            },
             observation: None,
         };
         let inserted = q.insert(w).is_ok();
         let parked =
-            q.next_deadline(at(1000, 2000)) == Some(1500) && q.pop_due(at(1499, 2499)).is_none();
-        let woken = q.pop_due(at(1500, 2500)).map(|x| x.thread_id) == Some(7) && q.len() == 0;
+            q.next_deadline(at(1000, 2000)) == Some(1500) && q.begin_due(at(1499, 2499)).is_none();
+        let woken = q.begin_due(at(1500, 2500))
+            .and_then(|waiter| q.finish_exact(waiter, true))
+            .map(|waiter| waiter.thread_id) == Some(7) && q.len() == 0;
         immediate && future && inserted && parked && woken
     };
     check(
@@ -34719,6 +34753,12 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             reply_cap: 1,
             thread_id,
             badge,
+            activation: nt_delay_execution::WaitActivation {
+                process: nt_types::ProcessIdentity {
+                    pid: 4, generation: nt_types::ProcessGeneration::Hosted(1),
+                },
+                thread_generation: thread_id,
+            },
             observation: None,
         };
         // Multiplex property: waiters from DIFFERENT badges park concurrently, so while one badge
@@ -34728,9 +34768,13 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         let ins1 = q.insert(mk(2000, 1, 3)).is_ok();
         let ins2 = q.insert(mk(1000, 2, 5)).is_ok();
         let cross = q.has_badge_other_than(3) && q.has_badge_other_than(5);
-        let first = q.pop_due(at(1000)).map(|w| (w.thread_id, w.badge)) == Some((2, 5));
-        let second_not_yet = q.pop_due(at(1500)).is_none();
-        let second = q.pop_due(at(2000)).map(|w| (w.thread_id, w.badge)) == Some((1, 3));
+        let first = q.begin_due(at(1000))
+            .and_then(|waiter| q.finish_exact(waiter, true))
+            .map(|waiter| (waiter.thread_id, waiter.badge)) == Some((2, 5));
+        let second_not_yet = q.begin_due(at(1500)).is_none();
+        let second = q.begin_due(at(2000))
+            .and_then(|waiter| q.finish_exact(waiter, true))
+            .map(|waiter| (waiter.thread_id, waiter.badge)) == Some((1, 3));
         ins1 && ins2 && cross && first && second_not_yet && second
     };
     check(

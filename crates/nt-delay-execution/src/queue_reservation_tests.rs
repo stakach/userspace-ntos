@@ -15,6 +15,9 @@ fn waiter(deadline: Deadline, thread_id: u64) -> Waiter {
         reply_cap: thread_id + 100,
         thread_id,
         badge: thread_id + 200,
+        activation: WaitActivation { process: nt_types::ProcessIdentity { pid: 4,
+            generation: nt_types::ProcessGeneration::Hosted(1) },
+            thread_generation: thread_id },
         observation: None,
     }
 }
