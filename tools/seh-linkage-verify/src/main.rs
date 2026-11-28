@@ -598,7 +598,11 @@ fn verify_probe_for_write_entry(
             image_base,
             function,
         }) if image_base == mapped.load_base && function.begin == export.rva => function,
-        other => return Err(format!("SehProbeForWrite lacks exact runtime function: {other:?}")),
+        other => {
+            return Err(format!(
+                "SehProbeForWrite lacks exact runtime function: {other:?}"
+            ))
+        }
     };
     let header_bytes: [u8; 4] = mapped
         .bytes
@@ -625,11 +629,17 @@ fn verify_probe_for_write_entry(
         || header.frame_offset != 0
         || function_len != 251
         || digest.as_slice() != PROBE_FOR_WRITE_CODE_SHA256
-        || mapped.bytes.get(export.rva as usize..export.rva as usize + 4)
+        || mapped
+            .bytes
+            .get(export.rva as usize..export.rva as usize + 4)
             != Some(PROBE_FOR_WRITE_PROLOGUE.as_slice())
-        || mapped.bytes.get(function.unwind_info as usize + 4..function.unwind_info as usize + 6)
+        || mapped
+            .bytes
+            .get(function.unwind_info as usize + 4..function.unwind_info as usize + 6)
             != Some(PROBE_FOR_WRITE_UNWIND_CODES.as_slice())
-        || mapped.bytes.get(function.end as usize - 2..function.end as usize)
+        || mapped
+            .bytes
+            .get(function.end as usize - 2..function.end as usize)
             != Some(&[0x0f, 0x0b][..])
         || !pe.sections().iter().any(|section| {
             section.name_str() == ".text"
@@ -933,10 +943,16 @@ fn verify(path: &str) -> Result<(), String> {
     let exports = pe
         .exports()
         .map_err(|error| format!("exports: {error:?}"))?;
-    if !exports.iter().any(|export| export.name == "SehProbeForWrite") {
+    if !exports
+        .iter()
+        .any(|export| export.name == "SehProbeForWrite")
+    {
         return Err("missing SehProbeForWrite export in source-built PE".into());
     }
-    if !exports.iter().any(|export| export.name == "SehProbePaintMarker") {
+    if !exports
+        .iter()
+        .any(|export| export.name == "SehProbePaintMarker")
+    {
         return Err("missing SehProbePaintMarker slot in source-built PE".into());
     }
     if !exact_exports(&exports) {
