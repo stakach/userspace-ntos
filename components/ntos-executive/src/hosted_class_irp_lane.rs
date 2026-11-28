@@ -359,6 +359,10 @@ unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus
     if !inst.ready || inst.faulted { return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED); }
     let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     let _durable = crate::allocator::enter_durable();
+    // Reserve both native rows before publishing a Preparing lane. A proven allocation
+    // refusal has no physical worker to quarantine and must not fence this domain forever.
+    hosted_driver_thread_runtimes_mut().try_reserve(1)
+        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
     let index = {
         let rows = &mut *core::ptr::addr_of_mut!(LANES);
         rows.try_reserve(1).map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
@@ -444,8 +448,6 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         let row = &(&*core::ptr::addr_of!(LANES))[index];
         (row.instance, row.domain, row.ordinal)
     };
-    hosted_driver_thread_runtimes_mut().try_reserve(1)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES as u32)?;
     let slot = allocate_hosted_driver_component_slot(instance_index)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
     let shared = hosted_worker_component_base_for_slot(slot)

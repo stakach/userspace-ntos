@@ -20,3 +20,20 @@ fn class_start_can_dispatch_nested_interface_create() {
     let execute = &lane[lane.find("unsafe fn execute(").expect("missing class lane executor")..];
     assert!(execute.contains("run_irp_with_bank"));
 }
+
+/// A reservation failure before any worker effect must not publish an Uncertain lane. Such a
+/// row fences new construction even though it owns no TCB, Reply, route, or request bank.
+#[test]
+fn worker_runtime_capacity_is_reserved_before_lane_publication() {
+    let lane = include_str!("../../../components/ntos-executive/src/hosted_class_irp_lane.rs");
+    let construct_new = lane.split("unsafe fn construct_new(").nth(1).unwrap()
+        .split("/// The startup's state after one slice").next().unwrap();
+    let reserve = construct_new.find("hosted_driver_thread_runtimes_mut().try_reserve(1)")
+        .expect("worker runtime storage must be reserved before native construction");
+    let publish = construct_new.find("rows.push(Lane")
+        .expect("the preparing lane must be published after preflight");
+    assert!(reserve < publish, "pre-effect OOM must not leave a fenced lane row");
+    let construct = lane.split("unsafe fn construct(index:").nth(1).unwrap();
+    assert!(!construct.contains("hosted_driver_thread_runtimes_mut().try_reserve(1)"),
+        "a second fallible reservation after lane publication can still leave a false fence");
+}
