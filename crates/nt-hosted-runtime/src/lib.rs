@@ -56,6 +56,8 @@ pub use ordinary_irp_lane::{
     InFlightReply, OrdinaryIrpLane, QueuedIrp,
     select_control_lane, worker_claim_after_return, worker_lane_dispatches_major,
     ClaimAfterReturn, ControlLane, WorkerIrpClaim,
+    select_worker_lane, WorkerDomain, WorkerLaneDecision, WorkerLanePhase, WorkerLaneRequest,
+    WorkerLaneSnapshot,
 };
 mod driver_load_slice;
 pub use driver_load_slice::{driver_load_step, DriverLoadSliceEnd, DriverLoadStep};

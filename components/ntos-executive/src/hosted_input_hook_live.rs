@@ -623,7 +623,7 @@ unsafe fn advance_class_source(work: &mut ClassSource) {
             hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())
         else { return; };
         if instance_domain_identity(port_instance) != Some(work.port_device.domain())
-            || hosted_class_irp_lane::prepare(port_index).is_err()
+            || hosted_class_irp_lane::prepare_available(port_index).is_err()
             || hosted_class_irp_lane::select_new(port_index).is_none()
             || active_port().try_reserve(1).is_err()
         { return; }
@@ -864,7 +864,7 @@ unsafe fn advance_port_source(work: &mut PortSource) {
         { return; }
         let Ok(port_device) = hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
         else { return; };
-        if hosted_class_irp_lane::prepare(class_index).is_err() { return; }
+        if hosted_class_irp_lane::prepare_available(class_index).is_err() { return; }
         // Bootstrap settles the worker's READY protocol, but admission still needs its held
         // Call, replacement Reply capacity, and idle lane. Keep the source unentered until ready.
         if hosted_class_irp_lane::select_new(class_index).is_none() { return; }

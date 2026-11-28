@@ -121,6 +121,87 @@ impl WorkerIrpClaim {
     }
 }
 
+/// The physical hosted domain that owns a dispatch worker. A reused instance index is not
+/// sufficient authority to admit an IRP into a worker left by an earlier domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkerDomain {
+    pub id: u64,
+    pub cookie: u64,
+    pub pml4: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerLanePhase {
+    Preparing,
+    Ready,
+    Entered,
+    Uncertain,
+    Retiring,
+}
+
+/// Value-only admission observation; the executive retains the actual TCB, Reply, route, bank,
+/// and IRP claim. The ordinal names the exact worker within its physical domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkerLaneSnapshot {
+    pub domain: WorkerDomain,
+    pub ordinal: u64,
+    pub phase: WorkerLanePhase,
+    pub route_ready: bool,
+    pub claim: WorkerIrpClaim,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerLaneRequest {
+    NewIrp,
+    Control(u64),
+    ForeignControl,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerLaneDecision {
+    Existing(u64),
+    Construct,
+    Busy,
+}
+
+/// Decide whether an ordinary dispatch has a physically admissible worker, retaining exact
+/// control affinity. Construction is only a decision: the executive must own the new worker's
+/// physical identity and startup before dispatching an IRP.
+pub fn select_worker_lane(
+    domain: WorkerDomain,
+    lanes: impl IntoIterator<Item = WorkerLaneSnapshot>,
+    request: WorkerLaneRequest,
+) -> WorkerLaneDecision {
+    match request {
+        WorkerLaneRequest::Control(irp) => {
+            // A bank-resident control may only run on its claimant. Multiple claims for the
+            // same IRP are inconsistent authority, even if one worker appears available.
+            let mut owners = lanes.into_iter().filter(|lane| lane.domain == domain
+                && lane.claim.owns(irp));
+            let Some(owner) = owners.next() else { return WorkerLaneDecision::Busy; };
+            if owners.next().is_some() || owner.phase != WorkerLanePhase::Ready
+                || !owner.route_ready {
+                WorkerLaneDecision::Busy
+            } else {
+                WorkerLaneDecision::Existing(owner.ordinal)
+            }
+        }
+        WorkerLaneRequest::NewIrp | WorkerLaneRequest::ForeignControl => {
+            let mut fenced = false;
+            for lane in lanes.into_iter().filter(|lane| lane.domain == domain) {
+                if lane.phase == WorkerLanePhase::Ready && lane.route_ready
+                    && lane.claim.admits_new() {
+                    return WorkerLaneDecision::Existing(lane.ordinal);
+                }
+                fenced |= matches!(lane.phase, WorkerLanePhase::Preparing
+                    | WorkerLanePhase::Uncertain | WorkerLanePhase::Retiring);
+            }
+            if fenced { WorkerLaneDecision::Busy }
+            else { WorkerLaneDecision::Construct }
+        }
+    }
+}
+
 /// An ordinary IRP that no lane admitted, waiting in its owner (#427).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueuedIrp {

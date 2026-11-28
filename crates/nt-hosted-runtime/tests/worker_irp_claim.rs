@@ -7,7 +7,63 @@
 //! STATUS_DEVICE_BUSY. The claim exists so that an IRP's own later controls (copy, ACK) reach
 //! the lane whose bank holds it. It must end when the IRP's File owner retires.
 
-use nt_hosted_runtime::WorkerIrpClaim;
+use nt_hosted_runtime::{
+    select_worker_lane, WorkerDomain, WorkerIrpClaim, WorkerLaneDecision, WorkerLanePhase,
+    WorkerLaneRequest, WorkerLaneSnapshot,
+};
+
+const DOMAIN: WorkerDomain = WorkerDomain { id: 6, cookie: 24, pml4: 0x1000 };
+
+fn worker(ordinal: u64, domain: WorkerDomain, phase: WorkerLanePhase,
+    claim: WorkerIrpClaim) -> WorkerLaneSnapshot {
+    WorkerLaneSnapshot { domain, ordinal, phase,
+        route_ready: phase == WorkerLanePhase::Ready, claim }
+}
+
+/// Boot 46178326822: two 0x5000d4 client requests were pending while the primary and sole
+/// worker were occupied, and two conhost 0x500170 responders queued. The trace did not yet
+/// identify the worker's exact IRP; this models the observed two occupied physical lanes.
+/// A third worker must be available to admit an independent responder.
+#[test]
+fn two_parked_clients_can_admit_their_server_on_another_worker() {
+    let mut ping = WorkerIrpClaim::idle();
+    assert!(ping.enter(0xb));
+    let occupied = [worker(1, DOMAIN, WorkerLanePhase::Entered, ping)];
+    assert_eq!(select_worker_lane(DOMAIN, occupied, WorkerLaneRequest::NewIrp),
+        WorkerLaneDecision::Construct);
+
+    let responder = worker(2, DOMAIN, WorkerLanePhase::Ready, WorkerIrpClaim::idle());
+    assert_eq!(select_worker_lane(DOMAIN, [occupied[0], responder], WorkerLaneRequest::NewIrp),
+        WorkerLaneDecision::Existing(2));
+}
+
+#[test]
+fn bank_resident_controls_stay_with_the_exact_worker() {
+    let mut bank_owner = WorkerIrpClaim::idle();
+    assert!(bank_owner.enter(0xb));
+    let owner = worker(1, DOMAIN, WorkerLanePhase::Ready, bank_owner);
+    let idle = worker(2, DOMAIN, WorkerLanePhase::Ready, WorkerIrpClaim::idle());
+    assert_eq!(select_worker_lane(DOMAIN, [owner, idle], WorkerLaneRequest::Control(0xb)),
+        WorkerLaneDecision::Existing(1));
+    assert_eq!(select_worker_lane(DOMAIN, [owner, idle], WorkerLaneRequest::Control(0xc)),
+        WorkerLaneDecision::Busy);
+    assert_eq!(select_worker_lane(DOMAIN, [owner, idle], WorkerLaneRequest::ForeignControl),
+        WorkerLaneDecision::Existing(2));
+}
+
+#[test]
+fn stale_and_uncertain_workers_are_never_admitted() {
+    let stale = worker(1, WorkerDomain { cookie: DOMAIN.cookie + 1, ..DOMAIN },
+        WorkerLanePhase::Ready, WorkerIrpClaim::idle());
+    let uncertain = worker(2, DOMAIN, WorkerLanePhase::Uncertain, WorkerIrpClaim::idle());
+    let ready = worker(3, DOMAIN, WorkerLanePhase::Ready, WorkerIrpClaim::idle());
+    assert_eq!(select_worker_lane(DOMAIN, [stale, uncertain, ready], WorkerLaneRequest::NewIrp),
+        WorkerLaneDecision::Existing(3));
+    assert_eq!(select_worker_lane(DOMAIN, [stale, uncertain], WorkerLaneRequest::NewIrp),
+        WorkerLaneDecision::Busy);
+    assert_eq!(select_worker_lane(DOMAIN, [stale], WorkerLaneRequest::Control(0xb)),
+        WorkerLaneDecision::Busy);
+}
 
 #[test]
 fn a_synchronously_returned_irp_frees_the_worker_when_its_owner_retires() {

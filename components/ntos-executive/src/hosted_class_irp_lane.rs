@@ -108,11 +108,16 @@ struct Lane {
     pml4: u64,
     ordinal: u64,
     handle: u64,
+    tcb: u64,
+    reply_cap: u64,
     route: Option<PeerRoute>,
     component_shared: u64,
     executive_shared: u64,
     phase: Phase,
     current_irp: nt_hosted_runtime::WorkerIrpClaim,
+    /// The IRP whose physical dispatch is entered now. This is also set for controls that do
+    /// not claim the worker bank; `current_irp` separately owns bank-resident affinity.
+    active_irp: Option<u64>,
     startup_dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
     delete_ticket: Option<DynamicDeleteTicket>,
     delete_restore: Option<PendingDeleteRestore>,
@@ -132,6 +137,9 @@ pub(super) struct Selection {
     pub cnode: u64,
     pub request: u64,
     pub label: u64,
+    ordinal: u64,
+    domain: HostedDomainIdentity,
+    pml4: u64,
     purpose: SelectionPurpose,
 }
 
@@ -154,6 +162,111 @@ unsafe fn index_for(instance_index: usize) -> Option<usize> {
         row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
             && row.phase != Phase::Retired
     })
+}
+
+/// Resolve a retained selection by physical worker identity. `LANES` may reallocate while a
+/// dispatch is suspended, so a Vec index cannot identify the worker when its pump returns.
+unsafe fn index_for_selection(instance_index: usize, selection: &Selection) -> Option<usize> {
+    let inst = instance(instance_index)?;
+    if instance_domain_identity(inst) != Some(selection.domain) || inst.pml4 != selection.pml4 {
+        return None;
+    }
+    let index = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
+        row.instance == instance_index && row.domain == selection.domain
+            && row.pml4 == selection.pml4 && row.ordinal == selection.ordinal
+            && row.route == Some(selection.route) && row.executive_shared == selection.shared
+            && row.phase != Phase::Retired
+    })?;
+    let physical = worker(instance_index, selection.ordinal)?;
+    (physical.tcb == selection.tcb && physical.cnode == selection.cnode
+        && physical.ingress_route == Some(selection.route)).then_some(index)
+}
+
+unsafe fn index_for_irp(instance_index: usize, irp: u64) -> Option<usize> {
+    let inst = instance(instance_index)?;
+    let domain = instance_domain_identity(inst)?;
+    let mut claims = (&*core::ptr::addr_of!(LANES)).iter().enumerate().filter(|(_, row)| {
+        row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase != Phase::Retired && row.current_irp.owns(irp)
+    });
+    let (index, _) = claims.next()?;
+    claims.next().is_none().then_some(index)
+}
+
+unsafe fn any_irp_claim(instance_index: usize, irp: u64) -> bool {
+    let Some(inst) = instance(instance_index) else { return false; };
+    let Some(domain) = instance_domain_identity(inst) else { return false; };
+    (&*core::ptr::addr_of!(LANES)).iter().any(|row| {
+        row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase != Phase::Retired && row.current_irp.owns(irp)
+    })
+}
+
+fn worker_domain(row: &Lane) -> nt_hosted_runtime::WorkerDomain {
+    nt_hosted_runtime::WorkerDomain {
+        id: row.domain.domain_id.raw(), cookie: row.domain.cookie, pml4: row.pml4,
+    }
+}
+
+fn worker_phase(phase: Phase) -> nt_hosted_runtime::WorkerLanePhase {
+    use nt_hosted_runtime::WorkerLanePhase;
+    match phase {
+        Phase::Preparing => WorkerLanePhase::Preparing,
+        Phase::Ready => WorkerLanePhase::Ready,
+        Phase::Uncertain | Phase::NestedRestore | Phase::SchedulerYield =>
+            WorkerLanePhase::Uncertain,
+        Phase::Retiring | Phase::Retired => WorkerLanePhase::Retiring,
+        // These rows hold a physical dispatch or a retained callback ticket. They are not
+        // reusable, but an independent worker may safely be constructed for another IRP.
+        Phase::DeletePrepared | Phase::Entered | Phase::DeleteCompleted =>
+            WorkerLanePhase::Entered,
+    }
+}
+
+unsafe fn worker_decision(instance_index: usize,
+    request: nt_hosted_runtime::WorkerLaneRequest,
+) -> nt_hosted_runtime::WorkerLaneDecision {
+    use nt_hosted_runtime::{select_worker_lane, WorkerDomain, WorkerLanePhase,
+        WorkerLaneSnapshot};
+    let Some(inst) = instance(instance_index) else {
+        return nt_hosted_runtime::WorkerLaneDecision::Busy;
+    };
+    let Some(domain) = instance_domain_identity(inst) else {
+        return nt_hosted_runtime::WorkerLaneDecision::Busy;
+    };
+    let target = WorkerDomain { id: domain.domain_id.raw(), cookie: domain.cookie, pml4: inst.pml4 };
+    select_worker_lane(target, (&*core::ptr::addr_of!(LANES)).iter()
+        .filter(|row| row.instance == instance_index && row.phase != Phase::Retired)
+        .map(|row| {
+            let mut phase = worker_phase(row.phase);
+            let route_ready = if phase == WorkerLanePhase::Ready {
+                match row.route {
+                    Some(route) if unsafe { worker(instance_index, row.ordinal).is_some() } => {
+                        match unsafe { runtime::ready_for_admission(route) } {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                // An idle claim without a held physical Call may still be
+                                // completing its receive; it is not proof of extra demand.
+                                if row.current_irp.admits_new() {
+                                    phase = WorkerLanePhase::Preparing;
+                                }
+                                false
+                            }
+                            Err(_) => {
+                                phase = WorkerLanePhase::Uncertain;
+                                false
+                            }
+                        }
+                    }
+                    _ => {
+                        phase = WorkerLanePhase::Uncertain;
+                        false
+                    }
+                }
+            } else { false };
+            WorkerLaneSnapshot { domain: worker_domain(row), ordinal: row.ordinal,
+                phase, route_ready, claim: row.current_irp }
+        }), request)
 }
 
 pub(super) unsafe fn worker(instance_index: usize, ordinal: u64) -> Option<HostedDriverThreadRuntime> {
@@ -211,6 +324,37 @@ pub(super) unsafe fn prepare(instance_index: usize) -> Result<(), nt_status::NtS
             matches!(runtime::ready_for_admission(route), Ok(true))) { Ok(()) }
             else { Err(nt_status::NtStatus::DEVICE_BUSY) };
     }
+    construct_new(instance_index)
+}
+
+/// Admit a distinct physical dispatch without borrowing a parked worker's Reply or bank.
+/// Class delete callbacks continue to use the canonical worker through `prepare`.
+pub(super) unsafe fn prepare_available(instance_index: usize) -> Result<(), nt_status::NtStatus> {
+    use nt_hosted_runtime::{WorkerLaneDecision, WorkerLaneRequest};
+    match worker_decision(instance_index, WorkerLaneRequest::NewIrp) {
+        WorkerLaneDecision::Existing(_) => Ok(()),
+        WorkerLaneDecision::Construct => construct_new(instance_index),
+        WorkerLaneDecision::Busy => {
+            let Some(inst) = instance(instance_index) else {
+                return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+            };
+            let Some(domain) = instance_domain_identity(inst) else {
+                return Err(nt_status::NtStatus::INVALID_HANDLE);
+            };
+            let preparing = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
+                row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+                    && row.phase == Phase::Preparing
+            });
+            let Some(index) = preparing else { return Err(nt_status::NtStatus::DEVICE_BUSY); };
+            let Some(pending) = (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_yield.take()
+            else { return Err(nt_status::NtStatus::DEVICE_BUSY); };
+            finish_startup(index, settle_startup(index,
+                component_scheduler::resume_scheduler_yield(pending)))
+        }
+    }
+}
+
+unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus> {
     let inst = instance(instance_index).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
     if !inst.ready || inst.faulted { return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED); }
     let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
@@ -221,8 +365,10 @@ pub(super) unsafe fn prepare(instance_index: usize) -> Result<(), nt_status::NtS
         let ordinal = ORDINAL_BIT | (rows.len() as u64).checked_add(1)
             .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
         rows.push(Lane { instance: instance_index, domain, pml4: inst.pml4, ordinal, handle: 0,
+            tcb: 0, reply_cap: 0,
             route: None, component_shared: 0, executive_shared: 0, phase: Phase::Preparing,
             current_irp: nt_hosted_runtime::WorkerIrpClaim::idle(), startup_dispatch: None,
+            active_irp: None,
             delete_ticket: None, delete_restore: None, delete_unattributed_result: None,
             delete_yield: None, startup_yield: None });
         rows.len() - 1
@@ -246,6 +392,7 @@ unsafe fn finish_startup(index: usize, result: Result<Startup, u32>) -> Result<(
         Ok(Startup::Ready) => {
             row.phase = Phase::Ready;
             trace_startup_return(row, 0);
+            hosted_file_owners::lane_freed(row.instance, row.domain);
             Ok(())
         }
         Err(status) => {
@@ -281,8 +428,10 @@ unsafe fn settle_startup(
 }
 
 fn trace_startup_return(row: &Lane, status: u32) {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    static COUNT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let Some(counter) = COUNT.get(row.instance) else { return; };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
     print_str(b"[class-startup-return] instance/ordinal/phase/status=");
     print_u64(row.instance as u64); print_str(b"/");
     print_u64(row.ordinal); print_str(b"/");
@@ -330,6 +479,8 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
     hosted_driver_thread_runtimes_mut().push(worker);
     {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+        row.tcb = spawn.tcb;
+        row.reply_cap = spawn.reply_cap;
         row.component_shared = shared;
         row.executive_shared = bank.executive;
     }
@@ -413,9 +564,12 @@ pub(crate) unsafe fn validate_startup_ready(ch: &crate::spawn_hosts::PumpChannel
             Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget))
 }
 
-unsafe fn select(instance_index: usize, purpose: SelectionPurpose) -> Option<Selection> {
-    let index = index_for(instance_index)?;
+unsafe fn select_index(instance_index: usize, index: usize,
+    purpose: SelectionPurpose) -> Option<Selection> {
     let row = &(&*core::ptr::addr_of!(LANES))[index];
+    let inst = instance(instance_index)?;
+    if row.instance != instance_index || instance_domain_identity(inst) != Some(row.domain)
+        || inst.pml4 != row.pml4 { return None; }
     if row.phase != Phase::Ready
         && !(row.phase == Phase::DeletePrepared
             && matches!(purpose, SelectionPurpose::Callback))
@@ -434,11 +588,22 @@ unsafe fn select(instance_index: usize, purpose: SelectionPurpose) -> Option<Sel
     if !matches!(runtime::ready_for_admission(route), Ok(true)) { return None; }
     let worker = worker(instance_index, row.ordinal)?;
     Some(Selection { route, shared: row.executive_shared, tcb: worker.tcb, cnode: worker.cnode,
-        request: row.executive_shared + REQUEST_OFFSET, label: LABEL, purpose })
+        request: row.executive_shared + REQUEST_OFFSET, label: LABEL,
+        ordinal: row.ordinal, domain: row.domain, pml4: row.pml4, purpose })
+}
+
+unsafe fn select(instance_index: usize, purpose: SelectionPurpose) -> Option<Selection> {
+    select_index(instance_index, index_for(instance_index)?, purpose)
 }
 
 pub(super) unsafe fn select_new(instance_index: usize) -> Option<Selection> {
-    select(instance_index, SelectionPurpose::New)
+    use nt_hosted_runtime::{WorkerLaneDecision, WorkerLaneRequest};
+    let WorkerLaneDecision::Existing(ordinal) =
+        worker_decision(instance_index, WorkerLaneRequest::NewIrp) else { return None; };
+    let index = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
+        row.instance == instance_index && row.ordinal == ordinal
+    })?;
+    select_index(instance_index, index, SelectionPurpose::New)
 }
 
 /// Read-only admission census for an ordinary dispatch. Zero phase means no lane exists;
@@ -459,23 +624,77 @@ pub(super) unsafe fn ordinary_admission_snapshot(instance_index: usize) -> (u64,
         u64::from(worker(instance_index, row.ordinal).is_some()))
 }
 
+/// Bounded queue diagnostics for all workers of one exact live hosted domain.
+pub(super) unsafe fn ordinary_pool_census(instance_index: usize) -> (u64, u64, u64, u64, u64) {
+    let Some(inst) = instance(instance_index) else { return (0, 0, 0, 0, 0); };
+    let Some(domain) = instance_domain_identity(inst) else { return (0, 0, 0, 0, 0); };
+    let mut total = 0;
+    let mut entered = 0;
+    let mut ready = 0;
+    let mut preparing = 0;
+    let mut fenced = 0;
+    for row in (&*core::ptr::addr_of!(LANES)).iter().filter(|row| {
+        row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase != Phase::Retired
+    }) {
+        total += 1;
+        match row.phase {
+            Phase::Entered => entered += 1,
+            Phase::Ready if row.current_irp.admits_new() => ready += 1,
+            Phase::Preparing => preparing += 1,
+            Phase::Uncertain | Phase::Retiring | Phase::NestedRestore
+            | Phase::SchedulerYield => fenced += 1,
+            _ => {}
+        }
+    }
+    (total, entered, ready, preparing, fenced)
+}
+
+/// A first-queue receipt of the actual occupied workers. Sparse entry sampling can miss the
+/// dispatch that blocks admission; this captures it while the File owner is first queued.
+pub(super) unsafe fn trace_ordinary_pool_owners(instance_index: usize) {
+    static SAMPLES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let Some(counter) = SAMPLES.get(instance_index) else { return; };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let Some(inst) = instance(instance_index) else { return; };
+    let Some(domain) = instance_domain_identity(inst) else { return; };
+    let mut shown = 0u64;
+    for row in (&*core::ptr::addr_of!(LANES)).iter().filter(|row| {
+        row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase != Phase::Retired
+            && (row.phase != Phase::Ready || !row.current_irp.admits_new())
+    }) {
+        if shown == 8 { break; }
+        shown += 1;
+        print_str(b"[file-worker-owner] sample/instance/domain/cookie/ordinal/route/phase/tcb/active-irp/claim-idle=");
+        print_u64(n); print_str(b"/"); print_u64(instance_index as u64); print_str(b"/");
+        print_u64(domain.domain_id.raw()); print_str(b"/"); print_u64(domain.cookie);
+        print_str(b"/"); print_u64(row.ordinal); print_str(b"/");
+        print_u64(row.route.map_or(0, |route| route.endpoint())); print_str(b"/");
+        print_u64(row.phase as u64 + 1); print_str(b"/");
+        print_u64(worker(instance_index, row.ordinal).map_or(0, |worker| worker.tcb));
+        print_str(b"/"); print_hex_u64(row.active_irp.unwrap_or(0)); print_str(b"/");
+        print_u64(u64::from(row.current_irp.admits_new())); print_str(b"\n");
+    }
+}
+
 /// Read-only readiness of this exact instance's existing dispatch worker. `prepare` still owns
 /// startup and the final provider admission.
 pub(super) unsafe fn ordinary_ready(instance_index: usize) -> bool {
-    let Some(index) = index_for(instance_index) else { return false; };
-    let row = &(&*core::ptr::addr_of!(LANES))[index];
-    row.phase == Phase::Ready && row.current_irp.admits_new()
-        && worker(instance_index, row.ordinal).is_some()
-        && row.route.is_some_and(|route|
-            matches!(runtime::ready_for_admission(route), Ok(true)))
+    matches!(worker_decision(instance_index, nt_hosted_runtime::WorkerLaneRequest::NewIrp),
+        nt_hosted_runtime::WorkerLaneDecision::Existing(_))
 }
 
 /// A retained worker startup needs one owned retry even without a lane-idle event.
 pub(super) unsafe fn startup_retry_progress(
     instance_index: usize,
 ) -> Option<component_scheduler::PendingSchedulerProgress> {
-    index_for(instance_index).and_then(|index| {
-        (&*core::ptr::addr_of!(LANES))[index].startup_yield.as_ref()
+    let inst = instance(instance_index)?;
+    let domain = instance_domain_identity(inst)?;
+    (&*core::ptr::addr_of!(LANES)).iter().find_map(|row| {
+        (row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase == Phase::Preparing).then_some(row.startup_yield.as_ref()).flatten()
             .and_then(component_scheduler::PendingSchedulerYield::retry_progress)
     })
 }
@@ -489,7 +708,8 @@ pub(super) unsafe fn select_callback(instance_index: usize) -> Option<Selection>
 pub(super) unsafe fn claim_delete(
     instance_index: usize, selection: &Selection, lease: DynamicObjectLease,
 ) -> bool {
-    let Some(index) = index_for(instance_index) else { return false; };
+    let Some(index) = index_for_selection(instance_index, selection) else { return false; };
+    if index_for(instance_index) != Some(index) { return false; }
     let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
     if row.phase != Phase::Ready || !matches!(selection.purpose, SelectionPurpose::Callback)
         || row.route != Some(selection.route) || row.executive_shared != selection.shared
@@ -506,7 +726,10 @@ pub(super) unsafe fn claim_delete(
 pub(super) unsafe fn dispatch_callback(
     instance_index: usize, selection: &Selection,
 ) -> DeleteCallbackProgress {
-    let Some(index) = index_for(instance_index) else { return DeleteCallbackProgress::Retained; };
+    let Some(index) = index_for_selection(instance_index, selection) else {
+        return DeleteCallbackProgress::Retained;
+    };
+    if index_for(instance_index) != Some(index) { return DeleteCallbackProgress::Retained; }
     let row = &(&*core::ptr::addr_of!(LANES))[index];
     let Some(ticket) = row.delete_ticket else { return DeleteCallbackProgress::Uncertain; };
     let callback = ticket.callback;
@@ -537,7 +760,7 @@ pub(super) unsafe fn dispatch_callback(
     write_volatile((selection.shared + SH_REQ_STATUS) as *mut i32, 0);
     write_volatile((selection.shared + SH_REQ_INFO) as *mut u64, 0);
     if instance_domain_identity(inst) != Some((&*core::ptr::addr_of!(LANES))[index].domain)
-        || !mark_entered(instance_index, selection, None)
+        || !mark_entered(instance_index, selection, None, None)
     { return DeleteCallbackProgress::Retained; }
     settle_delete_pump(index, component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller))
 }
@@ -790,16 +1013,29 @@ pub(super) unsafe fn acknowledge_completed_delete(
     }
     row.delete_ticket = None;
     row.phase = Phase::Ready;
+    hosted_file_owners::lane_freed(instance_index, row.domain);
     true
 }
 
 pub(super) unsafe fn select_control(instance_index: usize, irp: u64) -> Option<Selection> {
-    select(instance_index, SelectionPurpose::Control(irp))
+    use nt_hosted_runtime::{WorkerLaneDecision, WorkerLaneRequest};
+    let WorkerLaneDecision::Existing(ordinal) =
+        worker_decision(instance_index, WorkerLaneRequest::Control(irp)) else { return None; };
+    let index = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
+        row.instance == instance_index && row.ordinal == ordinal && row.current_irp.owns(irp)
+    })?;
+    select_index(instance_index, index, SelectionPurpose::Control(irp))
 }
 
 /// An idle, unclaimed worker for another lane's IRP control (#427).
 pub(super) unsafe fn select_foreign_control(instance_index: usize) -> Option<Selection> {
-    select(instance_index, SelectionPurpose::ForeignControl)
+    use nt_hosted_runtime::{WorkerLaneDecision, WorkerLaneRequest};
+    let WorkerLaneDecision::Existing(ordinal) =
+        worker_decision(instance_index, WorkerLaneRequest::ForeignControl) else { return None; };
+    let index = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
+        row.instance == instance_index && row.ordinal == ordinal
+    })?;
+    select_index(instance_index, index, SelectionPurpose::ForeignControl)
 }
 
 /// A canonical completed CONNECT first enters this worker for its ACK. A refused ACK leaves
@@ -813,49 +1049,71 @@ pub(super) unsafe fn select_completion_control(instance_index: usize, irp: u64) 
 }
 
 pub(super) unsafe fn owns_irp(instance_index: usize, irp: u64) -> bool {
-    index_for(instance_index).is_some_and(|index| {
-        let row = &(&*core::ptr::addr_of!(LANES))[index];
-        row.current_irp.owns(irp) && row.phase != Phase::Retired
-    })
+    // A duplicate claim is inconsistent but still blocks fallback to an unrelated lane.
+    any_irp_claim(instance_index, irp)
 }
 
 pub(super) unsafe fn mark_entered(instance_index: usize, selection: &Selection,
-    irp: Option<u64>) -> bool {
-    let Some(index) = index_for(instance_index) else { return false; };
+    active_irp: Option<u64>, claim_irp: Option<u64>) -> bool {
+    let Some(index) = index_for_selection(instance_index, selection) else { return false; };
     let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
     if !matches!(row.phase, Phase::Ready | Phase::DeletePrepared)
         || row.route != Some(selection.route)
-        || row.executive_shared != selection.shared { return false; }
+        || row.executive_shared != selection.shared || row.active_irp.is_some() { return false; }
     match selection.purpose {
         SelectionPurpose::New if row.phase != Phase::Ready
-            || irp.is_none() || !row.current_irp.admits_new() => return false,
-        SelectionPurpose::Control(expected) if row.phase != Phase::Ready || irp.is_some()
+            || active_irp.is_none() || claim_irp != active_irp
+            || !row.current_irp.admits_new() => return false,
+        SelectionPurpose::Control(expected) if row.phase != Phase::Ready || claim_irp.is_some()
+            || active_irp != Some(expected)
             || !row.current_irp.owns(expected) => return false,
         SelectionPurpose::Callback if row.phase != Phase::DeletePrepared
-            || irp.is_some() || !row.current_irp.admits_new()
+            || active_irp.is_some() || claim_irp.is_some() || !row.current_irp.admits_new()
             || row.delete_ticket.is_none() => return false,
-        SelectionPurpose::ForeignControl if row.phase != Phase::Ready || irp.is_some()
+        SelectionPurpose::ForeignControl if row.phase != Phase::Ready
+            || active_irp.is_none() || claim_irp.is_some()
             || !row.current_irp.admits_new() => return false,
         _ => {}
     }
     row.phase = Phase::Entered;
-    if let Some(irp) = irp { row.current_irp.enter(irp); }
+    row.active_irp = active_irp;
+    if let Some(irp) = claim_irp { row.current_irp.enter(irp); }
+    trace_worker_entry(row, selection, active_irp);
     true
 }
 
+fn trace_worker_entry(row: &Lane, selection: &Selection, irp: Option<u64>) {
+    static ENTRIES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let Some(counter) = ENTRIES.get(row.instance) else { return; };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    print_str(b"[class-worker-entry] n/instance/domain/cookie/ordinal/route/tcb/irp=");
+    print_u64(n); print_str(b"/"); print_u64(row.instance as u64); print_str(b"/");
+    print_u64(row.domain.domain_id.raw()); print_str(b"/");
+    print_u64(row.domain.cookie); print_str(b"/");
+    print_u64(row.ordinal); print_str(b"/");
+    print_u64(selection.route.endpoint()); print_str(b"/");
+    print_u64(selection.tcb); print_str(b"/");
+    print_hex_u64(irp.unwrap_or(0)); print_str(b"\n");
+}
+
 pub(super) unsafe fn finish(instance_index: usize, selection: &Selection, completed: bool) {
-    let Some(index) = index_for(instance_index) else { return; };
+    let Some(index) = index_for_selection(instance_index, selection) else { return; };
     let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
     if row.phase == Phase::Entered && row.route == Some(selection.route)
         && row.executive_shared == selection.shared {
         row.phase = if completed { Phase::Ready } else { Phase::Uncertain };
+        if completed { row.active_irp = None; }
+        if completed && row.current_irp.admits_new() {
+            hosted_file_owners::lane_freed(instance_index, row.domain);
+        }
     }
 }
 
 /// `irp` needs this lane no more: its ACK ran here, or its File owner retired after a
 /// synchronous terminal that owes no lane control (#427).
 pub(super) unsafe fn release_irp(instance_index: usize, irp: u64) {
-    if let Some(index) = index_for(instance_index) {
+    if let Some(index) = index_for_irp(instance_index, irp) {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
         if row.phase == Phase::Ready && row.current_irp.release(irp) {
             hosted_file_owners::lane_freed(instance_index, row.domain);
@@ -863,23 +1121,45 @@ pub(super) unsafe fn release_irp(instance_index: usize, irp: u64) {
     }
 }
 
-pub(super) unsafe fn begin_worker_retirement(instance_index: usize, handle: u64) -> bool {
-    let Some(row) = (&mut *core::ptr::addr_of_mut!(LANES)).iter_mut()
-        .find(|row| row.instance == instance_index && row.handle == handle)
-    else { return true; };
+/// A numeric thread handle can be reused after a domain retires. Retire only the worker whose
+/// physical runtime still belongs to this exact live domain and row.
+unsafe fn retirement_index(instance_index: usize,
+    runtime: HostedDriverThreadRuntime) -> Result<Option<usize>, ()> {
+    let inst = instance(instance_index).ok_or(())?;
+    if runtime.instance != instance_index || instance_domain_identity(inst) != Some(runtime.domain)
+        || inst.pml4 != runtime.pml4 { return Err(()); }
+    let mut rows = (&*core::ptr::addr_of!(LANES)).iter().enumerate().filter(|(_, row)| {
+        row.instance == instance_index && row.domain == runtime.domain
+            && row.pml4 == runtime.pml4 && row.handle == runtime.handle
+            && row.phase != Phase::Retired
+    });
+    let Some((index, row)) = rows.next() else { return Ok(None); };
+    if rows.next().is_some() { return Err(()); }
+    if row.tcb != runtime.tcb || row.reply_cap != runtime.reply_cap
+        || row.route != runtime.ingress_route { return Err(()); }
+    Ok(Some(index))
+}
+
+pub(super) unsafe fn begin_worker_retirement(instance_index: usize,
+    runtime: HostedDriverThreadRuntime) -> bool {
+    let Some(index) = (match retirement_index(instance_index, runtime) {
+        Ok(index) => index,
+        Err(()) => return false,
+    }) else { return true; };
+    let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
     if !matches!(row.phase, Phase::Ready | Phase::Retiring) || !row.current_irp.admits_new()
-        || row.delete_ticket.is_some() {
+        || row.active_irp.is_some() || row.delete_ticket.is_some() {
         return false;
     }
     row.phase = Phase::Retiring;
     true
 }
 
-pub(super) unsafe fn finish_worker_retirement(instance_index: usize, handle: u64) {
-    if let Some(row) = (&mut *core::ptr::addr_of_mut!(LANES)).iter_mut()
-        .find(|row| row.instance == instance_index && row.handle == handle) {
-        if row.phase == Phase::Retiring { row.phase = Phase::Retired; }
-    }
+pub(super) unsafe fn finish_worker_retirement(instance_index: usize,
+    runtime: HostedDriverThreadRuntime) {
+    let Ok(Some(index)) = retirement_index(instance_index, runtime) else { return; };
+    let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+    if row.phase == Phase::Retiring { row.phase = Phase::Retired; }
 }
 
 /// Only the dedicated class worker has this bank. Every ordinary worker has the scratch page,

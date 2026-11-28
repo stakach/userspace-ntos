@@ -67407,7 +67407,7 @@ fn clear_hosted_driver_threads_for_instance(instance: usize) {
                 .and_then(|rows| rows.get(index)).copied();
             let Some(runtime) = runtime.filter(|runtime| runtime.instance == instance) else { continue; };
             if !hosted_source_completion_lane::begin_worker_retirement(instance, runtime.handle)
-                || !hosted_class_irp_lane::begin_worker_retirement(instance, runtime.handle)
+                || !hosted_class_irp_lane::begin_worker_retirement(instance, runtime)
                 || !hosted_provider_export_lane::begin_worker_retirement(instance, runtime.handle) {
                 continue;
             }
@@ -67418,7 +67418,7 @@ fn clear_hosted_driver_threads_for_instance(instance: usize) {
             });
             if hosted_thread_resources::retire_thread(instance, runtime.handle) {
                 hosted_source_completion_lane::finish_worker_retirement(instance, runtime.handle);
-                hosted_class_irp_lane::finish_worker_retirement(instance, runtime.handle);
+                hosted_class_irp_lane::finish_worker_retirement(instance, runtime);
                 hosted_provider_export_lane::finish_worker_retirement(instance, runtime.handle);
             }
         }
@@ -78640,7 +78640,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             let waiting = !primary_admits
                 && crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_parked(route);
             let prepared = if waiting {
-                Some(hosted_class_irp_lane::prepare(dispatch_index))
+                Some(hosted_class_irp_lane::prepare_available(dispatch_index))
             } else { None };
             let worker_admits = matches!(prepared, Some(Ok(())));
             let lane = nt_hosted_runtime::select_ordinary_irp_lane(primary_admits, waiting, worker_admits);
@@ -78668,7 +78668,8 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
                 Ok(true)
             );
-            let idle_worker = !primary_admits && hosted_class_irp_lane::prepare(dispatch_index).is_ok();
+            let idle_worker = !primary_admits
+                && hosted_class_irp_lane::prepare_available(dispatch_index).is_ok();
             nt_hosted_runtime::select_control_lane(false, primary_admits, idle_worker)
                 == nt_hosted_runtime::ControlLane::Worker
         });
@@ -79014,7 +79015,8 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     }
     if let Some(selection) = class_selection.as_ref() {
         if !hosted_class_irp_lane::mark_entered(
-            dispatch_index, selection, selection.newly_retains(canonical_irp_id),
+            dispatch_index, selection, Some(canonical_irp_id),
+            selection.newly_retains(canonical_irp_id),
         ) {
             return Some(HostedIrpTransportResult::NotDispatched {
                 status: nt_status::NtStatus::DEVICE_BUSY,

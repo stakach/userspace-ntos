@@ -937,7 +937,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
             // Admit the exact port completion worker before entering that native request.
             if instance(work.port_storage_instance).is_none_or(|inst| {
                 instance_domain_identity(inst) != Some(work.port_storage_domain)
-            }) || hosted_class_irp_lane::prepare(work.port_storage_instance).is_err()
+            }) || hosted_class_irp_lane::prepare_available(work.port_storage_instance).is_err()
                 || hosted_class_irp_lane::select_new(work.port_storage_instance).is_none()
             {
                 trace_connect_gate(14, work.source.source_irp_address(), work.port_storage_instance as u64);

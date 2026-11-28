@@ -2546,14 +2546,20 @@ fn trace_initial_queue(id: u64, major: u8, reason: QueueReason) {
     let (phase, route, claim_idle, worker) = unsafe {
         hosted_class_irp_lane::ordinary_admission_snapshot(instance)
     };
-    print_str(b"[file-first-queue] n/instance/row/irp/major/reason/primary-ready/parked/worker-phase/route/claim-idle/worker=");
+    let (workers, entered, ready, preparing, fenced) = unsafe {
+        hosted_class_irp_lane::ordinary_pool_census(instance)
+    };
+    print_str(b"[file-first-queue] n/instance/row/irp/major/reason/primary-ready/parked/worker-phase/route/claim-idle/worker/workers/entered/ready/preparing/fenced=");
     print_u64(n); print_str(b"/"); print_u64(instance as u64); print_str(b"/");
     print_u64(id); print_str(b"/"); print_hex_u64(irp.map_or(0, |irp| irp.raw()));
     print_str(b"/"); print_hex_u64(major as u64); print_str(b"/");
     print_u64(reason as u64); print_str(b"/"); print_u64(primary_ready); print_str(b"/");
     print_u64(primary_parked); print_str(b"/"); print_u64(phase); print_str(b"/");
     print_u64(route); print_str(b"/"); print_u64(claim_idle); print_str(b"/");
-    print_u64(worker); print_str(b"\n");
+    print_u64(worker); print_str(b"/"); print_u64(workers); print_str(b"/");
+    print_u64(entered); print_str(b"/"); print_u64(ready); print_str(b"/");
+    print_u64(preparing); print_str(b"/"); print_u64(fenced); print_str(b"\n");
+    unsafe { hosted_class_irp_lane::trace_ordinary_pool_owners(instance) };
 }
 
 fn queue_unadmitted(id: u64, prepared: PreparedExternalFileIrp, reason: QueueReason) {
