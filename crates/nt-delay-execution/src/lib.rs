@@ -142,9 +142,13 @@ impl Queue {
     }
 
     pub fn insert(&mut self, mut waiter: Waiter) -> Result<(), Waiter> {
+        let Some(next_sequence) = self.next_sequence.checked_add(1) else {
+            self.store_failures = self.store_failures.saturating_add(1);
+            return Err(waiter);
+        };
         if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
             waiter.sequence = self.next_sequence;
-            self.next_sequence = self.next_sequence.wrapping_add(1);
+            self.next_sequence = next_sequence;
             *slot = Some(waiter);
             return Ok(());
         }
@@ -154,7 +158,7 @@ impl Queue {
             return Err(waiter);
         }
         waiter.sequence = self.next_sequence;
-        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.next_sequence = next_sequence;
         self.slots.push(Some(waiter));
         Ok(())
     }

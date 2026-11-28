@@ -132,3 +132,22 @@ fn handoff_preserves_timeout_domains_and_infinite_wait_ownership() {
     assert_eq!(runtime.pop_thread(3), Some(infinite));
     assert_eq!(runtime.len(), 0);
 }
+
+#[test]
+fn exhausted_sequence_cannot_alias_an_older_timer_ticket() {
+    let mut queue = Queue::new();
+    let original = waiter(due_time(-10, 100, 1_000), 7);
+    queue.insert(original).unwrap();
+    assert_eq!(queue.pop_thread(original.thread_id).unwrap().sequence, 0);
+
+    // The original slot may be reused, but its sequence must never be issued again.
+    // A wrapping counter would eventually mint sequence zero for a different caller.
+    queue.next_sequence = u64::MAX;
+    let replacement = waiter(due_time(-20, 200, 1_100), 8);
+    assert_eq!(
+        queue.insert(replacement),
+        Err(replacement),
+        "sequence exhaustion must refuse a new timer instead of enabling ABA"
+    );
+    assert_eq!(queue.len(), 0);
+}
