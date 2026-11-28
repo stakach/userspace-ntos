@@ -47,9 +47,9 @@ def keys(batches):
 
 class ParseScriptTests(unittest.TestCase):
     def test_desktop_profiles_prove_search_before_entering_command_prompt(self):
-        # Hovering a Start-menu row changes more pixels than the cursor probe admits.
-        # Keep the verified neutral-wallpaper click, focus the visible search edit,
-        # then prove the exact result before Enter; a missing result cannot launch.
+        # The Start search edit can hide the cursor, so focus its visible box and
+        # prove the typed query and exact result before Enter. Keep measured cursor
+        # proof for the neutral-wallpaper click.
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
                      "kvm_processor_route_interaction_steps.json"):
             with self.subTest(profile=name):
@@ -61,7 +61,7 @@ class ParseScriptTests(unittest.TestCase):
                 search = script.steps[start_index + 2]
                 launch = script.steps[start_index + 3]
                 self.assertEqual(focus.name, "search-focus")
-                self.assertEqual(focus.actions, (("verified_click", (100, 690)),))
+                self.assertEqual(focus.actions, (("click", (100, 690)),))
                 self.assertGreaterEqual(focus.wait_seconds, 2.0)
                 self.assertEqual(search.name, "command-prompt-search")
                 self.assertEqual(search.actions, (("type", "command"),))
@@ -88,7 +88,7 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",
                           "search-focus", "command-prompt-search", "command-prompt", "ver"])
-        self.assertEqual(script.steps[3].actions, (("verified_click", (100, 690)),))
+        self.assertEqual(script.steps[3].actions, (("click", (100, 690)),))
         self.assertEqual(script.steps[4].actions, (("type", "command"),))
         self.assertEqual(script.steps[5].actions, (("key", ("ret",)),))
         self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
@@ -922,6 +922,8 @@ class InteractionRunnerTests(unittest.TestCase):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [
                                    {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "search-focus", "actions": [
+                                       {"click": [100, 690]}], "wait_seconds": 0},
                                    {"name": "command-prompt-search", "actions": [
                                        {"type": "command"}], "wait_seconds": 0},
                                    {"name": "command-prompt", "actions": [
@@ -935,7 +937,7 @@ class InteractionRunnerTests(unittest.TestCase):
         runner.advance(0)
         self.assertTrue(runner.finished)
         self.assertEqual(runner.failures, 1)
-        self.assertEqual(len(self.performed), 1)  # query, never Enter
+        self.assertEqual(len(self.performed), 2)  # focus click and query, never Enter
         self.assertFalse(any(event["type"] == "key"
                              and event["data"]["key"]["data"] == "ret"
                              and event["data"]["down"]

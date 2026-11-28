@@ -1,5 +1,9 @@
 # Lessons
 
+## Read The Exact Interaction Receipt Before Naming A Failure
+- A completed-step count names the last success, not the failed step. Read the next action and checkpoint receipts before reporting which visual gate failed.
+- A missing framebuffer cursor can be a rendering state even when the visible target is valid. Keep strict measured clicks where the cursor is visible; for a text edit where it is absent, make the effect observable through the exact typed query and result before sending Enter. Never accept a blinking caret as cursor proof.
+
 ## Check VideoPort's Child List Lifetime
 - `VideoPortEnumMonitorPdo` may return an allocated empty sentinel before BusRelations has created a parent child row. Validate the live FDO, then preserve that empty result; only a populated list requires per-child references and cross-domain projection. Check the pinned source before treating an absent parent row as synthetic success.
 
