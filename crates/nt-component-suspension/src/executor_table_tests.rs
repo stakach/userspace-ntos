@@ -780,7 +780,7 @@ fn exhausted_live_job_sequence_refuses_before_loaning_a_call() {
 #[test]
 fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     let (mut root, run, executor, _, claim, replies) = active_fault_binding();
-    let (mut hosted_owner, hosted_reply) = hosted_reply_owner();
+    let (hosted_owner, hosted_reply) = hosted_reply_owner();
     let (_foreign_hosted_owner, foreign_hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
     assert!(root.table.bind_live_job(&run, &hosted_owner, foreign_hosted_reply, &endpoint, hosted_claim(foreign_hosted_reply)).is_err());
@@ -806,10 +806,25 @@ fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     // The worker result does not consume the hosted caller's Reply; root still owns that effect.
     assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
     assert_eq!(root.refused(Unrouted), ExecutorError::NoIdleExecutor);
-    let (mut foreign_owner, foreign_reply) = hosted_reply_owner();
+    for incomplete in [
+        crate::IngressReplyObservation::NoEffects,
+        crate::IngressReplyObservation::Indeterminate,
+    ] {
+        assert!(unsafe {
+            LiveHostedReplySettlementObservation::after_checked_native_completion(
+                &hosted_owner,
+                hosted_reply,
+                incomplete,
+            )
+        }
+        .is_none(), "unacknowledged send cannot settle the hosted job");
+        assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
+        assert_eq!(root.table.live_job(executor), Ok(Some(first_job)));
+    }
+    let (foreign_owner, foreign_reply) = hosted_reply_owner();
     let wrong_settlement = unsafe {
         LiveHostedReplySettlementObservation::after_checked_native_completion(
-            &mut foreign_owner, foreign_reply,
+            &foreign_owner, foreign_reply, crate::IngressReplyObservation::Acknowledged,
         ).unwrap()
     };
     assert_eq!(root.table.observe_live_hosted_reply_settlement(
@@ -819,9 +834,14 @@ fn live_job_refuses_generic_idle_and_mints_a_new_identity_for_each_call() {
     assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
     let settled = unsafe {
         LiveHostedReplySettlementObservation::after_checked_native_completion(
-            &mut hosted_owner, hosted_reply,
+            &hosted_owner, hosted_reply, crate::IngressReplyObservation::Acknowledged,
         ).unwrap()
     };
+    assert_eq!(
+        hosted_owner.state(hosted_reply),
+        Ok(RootReplySlotState::Used),
+        "acknowledged send does not release shared-ingress Reply ownership"
+    );
     let settlement = root.table.observe_live_hosted_reply_settlement(
         root.token.as_ref().unwrap(), executor, first_job, settled,
     ).unwrap();
@@ -917,7 +937,7 @@ fn checked_fault_retains_the_live_job_and_hosted_reply() {
 fn stale_fault_nonce_cannot_fault_a_later_call_on_the_same_worker_and_private_reply() {
     let (mut root, first_run, executor, tcb, claim, replies) = active_fault_binding();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
-    let (mut first_owner, first_reply) = hosted_reply_owner();
+    let (first_owner, first_reply) = hosted_reply_owner();
     let first_job = root.table.bind_live_job(
         &first_run, &first_owner, first_reply, &endpoint, hosted_claim(first_reply),
     ).unwrap();
@@ -930,7 +950,7 @@ fn stale_fault_nonce_cannot_fault_a_later_call_on_the_same_worker_and_private_re
     root.token = Some(token);
     let settled = unsafe {
         LiveHostedReplySettlementObservation::after_checked_native_completion(
-            &mut first_owner, first_reply,
+            &first_owner, first_reply, crate::IngressReplyObservation::Acknowledged,
         ).unwrap()
     };
     let settlement = root.table.observe_live_hosted_reply_settlement(
@@ -960,7 +980,7 @@ fn stale_fault_nonce_cannot_fault_a_later_call_on_the_same_worker_and_private_re
 #[test]
 fn faulted_live_job_waits_for_exact_hosted_reply_settlement_before_slot_reuse() {
     let (mut root, run, executor, tcb, claim, mut replies) = active_fault_binding();
-    let (mut hosted_owner, hosted_reply) = hosted_reply_owner();
+    let (hosted_owner, hosted_reply) = hosted_reply_owner();
     let endpoint = worker_endpoint(&claim, 0x180, 1);
     let job = root.table.bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, hosted_claim(hosted_reply)).unwrap();
     let report = live_fault_report(executor, tcb, 0x120, replies.root, replies.supervisor, job);
@@ -985,10 +1005,10 @@ fn faulted_live_job_waits_for_exact_hosted_reply_settlement_before_slot_reuse() 
 
     // An owner-issued observation for the same numeric cap from another Reply table is not
     // authority over this hosted caller's Reply.
-    let (mut foreign_owner, foreign_reply) = hosted_reply_owner();
+    let (foreign_owner, foreign_reply) = hosted_reply_owner();
     let wrong = unsafe {
         LiveHostedReplySettlementObservation::after_checked_native_completion(
-            &mut foreign_owner, foreign_reply,
+            &foreign_owner, foreign_reply, crate::IngressReplyObservation::Acknowledged,
         ).unwrap()
     };
     let (error, _) = root.table.observe_fault_retirement(
@@ -1000,13 +1020,13 @@ fn faulted_live_job_waits_for_exact_hosted_reply_settlement_before_slot_reuse() 
     assert_eq!(root.register(), Err(ExecutorError::NoCapacity));
 
     // SAFETY: the fixture models the root's checked native Reply completion after it answers
-    // the hosted caller. The owner advances its generation before issuing this observation.
+    // the hosted caller. Shared ingress retains its Used pool row until physical recycle.
     let settled = unsafe {
         LiveHostedReplySettlementObservation::after_checked_native_completion(
-            &mut hosted_owner, hosted_reply,
+            &hosted_owner, hosted_reply, crate::IngressReplyObservation::Acknowledged,
         ).unwrap()
     };
-    assert_eq!(hosted_owner.state(hosted_reply), Err(RootReplyReplacementError::StaleIdentity));
+    assert_eq!(hosted_owner.state(hosted_reply), Ok(RootReplySlotState::Used));
     root.table.observe_fault_retirement(
         root.token.as_ref().unwrap(), executor, FaultRetirementObservation::HostedReply(settled),
     ).unwrap();

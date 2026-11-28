@@ -333,26 +333,26 @@ pub enum FaultRetirementObservation {
     HostedReply(LiveHostedReplySettlementObservation),
 }
 
-/// Root's exact observation that a live job's hosted Reply completed and became free.
-/// The old owner-issued identity is retained even though the Reply table advances its generation.
+/// Root's exact observation that a live job's hosted Reply completed.
+/// The shared-ingress owner keeps its Used pool row until the later physical recycle.
 #[must_use = "record this settlement before reusing the executor slot"]
 #[derive(Debug)]
 pub struct LiveHostedReplySettlementObservation(RootReplyIdentity);
 
 impl LiveHostedReplySettlementObservation {
     /// # Safety
-    /// Native must have acknowledged completion of the exact hosted Reply. The Reply must no
-    /// longer be the main selector, and the caller must own this table through the transition.
-    /// An attempted or uncertain reply is not completion and must remain retained.
+    /// Native must have supplied the actual outcome of the exact hosted Reply invocation and
+    /// kept its physical owner, pool identity, and published caller intact. The Reply must no
+    /// longer be the main selector. Only an acknowledged send authorizes this observation;
+    /// physical recycle remains a separate checked effect owned by shared ingress.
     pub unsafe fn after_checked_native_completion(
-        owner: &mut RootReplySlotTable,
+        owner: &RootReplySlotTable,
         identity: RootReplyIdentity,
-    ) -> Result<Self, RootReplyReplacementError> {
-        if owner.state(identity)? != RootReplySlotState::Used {
-            return Err(RootReplyReplacementError::NotUsed);
-        }
-        owner.mark_free(identity, None)?;
-        Ok(Self(identity))
+        observation: crate::IngressReplyObservation,
+    ) -> Option<Self> {
+        (observation == crate::IngressReplyObservation::Acknowledged
+            && owner.state(identity) == Ok(RootReplySlotState::Used))
+        .then_some(Self(identity))
     }
 }
 

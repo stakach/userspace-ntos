@@ -227,8 +227,9 @@ fn private_terminal_and_hosted_reply_both_precede_placement_loan_release() {
     assert!(!owner.may_retire());
     let observed = unsafe {
         LiveHostedReplySettlementObservation::after_checked_native_completion(
-            &mut fixture.hosted_owner,
+            &fixture.hosted_owner,
             fixture.hosted_reply,
+            nt_component_suspension::IngressReplyObservation::Acknowledged,
         )
         .unwrap()
     };
@@ -374,8 +375,9 @@ fn a_different_jobs_settlement_cannot_release_this_placement_loan() {
         .unwrap();
     let observed = unsafe {
         LiveHostedReplySettlementObservation::after_checked_native_completion(
-            &mut second.hosted_owner,
+            &second.hosted_owner,
             second.hosted_reply,
+            nt_component_suspension::IngressReplyObservation::Acknowledged,
         )
         .unwrap()
     };
