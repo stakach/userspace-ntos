@@ -247,9 +247,7 @@ pub(super) unsafe fn syscall_nt_route(
     } else {
         Ok(false)
     };
-    #[cfg(feature = "executor-processor-number-route")]
     let processor_number_target = route == nt_syscall_abi::NativeIngressRoute::ProcessorNumber;
-    #[cfg(feature = "executor-processor-number-route")]
     if processor_number_target && native_call_transport
         && nt_syscall_abi::zero_arg_processor_ingress(
             native_ingress_request.as_ref(),
@@ -259,6 +257,12 @@ pub(super) unsafe fn syscall_nt_route(
     {
         // The service returns ULONG, so argument-capture errors cannot use the normal
         // NTSTATUS reply arm. Contain this Call's Reply instead of reaching table dispatch.
+        return ControlFlow::Break(lp.reject_hosted_ingress());
+    }
+    #[cfg(not(feature = "executor-processor-number-route"))]
+    if processor_number_target {
+        // Builds without the physical worker keep the exact Call unresolved. The ULONG
+        // service must never fall through to an NTSTATUS-bearing table or common tail.
         return ControlFlow::Break(lp.reject_hosted_ingress());
     }
     #[cfg(feature = "executor-processor-number-route")]

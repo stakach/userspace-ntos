@@ -477,18 +477,23 @@ fn native_alpc_ingress_precedes_dispatcher_table_lookup() {
 }
 
 #[test]
-fn processor_scalar_route_is_independent_of_status_service_registration() {
+fn processor_scalar_route_does_not_capture_neighbouring_services() {
+    let ssn = NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64;
+    assert_eq!(NativeIngressRoute::select(ssn + 1, true, false), None);
+    assert_eq!(NativeIngressRoute::select(ssn + 1, true, true),
+        Some(NativeIngressRoute::Table));
+}
+
+#[test]
+fn processor_scalar_route_is_the_default_before_status_table_dispatch() {
     let ssn = NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64;
     for native_call in [false, true] {
-        assert_eq!(NativeIngressRoute::select_with_processor_route(
-            ssn, native_call, false, true), Some(NativeIngressRoute::ProcessorNumber));
-        assert_eq!(NativeIngressRoute::select_with_processor_route(
-            ssn, native_call, true, true), Some(NativeIngressRoute::ProcessorNumber));
-        assert_eq!(NativeIngressRoute::select_with_processor_route(
-            ssn, native_call, false, false), None);
+        for table_registered in [false, true] {
+            assert_eq!(NativeIngressRoute::select(ssn, native_call, table_registered),
+                Some(NativeIngressRoute::ProcessorNumber),
+                "ULONG service must bypass the NTSTATUS table for every ingress shape");
+        }
     }
-    assert_eq!(NativeIngressRoute::select_with_processor_route(
-        ssn + 1, true, false, true), None);
 }
 
 #[test]

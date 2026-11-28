@@ -17,7 +17,7 @@ path = "src/main.rs"
 # Grind-era verbose trace diagnostics (winlogon loader-trace ring dump + per-fault
 # demand-map / throttled trace prints). OFF by default → clean serial. The milestone
 # markers, spec PASS/FAIL lines, and the gate summary are NEVER gated by this.
-default = []
+default = ["executor-processor-number-route"]
 debug-trace = []
 # Native Mup/provider integration boots the normal executive service loop without
 # requiring the unrelated win32k import catalog. Production admission is unchanged.
@@ -26,10 +26,10 @@ mup-provider-kernel-only = []
 source-irp-integration = []
 # Native preboot check that the current TCB's FS anchor selects its executor-local block.
 executor-local-fs-probe = []
-# Opt-in checked bootstrap of one native passive executor; includes the FS selection probe.
+# Checked bootstrap of one native passive executor; used by the default processor route.
 executor-passive-worker-probe = ["executor-local-fs-probe"]
 executor-fault-supervisor-probe = ["executor-passive-worker-probe"]
-# Stage the first production syscall route while retaining the checked fault supervisor.
+# The production scalar route retains the checked fault supervisor and passive worker.
 executor-processor-number-route = ["executor-fault-supervisor-probe"]
 
 [dependencies]

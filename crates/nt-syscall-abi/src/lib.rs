@@ -111,14 +111,9 @@ pub enum NativeIngressRoute {
 impl NativeIngressRoute {
     pub const fn select(ssn: u64, native_call_transport: bool,
         table_registered: bool) -> Option<Self> {
-        Self::select_with_processor_route(ssn, native_call_transport, table_registered, false)
-    }
-
-    /// Keep scalar routing independent of the status-returning native service table. With the
-    /// route enabled, this SSN is intentionally absent from that table.
-    pub const fn select_with_processor_route(ssn: u64, native_call_transport: bool,
-        table_registered: bool, processor_route_enabled: bool) -> Option<Self> {
-        if processor_route_enabled && ssn == NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64 {
+        // This ULONG service has no NTSTATUS refusal channel. Route it before the table
+        // registration gate for both native Calls and raw UnknownSyscall ingress.
+        if ssn == NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64 {
             return Some(Self::ProcessorNumber);
         }
         if let Some(service) = NativeAlpcService::from_call(ssn, native_call_transport) {
