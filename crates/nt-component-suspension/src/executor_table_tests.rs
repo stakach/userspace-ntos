@@ -856,6 +856,170 @@ fn pre_call_abort_requires_exact_job_reply_and_endpoint_and_keeps_hosted_reply_u
 }
 
 #[test]
+fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
+    let mut root = Root::new(2, 2);
+    let run = root.resume(Unrouted);
+    let executor = run.executor();
+    let claim = unsafe { PhysicalTcbClaim::new(TcbIdentity::new(0x20, 7), 0x120).unwrap() };
+    let replies = FaultReplyOwners::new();
+    bind_fault(&mut root, &run, &claim, replies.root, replies.supervisor);
+    let (hosted_owner, hosted_reply) = hosted_reply_owner();
+    let endpoint = worker_endpoint(&claim, 0x180, 1);
+    let job = root
+        .table
+        .bind_live_job(
+            &run,
+            &hosted_owner,
+            hosted_reply,
+            &endpoint,
+            hosted_claim(hosted_reply),
+        )
+        .unwrap();
+    root.table
+        .mark_live_job_call_entered(&run, job, &hosted_owner, hosted_reply, &endpoint)
+        .unwrap();
+    let origin = job.origin();
+    let ticket = unsafe {
+        ExecutorTimerWait::after_checked_queue_entry(
+            job,
+            1,
+            origin.process,
+            origin.tid,
+            origin.badge,
+            9,
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        unsafe {
+            ExecutorTimerWait::after_checked_queue_entry(
+                job,
+                0,
+                origin.process,
+                origin.tid,
+                origin.badge,
+                9,
+            )
+        },
+        None
+    );
+    assert_eq!(
+        unsafe {
+            ExecutorTimerWait::after_checked_queue_entry(
+                job,
+                1,
+                origin.process,
+                origin.tid,
+                origin.badge,
+                0,
+            )
+        },
+        None
+    );
+    assert_eq!(
+        unsafe {
+            ExecutorTimerWait::after_checked_queue_entry(
+                job,
+                1,
+                origin.process,
+                origin.tid + 1,
+                origin.badge,
+                9,
+            )
+        },
+        None
+    );
+    assert_eq!(
+        unsafe {
+            ExecutorTimerWait::after_checked_queue_entry(
+                job,
+                1,
+                origin.process,
+                origin.tid,
+                origin.badge + 1,
+                9,
+            )
+        },
+        None
+    );
+    assert_eq!(
+        unsafe {
+            ExecutorTimerWait::after_checked_queue_entry(
+                job,
+                1,
+                ProcessIdentity {
+                    pid: origin.process.pid,
+                    generation: nt_types::ProcessGeneration::Hosted(8),
+                },
+                origin.tid,
+                origin.badge,
+                9,
+            )
+        },
+        None
+    );
+
+    root.yields(run, ExecutorYield::TimerParked(ticket));
+    assert_eq!(root.state(executor), ExecutorState::TimerParked(ticket));
+    assert_eq!(root.table.live_job(executor), Ok(Some(job)));
+    assert_eq!(
+        hosted_owner.state(hosted_reply),
+        Ok(RootReplySlotState::Used)
+    );
+
+    let other = root.turn(Unrouted, Idle);
+    assert_ne!(other, executor);
+    let wrong_sequence = unsafe {
+        ExecutorTimerWait::after_checked_queue_entry(
+            job,
+            2,
+            origin.process,
+            origin.tid,
+            origin.badge,
+            9,
+        )
+    }
+    .unwrap();
+    let wrong_activation = unsafe {
+        ExecutorTimerWait::after_checked_queue_entry(
+            job,
+            1,
+            origin.process,
+            origin.tid,
+            origin.badge,
+            10,
+        )
+    }
+    .unwrap();
+    for wrong in [wrong_sequence, wrong_activation] {
+        assert_eq!(
+            root.refused(ExecutorResume::TimerDue(wrong)),
+            ExecutorError::WrongTimerTicket
+        );
+    }
+    assert_eq!(root.state(executor), ExecutorState::TimerParked(ticket));
+    let resumed = root.resume(ExecutorResume::TimerDue(ticket));
+    assert_eq!(resumed.executor(), executor);
+    let uncertain = unsafe { LiveNormalTerminal::uncertain(job, replies.root).unwrap() };
+    let (error, retained_run, _) = root
+        .table
+        .accept_live_terminal(resumed, uncertain)
+        .unwrap_err();
+    assert_eq!(error, ExecutorError::LiveTerminalUncertain);
+    assert_eq!(root.state(executor), ExecutorState::Quarantined);
+    assert_eq!(root.table.live_job(executor), Ok(Some(job)));
+    assert_eq!(
+        hosted_owner.state(hosted_reply),
+        Ok(RootReplySlotState::Used)
+    );
+    assert!(root.token.is_none());
+    assert!(root
+        .table
+        .accept_yield(retained_run, ExecutorYield::TimerParked(ticket))
+        .is_err());
+}
+
+#[test]
 fn entered_private_call_cannot_use_no_effect_abort() {
     let (mut root, run, executor, _, claim, _) = active_fault_binding();
     let (hosted_owner, hosted_reply) = hosted_reply_owner();

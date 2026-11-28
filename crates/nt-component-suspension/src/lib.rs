@@ -164,7 +164,8 @@ pub use resume_wake::{ResumeDemand, ResumeWake, ResumeWakeError, ResumeWakePass}
 mod executor_table;
 pub use executor_table::{
     ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorFaultReport,
-    ExecutorHandle, ExecutorResume, ExecutorRun, ExecutorState, ExecutorTable, ExecutorWait,
+    ExecutorHandle, ExecutorResume, ExecutorRun, ExecutorState, ExecutorTable, ExecutorTimerWait,
+    ExecutorWait,
     ExecutorYield, FaultReplyRetirementObservation, FaultRetirementObservation,
     HostedIngressClaim, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId, LiveJobNoEffect, LiveJobSettlement, LiveNormalTerminal, RunToken,
 };
