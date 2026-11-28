@@ -247,21 +247,23 @@ pub(super) unsafe fn syscall_nt_route(
         Ok(false)
     };
     #[cfg(feature = "executor-processor-number-route")]
-    let processor_route_refusal = if stack_args_valid
+    if stack_args_valid
         && table_entry.is_some_and(|entry| entry.service
             == nt_syscall::NativeService::NtGetCurrentProcessorNumber)
     {
         let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
         let outcome = if owner.is_null() {
-            crate::executor::ProcessorDispatch::Refused(
-                nt_status::NtStatus::DEVICE_BUSY.raw() as u32)
+            match unsafe { crate::executor::park_current_processor_number(event_runtime) } {
+                Ok(_) if REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0 =>
+                    crate::executor::ProcessorDispatch::Owned,
+                _ => crate::executor::ProcessorDispatch::RetainedFailure,
+            }
         } else {
             // The root loop is the sole owner of both the published worker and this exact
             // revalidated caller. The worker never borrows LoopState or this stack frame.
             unsafe { (&mut *owner).dispatch_processor_number(&mut nt_handler, event_runtime) }
         };
         match outcome {
-            crate::executor::ProcessorDispatch::Refused(status) => Some(status),
             crate::executor::ProcessorDispatch::RetainedFailure => {
                 print_str(b"[executor-processor-route] FAIL stage=selector-retained\n");
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -286,7 +288,7 @@ pub(super) unsafe fn syscall_nt_route(
                 return ControlFlow::Break(Turn::Next);
             }
         }
-    } else { None };
+    }
     if matches!(writeback_preflight, Ok(true)) {
         thread_wait_state_park_badge_waiting(&mut nt_handler, lp.msg.badge);
         {
@@ -376,14 +378,6 @@ pub(super) unsafe fn syscall_nt_route(
             );
         }
         sc.result = 0xC000_0005;
-    } else if let Some(status) = {
-        #[cfg(feature = "executor-processor-number-route")]
-        { processor_route_refusal }
-        #[cfg(not(feature = "executor-processor-number-route"))]
-        { None::<u32> }
-    } {
-        sc.handled = true;
-        sc.result = status as u64;
     } else if nt_handler.active_synchronous_file_retry.as_ref()
         .is_some_and(|ingress| !ingress.matches_handle(argv[0]))
     {

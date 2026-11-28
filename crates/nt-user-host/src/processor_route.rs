@@ -92,14 +92,14 @@ impl ProcessorReadRoute {
         self,
         owner: &mut PlacementReadOwner,
         no_effect: LiveJobNoEffect,
-    ) -> Result<(), (ProcessorRouteError, Self, LiveJobNoEffect)> {
+    ) -> Result<LiveJobNoEffect, (ProcessorRouteError, Self, LiveJobNoEffect)> {
         if no_effect.job() != self.job {
             return Err((ProcessorRouteError::WrongJob, self, no_effect));
         }
         let Self { loan, placement, job, core } = self;
         // SAFETY: the move-only receipt can only follow an exact table abort before native Call.
         match unsafe { owner.cancel_no_effects(loan, placement, job.nonce()) } {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(no_effect),
             Err((error, loan)) => Err((
                 ProcessorRouteError::Placement(error),
                 Self { loan, placement, job, core },

@@ -78,6 +78,18 @@ pub(crate) use hosted::{
 };
 pub(crate) use hosted::PendingSnapshot;
 pub(crate) use hosted::delivery_gate_snapshot;
+pub(crate) use hosted::{
+    ProcessorDeferredTicket, park_processor_query, next_deferred_processor_query,
+    next_deferred_processor_query_after,
+    reconcile_prepared_processor_query,
+    take_deferred_processor_query, restore_deferred_processor_query,
+    mark_deferred_processor_call_entered, reply_deferred_processor,
+    mark_deferred_processor_call_entry_intent,
+    demote_deferred_processor_before_call,
+    finish_acknowledged_deferred_processor_reply, finish_deferred_processor_query,
+    has_deferred_processor_thread, has_deferred_processor_process,
+    cancel_parked_processor_for_thread,
+};
 pub(crate) use hosted::observed_win32k_call_for_client;
 pub(crate) use hosted::{trace_ifeo_open_miss, trace_ifeo_miss_census, trace_ifeo_root_receive};
 

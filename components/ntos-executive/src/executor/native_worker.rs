@@ -35,7 +35,7 @@ use crate::*;
 #[path = "native_processor_route.rs"]
 mod processor_route;
 #[cfg(feature = "executor-processor-number-route")]
-pub(crate) use processor_route::ProcessorDispatch;
+pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
 const WORKER_SLOT: nt_executive_layout::root::ExecutorWorkerSlot =
     match nt_executive_layout::root::executor_worker_slot(0) {

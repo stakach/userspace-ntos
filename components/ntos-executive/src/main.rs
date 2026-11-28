@@ -19427,7 +19427,9 @@ unsafe fn terminate_hosted_thread_mechanism(
         None => return false,
         Some(_) => return false,
     };
-    if !handler.hosted_thread_placement_may_retire(tid, tcb) {
+    if spawn_hosts::shared_ingress::owner::runtime::cancel_parked_processor_for_thread(tcb).is_err()
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+        || !handler.hosted_thread_placement_may_retire(tid, tcb) {
         return false;
     }
     // Seal physical cancellation before any parked owner redrives its revoke/retype stages.
@@ -19453,6 +19455,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || pending_file_apc::has_thread(tid)
         || current_apc::has_thread(tid)
         || registry_mutation_work::has_thread(tid)
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
         || section_metadata_work::has_thread(tid)
         || process_image_snapshot_work::has_thread(tid)
         || hosted_spawn_uncertainty::has_thread(tid)
@@ -19502,6 +19505,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || pending_file_apc::has_thread(tid)
         || current_apc::has_thread(tid)
         || registry_mutation_work::has_thread(tid)
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
         || section_metadata_work::has_thread(tid)
         || process_image_snapshot_work::has_thread(tid)
         || hosted_spawn_uncertainty::has_thread(tid)
@@ -19526,7 +19530,9 @@ unsafe fn terminate_hosted_thread_mechanism(
     };
     // Cancellation/redrive above may reenter native routing. Recheck the retained placement
     // immediately before deleting the physical TCB and its SC-bearing mechanism.
-    let delete = if suspend == 0 && handler.hosted_thread_placement_may_retire(tid, tcb) {
+    let delete = if suspend == 0
+        && !spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+        && handler.hosted_thread_placement_may_retire(tid, tcb) {
         cnode_delete_recycle_r(tcb)
     } else {
         u64::MAX
@@ -19600,12 +19606,19 @@ unsafe fn terminate_hosted_process_mechanisms(
         let Some(tcb) = handler.hosted_thread_tcb(tid).filter(|tcb| *tcb > 1) else {
             continue;
         };
-        if handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId)
+        if spawn_hosts::shared_ingress::owner::runtime::cancel_parked_processor_for_thread(tcb).is_err()
+            || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+            || handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId)
             || tcb_suspend_r(tcb) != 0
             || spawn_hosts::shared_ingress::owner::runtime::cancel_hosted_caller(tcb).is_err()
         {
             return 0;
         }
+    }
+    if spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_process(
+        process_index as usize, preserve_tid,
+    ) {
+        return 0;
     }
     // Mark every target before any cancellation wake or provider callout can reenter. Preserved
     // callers keep their own continuation and are cancelled by their separate thread teardown.
@@ -19634,6 +19647,8 @@ unsafe fn terminate_hosted_process_mechanisms(
         || pending_file_apc::has_process(process_index as usize, preserve_tid)
         || current_apc::has_process(process_index as usize, preserve_tid)
         || registry_mutation_work::has_process(process_index as usize, preserve_tid)
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_process(
+            process_index as usize, preserve_tid)
         || section_metadata_work::has_process(process_index as usize, preserve_tid)
         || process_image_snapshot_work::has_process(process_index as usize, preserve_tid)
         || hosted_spawn_uncertainty::has_process(process_index as usize, preserve_tid)

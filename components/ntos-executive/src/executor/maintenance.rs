@@ -129,6 +129,30 @@ pub(super) unsafe fn maintain(
         [lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3],
         |index| unsafe { get_recv_mr(index) },
     );
+    #[cfg(feature = "executor-processor-number-route")]
+    {
+        let _ = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime
+            ::reconcile_prepared_processor_query() };
+        let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
+        if !owner.is_null() {
+            crate::ipc_message::preserving_received(|| unsafe {
+                (&mut *owner).reconcile_active_processor_number(&mut nt_handler);
+            });
+            let mut after = None;
+            while let Some(ticket) = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime
+                ::next_deferred_processor_query_after(after) }
+            {
+                after = Some(ticket);
+                // A newer selected Call has its own Reply. Preserve its IPC buffer while
+                // one ready parked row makes one exact private worker attempt. A busy
+                // older placement does not starve later independent callers.
+                let attempted = crate::ipc_message::preserving_received(|| unsafe {
+                    (&mut *owner).drive_deferred_processor_number(&mut nt_handler, ticket)
+                });
+                if attempted { break; }
+            }
+        }
+    }
     // A selected child is serviced before unrelated work can enter the held provider or
     // change its attachment. Its ordinary fault handler still performs fresh admission.
     let ingress;

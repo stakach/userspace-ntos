@@ -8,6 +8,44 @@ use nt_user_host::root_handoff_readmission::{
     ReadmissionError, RefusedHandoff, RootPoolObservation,
 };
 type Binding = nt_user_host::thread_binding::ThreadBinding<crate::HostedThreadRole>;
+use nt_component_suspension::{LiveJobId, LiveJobNoEffect, RootReplyIdentity, RootReplySlotState};
+use nt_user_host::processor_deferred_query::{
+    CancellingProcessorQuery, DeferredProcessorQuery, PreparedProcessorQuery,
+};
+use nt_user_host::thread_physical_placement::PlacementIdentity;
+
+/// Exact native owner key. A numeric Reply cap alone cannot identify a retained Call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessorDeferredTicket {
+    pub(crate) caller: Binding,
+    pub(crate) placement: PlacementIdentity,
+    pub(crate) reply: RootReplyIdentity,
+    pub(crate) admission_sequence: u64,
+}
+
+enum DeferredProcessorPhase {
+    Prepared {
+        ticket: ProcessorDeferredTicket,
+        owner: PreparedProcessorQuery<crate::HostedThreadRole>,
+        park_committed: bool,
+    },
+    Parked { ticket: ProcessorDeferredTicket, owner: DeferredProcessorQuery<crate::HostedThreadRole> },
+    Cancelling { ticket: ProcessorDeferredTicket, owner: CancellingProcessorQuery<crate::HostedThreadRole> },
+    CheckedOut { ticket: ProcessorDeferredTicket },
+    EntryIntent { ticket: ProcessorDeferredTicket, job: LiveJobId },
+    Active { ticket: ProcessorDeferredTicket, job: LiveJobId },
+}
+
+impl DeferredProcessorPhase {
+    fn ticket(&self) -> ProcessorDeferredTicket {
+        match self {
+            Self::Prepared { ticket, .. } | Self::Parked { ticket, .. }
+            | Self::Cancelling { ticket, .. }
+            | Self::CheckedOut { ticket } | Self::EntryIntent { ticket, .. }
+            | Self::Active { ticket, .. } => *ticket,
+        }
+    }
+}
 
 struct ReceiveSettlement {
     barrier: nt_user_host::receive_child_barrier::ReceiveChildBarrier<crate::HostedThreadRole>,
@@ -74,6 +112,7 @@ struct HostedCall {
     /// Seal of a refused, never-delivered handoff. The row keeps its Call and Reply for its
     /// owner's later settlement; no selector may deliver it again.
     handoff_quarantine: Option<HandoffQuarantine<crate::HostedThreadRole>>,
+    deferred_processor: Option<DeferredProcessorPhase>,
 }
 static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -543,6 +582,7 @@ pub(super) unsafe fn retain(
         receive_settlement: None,
         root_ingress: None,
         handoff_quarantine: None,
+        deferred_processor: None,
     });
     Ok(())
 }
@@ -1178,6 +1218,11 @@ pub(crate) unsafe fn can_park_hosted_reply(reply: u64) -> bool {
             row.delivered
                 && row.completion.is_none()
                 && !row.released
+                && !matches!(row.deferred_processor.as_ref(), Some(DeferredProcessorPhase::Parked { .. }
+                    | DeferredProcessorPhase::Cancelling { .. }
+                    | DeferredProcessorPhase::CheckedOut { .. }
+                    | DeferredProcessorPhase::EntryIntent { .. }
+                    | DeferredProcessorPhase::Active { .. }))
                 && crate::service_sec_image::hosted_ingress_binding(row.binding.badge)
                     == Some(row.binding)
                 && row
@@ -1185,6 +1230,349 @@ pub(crate) unsafe fn can_park_hosted_reply(reply: u64) -> bool {
                     .as_ref()
                     .is_some_and(|call| call.reply() == reply && call.can_park())
         })
+}
+
+fn processor_ticket_matches_call(row: &HostedCall, ticket: ProcessorDeferredTicket) -> bool {
+    row.binding == ticket.caller && row.delivered && !row.released
+        && row.completion.is_none()
+        && row.call.as_ref().is_some_and(|call| {
+            call.reply() == ticket.reply.cap()
+                && call.admission_sequence() == ticket.admission_sequence
+                && call.executor() == ticket.caller.tcb
+                && call.message().badge() == ticket.caller.badge
+        })
+        && unsafe { crate::service_sec_image::hosted_ingress_binding(ticket.caller.badge) }
+            == Some(ticket.caller)
+}
+
+fn processor_ticket_matches_owner(row: &HostedCall, ticket: ProcessorDeferredTicket) -> bool {
+    row.binding == ticket.caller
+        && row.deferred_processor.as_ref().is_some_and(|phase| phase.ticket() == ticket)
+        && (row.call.as_ref().is_some_and(|call| {
+            call.reply() == ticket.reply.cap()
+                && call.admission_sequence() == ticket.admission_sequence
+        }) || row.completion == Some(Completion::Acknowledged)
+            && row.recycled.as_ref().is_some_and(|ready| ready.reply() == ticket.reply.cap()))
+}
+
+/// Retain the exact delivered Call before changing the root selector. The row itself is the
+/// durable owner, so a refused or uncertain park cannot erase the physical Reply.
+pub(crate) unsafe fn park_processor_query(
+    caller: Binding,
+    placement: PlacementIdentity,
+    reply: RootReplyIdentity,
+) -> Result<ProcessorDeferredTicket, Error> {
+    let (index, ticket) = {
+        let records = &*core::ptr::addr_of!(CALLS);
+        let mut matches = records.iter().enumerate().filter(|(_, row)| row.as_ref().is_some_and(|row| {
+            row.binding == caller && row.delivered && !row.released && row.completion.is_none()
+                && row.call.as_ref().is_some_and(|call| call.reply() == reply.cap())
+        }));
+        let index = matches.next().map(|(index, _)| index).ok_or(Error::Admission)?;
+        if matches.next().is_some() { return Err(Error::Admission); }
+        let row = records[index].as_ref().ok_or(Error::Admission)?;
+        let call = row.call.as_ref().ok_or(Error::Admission)?;
+        let ticket = ProcessorDeferredTicket {
+            caller, placement, reply, admission_sequence: call.admission_sequence(),
+        };
+        if row.deferred_processor.is_some() || row.root_ingress.is_some()
+            || row.receive_settlement.is_some() || row.handoff_quarantine.is_some()
+            || !call.can_park() || !processor_ticket_matches_call(row, ticket)
+        { return Err(Error::Admission); }
+        (index, ticket)
+    };
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(caller.tcb, reply.cap())
+        != Ok(ReplyBindingObservation::BoundToTarget)
+    {
+        return Err(Error::Reply);
+    }
+    let park = crate::root_reply_park::RootReplyPark::prepare_exact_hosted(reply.cap())
+        .ok_or(Error::Retain)?;
+    let prepared = PreparedProcessorQuery::prepare_exact_hosted(
+        caller, caller, placement, crate::wait_reply_pool_ref(), reply,
+        ticket.admission_sequence, crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed),
+    ).map_err(|_| Error::Admission)?;
+    {
+        let records = &mut *core::ptr::addr_of_mut!(CALLS);
+        let row = records[index].as_mut().ok_or(Error::Admission)?;
+        if !processor_ticket_matches_call(row, ticket) || row.deferred_processor.is_some() {
+            return Err(Error::Admission);
+        }
+        row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
+            ticket, owner: prepared, park_committed: false,
+        });
+    }
+    if park.try_commit().is_err() {
+        let records = &mut *core::ptr::addr_of_mut!(CALLS);
+        let row = records[index].as_mut().expect("retained processor Call");
+        let Some(DeferredProcessorPhase::Prepared { owner, .. }) = row.deferred_processor.take()
+        else { return Err(Error::Retain); };
+        match owner.cancel_no_effect(crate::wait_reply_pool_ref(),
+            crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed)) {
+            Ok(()) => return Err(Error::Retain),
+            Err((_, owner)) => {
+                row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
+                    ticket, owner, park_committed: false,
+                });
+                return Err(Error::Retain);
+            }
+        }
+    }
+    let records = &mut *core::ptr::addr_of_mut!(CALLS);
+    let row = records[index].as_mut().expect("parked processor Call");
+    let Some(DeferredProcessorPhase::Prepared { owner, .. }) = row.deferred_processor.take()
+    else { return Err(Error::Retain); };
+    match owner.after_checked_native_park(crate::wait_reply_pool_ref(),
+        crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed)) {
+        Ok(owner) => {
+            row.deferred_processor = Some(DeferredProcessorPhase::Parked { ticket, owner });
+            Ok(ticket)
+        }
+        Err((_, owner)) => {
+            row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
+                ticket, owner, park_committed: true,
+            });
+            Err(Error::Retain)
+        }
+    }
+}
+
+/// Peek without moving the owner; later take still revalidates the exact physical Reply.
+pub(crate) unsafe fn next_deferred_processor_query() -> Option<ProcessorDeferredTicket> {
+    next_deferred_processor_query_after(None)
+}
+
+/// Continue one forward scan after an exact row. A busy older placement cannot starve later
+/// parked callers; a stale cursor refuses instead of wrapping to a different owner.
+pub(crate) unsafe fn next_deferred_processor_query_after(
+    after: Option<ProcessorDeferredTicket>,
+) -> Option<ProcessorDeferredTicket> {
+    let records = &*core::ptr::addr_of!(CALLS);
+    let start = match after {
+        Some(ticket) => records.iter().position(|row| row.as_ref().is_some_and(|row|
+            row.deferred_processor.as_ref().is_some_and(|phase| phase.ticket() == ticket)))? + 1,
+        None => 0,
+    };
+    records[start..].iter().flatten().find_map(|row| {
+        let Some(DeferredProcessorPhase::Parked { ticket, .. }) = row.deferred_processor.as_ref()
+        else { return None; };
+        (processor_ticket_matches_call(row, *ticket)
+            && crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != ticket.reply.cap()
+            && crate::wait_reply_pool_ref().state(ticket.reply) == Ok(RootReplySlotState::Used))
+            .then_some(*ticket)
+    })
+}
+
+/// Reconcile a prepared park only from an exact physical Reply and selector observation.
+/// This never retries the park effect. A distinct or uncertain selector keeps the owner.
+pub(crate) unsafe fn reconcile_prepared_processor_query() -> Result<bool, Error> {
+    let selector = crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+    let candidate = (&*core::ptr::addr_of!(CALLS)).iter().enumerate().find_map(|(index, row)| {
+        let row = row.as_ref()?;
+        let Some(DeferredProcessorPhase::Prepared { ticket, park_committed, .. }) = row.deferred_processor.as_ref()
+        else { return None; };
+        ((selector == 0 && *park_committed)
+            || (selector == ticket.reply.cap() && !*park_committed))
+            .then_some((index, *ticket))
+    });
+    let Some((index, ticket)) = candidate else { return Ok(false); };
+    {
+        let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref().ok_or(Error::Retain)?;
+        if !processor_ticket_matches_call(row, ticket)
+            || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+        { return Err(Error::Retain); }
+    }
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(ticket.caller.tcb, ticket.reply.cap())
+        != Ok(ReplyBindingObservation::BoundToTarget)
+    { return Err(Error::Retain); }
+    if selector != 0 && selector != ticket.reply.cap() { return Err(Error::Retain); }
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Retain)?;
+    if !processor_ticket_matches_call(row, ticket)
+        || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != selector
+    { return Err(Error::Retain); }
+    let Some(DeferredProcessorPhase::Prepared { owner, park_committed, .. }) = row.deferred_processor.take()
+    else { return Err(Error::Retain); };
+    if selector == 0 {
+        if !park_committed {
+            row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
+                ticket, owner, park_committed,
+            });
+            return Err(Error::Retain);
+        }
+        match owner.after_checked_native_park(crate::wait_reply_pool_ref(), selector) {
+            Ok(owner) => {
+                row.deferred_processor = Some(DeferredProcessorPhase::Parked { ticket, owner });
+                Ok(true)
+            }
+            Err((_, owner)) => {
+                row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
+                    ticket, owner, park_committed,
+                });
+                Err(Error::Retain)
+            }
+        }
+    } else {
+        if park_committed {
+            row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
+                ticket, owner, park_committed,
+            });
+            return Err(Error::Retain);
+        }
+        match owner.cancel_no_effect(crate::wait_reply_pool_ref(), selector) {
+            Ok(()) => Ok(true),
+            Err((_, owner)) => {
+                row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
+                    ticket, owner, park_committed,
+                });
+                Err(Error::Retain)
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn take_deferred_processor_query(
+    ticket: ProcessorDeferredTicket,
+) -> Result<DeferredProcessorQuery<crate::HostedThreadRole>, Error> {
+    let index = {
+        let records = &*core::ptr::addr_of!(CALLS);
+        let mut matches = records.iter().enumerate().filter(|(_, row)| row.as_ref()
+            .is_some_and(|row| processor_ticket_matches_owner(row, ticket)));
+        let index = matches.next().map(|(index, _)| index).ok_or(Error::Admission)?;
+        if matches.next().is_some() { return Err(Error::Admission); }
+        let row = records[index].as_ref().ok_or(Error::Admission)?;
+        if !processor_ticket_matches_call(row, ticket)
+            || !matches!(row.deferred_processor.as_ref(),
+                Some(DeferredProcessorPhase::Parked { ticket: held, .. }) if *held == ticket)
+            || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == ticket.reply.cap()
+            || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+        { return Err(Error::Admission); }
+        index
+    };
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(ticket.caller.tcb, ticket.reply.cap())
+        != Ok(ReplyBindingObservation::BoundToTarget)
+    { return Err(Error::Reply); }
+    let records = &mut *core::ptr::addr_of_mut!(CALLS);
+    let row = records[index].as_mut().ok_or(Error::Admission)?;
+    if !processor_ticket_matches_call(row, ticket)
+        || !processor_ticket_matches_owner(row, ticket)
+        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == ticket.reply.cap()
+        || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+    { return Err(Error::Admission); }
+    match row.deferred_processor.take() {
+        Some(DeferredProcessorPhase::Parked { owner, .. }) => {
+            row.deferred_processor = Some(DeferredProcessorPhase::CheckedOut { ticket });
+            Ok(owner)
+        }
+        other => {
+            row.deferred_processor = other;
+            Err(Error::Retain)
+        }
+    }
+}
+
+pub(crate) unsafe fn restore_deferred_processor_query(
+    ticket: ProcessorDeferredTicket,
+    owner: DeferredProcessorQuery<crate::HostedThreadRole>,
+) -> Result<(), (Error, DeferredProcessorQuery<crate::HostedThreadRole>)> {
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(ticket.caller.tcb, ticket.reply.cap())
+        != Ok(ReplyBindingObservation::BoundToTarget)
+    { return Err((Error::Reply, owner)); }
+    let records = &mut *core::ptr::addr_of_mut!(CALLS);
+    let Some(row) = records.iter_mut().flatten().find(|row| {
+        processor_ticket_matches_owner(row, ticket)
+    }) else { return Err((Error::Admission, owner)); };
+    if !matches!(row.deferred_processor.as_ref(), Some(DeferredProcessorPhase::CheckedOut { ticket: held }) if *held == ticket)
+        || !processor_ticket_matches_call(row, ticket)
+        || owner.caller() != ticket.caller || owner.placement() != ticket.placement
+        || owner.reply() != ticket.reply || owner.admission_sequence() != ticket.admission_sequence
+        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == ticket.reply.cap()
+        || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+    { return Err((Error::Admission, owner)); }
+    row.deferred_processor = Some(DeferredProcessorPhase::Parked { ticket, owner });
+    Ok(())
+}
+
+/// Reserve the CALLS-side entry before the table changes its job state. No typed Reply is
+/// admitted from this phase; a positive table mark must confirm it before the private Call.
+pub(crate) unsafe fn mark_deferred_processor_call_entry_intent(
+    ticket: ProcessorDeferredTicket,
+    job: LiveJobId,
+) -> Result<(), Error> {
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(ticket.caller.tcb, ticket.reply.cap())
+        != Ok(ReplyBindingObservation::BoundToTarget)
+    { return Err(Error::Reply); }
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .find(|row| processor_ticket_matches_owner(row, ticket)).ok_or(Error::Admission)?;
+    if !matches!(row.deferred_processor.as_ref(), Some(DeferredProcessorPhase::CheckedOut { ticket: held }) if *held == ticket)
+        || !processor_ticket_matches_call(row, ticket)
+        || !job.origin().matches(ticket.caller.pi, ticket.caller.process, ticket.caller.tid,
+            ticket.caller.badge, ticket.caller.tcb, ticket.placement.sched_context)
+        || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == ticket.reply.cap()
+    { return Err(Error::Admission); }
+    row.deferred_processor = Some(DeferredProcessorPhase::EntryIntent { ticket, job });
+    Ok(())
+}
+
+/// Called only after the table positively marks the exact job Call-entered. This is a
+/// memory-only transition and cannot send or replay a private Call.
+pub(crate) unsafe fn mark_deferred_processor_call_entered(
+    ticket: ProcessorDeferredTicket,
+    job: LiveJobId,
+) -> Result<(), Error> {
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .find(|row| processor_ticket_matches_owner(row, ticket)).ok_or(Error::Admission)?;
+    if !matches!(row.deferred_processor.as_ref(),
+        Some(DeferredProcessorPhase::EntryIntent { ticket: held, job: entered })
+            if *held == ticket && *entered == job)
+        || !processor_ticket_matches_call(row, ticket)
+    { return Err(Error::Retain); }
+    row.deferred_processor = Some(DeferredProcessorPhase::Active { ticket, job });
+    Ok(())
+}
+
+/// Only a table-issued no-effect receipt for this exact job may roll back CALLS entry intent.
+/// The caller must invoke this before consuming the receipt to re-defer the move-only owner.
+pub(crate) unsafe fn demote_deferred_processor_before_call(
+    ticket: ProcessorDeferredTicket,
+    job: LiveJobId,
+    no_effect: &LiveJobNoEffect,
+) -> Result<(), Error> {
+    if no_effect.job() != job { return Err(Error::Admission); }
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(ticket.caller.tcb, ticket.reply.cap())
+        != Ok(ReplyBindingObservation::BoundToTarget)
+    { return Err(Error::Reply); }
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .find(|row| processor_ticket_matches_owner(row, ticket)).ok_or(Error::Admission)?;
+    if !matches!(row.deferred_processor.as_ref(),
+        Some(DeferredProcessorPhase::EntryIntent { ticket: held, job: active })
+            if *held == ticket && *active == job)
+        || !processor_ticket_matches_call(row, ticket)
+        || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == ticket.reply.cap()
+    { return Err(Error::Retain); }
+    row.deferred_processor = Some(DeferredProcessorPhase::CheckedOut { ticket });
+    Ok(())
+}
+
+pub(crate) unsafe fn has_deferred_processor_thread(tid: u64) -> bool {
+    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
+        row.deferred_processor.is_some() && row.binding.tid == tid
+    })
+}
+
+pub(crate) unsafe fn has_deferred_processor_process(pi: usize, preserve_tid: Option<u64>) -> bool {
+    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
+        row.deferred_processor.is_some() && row.binding.pi == pi
+            && preserve_tid != Some(row.binding.tid)
+    })
 }
 
 /// Identify the one delivered hosted Call that owns an original root Reply. This is only a
@@ -1210,7 +1598,8 @@ unsafe fn restartable_row(reply: u64, tcb: u64) -> Result<&'static mut HostedCal
         .filter_map(Option::as_mut)
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .ok_or(Error::Reply)?;
-    if !row.delivered
+    if row.deferred_processor.is_some()
+        || !row.delivered
         || row.binding.tcb != tcb
         || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
     {
@@ -1308,20 +1697,52 @@ unsafe fn preflight_root_ingress_settlement(row: &HostedCall) -> Result<(), Erro
 }
 
 pub(crate) unsafe fn reply_hosted(reply: u64, info: u64, words: [u64; 4]) -> Result<(), Error> {
+    reply_hosted_inner(reply, info, words, None)
+}
+
+pub(crate) unsafe fn reply_deferred_processor(
+    ticket: ProcessorDeferredTicket,
+    job: LiveJobId,
+    info: u64,
+    words: [u64; 4],
+) -> Result<(), Error> {
+    reply_hosted_inner(ticket.reply.cap(), info, words, Some((ticket, job)))
+}
+
+unsafe fn reply_hosted_inner(
+    reply: u64,
+    info: u64,
+    words: [u64; 4],
+    deferred: Option<(ProcessorDeferredTicket, LiveJobId)>,
+) -> Result<(), Error> {
     let records = &mut *core::ptr::addr_of_mut!(CALLS);
     let index = records
         .iter()
         .position(|row| {
             row.as_ref().is_some_and(|row| {
-                row.call.as_ref().is_some_and(|call| call.reply() == reply)
+                (deferred.is_none() || deferred.is_some_and(|(ticket, _)|
+                    processor_ticket_matches_owner(row, ticket)))
+                    && (row.call.as_ref().is_some_and(|call| call.reply() == reply)
                     || row
                         .recycled
                         .as_ref()
-                        .is_some_and(|call| call.reply() == reply)
+                        .is_some_and(|call| call.reply() == reply))
             })
         })
         .ok_or(Error::Reply)?;
     let row = records[index].as_mut().expect("retained hosted Call");
+    match deferred {
+        Some((ticket, job)) => {
+            if !matches!(row.deferred_processor.as_ref(),
+                Some(DeferredProcessorPhase::Active { ticket: held, job: active })
+                    if *held == ticket && *active == job)
+                || !processor_ticket_matches_owner(row, ticket)
+                || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+            { return Err(Error::Admission); }
+        }
+        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None => {}
+    }
     if let Some(completion) = row.completion {
         if completion != Completion::Acknowledged {
             return Err(Error::Reply);
@@ -1373,17 +1794,42 @@ pub(crate) unsafe fn reply_hosted(reply: u64, info: u64, words: [u64; 4]) -> Res
 /// Reconcile only a Reply whose send already has a positive acknowledgement. This never sends
 /// again, so an indeterminate send remains distinct from a failed post-send Free observation.
 pub(crate) unsafe fn finish_acknowledged_hosted_reply(reply: u64) -> Result<bool, Error> {
+    finish_acknowledged_hosted_reply_inner(reply, None)
+}
+
+pub(crate) unsafe fn finish_acknowledged_deferred_processor_reply(
+    ticket: ProcessorDeferredTicket,
+    job: LiveJobId,
+) -> Result<bool, Error> {
+    finish_acknowledged_hosted_reply_inner(ticket.reply.cap(), Some((ticket, job)))
+}
+
+unsafe fn finish_acknowledged_hosted_reply_inner(
+    reply: u64,
+    deferred: Option<(ProcessorDeferredTicket, LiveJobId)>,
+) -> Result<bool, Error> {
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))
         .iter_mut()
         .flatten()
         .find(|row| {
-            row.call.as_ref().is_some_and(|call| call.reply() == reply)
+            (deferred.is_none() || deferred.is_some_and(|(ticket, _)|
+                processor_ticket_matches_owner(row, ticket)))
+                && (row.call.as_ref().is_some_and(|call| call.reply() == reply)
                 || row
                     .recycled
                     .as_ref()
-                    .is_some_and(|call| call.reply() == reply)
+                    .is_some_and(|call| call.reply() == reply))
         })
         .ok_or(Error::Reply)?;
+    match deferred {
+        Some((ticket, job)) if matches!(row.deferred_processor.as_ref(),
+            Some(DeferredProcessorPhase::Active { ticket: held, job: active })
+                if *held == ticket && *active == job)
+            && processor_ticket_matches_owner(row, ticket) => {}
+        Some(_) => return Err(Error::Admission),
+        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None => {}
+    }
     if row.completion == Some(Completion::Acknowledged) {
         if row.root_ingress.as_ref().is_some_and(|root| {
             root.parent.is_some() && root.unconsumed_settlement.is_some()
@@ -1404,6 +1850,25 @@ pub(crate) unsafe fn finish_acknowledged_hosted_reply(reply: u64) -> Result<bool
     }
     finish_acknowledged(row)?;
     Ok(true)
+}
+
+/// The active marker is the semantic loan on the CALLS row. Only positive Reply settlement
+/// releases it; the normal generic release path can then recycle the physical capability.
+pub(crate) unsafe fn finish_deferred_processor_query(
+    ticket: ProcessorDeferredTicket,
+    job: LiveJobId,
+) -> Result<(), Error> {
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .find(|row| processor_ticket_matches_owner(row, ticket)).ok_or(Error::Admission)?;
+    if !matches!(row.deferred_processor.as_ref(),
+        Some(DeferredProcessorPhase::Active { ticket: held, job: active })
+            if *held == ticket && *active == job)
+        || row.completion != Some(Completion::Acknowledged)
+        || row.call.is_some()
+        || !row.recycled.as_ref().is_some_and(|ready| ready.reply() == ticket.reply.cap())
+    { return Err(Error::Retain); }
+    row.deferred_processor = None;
+    Ok(())
 }
 
 unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
@@ -2167,6 +2632,7 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
 unsafe fn stop_retained_hosted_call(
     reply: u64,
     tcb: u64,
+    permitted_processor: Option<ProcessorDeferredTicket>,
     invoke: impl FnOnce() -> u64,
 ) -> Result<(), Error> {
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))
@@ -2174,6 +2640,14 @@ unsafe fn stop_retained_hosted_call(
         .filter_map(Option::as_mut)
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .ok_or(Error::Reply)?;
+    match permitted_processor {
+        Some(ticket) if matches!(row.deferred_processor.as_ref(),
+            Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
+            && processor_ticket_matches_call(row, ticket) => {}
+        Some(_) => return Err(Error::Admission),
+        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None => {}
+    }
     let call = row.call.as_ref().ok_or(Error::Reply)?;
     let admission = call.admission_key();
     if row.binding.tcb != tcb
@@ -2228,7 +2702,7 @@ pub(crate) unsafe fn stop_hosted_caller(
             })
             .then_some(Ok(()));
     };
-    Some(stop_retained_hosted_call(reply, tcb, invoke))
+    Some(stop_retained_hosted_call(reply, tcb, None, invoke))
 }
 
 /// Containment stops the exact retained sender before cancelling its Call, without destroying
@@ -2243,11 +2717,63 @@ pub(crate) unsafe fn stop_and_cancel_hosted(reply: u64) -> Result<(), Error> {
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .map(|row| row.binding)
         .ok_or(Error::Reply)?;
-    stop_retained_hosted_call(reply, binding.tcb, || crate::tcb_suspend_raw_r(binding.tcb))?;
+    stop_retained_hosted_call(reply, binding.tcb, None, || crate::tcb_suspend_raw_r(binding.tcb))?;
     cancel_hosted(reply)
 }
 
+/// Termination can cancel only a parked, unentered processor query. Checked-out jobs must
+/// first return their exact no-effect receipt; entered jobs must settle through their worker.
+/// The Cancelling marker stays in CALLS through uncertain Stop or Reply cancellation.
+pub(crate) unsafe fn cancel_parked_processor_for_thread(tcb: u64) -> Result<(), Error> {
+    loop {
+        let candidate = (&*core::ptr::addr_of!(CALLS)).iter().enumerate().find_map(|(index, row)| {
+            let row = row.as_ref()?;
+            (row.binding.tcb == tcb).then(|| row.deferred_processor.as_ref().map(|phase|
+                (index, phase.ticket()))).flatten()
+        });
+        let Some((index, ticket)) = candidate else { return Ok(()); };
+        {
+            let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index]
+                .as_mut().ok_or(Error::Admission)?;
+            if !processor_ticket_matches_call(row, ticket)
+                || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
+                || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == ticket.reply.cap()
+            { return Err(Error::Retain); }
+            if matches!(row.deferred_processor.as_ref(),
+                Some(DeferredProcessorPhase::Parked { ticket: held, .. }) if *held == ticket)
+            {
+                let Some(DeferredProcessorPhase::Parked { owner, .. }) =
+                    row.deferred_processor.take() else { return Err(Error::Retain); };
+                let owner = match owner.begin_cancel(ticket.caller, ticket.placement,
+                    crate::wait_reply_pool_ref(), ticket.reply, ticket.admission_sequence,
+                    crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed)) {
+                    Ok(owner) => owner,
+                    Err((_, owner)) => {
+                        row.deferred_processor = Some(DeferredProcessorPhase::Parked { ticket, owner });
+                        return Err(Error::Retain);
+                    }
+                };
+                row.deferred_processor = Some(DeferredProcessorPhase::Cancelling { ticket, owner });
+            } else if !matches!(row.deferred_processor.as_ref(),
+                Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
+            {
+                return Err(Error::Retain);
+            }
+        }
+        stop_retained_hosted_call(ticket.reply.cap(), tcb, Some(ticket),
+            || crate::tcb_suspend_raw_r(tcb))?;
+        cancel_hosted_inner(ticket.reply.cap(), Some(ticket))?;
+    }
+}
+
 pub(crate) unsafe fn cancel_hosted(reply: u64) -> Result<(), Error> {
+    cancel_hosted_inner(reply, None)
+}
+
+unsafe fn cancel_hosted_inner(
+    reply: u64,
+    permitted_processor: Option<ProcessorDeferredTicket>,
+) -> Result<(), Error> {
     let records = &mut *core::ptr::addr_of_mut!(CALLS);
     let index = records
         .iter()
@@ -2262,6 +2788,14 @@ pub(crate) unsafe fn cancel_hosted(reply: u64) -> Result<(), Error> {
         })
         .ok_or(Error::Reply)?;
     let row = records[index].as_mut().expect("retained external Call");
+    match permitted_processor {
+        Some(ticket) if matches!(row.deferred_processor.as_ref(),
+            Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
+            && processor_ticket_matches_call(row, ticket) => {}
+        Some(_) => return Err(Error::Admission),
+        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None => {}
+    }
     if let Some(completion) = row.completion {
         if completion != Completion::Cancelled {
             return Err(Error::Retirement);
@@ -2270,6 +2804,8 @@ pub(crate) unsafe fn cancel_hosted(reply: u64) -> Result<(), Error> {
     }
     let owner = owner();
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    let stopped = row.call.as_ref().is_some_and(ExternalIngress::is_stopped);
+    if permitted_processor.is_some() && !stopped { return Err(Error::Retain); }
     let cancellations = &mut *core::ptr::addr_of_mut!(CANCELLATIONS);
     {
         let _durable = crate::allocator::enter_durable();
@@ -2290,7 +2826,23 @@ pub(crate) unsafe fn cancel_hosted(reply: u64) -> Result<(), Error> {
     row.recycled = Some(ready);
     row.completion = Some(Completion::Cancelled);
     // Queued Calls were never handed to a legacy semantic owner.
-    row.released = !row.delivered;
+    if let Some(ticket) = permitted_processor {
+        // The move-only model owner was retained until the physical Stop and checked
+        // cancellation settled. The caller can no longer enter a private worker Call.
+        let Some(DeferredProcessorPhase::Cancelling { ticket: held, owner }) =
+            row.deferred_processor.take() else { return Err(Error::Retain); };
+        if held != ticket || owner.reply() != ticket.reply {
+            row.deferred_processor = Some(DeferredProcessorPhase::Cancelling { ticket: held, owner });
+            return Err(Error::Retain);
+        }
+        if let Err((_, owner)) = owner.after_checked_native_cancel(stopped, true) {
+            row.deferred_processor = Some(DeferredProcessorPhase::Cancelling { ticket, owner });
+            return Err(Error::Retain);
+        }
+        row.released = true;
+    } else {
+        row.released = !row.delivered;
+    }
     Ok(())
 }
 
@@ -2319,7 +2871,7 @@ pub(crate) unsafe fn release_hosted_reply(reply: u64) -> Result<(), Error> {
                 .is_some_and(|ready| ready.reply() == reply)
         })
         .ok_or(Error::Reply)?;
-    if row.call.is_some() || row.completion.is_none() {
+    if row.deferred_processor.is_some() || row.call.is_some() || row.completion.is_none() {
         return Err(Error::Reply);
     }
     row.released = true;
@@ -2347,7 +2899,8 @@ pub(super) unsafe fn recycle_completed() -> Result<(), Error> {
         let Some(row) = record.as_mut() else {
             continue;
         };
-        if !row.released || !receive_settlement_consumed(row) || row.root_ingress.is_some() {
+        if !row.released || row.deferred_processor.is_some()
+            || !receive_settlement_consumed(row) || row.root_ingress.is_some() {
             continue;
         }
         let Some(ready) = row.recycled.as_ref() else {

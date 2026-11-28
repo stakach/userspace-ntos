@@ -33489,9 +33489,9 @@ impl ExecNtHandler {
         match ctx.service {
             #[cfg(not(feature = "executor-processor-number-route"))]
             NativeService::NtGetCurrentProcessorNumber => {
-                nt_user_host::thread_physical_placement::processor_query_result(
-                    self.known_current_caller_physical_core(),
-                )
+                self.known_current_caller_physical_core()
+                    .map(u32::from)
+                    .unwrap_or_else(nt_user_host::thread_physical_placement::placement_error_status)
             }
             #[cfg(feature = "executor-processor-number-route")]
             NativeService::NtGetCurrentProcessorNumber => {

@@ -18,6 +18,7 @@ pub enum DeferredProcessorError {
     ReplyStillSelected,
     WrongJob,
     WorkerUnavailable,
+    CancelUncertain,
     Placement(PlacementError),
 }
 
@@ -47,6 +48,14 @@ pub struct ReadyProcessorQuery<R> {
     deferred: DeferredProcessorQuery<R>,
     job: LiveJobId,
     core: u8,
+}
+
+/// A parked Call whose exact caller is being physically stopped. This state has no worker
+/// redrive method; an uncertain Stop retains it until the native owner settles or retires.
+#[must_use = "retain until exact physical Stop and hosted Call cancellation acknowledge"]
+#[derive(Debug)]
+pub struct CancellingProcessorQuery<R> {
+    deferred: DeferredProcessorQuery<R>,
 }
 
 impl<R: Copy + Eq> PreparedProcessorQuery<R> {
@@ -115,10 +124,35 @@ impl<R: Copy + Eq> PreparedProcessorQuery<R> {
 }
 
 impl<R: Copy + Eq> DeferredProcessorQuery<R> {
-
     pub fn caller(&self) -> ThreadBinding<R> { self.caller }
+    pub fn placement(&self) -> PlacementIdentity { self.placement }
     pub fn reply(&self) -> RootReplyIdentity { self.reply }
     pub fn admission_sequence(&self) -> u64 { self.admission_sequence }
+
+    /// Begin cancellation only for the same published caller and original hosted Reply.
+    pub fn begin_cancel(
+        self,
+        published: ThreadBinding<R>,
+        placement: PlacementIdentity,
+        replies: &RootReplySlotTable,
+        reply: RootReplyIdentity,
+        admission_sequence: u64,
+        main_selector: u64,
+    ) -> Result<CancellingProcessorQuery<R>, (DeferredProcessorError, Self)> {
+        if self.caller != published || self.placement != placement {
+            return Err((DeferredProcessorError::WrongIdentity, self));
+        }
+        if self.reply != reply || replies.state(reply) != Ok(RootReplySlotState::Used) {
+            return Err((DeferredProcessorError::WrongReply, self));
+        }
+        if self.admission_sequence != admission_sequence {
+            return Err((DeferredProcessorError::WrongIngress, self));
+        }
+        if main_selector == self.reply.cap() {
+            return Err((DeferredProcessorError::ReplyStillSelected, self));
+        }
+        Ok(CancellingProcessorQuery { deferred: self })
+    }
 
     /// An unavailable worker or unresolved placement returns the same owner for a later
     /// transition-driven attempt. Only a known core and matching table job yield one permit.
@@ -142,7 +176,9 @@ impl<R: Copy + Eq> DeferredProcessorQuery<R> {
         if self.admission_sequence != admission_sequence {
             return Err((DeferredProcessorError::WrongIngress, self));
         }
-        if main_selector != 0 {
+        // A newer, unrelated Call may now own main. Selecting this old Reply again would
+        // permit a duplicate delivery of the parked processor request.
+        if main_selector == self.reply.cap() {
             return Err((DeferredProcessorError::ReplyStillSelected, self));
         }
         let Some(job) = job else {
@@ -158,6 +194,25 @@ impl<R: Copy + Eq> DeferredProcessorQuery<R> {
             Err(error) => return Err((DeferredProcessorError::Placement(error), self)),
         };
         Ok(ReadyProcessorQuery { deferred: self, job, core })
+    }
+}
+
+impl<R: Copy + Eq> CancellingProcessorQuery<R> {
+    pub fn reply(&self) -> RootReplyIdentity { self.deferred.reply }
+
+    /// # Safety
+    /// `stopped` must come from a positive Stop acknowledgement for this exact physical TCB,
+    /// and `cancelled` from checked cancellation of this exact hosted admission and Reply.
+    /// An attempted or uncertain effect cannot release the owner.
+    pub unsafe fn after_checked_native_cancel(
+        self,
+        stopped: bool,
+        cancelled: bool,
+    ) -> Result<(), (DeferredProcessorError, Self)> {
+        if !stopped || !cancelled {
+            return Err((DeferredProcessorError::CancelUncertain, self));
+        }
+        Ok(())
     }
 }
 

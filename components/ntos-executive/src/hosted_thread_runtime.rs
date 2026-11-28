@@ -968,7 +968,8 @@ impl HostedThreadRuntimeTable {
         caller: HostedThreadRuntime,
         route: nt_user_host::processor_route::ProcessorReadRoute,
         no_effect: nt_component_suspension::LiveJobNoEffect,
-    ) -> Result<(), (nt_user_host::processor_route::ProcessorRouteError,
+    ) -> Result<nt_component_suspension::LiveJobNoEffect,
+        (nt_user_host::processor_route::ProcessorRouteError,
         nt_user_host::processor_route::ProcessorReadRoute,
         nt_component_suspension::LiveJobNoEffect)> {
         let owner = match self.processor_placement_mut(caller) {
@@ -1375,7 +1376,8 @@ impl HostedThreadRuntimes {
         caller: HostedThreadRuntime,
         route: nt_user_host::processor_route::ProcessorReadRoute,
         no_effect: nt_component_suspension::LiveJobNoEffect,
-    ) -> Result<(), (nt_user_host::processor_route::ProcessorRouteError,
+    ) -> Result<nt_component_suspension::LiveJobNoEffect,
+        (nt_user_host::processor_route::ProcessorRouteError,
         nt_user_host::processor_route::ProcessorReadRoute,
         nt_component_suspension::LiveJobNoEffect)> {
         unsafe { (&mut *self.table).cancel_processor_route(caller, route, no_effect) }

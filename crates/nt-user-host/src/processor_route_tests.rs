@@ -166,6 +166,8 @@ fn route_admission_requires_exact_binding_placement_and_job_nonce() {
 fn pre_call_refusal_cancels_exact_placement_loan_without_retiring_hosted_reply() {
     let mut fixture = job_with_identity(binding(), placement().sched_context, false);
     let mut owner = read_owner();
+    let ready = deferred(&fixture).redrive_once(binding(), placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, 0, Some(fixture.job), Ok(2)).unwrap();
     let route = unsafe {
         ProcessorReadRoute::acquire(
             &mut owner, binding(), binding(), placement(), placement(), fixture.job,
@@ -179,7 +181,9 @@ fn pre_call_refusal_cancels_exact_placement_loan_without_retiring_hosted_reply()
             fixture.hosted_reply, &fixture.endpoint,
         )
     }.unwrap();
-    route.cancel_before_native(&mut owner, no_effect).unwrap();
+    let no_effect = route.cancel_before_native(&mut owner, no_effect).unwrap();
+    let deferred_again = ready.defer_no_effect(no_effect).unwrap();
+    assert_eq!(deferred_again.reply(), fixture.hosted_reply);
     assert!(owner.may_retire());
     assert_eq!(fixture.table.live_job(executor), Ok(None));
     assert_eq!(
@@ -552,11 +556,11 @@ fn foreign_no_effect_receipt_cannot_rearm_a_deferred_processor_query() {
 }
 
 #[test]
-fn processor_deferral_requires_zero_selector_and_retains_used_reply() {
+fn processor_deferral_rejects_old_selector_but_accepts_new_call_selector() {
     let fixture = job_with_identity(binding(), placement().sched_context, false);
     let deferred = deferred(&fixture);
-    // The exact physical CALLS row owns this delivered Call while main selector is zero.
-    // A selected main Reply must not be redriven as a second worker job.
+    // The exact CALLS row owns the old Reply. A later Call may now be selected, but
+    // reselecting the old Reply would permit its request to be delivered twice.
     let (error, deferred) = deferred.redrive_once(binding(), placement(),
         &fixture.hosted_owner, fixture.hosted_reply, 41, fixture.hosted_reply.cap(),
         Some(fixture.job), Ok(2)).unwrap_err();
@@ -564,7 +568,8 @@ fn processor_deferral_requires_zero_selector_and_retains_used_reply() {
     assert_eq!(fixture.hosted_owner.state(fixture.hosted_reply),
         Ok(nt_component_suspension::RootReplySlotState::Used));
     assert_eq!(deferred.redrive_once(binding(), placement(), &fixture.hosted_owner,
-        fixture.hosted_reply, 41, 0, Some(fixture.job), Ok(2)).unwrap().core(), 2);
+        fixture.hosted_reply, 41, fixture.hosted_reply.cap() + 1,
+        Some(fixture.job), Ok(2)).unwrap().core(), 2);
 }
 
 #[test]
@@ -582,4 +587,24 @@ fn prepared_processor_deferral_survives_uncertain_park_and_cancels_only_no_effec
     prepared.cancel_no_effect(&fixture.hosted_owner, fixture.hosted_reply.cap()).unwrap();
     assert_eq!(fixture.hosted_owner.state(fixture.hosted_reply),
         Ok(nt_component_suspension::RootReplySlotState::Used));
+}
+
+#[test]
+fn parked_processor_cancellation_requires_exact_caller_and_positive_stop() {
+    let fixture = job_with_identity(binding(), placement().sched_context, false);
+    let mut foreign = binding();
+    foreign.tcb += 1;
+    let (error, owner) = deferred(&fixture).begin_cancel(foreign, placement(),
+        &fixture.hosted_owner, fixture.hosted_reply, 41, 0).unwrap_err();
+    assert_eq!(error, DeferredProcessorError::WrongIdentity);
+    let cancelling = owner.begin_cancel(binding(), placement(), &fixture.hosted_owner,
+        fixture.hosted_reply, 41, 0).unwrap();
+    let (error, cancelling) = unsafe { cancelling.after_checked_native_cancel(false, false) }
+        .unwrap_err();
+    assert_eq!(error, DeferredProcessorError::CancelUncertain);
+    assert_eq!(cancelling.reply(), fixture.hosted_reply);
+    let (error, cancelling) = unsafe { cancelling.after_checked_native_cancel(true, false) }
+        .unwrap_err();
+    assert_eq!(error, DeferredProcessorError::CancelUncertain);
+    assert!(unsafe { cancelling.after_checked_native_cancel(true, true) }.is_ok());
 }
