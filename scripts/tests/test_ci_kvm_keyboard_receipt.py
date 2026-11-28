@@ -59,7 +59,9 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                       for event in events if event["type"] == "key"]
             self.assertTrue(set(qcodes) <= SCAN_CODES.keys())
             if name == "kvm_filebasic_interaction_steps.json":
-                self.assertEqual(len(qcodes), 524)
+                # Search types seven letters and Enter: sixteen make/break receipts
+                # replace the pointer-only shortcut click.
+                self.assertEqual(len(qcodes), 540)
 
 
 if __name__ == "__main__":
