@@ -4,7 +4,7 @@
 //! worker sees only the immutable loan and job identity. The loan stays pinned until the executor
 //! table proves both its private terminal/rearm and the hosted Reply owner's completion.
 
-use nt_component_suspension::{HostedJobOrigin, LiveJobId, LiveJobSettlement};
+use nt_component_suspension::{LiveJobId, LiveJobSettlement};
 
 use crate::thread_binding::ThreadBinding;
 use crate::thread_physical_placement::{
@@ -53,14 +53,14 @@ impl ProcessorReadRoute {
             || published_placement.tid != published.tid
             || published_placement.tcb != published.tcb
             || published_placement.sched_context <= 1
-            || HostedJobOrigin::new(
+            || !job.origin().matches(
                 published.pi,
                 published.process,
                 published.tid,
                 published.badge,
                 published.tcb,
                 published_placement.sched_context,
-            ) != Some(job.origin())
+            )
         {
             return Err(ProcessorRouteError::WrongIdentity);
         }

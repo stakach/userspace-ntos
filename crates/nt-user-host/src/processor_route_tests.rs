@@ -10,7 +10,7 @@ use nt_component_suspension::executor_local::{
 use nt_component_suspension::RootReplySlotTable;
 use nt_component_suspension::{
     ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorResume, ExecutorRun,
-    ExecutorState, ExecutorTable, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId,
+    ExecutorState, ExecutorTable, HostedIngressClaim, LiveHostedReplySettlementObservation, LiveJobId,
     LiveNormalTerminal, RootReplyIdentity,
 };
 
@@ -52,7 +52,7 @@ struct JobFixture {
     job: LiveJobId,
 }
 
-fn job_with_origin(origin: HostedJobOrigin) -> JobFixture {
+fn job_with_identity(thread: ThreadBinding<u8>, sched_context: u64) -> JobFixture {
     let (mut table, token) = ExecutorTable::try_new(1).unwrap();
     // SAFETY: the fixture represents a bootstrapped worker at its private receive.
     let _executor = unsafe { table.register(&token).unwrap() };
@@ -70,8 +70,16 @@ fn job_with_origin(origin: HostedJobOrigin) -> JobFixture {
     let endpoint = unsafe { PhysicalWorkerEndpointClaim::from_native(&tcb, 0x180, 1).unwrap() };
     let mut hosted_owner = RootReplySlotTable::new(1).unwrap();
     let hosted_reply = hosted_owner.insert_used(0x150).unwrap();
+    // SAFETY: this fixture models an authenticated native receive whose exact hosted Reply
+    // and published thread runtime are retained for the full live job.
+    let ingress = unsafe {
+        HostedIngressClaim::after_checked_native_ingress(
+            thread.pi, thread.process, thread.tid, thread.badge, thread.tcb,
+            sched_context, hosted_reply,
+        ).unwrap()
+    };
     let job = table
-        .bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, origin)
+        .bind_live_job(&run, &hosted_owner, hosted_reply, &endpoint, ingress)
         .unwrap();
     JobFixture {
         table,
@@ -87,21 +95,8 @@ fn job_with_origin(origin: HostedJobOrigin) -> JobFixture {
     }
 }
 
-fn origin() -> HostedJobOrigin {
-    let binding = binding();
-    HostedJobOrigin::new(
-        binding.pi,
-        binding.process,
-        binding.tid,
-        binding.badge,
-        binding.tcb,
-        placement().sched_context,
-    )
-    .unwrap()
-}
-
 fn job() -> JobFixture {
-    job_with_origin(origin())
+    job_with_identity(binding(), placement().sched_context)
 }
 
 fn read_owner() -> PlacementReadOwner {
@@ -168,16 +163,7 @@ fn a_valid_job_for_thread_b_cannot_borrow_thread_a_placement() {
             4 => thread_b.tcb += 1,
             _ => sc_b += 1,
         }
-        let origin_b = HostedJobOrigin::new(
-            thread_b.pi,
-            thread_b.process,
-            thread_b.tid,
-            thread_b.badge,
-            thread_b.tcb,
-            sc_b,
-        )
-        .unwrap();
-        let fixture = job_with_origin(origin_b);
+        let fixture = job_with_identity(thread_b, sc_b);
         let mut owner_a = read_owner();
         let result = unsafe {
             ProcessorReadRoute::acquire(

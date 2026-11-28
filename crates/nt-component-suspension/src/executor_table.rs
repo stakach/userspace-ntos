@@ -429,19 +429,53 @@ pub struct HostedJobOrigin {
 }
 
 impl HostedJobOrigin {
-    /// Construct only from the authenticated, revalidated hosted caller and published runtime.
-    /// Badge zero is a valid selector; physical TCB and SC caps must be real capabilities.
-    pub fn new(
+    /// Compare every field with the revalidated hosted runtime before lending placement.
+    pub fn matches(
+        self,
         pi: usize,
         process: ProcessIdentity,
         tid: u64,
         badge: u64,
         tcb: u64,
         sched_context: u64,
+    ) -> bool {
+        self == Self { pi, process, tid, badge, tcb, sched_context }
+    }
+}
+
+/// The retained ingress owner attests that this exact hosted Reply belongs to this validated
+/// caller/runtime incarnation. A numeric Reply selector or separately copied origin is not
+/// authority. Binding consumes this claim only after all checks pass.
+#[must_use = "bind the exact live job or retain this ingress claim after refusal"]
+#[derive(Debug)]
+pub struct HostedIngressClaim {
+    origin: HostedJobOrigin,
+    hosted_reply: RootReplyIdentity,
+}
+
+impl HostedIngressClaim {
+    /// # Safety
+    /// Root must have checked the native receive, the Reply owner's used identity, and the
+    /// published runtime for this PI, process generation, TID, badge, TCB and SC together.
+    /// It must retain that Reply and runtime through job settlement or explicit quarantine.
+    pub unsafe fn after_checked_native_ingress(
+        pi: usize,
+        process: ProcessIdentity,
+        tid: u64,
+        badge: u64,
+        tcb: u64,
+        sched_context: u64,
+        hosted_reply: RootReplyIdentity,
     ) -> Option<Self> {
-        (process.is_valid() && tid != 0 && tcb > 1 && sched_context > 1).then_some(Self {
-            pi, process, tid, badge, tcb, sched_context,
-        })
+        (process.is_valid() && tid != 0 && tcb > 1 && sched_context > 1 && hosted_reply.cap() != 0)
+            .then_some(Self {
+                origin: HostedJobOrigin { pi, process, tid, badge, tcb, sched_context },
+                hosted_reply,
+            })
+    }
+
+    pub const fn hosted_reply(&self) -> RootReplyIdentity {
+        self.hosted_reply
     }
 }
 
@@ -922,8 +956,8 @@ impl ExecutorTable {
 
     /// Retain the hosted Reply and exact worker endpoint before native Call. The unique job
     /// identity may be sent to the worker only after this record and its fault binding exist.
-    /// `origin` must come from the authenticated caller after the published hosted runtime was
-    /// revalidated; it is retained in the table-issued job identity for placement-loan admission.
+    /// The claim comes from the checked native ingress and published hosted runtime; its Reply
+    /// must be the exact Reply supplied here. Refusals return that claim without releasing it.
     /// The native route must retain the physical hosted Reply capability and its owner table
     /// entry, the endpoint claim, and both private Replies until exact settlement or teardown.
     /// These copied owner-issued identities are selectors; the model cannot own native caps.
@@ -933,36 +967,38 @@ impl ExecutorTable {
         hosted_owner: &RootReplySlotTable,
         hosted_reply: RootReplyIdentity,
         endpoint: &PhysicalWorkerEndpointClaim,
-        origin: HostedJobOrigin,
-    ) -> Result<LiveJobId, ExecutorError> {
+        ingress: HostedIngressClaim,
+    ) -> Result<LiveJobId, (ExecutorError, HostedIngressClaim)> {
         if run.token.table != self.id {
-            return Err(ExecutorError::WrongTable);
+            return Err((ExecutorError::WrongTable, ingress));
         }
         if self.state(run.executor) != Ok(ExecutorState::Running) {
-            return Err(ExecutorError::FaultBindingState);
+            return Err((ExecutorError::FaultBindingState, ingress));
         }
         let slot = &self.slots[run.executor.index as usize];
         if slot.live.is_some() {
-            return Err(ExecutorError::LiveJobOutstanding);
+            return Err((ExecutorError::LiveJobOutstanding, ingress));
         }
-        let fault = slot.fault.as_ref().ok_or(ExecutorError::FaultBindingState)?;
+        let Some(fault) = slot.fault.as_ref() else {
+            return Err((ExecutorError::FaultBindingState, ingress));
+        };
         let endpoint_identity = WorkerEndpointIdentity::from_claim(endpoint);
         if endpoint_identity.tcb != fault.binding.tcb
             || endpoint_identity.target_cap != fault.binding.target_cap
+            || ingress.hosted_reply != hosted_reply
             || hosted_reply == fault.binding.root_reply
             || hosted_reply == fault.binding.supervisor_reply
             || hosted_owner.state(hosted_reply) != Ok(RootReplySlotState::Used)
         {
-            return Err(ExecutorError::LiveJobIdentityMismatch);
+            return Err((ExecutorError::LiveJobIdentityMismatch, ingress));
         }
-        let next = self
-            .next_job_sequence
-            .checked_add(1)
-            .ok_or(ExecutorError::IdentityExhausted)?;
+        let Some(next) = self.next_job_sequence.checked_add(1) else {
+            return Err((ExecutorError::IdentityExhausted, ingress));
+        };
         let id = LiveJobId {
             table: self.id,
             sequence: self.next_job_sequence,
-            origin,
+            origin: ingress.origin,
         };
         self.next_job_sequence = next;
         self.slots[run.executor.index as usize].live = Some(LiveJobRecord {
