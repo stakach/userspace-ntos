@@ -54,6 +54,7 @@ MIGRATED_FILES = {
     "kernel": "kernel",
     "initrd.tar": "initrd.tar",
     "Windows/system32/ntdll.dll": "Windows/system32/ntdll.dll",
+    "Windows/system32/nt-seh-linkage.dll": "Windows/system32/nt-seh-linkage.dll",
     "IMPORTS.BIN": "IMPORTS.BIN",
 }
 RELEASED_ACPI = "Windows/system32/drivers/acpi.sys"
@@ -581,9 +582,10 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict) -> dict:
     if source_drivers != driver_inventory(DISK, offset):
         raise ContinuationError("source driver inventory differs from current image")
     # These production overlays are left on the installed disk. Refuse a code
-    # migration if one changed rather than silently booting an old companion DLL
-    # or native test driver with the new rootserver.
-    stable_overlays = ["simpleboot.cfg", "Windows/system32/nt-seh-linkage.dll"]
+    # migration if one changed rather than silently booting an old native test
+    # driver with the new rootserver. The source-built SEH helper migrates with
+    # the rootserver and ntdll through the verified file/readback path below.
+    stable_overlays = ["simpleboot.cfg"]
     release_tree = ROOT / "rust-micro/.tmp/libernt/tree"
     driver_stage = staged / "Windows/system32/drivers"
     if driver_stage.is_dir():
@@ -598,7 +600,7 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict) -> dict:
             expected = staged_file.read_bytes()
             if esp_file(DISK, offset, name) != expected or esp_file(source, offset, name) != expected:
                 raise ContinuationError(f"unmigrated production overlay {name} differs")
-        elif name != "Windows/system32/nt-seh-linkage.dll":
+        else:
             raise ContinuationError(f"production overlay {name} is missing")
     changes = {}
     for name, stage_name in MIGRATED_FILES.items():
