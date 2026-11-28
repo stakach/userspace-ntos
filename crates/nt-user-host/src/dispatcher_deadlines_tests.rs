@@ -1,5 +1,5 @@
 use super::*;
-use nt_delay_execution::{Deadline, Waiter};
+use nt_delay_execution::{Deadline, WaitActivation, Waiter};
 use nt_provider_wait::{ProviderDomainIdentity, ProviderTimerKind};
 
 fn now(monotonic_100ns: u64, system_time_100ns: u64) -> TimeSnapshot {
@@ -19,6 +19,13 @@ fn queue(deadline: Deadline) -> Queue {
             reply_cap: 17,
             thread_id: 23,
             badge: 29,
+            activation: WaitActivation {
+                process: nt_types::ProcessIdentity {
+                    pid: 19,
+                    generation: nt_types::ProcessGeneration::Hosted(1),
+                },
+                thread_generation: 1,
+            },
             observation: None,
         })
         .unwrap();
@@ -64,8 +71,10 @@ fn collection_preserves_due_records_across_dispatcher_handoff() {
         expected
     );
     assert_eq!(queue.len(), 1);
-    assert_eq!(queue.pop_due(now(110, 1_100)).unwrap().reply_cap, 17);
-    assert!(queue.pop_due(now(110, 1_100)).is_none());
+    let due = queue.begin_due(now(110, 1_100)).unwrap();
+    assert_eq!(due.reply_cap, 17);
+    assert!(queue.begin_due(now(110, 1_100)).is_none());
+    assert_eq!(queue.finish_exact(due, true), Some(due));
     assert!(timers.expire_next_due(now(110, 1_100)).is_some());
     assert!(timers.expire_next_due(now(110, 1_100)).is_none());
 }
@@ -106,12 +115,15 @@ fn a_timer_pass_keeps_its_snapshot_when_the_system_clock_changes_between_sources
         let mut queue = queue(Deadline::from_nt_timeout(Some(2_000), sampled));
         let mut timers = timers(2_000);
         let collected = DispatcherDeadlines::collect(&queue, Some(&timers), sampled);
-        let delay = queue.pop_due(sampled);
+        let delay = queue.begin_due(sampled);
 
         // A nested service adjusts system time after one source has already been scanned.
         clock.set_system_time(20, changed).unwrap();
         let expiry = timers.expire_next_due(sampled);
         assert_eq!(delay.is_some(), due);
+        if let Some(waiter) = delay {
+            assert_eq!(queue.finish_exact(waiter, true), Some(waiter));
+        }
         assert_eq!(expiry.is_some(), due);
         assert_eq!(collected.delay.is_some_and(|target| target <= 10), due);
         assert_eq!(
@@ -122,10 +134,11 @@ fn a_timer_pass_keeps_its_snapshot_when_the_system_clock_changes_between_sources
         let fresh = clock.snapshot(20);
         assert_ne!(fresh.clock_generation, sampled.clock_generation);
         if !due {
-            assert!(queue.pop_due(fresh).is_some());
+            let waiter = queue.begin_due(fresh).unwrap();
+            assert_eq!(queue.finish_exact(waiter, true), Some(waiter));
             assert!(timers.expire_next_due(fresh).is_some());
         }
-        assert!(queue.pop_due(fresh).is_none());
+        assert!(queue.begin_due(fresh).is_none());
         assert!(timers.expire_next_due(fresh).is_none());
     }
 }
