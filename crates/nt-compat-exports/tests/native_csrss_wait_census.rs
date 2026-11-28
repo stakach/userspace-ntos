@@ -23,10 +23,17 @@ fn startup_waits_sample_captured_generations_without_new_wake_authority() {
     assert!(object_finish.contains("record.caller.thread().generation()"));
     assert!(object_finish.contains("CSRSS_OBJECT_WAIT_SAMPLES.fetch_add(1"));
 
+    let activation = DELAY.split("fn delay_wait_activation(").nth(1).unwrap()
+        .split("unsafe fn delay_park(").next().unwrap();
+    assert!(activation.contains("capture_thread_process_identity(pi, thread_id)")
+        && activation.contains("handler.pm.thread_lifetime(")
+        && activation.contains("lifetime.generation()")
+        && activation.contains("WaitActivation"),
+        "delay ownership needs captured process and thread generations");
     let delay_park = DELAY.split("unsafe fn delay_park(").nth(1).unwrap()
         .split("unsafe fn delay_wake_due(").next().unwrap();
     for required in ["hosted_thread_pi_for_badge", "hosted_thread_tid_for_badge",
-        "hosted_process_generation", "thread_lifetime", "HostedProcessRole::Win32Subsystem"] {
+        "delay_wait_activation(handler, pi, thread_id)", "HostedProcessRole::Win32Subsystem"] {
         assert!(delay_park.contains(required), "delay park lacks exact {required}");
     }
     assert!(delay_park.find("observation:").unwrap() < delay_park.find("queue.insert(waiter)").unwrap());

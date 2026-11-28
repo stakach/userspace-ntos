@@ -100,9 +100,15 @@ fn processor_services_read_caller_placement_and_forward_rtl_exports() {
         && service.contains("xas_try_write_buf")
         && service.contains("STATUS_ACCESS_VIOLATION"),
         "processor services must return the caller core and check the four-byte output write");
-    assert!(table.contains("(NativeService::NtGetCurrentProcessorNumber, 0x446)")
+    assert!(table.contains("#[cfg(not(feature = \"executor-processor-number-route\"))]")
+        && table.contains("(NativeService::NtGetCurrentProcessorNumber,")
+        && table.contains("nt_syscall_abi::NT_GET_CURRENT_PROCESSOR_NUMBER_SSN)")
         && table.contains("(NativeService::NtGetCurrentProcessorNumberEx, 0x447)"),
-        "both released ntdll service numbers must be published");
+        "default scalar table registration and the Ex service must retain their released SSNs");
+    let ingress = std::fs::read_to_string(root.join("components/ntos-executive/src/executor/syscall.rs")).unwrap();
+    assert!(ingress.contains("NativeIngressRoute::select_with_processor_route(")
+        && ingress.contains("cfg!(feature = \"executor-processor-number-route\")"),
+        "the feature-enabled ULONG service must use its dedicated ingress route");
     let rtl = method(&exports, "pub unsafe extern \"system\" fn rtl_get_current_processor_number()", "/// `RtlIsProcessorFeaturePresent");
     assert!(rtl.contains("nt_get_current_processor_number()")
         && rtl.contains("nt_get_current_processor_number_ex(processor_number as u64)"),
