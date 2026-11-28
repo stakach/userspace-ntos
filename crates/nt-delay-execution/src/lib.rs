@@ -120,16 +120,29 @@ pub struct Waiter {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WaitPhase { Waiting, DueEntered, CancelEntered }
+enum WaitPhase {
+    Waiting,
+    DueEntered,
+    CancelEntered,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct WaitSlot { waiter: Waiter, phase: WaitPhase }
+struct WaitSlot {
+    waiter: Waiter,
+    phase: WaitPhase,
+}
 
 pub struct Queue {
     slots: Vec<Option<WaitSlot>>,
     next_sequence: u64,
     allocation_failures: u64,
     store_failures: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InsertError {
+    SequenceExhausted,
+    Capacity,
 }
 
 impl Queue {
@@ -155,25 +168,31 @@ impl Queue {
         true
     }
 
-    pub fn insert(&mut self, mut waiter: Waiter) -> Result<(), Waiter> {
+    pub fn insert(&mut self, mut waiter: Waiter) -> Result<(), InsertError> {
         let Some(next_sequence) = self.next_sequence.checked_add(1) else {
             self.store_failures = self.store_failures.saturating_add(1);
-            return Err(waiter);
+            return Err(InsertError::SequenceExhausted);
         };
         if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
             waiter.sequence = self.next_sequence;
             self.next_sequence = next_sequence;
-            *slot = Some(WaitSlot { waiter, phase: WaitPhase::Waiting });
+            *slot = Some(WaitSlot {
+                waiter,
+                phase: WaitPhase::Waiting,
+            });
             return Ok(());
         }
         if self.slots.len() == self.slots.capacity() && self.slots.try_reserve(1).is_err() {
             self.allocation_failures = self.allocation_failures.saturating_add(1);
             self.store_failures = self.store_failures.saturating_add(1);
-            return Err(waiter);
+            return Err(InsertError::Capacity);
         }
         waiter.sequence = self.next_sequence;
         self.next_sequence = next_sequence;
-        self.slots.push(Some(WaitSlot { waiter, phase: WaitPhase::Waiting }));
+        self.slots.push(Some(WaitSlot {
+            waiter,
+            phase: WaitPhase::Waiting,
+        }));
         Ok(())
     }
 
@@ -189,9 +208,14 @@ impl Queue {
     /// Claim the oldest due waiter's Reply without releasing the queue owner. A failed or
     /// uncertain native Reply keeps this phase and cannot rearm or resend it.
     pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<Waiter> {
-        let index = self.slots.iter().enumerate()
-            .filter_map(|(index, slot)| slot.filter(|slot| slot.phase == WaitPhase::Waiting)
-                .map(|slot| (index, slot.waiter)))
+        let index = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                slot.filter(|slot| slot.phase == WaitPhase::Waiting)
+                    .map(|slot| (index, slot.waiter))
+            })
             .filter(|(_, waiter)| waiter.deadline.is_due(now))
             .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
             .map(|(index, _)| index)?;
@@ -201,11 +225,19 @@ impl Queue {
     }
 
     /// Select only the lifetime currently being torn down, even if its TID was recycled.
-    pub fn oldest_thread_exact(&self, thread_id: u64, activation: WaitActivation) -> Option<Waiter> {
-        self.slots.iter().flatten()
-            .filter(|slot| slot.waiter.thread_id == thread_id
-                && slot.waiter.activation == activation
-                && slot.phase != WaitPhase::CancelEntered)
+    pub fn oldest_thread_exact(
+        &self,
+        thread_id: u64,
+        activation: WaitActivation,
+    ) -> Option<Waiter> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|slot| {
+                slot.waiter.thread_id == thread_id
+                    && slot.waiter.activation == activation
+                    && slot.phase != WaitPhase::CancelEntered
+            })
             .min_by_key(|slot| slot.waiter.sequence)
             .map(|slot| slot.waiter)
     }
@@ -213,34 +245,53 @@ impl Queue {
     /// A native Stop may cancel a due Reply that was already entered. Its exact owner stays
     /// retained until cancellation is positively acknowledged.
     pub fn begin_cancel_exact(&mut self, waiter: Waiter) -> bool {
-        let Some(slot) = self.slots.iter_mut().flatten()
-            .find(|slot| slot.waiter == waiter) else { return false; };
-        if slot.phase == WaitPhase::CancelEntered { return false; }
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.waiter == waiter)
+        else {
+            return false;
+        };
+        if slot.phase == WaitPhase::CancelEntered {
+            return false;
+        }
         slot.phase = WaitPhase::CancelEntered;
         true
     }
 
     /// Only a positive result for the same entered activation permits Reply and slot reuse.
     pub fn finish_exact(&mut self, waiter: Waiter, completed: bool) -> Option<Waiter> {
-        if !completed { return None; }
-        let slot = self.slots.iter_mut().find(|slot| slot.as_ref()
-            .is_some_and(|slot| slot.waiter == waiter
-                && slot.phase != WaitPhase::Waiting))?;
+        if !completed {
+            return None;
+        }
+        let slot = self.slots.iter_mut().find(|slot| {
+            slot.as_ref()
+                .is_some_and(|slot| slot.waiter == waiter && slot.phase != WaitPhase::Waiting)
+        })?;
         slot.take().map(|slot| slot.waiter)
     }
 
     pub fn has_thread_exact(&self, waiter: Waiter) -> bool {
-        self.slots.iter().flatten().any(|slot| slot.waiter == waiter)
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.waiter == waiter)
     }
 
     /// Read-only teardown preflight: a thread with no delay owner needs no activation lookup.
     pub fn has_thread_id(&self, thread_id: u64) -> bool {
-        self.slots.iter().flatten().any(|slot| slot.waiter.thread_id == thread_id)
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.waiter.thread_id == thread_id)
     }
 
     pub fn has_thread_activation(&self, thread_id: u64, activation: WaitActivation) -> bool {
-        self.slots.iter().flatten().any(|slot| slot.waiter.thread_id == thread_id
-            && slot.waiter.activation == activation)
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.waiter.thread_id == thread_id && slot.waiter.activation == activation)
     }
 
     pub fn len(&self) -> usize {
@@ -291,10 +342,13 @@ impl Queue {
     }
 
     fn pop_thread(&mut self, thread_id: u64) -> Option<Waiter> {
-        let waiter = self.slots.iter().flatten()
-            .filter(|slot| slot.phase == WaitPhase::Waiting
-                && slot.waiter.thread_id == thread_id)
-            .min_by_key(|slot| slot.waiter.sequence)?.waiter;
+        let waiter = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|slot| slot.phase == WaitPhase::Waiting && slot.waiter.thread_id == thread_id)
+            .min_by_key(|slot| slot.waiter.sequence)?
+            .waiter;
         self.begin_cancel_exact(waiter).then_some(())?;
         self.finish_exact(waiter, true)
     }
@@ -327,9 +381,13 @@ mod tests {
             reply_cap: thread_id + 100,
             thread_id,
             badge: thread_id + 10,
-            activation: WaitActivation { process: nt_types::ProcessIdentity { pid: 4,
-                generation: nt_types::ProcessGeneration::Hosted(1) },
-                thread_generation: thread_id },
+            activation: WaitActivation {
+                process: nt_types::ProcessIdentity {
+                    pid: 4,
+                    generation: nt_types::ProcessGeneration::Hosted(1),
+                },
+                thread_generation: thread_id,
+            },
             observation: None,
         }
     }

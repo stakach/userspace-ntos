@@ -15,9 +15,13 @@ fn waiter(deadline: Deadline, thread_id: u64) -> Waiter {
         reply_cap: thread_id + 100,
         thread_id,
         badge: thread_id + 200,
-        activation: WaitActivation { process: nt_types::ProcessIdentity { pid: 4,
-            generation: nt_types::ProcessGeneration::Hosted(1) },
-            thread_generation: thread_id },
+        activation: WaitActivation {
+            process: nt_types::ProcessIdentity {
+                pid: 4,
+                generation: nt_types::ProcessGeneration::Hosted(1),
+            },
+            thread_generation: thread_id,
+        },
         observation: None,
     }
 }
@@ -149,7 +153,7 @@ fn exhausted_sequence_cannot_alias_an_older_timer_ticket() {
     let replacement = waiter(due_time(-20, 200, 1_100), 8);
     assert_eq!(
         queue.insert(replacement),
-        Err(replacement),
+        Err(super::InsertError::SequenceExhausted),
         "sequence exhaustion must refuse a new timer instead of enabling ABA"
     );
     assert_eq!(queue.len(), 0);

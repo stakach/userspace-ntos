@@ -15,9 +15,13 @@ fn waiter(thread_generation: u64) -> Waiter {
         reply_cap: 300,
         thread_id: 7,
         badge: 200,
-        activation: WaitActivation { process: nt_types::ProcessIdentity { pid: 4,
-            generation: nt_types::ProcessGeneration::Hosted(1) },
-            thread_generation },
+        activation: WaitActivation {
+            process: nt_types::ProcessIdentity {
+                pid: 4,
+                generation: nt_types::ProcessGeneration::Hosted(1),
+            },
+            thread_generation,
+        },
         observation: Some(WaitDiagnostic {
             process_id: 4,
             process_generation: 1,
@@ -54,7 +58,10 @@ fn uncertain_cancel_keeps_exact_waiter_and_blocks_thread_retirement() {
     // The Reply and TCB/SC dependency remain, and no second cancel may be entered.
     assert_eq!(queue.finish_exact(selected, false), None);
     assert!(queue.has_thread_exact(selected));
-    assert!(!queue.is_empty(), "retained delay owner must block retirement");
+    assert!(
+        !queue.is_empty(),
+        "retained delay owner must block retirement"
+    );
     assert!(!queue.begin_cancel_exact(selected));
     assert_eq!(queue.finish_exact(selected, true), Some(selected));
     assert!(queue.is_empty());
@@ -75,7 +82,11 @@ fn stale_thread_activation_cannot_cancel_recycled_waiter() {
     let replacement = queue.begin_due(now(110)).expect("new activation entered");
     assert_ne!(replacement.sequence, stale.sequence);
     assert_ne!(replacement.observation, stale.observation);
-    assert_eq!(queue.len(), 1, "stale cancellation must retain the new owner");
+    assert_eq!(
+        queue.len(),
+        1,
+        "stale cancellation must retain the new owner"
+    );
 }
 
 #[test]
@@ -86,7 +97,10 @@ fn unrelated_thread_teardown_needs_no_delay_activation() {
     assert!(!queue.has_thread_id(8));
     let selected = queue.begin_due(now(110)).unwrap();
     assert_eq!(queue.finish_exact(selected, false), None);
-    assert!(queue.has_thread_id(7), "uncertain Reply retains the owning thread");
+    assert!(
+        queue.has_thread_id(7),
+        "uncertain Reply retains the owning thread"
+    );
     assert_eq!(queue.finish_exact(selected, true), Some(selected));
     assert!(!queue.has_thread_id(7));
 }
