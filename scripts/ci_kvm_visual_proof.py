@@ -197,17 +197,25 @@ def contains_start_menu_search_box(text):
 
 
 def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0)):
-    """Require the narrow insertion caret, not a pointer or QMP acknowledgement."""
+    """Require the Start edit border and insertion caret, not pointer position."""
     left, top = origin
     x = SEARCH_CARET_X - left
     rows = [y - top for y in SEARCH_CARET_ROWS]
-    if not (1 <= x < width - 1 and rows[0] >= 0 and rows[-1] < height):
+    anchors = ((12, 690), (13, 690), (17, 678), (17, 680))
+    if not (1 <= x < width - 1 and rows[0] >= 0 and rows[-1] < height
+            and all(0 <= ax - left < width and 0 <= ay - top < height
+                    for ax, ay in anchors)):
         return False
 
     def pixel(column, row):
         offset = (row * width + column) * 3
         return pixels[offset:offset + 3]
 
+    border = (pixel(12 - left, 690 - top), pixel(17 - left, 678 - top))
+    interior = (pixel(13 - left, 690 - top), pixel(17 - left, 680 - top))
+    if (any(not 75 <= min(rgb) <= max(rgb) <= 110 for rgb in border)
+            or any(max(rgb) > 50 for rgb in interior)):
+        return False
     bright = sum(min(pixel(x, row)) >= 170 for row in rows)
     left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
     right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)

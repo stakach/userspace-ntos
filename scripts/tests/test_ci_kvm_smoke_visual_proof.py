@@ -23,7 +23,7 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
 
 class SearchFocusFrameTests(unittest.TestCase):
     def test_recorded_unfocused_placeholder_cannot_prove_focus(self):
-        # Exact source frames, cropped to x=17..23, y=683..700. The failed
+        # Exact source frames, cropped to x=12..23, y=678..700. The failed
         # 46199510408 click landed inside the edit but left its placeholder and
         # no caret; both 46193293774 successful boots show the insertion caret.
         # Original SHA-256: failed f56cf2fb78b1d04b6af801a6782b68b9f746ae1e419ee51857b6adb6cc57b1bc;
@@ -40,10 +40,10 @@ class SearchFocusFrameTests(unittest.TestCase):
                 crop = gzip.decompress((fixture / name).read_bytes())
                 magic, dimensions, max_value, pixels = crop.split(b"\n", 3)
                 self.assertEqual((magic, dimensions, max_value),
-                                 (b"P6", b"7 18", b"255"))
+                                 (b"P6", b"12 23", b"255"))
                 self.assertEqual(
                     ci_kvm_visual_proof.contains_search_focus_caret(
-                        7, 18, pixels, origin=(17, 683)), expected)
+                        12, 23, pixels, origin=(12, 678)), expected)
 
 
 BOOT1_OCR = ("C:\\Windows\\svstem32\\cmd.exe\n"
