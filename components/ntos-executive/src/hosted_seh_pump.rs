@@ -205,9 +205,15 @@ impl SehPump {
         words: [u64; 5],
     ) -> bool {
         if self.pending_cpu_fault.is_some() || self.active.len() >= 64 {
+            super::trace_win32k_root_probe_fault(
+                channel, reply, badge, words[0], words[1], b"seh-busy", self.active.len() as u64,
+            );
             return false;
         }
         let Some(captured) = stack::capture_cpu_fault(channel, reply, badge, label, words) else {
+            super::trace_win32k_root_probe_fault(
+                channel, reply, badge, words[0], words[1], b"capture-refused", 0,
+            );
             return false;
         };
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -232,7 +238,13 @@ impl SehPump {
         });
         // A rejected syscall is not proof that no register was installed. Keep the pending fault
         // and let the pump wall/stop this exact physical dispatch; never issue the write again.
-        unsafe { crate::thread_context::write(channel.tcb, &redirect, false).is_ok() }
+        let written = unsafe { crate::thread_context::write(channel.tcb, &redirect, false).is_ok() };
+        if !written {
+            super::trace_win32k_root_probe_fault(
+                channel, reply, badge, words[0], words[1], b"register-write-refused", 0,
+            );
+        }
+        written
     }
 
     fn retire_abandoned(&mut self, restored_rsp: Option<u64>) -> Option<()> {

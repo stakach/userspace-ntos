@@ -9,8 +9,8 @@ use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_io_manager::HostedDomainIdentity;
 use nt_unwind::{
     exception_walk::{
-        ExceptionImageReader, ExceptionWalk, FirstRaiseStep, HandlerInvocation, WalkError,
-        WalkMode, WalkStep,
+        ExceptionImageError, ExceptionImageReader, ExceptionWalk, FirstRaiseStep,
+        HandlerInvocation, WalkError, WalkMode, WalkStep,
     },
     raw_context::{RawContext, RawContextCaptureError, RawContextRestoreError},
     hardware_fault,
@@ -428,15 +428,22 @@ pub(crate) fn capture_cpu_fault(
         if original_rsp > high || entry_rsp.checked_sub(0x4000)? < low {
             return None;
         }
+        let mut walk_refusal = None;
         let step = with_catalog(channel, reply_cap, |catalog| {
-            let mut walk = ExceptionWalk::new(
+            let mut walk = match ExceptionWalk::new(
                 WalkMode::Search,
                 exception,
                 raw.to_context(),
                 low,
                 high,
                 64,
-            ).ok()?
+            ) {
+                Ok(walk) => walk,
+                Err(error) => {
+                    walk_refusal = Some(error);
+                    return None;
+                }
+            }
             .with_foreign_boundary(
                 linkage.image_base,
                 (linkage.foreign_call2_va - linkage.image_base) as u32,
@@ -446,13 +453,23 @@ pub(crate) fn capture_cpu_fault(
                 (linkage.foreign_call16_va - linkage.image_base) as u32,
             );
             loop {
-                match walk.step(catalog, stack).ok()? {
-                    WalkStep::Continue(next) => walk = next,
-                    WalkStep::Invoke(handler) => break Some(FirstRaiseStep::Invoke(handler)),
-                    WalkStep::Complete(outcome) => break Some(FirstRaiseStep::Complete(outcome)),
+                match walk.step(catalog, stack) {
+                    Ok(WalkStep::Continue(next)) => walk = next,
+                    Ok(WalkStep::Invoke(handler)) => break Some(FirstRaiseStep::Invoke(handler)),
+                    Ok(WalkStep::Complete(outcome)) => break Some(FirstRaiseStep::Complete(outcome)),
+                    Err(error) => {
+                        walk_refusal = Some(error);
+                        break None;
+                    }
                 }
             }
-        })??;
+        });
+        if let Some(error) = walk_refusal {
+            crate::spawn_hosts::trace_win32k_root_probe_fault(
+                channel, reply_cap, badge, words[0], words[1], walk_refusal_stage(error), 0,
+            );
+        }
+        let step = step??;
         Some(CapturedCpuFault {
             source: reader.fault_source(),
             first: SehRaiseFirstPass { captured: raw, step },
@@ -461,6 +478,17 @@ pub(crate) fn capture_cpu_fault(
             registers: snapshot.registers,
         })
     })?
+}
+
+fn walk_refusal_stage(error: WalkError) -> &'static [u8] {
+    match error {
+        WalkError::ImageLookup(ExceptionImageError::UnknownImage) => b"walk-unknown-image",
+        WalkError::ImageLookup(ExceptionImageError::UnreadableImage) => b"walk-unreadable-image",
+        WalkError::ImageLookup(ExceptionImageError::CorruptFunctionTable) => b"walk-corrupt-image",
+        WalkError::StackRead | WalkError::BadStack | WalkError::InvalidStackBounds => b"walk-stack",
+        WalkError::UnwindData | WalkError::BadFunctionTable => b"walk-unwind-data",
+        _ => b"walk-other",
+    }
 }
 
 impl StackReader for HostedStackReader {

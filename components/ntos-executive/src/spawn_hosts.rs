@@ -1515,6 +1515,43 @@ unsafe fn pump_wall_state_diag(ch: &PumpChannel, outcome: PumpLoopOutcome) {
     crate::print_str(b"\n");
 }
 
+/// One bounded receipt for an executive export fault reached through a win32k physical lane.
+/// These copied selectors diagnose admission only; the fault Reply and lane stay with the pump.
+pub(crate) fn trace_win32k_root_probe_fault(
+    ch: &PumpChannel,
+    reply: u64,
+    badge: u64,
+    rip: u64,
+    address: u64,
+    stage: &[u8],
+    detail: u64,
+) {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    if ch.caps.kind != ReqKind::Syscall || address != 0 || !pump_addr_in_root_image(rip)
+        || REFUSALS.fetch_add(1, Ordering::Relaxed) >= 8
+    {
+        return;
+    }
+    let lane = ch.ingress_route.map(|route| route.identity().lane);
+    crate::print_str(b"[win32k-root-fault] stage=");
+    crate::print_str(stage);
+    crate::print_str(b" tcb=");
+    crate::print_u64(ch.tcb);
+    crate::print_str(b" reply=");
+    crate::print_u64(reply);
+    crate::print_str(b" badge=");
+    crate::print_u64(badge);
+    crate::print_str(b" lane/gen=");
+    crate::print_u64(lane.map_or(0, |lane| lane.index as u64));
+    crate::print_str(b"/");
+    crate::print_u64(lane.map_or(0, |lane| lane.generation));
+    crate::print_str(b" rip=");
+    pump_print_hex64(rip);
+    crate::print_str(b" detail=");
+    crate::print_u64(detail);
+    crate::print_str(b"\n");
+}
+
 /// PROOF-OF-WIRING counters: `component_pump` increments these per SERVICED dispatch, tagged by
 /// `ReqKind`. They are the durable evidence that a component's live traffic actually flows through
 /// the SHARED harness pump (not the retired bespoke inline loop). The `exec_fsd_on_shared_harness`
@@ -5898,9 +5935,15 @@ unsafe fn component_pump_loop(
             continue;
         } else if label == 6 {
             outcome.accounting.record_fault();
+            let win32k_seh_linked = ch.caps.kind == ReqKind::Syscall
+                && crate::win32k_seh_image::linkage(ch, *reply_cap).is_some();
+            if ch.caps.kind == ReqKind::Syscall && !win32k_seh_linked {
+                trace_win32k_root_probe_fault(
+                    ch, *reply_cap, msg.badge, msg.m0, msg.m1, b"linkage-refused", 0,
+                );
+            }
             let native_fault = (ch.caps.kind == ReqKind::Irp
-                || (ch.caps.kind == ReqKind::Syscall
-                    && crate::win32k_seh_image::linkage(ch, *reply_cap).is_some()))
+                || win32k_seh_linked)
                 && (msg.m3 & 1 != 0
                     || msg.m1 < 0x10000
                     || msg.m1 >= 0x0000_8000_0000_0000
