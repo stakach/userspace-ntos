@@ -10,7 +10,7 @@ use nt_unwind::{
 };
 use sha2::{Digest, Sha256};
 
-const EXPORTS: [&str; 15] = [
+const EXPORTS: [&str; 17] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -26,6 +26,8 @@ const EXPORTS: [&str; 15] = [
     "SehFaultDispatch",
     "SehRaiseAccessViolation",
     "SehUnwind",
+    "SehProbeForWrite",
+    "SehProbePaintMarker",
 ];
 const RAISE_PROLOGUE: [u8; 8] = [0x9c, 0x48, 0x81, 0xec, 0xf0, 0x04, 0x00, 0x00];
 const RAISE_UNWIND_CODES: [u8; 6] = [8, 1, 0x9e, 0, 1, 2];
@@ -37,6 +39,13 @@ const RESUME_TRANSFER: [u8; 11] = [
     0x48, 0x8d, 0x62, 0xe0, 0x5a, 0x9d, 0xc2, 0x08, 0, 0x0f, 0x0b,
 ];
 const RESUME_FUNCTION_LEN: u32 = 0xb4;
+const PROBE_FOR_WRITE_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xec, 0x48];
+const PROBE_FOR_WRITE_UNWIND_CODES: [u8; 2] = [4, 0x82];
+// Reviewed x64 validation, first-byte page RMW, callback and PE-owned paint witness store.
+const PROBE_FOR_WRITE_CODE_SHA256: [u8; 32] = [
+    0x4f, 0x02, 0xda, 0xa4, 0xdf, 0xbc, 0x5d, 0xf9, 0xc9, 0x1d, 0x04, 0x2e, 0xbc, 0xc2, 0x53, 0x36,
+    0xce, 0x48, 0xfd, 0xce, 0x35, 0xc2, 0x7e, 0xb6, 0x02, 0xfb, 0x1c, 0x0e, 0xd7, 0x81, 0x13, 0x82,
+];
 const RESUME_CODE_SHA256: [u8; 32] = [
     0x38, 0xe2, 0x78, 0xe1, 0xc3, 0x86, 0xb3, 0x2a, 0xa0, 0x9f, 0x0f, 0x1b, 0xcd, 0x1e, 0x70, 0x0b,
     0x7e, 0x34, 0x5c, 0xeb, 0x0b, 0x6e, 0x83, 0x21, 0xee, 0x67, 0x67, 0x1d, 0xd1, 0xb6, 0x65, 0xd6,
@@ -574,6 +583,76 @@ fn verify_dispatch_slot(
     Ok(())
 }
 
+fn verify_probe_for_write_entry(
+    pe: &PeFile<'_>,
+    mapped: &nt_pe_loader::MappedImage,
+    image: &BorrowedExceptionImage<'_>,
+    export: &ExportedSymbol,
+) -> Result<(), String> {
+    let pc = mapped
+        .load_base
+        .checked_add(u64::from(export.rva))
+        .ok_or("probe-for-write entry VA overflow")?;
+    let function = match image.lookup_exception_function(pc) {
+        Ok(ExceptionFunction::Function {
+            image_base,
+            function,
+        }) if image_base == mapped.load_base && function.begin == export.rva => function,
+        other => return Err(format!("SehProbeForWrite lacks exact runtime function: {other:?}")),
+    };
+    let header_bytes: [u8; 4] = mapped
+        .bytes
+        .get(function.unwind_info as usize..function.unwind_info as usize + 4)
+        .ok_or("SehProbeForWrite unwind header outside image")?
+        .try_into()
+        .map_err(|_| "SehProbeForWrite unwind header malformed")?;
+    let header = UnwindInfoHeader::parse(&header_bytes);
+    let function_len = function
+        .end
+        .checked_sub(function.begin)
+        .ok_or("SehProbeForWrite runtime function reversed")? as usize;
+    let code = mapped
+        .bytes
+        .get(function.begin as usize..function.end as usize)
+        .ok_or("SehProbeForWrite body outside image")?;
+    let digest = Sha256::digest(code);
+    if header.version != 1
+        || header.flags != 0
+        || header.is_chained()
+        || header.size_of_prolog != PROBE_FOR_WRITE_PROLOGUE.len() as u8
+        || header.count_of_codes != 1
+        || header.frame_register != 0
+        || header.frame_offset != 0
+        || function_len != 251
+        || digest.as_slice() != PROBE_FOR_WRITE_CODE_SHA256
+        || mapped.bytes.get(export.rva as usize..export.rva as usize + 4)
+            != Some(PROBE_FOR_WRITE_PROLOGUE.as_slice())
+        || mapped.bytes.get(function.unwind_info as usize + 4..function.unwind_info as usize + 6)
+            != Some(PROBE_FOR_WRITE_UNWIND_CODES.as_slice())
+        || mapped.bytes.get(function.end as usize - 2..function.end as usize)
+            != Some(&[0x0f, 0x0b][..])
+        || !pe.sections().iter().any(|section| {
+            section.name_str() == ".text"
+                && section_contains(section, export.rva, function_len)
+                && section.is_readable()
+                && section.is_executable()
+                && !section.is_writable()
+        })
+        || !pe.sections().iter().any(|section| {
+            section_contains(section, function.unwind_info, 4)
+                && section.is_readable()
+                && !section.is_writable()
+                && !section.is_executable()
+        })
+    {
+        return Err(format!(
+            "SehProbeForWrite code or unwind metadata invalid: len={} sha256={digest:x}",
+            code.len()
+        ));
+    }
+    Ok(())
+}
+
 fn verify_fault_entry(
     pe: &PeFile<'_>,
     mapped: &nt_pe_loader::MappedImage,
@@ -854,6 +933,12 @@ fn verify(path: &str) -> Result<(), String> {
     let exports = pe
         .exports()
         .map_err(|error| format!("exports: {error:?}"))?;
+    if !exports.iter().any(|export| export.name == "SehProbeForWrite") {
+        return Err("missing SehProbeForWrite export in source-built PE".into());
+    }
+    if !exports.iter().any(|export| export.name == "SehProbePaintMarker") {
+        return Err("missing SehProbePaintMarker slot in source-built PE".into());
+    }
     if !exact_exports(&exports) {
         return Err(format!("unexpected exports: {exports:?}"));
     }
@@ -878,12 +963,17 @@ fn verify(path: &str) -> Result<(), String> {
         if export.name == "SehRaiseDispatch"
             || export.name == "SehUnwindDispatch"
             || export.name == "SehFaultDispatch"
+            || export.name == "SehProbePaintMarker"
         {
             verify_dispatch_slot(&pe, &mapped, &export)?;
             continue;
         }
         if export.name == "SehRaiseStatus" {
             verify_raise_entry(&pe, &mapped, &image, &export)?;
+            continue;
+        }
+        if export.name == "SehProbeForWrite" {
+            verify_probe_for_write_entry(&pe, &mapped, &image, &export)?;
             continue;
         }
         if export.name == "SehRaiseAccessViolation" {

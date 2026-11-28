@@ -13,6 +13,7 @@
  *                                    void *context_record, void *dispatcher_context);
  * void SehRaiseStatus(uint32_t status);
  * void SehRaiseAccessViolation(void);  // does not return
+ * void SehProbeForWrite(void *address, size_t length, size_t alignment);
  * void SehUnwindEx(void *target_frame, void *target_ip, void *exception_record,
  *                  void *return_value, void *context_record, void *history_table);
  * void SehUnwind(void *target_frame, void *target_ip, void *exception_record,
@@ -431,6 +432,95 @@ SehRaiseAccessViolation:
     jmp SehRaiseStatus
     .seh_endproc
 
+    /* Keep both the page touch and the paint witness store in this admitted PE
+       frame. A fault can then unwind through its Win64 metadata to win32k's
+       caller, without placing an unadmitted root-ELF frame on that path. */
+    .globl SehProbeForWrite
+    .seh_proc SehProbeForWrite
+SehProbeForWrite:
+    subq $0x48, %rsp
+    .seh_stackalloc 0x48
+    .seh_endprologue
+    movq %rcx, 0x20(%rsp)
+    movq %rdx, 0x28(%rsp)
+    movq %r8, 0x30(%rsp)
+    testq %rdx, %rdx
+    jz .Lprobe_done
+
+    /* Match validate_user_probe's supported alignment set. */
+    cmpq $1, %r8
+    je .Lprobe_alignment_valid
+    cmpq $2, %r8
+    je .Lprobe_alignment_valid
+    cmpq $4, %r8
+    je .Lprobe_alignment_valid
+    cmpq $8, %r8
+    je .Lprobe_alignment_valid
+    cmpq $16, %r8
+    je .Lprobe_alignment_valid
+    movl $0xc000000d, %ecx  /* STATUS_INVALID_PARAMETER */
+    callq SehRaiseStatus
+    ud2
+.Lprobe_alignment_valid:
+    leaq -1(%r8), %rax
+    testq %rax, %rcx
+    jnz .Lprobe_misaligned
+    leaq -1(%rdx), %rax
+    addq %rcx, %rax
+    jc .Lprobe_access_violation
+    movabsq $0x00007fffffff0000, %r9
+    cmpq %r9, %rax
+    jae .Lprobe_access_violation
+
+    movq %rcx, %r10
+    movq %rax, %r11
+    shrq $12, %r11
+.Lprobe_page:
+    movb (%r10), %al
+    movb %al, (%r10)
+    movq %r10, %r9
+    shrq $12, %r9
+    cmpq %r11, %r9
+    je .Lprobe_marker
+    andq $-4096, %r10
+    addq $4096, %r10
+    jmp .Lprobe_page
+
+.Lprobe_marker:
+    movq 0x20(%rsp), %rcx
+    movq 0x28(%rsp), %rdx
+    movq 0x30(%rsp), %r8
+    movq SehProbePaintMarker(%rip), %rax
+    testq %rax, %rax
+    jz .Lprobe_unbound
+    callq *%rax
+    testq %rax, %rax
+    jz .Lprobe_done
+    cmpq $16, %rax
+    je .Lprobe_store_marker
+    cmpq $72, %rax
+    jne .Lprobe_unbound
+.Lprobe_store_marker:
+    movq 0x20(%rsp), %rcx
+    movq %rax, 112(%rcx)
+.Lprobe_done:
+    addq $0x48, %rsp
+    retq
+
+.Lprobe_misaligned:
+    movl $0x80000002, %ecx  /* STATUS_DATATYPE_MISALIGNMENT */
+    callq SehRaiseStatus
+    ud2
+.Lprobe_access_violation:
+    movl $0xc0000005, %ecx  /* STATUS_ACCESS_VIOLATION */
+    callq SehRaiseStatus
+    ud2
+.Lprobe_unbound:
+    movl $0xc000000d, %ecx  /* invalid internal callback descriptor */
+    callq SehRaiseStatus
+    ud2
+    .seh_endproc
+
     /* ReactOS RtlUnwind passes a private CONTEXT and null history table to
        RtlUnwindEx. The private CONTEXT remains live until that call restores
        the target frame; both frames have genuine Win64 unwind metadata. */
@@ -461,4 +551,8 @@ SehUnwindDispatch:
     .p2align 3
     .globl SehFaultDispatch
 SehFaultDispatch:
+    .quad 0
+    .p2align 3
+    .globl SehProbePaintMarker
+SehProbePaintMarker:
     .quad 0

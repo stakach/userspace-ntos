@@ -2933,43 +2933,19 @@ extern "win64" fn s_probe_for_read(address: u64, length: u64, alignment: u64) {
     }
 }
 
-extern "win64" fn s_probe_for_write(address: u64, length: u64, alignment: u64) {
-    if let Err(error) = nt_compat_exports::memory::validate_user_probe(address, length, alignment) {
-        reject_user_probe(error);
-    }
-    if length == 0 {
-        return;
-    }
-    let last = address + length - 1;
-    let end = (last & !0xfff) + 0x1000;
-    let mut current = address;
-    loop {
-        unsafe {
-            let value = read_volatile(current as *const u8);
-            write_volatile(current as *mut u8, value);
-        }
-        current = (current & !0xfff) + 0x1000;
-        if current == end {
-            break;
-        }
-    }
-    if let Some(bytes) = nt_user_callback::paint_probe_output_bytes(
+/// Return a paint slot descriptor without touching the probed address. The admitted PE probe
+/// performs the witness store, so a late write fault remains in its unwindable Win64 frame.
+pub(crate) extern "win64" fn s_probe_paint_marker(address: u64, length: u64, alignment: u64) -> u64 {
+    nt_user_callback::paint_probe_output_bytes(
         address,
         length,
         alignment,
         WIN32K_PAINT_STAGE_BASE,
         WIN32K_PAINT_STAGE_SLOT_BYTES,
         WIN32K_PAINT_STAGE_SLOTS,
-    ) {
-        // The marker is slot-local, so a nested dispatch cannot attribute its probe to a parked
-        // outer paint call. The source copy follows this successful probe in _MmCopyToCaller.
-        unsafe {
-            write_volatile(
-                (address + WIN32K_PAINT_STAGE_PROBE_BYTES_OFFSET) as *mut u64,
-                u64::from(bytes),
-            );
-        }
-    }
+    )
+    .map(u64::from)
+    .unwrap_or(0)
 }
 
 extern "win64" fn s_true() -> u64 {
@@ -15830,7 +15806,7 @@ fn register_trampolines() -> bool {
         crate::provider_bugcheck::ke_bug_check_ex as *const () as usize as u64,
     );
     reg.bind("ProbeForRead", s_probe_for_read as *const () as usize as u64);
-    reg.bind("ProbeForWrite", s_probe_for_write as *const () as usize as u64);
+    reg.bind("ProbeForWrite", seh.probe_for_write_va);
     reg.bind("RtlGetVersion", s_rtl_get_version as *const () as usize as u64);
     reg.bind("RtlSetActiveConsoleId", s_rtl_set_active_console_id as *const () as usize as u64);
     reg.bind("KeDelayExecutionThread", s_ke_delay_execution_thread as *const () as usize as u64);

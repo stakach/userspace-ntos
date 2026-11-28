@@ -5,8 +5,9 @@ termination handler, or language handler. Each callback frame saves its dispatch
 filter and exception-handler frames share a private nested-exception handler, while finally and
 unwind-handler frames share a private collided-unwind handler. The COFF assembler
 emits `.pdata` and `.xdata` describing the call frames and handler associations. The image has
-no imports or DLL entry point. Its two zero-initialized, read-only dispatch slots are bound to
-instance-specific native raise and unwind dispatchers after image admission.
+no imports or DLL entry point. Its zero-initialized, read-only dispatch slots are bound to
+instance-specific native raise, unwind, and fault dispatchers after image admission. The win32k
+instance also binds a pure paint-slot descriptor callback.
 
 The callback wrappers take a dispatcher-context pointer in their final argument:
 
@@ -17,6 +18,7 @@ void SehCallFinally(void (*finally)(unsigned char, void *), void *establisher_fr
                     void *dispatcher_context);
 void SehRaiseStatus(uint32_t status); /* traps without a dispatcher */
 void SehRaiseAccessViolation(void); /* raises STATUS_ACCESS_VIOLATION, nonreturning */
+void SehProbeForWrite(void *address, size_t length, size_t alignment);
 void SehUnwindEx(void *target_frame, void *target_ip, void *exception_record,
                  void *return_value, void *context_record, void *history_table);
 void SehUnwind(void *target_frame, void *target_ip, void *exception_record,
@@ -36,7 +38,10 @@ against their actual prologues and unwind records. An optional output directory 
 first argument; `CLANG` and `RUST_LLD` select the cross compiler and linker.
 
 The executive build stages the verified DLL in the OS image and maps it RX/RO_NX into each hosted
-driver domain. `SehUnwindEx` captures a full caller context on its own stack, copies it to the
+driver domain. `SehProbeForWrite` validates the user range, reads and writes the first byte of
+each covered page, and writes the authenticated paint-slot witness inside its admitted PE frame.
+This lets a win32k caller's SEH handler catch a late buffer fault. `SehUnwindEx` captures a full
+caller context on its own stack, copies it to the
 caller's aligned `ContextRecord`, and passes a fixed sidecar to its nonreturning dispatch slot.
 `SehUnwind` supplies its own aligned stack-local `CONTEXT` and null history table to that same
 entry, matching the four-argument NT `RtlUnwind` contract.

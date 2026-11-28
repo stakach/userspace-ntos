@@ -92,6 +92,10 @@ impl Prepared {
                 self.linkage.fault_dispatch_slot_rva,
                 hosted_seh_component::fault_dispatch as *const () as usize as u64,
             ),
+            (
+                self.linkage.probe_paint_marker_slot_rva,
+                crate::win32k_subsystem::s_probe_paint_marker as *const () as usize as u64,
+            ),
         ];
         for (rva, _) in slots {
             let offset = rva as usize;
@@ -130,6 +134,10 @@ impl Prepared {
             (
                 self.linkage.fault_dispatch_slot_rva,
                 hosted_seh_component::fault_dispatch as *const () as usize as u64,
+            ),
+            (
+                self.linkage.probe_paint_marker_slot_rva,
+                crate::win32k_subsystem::s_probe_paint_marker as *const () as usize as u64,
             ),
         ] {
             if read_volatile((IMAGE_VA + u64::from(rva)) as *const u64) != expected {
@@ -274,6 +282,7 @@ pub(crate) unsafe fn publish(
     if catalog.image_count() != 2 {
         return None;
     }
+    linkage.validate_catalog(&catalog).ok()?;
     *core::ptr::addr_of_mut!(STATE) = Some(Published {
         pml4,
         provider,
