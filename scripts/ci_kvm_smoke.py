@@ -62,6 +62,7 @@ STOPPED_MARKER = ROOT / "native-kvm-qemu-stopped"
 STATIONARY_MARKER = ROOT / "native-kvm-stationary.txt"
 POST_SETUP_IDLE_MARKER = ROOT / "native-kvm-post-setup-idle.txt"
 INTERACTION_LOG = ROOT / "native-kvm-interact.jsonl"
+PHASE_TIMING = ROOT / "native-kvm-phase-timing.jsonl"
 VERDICT = ROOT / "native-kvm-verdict.json"
 # The boot ran its whole bound without a fault or a desktop: a setup disk worth continuing.
 BOUND_REACHED_MARKER = ROOT / "native-kvm-bound-reached.txt"
@@ -146,6 +147,30 @@ INSTALL_PIPE_OPEN = re.compile(
     rb'([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-'
     rb'[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\}"'
 )
+SCM_START_EVENT_SET = re.compile(
+    rb'\[named-event\] #[0-9]+ pi=([1-9][0-9]*) badge=[0-9]+ tid=[1-9][0-9]* '
+    rb'op=set status=(?:0x){1,2}0+ handle=(?:0x){1,2}[0-9a-fA-F]+ existed=1 '
+    rb'root=[0-9]+ root_path="\\BaseNamedObjects" '
+    rb'request="svcctrlstartevent_a3752dx" object=([1-9][0-9]*) '
+    rb'path="\\BaseNamedObjects\\svcctrlstartevent_a3752dx" '
+    rb'kind=notification signaled=1'
+)
+INSTALL_CHILD_BIRTH = re.compile(
+    rb'\[pnp-install-batch\] child-pid/gen/file/ordinal/total='
+    rb'([1-9][0-9]*)/([1-9][0-9]*)/(0x[0-9a-fA-F]+)/[1-9][0-9]*/[1-9][0-9]* '
+    rb'server-file=0x[0-9a-fA-F]+ device="[^"\r\n]+" '
+    rb'owner-pid/gen=([1-9][0-9]*)/([1-9][0-9]*) at_100ns=[0-9]+'
+)
+INSTALL_CHILD_TERMINAL = re.compile(
+    rb'\[pnp-install-batch\] child-terminal pid/gen/server-file/client-file/status='
+    rb'([1-9][0-9]*)/([1-9][0-9]*)/0x[0-9a-fA-F]+/(0x[0-9a-fA-F]+)/'
+    rb'(?:0x){1,2}0+ at_100ns=[0-9]+'
+)
+DESKTOP_PROCESS_BIRTH = re.compile(
+    rb'\[pm-dynamic\] allocated hosted process pi=([1-9][0-9]*) '
+    rb'pid=([1-9][0-9]*) parent=[0-9]+ image=(userinit|explorer)\.exe '
+    rb'token=[1-9][0-9]* inherited pgen=([1-9][0-9]*) at_100ns=[0-9]+'
+)
 # QMP block statistics are sampled every ten seconds. A change observed after
 # more than two missed samples cannot prove when its disk work actually ran.
 RECENT_DISK_SAMPLE_SECONDS = 30
@@ -156,6 +181,7 @@ class BootProgressWatchdog:
     """Bound a boot by finite milestones, small disk graces, and fresh sustained I/O."""
 
     def __init__(self, started, idle_seconds=180, max_disk_extensions=2):
+        self.started = started
         self.idle_seconds = idle_seconds
         self.max_disk_extensions = max_disk_extensions
         self.last_progress = started
@@ -169,16 +195,68 @@ class BootProgressWatchdog:
         self.seen = set()
         self.pending_font_file_id = None
         self.pending = b""
+        self.pending_start_offset = 0
+        self.serial_offset = 0
+        self.phase_receipts = []
+        self.seen_phases = set()
 
-    def observe_serial(self, chunk, now):
+    def take_phase_receipts(self):
+        """Return new host timing observations without changing watchdog milestones."""
+        receipts, self.phase_receipts = self.phase_receipts, []
+        return receipts
+
+    def observe_phase(self, line, now, start_offset, end_offset):
+        """Receipt only complete, successful stage records from the live serial stream."""
+        identity = None
+        if match := SCM_START_EVENT_SET.fullmatch(line):
+            phase = "scm-event"
+            identity = (match.group(1), match.group(2))
+        elif match := INSTALL_CHILD_BIRTH.fullmatch(line):
+            phase = "installer-child-birth"
+            identity = match.groups()
+        elif match := INSTALL_CHILD_TERMINAL.fullmatch(line):
+            phase = "installer-child-terminal"
+            identity = match.groups()
+        elif match := DESKTOP_PROCESS_BIRTH.fullmatch(line):
+            phase = match.group(3).decode("ascii") + "-spawn"
+            identity = (match.group(1), match.group(2), match.group(4))
+        elif DESKTOP_EPOCH_SEALED.fullmatch(line):
+            phase = "desktop-seal"
+            identity = ()
+        if identity is None or (phase, identity) in self.seen_phases:
+            return
+        self.seen_phases.add((phase, identity))
+        self.phase_receipts.append({
+            "phase": phase,
+            "observed_monotonic_seconds": now,
+            "elapsed_seconds": now - self.started,
+            "serial_start_offset": start_offset,
+            "serial_end_offset": end_offset,
+            "identity": [part.decode("ascii") for part in identity],
+        })
+
+    def observe_serial(self, chunk, now, start_offset=None):
         """Consume completed serial lines; repeated log messages are never progress."""
         if not isinstance(chunk, bytes):
             return []
+        if start_offset is None:
+            start_offset = self.serial_offset
+        if start_offset != self.serial_offset:
+            # A new stream cannot complete a line from a previous read position.
+            self.pending = b""
+        self.serial_offset = start_offset + len(chunk)
+        record_start = self.pending_start_offset if self.pending else start_offset
         records = self.pending + chunk
         lines = records.split(b"\n")
-        self.pending = lines.pop()[-4096:]
+        trailing = lines.pop()
+        complete_end = record_start + len(records) - len(trailing)
+        self.pending = trailing[-4096:]
+        self.pending_start_offset = complete_end + len(trailing) - len(self.pending)
         milestones = []
-        for line in lines:
+        line_start = record_start
+        for raw_line in lines:
+            line_end = line_start + len(raw_line) + 1
+            line = raw_line
             line = line.rstrip(b"\r")
             if b"boot: reading Simpleboot memory map" in line and not self.armed:
                 self.armed = True
@@ -186,7 +264,10 @@ class BootProgressWatchdog:
                 self.last_milestone = "guest-started"
                 milestones.append("guest-started")
             if not self.armed:
+                line_start = line_end
                 continue
+            self.observe_phase(line, now, line_start, line_end)
+            line_start = line_end
             key = None
             if match := FILE_BACKED_SECTION_MAP.fullmatch(line):
                 # A map alone does not prove a font was accepted. Pair this
@@ -1029,6 +1110,7 @@ def main():
     STATIONARY_MARKER.unlink(missing_ok=True)
     POST_SETUP_IDLE_MARKER.unlink(missing_ok=True)
     INTERACTION_LOG.unlink(missing_ok=True)
+    PHASE_TIMING.unlink(missing_ok=True)
     VERDICT.unlink(missing_ok=True)
     BOUND_REACHED_MARKER.unlink(missing_ok=True)
     for stale in ROOT.glob("native-kvm-interact-*.ppm"):
@@ -1179,10 +1261,21 @@ def main():
                 with LOG.open("rb") as serial_stream:
                     serial_stream.seek(progress_offset)
                     while chunk := serial_stream.read(65536):
+                        chunk_start = progress_offset
                         progress_offset += len(chunk)
-                        for milestone in progress_watchdog.observe_serial(chunk, time.monotonic()):
+                        for milestone in progress_watchdog.observe_serial(
+                                chunk, time.monotonic(), start_offset=chunk_start):
                             print(f"Boot progress {time.monotonic() - started:.0f}s: {milestone}",
                                   flush=True)
+                        receipts = progress_watchdog.take_phase_receipts()
+                        if receipts:
+                            try:
+                                with PHASE_TIMING.open("a", encoding="utf-8") as phase_stream:
+                                    for receipt in receipts:
+                                        phase_stream.write(json.dumps(receipt, sort_keys=True) + "\n")
+                            except OSError as error:
+                                print(f"Boot phase timing receipt unavailable: {error}",
+                                      flush=True)
                 if (interaction is not None and not desktop_sealed
                         and seal_detector.poll() is not None):
                     desktop_sealed = True
