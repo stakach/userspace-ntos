@@ -4206,7 +4206,19 @@ pub(super) unsafe fn syscall_win32k_route(
     }
     if dispatch_entered && (handoff.parked || callback_suspended) {
         if let (Some(plan), Some(context)) = (staged_output, dispatch_context) {
-            crate::service_sec_image::win32k_staged_output::retain_parked(context.dispatch_id, plan);
+            let retained = crate::service_sec_image::win32k_staged_output::retain_parked(
+                context.dispatch_id, plan);
+            if retained && handoff.provider_wait_admitted
+                && handoff.admitted_dispatch_id == context.dispatch_id
+                && matches!(plan,
+                    crate::service_sec_image::win32k_staged_output::StagedOutput::ClassName(_))
+            {
+                if let Some(identity) = class_output_receipts::admitted_class_output(
+                    context, dispatch_client,
+                ) {
+                    class_output_receipt(identity, ClassOutputReceiptStage::Park);
+                }
+            }
         }
     }
     if handoff.parked { sc.redirected_user_callback = true; }

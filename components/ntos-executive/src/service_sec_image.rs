@@ -15,6 +15,9 @@ mod native_basic_set_handoff;
 
 #[path = "win32k_staged_output.rs"]
 pub(crate) mod win32k_staged_output;
+#[path = "class_output_receipts.rs"]
+mod class_output_receipts;
+use class_output_receipts::{class_output_receipt, ClassOutputReceiptStage};
 #[path = "executor/loop_state.rs"]
 mod loop_state;
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
@@ -2633,6 +2636,8 @@ struct PendingWin32kHandoff {
     callback_suspended: bool,
     admitted_dispatch_id: u64,
     parked: bool,
+    /// This exact handoff admitted a provider wait, rather than an LPC/callback/fenced park.
+    provider_wait_admitted: bool,
     maintenance_ticket: Option<root_maintenance_owner::RootMaintenanceTicket>,
     retained_failure: bool,
     /// A handoff invariant was violated for the dispatch being handed off. It has neither a
@@ -2915,13 +2920,14 @@ unsafe fn admit_pending_win32k_dispatch(
     let callback_suspended = win32k_glue::take_user_callback_pump_suspended();
     let mut admitted_dispatch_id = 0;
     let mut parked = false;
+    let mut provider_wait_admitted = false;
     let mut maintenance_ticket = None;
     let mut retained_failure = false;
     if win32k_glue::pending_nested_restore_dispatch_is_some() {
         if callback_suspended {
             trace_win32k_handoff_refusal(b"nested-restore-callback-suspended");
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
@@ -2933,7 +2939,7 @@ unsafe fn admit_pending_win32k_dispatch(
             Err(()) => retained_failure = true,
         }
         return PendingWin32kHandoff {
-            callback_suspended, admitted_dispatch_id, parked,
+            callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
             maintenance_ticket, retained_failure, fenced: false,
         };
     }
@@ -2947,7 +2953,7 @@ unsafe fn admit_pending_win32k_dispatch(
         // route preflight and undelivered-parent unwind are implemented together.
         trace_win32k_handoff_refusal(b"root-ingress-unimplemented");
         return PendingWin32kHandoff {
-            callback_suspended, admitted_dispatch_id, parked,
+            callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
             maintenance_ticket, retained_failure: true, fenced: false,
         };
     }
@@ -2956,33 +2962,33 @@ unsafe fn admit_pending_win32k_dispatch(
         // Leave the pending snapshot in its global cell on every pre-effect refusal.
         if destination != HostedContinuationDestination::Win32k || callback_suspended {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
         let root_reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
         if root_reply == 0 {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
         let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         };
         let Some(reservation) = root_maintenance_owner::reserve_capacity() else {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         };
         let Some(pending) = win32k_glue::take_pending_root_maintenance_dispatch() else {
             root_maintenance_owner::cancel_reservation(reservation);
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         };
@@ -2997,7 +3003,7 @@ unsafe fn admit_pending_win32k_dispatch(
                 let _ = win32k_glue::restore_pending_root_maintenance_dispatch(pending);
                 root_maintenance_owner::cancel_reservation(reservation);
                 return PendingWin32kHandoff {
-                    callback_suspended, admitted_dispatch_id, parked,
+                    callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                     maintenance_ticket, retained_failure: true, fenced: false,
                 };
             }
@@ -3033,13 +3039,13 @@ unsafe fn admit_pending_win32k_dispatch(
             });
         if !exact {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
         let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         };
@@ -3050,7 +3056,7 @@ unsafe fn admit_pending_win32k_dispatch(
         });
         if !root_maintenance_owner::store_continuation(ticket, continuation) {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
@@ -3058,7 +3064,7 @@ unsafe fn admit_pending_win32k_dispatch(
             .is_some_and(|result| result.is_ok());
         if !acquired {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
@@ -3066,7 +3072,7 @@ unsafe fn admit_pending_win32k_dispatch(
         let sequence = next_dispatcher_wait_sequence();
         let Some(continuation) = root_maintenance_owner::take_continuation(ticket) else {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         };
@@ -3077,25 +3083,25 @@ unsafe fn admit_pending_win32k_dispatch(
         ) {
             let _ = root_maintenance_owner::restore_continuation(ticket, continuation);
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
         if !root_maintenance_owner::mark_admitted(ticket, key) {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
         if reply_park.try_commit().is_err() {
             return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked,
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
         parked = true;
         return PendingWin32kHandoff {
-            callback_suspended, admitted_dispatch_id, parked,
+            callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
             maintenance_ticket, retained_failure, fenced: false,
         };
     }
@@ -3114,7 +3120,7 @@ unsafe fn admit_pending_win32k_dispatch(
     }
     if plan.current_fenced {
         return PendingWin32kHandoff {
-            callback_suspended: false, admitted_dispatch_id, parked,
+            callback_suspended: false, admitted_dispatch_id, parked, provider_wait_admitted,
             maintenance_ticket, retained_failure, fenced: true,
         };
     }
@@ -3160,6 +3166,7 @@ unsafe fn admit_pending_win32k_dispatch(
                 admitted_dispatch_id = pending.dispatch.dispatch_id;
                 parked = provider_wait_admit_current(handler, pending, None, destination)
                     == RetainedWaitAdmission::Accepted;
+                provider_wait_admitted = parked;
                 if !parked { refused_admission = Some(pending.client); }
             }
         }
@@ -3184,12 +3191,12 @@ unsafe fn admit_pending_win32k_dispatch(
             current_dispatch, Some(client),
         );
         return PendingWin32kHandoff {
-            callback_suspended: false, admitted_dispatch_id: 0, parked: false,
+            callback_suspended: false, admitted_dispatch_id: 0, parked: false, provider_wait_admitted,
             maintenance_ticket, retained_failure, fenced: true,
         };
     }
     PendingWin32kHandoff {
-        callback_suspended: plan.callback, admitted_dispatch_id, parked,
+        callback_suspended: plan.callback, admitted_dispatch_id, parked, provider_wait_admitted,
         maintenance_ticket, retained_failure, fenced: false,
     }
 }

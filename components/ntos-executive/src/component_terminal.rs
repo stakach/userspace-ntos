@@ -717,6 +717,21 @@ unsafe fn process_output(
         dispatch.logical_caller = None;
     }
     let pi = client.pi as usize;
+    let class_identity = class_output_receipts::authenticated_class_output(
+        dispatch, client, terminal.status,
+    );
+    if let Some(identity) = class_identity {
+        class_output_receipt(identity,
+            ClassOutputReceiptStage::HandlerReturn { result: dispatch.status });
+    }
+    let class_capture = class_identity.and_then(|identity| {
+        let context = dispatch.dispatch_context?;
+        let (bytes, hash) = win32k_staged_output::class_output_capture_receipt(
+            nt_handler, context.dispatch_id, pi, dispatch.status,
+        )?;
+        class_output_receipt(identity, ClassOutputReceiptStage::Capture { bytes, hash });
+        Some((bytes, hash))
+    });
     let effect = match (procs.get(pi), pfilled.get_mut(pi)) {
         (Some(process), Some(filled)) if process.pml4 != 0 => {
             process_completed_user_callback_outer_dispatch(
@@ -771,6 +786,13 @@ unsafe fn process_output(
         print_u64(error as u64);
         print_str(b"\n");
         return Err(nt_process::STATUS_UNSUCCESSFUL);
+    }
+    if effect == nt_user_callback::CompletedEffect::Settled {
+        if let (Some(identity), Some((bytes, hash))) = (class_identity, class_capture) {
+            class_output_receipt(identity, ClassOutputReceiptStage::Copyback {
+                result: dispatch.status, bytes, hash,
+            });
+        }
     }
     Ok(())
 }
@@ -950,6 +972,18 @@ pub(super) unsafe fn drain(
                 (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
                     .record_terminal_stage(&mut attempt, reply_object, outcome)
                     .expect("terminal mechanism outcome lost its owner");
+                if stage == TerminalStage::Reply && accepted
+                    && !continuation.return_target.is_abandoned()
+                {
+                    if let NativeReturn::Hosted(dispatch) = payload.returned {
+                        if let Some(identity) = class_output_receipts::authenticated_class_output(
+                            dispatch, continuation.pending.client(), payload.status,
+                        ) {
+                            class_output_receipt(identity,
+                                ClassOutputReceiptStage::Reply { result: payload.status });
+                        }
+                    }
+                }
                 if !accepted {
                     report_retained_failure(
                         identity.lane(), b"delivery-stage", Some(stage), Some(phase), callback_owned,

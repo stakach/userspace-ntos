@@ -17,7 +17,7 @@ on:
         description: Source-built acceptance fixture profile; production uses only the released userspace and our ntdll
         type: choice
         default: production
-        options: [production, win32k-seh-probe, processor-probe]
+        options: [production, win32k-seh-probe, processor-probe, class-output-probe]
       resume_run_id:
         description: Exact KVM workflow run whose published writable disk should continue (blank builds fresh)
         type: string
@@ -39,10 +39,10 @@ on:
         type: boolean
         default: true
       interaction_profile:
-        description: Select the desktop command, processor route, or FileBasic attribute proof
+        description: Select the desktop command, processor route, FileBasic, or class output proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic]
+        options: [desktop, processor-route, filebasic, class-output]
       multicore:
         description: Place worker threads on their affinity cores (the default); clear to build with NTOS_GUEST_WORKER_MULTICORE=0 and keep every guest thread on core 0
         type: boolean
@@ -97,6 +97,7 @@ jobs:
           FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
           INTERACT: ${{ inputs.interact && '1' || '' }}
           INTERACTION_PROFILE: ${{ inputs.interaction_profile || 'desktop' }}
+          IMAGE_PROFILE: ${{ inputs.image_profile || 'production' }}
         run: |
           if [ -n "$PROCESSOR_ROUTE" ] && { [ -n "$PASSIVE_PROBE" ] || [ -n "$FAULT_SUPERVISOR_PROBE" ]; }; then
             echo 'executor_processor_number_route cannot be combined with diagnostic passive/fault probes: route startup does not emit their PASS markers' >&2
@@ -116,6 +117,14 @@ jobs:
           fi
           if [ "$INTERACTION_PROFILE" = processor-route ] && [ "${{ inputs.image_profile || 'production' }}" != processor-probe ]; then
             echo 'processor-route interaction requires the isolated processor-probe image' >&2
+            exit 1
+          fi
+          if [ "$INTERACTION_PROFILE" = class-output ] && { [ -z "$INTERACT" ] || [ "$IMAGE_PROFILE" != class-output-probe ]; }; then
+            echo 'class-output interaction requires interact=true and the isolated class-output-probe image' >&2
+            exit 1
+          fi
+          if [ "$IMAGE_PROFILE" = class-output-probe ] && [ "$INTERACTION_PROFILE" != class-output ]; then
+            echo 'class-output-probe image requires the class-output interaction' >&2
             exit 1
           fi
       - name: Validate disk continuation mode
@@ -225,7 +234,9 @@ jobs:
           ) or "none")
           PY
       - name: Verify bounded QEMU runner contracts
-        run: python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_smoke_*.py' -v
+        run: |
+          python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_smoke_*.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_class_output_receipts.py' -v
       - name: Restore verified LiberNT archive cache
         id: libernt-archive-cache
         uses: actions/cache/restore@v4
@@ -349,6 +360,7 @@ jobs:
               desktop) interact_args=(--interact) ;;
               processor-route) interact_args=(--interact scripts/kvm_processor_route_interaction_steps.json) ;;
               filebasic) interact_args=(--interact scripts/kvm_filebasic_interaction_steps.json) ;;
+              class-output) interact_args=(--interact scripts/kvm_class_output_interaction_steps.json) ;;
               *) echo "unknown interaction profile: $INTERACTION_PROFILE" >&2; exit 1 ;;
             esac
           fi
@@ -419,6 +431,28 @@ jobs:
           if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then serial=native-kvm-smoke-boot1.log; fi
           python3 tests/native/win32k_seh_probe/verify_log.py "$serial" \
             | tee native-kvm-win32k-seh-proof.txt
+      - name: Verify exact class output copyback on every boot
+        if: always() && inputs.image_profile == 'class-output-probe'
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then
+            if [ ! -s native-kvm-image-after-boot2.sha256 ]; then
+              echo 'class-output proof requires the completed second boot' >&2
+              exit 1
+            fi
+            python3 scripts/ci_kvm_class_output_receipts.py native-kvm-smoke-boot1.log \
+              > native-kvm-class-output-proof-boot1.txt 2>&1 || {
+                cat native-kvm-class-output-proof-boot1.txt >&2
+                exit 1
+              }
+            printf 'PASS class-output boot1\n' >> native-kvm-class-output-proof-boot1.txt
+          fi
+          python3 scripts/ci_kvm_class_output_receipts.py native-kvm-smoke.log \
+            > native-kvm-class-output-proof.txt 2>&1 || {
+              cat native-kvm-class-output-proof.txt >&2
+              exit 1
+            }
+          printf 'PASS class-output final boot\n' >> native-kvm-class-output-proof.txt
       # A disk is published from a boot that passed the desktop gate, or from a failed boot the
       # runner marked as worth continuing: it went idle after setup completed and a user logged
       # on, or it ran its whole bound without a fault. The manifest records
@@ -462,6 +496,8 @@ jobs:
             native-kvm-smoke-boot1.ppm
             native-kvm-installer-phase-boot1.json
             native-kvm-win32k-seh-proof.txt
+            native-kvm-class-output-proof.txt
+            native-kvm-class-output-proof-boot1.txt
             native-kvm-qemu-int-tail.log
             native-kvm-qemu-int-tail-boot1.log
             native-kvm-guest-reset-state.json

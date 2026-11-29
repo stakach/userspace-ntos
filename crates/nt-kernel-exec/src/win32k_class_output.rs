@@ -36,6 +36,13 @@ pub struct ClassStringOutput<'a> {
 }
 
 impl<'a> ClassStringOutput<'a> {
+    /// Diagnostic digest of the exact bytes approved for caller copyback, including UTF-16 NUL.
+    pub fn fnv1a64(&self) -> u64 {
+        self.text.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+        })
+    }
+
     pub fn prepare(
         stage: &'a impl StageBytes,
         plan: ClassStringOutputPlan,

@@ -231,6 +231,9 @@ ensure_boot_image_available "$BOOT_IMAGE"
 if [ "${NTOS_IMAGE_PROFILE:-production}" = processor-probe ]; then
   bash "$ROOT/tests/native/processor_probe/build.sh"
 fi
+if [ "${NTOS_IMAGE_PROFILE:-production}" = class-output-probe ]; then
+  bash "$ROOT/tests/native/class_output_probe/build.sh"
+fi
 cargo run -q -p ntdll-dll-verify -- --compare-exports \
   "$RM/.tmp/libernt/tree/Windows/system32/ntdll.dll" \
   "$ROOT/.tmp/nt-ntdll.dll"

@@ -70,6 +70,8 @@ fn direct_and_parked_copy_the_same_bounded_name_after_page_reuse() {
     let completed = ClassStringOutput::prepare(&saved, saved_plan, OWNER, 4).unwrap();
     assert_eq!(completed.text, direct_text);
     assert_eq!(completed.descriptor, direct_descriptor);
+    assert_eq!(completed.fnv1a64(), 0x6d24_c3e6_e276_7d23,
+        "receipt hashes the saved UTF-16LE text and its terminating NUL");
 }
 
 #[test]

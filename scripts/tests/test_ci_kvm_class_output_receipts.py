@@ -1,0 +1,119 @@
+"""A parked win32k class output needs one exact provider-to-caller receipt chain."""
+
+import unittest
+
+from scripts.ci_kvm_class_output_receipts import verify_class_output_receipts
+
+
+CLIENT = "dispatch=91 ssn=0x107c pi=3 pid=42 pgen=7 tid=512 lane=1/4"
+DIGEST = "0x1234567890abcdef"
+BEGIN = b"[class-output-probe] BEGIN pid=42\n"
+CALL = b"[class-output-probe] CALL pid=42 ssn=0x107c sentinel=0x5a\n"
+AFTER = (b"[class-output-probe] AFTER-CALL pid=42 chars=7 length=14 "
+         b"changed=1 hash=0x1234567890abcdef\n")
+PASS = b"[class-output-probe] PASS pid=42\n"
+
+
+def native(stage, *, client=CLIENT, **fields):
+    suffix = " ".join(f"{name}={value}" for name, value in fields.items())
+    return (f"[win32k-class-output] stage={stage} {client}"
+            + (f" {suffix}" if suffix else "") + "\n").encode()
+
+
+PARK = native("park", kind="class-name", wait="provider")
+# The provider's physical return is authenticated before its staged output is captured.
+# Copyback includes the UTF-16 terminator; the returned descriptor Length does not.
+TERMINAL = native("handler-return", result=7, returned="HandlerReturned(7)")
+CAPTURE = native("capture", bytes=16, hash=DIGEST, outcome="accepted")
+COPYBACK = native("copyback", result=7, bytes=16, hash=DIGEST, effect="Settled")
+REPLY = native("reply", result=7, outcome="ack")
+STAGES = (PARK, TERMINAL, CAPTURE, COPYBACK, REPLY)
+
+
+def complete(stages=STAGES, *, after=AFTER, passed=PASS):
+    return BEGIN + CALL + b"".join(stages) + after + passed
+
+
+class ClassOutputReceiptTests(unittest.TestCase):
+    def test_accepts_one_parked_provider_class_name_and_matching_guest_bytes(self):
+        self.assertEqual(verify_class_output_receipts(complete()), [])
+
+    def test_direct_or_session_fast_path_cannot_substitute_for_a_park(self):
+        direct = native("direct", kind="class-name", wait="none")
+        session = (b"[win32k-session] explorer.exe NtUserGetAtomName "
+                   b"atom=0x00008002 chars=6\n")
+        for log in (
+            complete((direct, *STAGES[1:])),
+            BEGIN + CALL + session + AFTER + PASS,
+        ):
+            with self.subTest(log=log):
+                self.assertTrue(verify_class_output_receipts(log))
+
+    def test_missing_or_reordered_native_receipt_is_not_completion(self):
+        for index in range(len(STAGES)):
+            with self.subTest(missing=index):
+                self.assertTrue(verify_class_output_receipts(
+                    complete(STAGES[:index] + STAGES[index + 1:])))
+        for index in range(len(STAGES) - 1):
+            reordered = list(STAGES)
+            reordered[index], reordered[index + 1] = reordered[index + 1], reordered[index]
+            with self.subTest(reordered=index):
+                self.assertTrue(verify_class_output_receipts(complete(reordered)))
+
+    def test_dispatch_client_lane_and_service_must_match_across_all_stages(self):
+        for altered in (
+            CAPTURE.replace(b"dispatch=91", b"dispatch=92"),
+            CAPTURE.replace(b"pid=42", b"pid=43"),
+            CAPTURE.replace(b"pgen=7", b"pgen=8"),
+            CAPTURE.replace(b"tid=512", b"tid=513"),
+            CAPTURE.replace(b"lane=1/4", b"lane=1/5"),
+            CAPTURE.replace(b"ssn=0x107c", b"ssn=0x10ad"),
+        ):
+            with self.subTest(altered=altered):
+                self.assertTrue(verify_class_output_receipts(
+                    complete((PARK, TERMINAL, altered, COPYBACK, REPLY))))
+
+    def test_wrong_result_duplicate_terminal_and_failure_are_fatal(self):
+        for stages in (
+            (PARK, TERMINAL.replace(b"HandlerReturned(7)", b"HandlerReturned(8)"),
+             CAPTURE, COPYBACK, REPLY),
+            (PARK, TERMINAL, TERMINAL, CAPTURE, COPYBACK, REPLY),
+            (PARK, TERMINAL, CAPTURE, COPYBACK, REPLY, REPLY),
+            (PARK, TERMINAL, CAPTURE, COPYBACK,
+             native("failure", reason="provider-refused"), REPLY),
+            (PARK, TERMINAL, CAPTURE,
+             COPYBACK.replace(b"effect=Settled", b"effect=Quarantine"), REPLY),
+        ):
+            with self.subTest(stages=stages):
+                self.assertTrue(verify_class_output_receipts(complete(stages)))
+        self.assertTrue(verify_class_output_receipts(
+            complete() + native("failure", reason="late-terminal-contradiction")))
+
+    def test_guest_must_observe_the_copied_bytes_after_one_reply(self):
+        for after, passed in (
+            (AFTER.replace(b"chars=7 length=14 changed=1",
+                           b"chars=0 length=0 changed=0"), PASS),
+            (AFTER.replace(b"changed=1", b"changed=0"), PASS),
+            (AFTER.replace(DIGEST.encode(), b"0x0000000000000000"), PASS),
+            (AFTER.replace(b"pid=42", b"pid=43"), PASS),
+            (AFTER, b""),
+        ):
+            with self.subTest(after=after, passed=passed):
+                self.assertTrue(verify_class_output_receipts(
+                    complete(after=after, passed=passed)))
+
+    def test_wrong_copyback_length_or_hash_cannot_be_reported_as_settled(self):
+        for index, altered in (
+            (2, CAPTURE.replace(b"bytes=16", b"bytes=0")),
+            (3, COPYBACK.replace(b"bytes=16", b"bytes=12")),
+            (3, COPYBACK.replace(DIGEST.encode(), b"0x0000000000000000")),
+            (4, REPLY.replace(b"outcome=ack", b"outcome=uncertain")),
+        ):
+            with self.subTest(altered=altered):
+                stages = list(STAGES)
+                stages[index] = altered
+                self.assertTrue(verify_class_output_receipts(complete(stages)))
+
+
+if __name__ == "__main__":
+    unittest.main()

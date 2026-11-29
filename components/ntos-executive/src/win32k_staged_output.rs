@@ -338,6 +338,23 @@ pub(crate) fn discard_abandoned(dispatch_id: u64) {
     parked().discard(dispatch_id);
 }
 
+/// Observe only the exact retained ClassName bytes that its caller copyback will consume.
+/// A missing/quarantined capture or replaced process cannot produce a receipt.
+pub(crate) unsafe fn class_output_capture_receipt(
+    handler: &ExecNtHandler,
+    dispatch_id: u64,
+    pi: usize,
+    result: u64,
+) -> Option<(usize, u64)> {
+    let (StagedOutput::ClassName(capture), captured) = parked().inspect(dispatch_id)?.ok()?
+    else { return None };
+    let current = handler.capture_process_identity(pi)?;
+    let output = nt_kernel_exec::win32k_class_output::ClassStringOutput::prepare(
+        captured, capture.class_string_plan(), current, result,
+    )?;
+    Some((output.text.len(), output.fnv1a64()))
+}
+
 /// Copy back a completed dispatch. Uncertain writes retain the captured plan as evidence.
 pub(crate) unsafe fn copy_back_completed(
     handler: &mut ExecNtHandler,

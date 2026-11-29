@@ -1,0 +1,4 @@
+LIBRARY win32u.dll
+EXPORTS
+NtUserGetForegroundWindow
+NtUserGetClassName
