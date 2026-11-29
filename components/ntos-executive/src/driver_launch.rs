@@ -215,6 +215,26 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
         .saturating_add(hosted_backend_pumps::redrive())
 }
 
+/// Run one nested File child of an exact retained START at the flat root. A refusal that
+/// entered no lane waits for the admission epoch to change; an entered child deposits its
+/// move-only observation before the START parent becomes resumable.
+pub(crate) unsafe fn run_one_pending_start_child_step() -> bool {
+    let epoch = hosted_admission_epoch();
+    let Some(claim) = hosted_backend_pumps::claim_newest_start_child(epoch) else {
+        return false;
+    };
+    let before = hosted_admission_counts();
+    let step = crate::service_sec_image::drive_one_nested_file_child_step();
+    if !step.ran_child() && hosted_admission_counts().refusals != before.refusals {
+        hosted_backend_pumps::release_start_child(claim, Some(epoch));
+        return false;
+    }
+    if hosted_backend_pumps::deposit_start_child(claim, step).is_err() {
+        unreachable!("claimed START child changed while its owner was removed");
+    }
+    true
+}
+
 /// Whether a kept backend pump returned since the last call (#420). The root opens its hosted
 /// I/O pass on this, so a kept return is collected without an unrelated trigger.
 pub(crate) fn take_backend_pump_return_wake() -> bool {
@@ -3365,7 +3385,7 @@ unsafe fn poll_hosted_completion_at_storage(
 }
 
 
-/// A pending detached lifecycle owns the physical completion store selected at dispatch. Route
+/// A pending detached PnP dispatch owns the physical completion store selected at dispatch. Route
 /// retirement can remove that store from the generic lookup before the provider completes, while
 /// the transaction's dependency lease still keeps the original storage instance alive.
 unsafe fn poll_hosted_detached_pnp_completion(
@@ -51677,9 +51697,9 @@ pub(crate) unsafe fn hosted_pnp_start_diagnostic_identity(
     Some((devnode_id, generation, pdo_id, state, raw_device_ok))
 }
 
-/// A non-START lifecycle completion keeps its detached owner until the exact provider ACK
-/// retires the canonical IRP. PnP state changes and publication follow that retirement.
-unsafe fn drain_hosted_detached_lifecycle_completion(irp_id: IrpId) -> bool {
+/// A detached PnP completion keeps its payload owner until the exact provider ACK retires the
+/// canonical IRP. START additionally preserves its pending proof and resource payload.
+unsafe fn drain_hosted_detached_pnp_completion(irp_id: IrpId) -> bool {
     let (
         binding,
         minor,
@@ -51693,12 +51713,11 @@ unsafe fn drain_hosted_detached_lifecycle_completion(irp_id: IrpId) -> bool {
         let transaction = hosted_pnp_transactions_mut()
             .iter()
             .find(|transaction| transaction.irp_id == irp_id)
-            .expect("detached lifecycle transaction disappeared");
-        assert_ne!(transaction.minor, nt_pnp_manager::PnpMinor::StartDevice);
+            .expect("detached PnP transaction disappeared");
         let Some(HostedDetachedPnpOwner::Retained(owner)) =
             transaction.detached_owner.as_ref()
         else {
-            unreachable!("pending detached lifecycle lost its retained owner")
+            unreachable!("pending detached PnP lost its retained owner")
         };
         (
             transaction.binding,
@@ -51706,12 +51725,12 @@ unsafe fn drain_hosted_detached_lifecycle_completion(irp_id: IrpId) -> bool {
             transaction.origin_driver_id,
             transaction.completion_driver_id,
             transaction.completion_device_id,
-            transaction.detached_provider.expect("detached lifecycle lost provider identity"),
+            transaction.detached_provider.expect("detached PnP lost provider identity"),
             transaction.detached_provider_lease.is_some(),
             owner.payload().is_empty(),
         )
     };
-    if !payload_empty {
+    if minor != nt_pnp_manager::PnpMinor::StartDevice && !payload_empty {
         set_hosted_pnp_indeterminate(irp_id, nt_status::NtStatus::INVALID_DEVICE_REQUEST)
             .expect("payload-bearing lifecycle completion lost its transaction");
         return true;
@@ -51736,6 +51755,13 @@ unsafe fn drain_hosted_detached_lifecycle_completion(irp_id: IrpId) -> bool {
             .expect("detached lifecycle identity failure lost its transaction");
         return true;
     }
+    if minor == nt_pnp_manager::PnpMinor::StartDevice {
+        if let Err(status) = mark_pending_start_completion_identity(irp_id) {
+            set_hosted_pnp_indeterminate(irp_id, status)
+                .expect("detached START completion proof lost its transaction");
+            return true;
+        }
+    }
     if provider.dependent_driver_id != completion_driver_id
         || provider.publication_cookie != 0 && !leased
         || !hosted_pnp_physical_provider_current(provider)
@@ -51748,9 +51774,9 @@ unsafe fn drain_hosted_detached_lifecycle_completion(irp_id: IrpId) -> bool {
         .iter_mut()
         .find(|transaction| transaction.irp_id == irp_id)
         .and_then(|transaction| transaction.detached_owner.take())
-        .expect("pending detached lifecycle lost its owner");
+        .expect("pending detached PnP lost its owner");
     let HostedDetachedPnpOwner::Retained(owner) = owner else {
-        unreachable!("pending detached lifecycle has the wrong owner")
+        unreachable!("pending detached PnP has the wrong owner")
     };
     let invocation = match io_manager_mut().prepare_external_pnp_completion(owner) {
         Ok(invocation) => invocation,
@@ -51760,17 +51786,17 @@ unsafe fn drain_hosted_detached_lifecycle_completion(irp_id: IrpId) -> bool {
                 irp_id,
                 HostedDetachedPnpOwner::Retained(rejection.into_owner()),
             )
-            .expect("rejected detached lifecycle ACK lost its owner");
+            .expect("rejected detached PnP ACK lost its owner");
             if status == nt_status::NtStatus::PENDING {
                 return false;
             }
             set_hosted_pnp_indeterminate(irp_id, status)
-                .expect("rejected detached lifecycle ACK lost its transaction");
+            .expect("rejected detached PnP ACK lost its transaction");
             return true;
         }
     };
     transition_hosted_pnp_transaction_phase(irp_id, HostedPnpTransactionPhase::DetachedAckInFlight)
-        .expect("detached lifecycle ACK lost its transaction phase");
+        .expect("detached PnP ACK lost its transaction phase");
     let returned = invocation.invoke(|_| {
         hosted_file_dispatch::acknowledgement_result(hosted_file_dispatch::control_exact_storage(
             provider.storage_instance,
@@ -51781,10 +51807,10 @@ unsafe fn drain_hosted_detached_lifecycle_completion(irp_id: IrpId) -> bool {
             &mut [],
         ))
     });
-    finish_hosted_detached_lifecycle_ack(irp_id, returned)
+    finish_hosted_detached_pnp_ack(irp_id, returned)
 }
 
-unsafe fn finish_hosted_detached_lifecycle_ack(
+unsafe fn finish_hosted_detached_pnp_ack(
     irp_id: IrpId,
     returned: nt_io_manager::ExternalPnpCompletionReturn,
 ) -> bool {
@@ -51800,45 +51826,70 @@ unsafe fn finish_hosted_detached_lifecycle_ack(
                 irp_id,
                 HostedDetachedPnpOwner::AckReturned(rejection.into_owner()),
             )
-            .expect("rejected detached lifecycle ACK result lost its owner");
+            .expect("rejected detached PnP ACK result lost its owner");
             if not_entered {
                 transition_hosted_pnp_transaction_phase(
                     irp_id,
                     HostedPnpTransactionPhase::DetachedAckRetry,
                 )
-                .expect("no-entry detached lifecycle ACK lost its retry phase");
+                .expect("no-entry detached PnP ACK lost its retry phase");
             } else {
                 set_hosted_pnp_indeterminate(irp_id, status)
-                    .expect("rejected detached lifecycle ACK result lost its transaction");
+                    .expect("rejected detached PnP ACK result lost its transaction");
             }
             return true;
         }
     };
-    assert!(payload.is_empty(), "status-only lifecycle gained a payload after ACK");
+    let start = hosted_pnp_transactions_mut().iter()
+        .find(|transaction| transaction.irp_id == irp_id)
+        .expect("detached PnP ACK lost its transaction")
+        .minor == nt_pnp_manager::PnpMinor::StartDevice;
+    if !start {
+        assert!(payload.is_empty(), "status-only lifecycle gained a payload after ACK");
+    }
     let status = receipt.status();
     set_hosted_pnp_terminal_io_receipt(irp_id, receipt)
-        .expect("detached lifecycle receipt lost its transaction");
-    if let Err(lifecycle_status) = complete_hosted_pnp_lifecycle(irp_id, status) {
-        set_hosted_pnp_indeterminate(irp_id, lifecycle_status)
-            .expect("detached lifecycle failure lost its transaction");
-        return true;
+        .expect("detached PnP receipt lost its transaction");
+    let lifecycle_state = match complete_hosted_pnp_lifecycle(irp_id, status) {
+        Ok(state) => state,
+        Err(lifecycle_status) => {
+            set_hosted_pnp_indeterminate(irp_id, lifecycle_status)
+                .expect("detached PnP lifecycle failure lost its transaction");
+            return true;
+        }
+    };
+    if start {
+        if let Err(proof_status) = mark_pending_start_lifecycle_committed(
+            irp_id, status, lifecycle_state,
+        ).and_then(|_| mark_pending_start_irp_retired(irp_id)) {
+            set_hosted_pnp_indeterminate(irp_id, proof_status)
+                .expect("detached START lifecycle proof lost its transaction");
+            return true;
+        }
     }
     set_hosted_pnp_driver_status(
         irp_id,
         HostedPnpTransactionPhase::PostPublicationRepair,
         status,
     )
-        .expect("detached lifecycle status lost its transaction");
+        .expect("detached PnP status lost its transaction");
     if finish_hosted_pnp_publication(irp_id).is_ok() {
+        if start {
+            if let Err(proof_status) = mark_pending_start_publication_committed(irp_id) {
+                set_hosted_pnp_indeterminate(irp_id, proof_status)
+                    .expect("detached START publication proof lost its transaction");
+                return true;
+            }
+        }
         transition_hosted_pnp_transaction_phase(irp_id, HostedPnpTransactionPhase::Terminal)
-            .expect("detached lifecycle could not become terminal");
+            .expect("detached PnP could not become terminal");
     }
     true
 }
 
-/// One retry per external lifecycle observation. The completion drain never retries this phase,
+/// One retry per external PnP observation. The completion drain never retries this phase,
 /// so a provider that repeatedly refuses entry cannot spin inside one completion pump.
-unsafe fn retry_hosted_detached_lifecycle_ack(irp_id: IrpId) {
+unsafe fn retry_hosted_detached_pnp_ack(irp_id: IrpId) {
     let (provider, leased, not_entered) = {
         let transaction = hosted_pnp_transactions_mut()
             .iter()
@@ -51896,7 +51947,7 @@ unsafe fn retry_hosted_detached_lifecycle_ack(irp_id: IrpId) {
             &mut [],
         ))
     });
-    finish_hosted_detached_lifecycle_ack(irp_id, returned);
+    finish_hosted_detached_pnp_ack(irp_id, returned);
 }
 
 unsafe fn drain_hosted_pnp_completions() -> usize {
@@ -51924,13 +51975,12 @@ unsafe fn drain_hosted_pnp_completions() -> usize {
             )
         };
         if phase == HostedPnpTransactionPhase::AwaitingCompletion
-            && minor != nt_pnp_manager::PnpMinor::StartDevice
             && matches!(
                 hosted_pnp_transactions_mut()[index].detached_owner.as_ref(),
                 Some(HostedDetachedPnpOwner::Retained(_))
             )
         {
-            if drain_hosted_detached_lifecycle_completion(irp_id) {
+            if drain_hosted_detached_pnp_completion(irp_id) {
                 progress = progress.saturating_add(1);
             } else {
                 index += 1;
@@ -52108,6 +52158,13 @@ pub(crate) unsafe fn observe_hosted_pnp_start(
     let irp_id = IrpId(irp_id);
     if let Some(observation) = advance_hosted_video_start_provider(irp_id)? {
         return Ok(observation);
+    }
+    if hosted_pnp_transactions_mut().iter().any(|transaction| {
+        transaction.irp_id == irp_id
+            && transaction.minor == nt_pnp_manager::PnpMinor::StartDevice
+            && transaction.phase == HostedPnpTransactionPhase::DetachedAckRetry
+    }) {
+        retry_hosted_detached_pnp_ack(irp_id);
     }
     let (minor, phase) = hosted_pnp_transactions_mut()
         .iter()
@@ -52491,7 +52548,7 @@ pub(crate) unsafe fn observe_hosted_pnp_lifecycle(
             && transaction.minor == expected_minor
             && transaction.phase == HostedPnpTransactionPhase::DetachedAckRetry
     }) {
-        retry_hosted_detached_lifecycle_ack(irp_id);
+        retry_hosted_detached_pnp_ack(irp_id);
     }
     let transactions = hosted_pnp_transactions_mut();
     let index = transactions
@@ -53046,7 +53103,12 @@ impl DriverDispatchBackend for HostedDriverBackend {
             &mut ctx.system_buffer[..output_len]
         };
         let result = hosted_backend_irp_operations::dispatch(route_instance, irp, || unsafe {
-            hosted_backend_pumps::dispatch_exact(
+            let dispatch = if irp.minor == IRP_MN_START_DEVICE as u8 {
+                hosted_backend_pumps::dispatch_exact_child_work
+            } else {
+                hosted_backend_pumps::dispatch_exact
+            };
+            dispatch(
                 route_instance,
                 irp.major as u64,
                 irp.minor as u64,
@@ -77360,11 +77422,121 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
     irp_id: IrpId,
     prepared: nt_io_manager::PreparedExternalPnpIrp,
 ) -> Result<HostedPnpStartOutcome, HostedPnpStartFailure> {
-
-    match io_manager_mut()
-        .dispatch_prepared_external_pnp(prepared)
-        .expect("prepared hosted PnP request belongs to the canonical I/O manager")
+    let completion_driver_id = hosted_pnp_transactions_mut()
+        .iter()
+        .find(|transaction| transaction.irp_id == irp_id)
+        .expect("prepared START lost its transaction")
+        .completion_driver_id;
+    let provider = instance_by_driver_id(completion_driver_id.raw())
+        .and_then(|(index, _)| hosted_pnp_physical_provider(index, completion_driver_id));
+    let Some(provider) = provider else {
+        retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
+            .expect("unentered START lost its prepared owner");
+        let status = nt_status::NtStatus::DEVICE_NOT_CONNECTED;
+        set_hosted_pnp_indeterminate(irp_id, status)
+            .expect("unentered START lost its transaction");
+        return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
+    };
+    let lease = if provider.publication_cookie != 0 {
+        acquire_hosted_provider_dependency_dispatch_lease(
+            provider.storage_instance, provider.dependent_instance,
+            provider.publication_cookie,
+        )
+    } else {
+        None
+    };
+    if provider.publication_cookie != 0 && lease.is_none() {
+        retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
+            .expect("unentered START lost its prepared owner");
+        let status = nt_status::NtStatus::DEVICE_NOT_CONNECTED;
+        set_hosted_pnp_indeterminate(irp_id, status)
+            .expect("unentered START lost its transaction");
+        return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
+    }
     {
+        let transaction = hosted_pnp_transactions_mut().iter_mut()
+            .find(|transaction| transaction.irp_id == irp_id)
+            .expect("prepared START lost its transaction");
+        transaction.detached_provider = Some(provider);
+        transaction.detached_provider_lease = lease;
+    }
+    transition_hosted_pnp_transaction_phase(
+        irp_id, HostedPnpTransactionPhase::DetachedDispatchInFlight,
+    ).expect("detached START lost its transaction phase");
+    let invocation = match io_manager_mut().begin_prepared_external_pnp(prepared) {
+        Ok(invocation) => invocation,
+        Err(rejection) => {
+            let status = rejection.status();
+            retain_hosted_detached_pnp_owner(
+                irp_id, HostedDetachedPnpOwner::Prepared(rejection.into_prepared()),
+            ).expect("rejected detached START lost its prepared owner");
+            set_hosted_pnp_indeterminate(irp_id, status)
+                .expect("rejected detached START lost its transaction");
+            return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
+        }
+    };
+    // The invocation and its resource payload are now outside the I/O Manager. The backend
+    // may reenter it while the exact START transaction owns this dispatch.
+    let returned = invocation.invoke(|context, projection| {
+        let Some((index, instance)) = instance_by_driver_id(projection.driver_id.raw()) else {
+            return PnpBackendDispatch::NotDispatched {
+                status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
+            };
+        };
+        if !instance.ready || index != provider.dependent_instance
+            || instance_domain_identity(instance) != Some(provider.dependent_domain)
+            || hosted_pnp_physical_provider(index, projection.driver_id) != Some(provider)
+        {
+            return PnpBackendDispatch::NotDispatched {
+                status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
+            };
+        }
+        // START's child-work-capable backend admission is the next handoff at this boundary.
+        HostedDriverBackend { instance: index }.dispatch_pnp_irp(context, projection)
+    });
+    let outcome = match io_manager_mut().finish_external_pnp(returned) {
+        Ok(nt_io_manager::ExternalPnpFinishResult::Terminal(outcome)) => outcome,
+        Ok(nt_io_manager::ExternalPnpFinishResult::Retained(retained)) => {
+            let (pending, transport_status) = match retained.outcome() {
+                ExternalPnpDispatchResult::Pending { .. } => (true, nt_status::NtStatus::PENDING),
+                ExternalPnpDispatchResult::Indeterminate { transport_status, .. } =>
+                    (false, *transport_status),
+                _ => unreachable!("terminal START cannot retain its payload"),
+            };
+            retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Retained(retained))
+                .expect("nonterminal detached START lost its payload owner");
+            if pending {
+                transition_hosted_pnp_transaction_phase(
+                    irp_id, HostedPnpTransactionPhase::AwaitingCompletion,
+                ).expect("pending detached START lost its transaction phase");
+                if let Err(status) = begin_pending_start_proof(irp_id) {
+                    set_hosted_pnp_indeterminate(irp_id, status)
+                        .expect("pending detached START proof lost its transaction");
+                    return Ok(HostedPnpStartOutcome::Indeterminate {
+                        irp_id: irp_id.raw(), transport_status: status,
+                    });
+                }
+                return Ok(HostedPnpStartOutcome::Pending { irp_id: irp_id.raw() });
+            }
+            set_hosted_pnp_indeterminate(irp_id, transport_status)
+                .expect("indeterminate detached START lost its transaction");
+            return Ok(HostedPnpStartOutcome::Indeterminate {
+                irp_id: irp_id.raw(), transport_status,
+            });
+        }
+        Err(rejection) => {
+            let status = rejection.status();
+            retain_hosted_detached_pnp_owner(
+                irp_id, HostedDetachedPnpOwner::DispatchReturned(rejection.into_owner()),
+            ).expect("rejected detached START result lost its payload owner");
+            set_hosted_pnp_indeterminate(irp_id, status)
+                .expect("rejected detached START result lost its transaction");
+            return Ok(HostedPnpStartOutcome::Indeterminate {
+                irp_id: irp_id.raw(), transport_status: status,
+            });
+        }
+    };
+    match outcome {
         ExternalPnpDispatchResult::Returned {
             status, receipt, ..
         } => {

@@ -45,6 +45,18 @@ struct KeptBackend {
     output: Vec<u8>,
     /// Owed once, when the native pump returns.
     tail: BackendTail,
+    /// Only a START dispatched in child-work mode may claim a root child step.
+    start_irp_id: Option<u64>,
+    /// A proven no-entry child refusal is retried only after a lane goes idle.
+    refused_child_epoch: Option<u64>,
+}
+
+/// The exact parked START parent, removed from the backend table while the flat root runs
+/// one child. The caller must deposit a child observation or put this owner back unchanged.
+#[must_use = "return the exact START parent to its kept backend row"]
+pub(super) struct StartChildClaim {
+    id: u64,
+    parent: KeptBackend,
 }
 
 type Returned = (HostedIrpTransportResult, Vec<u8>);
@@ -112,11 +124,98 @@ pub(super) unsafe fn dispatch_exact(
             output.resize(out.len(), 0);
             let ticket = kept().keep(KeptBackend {
                 continuation: Continuation::File(continuation), output, tail,
+                start_irp_id: None,
+                refused_child_epoch: None,
             });
             trace(b"kept", ticket.id());
             Some(BackendDispatch::Pending(ticket))
         }
     }
+}
+
+/// Enter only an exact PnP START with a child-work-capable pump. The caller retains the
+/// backend ticket and the canonical I/O Manager IRP while the root owns any selected child.
+/// Other backend dispatches continue through [`dispatch_exact`] in retaining mode.
+pub(super) unsafe fn dispatch_exact_child_work(
+    inst: usize,
+    major: u64,
+    minor: u64,
+    device_object: u64,
+    canonical_irp_id: u64,
+    canonical_file_id: u64,
+    fsctl: u64,
+    file_id: u64,
+    requestor_tid: u64,
+    dispatch_request: Option<IrpDispatchRequest>,
+    in_data: &[u8],
+    out: &mut [u8],
+    caller: nt_process::native_handle::NativeHandleCaller,
+    tail: BackendTail,
+) -> Option<BackendDispatch> {
+    if major != IRP_MJ_PNP || minor != IRP_MN_START_DEVICE || canonical_irp_id == 0 {
+        return tail.finish(Some(HostedIrpTransportResult::NotDispatched {
+            status: nt_status::NtStatus::INVALID_PARAMETER,
+        })).map(BackendDispatch::Returned);
+    }
+    let mut output = Vec::new();
+    if kept().reserve().is_err() || output.try_reserve_exact(out.len()).is_err() {
+        return tail.finish(Some(HostedIrpTransportResult::NotDispatched {
+            status: nt_status::NtStatus::INSUFFICIENT_RESOURCES,
+        })).map(BackendDispatch::Returned);
+    }
+    match dispatch_irp_for_instance_exact_suspend_aware(
+        inst, major, minor, device_object, canonical_irp_id, canonical_file_id, fsctl, file_id,
+        requestor_tid, dispatch_request, in_data, out, Some(caller),
+    ) {
+        HostedIrpDispatchProgress::Returned(result) =>
+            tail.finish(result).map(BackendDispatch::Returned),
+        HostedIrpDispatchProgress::ChildWorkYield(continuation) => {
+            output.resize(out.len(), 0);
+            let ticket = kept().keep(KeptBackend {
+                continuation: Continuation::File(continuation), output, tail,
+                start_irp_id: Some(canonical_irp_id),
+                refused_child_epoch: None,
+            });
+            trace(b"start-child-kept", ticket.id());
+            Some(BackendDispatch::Pending(ticket))
+        }
+    }
+}
+
+/// Claim the newest exact START parent that needs a child, without running a child or
+/// borrowing the table across the root's child pass. Older parents remain parked.
+pub(super) fn claim_newest_start_child(epoch: u64) -> Option<StartChildClaim> {
+    let id = kept().resumable(|row| {
+        row.start_irp_id.is_some()
+            && row.refused_child_epoch != Some(epoch)
+            && matches!(&row.continuation,
+                Continuation::File(continuation) if continuation.child_work_ready())
+    }).max()?;
+    let parent = kept().take_pump(id)?;
+    Some(StartChildClaim { id, parent })
+}
+
+/// An admission refusal ran no child. Return the unchanged parent so the root can wait for
+/// the next lane-idle epoch without manufacturing a child observation.
+pub(super) fn release_start_child(mut claim: StartChildClaim, refused_epoch: Option<u64>) {
+    claim.parent.refused_child_epoch = refused_epoch;
+    if kept().unfinished(claim.id, claim.parent).is_err() {
+        unreachable!("claimed START parent lost its kept backend row");
+    }
+}
+
+/// Deposit the root's one-use child observation in the exact claimed START continuation.
+/// A rejected observation is returned to the root; the parent remains parked unchanged.
+pub(super) fn deposit_start_child(
+    mut claim: StartChildClaim,
+    step: crate::service_sec_image::NestedChildStep,
+) -> Result<(), crate::service_sec_image::NestedChildStep> {
+    let result = match &mut claim.parent.continuation {
+        Continuation::File(continuation) => continuation.record_child_step(step),
+        Continuation::VideoFindAdapter(_) => unreachable!("START claim selected video channel"),
+    };
+    release_start_child(claim, None);
+    result
 }
 
 /// Hold room for one FindAdapter pump before it enters, so [`keep_channel`] never allocates.
@@ -131,6 +230,8 @@ pub(super) fn keep_channel(pump: hosted_video_find_adapter::Kept) -> BackendTick
         continuation: Continuation::VideoFindAdapter(pump),
         output: Vec::new(),
         tail: BackendTail::None,
+        start_irp_id: None,
+        refused_child_epoch: None,
     });
     trace(b"kept", ticket.id());
     ticket
@@ -166,14 +267,20 @@ pub(super) unsafe fn redrive() -> usize {
         _ => return 0,
     }
     let mut ids = Vec::new();
-    let ready = |kept: &KeptBackend| kept.continuation.retryable();
+    // A child may have entered a reverse callback or another physical File parent.
+    // Settle those younger owners at the flat root before restoring START.
+    let younger_owner = crate::driver_launch::unsettled_queued_callback()
+        || crate::service_sec_image::root_queued_callback_exclusive_pending()
+        || crate::driver_launch::generic_file_pump_unsettled_after(0);
+    let ready = |kept: &KeptBackend| kept.continuation.retryable()
+        && (kept.start_irp_id.is_none() || !younger_owner);
     let count = kept().resumable(ready).count();
     if count == 0 || ids.try_reserve(count).is_err() { return 0; }
     ids.extend(kept().resumable(ready));
     let mut progressed = 0;
     for id in ids {
         // A resume may keep or collect another row: hold no borrow across it.
-        let Some(KeptBackend { continuation, mut output, tail }) = kept().take_pump(id)
+        let Some(KeptBackend { continuation, mut output, tail, start_irp_id, refused_child_epoch }) = kept().take_pump(id)
         else { continue };
         match continuation.resume(&mut output) {
             Ok(result) => {
@@ -187,7 +294,7 @@ pub(super) unsafe fn redrive() -> usize {
                 progressed += 1;
             }
             Err(continuation) => {
-                if kept().unfinished(id, KeptBackend { continuation, output, tail }).is_err() {
+                if kept().unfinished(id, KeptBackend { continuation, output, tail, start_irp_id, refused_child_epoch }).is_err() {
                     trace(b"unowned-pump", id);
                 }
             }

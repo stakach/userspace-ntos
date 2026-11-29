@@ -49,6 +49,35 @@ fn detached_pnp_invocation_allows_nested_short_manager_borrow() {
 }
 
 #[test]
+fn detached_start_device_invocation_keeps_resources_through_nested_manager_borrow() {
+    let mut io = io();
+    let (client, root, _, device) = pnp_test_stack(&mut io, Box::new(MockDriverBackend::new()));
+    let resources = alloc::vec![0x5a; 64];
+    let prepared = io.prepare_external_pnp_to_device(
+        client, root, 42, PnpParameters::start(32, 32).unwrap(), &resources,
+    ).unwrap();
+    let id = prepared.irp_id();
+    let invocation = io.begin_prepared_external_pnp(prepared).unwrap();
+    let returned = invocation.invoke(|context, projection| {
+        assert_eq!(projection.device_id, device);
+        assert_eq!(context.system_buffer, resources);
+        assert!(io.device(device).is_some());
+        assert_eq!(io.irp(id).unwrap().state, IrpState::Dispatched);
+        PnpBackendDispatch::Returned { status: NtStatus::SUCCESS, information: 0 }
+    });
+    match io.finish_external_pnp(returned).unwrap() {
+        ExternalPnpFinishResult::Terminal(ExternalPnpDispatchResult::Returned {
+            receipt, status, ..
+        }) => {
+            assert_eq!(receipt.irp_id(), id);
+            assert_eq!(status, NtStatus::SUCCESS);
+        }
+        outcome => panic!("unexpected detached START outcome: {outcome:?}"),
+    }
+    assert!(io.irp(id).is_none());
+}
+
+#[test]
 fn detached_pnp_wrong_manager_preserves_owner_payload_and_original_irp() {
     let mut first = io();
     let mut other = io();
