@@ -54,7 +54,7 @@ pub struct SharedPageProvisionalIdentity {
 }
 
 impl SharedPageProvisionalIdentity {
-    const fn is_valid(self) -> bool {
+    pub(crate) const fn is_valid(self) -> bool {
         self.dispatch_id != 0 && self.client.is_valid()
     }
 }
@@ -68,7 +68,7 @@ pub enum SharedPageReservationEffect {
 }
 
 impl SharedPageLeaseIdentity {
-    const fn is_valid(self) -> bool {
+    pub(crate) const fn is_valid(self) -> bool {
         // Request-class authentication belongs to the native adapter; hosted Ps uses SSN 0.
         self.dispatch.lane.is_valid() && self.dispatch.dispatch_id != 0
             && self.client.is_valid()

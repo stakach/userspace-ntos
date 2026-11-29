@@ -2,7 +2,9 @@
 
 mod message_output;
 mod dispatch_return;
+mod arg_slot_pool;
 mod gdi_batch_flush;
+pub use arg_slot_pool::{ArgSlotError, ArgSlotLease, ArgSlotPool};
 pub use gdi_batch_flush::{CallbackFlushLedger, DispatchFlushScope, GdiBatchFlushReceipt};
 mod private_arg_stage;
 mod shared_page_lease;
@@ -28,6 +30,10 @@ mod shared_page_lease_tests;
 #[cfg(test)]
 #[path = "private_arg_stage_tests.rs"]
 mod private_arg_stage_tests;
+
+#[cfg(test)]
+#[path = "arg_slot_pool_tests.rs"]
+mod arg_slot_pool_tests;
 
 pub const CALLBACK_MAGIC: u32 = u32::from_le_bytes(*b"UCBK");
 pub const CALLBACK_VERSION: u16 = 1;
