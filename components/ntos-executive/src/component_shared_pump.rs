@@ -1674,24 +1674,6 @@ pub(super) unsafe fn autonomous(ch: &PumpChannel) -> bool {
 pub(super) unsafe fn service_wait_yields(ch: &PumpChannel) -> bool {
     if autonomous(ch) { return true; }
     if ch.caps.kind != ReqKind::Irp { return false; }
-    // The class HOOK worker runs inside an earlier AddDevice/CONNECT pump. Keep receiving on
-    // this exact worker while its lower source is redriven; returning a provider-wait slice to
-    // ordinary IRP dispatch would misclassify the live continuation as a transport wall.
-    if crate::driver_launch::hosted_class_irp_lane::is_channel(ch) {
-        if active_pnp_start_receive() {
-            static CLASS_WAIT_TRACE: AtomicU64 = AtomicU64::new(0);
-            if CLASS_WAIT_TRACE.fetch_add(1, Ordering::Relaxed) < 32 {
-                crate::print_str(b"[nested-pnp-class-wait] caller-line/tcb/reply/route=");
-                for value in [core::panic::Location::caller().line() as u64, ch.tcb,
-                    ch.reply_cap, ch.ingress_route.map_or(0, |route| route.badge())] {
-                    crate::print_str(b"/");
-                    crate::print_u64(value);
-                }
-                crate::print_str(b"\n");
-            }
-        }
-        return false;
-    }
     // The exact class source has already parked its CONNECT Call. Its retained owner must
     // redrive the port provider before this receiver can deliver the first service Reply.
     if crate::driver_launch::parked_hosted_connect_source_channel(ch) { return false; }
@@ -1699,6 +1681,21 @@ pub(super) unsafe fn service_wait_yields(ch: &PumpChannel) -> bool {
         .and_then(|route| runtime::physical_source(route)),
         Ok(source) if matches!(source.domain, runtime::PhysicalDomain::Hosted(_))
             && matches!(source.kind, runtime::PhysicalSourceKind::DispatchWorker { .. }));
+    if active_pnp_start_receive()
+        && crate::driver_launch::hosted_class_irp_lane::is_channel(ch)
+    {
+        static CLASS_WAIT_TRACE: AtomicU64 = AtomicU64::new(0);
+        if CLASS_WAIT_TRACE.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::print_str(b"[nested-pnp-class-wait] caller-line/tcb/reply/route/yields=");
+            for value in [core::panic::Location::caller().line() as u64, ch.tcb,
+                ch.reply_cap, ch.ingress_route.map_or(0, |route| route.badge()),
+                u64::from(yields)] {
+                crate::print_str(b"/");
+                crate::print_u64(value);
+            }
+            crate::print_str(b"\n");
+        }
+    }
     if crate::driver_launch::hosted_connect_pending_reply_published() {
         static TRACE_COUNT: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(0);
