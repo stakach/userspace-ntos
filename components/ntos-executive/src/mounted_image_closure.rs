@@ -49,6 +49,7 @@ pub(crate) struct MountedImageClosure {
     plan: SystemImageLoadPlan,
     catalog: Vec<ImageSnapshot>,
     read: Option<(String, MountedSystemImageRead)>,
+    pending_map: Option<String>,
     mapped_effect: bool,
     cancelled: bool,
 }
@@ -58,7 +59,8 @@ impl MountedImageClosure {
         let plan = SystemImageLoadPlan::new(root).map_err(|_| INVALID)?;
         let root = module_namespace::module_leaf(root).map_err(|_| INVALID)?;
         Ok(Self {
-            root, plan, catalog: Vec::new(), read: None, mapped_effect: false, cancelled: false,
+            root, plan, catalog: Vec::new(), read: None, pending_map: None,
+            mapped_effect: false, cancelled: false,
         })
     }
 
@@ -72,6 +74,12 @@ impl MountedImageClosure {
     pub(crate) unsafe fn request_cancel(&mut self) {
         self.cancelled = true;
         if let Some((_, read)) = self.read.as_mut() { read.request_cancel(); }
+    }
+
+    pub(crate) unsafe fn abandon_pending_map(&mut self, pml4: u64) {
+        if let Some(name) = self.pending_map.take() {
+            image_loader::abandon_pending_reservation(&name, pml4);
+        }
     }
 
     pub(crate) unsafe fn advance(&mut self, pml4: u64) -> ClosureStep {
@@ -90,8 +98,13 @@ impl MountedImageClosure {
                 }
             };
         }
-        if self.cancelled { return ClosureStep::Failed(CANCELLED); }
-        match self.plan.next() {
+        if self.cancelled {
+            self.abandon_pending_map(pml4);
+            return ClosureStep::Failed(CANCELLED);
+        }
+        let action = self.pending_map.as_ref().map(|name| LoadAction::Map(name.clone()))
+            .or_else(|| self.plan.next());
+        match action {
             Some(LoadAction::ReadMountedFile(name)) => {
                 if image_loader::loaded_image(&name, pml4) {
                     return if self.plan.skip_loaded(&name).is_err() {
@@ -114,8 +127,12 @@ impl MountedImageClosure {
                     Err(status) => ClosureStep::Failed(status),
                 }
             }
-            Some(LoadAction::Map(name)) => match preflight_map(&name, pml4, &self.catalog) {
+            Some(LoadAction::Map(name)) => {
+                self.pending_map = Some(name.clone());
+                match preflight_map(&name, pml4, &self.catalog) {
                 Ok(Some(missing)) => {
+                    image_loader::abandon_pending_reservation(&name, pml4);
+                    self.pending_map = None;
                     if self.plan.require_dependency(&name, &missing).is_err() {
                         ClosureStep::Failed(INVALID_IMAGE)
                     } else {
@@ -125,8 +142,13 @@ impl MountedImageClosure {
                 Ok(None) => match image_loader::load_installed_from_catalog(
                     &name, pml4, &self.catalog,
                 ) {
-                    Err(error) => ClosureStep::Failed(error.ntstatus() as u32),
+                    Err(nt_pe_loader::load_failure::LoadFailure::BusyNoEffect) => ClosureStep::Wait,
+                    Err(error) => {
+                        self.pending_map = None;
+                        ClosureStep::Failed(error.ntstatus() as u32)
+                    }
                     Ok(_) => {
+                        self.pending_map = None;
                         self.mapped_effect = true;
                         if self.plan.mapped(&name).is_err() {
                             ClosureStep::Indeterminate
@@ -135,8 +157,13 @@ impl MountedImageClosure {
                         }
                     }
                 },
-                Err(status) => ClosureStep::Failed(status),
-            },
+                Err(status) => {
+                    image_loader::abandon_pending_reservation(&name, pml4);
+                    self.pending_map = None;
+                    ClosureStep::Failed(status)
+                }
+                }
+            }
             None => ClosureStep::Mapped,
         }
     }

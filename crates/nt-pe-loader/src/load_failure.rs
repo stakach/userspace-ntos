@@ -7,6 +7,8 @@ pub enum LoadFailure {
     MissingExport,
     InsufficientResources,
     NativeFailure,
+    /// Root pool lock was busy before any image map effect; retain and retry the same attempt.
+    BusyNoEffect,
     /// The requested reader does not own the installed volume (STATUS_DEVICE_NOT_READY).
     DeviceNotReady,
 }
@@ -19,6 +21,7 @@ impl LoadFailure {
             Self::MissingExport => 0xc000_007a,
             Self::InsufficientResources => 0xc000_009a,
             Self::NativeFailure => 0xc000_0001,
+            Self::BusyNoEffect => 0x8000_0011,
             Self::DeviceNotReady => 0xc000_00a3,
         }) as i32
     }

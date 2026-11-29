@@ -2379,8 +2379,10 @@ mod root_pool;
 pub(crate) use root_pool::{RootProviderPoolAllocation, allocate_root_provider_pool_allocation,
     retire_root_provider_pool_allocation, root_provider_pool_census, RootPoolError,
     try_allocate_root_provider_pool_allocation, try_retire_root_provider_pool_allocation,
+    try_allocate_root_provider_pool_allocation_with,
     try_capture_and_pin_root_provider_pool_packet, try_capture_root_provider_pool_packet,
     try_publish_root_provider_pool_packet, try_release_root_provider_pool_packet_pin};
+pub(crate) use root_pool::try_provider_pool_packet_lease_live;
 
 pub(crate) unsafe fn capture_provider_pool_packet(
     pointer: u64,

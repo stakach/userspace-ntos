@@ -139,6 +139,25 @@ pub(crate) unsafe fn try_capture_root_provider_pool_packet(
     Ok(bytes)
 }
 
+/// A held component lock is not evidence that a retained packet has gone stale.
+pub(crate) unsafe fn try_provider_pool_packet_lease_live(
+    lease: ProviderPoolPacketLease,
+) -> Result<bool, RootPoolError> {
+    validate_packet_range(lease)?;
+    let _pool = try_provider_pool_lock().ok_or(RootPoolError::BusyNoEffect)?;
+    let memory = ProviderPoolMemory;
+    let offset = lease.pointer - WIN32K_POOL_VADDR;
+    let identity = shared_pool::allocation_identity(&memory, offset);
+    let capacity = shared_pool::allocation_capacity(&memory, offset);
+    match (identity, capacity) {
+        (Ok(identity), Ok(capacity)) => Ok(identity == lease.allocation && capacity == lease.capacity),
+        (Err(shared_pool::PoolError::Corrupt), _) | (_, Err(shared_pool::PoolError::Corrupt)) => {
+            Err(RootPoolError::Indeterminate)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(crate) unsafe fn try_publish_root_provider_pool_packet(
     lease: ProviderPoolPacketLease,
     bytes: &[u8],
@@ -178,6 +197,15 @@ pub(crate) unsafe fn try_release_root_provider_pool_packet_pin(
 pub(crate) unsafe fn try_allocate_root_provider_pool_allocation(
     length: u64,
 ) -> Result<RootProviderPoolAllocation, RootPoolError> {
+    try_allocate_root_provider_pool_allocation_with(length, |_| {})
+}
+
+/// Initialize a root-owned packet before releasing the same lock that allocated and pinned it.
+/// The initializer may only write the new packet; it must not reenter the pool.
+pub(crate) unsafe fn try_allocate_root_provider_pool_allocation_with(
+    length: u64,
+    initialize: impl FnOnce(ProviderPoolPacketLease),
+) -> Result<RootProviderPoolAllocation, RootPoolError> {
     let length = usize::try_from(length).map_err(|_| RootPoolError::InsufficientResources)?;
     if length == 0 || length as u64 >= WIN32K_POOL_FRAMES * 0x1000 {
         return Err(RootPoolError::InsufficientResources);
@@ -212,7 +240,7 @@ pub(crate) unsafe fn try_allocate_root_provider_pool_allocation(
             return Err(pool_error(error));
         }
     };
-    Ok(RootProviderPoolAllocation {
+    let owned = RootProviderPoolAllocation {
         packet: ProviderPoolPacketLease {
             pointer: WIN32K_POOL_VADDR + allocation.payload_offset,
             length,
@@ -221,7 +249,9 @@ pub(crate) unsafe fn try_allocate_root_provider_pool_allocation(
             capacity: allocation.capacity,
         },
         pin: SharedPoolPin { provider, allocation: allocation.identity, native },
-    })
+    };
+    initialize(owned.packet);
+    Ok(owned)
 }
 
 /// Only `Ok` consumes the caller's owned receipt; Busy and preflight failures retain it.

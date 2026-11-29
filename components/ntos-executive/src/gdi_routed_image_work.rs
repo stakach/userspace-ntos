@@ -69,9 +69,6 @@ pub(crate) unsafe fn submit_routed_gdi_image(
         ),
         None => return SubmitResult::Ready((INVALID as i32, 0)),
     };
-    if !win32k_subsystem::provider_pool_packet_lease_live(lease) {
-        return SubmitResult::Ready((INVALID as i32, 0));
-    }
     let Ok(closure) = MountedImageClosure::new(&root)
     else { return SubmitResult::Ready((INVALID as i32, 0)); };
     let Ok(token) = runtime::next_service_wait_token()
@@ -144,6 +141,7 @@ impl Work {
                     return Step::Progress;
                 }
                 Phase::Acquire if !self.closure.reading() => {
+                    self.closure.abandon_pending_map(self.source.pml4);
                     self.status = CANCELLED as i32;
                     self.phase = Phase::ReadyReply;
                     return Step::Progress;
@@ -167,7 +165,17 @@ impl Work {
                 }
             }
         }
-        if !cancelled && (!win32k_subsystem::provider_pool_packet_lease_live(self.packet)
+        let packet_live = if cancelled { true } else {
+            match win32k_subsystem::try_provider_pool_packet_lease_live(self.packet) {
+                Ok(live) => live,
+                Err(win32k_subsystem::RootPoolError::BusyNoEffect) => return Step::Wait,
+                Err(_) => {
+                    self.indeterminate = true;
+                    return Step::Wait;
+                }
+            }
+        };
+        if !cancelled && (!packet_live
             || runtime::physical_source(self.route).ok() != Some(self.source)
             || !matches!(self.source.domain, PhysicalDomain::Provider { domain, .. }
                 if crate::win32k_provider_domain_is_current(domain))) {
@@ -204,9 +212,9 @@ impl Work {
                     Step::Progress
                 }
                 ClosureStep::Mapped => {
-                    let (status, module) = win32k_glue::image_loader::load_catalog_and_publish(
+                    let Ok((status, module)) = win32k_glue::image_loader::load_catalog_and_publish(
                         self.closure.root(), self.source.pml4, self.closure.catalog(),
-                    );
+                    ) else { return Step::Wait; };
                     self.status = status;
                     self.module = module;
                     self.phase = Phase::ReadyReply;

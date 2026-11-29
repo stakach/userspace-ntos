@@ -5,9 +5,17 @@ use nt_pe_loader::load_failure::LoadFailure;
 use nt_pe_loader::module_namespace::{self, DependencyStack, ImageExports, Symbol};
 use nt_pe_loader::system_module::{SystemImageIdentity, SystemModule, SystemModuleHandleIdentity};
 
+fn root_pool_load_failure(error: crate::win32k_subsystem::RootPoolError) -> LoadFailure {
+    use crate::win32k_subsystem::RootPoolError;
+    match error {
+        RootPoolError::BusyNoEffect => LoadFailure::BusyNoEffect,
+        RootPoolError::InsufficientResources => LoadFailure::InsufficientResources,
+        RootPoolError::InvalidIdentity | RootPoolError::Indeterminate => LoadFailure::NativeFailure,
+    }
+}
+
 struct NativeBacking {
-    handle: crate::win32k_subsystem::ProviderPoolPacketLease,
-    handle_pin: crate::win32k_subsystem::SharedPoolPin,
+    handle: crate::win32k_subsystem::RootProviderPoolAllocation,
     vspace_cap: u64,
     frame_base: u64,
     frame_count: u64,
@@ -23,6 +31,7 @@ struct NativeBacking {
     pml4: u64,
     base: u64,
     exception_image: Option<(u64, u32)>,
+    pool_retire_busy: bool,
     exports: ImageExports,
 }
 
@@ -32,6 +41,29 @@ static mut DEPENDENCIES: Option<DependencyStack> = None;
 const DEMAND_BASE: u64 = 0x0000_0100_08b0_0000;
 const DEMAND_LIMIT: u64 = win32k_subsystem::WIN32K_FB_VA;
 static mut DEMAND_NEXT: u64 = DEMAND_BASE;
+struct DemandReservation {
+    name: alloc::string::String,
+    path: Vec<u8>,
+    bytes: Vec<u8>,
+    provider: nt_provider_wait::ProviderDomainIdentity,
+    image_owner: u64,
+    pml4: u64,
+    base: u64,
+    frames: u64,
+}
+static mut DEMAND_RESERVATIONS: Vec<DemandReservation> = Vec::new();
+
+pub(crate) unsafe fn abandon_pending_reservation(name: &str, pml4: u64) {
+    let Some(provider) = crate::current_win32k_provider_domain() else { return; };
+    let image_owner = WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire);
+    let rows = &mut *core::ptr::addr_of_mut!(DEMAND_RESERVATIONS);
+    if let Some(index) = rows.iter().position(|row|
+        row.name == name && row.pml4 == pml4 && row.provider == provider
+            && row.image_owner == image_owner)
+    {
+        rows.remove(index);
+    }
+}
 const _: () = assert!(WIN32K_STATIC_IMPORT_BASE_VA < WIN32K_STATIC_IMPORT_LIMIT_VA);
 const _: () = assert!(WIN32K_STATIC_IMPORT_LIMIT_VA <= DEMAND_BASE);
 const _: () = assert!(DEMAND_BASE < DEMAND_LIMIT);
@@ -69,7 +101,7 @@ unsafe fn loaded_name(name: &str, pml4: u64) -> Option<(u64, u32)> {
             module.backing().exports.name == name
                 && module.backing().pml4 == pml4
                 && module.backing().provider == provider
-                && crate::win32k_subsystem::provider_pool_packet_lease_live(module.backing().handle)
+                && module.image().image_owner == WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire)
         })
         .map(|module| (module.image().base, module.image().size))
 }
@@ -86,7 +118,7 @@ pub(crate) unsafe fn loaded_exports(name: &str, pml4: u64) -> Option<ImageExport
         module.backing().exports.name == name
             && module.backing().pml4 == pml4
             && module.backing().provider == provider
-            && crate::win32k_subsystem::provider_pool_packet_lease_live(module.backing().handle)
+            && module.image().image_owner == WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire)
     }).map(|module| module.backing().exports.clone())
 }
 
@@ -113,7 +145,7 @@ pub(crate) unsafe fn contains_loaded_writable_storage(body: u64, length: u64) ->
         let backing = module.backing();
         let image = module.image();
         if backing.provider != provider
-            || !crate::win32k_subsystem::provider_pool_packet_lease_live(backing.handle)
+            || image.image_owner != WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire)
             || body < image.base
             || end > image.base + u64::from(image.size)
         { return false; }
@@ -131,6 +163,7 @@ pub(crate) unsafe fn contains_loaded_writable_storage(body: u64, length: u64) ->
 pub(crate) unsafe fn load_installed(name: &str, pml4: u64) -> Result<(u64, u32), LoadFailure> {
     let name = module_namespace::module_leaf(name).map_err(|_| LoadFailure::InvalidImage)?;
     if let Some(image) = loaded_name(&name, pml4) {
+        abandon_pending_reservation(&name, pml4);
         return Ok(image);
     }
     if module_namespace::core_role(&name).is_some() {
@@ -168,7 +201,10 @@ pub(crate) unsafe fn load_installed_from_catalog(
     name: &str, pml4: u64, catalog: &[ImageSnapshot],
 ) -> Result<(u64, u32), LoadFailure> {
     let name = module_namespace::module_leaf(name).map_err(|_| LoadFailure::InvalidImage)?;
-    if let Some(image) = loaded_name(&name, pml4) { return Ok(image); }
+    if let Some(image) = loaded_name(&name, pml4) {
+        abandon_pending_reservation(&name, pml4);
+        return Ok(image);
+    }
     if module_namespace::core_role(&name).is_some() { return Err(LoadFailure::InvalidImage); }
     let snapshot = snapshot_for(catalog, &name).ok_or(LoadFailure::FileMissing)?;
     let length = u32::try_from(snapshot.bytes.len()).map_err(|_| LoadFailure::InvalidImage)?;
@@ -182,7 +218,23 @@ unsafe fn load_snapshot(
     let bytes = core::slice::from_raw_parts(source as *const u8, length as usize);
     let pe = nt_pe_loader::PeFile::parse(bytes).map_err(|_| LoadFailure::InvalidImage)?;
     let frames = (u64::from(pe.size_of_image()) + 0xfff) / 0x1000;
-    let base = DEMAND_NEXT;
+    let provider = crate::current_win32k_provider_domain().ok_or(LoadFailure::NativeFailure)?;
+    let image_owner = WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire);
+    let prior_base = (&*core::ptr::addr_of!(DEMAND_RESERVATIONS)).iter()
+        .find(|row| row.name == name && row.pml4 == pml4 && row.provider == provider
+            && row.image_owner == image_owner)
+        .map(|row| {
+            if row.frames == frames && row.path == path && row.bytes == bytes {
+                Some(row.base)
+            } else {
+                None
+            }
+        });
+    let base = match prior_base {
+        Some(None) => return Err(LoadFailure::InvalidImage),
+        Some(Some(base)) => base,
+        None => DEMAND_NEXT,
+    };
     let end = base
         .checked_add(
             frames
@@ -193,14 +245,39 @@ unsafe fn load_snapshot(
     if end > DEMAND_LIMIT {
         return Err(LoadFailure::InsufficientResources);
     }
-    // Never reuse an address after native construction may have partially mapped it.
-    DEMAND_NEXT = end
-        .checked_add(0xfff)
-        .ok_or(LoadFailure::InsufficientResources)?
-        & !0xfff;
+    if prior_base.is_none() {
+        let next = end.checked_add(0xfff).ok_or(LoadFailure::InsufficientResources)? & !0xfff;
+        let mut retained_path = Vec::new();
+        retained_path.try_reserve_exact(path.len()).map_err(|_| LoadFailure::InsufficientResources)?;
+        retained_path.extend_from_slice(path);
+        let mut retained_bytes = Vec::new();
+        retained_bytes.try_reserve_exact(bytes.len()).map_err(|_| LoadFailure::InsufficientResources)?;
+        retained_bytes.extend_from_slice(bytes);
+        let mut retained_name = alloc::string::String::new();
+        retained_name.try_reserve_exact(name.len()).map_err(|_| LoadFailure::InsufficientResources)?;
+        retained_name.push_str(name);
+        let reservations = &mut *core::ptr::addr_of_mut!(DEMAND_RESERVATIONS);
+        reservations.try_reserve(1).map_err(|_| LoadFailure::InsufficientResources)?;
+        reservations.push(DemandReservation {
+            name: retained_name, path: retained_path, bytes: retained_bytes,
+            provider, image_owner, pml4, base, frames,
+        });
+        // The reservation precedes recursive dependency loading and every native effect.
+        DEMAND_NEXT = next;
+    }
     let result = load_one_driver_result_with_catalog(
         source, length, name, base, frames, pml4, catalog,
-    )?;
+    );
+    if matches!(result, Err(LoadFailure::BusyNoEffect)) {
+        return Err(LoadFailure::BusyNoEffect);
+    }
+    let reservations = &mut *core::ptr::addr_of_mut!(DEMAND_RESERVATIONS);
+    if let Some(index) = reservations.iter().position(|row|
+        row.name == name && row.pml4 == pml4 && row.provider == provider
+            && row.image_owner == image_owner) {
+        reservations.remove(index);
+    }
+    let result = result?;
     let _ = register_system_module(&path, base, result.2);
     Ok((base, result.2))
 }
@@ -316,9 +393,7 @@ unsafe fn resolve_import(
                 record.backing().exports.name == module
                     && record.backing().provider == provider
                     && record.backing().pml4 == pml4
-                    && crate::win32k_subsystem::provider_pool_packet_lease_live(
-                        record.backing().handle,
-                    )
+                    && record.image().image_owner == WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire)
             })
             .ok_or(LoadFailure::NativeFailure)?
             .backing()
@@ -385,6 +460,38 @@ impl Drop for Loading {
     }
 }
 
+/// Native teardown failure may have an uncertain effect, so only the final pool retirement
+/// can be retried. A registered exception image remains quarantined for its readers.
+pub(crate) unsafe fn redrive_quarantined() {
+    let _durable = crate::allocator::enter_durable();
+    let provider = crate::current_win32k_provider_domain();
+    let image_owner = WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire);
+    (&mut *core::ptr::addr_of_mut!(DEMAND_RESERVATIONS)).retain(|row|
+        Some(row.provider) == provider && row.image_owner == image_owner);
+    for slot in &mut *core::ptr::addr_of_mut!(QUARANTINED) {
+        if let Some(backing) = slot.as_mut() {
+            if backing.pool_retire_busy && native_rollback_finished(backing) {
+                match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(backing.handle) {
+                    Ok(()) => *slot = None,
+                    Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {},
+                    Err(_) => backing.pool_retire_busy = false,
+                }
+            }
+        }
+    }
+}
+
+fn native_rollback_finished(backing: &NativeBacking) -> bool {
+    backing.exception_image.is_none()
+        && backing.vspace_cap == 0
+        && backing.frame_count == 0
+        && backing.frames_created == 0
+        && backing.exec_mapped == 0
+        && backing.host_mapped == 0
+        && backing.exec_maps.iter().all(|cap| *cap == 0)
+        && backing.host_maps.iter().all(|cap| *cap == 0)
+}
+
 unsafe fn rollback_known(backing: &mut NativeBacking) -> bool {
     if backing.exception_image.is_some() {
         return false;
@@ -423,6 +530,9 @@ unsafe fn rollback_known(backing: &mut NativeBacking) -> bool {
             backing.frames_created -= 1;
             backing.frame_count -= 1;
         }
+    } else {
+        // No slot run was reserved; clear the planned count before retrying only pool retirement.
+        backing.frame_count = 0;
     }
     // Page-table objects belong to DRIVER_LOAD_PAGE_TABLES, including reusable empty tables.
     if backing.vspace_cap != 0 {
@@ -431,10 +541,14 @@ unsafe fn rollback_known(backing: &mut NativeBacking) -> bool {
         }
         backing.vspace_cap = 0;
     }
-    crate::win32k_subsystem::retire_pinned_root_provider_pool_packet(
-        backing.handle,
-        backing.handle_pin,
-    )
+    match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(backing.handle) {
+        Ok(()) => true,
+        Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+            backing.pool_retire_busy = true;
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 fn image_identity(backing: &NativeBacking, res: (u32, u32, u32)) -> SystemImageIdentity {
@@ -471,7 +585,7 @@ pub(crate) unsafe fn module_handle(base: u64, size: u32) -> Option<u64> {
                 && image.size == size
                 && image.provider_domain == provider.domain
                 && image.provider_generation == provider.generation
-                && crate::win32k_subsystem::provider_pool_packet_lease_live(module.backing().handle)
+                && image.image_owner == WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire)
         })
         .map(|module| module.handle().address)
 }
@@ -488,12 +602,11 @@ pub(crate) unsafe fn acquire_load(handle: u64) -> Result<(), i32> {
     if image.provider_domain != provider.domain
         || image.provider_generation != provider.generation
         || image.image_owner != WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire)
-        || !crate::win32k_subsystem::provider_pool_packet_lease_live(module.backing().handle)
     {
         return Err(0xc000_0008u32 as i32);
     }
     module
-        .retain_load(image, handle_identity(module.backing().handle))
+        .retain_load(image, handle_identity(module.backing().handle.packet_lease()))
         .map(|_| ())
         .map_err(|_| 0xc000_009au32 as i32)
 }
@@ -505,7 +618,6 @@ pub(super) unsafe fn probe_export(handle: u64, name: &str, length: u64, executab
         module.handle().address == handle && module.backing().provider == provider
             && module.image().image_owner == WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire)
             && module.load_references() != 0
-            && win32k_subsystem::provider_pool_packet_lease_live(module.backing().handle)
     })?;
     let export = module.backing().exports.exports.iter().find(|export| export.name == name)?;
     let nt_pe_loader::module_namespace::ExportTarget::Rva(rva) = &export.target else { return None; };
@@ -531,11 +643,10 @@ pub(crate) unsafe fn unload(handle: u64) -> i32 {
         generation: image.provider_generation,
     };
     if !crate::win32k_provider_domain_is_current(provider)
-        || !crate::win32k_subsystem::provider_pool_packet_lease_live(module.backing().handle)
     {
         return 0xc000_0008u32 as i32;
     }
-    match module.request_unload(handle_identity(module.backing().handle)) {
+    match module.request_unload(handle_identity(module.backing().handle.packet_lease())) {
         Err(nt_pe_loader::system_module::SystemModuleError::TeardownUnsupported) => {
             0xc000_00bbu32 as i32
         }
@@ -581,7 +692,10 @@ pub(crate) unsafe fn service_request(pointer: u64, length: u64,
             };
             match publish_loaded_image(&name, base, size) {
                 Ok(handle) => (0, handle),
-                Err(status) => rejected(b"image-publication", status),
+                Err(PublishImageError::Status(status)) => rejected(b"image-publication", status),
+                Err(PublishImageError::BusyNoEffect) => rejected(
+                    b"image-publication-busy", LoadFailure::BusyNoEffect.ntstatus(),
+                ),
             }
         }
     }
@@ -589,34 +703,44 @@ pub(crate) unsafe fn service_request(pointer: u64, length: u64,
 
 pub(crate) unsafe fn load_catalog_and_publish(
     name: &str, pml4: u64, catalog: &[ImageSnapshot],
-) -> (i32, u64) {
+) -> Result<(i32, u64), ()> {
     let (base, size) = match load_installed_from_catalog(name, pml4, catalog) {
         Ok(image) => image,
-        Err(error) => return (error.ntstatus(), 0),
+        Err(LoadFailure::BusyNoEffect) => return Err(()),
+        Err(error) => return Ok((error.ntstatus(), 0)),
     };
     match publish_loaded_image(name, base, size) {
-        Ok(handle) => (0, handle),
-        Err(status) => (status, 0),
+        Ok(handle) => Ok((0, handle)),
+        Err(PublishImageError::BusyNoEffect) => Err(()),
+        Err(PublishImageError::Status(status)) => Ok((status, 0)),
     }
 }
 
-unsafe fn publish_loaded_image(name: &str, base: u64, size: u32) -> Result<u64, i32> {
-    let handle = module_handle(base, size).ok_or(0xc000_0008u32 as i32)?;
+enum PublishImageError { BusyNoEffect, Status(i32) }
+
+unsafe fn publish_loaded_image(name: &str, base: u64, size: u32) -> Result<u64, PublishImageError> {
+    let handle = module_handle(base, size).ok_or(PublishImageError::Status(0xc000_0008u32 as i32))?;
     let module = (&*core::ptr::addr_of!(LOADED))
         .iter()
         .find(|record| record.handle().address == handle)
-        .ok_or(0xc000_0008u32 as i32)?;
+        .ok_or(PublishImageError::Status(0xc000_0008u32 as i32))?;
     let image = module.image();
-    if !win32k_subsystem::register_gdi_driver_image(
+    let registered = win32k_subsystem::register_gdi_driver_image(
         name.as_bytes(),
         base,
         base + u64::from(image.entry_rva),
         if image.export_rva == 0 { 0 } else { base + u64::from(image.export_rva) },
         size,
-    ) {
-        return Err(0xc000_009au32 as i32);
+    ).map_err(|error| match error {
+        win32k_subsystem::RootPoolError::BusyNoEffect => PublishImageError::BusyNoEffect,
+        win32k_subsystem::RootPoolError::InsufficientResources =>
+            PublishImageError::Status(0xc000_009au32 as i32),
+        _ => PublishImageError::Status(0xc000_0001u32 as i32),
+    })?;
+    if !registered {
+        return Err(PublishImageError::Status(0xc000_009au32 as i32));
     }
-    acquire_load(handle)?;
+    acquire_load(handle).map_err(PublishImageError::Status)?;
     Ok(handle)
 }
 
@@ -839,21 +963,30 @@ unsafe fn load_one_driver_result_with_catalog(
         .try_reserve(1)
         .map_err(|_| LoadFailure::InsufficientResources)?;
     let index = failures.len();
+    let handle = crate::win32k_subsystem::try_allocate_root_provider_pool_allocation_with(
+        64,
+        |packet| {
+            let mut bytes = [0u8; 64];
+            for (chunk, value) in bytes.chunks_exact_mut(8).zip([
+                0x4744_494d_4f44_554c,
+                packet.native_identity().allocation_generation,
+                provider.domain,
+                provider.generation,
+                host_pml4,
+                dst_va,
+                u64::from(res.2),
+                0,
+            ]) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), packet.address() as *mut u8, bytes.len());
+        },
+    ).map_err(root_pool_load_failure)?;
     failures.push(None);
-    let (handle, mut handle_bytes) =
-        crate::win32k_subsystem::allocate_root_provider_pool_packet(64)
-            .ok_or(LoadFailure::InsufficientResources)?;
-    let Some(handle_pin) = crate::win32k_subsystem::pin_root_provider_pool_packet(handle) else {
-        if !crate::win32k_subsystem::retire_root_provider_pool_packet(handle) {
-            crate::provider_bugcheck::report(0xc4, [handle.address(), 0, 0, 112]);
-        }
-        return Err(LoadFailure::InsufficientResources);
-    };
     let mut loading = Loading {
         quarantine: index,
         backing: Some(NativeBacking {
             handle,
-            handle_pin,
             vspace_cap: 0,
             frame_base: 0,
             frame_count: frames,
@@ -869,6 +1002,7 @@ unsafe fn load_one_driver_result_with_catalog(
             pml4: host_pml4,
             base: dst_va,
             exception_image: None,
+            pool_retire_busy: false,
             exports,
         }),
     };
@@ -951,24 +1085,9 @@ unsafe fn load_one_driver_result_with_catalog(
     if !crate::win32k_provider_domain_is_current(provider) {
         return Err(LoadFailure::NativeFailure);
     }
-    for (chunk, value) in handle_bytes.chunks_exact_mut(8).zip([
-        0x4744_494d_4f44_554c,
-        handle.native_identity().allocation_generation,
-        provider.domain,
-        provider.generation,
-        host_pml4,
-        dst_va,
-        u64::from(res.2),
-        0,
-    ]) {
-        chunk.copy_from_slice(&value.to_le_bytes());
-    }
-    if !crate::win32k_subsystem::publish_provider_pool_packet(handle, &handle_bytes) {
-        return Err(LoadFailure::NativeFailure);
-    }
     let identity = image_identity(backing, res);
     let owned = loading.backing.take().unwrap();
-    let module = match SystemModule::new(identity, handle_identity(handle), owned) {
+    let module = match SystemModule::new(identity, handle_identity(handle.packet_lease()), owned) {
         Ok(module) => module,
         Err((_, owned)) => {
             loading.backing = Some(owned);

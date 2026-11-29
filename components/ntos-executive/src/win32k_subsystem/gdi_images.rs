@@ -52,10 +52,10 @@ pub(super) unsafe fn gdi_driver_record_ptr(base: u64, index: u64) -> *mut GdiDri
     (base + index * core::mem::size_of::<GdiDriverRecord>() as u64) as *mut GdiDriverRecord
 }
 
-pub(super) unsafe fn ensure_gdi_driver_record_capacity(required: u64) -> bool {
+pub(super) unsafe fn ensure_gdi_driver_record_capacity(required: u64) -> Result<(), RootPoolError> {
     let cap = GDI_DRIVER_RECORDS_CAP.load(Ordering::Relaxed);
     if cap >= required {
-        return true;
+        return Ok(());
     }
     let mut new_cap = if cap == 0 {
         GDI_DRIVER_RECORD_INITIAL_CAP
@@ -65,21 +65,19 @@ pub(super) unsafe fn ensure_gdi_driver_record_capacity(required: u64) -> bool {
     while new_cap < required {
         let next = new_cap.saturating_mul(2);
         if next <= new_cap {
-            return false;
+            return Err(RootPoolError::InsufficientResources);
         }
         new_cap = next;
     }
     let Some(bytes) = (core::mem::size_of::<GdiDriverRecord>() as u64).checked_mul(new_cap) else {
-        return false;
+        return Err(RootPoolError::InsufficientResources);
     };
     let _durable = crate::allocator::enter_durable();
     let owners = &mut *core::ptr::addr_of_mut!(ROOT_RECORD_ALLOCATIONS);
     if owners.try_reserve(1).is_err() {
-        return false;
+        return Err(RootPoolError::InsufficientResources);
     }
-    let Some(allocation) = allocate_root_provider_pool_allocation(bytes) else {
-        return false;
-    };
+    let allocation = try_allocate_root_provider_pool_allocation(bytes)?;
     let new_base = allocation.address();
     owners.push(allocation);
     let old_base = GDI_DRIVER_RECORDS_PTR.load(Ordering::Relaxed);
@@ -92,7 +90,7 @@ pub(super) unsafe fn ensure_gdi_driver_record_capacity(required: u64) -> bool {
     }
     GDI_DRIVER_RECORDS_PTR.store(new_base, Ordering::Release);
     GDI_DRIVER_RECORDS_CAP.store(new_cap, Ordering::Release);
-    true
+    Ok(())
 }
 
 pub(crate) fn register_gdi_driver_image(
@@ -101,9 +99,9 @@ pub(crate) fn register_gdi_driver_image(
     entry: u64,
     expdir: u64,
     image_len: u32,
-) -> bool {
+) -> Result<bool, RootPoolError> {
     if leaf.is_empty() || leaf.len() > GDI_DRIVER_LEAF_CAP || image == 0 || image_len == 0 {
-        return false;
+        return Ok(false);
     }
     let record = registered_gdi_driver_record(leaf, image, entry, expdir, image_len);
     unsafe {
@@ -114,26 +112,24 @@ pub(crate) fn register_gdi_driver_image(
                 let ptr = gdi_driver_record_ptr(base, index);
                 let rec = read_volatile(ptr);
                 if ascii_eq_ignore_case(rec.leaf_bytes(), leaf) {
-                    return rec.image == record.image
+                    return Ok(rec.image == record.image
                         && rec.entry == record.entry
                         && rec.expdir == record.expdir
-                        && rec.image_len == record.image_len;
+                        && rec.image_len == record.image_len);
                 }
             }
         }
         let Some(required) = len.checked_add(1) else {
-            return false;
+            return Err(RootPoolError::InsufficientResources);
         };
-        if !ensure_gdi_driver_record_capacity(required) {
-            return false;
-        }
+        ensure_gdi_driver_record_capacity(required)?;
         let base = GDI_DRIVER_RECORDS_PTR.load(Ordering::Relaxed);
         if base == 0 {
-            return false;
+            return Err(RootPoolError::Indeterminate);
         }
         write_volatile(gdi_driver_record_ptr(base, len), record);
         GDI_DRIVER_RECORDS_LEN.store(required, Ordering::Release);
-        true
+        Ok(true)
     }
 }
 
