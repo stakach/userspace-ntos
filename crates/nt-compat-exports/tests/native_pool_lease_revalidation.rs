@@ -57,6 +57,19 @@ fn root_pool_lease_revalidation_never_waits_for_an_execution_held_component() {
     effects.visit_item_fn(function("try_provider_pool_lock"));
     assert_eq!(effects.loops, 0, "root physical pool admission must attempt once");
     assert!(!effects.calls.iter().any(|name| name == "yield_now" || name == "provider_pool_lock"));
+    assert_eq!(effects.calls.iter().filter(|name| name.as_str() == "try_acquire_hosted_pool_lock").count(), 1,
+        "root admission must call the holder-tagged lock boundary once");
+
+    let lock_file = syn::parse_file(include_str!(
+        "../../nt-hosted-runtime/src/hosted_pool_lock.rs"
+    )).unwrap();
+    let lock_acquire = lock_file.items.iter().find_map(|item| match item {
+        Item::Fn(function) if function.sig.ident == "try_acquire_hosted_pool_lock" => Some(function),
+        _ => None,
+    }).expect("shared holder-tagged physical lock boundary");
+    let mut effects = Effects::default();
+    effects.visit_item_fn(lock_acquire);
+    assert_eq!(effects.loops, 0, "shared physical lock admission must attempt once");
     assert_eq!(effects.calls.iter().filter(|name| name.as_str() == "compare_exchange").count(), 1,
-        "one strong CAS must distinguish acquired from busy without a spurious retry loop");
+        "one strong CAS must distinguish acquired from Busy without a spurious retry loop");
 }
