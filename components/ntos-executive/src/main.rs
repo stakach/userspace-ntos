@@ -17906,9 +17906,9 @@ unsafe fn delay_wake_due(
     let mut woken = 0;
     while let Some(due) = queue.begin_due(now) {
         let waiter = due.waiter();
-        let reply_cap = match waiter.owner {
-            nt_delay_execution::WaitOwner::RootReply(cap) => cap.get(),
-            nt_delay_execution::WaitOwner::Executor(never) => match never {},
+        let Some(reply_cap) = queue.checked_root_reply_due(due).map(|cap| cap.get()) else {
+            // A non-root owner has no hosted Reply to send; retain its entered claim.
+            break;
         };
         let other_started = disk_census_ticks();
         DELAY_WAKE_LAST_BADGE.store(waiter.badge, Ordering::Relaxed);
@@ -18462,9 +18462,9 @@ unsafe fn delay_cancel_thread(
     else { return false; };
     while let Some(waiter) = queue.oldest_thread_exact(thread_id, activation) {
         let Some(cancel) = queue.begin_cancel_exact(waiter) else { return false; };
-        let cap = match waiter.owner {
-            nt_delay_execution::WaitOwner::RootReply(cap) => cap.get(),
-            nt_delay_execution::WaitOwner::Executor(never) => match never {},
+        let Some(cap) = queue.checked_root_reply_cancel(cancel).map(|cap| cap.get()) else {
+            // The owner remains retained until its own cancellation effect completes.
+            return false;
         };
         let cancelled = cancel_parked_reply_transport(cap);
         trace_subsystem_delay_observation(waiter, monotonic_time_100ns(), 2, cancelled);

@@ -328,6 +328,18 @@ impl<E: Copy + Eq> Queue<E> {
             .any(|slot| slot.phase == WaitPhase::DueEntered && slot.waiter == claim.waiter)
     }
 
+    /// A native root wake may use only the Reply owned by this exact entered claim.
+    /// Executor rows stay in the same queue without becoming root Reply authority.
+    pub fn checked_root_reply_due(&self, claim: DueClaim<E>) -> Option<NonZeroU64> {
+        if !self.due_claim_is_current(claim) {
+            return None;
+        }
+        match claim.waiter.owner {
+            WaitOwner::RootReply(reply) => Some(reply),
+            WaitOwner::Executor(_) => None,
+        }
+    }
+
     /// Select only the lifetime currently being torn down, even if its TID was recycled.
     pub fn oldest_thread_exact(
         &self,
@@ -377,6 +389,17 @@ impl<E: Copy + Eq> Queue<E> {
             .iter()
             .flatten()
             .any(|slot| slot.phase == WaitPhase::CancelEntered && slot.waiter == claim.waiter)
+    }
+
+    /// A native root cancellation may use only its current RootReply owner.
+    pub fn checked_root_reply_cancel(&self, claim: CancelClaim<E>) -> Option<NonZeroU64> {
+        if !self.cancel_claim_is_current(claim) {
+            return None;
+        }
+        match claim.waiter.owner {
+            WaitOwner::RootReply(reply) => Some(reply),
+            WaitOwner::Executor(_) => None,
+        }
     }
 
     /// A positive due receipt may retire only the same due-entered activation.

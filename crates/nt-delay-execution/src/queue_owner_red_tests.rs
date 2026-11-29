@@ -238,6 +238,49 @@ fn typed_waiter(owner: WaitOwner<ExecutorJob>, thread_generation: u64) -> Waiter
 }
 
 #[test]
+fn mixed_owner_root_reply_preflight_requires_its_current_physical_claim() {
+    let reply = NonZeroU64::new(300).unwrap();
+    let root = typed_waiter(WaitOwner::RootReply(reply), 1);
+    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 2);
+    let mut queue = Queue::<ExecutorJob>::new();
+    queue.insert(root).unwrap();
+    queue.insert(executor).unwrap();
+
+    let root_due = queue.begin_due(now(110)).unwrap();
+    let executor_due = queue.begin_due(now(110)).unwrap();
+    assert_eq!(queue.checked_root_reply_due(root_due), Some(reply));
+    assert_eq!(queue.checked_root_reply_due(executor_due), None);
+    assert!(queue.has_thread_exact(root_due.waiter()));
+    assert!(queue.has_thread_exact(executor_due.waiter()));
+
+    // Equal waiter fields and queue-local sequence are not physical claim authority.
+    let mut foreign = Queue::<ExecutorJob>::new();
+    foreign.insert(root).unwrap();
+    let foreign_due = foreign.begin_due(now(110)).unwrap();
+    assert_eq!(foreign_due.waiter(), root_due.waiter());
+    assert_eq!(queue.checked_root_reply_due(foreign_due), None);
+    let foreign_cancel = foreign.begin_cancel_exact(foreign_due.waiter()).unwrap();
+
+    let executor_cancel = queue.begin_cancel_exact(executor_due.waiter()).unwrap();
+    assert_eq!(queue.checked_root_reply_due(executor_due), None);
+    assert_eq!(queue.checked_root_reply_cancel(executor_cancel), None);
+    assert_eq!(queue.finish_cancel_exact(executor_cancel, false), None);
+    assert!(queue.has_thread_exact(executor_cancel.waiter()));
+
+    let root_cancel = queue.begin_cancel_exact(root_due.waiter()).unwrap();
+    assert_eq!(queue.checked_root_reply_due(root_due), None);
+    assert_eq!(queue.checked_root_reply_cancel(foreign_cancel), None);
+    assert_eq!(queue.checked_root_reply_cancel(root_cancel), Some(reply));
+    assert_eq!(queue.finish_cancel_exact(root_cancel, false), None);
+    assert!(queue.has_thread_exact(root_cancel.waiter()));
+    assert_eq!(
+        queue.len(),
+        2,
+        "preflight and uncertain effects retain both owners"
+    );
+}
+
+#[test]
 fn due_and_cancel_preserve_executor_owner_without_exposing_a_root_reply() {
     use core::num::NonZeroU64;
 
