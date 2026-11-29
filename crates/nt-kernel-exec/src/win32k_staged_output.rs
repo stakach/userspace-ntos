@@ -14,8 +14,11 @@
 //! The plan type is the caller's: it names the ranges it reads back and, when it staged in a
 //! per-call bulk lease rather than the shared argument frames, that lease ([`StageWindows`]).
 
-use alloc::vec;
 use alloc::vec::Vec;
+
+/// Native plans declare at most six ranges (ICONINFO); keep room for two more without
+/// permitting an allocation during their `output_ranges` calls.
+const MAX_OUTPUT_RANGES: usize = 8;
 
 /// One staged output the provider may write: `len` bytes at the provider address `va`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,11 +104,21 @@ impl CapturedStage {
     ) -> Option<Self> {
         let windows = StageWindows::of(plan, shared);
         let mut ranges = Vec::new();
+        ranges.try_reserve_exact(MAX_OUTPUT_RANGES).ok()?;
         plan.output_ranges(&mut ranges);
-        let mut captured = Vec::with_capacity(ranges.len());
+        if ranges.len() > MAX_OUTPUT_RANGES {
+            return None;
+        }
+        let mut captured = Vec::new();
+        captured.try_reserve_exact(ranges.len()).ok()?;
         for range in ranges {
-            let mut bytes = vec![0u8; range.len];
-            if !windows.contains(range.va, range.len) || !read(range.va, &mut bytes) {
+            if !windows.contains(range.va, range.len) {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(range.len).ok()?;
+            bytes.resize(range.len, 0);
+            if !read(range.va, &mut bytes) {
                 return None;
             }
             captured.push((range, bytes));
@@ -128,6 +141,8 @@ impl StageBytes for CapturedStage {
 pub enum RetainError {
     /// The dispatch already retains a plan.
     Duplicate,
+    /// The plan could not reserve storage without panicking.
+    NoCapacity,
 }
 
 /// Why a parked dispatch's output cannot be returned.
@@ -135,30 +150,43 @@ pub enum RetainError {
 pub enum TakeError {
     /// The provider's completion never captured the output; the page now belongs to others.
     Uncaptured,
+    /// A client write was entered with uncertain effects; this plan must never replay.
+    Quarantined,
+    /// A prior plan could not be admitted, so absence is not proof of no output.
+    AdmissionFailed,
 }
 
 struct Row<P> {
     dispatch_id: u64,
     plan: P,
     captured: Option<CapturedStage>,
+    quarantined: bool,
 }
 
 /// The output plans of dispatches parked away from their immediate copy-back.
 pub struct ParkedStagedOutputs<P> {
     rows: Vec<Row<P>>,
+    /// A failed admission makes absent rows ambiguous: no later completion may claim that
+    /// `None` means this dispatch had no output. Keep the fault latched until service reset.
+    failed_retention: bool,
 }
 
 impl<P: StagedOutputPlan> ParkedStagedOutputs<P> {
     pub const fn new() -> Self {
-        Self { rows: Vec::new() }
+        Self { rows: Vec::new(), failed_retention: false }
     }
 
     /// Record that `dispatch_id` parked with `plan` still owed to its caller.
     pub fn retain(&mut self, dispatch_id: u64, plan: P) -> Result<(), RetainError> {
         if self.rows.iter().any(|row| row.dispatch_id == dispatch_id) {
+            self.failed_retention = true;
             return Err(RetainError::Duplicate);
         }
-        self.rows.push(Row { dispatch_id, plan, captured: None });
+        if self.rows.try_reserve(1).is_err() {
+            self.failed_retention = true;
+            return Err(RetainError::NoCapacity);
+        }
+        self.rows.push(Row { dispatch_id, plan, captured: None, quarantined: false });
         Ok(())
     }
 
@@ -171,9 +199,15 @@ impl<P: StagedOutputPlan> ParkedStagedOutputs<P> {
         shared: StageWindow,
         read: impl FnMut(u64, &mut [u8]) -> bool,
     ) -> bool {
+        if self.failed_retention {
+            return false;
+        }
         let Some(row) = self.rows.iter_mut().find(|row| row.dispatch_id == dispatch_id) else {
             return true;
         };
+        if row.quarantined {
+            return false;
+        }
         row.captured = CapturedStage::capture(&row.plan, shared, read);
         row.captured.is_some()
     }
@@ -181,9 +215,39 @@ impl<P: StagedOutputPlan> ParkedStagedOutputs<P> {
     /// Hand the completion its plan and captured output, exactly once. `None` when the dispatch
     /// staged no output.
     pub fn take(&mut self, dispatch_id: u64) -> Option<Result<(P, CapturedStage), TakeError>> {
+        if self.failed_retention {
+            return Some(Err(TakeError::AdmissionFailed));
+        }
         let index = self.rows.iter().position(|row| row.dispatch_id == dispatch_id)?;
+        if self.rows[index].quarantined {
+            return Some(Err(TakeError::Quarantined));
+        }
         let row = self.rows.swap_remove(index);
         Some(row.captured.map(|captured| (row.plan, captured)).ok_or(TakeError::Uncaptured))
+    }
+
+    /// Borrow the completion's captured output while its ownership remains parked. Callers
+    /// discard the row only after copy-back has settled; an uncertain client write retains it.
+    pub fn inspect(&self, dispatch_id: u64) -> Option<Result<(P, &CapturedStage), TakeError>> {
+        let row = self.rows.iter().find(|row| row.dispatch_id == dispatch_id)?;
+        Some(row.captured.as_ref().map(|captured| (row.plan, captured)).ok_or(TakeError::Uncaptured))
+    }
+
+    /// Keep the captured plan as evidence while forbidding another copy-back attempt.
+    pub fn quarantine(&mut self, dispatch_id: u64) -> bool {
+        let Some(row) = self.rows.iter_mut().find(|row| row.dispatch_id == dispatch_id) else {
+            return false;
+        };
+        row.quarantined = true;
+        true
+    }
+
+    pub fn is_quarantined(&self, dispatch_id: u64) -> bool {
+        self.rows.iter().any(|row| row.dispatch_id == dispatch_id && row.quarantined)
+    }
+
+    pub fn failed_retention(&self) -> bool {
+        self.failed_retention
     }
 
     /// Forget a dispatch that will never complete to its caller.

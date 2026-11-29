@@ -112,6 +112,23 @@ fn a_capture_outside_the_staged_memory_fails() {
 }
 
 #[test]
+fn an_impossible_output_length_is_rejected_before_allocation() {
+    #[derive(Clone, Copy)]
+    struct ImpossibleLength;
+
+    impl StagedOutputPlan for ImpossibleLength {
+        fn output_ranges(&self, out: &mut Vec<OutputRange>) {
+            out.push(OutputRange { va: SIZE_VA, len: usize::MAX });
+        }
+    }
+
+    let mut parked = ParkedStagedOutputs::new();
+    parked.retain(14, ImpossibleLength).unwrap();
+    assert!(!parked.capture(14, SHARED, |_, _| panic!("invalid range must not be read")));
+    assert!(matches!(parked.take(14), Some(Err(TakeError::Uncaptured))));
+}
+
+#[test]
 fn dispatches_without_staged_output_complete_untouched() {
     let page = Page::new();
     let mut parked: ParkedStagedOutputs<TextExtentPlan> = ParkedStagedOutputs::new();

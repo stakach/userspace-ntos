@@ -693,7 +693,7 @@ unsafe fn process_output(
         dispatch.logical_caller = None;
     }
     let pi = client.pi as usize;
-    let copied = match (procs.get(pi), pfilled.get_mut(pi)) {
+    let effect = match (procs.get(pi), pfilled.get_mut(pi)) {
         (Some(process), Some(filled)) if process.pml4 != 0 => {
             process_completed_user_callback_outer_dispatch(
                 nt_handler,
@@ -707,11 +707,18 @@ unsafe fn process_output(
                 process.scratch_base,
             )
         }
-        _ => false,
+        _ => nt_user_callback::CompletedEffect::Uncertain,
     };
-    if !copied {
-        // Copyout can have partial effects. Retain its terminal error; never replay the output.
-        terminal.status = 0xC000_0001;
+    match nt_user_callback::decide_completed_callback(
+        dispatch.ssn, dispatch.status, dispatch.dispatch_return, effect,
+    ) {
+        nt_user_callback::CompletedCallbackAction::RestartUnchanged => {}
+        nt_user_callback::CompletedCallbackAction::RestartWithZero => terminal.status = 0,
+        nt_user_callback::CompletedCallbackAction::Quarantine => {
+            // An entered write or another uncertain effect cannot be converted to a fresh
+            // Win32 failure result. Keep this terminal and its bound Reply for review.
+            return Err(nt_process::STATUS_UNSUCCESSFUL);
+        }
     }
     Ok(())
 }

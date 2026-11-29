@@ -74,6 +74,12 @@ pub(crate) enum StagedOutput {
     DibSectionBits { client: u64, staged: u64, lease: StageWindow },
     /// NtUserMessageCall's `ResultInfo`.
     MessageCall { client: u64, staged: u64, bytes: usize },
+    /// NtUserGetClassInfo's WNDCLASSEXW and optional menu pointer.
+    ClassInfo(CapturedGetClassInfo),
+    /// NtUserGetClassName's UNICODE_STRING and its bounded buffer.
+    ClassName(CapturedGetClassName),
+    /// NtUserGetAtomName's bounded buffer; its descriptor is input only.
+    AtomName(CapturedGetAtomName),
 }
 
 fn unicode_string_ranges(capture: &CapturedUnicodeStringOut, out: &mut Vec<OutputRange>) {
@@ -117,6 +123,17 @@ impl StagedOutputPlan for StagedOutput {
             Self::CharWidth { staged, bytes, .. } | Self::MessageCall { staged, bytes, .. } => {
                 push(staged, bytes)
             }
+            Self::ClassInfo(capture) => {
+                push(capture.wnd_out, nt_kernel_exec::user_class::WNDCLASSEXW_SIZE);
+                if capture.menu_client != 0 {
+                    push(capture.menu_out, 8);
+                }
+            }
+            Self::ClassName(capture) => capture.class_string_plan().output_ranges(out),
+            Self::AtomName(capture) => {
+                let plan = capture.class_string_plan();
+                push(plan.staged_buffer, plan.staged_maximum as usize);
+            }
         }
     }
 
@@ -129,8 +146,11 @@ impl StagedOutputPlan for StagedOutput {
 }
 
 /// A caller write that could not be made.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CopyBackFailed;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CopyBackFailed {
+    BeforeClientWrite,
+    WriteEntered,
+}
 
 impl StagedOutput {
     pub(crate) fn label(&self) -> &'static [u8] {
@@ -144,6 +164,9 @@ impl StagedOutput {
             Self::CharWidth { .. } => b"NtGdiGetCharWidthW",
             Self::DibSectionBits { .. } => b"NtGdiCreateDIBSection",
             Self::MessageCall { .. } => b"NtUserMessageCall",
+            Self::ClassInfo(_) => b"NtUserGetClassInfo",
+            Self::ClassName(_) => b"NtUserGetClassName",
+            Self::AtomName(_) => b"NtUserGetAtomName",
         }
     }
 
@@ -159,6 +182,7 @@ impl StagedOutput {
     /// Return the outputs win32k produced for `result`, reading the staged bytes from `stage`.
     pub(crate) unsafe fn copy_back(
         &self,
+        handler: &mut ExecNtHandler,
         stage: &impl StageBytes,
         result: u64,
         pi: usize,
@@ -181,6 +205,15 @@ impl StagedOutput {
         };
         let write = |client: u64, staged: u64, len: usize| out(client, staged, len, true);
         let copy = |client: u64, staged: u64, len: usize| out(client, staged, len, false);
+        let class_result = match *self {
+            Self::ClassInfo(capture) if result != 0 =>
+                Some(copy_back_get_class_info(handler, pi, capture, stage, scratch_base)),
+            Self::ClassName(capture) if result != 0 =>
+                Some(copy_back_get_class_name(handler, pid, capture, stage, result, scratch_base)),
+            Self::AtomName(capture) if result != 0 =>
+                Some(copy_back_get_atom_name(handler, pid, capture, stage, result, scratch_base)),
+            _ => None,
+        };
         let ok = match *self {
             Self::OpenDcw { client, staged } => result == 0 || write(client, staged, 8),
             Self::DibSectionBits { client, staged, .. } => result == 0 || copy(client, staged, 8),
@@ -216,6 +249,8 @@ impl StagedOutput {
             }
             Self::CharWidth { client, staged, bytes } => result == 0 || copy(client, staged, bytes),
             Self::MessageCall { client, staged, bytes } => copy(client, staged, bytes),
+            Self::ClassInfo(_) | Self::ClassName(_) | Self::AtomName(_) =>
+                result == 0 || class_result.is_some_and(|outcome| outcome.is_ok()),
         };
         if ok {
             return Ok(());
@@ -230,18 +265,19 @@ impl StagedOutput {
             print_str(path);
             print_str(b"\n");
         }
-        Err(CopyBackFailed)
+        Err(class_result.and_then(Result::err).unwrap_or(CopyBackFailed::WriteEntered))
     }
 }
 
 /// Immediate completion: copy back from the live page.
 pub(crate) unsafe fn copy_back_immediate(
+    handler: &mut ExecNtHandler,
     plan: StagedOutput,
     result: u64,
     pi: usize,
     scratch_base: u64,
 ) -> Result<(), CopyBackFailed> {
-    plan.copy_back(&LiveStage::of(&plan), result, pi, b"immediate", scratch_base)
+    plan.copy_back(handler, &LiveStage::of(&plan), result, pi, b"immediate", scratch_base)
 }
 
 static mut PARKED: ParkedStagedOutputs<StagedOutput> = ParkedStagedOutputs::new();
@@ -251,16 +287,23 @@ fn parked() -> &'static mut ParkedStagedOutputs<StagedOutput> {
 }
 
 /// The dispatch parked before returning; its caller is still owed `plan`'s outputs.
-pub(crate) fn retain_parked(dispatch_id: u64, plan: StagedOutput) {
-    if parked().retain(dispatch_id, plan).is_err() {
-        print_str(b"[win32k-staged-output] dispatch already retains a plan id=");
+pub(crate) fn retain_parked(dispatch_id: u64, plan: StagedOutput) -> bool {
+    if let Err(reason) = parked().retain(dispatch_id, plan) {
+        print_str(b"[win32k-staged-output] could not retain plan id=");
         print_u64(dispatch_id);
+        let detail: &[u8] = match reason {
+            nt_kernel_exec::win32k_staged_output::RetainError::Duplicate => b" duplicate",
+            nt_kernel_exec::win32k_staged_output::RetainError::NoCapacity => b" no-capacity",
+        };
+        print_str(detail);
         print_str(b"\n");
+        return false;
     }
+    true
 }
 
 /// The provider finished a parked dispatch: bind its outputs before the page is reused.
-pub(crate) unsafe fn capture_completed(dispatch_id: u64) {
+pub(crate) unsafe fn capture_completed(dispatch_id: u64) -> bool {
     // The crate admits only the plan's own windows; each is mapped while the dispatch is retained.
     let captured = parked().capture(dispatch_id, SHARED_STAGE, |va, out| {
         out.copy_from_slice(core::slice::from_raw_parts(va as *const u8, out.len()));
@@ -271,30 +314,74 @@ pub(crate) unsafe fn capture_completed(dispatch_id: u64) {
         print_u64(dispatch_id);
         print_str(b"\n");
     }
+    captured
 }
 
-/// The completed-dispatch consumer's copy-back. `false` when the caller's outputs cannot be
-/// returned; the completion then fails rather than report the provider's result.
+/// Retain a direct dispatch whose client copy-back entered a write and became uncertain.
+/// A duplicate id belongs to an existing owner and must never be captured or overwritten.
+pub(crate) unsafe fn quarantine_immediate(dispatch_id: u64, plan: StagedOutput) -> bool {
+    if !retain_parked(dispatch_id, plan) {
+        return false;
+    }
+    let captured = capture_completed(dispatch_id);
+    let _ = parked().quarantine(dispatch_id);
+    captured
+}
+
+/// Copy back a completed dispatch. Uncertain writes retain the captured plan as evidence.
 pub(crate) unsafe fn copy_back_completed(
+    handler: &mut ExecNtHandler,
     dispatch_id: u64,
+    ssn: u64,
     result: u64,
+    returned: Option<nt_user_callback::DispatchReturn>,
     pi: usize,
     scratch_base: u64,
-) -> bool {
-    match parked().take(dispatch_id) {
-        None => true,
+) -> nt_user_callback::CompletedEffect {
+    use nt_user_callback::CompletedEffect;
+    if parked().failed_retention() {
+        return CompletedEffect::Uncertain;
+    }
+    if parked().is_quarantined(dispatch_id) {
+        return CompletedEffect::Uncertain;
+    }
+    // A scalar status alone is not proof that this provider lane returned. Do not enter a
+    // caller write until its physical completion receipt matches the value being copied.
+    if returned.and_then(nt_user_callback::DispatchReturn::handler_value) != Some(result) {
+        let _ = parked().quarantine(dispatch_id);
+        return CompletedEffect::Uncertain;
+    }
+    let effect = match parked().inspect(dispatch_id) {
+        None => CompletedEffect::Settled,
         Some(Ok((plan, captured))) => {
-            plan.copy_back(&captured, result, pi, b"completed", scratch_base).is_ok()
+            match plan.copy_back(handler, captured, result, pi, b"completed", scratch_base) {
+                Ok(()) => CompletedEffect::Settled,
+                Err(CopyBackFailed::BeforeClientWrite) if matches!(plan,
+                    StagedOutput::ClassInfo(_) | StagedOutput::ClassName(_) | StagedOutput::AtomName(_)) =>
+                    CompletedEffect::ClassOutputRejectedBeforeWrite,
+                Err(_) if matches!(plan,
+                    StagedOutput::ClassInfo(_) | StagedOutput::ClassName(_) | StagedOutput::AtomName(_)) =>
+                    CompletedEffect::ClassOutputWriteEntered,
+                Err(_) => CompletedEffect::Uncertain,
+            }
         }
-        Some(Err(TakeError::Uncaptured)) => {
+        Some(Err(TakeError::Uncaptured | TakeError::Quarantined | TakeError::AdmissionFailed)) => {
             print_str(b"[win32k-staged-output] completed dispatch lost its staged output id=");
             print_u64(dispatch_id);
             print_str(b" pi=");
             print_u64(pi as u64);
             print_str(b"\n");
-            false
+            CompletedEffect::Uncertain
         }
+    };
+    let safe_zero = nt_user_callback::decide_completed_callback(ssn, result, returned, effect)
+        == nt_user_callback::CompletedCallbackAction::RestartWithZero;
+    if effect == CompletedEffect::Settled || safe_zero {
+        parked().discard(dispatch_id);
+    } else {
+        let _ = parked().quarantine(dispatch_id);
     }
+    effect
 }
 
 unsafe fn copy_back_unicode_string_output(
@@ -423,5 +510,5 @@ unsafe fn copy_back_text_metrics(
         }
         print_str(b"\n");
     }
-    if copied { Ok(()) } else { Err(CopyBackFailed) }
+    if copied { Ok(()) } else { Err(CopyBackFailed::WriteEntered) }
 }

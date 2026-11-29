@@ -1305,6 +1305,8 @@ fn trace_unknown_syscall_tcb_restage(
 #[derive(Clone, Copy)]
 struct DeferredCallbackReturn {
     used: bool,
+    processing: bool,
+    quarantined: bool,
     pi: u32,
     badge: u64,
     tid: u64,
@@ -1313,11 +1315,15 @@ struct DeferredCallbackReturn {
     callback_status: u64,
     reply: nt_syscall_abi::ParkedSyscallReply,
     reply_cap: u64,
+    quarantined_context: Option<win32k_glue::StagedUserCallbackContext>,
+    quarantined_wait: Option<RetainedCallbackWait>,
 }
 
 impl DeferredCallbackReturn {
     const EMPTY: Self = Self {
         used: false,
+        processing: false,
+        quarantined: false,
         pi: 0,
         badge: 0,
         tid: 0,
@@ -1326,6 +1332,8 @@ impl DeferredCallbackReturn {
         callback_status: 0,
         reply: nt_syscall_abi::ParkedSyscallReply::native_call(),
         reply_cap: 0,
+        quarantined_context: None,
+        quarantined_wait: None,
     };
 }
 
@@ -3330,6 +3338,7 @@ pub(crate) unsafe fn client_has_vm_continuations(pi: u32) -> bool {
         })
         || (&*core::ptr::addr_of!(DEFERRED_CALLBACK_RETURNS)).iter()
             .any(|entry| entry.used && entry.pi == pi)
+        || callback_wait_retention::has_wait_for_pi(pi)
         || (&*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS)).has_waiter_for_pi(pi)
     {
         return true;
@@ -3416,6 +3425,8 @@ unsafe fn defer_user_callback_return(
     };
     table[slot] = DeferredCallbackReturn {
         used: true,
+        processing: false,
+        quarantined: false,
         pi,
         badge,
         tid,
@@ -3424,6 +3435,8 @@ unsafe fn defer_user_callback_return(
         callback_status,
         reply,
         reply_cap,
+        quarantined_context: None,
+        quarantined_wait: None,
     };
     let count = USER_CALLBACK_DEFERRED_RETURNS_PARKED.fetch_add(1, Ordering::Relaxed) + 1;
     let n = USER_CALLBACK_DEFERRED_RETURNS_TRACE.fetch_add(1, Ordering::Relaxed);
@@ -3452,19 +3465,62 @@ unsafe fn defer_user_callback_return(
     true
 }
 
-unsafe fn take_ready_deferred_user_callback_return() -> Option<DeferredCallbackReturn> {
+unsafe fn take_ready_deferred_user_callback_return() -> Option<(usize, DeferredCallbackReturn)> {
     let table = &mut *core::ptr::addr_of_mut!(DEFERRED_CALLBACK_RETURNS);
     for index in 0..DEFERRED_CALLBACK_RETURN_N {
         let item = table[index];
-        if item.used
+        if item.used && !item.processing && !item.quarantined
             && win32k_glue::user_callback_return_readiness(item.pi, item.badge, item.tid)
                 == win32k_glue::UserCallbackReturnReadiness::Ready
         {
-            table[index] = DeferredCallbackReturn::EMPTY;
-            return Some(item);
+            table[index].processing = true;
+            return Some((index, item));
         }
     }
     None
+}
+
+/// An entered or uncertain callback retains its exact bound Reply in the vacated table slot.
+/// Quarantined rows are never selected again, so no native effect can be replayed.
+unsafe fn quarantine_deferred_user_callback_return(
+    slot: usize,
+    mut deferred: DeferredCallbackReturn,
+    context: Option<win32k_glue::StagedUserCallbackContext>,
+    wait: Option<RetainedCallbackWait>,
+) {
+    let table = &mut *core::ptr::addr_of_mut!(DEFERRED_CALLBACK_RETURNS);
+    deferred.processing = false;
+    deferred.quarantined = true;
+    deferred.quarantined_context = context;
+    deferred.quarantined_wait = wait;
+    table[slot] = deferred;
+}
+
+/// Admission owns the wait only on `Ok`. A capacity refusal returns its complete pending
+/// dispatch and exact Reply, which remain in this deferred row as terminal evidence.
+unsafe fn admit_or_quarantine_deferred_callback_wait(
+    handler: &mut ExecNtHandler,
+    slot: usize,
+    deferred: DeferredCallbackReturn,
+    wait: RetainedCallbackWait,
+) -> bool {
+    match admit_callback_wait(handler, wait) {
+        Ok(_) => {
+            let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(handler));
+            true
+        }
+        Err(unrecorded) => {
+            quarantine_deferred_user_callback_return(
+                slot, deferred, Some(unrecorded.transfer.context), Some(unrecorded),
+            );
+            false
+        }
+    }
+}
+
+unsafe fn retire_deferred_user_callback_return(slot: usize) {
+    let table = &mut *core::ptr::addr_of_mut!(DEFERRED_CALLBACK_RETURNS);
+    table[slot] = DeferredCallbackReturn::EMPTY;
 }
 
 
@@ -3493,7 +3549,8 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     completion_filled_pages: &mut [u64; 512],
     completion_faults: usize,
     completion_scratch_base: u64,
-) -> bool {
+) -> nt_user_callback::CompletedEffect {
+    use nt_user_callback::CompletedEffect;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -3503,7 +3560,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             context, completion_pi as u32, requester_generation,
             dispatch.dispatch_return, dispatch.status,
         ) {
-            return false;
+            return CompletedEffect::Uncertain;
         }
     }
     if let Some(claim) = dispatch.paint_output {
@@ -3516,7 +3573,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             &dispatch.arg_snapshot,
             completion_scratch_base,
         ) {
-            return false;
+            return CompletedEffect::Uncertain;
         }
     }
     if matches!(
@@ -3529,11 +3586,11 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             dispatch.status,
             dispatch.provider_output_len,
         ) {
-            return false;
+            return CompletedEffect::Uncertain;
         }
         if output_len == 0 {
             if dispatch.arg_snapshot_len != 0 {
-                return false;
+                return CompletedEffect::Uncertain;
             }
         } else if output_len != win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES
             || dispatch.arg_snapshot_len as usize != output_len
@@ -3550,7 +3607,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
                 print_u64(dispatch.arg_snapshot_len as u64);
                 print_str(b"\n");
             }
-            return false;
+            return CompletedEffect::Uncertain;
         }
         let message = (output_len != 0)
             .then(|| u32::from_le_bytes(dispatch.arg_snapshot[8..12].try_into().unwrap()));
@@ -3570,7 +3627,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
                 print_hex_u64(dispatch.args[0]);
                 print_str(b"\n");
             }
-            return false;
+            return CompletedEffect::Uncertain;
         }
         let trace = CALLBACK_MESSAGE_COMPLETION_TRACE.fetch_add(1, Ordering::Relaxed);
         if trace < 32 {
@@ -3605,10 +3662,12 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     // Outputs staged in the shared argument page: retained when the dispatch parked and
     // captured when the provider finished; a lost capture fails the completion.
     if let Some(context) = dispatch.dispatch_context {
-        if !win32k_staged_output::copy_back_completed(
-            context.dispatch_id, dispatch.status, completion_pi, completion_scratch_base,
-        ) {
-            return false;
+        let output_effect = win32k_staged_output::copy_back_completed(
+            nt_handler, context.dispatch_id, dispatch.ssn, dispatch.status,
+            dispatch.dispatch_return, completion_pi, completion_scratch_base,
+        );
+        if output_effect != CompletedEffect::Settled {
+            return output_effect;
         }
     }
     if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE && dispatch.status == 0 {
@@ -3630,7 +3689,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
                 print_u64(dispatch.arg_snapshot_len as u64);
                 print_str(b"\n");
             }
-            return false;
+            return CompletedEffect::Uncertain;
         }
         let userconnect = &mut dispatch.arg_snapshot[..blen as usize];
         if complete_ntuser_process_connect_copyout(
@@ -3643,7 +3702,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
         ) {
             W32_CONNECTED_MASK.fetch_or(1u64 << completion_pi, Ordering::Relaxed);
         } else {
-            return false;
+            return CompletedEffect::Uncertain;
         }
     }
     if winlogon_completion {
@@ -3657,7 +3716,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     observe_completed_gdi_batch_flush(nt_handler, dispatch.logical_caller, dispatch.batch_records);
     observe_completed_desktop_dispatch(nt_handler, dispatch.logical_caller,
         dispatch.ssn, dispatch.args, dispatch.status, dispatch.dispatch_return);
-    true
+    CompletedEffect::Settled
 }
 
 /// The provider publishes this count only after its real BatchFlushRoutine and original SSN
@@ -3762,7 +3821,7 @@ unsafe fn drain_deferred_user_callback_returns(
     current_filled_pages: &mut [u64; 512],
 ) {
     let _ = callback_wait_retention::retry_callback_waits(nt_handler);
-    while let Some(deferred) = take_ready_deferred_user_callback_return() {
+    while let Some((slot, deferred)) = take_ready_deferred_user_callback_return() {
         let completion = win32k_glue::complete_controlled_user_callback(
             deferred.pi,
             deferred.badge,
@@ -3778,6 +3837,7 @@ unsafe fn drain_deferred_user_callback_returns(
         let mut outer_dispatch_completed = false;
         let mut retained_reply = false;
         let mut staged_context = None;
+        let mut action = nt_user_callback::CompletedCallbackAction::Quarantine;
         if let Some(completion) = completion {
             let completion_pi = deferred.pi as usize;
             effects_ok = completion_pi < MAX_PI;
@@ -3802,6 +3862,9 @@ unsafe fn drain_deferred_user_callback_returns(
                     staged_context = Some(callback_context);
                     if let Some(dispatch) = outer_dispatch {
                         if effects_ok {
+                            let dispatch_ssn = dispatch.ssn;
+                            let dispatch_status = dispatch.status;
+                            let dispatch_return = dispatch.dispatch_return;
                             let completion_pml4 = procs[completion_pi].pml4;
                             let completion_scratch_base = procs[completion_pi].scratch_base;
                             let completion_faults = if completion_pi == current_pi {
@@ -3809,7 +3872,7 @@ unsafe fn drain_deferred_user_callback_returns(
                             } else {
                                 procs[completion_pi].faults as usize
                             };
-                            effects_ok = if completion_pi == current_pi {
+                            let effect = if completion_pi == current_pi {
                                 process_completed_user_callback_outer_dispatch(
                                     nt_handler,
                                     completion_pi,
@@ -3834,8 +3897,14 @@ unsafe fn drain_deferred_user_callback_returns(
                                     completion_scratch_base,
                                 )
                             };
+                            action = nt_user_callback::decide_completed_callback(
+                                dispatch_ssn, dispatch_status, dispatch_return, effect,
+                            );
+                            effects_ok = action != nt_user_callback::CompletedCallbackAction::Quarantine;
                             outer_dispatch_completed = effects_ok;
                         }
+                    } else if effects_ok {
+                        action = nt_user_callback::CompletedCallbackAction::RestartUnchanged;
                     }
                 }
                 win32k_glue::CompletedUserCallback::ProviderWaitSuspended {
@@ -3843,7 +3912,7 @@ unsafe fn drain_deferred_user_callback_returns(
                     callback_token,
                     callback_context,
                 } => {
-                    let _ = admit_callback_wait(nt_handler, RetainedCallbackWait {
+                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
                         wait: CallbackWait::Provider(pending),
                         reply_cap: deferred.reply_cap,
                         transfer: ComponentCallbackTransfer {
@@ -3851,16 +3920,15 @@ unsafe fn drain_deferred_user_callback_returns(
                             context: callback_context,
                         },
                         destination: HostedContinuationDestination::Win32k,
-                    });
+                    }) { continue; }
                     retained_reply = true;
-                    let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
                 }
                 win32k_glue::CompletedUserCallback::LpcWaitSuspended {
                     pending,
                     callback_token,
                     callback_context,
                 } => {
-                    let _ = admit_callback_wait(nt_handler, RetainedCallbackWait {
+                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
                         wait: CallbackWait::Lpc(pending),
                         reply_cap: deferred.reply_cap,
                         transfer: ComponentCallbackTransfer {
@@ -3868,16 +3936,15 @@ unsafe fn drain_deferred_user_callback_returns(
                             context: callback_context,
                         },
                         destination: HostedContinuationDestination::Win32k,
-                    });
+                    }) { continue; }
                     retained_reply = true;
-                    let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
                 }
                 win32k_glue::CompletedUserCallback::ReceiveSuspended {
                     pending,
                     callback_token,
                     callback_context,
                 } => {
-                    let _ = admit_callback_wait(nt_handler, RetainedCallbackWait {
+                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
                         wait: CallbackWait::Receive(pending),
                         reply_cap: deferred.reply_cap,
                         transfer: ComponentCallbackTransfer {
@@ -3885,16 +3952,15 @@ unsafe fn drain_deferred_user_callback_returns(
                             context: callback_context,
                         },
                         destination: HostedContinuationDestination::Win32k,
-                    });
+                    }) { continue; }
                     retained_reply = true;
-                    let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
                 }
                 win32k_glue::CompletedUserCallback::ServiceWaitSuspended {
                     pending,
                     callback_token,
                     callback_context,
                 } => {
-                    let _ = admit_callback_wait(nt_handler, RetainedCallbackWait {
+                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
                         wait: CallbackWait::Service(pending),
                         reply_cap: deferred.reply_cap,
                         transfer: ComponentCallbackTransfer {
@@ -3902,9 +3968,8 @@ unsafe fn drain_deferred_user_callback_returns(
                             context: callback_context,
                         },
                         destination: HostedContinuationDestination::Win32k,
-                    });
+                    }) { continue; }
                     retained_reply = true;
-                    let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
                 }
             }
         } else {
@@ -3921,13 +3986,28 @@ unsafe fn drain_deferred_user_callback_returns(
         } else if outer_dispatch_completed {
             pfilled[current_pi] = *current_filled_pages;
         }
-        if !retained_reply {
-            assert!(effects_ok, "failed deferred callback retains its bound Reply");
-            let restarted = win32k_glue::restart_staged_user_callback_context(
-                staged_context.expect("completed callback owns its installed context"),
-                deferred.reply_cap,
-            );
-            assert!(restarted, "rejected deferred callback restart retains its bound Reply");
+        if retained_reply {
+            retire_deferred_user_callback_return(slot);
+            continue;
+        }
+        let Some(context) = staged_context else {
+            quarantine_deferred_user_callback_return(slot, deferred, staged_context, None);
+            continue;
+        };
+        if action == nt_user_callback::CompletedCallbackAction::RestartWithZero
+            && !win32k_glue::complete_staged_user_callback_context(context, 0)
+        {
+            quarantine_deferred_user_callback_return(slot, deferred, staged_context, None);
+            continue;
+        }
+        if action == nt_user_callback::CompletedCallbackAction::Quarantine
+            || !win32k_glue::restart_staged_user_callback_context(context, deferred.reply_cap)
+        {
+            quarantine_deferred_user_callback_return(slot, deferred, staged_context, None);
+            continue;
+        }
+        retire_deferred_user_callback_return(slot);
+        {
             release_reply_pool_cap(deferred.reply_cap);
             let n = USER_CALLBACK_DEFERRED_RETURNS_WOKEN.fetch_add(1, Ordering::Relaxed);
             if n < 32 {
@@ -10235,6 +10315,7 @@ unsafe fn stage_unicode_string_descriptor_for_win32k(
 
 #[derive(Clone, Copy)]
 struct CapturedGetClassInfo {
+    process: nt_memory_manager::ProcessIdentity,
     wnd_client: u64,
     menu_client: u64,
     class_desc: u64,
@@ -10244,6 +10325,7 @@ struct CapturedGetClassInfo {
 
 #[derive(Clone, Copy)]
 struct CapturedGetClassName {
+    process: nt_memory_manager::ProcessIdentity,
     desc_client: u64,
     buffer_client: u64,
     desc_out: u64,
@@ -10258,6 +10340,32 @@ struct CapturedGetAtomName {
     desc_out: u64,
     buffer_out: u64,
     maximum: u16,
+}
+
+impl CapturedGetClassName {
+    fn class_string_plan(self) -> nt_kernel_exec::win32k_class_output::ClassStringOutputPlan {
+        nt_kernel_exec::win32k_class_output::ClassStringOutputPlan {
+            owner: self.process,
+            staged_descriptor: self.desc_out,
+            staged_buffer: self.buffer_out,
+            staged_maximum: (self.maximum as u64).min(RC_ARG_BUF_CAP) as u16,
+            client_buffer: self.buffer_client,
+            client_maximum: self.maximum,
+        }
+    }
+}
+
+impl CapturedGetAtomName {
+    fn class_string_plan(self) -> nt_kernel_exec::win32k_class_output::ClassStringOutputPlan {
+        nt_kernel_exec::win32k_class_output::ClassStringOutputPlan {
+            owner: self.process,
+            staged_descriptor: self.desc_out,
+            staged_buffer: self.buffer_out,
+            staged_maximum: (self.maximum as u64).min(RC_ARG_BUF_CAP) as u16,
+            client_buffer: self.buffer_client,
+            client_maximum: self.maximum,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -10304,6 +10412,7 @@ fn is_int_resource_value(value: u64) -> bool {
 
 unsafe fn capture_get_class_info_graph(
     pi: u64,
+    process: nt_memory_manager::ProcessIdentity,
     class_name: u64,
     wnd_class: u64,
     menu_name_ptr: u64,
@@ -10324,7 +10433,7 @@ unsafe fn capture_get_class_info_graph(
     core::ptr::write_bytes(out_base as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
     if !stage_unicode_string_descriptor_for_win32k(
         pi,
-        None,
+        Some(process),
         class_name,
         class_base,
         class_base + 0x20,
@@ -10338,8 +10447,9 @@ unsafe fn capture_get_class_info_graph(
     // ReactOS preserves caller-owned fields such as cbSize and lpszClassName while populating the
     // remaining WNDCLASSEXW result. The isolation boundary must therefore capture the complete seed
     // and fail closed if any byte is inaccessible.
-    if !img_spawn::client_copyin_mapped(
+    if !img_spawn::client_copyin_process_mapped_for(
         pi,
+        process,
         wnd_class,
         &mut wnd,
         scratch_base,
@@ -10351,6 +10461,7 @@ unsafe fn capture_get_class_info_graph(
     core::ptr::copy_nonoverlapping(wnd.as_ptr(), wnd_out as *mut u8, wnd.len());
     core::ptr::write_unaligned(menu_out as *mut u64, 0);
     Some(CapturedGetClassInfo {
+        process,
         wnd_client: wnd_class,
         menu_client: menu_name_ptr,
         class_desc: class_base,
@@ -10360,32 +10471,42 @@ unsafe fn capture_get_class_info_graph(
 }
 
 unsafe fn copy_back_get_class_info(
+    handler: &mut ExecNtHandler,
     pi: usize,
     capture: CapturedGetClassInfo,
+    stage: &impl nt_kernel_exec::win32k_staged_output::StageBytes,
     scratch_base: u64,
-) -> bool {
+) -> Result<(), win32k_staged_output::CopyBackFailed> {
     use nt_kernel_exec::user_class::WNDCLASSEXW_SIZE;
+    use win32k_staged_output::CopyBackFailed;
 
-    let menu_value = core::ptr::read_unaligned(capture.menu_out as *const u64);
-    let menu_ok = capture.menu_client == 0
-        || img_spawn::client_write_mapped(
-            pi as u64,
-            capture.menu_client,
-            &menu_value.to_le_bytes(),
-            scratch_base,
-        );
-    let wnd_bytes = core::slice::from_raw_parts(capture.wnd_out as *const u8, WNDCLASSEXW_SIZE);
-    menu_ok
-        && img_spawn::client_write_mapped(
-            pi as u64,
-            capture.wnd_client,
-            wnd_bytes,
-            scratch_base,
-        )
+    // Check every staged range before entering the first client write.
+    let wnd_bytes = stage.bytes(capture.wnd_out, WNDCLASSEXW_SIZE)
+        .ok_or(CopyBackFailed::BeforeClientWrite)?;
+    let menu_value = if capture.menu_client == 0 {
+        None
+    } else {
+        Some(stage.bytes(capture.menu_out, 8)
+            .ok_or(CopyBackFailed::BeforeClientWrite)?)
+    };
+    if let Some(menu_value) = menu_value {
+        if !img_spawn::client_write_process_mapped_for(
+            handler, pi as u64, capture.process, capture.menu_client, menu_value, scratch_base,
+        ) {
+            return Err(CopyBackFailed::WriteEntered);
+        }
+    }
+    if !img_spawn::client_write_process_mapped_for(
+        handler, pi as u64, capture.process, capture.wnd_client, wnd_bytes, scratch_base,
+    ) {
+        return Err(CopyBackFailed::WriteEntered);
+    }
+    Ok(())
 }
 
 unsafe fn capture_get_class_name_out(
     pi: u64,
+    process: nt_memory_manager::ProcessIdentity,
     class_name: u64,
     scratch_base: u64,
 ) -> Option<CapturedGetClassName> {
@@ -10393,8 +10514,9 @@ unsafe fn capture_get_class_name_out(
         return None;
     }
     let mut raw = [0u8; 16];
-    if !img_spawn::client_copyin_mapped(
+    if !img_spawn::client_copyin_process_mapped_for(
         pi,
+        process,
         class_name,
         &mut raw,
         scratch_base,
@@ -10408,7 +10530,7 @@ unsafe fn capture_get_class_name_out(
         return None;
     }
     let staged_max = (maximum as u64).min(RC_ARG_BUF_CAP) as u16;
-    if staged_max < 2 {
+    if staged_max < 2 || length > staged_max {
         return None;
     }
 
@@ -10420,6 +10542,7 @@ unsafe fn capture_get_class_name_out(
     raw[8..16].copy_from_slice(&buffer_out.to_le_bytes());
     core::ptr::copy_nonoverlapping(raw.as_ptr(), desc_out as *mut u8, raw.len());
     Some(CapturedGetClassName {
+        process,
         desc_client: class_name,
         buffer_client: buffer,
         desc_out,
@@ -10429,34 +10552,39 @@ unsafe fn capture_get_class_name_out(
 }
 
 unsafe fn copy_back_get_class_name(
+    handler: &mut ExecNtHandler,
     pi: u64,
     capture: CapturedGetClassName,
+    stage: &impl nt_kernel_exec::win32k_staged_output::StageBytes,
     chars_returned: u64,
     scratch_base: u64,
-) -> bool {
-    let byte_len = chars_returned.saturating_mul(2).min(RC_ARG_BUF_CAP);
-    let copy_len = (byte_len + 2)
-        .min(capture.maximum as u64)
-        .min(RC_ARG_BUF_CAP) as usize;
-    let text = core::slice::from_raw_parts(capture.buffer_out as *const u8, copy_len);
-    let text_ok = img_spawn::client_write_mapped(
+) -> Result<(), win32k_staged_output::CopyBackFailed> {
+    use win32k_staged_output::CopyBackFailed;
+    let plan = capture.class_string_plan();
+    let Some(output) = nt_kernel_exec::win32k_class_output::ClassStringOutput::prepare(
+        stage, plan, capture.process, chars_returned,
+    ) else { return Err(CopyBackFailed::BeforeClientWrite) };
+    if !img_spawn::client_write_process_mapped_for(
+        handler,
         pi,
+        capture.process,
         capture.buffer_client,
-        text,
+        output.text,
         scratch_base,
-    );
-
-    let mut desc = [0u8; 16];
-    core::ptr::copy_nonoverlapping(capture.desc_out as *const u8, desc.as_mut_ptr(), desc.len());
-    desc[2..4].copy_from_slice(&capture.maximum.to_le_bytes());
-    desc[8..16].copy_from_slice(&capture.buffer_client.to_le_bytes());
-    let desc_ok = img_spawn::client_write_mapped(
+    ) {
+        return Err(CopyBackFailed::WriteEntered);
+    }
+    if !img_spawn::client_write_process_mapped_for(
+        handler,
         pi,
+        capture.process,
         capture.desc_client,
-        &desc,
+        &output.descriptor,
         scratch_base,
-    );
-    text_ok && desc_ok
+    ) {
+        return Err(CopyBackFailed::WriteEntered);
+    }
+    Ok(())
 }
 
 unsafe fn capture_get_atom_name_out(
@@ -10501,22 +10629,26 @@ unsafe fn copy_back_get_atom_name(
     handler: &mut ExecNtHandler,
     pi: u64,
     capture: CapturedGetAtomName,
+    stage: &impl nt_kernel_exec::win32k_staged_output::StageBytes,
     chars_returned: u64,
     scratch_base: u64,
-) -> bool {
-    let byte_len = chars_returned.saturating_mul(2).min(RC_ARG_BUF_CAP);
-    let copy_len = (byte_len + 2)
-        .min(capture.maximum as u64)
-        .min(RC_ARG_BUF_CAP) as usize;
-    let text = core::slice::from_raw_parts(capture.buffer_out as *const u8, copy_len);
-    img_spawn::client_write_process_mapped_for(
+) -> Result<(), win32k_staged_output::CopyBackFailed> {
+    use win32k_staged_output::CopyBackFailed;
+    let plan = capture.class_string_plan();
+    let Some(output) = nt_kernel_exec::win32k_class_output::AtomStringOutput::prepare(
+        stage, plan, capture.process, chars_returned,
+    ) else { return Err(CopyBackFailed::BeforeClientWrite) };
+    if !img_spawn::client_write_process_mapped_for(
         handler,
         pi,
         capture.process,
         capture.buffer_client,
-        text,
+        output.text,
         scratch_base,
-    )
+    ) {
+        return Err(CopyBackFailed::WriteEntered);
+    }
+    Ok(())
 }
 
 unsafe fn stage_session_atom_name(

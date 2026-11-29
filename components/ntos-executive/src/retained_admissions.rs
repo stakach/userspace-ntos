@@ -21,31 +21,61 @@ pub(crate) enum Disposition {
 }
 
 pub(crate) struct RetainedAdmissions<T> {
-    retry: alloc::vec::Vec<T>,
-    quarantined: alloc::vec::Vec<T>,
+    rows: alloc::vec::Vec<RetainedRow<T>>,
+    reserved: usize,
+}
+
+struct RetainedRow<T> {
+    item: T,
+    disposition: Disposition,
 }
 
 impl<T> RetainedAdmissions<T> {
     pub(crate) const fn new() -> Self {
-        Self { retry: alloc::vec::Vec::new(), quarantined: alloc::vec::Vec::new() }
+        Self { rows: alloc::vec::Vec::new(), reserved: 0 }
+    }
+
+    /// Reserve a row before native admission. Other admissions account for this reservation
+    /// so a later effect can always be recorded without allocation.
+    pub(crate) fn reserve_one(&mut self) -> bool {
+        let Some(needed) = self.reserved.checked_add(1) else { return false };
+        if self.rows.try_reserve(needed).is_err() {
+            return false;
+        }
+        self.reserved = needed;
+        true
+    }
+
+    pub(crate) fn cancel_reservation(&mut self) {
+        self.reserved -= 1;
+    }
+
+    pub(crate) fn retain_reserved(&mut self, item: T, outcome: RetainedWaitAdmission) -> Disposition {
+        self.reserved -= 1;
+        let disposition = match outcome {
+            RetainedWaitAdmission::Accepted => return Disposition::Admitted,
+            RetainedWaitAdmission::RefusedNoEffect => Disposition::RetryLater,
+            RetainedWaitAdmission::Indeterminate => Disposition::Quarantined,
+        };
+        // reserve_one guaranteed capacity, and every unreserved insertion accounts for it.
+        self.rows.push(RetainedRow { item, disposition });
+        disposition
     }
 
     /// Keep `item` according to its admission outcome. `Err(item)` means no record could be
     /// allocated; the caller must still keep the item's Reply unanswered.
     pub(crate) fn retain(&mut self, item: T, outcome: RetainedWaitAdmission) -> Result<Disposition, T> {
-        let list = match outcome {
+        let disposition = match outcome {
             RetainedWaitAdmission::Accepted => return Ok(Disposition::Admitted),
-            RetainedWaitAdmission::RefusedNoEffect => &mut self.retry,
-            RetainedWaitAdmission::Indeterminate => &mut self.quarantined,
+            RetainedWaitAdmission::RefusedNoEffect => Disposition::RetryLater,
+            RetainedWaitAdmission::Indeterminate => Disposition::Quarantined,
         };
-        if list.try_reserve(1).is_err() {
+        let Some(needed) = self.reserved.checked_add(1) else { return Err(item) };
+        if self.rows.try_reserve(needed).is_err() {
             return Err(item);
         }
-        list.push(item);
-        Ok(match outcome {
-            RetainedWaitAdmission::RefusedNoEffect => Disposition::RetryLater,
-            _ => Disposition::Quarantined,
-        })
+        self.rows.push(RetainedRow { item, disposition });
+        Ok(disposition)
     }
 
     /// Attempt each retryable admission once. Admitted items leave; a later indeterminate
@@ -53,22 +83,22 @@ impl<T> RetainedAdmissions<T> {
     pub(crate) fn retry(&mut self, mut admit: impl FnMut(&T) -> RetainedWaitAdmission) -> usize {
         let mut admitted = 0;
         let mut index = 0;
-        while index < self.retry.len() {
-            match admit(&self.retry[index]) {
+        while index < self.rows.len() {
+            if self.rows[index].disposition == Disposition::Quarantined {
+                index += 1;
+                continue;
+            }
+            match admit(&self.rows[index].item) {
                 RetainedWaitAdmission::Accepted => {
-                    self.retry.swap_remove(index);
+                    self.rows.swap_remove(index);
                     admitted += 1;
                 }
                 RetainedWaitAdmission::RefusedNoEffect => index += 1,
                 RetainedWaitAdmission::Indeterminate => {
-                    if self.quarantined.try_reserve(1).is_ok() {
-                        let item = self.retry.swap_remove(index);
-                        self.quarantined.push(item);
-                    } else {
-                        // Keep it where it is; it is retained either way and never retried
-                        // into an answer without a fresh `Accepted`.
-                        index += 1;
-                    }
+                    // Change state in its existing row. No second allocation may turn an
+                    // uncertain effect back into a retryable one.
+                    self.rows[index].disposition = Disposition::Quarantined;
+                    index += 1;
                 }
             }
         }
@@ -76,10 +106,14 @@ impl<T> RetainedAdmissions<T> {
     }
 
     pub(crate) fn retrying(&self) -> usize {
-        self.retry.len()
+        self.rows.iter().filter(|row| row.disposition == Disposition::RetryLater).count()
     }
 
     pub(crate) fn quarantined(&self) -> usize {
-        self.quarantined.len()
+        self.rows.iter().filter(|row| row.disposition == Disposition::Quarantined).count()
+    }
+
+    pub(crate) fn any(&self, predicate: impl Fn(&T) -> bool) -> bool {
+        self.rows.iter().any(|row| predicate(&row.item))
     }
 }

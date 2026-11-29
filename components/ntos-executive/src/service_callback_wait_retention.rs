@@ -25,6 +25,15 @@ pub(super) struct RetainedCallbackWait {
 }
 
 impl RetainedCallbackWait {
+    fn client_pi(&self) -> u32 {
+        match self.wait {
+            CallbackWait::Provider(pending) => pending.client.pi,
+            CallbackWait::Lpc(pending) => pending.client.pi,
+            CallbackWait::Receive(pending) => pending.snapshot.client.pi,
+            CallbackWait::Service(pending) => pending.snapshot.client.pi,
+        }
+    }
+
     unsafe fn admit(&self, handler: &mut ExecNtHandler) -> RetainedWaitAdmission {
         let transfer = NestedWaitTransfer::from_completed(Some(self.transfer));
         match self.wait {
@@ -46,6 +55,45 @@ impl RetainedCallbackWait {
 
 static mut RETAINED: RetainedAdmissions<RetainedCallbackWait> = RetainedAdmissions::new();
 
+pub(super) unsafe fn has_wait_for_pi(pi: u32) -> bool {
+    (&*core::ptr::addr_of!(RETAINED)).any(|wait| wait.client_pi() == pi)
+}
+
+/// Capacity for a possible wait outcome, owned before completing an ordinary user callback.
+/// If that callback does not yield a wait, dropping the token releases only its reservation.
+pub(super) struct WaitRecordReservation {
+    active: bool,
+}
+
+impl Drop for WaitRecordReservation {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe { (&mut *core::ptr::addr_of_mut!(RETAINED)).cancel_reservation() };
+        }
+    }
+}
+
+pub(super) unsafe fn reserve_wait_record() -> Option<WaitRecordReservation> {
+    (&mut *core::ptr::addr_of_mut!(RETAINED))
+        .reserve_one()
+        .then_some(WaitRecordReservation { active: true })
+}
+
+/// A reserved ordinary callback can record every outcome without allocating after effects.
+pub(super) unsafe fn admit_reserved_callback_wait(
+    handler: &mut ExecNtHandler,
+    wait: RetainedCallbackWait,
+    mut reservation: WaitRecordReservation,
+) -> Disposition {
+    let outcome = wait.admit(handler);
+    let disposition = (&mut *core::ptr::addr_of_mut!(RETAINED)).retain_reserved(wait, outcome);
+    reservation.active = false;
+    if disposition != Disposition::Admitted {
+        trace(b"ordinary callback wait retained", wait.reply_cap);
+    }
+    disposition
+}
+
 unsafe fn trace(stage: &[u8], reply_cap: u64) {
     static TRACED: AtomicU64 = AtomicU64::new(0);
     if TRACED.fetch_add(1, Ordering::Relaxed) < 32 {
@@ -62,27 +110,28 @@ unsafe fn trace(stage: &[u8], reply_cap: u64) {
     }
 }
 
-/// Admit `wait` with the Reply it is bound to. Whatever the outcome, that Reply now belongs
-/// to the admitted continuation or to this owner; the caller must not answer or restart it.
+/// Admit `wait` with its bound Reply. `Ok` transfers ownership to the continuation or this
+/// retained owner. `Err` returns the complete unrecorded wait to its caller for quarantine;
+/// neither outcome permits an answer or restart without an accepted admission.
 pub(super) unsafe fn admit_callback_wait(
     handler: &mut ExecNtHandler,
     wait: RetainedCallbackWait,
-) -> Disposition {
+) -> Result<Disposition, RetainedCallbackWait> {
     let outcome = wait.admit(handler);
     match (&mut *core::ptr::addr_of_mut!(RETAINED)).retain(wait, outcome) {
-        Ok(Disposition::Admitted) => Disposition::Admitted,
+        Ok(Disposition::Admitted) => Ok(Disposition::Admitted),
         Ok(Disposition::RetryLater) => {
             trace(b"refused-no-effect retained-for-retry", wait.reply_cap);
-            Disposition::RetryLater
+            Ok(Disposition::RetryLater)
         }
         Ok(Disposition::Quarantined) => {
             trace(b"indeterminate quarantined", wait.reply_cap);
-            Disposition::Quarantined
+            Ok(Disposition::Quarantined)
         }
         Err(unrecorded) => {
-            // No record could be allocated. The Reply still stays unanswered.
+            // Return the full wait and exact Reply to its caller. No owner was recorded here.
             trace(b"retained-without-record", unrecorded.reply_cap);
-            Disposition::Quarantined
+            Err(unrecorded)
         }
     }
 }

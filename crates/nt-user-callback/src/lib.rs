@@ -2,6 +2,8 @@
 
 mod message_output;
 mod dispatch_return;
+mod deferred_completion;
+pub use deferred_completion::{decide_completed_callback, CompletedCallbackAction, CompletedEffect};
 mod arg_slot_pool;
 mod gdi_batch_flush;
 pub use arg_slot_pool::{ArgSlotError, ArgSlotLease, ArgSlotPool};
@@ -34,6 +36,10 @@ mod private_arg_stage_tests;
 #[cfg(test)]
 #[path = "arg_slot_pool_tests.rs"]
 mod arg_slot_pool_tests;
+
+#[cfg(test)]
+#[path = "deferred_completion_tests.rs"]
+mod deferred_completion_tests;
 
 pub const CALLBACK_MAGIC: u32 = u32::from_le_bytes(*b"UCBK");
 pub const CALLBACK_VERSION: u16 = 1;

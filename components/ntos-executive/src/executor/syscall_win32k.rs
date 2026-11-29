@@ -694,6 +694,7 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut defer_window_pos_probe_failed = false;
     let mut get_atom_name_probe_failed = false;
     let mut get_class_info_probe_failed = false;
+    let mut get_class_name_probe_failed = false;
     let mut def_set_text_probe_failed = false;
     let mut wallpaper_spi_probe_failed = false;
     let mut find_cursor_icon_probe_failed = false;
@@ -3075,9 +3076,12 @@ pub(super) unsafe fn syscall_win32k_route(
     };
     let get_class_info_capture = if lp.msg.m0 == 0x10bd {
         let capture = get_class_info_stack_ok
-            .then(|| {
+            .then(|| nt_handler.capture_process_identity(pi))
+            .flatten()
+            .and_then(|process| {
                 capture_get_class_info_graph(
                     pi as u64,
+                    process,
                     a1,
                     a2,
                     a3,
@@ -3085,8 +3089,7 @@ pub(super) unsafe fn syscall_win32k_route(
                     lp.exit.faults as usize,
                     scratch_base,
                 )
-            })
-            .flatten();
+            });
         if let Some(capture) = capture {
             d_a1 = capture.class_desc;
             d_a2 = capture.wnd_out;
@@ -3100,15 +3103,14 @@ pub(super) unsafe fn syscall_win32k_route(
         None
     };
     let get_class_name_capture = if lp.msg.m0 == 0x107c {
-        let capture = capture_get_class_name_out(
-            pi as u64,
-            a2,
-            scratch_base,
-        );
+        let capture = nt_handler.capture_process_identity(pi).and_then(|process| {
+            capture_get_class_name_out(pi as u64, process, a2, scratch_base)
+        });
         if let Some(capture) = capture {
             d_a2 = capture.desc_out;
             Some(capture)
         } else {
+            get_class_name_probe_failed = true;
             None
         }
     } else {
@@ -3287,6 +3289,7 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut dispatch_return = None;
     let mut dispatch_entered = false;
     let mut dispatch_context = None;
+    let mut uncertain_immediate_class_output = None;
     if register_class_invalid_parameter {
         // ReactOS' InvalidParameter path sets this Win32 error before returning a zero
         // class atom. The exact logical caller guards the root alias to the caller TEB.
@@ -3654,6 +3657,8 @@ pub(super) unsafe fn syscall_win32k_route(
             print_str(b" -> 0\n");
         }
         (0, true)
+    } else if get_class_name_probe_failed {
+        (0, true)
     } else if def_set_text_probe_failed {
         let failures = WIN32K_MSG_COPY_FAILURES.fetch_add(1, Ordering::Relaxed);
         if failures < 8 {
@@ -3830,6 +3835,12 @@ pub(super) unsafe fn syscall_win32k_route(
             } else if message_call_staged_stack {
                 let (client, staged, bytes) = message_call_copyout;
                 Some(StagedOutput::MessageCall { client, staged, bytes })
+            } else if let Some(capture) = get_class_info_capture {
+                Some(StagedOutput::ClassInfo(capture))
+            } else if let Some(capture) = get_class_name_capture {
+                Some(StagedOutput::ClassName(capture))
+            } else if let Some(capture) = get_atom_name_capture {
+                Some(StagedOutput::AtomName(capture))
             } else {
                 None
             }
@@ -3899,12 +3910,37 @@ pub(super) unsafe fn syscall_win32k_route(
         // One copy-back for every output staged in the shared argument page. A dispatch that
         // parked instead retains its plan below and returns it from its completion.
         if let (Some(plan), true) = (staged_output, r.1) {
-            if crate::service_sec_image::win32k_staged_output::copy_back_immediate(
-                plan, r.0, pi, scratch_base,
-            )
-            .is_err()
+            let class_output = matches!(plan,
+                crate::service_sec_image::win32k_staged_output::StagedOutput::ClassInfo(_)
+                    | crate::service_sec_image::win32k_staged_output::StagedOutput::ClassName(_)
+                    | crate::service_sec_image::win32k_staged_output::StagedOutput::AtomName(_));
+            if class_output
+                && dispatch_return.and_then(nt_user_callback::DispatchReturn::handler_value)
+                    != Some(r.0)
             {
-                r = plan.failure_result();
+                let _ = crate::service_sec_image::win32k_staged_output::quarantine_immediate(
+                    dispatch_id, plan,
+                );
+                uncertain_immediate_class_output = Some(plan);
+                r = (0, false);
+            } else {
+                match crate::service_sec_image::win32k_staged_output::copy_back_immediate(
+                    &mut nt_handler, plan, r.0, pi, scratch_base,
+                ) {
+                    Ok(()) => {}
+                    Err(crate::service_sec_image::win32k_staged_output::CopyBackFailed::WriteEntered)
+                        if class_output =>
+                    {
+                        if !crate::service_sec_image::win32k_staged_output::quarantine_immediate(dispatch_id, plan) {
+                            print_str(b"[win32k-staged-output] immediate class evidence incomplete id=");
+                            print_u64(dispatch_id);
+                            print_str(b"\n");
+                        }
+                        uncertain_immediate_class_output = Some(plan);
+                        r = (0, false);
+                    }
+                    Err(_) => r = plan.failure_result(),
+                }
             }
         }
         if r.1 {
@@ -4362,41 +4398,30 @@ pub(super) unsafe fn syscall_win32k_route(
             let _ = win32k_glue::release_win32k_paint_stage(stage);
         }
     }
-    if ok && !sc.redirected_user_callback {
-        if let Some(capture) = get_class_info_capture {
-            if st != 0 {
-                if !copy_back_get_class_info(
-                    pi,
-                    capture,
-                    scratch_base,
-                ) {
-                    st = 0;
-                }
-            }
-        }
-        if let Some(capture) = get_class_name_capture {
-            if st != 0
-                && !copy_back_get_class_name(
-                    pi as u64,
-                    capture,
-                    st,
-                    scratch_base,
-                )
-            {
-                st = 0;
-            }
-        }
+    // A registered session atom is served locally without entering the provider route above.
+    // Its staged buffer still needs the same bounded, exact-process copy-back.
+    if ok && !sc.redirected_user_callback && session_atom_name_chars.is_some() {
         if let Some(capture) = get_atom_name_capture {
-            if st != 0
-                && !copy_back_get_atom_name(
-                    nt_handler,
-                    pi as u64,
-                    capture,
-                    st,
-                    scratch_base,
-                )
-            {
-                st = 0;
+            match crate::service_sec_image::win32k_staged_output::copy_back_immediate(
+                nt_handler,
+                crate::service_sec_image::win32k_staged_output::StagedOutput::AtomName(capture),
+                st,
+                pi,
+                scratch_base,
+            ) {
+                Ok(()) => {}
+                Err(crate::service_sec_image::win32k_staged_output::CopyBackFailed::BeforeClientWrite) => st = 0,
+                Err(crate::service_sec_image::win32k_staged_output::CopyBackFailed::WriteEntered) => {
+                    let plan = crate::service_sec_image::win32k_staged_output::StagedOutput::AtomName(capture);
+                    if !crate::service_sec_image::win32k_staged_output::quarantine_immediate(dispatch_id, plan) {
+                        print_str(b"[win32k-staged-output] immediate atom evidence incomplete id=");
+                        print_u64(dispatch_id);
+                        print_str(b"\n");
+                    }
+                    uncertain_immediate_class_output = Some(plan);
+                    st = 0;
+                    ok = false;
+                }
             }
         }
     }
@@ -4508,6 +4533,17 @@ pub(super) unsafe fn syscall_win32k_route(
                 &mut nt_handler, pi, gdi_va, dispatch_client.logical_caller,
             );
         }
+    }
+    if uncertain_immediate_class_output.is_some() {
+        let _ = fence_win32k_handoff_caller(b"class-copyback-uncertain", pi, current_tid, lp.msg.m0);
+        procs[pi].faults = lp.exit.faults;
+        procs[pi].first = lp.exit.first;
+        procs[pi].ntfaults = lp.exit.ntfaults;
+        pfilled[pi] = *filled_pages;
+        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        lp.exit.stop_ssn = lp.msg.m0;
+        lp.exit.record(b"win32k-class-output-retained");
+        return ControlFlow::Break(Turn::Exit);
     }
     if sc.redirected_user_callback {
         sc.result = nt_user_callback::STATUS_PENDING as u32 as u64;

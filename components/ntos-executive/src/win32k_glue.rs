@@ -4238,9 +4238,12 @@ pub(crate) unsafe fn restart_staged_user_callback_context(
         floating_point: None,
         debug: None,
     };
-    crate::spawn_hosts::shared_ingress::owner::runtime::restart_hosted(
-        reply, context.client_tcb, &update,
-    ).expect("uncertain callback restart retains its exact hosted Call").is_ok()
+    matches!(
+        crate::spawn_hosts::shared_ingress::owner::runtime::restart_hosted(
+            reply, context.client_tcb, &update,
+        ),
+        Ok(Ok(()))
+    )
 }
 
 pub(crate) unsafe fn tcb_unset_breakpoint(tcb: u64, bp_num: u64) -> u64 {

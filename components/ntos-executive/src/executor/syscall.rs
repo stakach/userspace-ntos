@@ -20,6 +20,30 @@ pub(super) struct Syscall {
     pub(super) table_entry: Option<nt_syscall::NativeServiceEntry>,
 }
 
+/// Preserve the exact root Reply after an uncertain callback completion. The fence either
+/// rotates it into the durable handoff table or leaves it in the root slot; neither path
+/// reports a result or replays the provider operation.
+unsafe fn fence_uncertain_callback_completion(
+    exit: &mut LoopExit,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    filled_pages: &[u64; 512],
+    pi: usize,
+    tid: u64,
+    ssn: u64,
+    reason: &'static [u8],
+) -> ControlFlow<Turn, core::convert::Infallible> {
+    let _ = fence_win32k_handoff_caller(reason, pi, tid, ssn);
+    procs[pi].faults = exit.faults;
+    procs[pi].first = exit.first;
+    procs[pi].ntfaults = exit.ntfaults;
+    pfilled[pi] = *filled_pages;
+    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+    exit.stop_ssn = ssn;
+    exit.record(reason);
+    ControlFlow::Break(Turn::Exit)
+}
+
 fn admitted_syscall_thread(runtime: HostedThreadRuntime)
     -> nt_user_host::syscall_caller::AdmittedSyscallThread<HostedThreadRole>
 {
@@ -466,6 +490,18 @@ pub(super) unsafe fn syscall(
                 return ControlFlow::Break(Turn::Next);
             }
             win32k_glue::UserCallbackReturnReadiness::Ready => {
+                let Some(wait_record_reservation) = callback_wait_retention::reserve_wait_record()
+                else {
+                    // No callback state was consumed. The caller can observe a resource
+                    // refusal without losing a pending wait or its bound Reply.
+                    let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
+                    reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
+                    let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
+                    )?;
+                    lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0; lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+                    return ControlFlow::Break(Turn::Next);
+                };
                 let Some(callback_reply_reservation) =
                     root_reply_park::RootReplyReservation::before_native()
                 else {
@@ -527,7 +563,10 @@ pub(super) unsafe fn syscall(
                         print_str(
                             b"[win32k-context] ERROR: callback completion could not publish Ps identity\n",
                         );
-                        panic!("failed callback context publication retains its bound Reply");
+                        return fence_uncertain_callback_completion(
+                            &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                            lp.msg.m0, b"callback-context-publication-uncertain",
+                        );
                     }
                     let staged_context = match completion {
                         win32k_glue::CompletedUserCallback::CaptureRefused { .. } => {
@@ -539,7 +578,10 @@ pub(super) unsafe fn syscall(
                         } => {
                             let mut outer_dispatch_completed = false;
                             if let Some(dispatch) = outer_dispatch {
-                                if !process_completed_user_callback_outer_dispatch(
+                                let dispatch_ssn = dispatch.ssn;
+                                let dispatch_status = dispatch.status;
+                                let dispatch_return = dispatch.dispatch_return;
+                                let effect = process_completed_user_callback_outer_dispatch(
                                     nt_handler,
                                     pi,
                                     pml4,
@@ -549,10 +591,32 @@ pub(super) unsafe fn syscall(
                                     filled_pages,
                                     lp.exit.faults as usize,
                                     scratch_base,
+                                );
+                                match nt_user_callback::decide_completed_callback(
+                                    dispatch_ssn, dispatch_status, dispatch_return, effect,
                                 ) {
-                                    return ControlFlow::Break(lp.park_and_log(pi, b"userconnect-copyout", dispatch.ssn, dispatch.args[1]));
-                                } else {
-                                    outer_dispatch_completed = true;
+                                    nt_user_callback::CompletedCallbackAction::RestartUnchanged => {
+                                        outer_dispatch_completed = true;
+                                    }
+                                    nt_user_callback::CompletedCallbackAction::RestartWithZero => {
+                                        if !win32k_glue::complete_staged_user_callback_context(
+                                            callback_context, 0,
+                                        ) {
+                                            return fence_uncertain_callback_completion(
+                                                &mut lp.exit, procs, pfilled, filled_pages,
+                                                pi, current_tid, dispatch_ssn,
+                                                b"callback-zero-context-uncertain",
+                                            );
+                                        }
+                                        outer_dispatch_completed = true;
+                                    }
+                                    nt_user_callback::CompletedCallbackAction::Quarantine => {
+                                        return fence_uncertain_callback_completion(
+                                            &mut lp.exit, procs, pfilled, filled_pages,
+                                            pi, current_tid, dispatch_ssn,
+                                            b"callback-output-uncertain",
+                                        );
+                                    }
                                 }
                             }
                             if outer_dispatch_completed {
@@ -571,7 +635,7 @@ pub(super) unsafe fn syscall(
                             };
                             // The Reply belongs to the admitted continuation or, on any other
                             // outcome, to the retained callback-wait owner (#336).
-                            let _ = admit_callback_wait(&mut nt_handler, RetainedCallbackWait {
+                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
                                 wait: CallbackWait::Provider(pending),
                                 reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
                                 transfer: ComponentCallbackTransfer {
@@ -579,7 +643,7 @@ pub(super) unsafe fn syscall(
                                     context: callback_context,
                                 },
                                 destination: HostedContinuationDestination::Win32k,
-                            });
+                            }, wait_record_reservation);
                             reply_park.commit();
                             procs[pi].faults = lp.exit.faults;
                             procs[pi].first = lp.exit.first;
@@ -616,7 +680,7 @@ pub(super) unsafe fn syscall(
                             };
                             // The Reply belongs to the admitted continuation or, on any other
                             // outcome, to the retained callback-wait owner (#336).
-                            let _ = admit_callback_wait(&mut nt_handler, RetainedCallbackWait {
+                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
                                 wait: CallbackWait::Lpc(pending),
                                 reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
                                 transfer: ComponentCallbackTransfer {
@@ -624,7 +688,7 @@ pub(super) unsafe fn syscall(
                                     context: callback_context,
                                 },
                                 destination: HostedContinuationDestination::Win32k,
-                            });
+                            }, wait_record_reservation);
                             reply_park.commit();
                             procs[pi].faults = lp.exit.faults;
                             procs[pi].first = lp.exit.first;
@@ -659,7 +723,7 @@ pub(super) unsafe fn syscall(
                             let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
                                 panic!("callback Receive must retain its original Reply");
                             };
-                            let _ = admit_callback_wait(&mut nt_handler, RetainedCallbackWait {
+                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
                                 wait: CallbackWait::Receive(pending),
                                 reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
                                 transfer: ComponentCallbackTransfer {
@@ -667,7 +731,7 @@ pub(super) unsafe fn syscall(
                                     context: callback_context,
                                 },
                                 destination: HostedContinuationDestination::Win32k,
-                            });
+                            }, wait_record_reservation);
                             reply_park.commit();
                             procs[pi].faults = lp.exit.faults;
                             procs[pi].first = lp.exit.first;
@@ -702,7 +766,7 @@ pub(super) unsafe fn syscall(
                             let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
                                 panic!("callback service wait must retain its original Reply");
                             };
-                            let _ = admit_callback_wait(&mut nt_handler, RetainedCallbackWait {
+                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
                                 wait: CallbackWait::Service(pending),
                                 reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
                                 transfer: ComponentCallbackTransfer {
@@ -710,7 +774,7 @@ pub(super) unsafe fn syscall(
                                     context: callback_context,
                                 },
                                 destination: HostedContinuationDestination::Win32k,
-                            });
+                            }, wait_record_reservation);
                             reply_park.commit();
                             procs[pi].faults = lp.exit.faults;
                             procs[pi].first = lp.exit.first;
@@ -754,7 +818,12 @@ pub(super) unsafe fn syscall(
                         staged_context,
                         reply_main,
                     );
-                    assert!(restarted, "rejected callback restart retains its bound Reply");
+                    if !restarted {
+                        return fence_uncertain_callback_completion(
+                            &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                            lp.msg.m0, b"callback-restart-uncertain",
+                        );
+                    }
                     let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
                         &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
                     )?;
