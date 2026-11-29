@@ -67,6 +67,7 @@ pub(super) unsafe fn maintain(
             }
         }
     });
+    crate::driver_launch::trace_pending_start_child_root_gate();
     // The previous iteration's event locals and borrows have ended. Restore before any
     // new maintenance or admission; refusal retains the boundary and cannot be replayed.
     if let Some(boundary) = lp.ingress.receive_boundary.take() {

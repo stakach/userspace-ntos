@@ -235,6 +235,28 @@ pub(crate) unsafe fn run_one_pending_start_child_step() -> bool {
     true
 }
 
+/// Bounded frontier probe for STARTs whose root child has not yet run. It samples before
+/// AddDevice/callback settlement, where an early root return would hide the selector entirely.
+pub(crate) unsafe fn trace_pending_start_child_root_gate() {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let epoch = hosted_admission_epoch();
+    let (retained, ready, refused, retryable) = hosted_backend_pumps::start_child_probe(epoch);
+    if retained == 0 { return; }
+    let gates = u64::from(unsettled_queued_callback())
+        | (u64::from(crate::service_sec_image::root_add_device_exclusive_pending()) << 1)
+        | (u64::from(crate::service_sec_image::root_queued_callback_exclusive_pending()) << 2)
+        | (u64::from(generic_file_pump_unsettled_after(0)) << 3);
+    let state = retained.min(0xff) | (ready.min(0xff) << 8)
+        | (refused.min(0xff) << 16) | (retryable.min(0xff) << 24) | (gates << 32);
+    let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if LAST.swap(state, Ordering::Relaxed) == state && n > 8 && !n.is_power_of_two() { return; }
+    print_str(b"[start-child-root] n/retained/ready/refused/retryable/gates=");
+    print_u64(n); print_str(b"/"); print_u64(retained); print_str(b"/");
+    print_u64(ready); print_str(b"/"); print_u64(refused); print_str(b"/");
+    print_u64(retryable); print_str(b"/"); print_u64(gates); print_str(b"\n");
+}
+
 /// Whether a kept backend pump returned since the last call (#420). The root opens its hosted
 /// I/O pass on this, so a kept return is collected without an unrelated trigger.
 pub(crate) fn take_backend_pump_return_wake() -> bool {

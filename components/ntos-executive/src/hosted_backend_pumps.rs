@@ -67,6 +67,22 @@ fn kept() -> &'static mut KeptBackendPumps<KeptBackend, Returned> {
     unsafe { &mut *core::ptr::addr_of_mut!(KEPT) }
 }
 
+/// Read-only census of exact retained STARTs before any root turn can return early.
+pub(super) fn start_child_probe(epoch: u64) -> (u64, u64, u64, u64) {
+    let (mut retained, mut ready, mut refused, mut retryable) = (0, 0, 0, 0);
+    kept().inspect_kept(|_, row| {
+        if row.start_irp_id.is_none() { return; }
+        retained += 1;
+        if matches!(&row.continuation,
+            Continuation::File(continuation) if continuation.child_work_ready()) {
+            ready += 1;
+        }
+        if row.refused_child_epoch == Some(epoch) { refused += 1; }
+        if row.continuation.retryable() { retryable += 1; }
+    });
+    (retained, ready, refused, retryable)
+}
+
 /// What a backend dispatch gave its caller.
 #[must_use = "a pending backend dispatch must be kept and collected"]
 pub(super) enum BackendDispatch {

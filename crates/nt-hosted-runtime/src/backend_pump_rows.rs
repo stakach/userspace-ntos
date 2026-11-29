@@ -89,6 +89,16 @@ impl<P, T> KeptBackendPumps<P, T> {
         ids.into_iter()
     }
 
+    /// Inspect held pumps without allocating or moving their owners. A root diagnostic may
+    /// sample a parked row even when no continuation is currently resumable.
+    pub fn inspect_kept(&self, mut inspect: impl FnMut(u64, &P)) {
+        for row in &self.rows {
+            if let Some(pump) = row.pump.as_ref() {
+                inspect(row.id, pump);
+            }
+        }
+    }
+
     /// Take a kept pump to resume it. Hold no borrow of this table across the resume.
     pub fn take_pump(&mut self, id: u64) -> Option<P> {
         self.rows.iter_mut().find(|row| row.id == id)?.pump.take()
