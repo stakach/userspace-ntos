@@ -19845,6 +19845,7 @@ unsafe fn wait_park_multi(
         caller,
         wait_sequence,
         objects,
+        identities,
         &event_leases[..objects.len()],
         result_indices,
         wait_all,

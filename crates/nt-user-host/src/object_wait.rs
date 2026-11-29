@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 static NEXT_TABLE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 mod apc;
+pub mod diagnostic;
 mod reply;
 pub use apc::{
     ObjectWaitApcAttempt, ObjectWaitApcDisposition, ObjectWaitApcEffect, ObjectWaitApcError,

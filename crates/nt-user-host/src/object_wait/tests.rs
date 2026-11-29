@@ -1,6 +1,58 @@
 use super::*;
+use super::diagnostic::{
+    classify_wait_target, CurrentWaitTarget, ObjectWaitTargetStamp, WaitTargetClassification,
+};
 use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
 use core::cell::Cell;
+
+#[test]
+fn captured_wait_target_rejects_a_reused_namespace_slot() {
+    let mut waiters = ObjectWaiterTable::new();
+    let owner = waiters.insert(ObjectWaitTargetStamp {
+        object_raw: 123,
+        namespace_identity: 41,
+    }).unwrap();
+    let captured = *waiters.get_exact(owner).unwrap();
+
+    // The same raw dispatcher index now names another Event. Its signaled state
+    // must not be attributed to the still-published wait on the prior identity.
+    let replacement = CurrentWaitTarget {
+        object_raw: 123,
+        namespace_identity: 42,
+        kind: 2,
+        ready_for_waiter: true,
+        retained_wait_references: 0,
+    };
+    assert_eq!(
+        classify_wait_target(captured, Some(replacement)),
+        WaitTargetClassification::ChangedIdentity { captured: 41, current: 42 },
+    );
+    assert_eq!(waiters.get_exact(owner), Some(&captured));
+}
+
+#[test]
+fn captured_wait_target_reports_state_only_for_the_same_live_identity() {
+    let captured = ObjectWaitTargetStamp { object_raw: 123, namespace_identity: 41 };
+    let current = CurrentWaitTarget {
+        object_raw: 123,
+        namespace_identity: 41,
+        kind: 2,
+        ready_for_waiter: false,
+        retained_wait_references: 1,
+    };
+    assert_eq!(
+        classify_wait_target(captured, Some(current)),
+        WaitTargetClassification::Current(current),
+    );
+    assert_eq!(
+        classify_wait_target(captured, None),
+        WaitTargetClassification::Unavailable,
+    );
+    assert_eq!(
+        classify_wait_target(captured, Some(CurrentWaitTarget { object_raw: 124, ..current })),
+        WaitTargetClassification::Unavailable,
+    );
+}
 
 #[test]
 fn equal_payloads_and_reused_slots_do_not_reuse_identity() {

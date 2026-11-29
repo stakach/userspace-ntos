@@ -17636,7 +17636,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_INVALID_HANDLE)
     }
 
-    fn query_object_namespace_path(&self, index: usize, out: &mut [u8]) -> usize {
+    pub(crate) fn query_object_namespace_path(&self, index: usize, out: &mut [u8]) -> usize {
         let mut chain = [0usize; 16];
         let mut count = 0usize;
         let mut cur = Some(index);

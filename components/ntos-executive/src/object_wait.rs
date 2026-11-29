@@ -21,6 +21,8 @@ pub(super) struct ObjectWaiterRecord {
     pub(super) sequence: u64,
     pub(super) latency: ObjectWaitLatencyStamp,
     pub(super) objects: [WaitObject; WAITER_MAX_EVENTS],
+    /// Namespace generations captured when the caller's handles were resolved.
+    pub(super) namespace_identities: [u64; WAITER_MAX_EVENTS],
     pub(super) event_leases: [nt_kernel_exec::EventLeaseId; WAITER_MAX_EVENTS],
     pub(super) result_indices: [u8; WAITER_MAX_EVENTS],
     pub(super) count: u8,
@@ -46,6 +48,7 @@ impl ObjectWaiterRecord {
             sequence: 0,
             latency: ObjectWaitLatencyStamp::new(0),
             objects: [WaitObject::FREE; WAITER_MAX_EVENTS],
+            namespace_identities: [0; WAITER_MAX_EVENTS],
             event_leases: [nt_kernel_exec::EventLeaseId::NULL; WAITER_MAX_EVENTS],
             result_indices: [0; WAITER_MAX_EVENTS],
             count: 0,
@@ -75,6 +78,7 @@ impl ObjectWaiterRecord {
         caller: nt_user_host::provider_logical_caller::ProviderLogicalCaller,
         sequence: u64,
         objects: &[WaitObject],
+        namespace_identities: &[u64],
         event_leases: &[nt_kernel_exec::EventLeaseId],
         result_indices: &[u8],
         wait_all: bool,
@@ -92,6 +96,7 @@ impl ObjectWaiterRecord {
         record.latency = ObjectWaitLatencyStamp::new(parked_at_100ns);
         for (index, object) in objects.iter().copied().enumerate() {
             record.objects[index] = object;
+            record.namespace_identities[index] = namespace_identities[index];
             record.event_leases[index] = event_leases[index];
             record.result_indices[index] = result_indices[index];
         }
@@ -233,7 +238,48 @@ pub(super) fn object_waiter_oldest_unselected_for_thread(
     tid: u64,
     now_100ns: u64,
 ) -> Option<(u64, u64, u64)> {
-    object_waiter_oldest_unselected_for_owner(pi, process, Some(tid), now_100ns)
+    object_waiter_oldest_unselected_exact_for_thread(pi, process, tid, now_100ns)
+        .map(|(_, record, age)| (record.sequence, record.objects[0].raw(), age))
+}
+
+/// Copy an exact unclaimed wait for read-only diagnostics. The storage identity
+/// must be rechecked after native register reads before describing its target.
+pub(super) fn object_waiter_oldest_unselected_exact_for_thread(
+    pi: usize,
+    process: nt_user_host::process_identity::ProcessIdentity,
+    tid: u64,
+    now_100ns: u64,
+) -> Option<(ObjectWaiterIdentity, ObjectWaiterRecord, u64)> {
+    unsafe {
+        let table = &*core::ptr::addr_of!(OBJECT_WAITERS);
+        table.iter()
+            .filter(|(identity, record)| record.pi == pi
+                && record.caller.process() == process
+                && record.tid == tid
+                && !table.is_claimed(*identity))
+            .filter_map(|(identity, record)| record.latency.parked_age_100ns(now_100ns)
+                .map(|age| (identity, *record, age)))
+            .max_by_key(|(_, record, age)| (*age, core::cmp::Reverse(record.sequence)))
+    }
+}
+
+pub(super) fn object_waiter_exact_unselected_for_thread(
+    identity: ObjectWaiterIdentity,
+    pi: usize,
+    process: nt_user_host::process_identity::ProcessIdentity,
+    tid: u64,
+    sequence: u64,
+) -> Option<ObjectWaiterRecord> {
+    unsafe {
+        let table = &*core::ptr::addr_of!(OBJECT_WAITERS);
+        table.get_exact(identity)
+            .filter(|record| record.pi == pi
+                && record.caller.process() == process
+                && record.tid == tid
+                && record.sequence == sequence
+                && !table.is_claimed(identity))
+            .copied()
+    }
 }
 
 fn object_waiter_oldest_unselected_for_owner(

@@ -3,6 +3,9 @@
 
 use crate::*;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use nt_user_host::object_wait::diagnostic::{
+    classify_wait_target, CurrentWaitTarget, ObjectWaitTargetStamp, WaitTargetClassification,
+};
 use nt_user_host::startup_thread_sample::StartupThreadSampleRoster;
 
 const INTERVAL_100NS: u64 = 10 * 10_000_000;
@@ -49,7 +52,7 @@ unsafe fn sample_role(
         let Some((binding, lifetime)) = handler.hosted_main_thread_sample_owner(target.pi)
             else { return; };
         if binding.process != process { return; }
-        let object_wait = object_wait::object_waiter_oldest_unselected_for_thread(
+        let object_wait = object_wait::object_waiter_oldest_unselected_exact_for_thread(
             target.pi, process, binding.tid, now,
         );
         ((target, process), binding, lifetime, object_wait, handler.lsa_rpc_server_active_state())
@@ -72,6 +75,13 @@ unsafe fn sample_role(
     if handler.unique_live_execution_target(role) != Some((target, process))
         || handler.hosted_main_thread_sample_owner(target.pi) != Some((binding, lifetime))
     { return; }
+    // The register read can yield to native work. A copied slot number or wait
+    // sequence is not enough to observe a later occupant of the waiter table.
+    let exact_wait = object_wait.and_then(|(identity, record, age)| {
+        object_wait::object_waiter_exact_unselected_for_thread(
+            identity, target.pi, process, binding.tid, record.sequence,
+        ).map(|current| (current, age))
+    });
 
     let process_generation = match binding.process.generation {
         nt_types::ProcessGeneration::Hosted(generation)
@@ -82,9 +92,9 @@ unsafe fn sample_role(
     for (position, value) in [
         ordinal, now / 10_000, target.pi as u64, u64::from(binding.process.pid),
         process_generation, binding.tid, lifetime.generation(), binding.tcb,
-        object_wait.map_or(0, |(sequence, _, _)| sequence),
-        object_wait.map_or(0, |(_, object, _)| object),
-        object_wait.map_or(0, |(_, _, age)| age / 10_000),
+        exact_wait.map_or(0, |(record, _)| record.sequence),
+        exact_wait.map_or(0, |(record, _)| record.objects[0].raw()),
+        exact_wait.map_or(0, |(_, age)| age / 10_000),
         u64::from(event_state.is_some()), u64::from(event_state.unwrap_or(false)),
         LSA_RPC_SERVER_ACTIVE_SIGNALLED.load(Ordering::Relaxed),
         LSASS_SRM_CONNECTED.load(Ordering::Relaxed), u64::from(valid),
@@ -97,5 +107,123 @@ unsafe fn sample_role(
         print_str(b" rsp=0x"); print_hex_u64(regs[1]);
     }
     print_str(b"\n");
+    if matches!(role, nt_exe_image::HostedProcessRole::InteractiveLogon) {
+        if let Some((record, age)) = exact_wait {
+            print_exact_wait_target(handler, process_generation, lifetime.generation(), record, age);
+        }
+    }
     win32k_glue::trace_hosted_tcb_debug_state(b"startup-readiness-sample", binding.tcb, 0);
+}
+
+/// One finite role-validated sample of the exact, still-unselected wait owner.
+/// The namespace and Event registry are read only after the captured generation
+/// is compared with the live slot. A reused slot can never supply target state.
+fn print_exact_wait_target(
+    handler: &ExecNtHandler,
+    process_generation: u64,
+    thread_generation: u64,
+    record: object_wait::ObjectWaiterRecord,
+    age_100ns: u64,
+) {
+    if record.count == 0 { return; }
+    let object = record.objects[0];
+    let (deadline_domain, deadline_value) = match record.deadline {
+        nt_delay_execution::Deadline::Infinite => (0, 0),
+        nt_delay_execution::Deadline::Relative { monotonic_100ns } => (1, monotonic_100ns),
+        nt_delay_execution::Deadline::Absolute { system_time_100ns } => (2, system_time_100ns),
+    };
+    print_str(b"[startup-wait-target] pi/pid/pgen/tid/tgen/seq/age-ms/raw/count/all/alert/deadline-domain/value/captured-ns=");
+    for (position, value) in [
+        record.pi as u64, u64::from(record.caller.process().pid), process_generation,
+        record.tid, thread_generation, record.sequence, age_100ns / 10_000,
+        object.raw(), u64::from(record.count), u64::from(record.wait_all),
+        u64::from(record.alertable), deadline_domain, deadline_value,
+        record.namespace_identities[0],
+    ].into_iter().enumerate() {
+        if position != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    print_str(b" object-kind=");
+    print_str(object.describe());
+    if object.kind() != WaitObject::KIND_DISPATCHER {
+        print_str(b" namespace=not-dispatcher\n");
+        return;
+    }
+    let index = object.id() as usize;
+    let captured = ObjectWaitTargetStamp {
+        object_raw: object.raw(),
+        namespace_identity: record.namespace_identities[0],
+    };
+    let current = handler.obj_ns.get(index).filter(|entry| entry.is_live()).map(|entry| {
+        let exact = entry.identity == captured.namespace_identity;
+        CurrentWaitTarget {
+            object_raw: object.raw(),
+            namespace_identity: entry.identity,
+            kind: entry.kind,
+            ready_for_waiter: exact && handler.wait_object_ready_for(object, record.tid),
+            retained_wait_references: entry.wait_references,
+        }
+    });
+    match classify_wait_target(captured, current) {
+        WaitTargetClassification::Unavailable => print_str(b" namespace=unavailable"),
+        WaitTargetClassification::ChangedIdentity { captured, current } => {
+            print_str(b" namespace=changed captured/current=");
+            print_u64(captured); print_str(b"/"); print_u64(current);
+        }
+        WaitTargetClassification::Current(current) => {
+            print_str(b" namespace=current identity/kind/ready/wait-refs/unselected=");
+            for (position, value) in [
+                current.namespace_identity, u64::from(current.kind),
+                u64::from(current.ready_for_waiter),
+                u64::from(current.retained_wait_references), 1,
+            ].into_iter().enumerate() {
+                if position != 0 { print_str(b"/"); }
+                print_u64(value);
+            }
+            let entry = &handler.obj_ns[index];
+            print_str(b" name=\"");
+            exec_handler::print_sanitized_ascii(entry.name(), 48);
+            print_str(b"\" path=\"");
+            let mut path = [0u8; 192];
+            let length = handler.query_object_namespace_path(index, &mut path);
+            exec_handler::print_sanitized_ascii(&path[..length], path.len());
+            print_str(b"\"");
+            if let Some((kind, signaled, sequence)) = handler.events.query_with_sequence(object.id()) {
+                print_str(b" event-kind/signaled/state-seq=");
+                print_u64(u64::from(matches!(kind, EventKind::Synchronization)));
+                print_str(b"/"); print_u64(u64::from(signaled));
+                print_str(b"/"); print_u64(sequence);
+            }
+            let lease = record.event_leases[0];
+            if !lease.is_null() {
+                let canonical = handler.event_objects
+                    .event_for_lease(lease, nt_kernel_exec::EventLeaseKind::NativeWait)
+                    .ok();
+                let snapshot = canonical.and_then(|id| handler.event_objects.snapshot(id).ok())
+                    .filter(|snapshot| snapshot.native_identity == object.id()
+                        && handler.event_objects.id_for_native(object.id()) == Some(snapshot.id));
+                print_str(b" event-lease-valid=");
+                print_u64(u64::from(snapshot.is_some()));
+                if let Some(snapshot) = snapshot {
+                    print_str(b" canonical-waits=");
+                    print_u64(u64::from(snapshot.native_wait_leases));
+                    match snapshot.owner {
+                        nt_kernel_exec::EventObjectOwner::Process {
+                            process_id, process_generation,
+                        } => {
+                            print_str(b" event-owner=process/");
+                            print_u64(process_id); print_str(b"/"); print_u64(process_generation);
+                        }
+                        nt_kernel_exec::EventObjectOwner::Provider { domain, generation } => {
+                            print_str(b" event-owner=provider/");
+                            print_u64(domain); print_str(b"/"); print_u64(generation);
+                            print_str(b"/local=");
+                            print_u64(snapshot.provider_local_identity.unwrap_or(0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    print_str(b"\n");
 }
