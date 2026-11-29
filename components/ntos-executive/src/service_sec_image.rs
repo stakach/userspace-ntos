@@ -14439,6 +14439,12 @@ unsafe fn running_lane_gate(
             if !matches!(settle_suspended_connect_pumps(), ConnectPumpSettlement::Settled) {
                 return;
             }
+            // A retained START parent may still own this lane's next receive after its
+            // first root redrive returned no completed ticket. Drive that exact kept
+            // owner before the gate decides whether an idle receive is safe (#494).
+            if add_device.is_none() && crate::driver_launch::pending_start_parent_retryable() {
+                let _ = crate::driver_launch::drive_kept_pumps();
+            }
             if let Some(owner) = add_device {
                 if root_add_device_retry_without_new_child(handler, owner) {
                     redrive_flat_root_add_device_selected(handler, owner);

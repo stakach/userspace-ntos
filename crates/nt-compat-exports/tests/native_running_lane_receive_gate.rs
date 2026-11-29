@@ -66,3 +66,20 @@ fn the_gate_drives_owners_and_never_waits_on_a_running_lane() {
     let runtime = include_str!("../../../components/ntos-executive/src/component_ingress_runtime.rs");
     assert!(runtime.contains("if execution != IngressExecutionOwner::Idle {\n                    LANE_RECEIVES.fetch_add"));
 }
+
+/// Boot 46319175701 deposited BasicDisplay's START child, but its retained parent had not
+/// returned. The root yielded with provider lane 15 still running and the idle-receive gate
+/// drove callbacks and CONNECT only, then exited `idle-receive-running-lane`. A retained START
+/// parent owns that lane's next receive, even when its first redrive completes no ticket.
+#[test]
+fn running_lane_gate_drives_retained_start_parent_before_idle_receive() {
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
+        .split("\nfn trace_running_lane_gate(").next().unwrap();
+    let owner_pass = gate.split("|running| {").nth(1).expect("running-lane owner pass")
+        .split("\n        },").next().expect("bounded owner pass");
+    assert!(owner_pass.contains("crate::driver_launch::drive_kept_pumps()"),
+        "the running-lane gate must give a retained START parent its own receive before idle receive");
+    assert!(gate.contains("RunningLaneGate::Undriven"),
+        "a parent that cannot advance its physical receive must still be reported as undriven");
+}
