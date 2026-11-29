@@ -14,6 +14,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 mod coherent_window;
+pub mod allocation_gate;
 pub mod shared_record;
 pub use coherent_window::{CoherentReservationAlias, CoherentReservationGrant, CoherentWindowIdentity};
 use coherent_window::{CoherentAliasRecord, CoherentReservation, CoherentReservationState, CoherentWindow};

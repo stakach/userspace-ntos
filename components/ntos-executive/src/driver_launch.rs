@@ -12200,30 +12200,62 @@ const HOSTED_DMA_COMMON_ALIGNMENT: u64 = 0x1000;
 const HOSTED_DMA_RECORD_KIND_COMMON: u64 = 1;
 const HOSTED_DMA_RECORD_KIND_MAP_TRANSFER: u64 = 2;
 const HOSTED_DMA_RECORD_KIND_COHERENT_MAP: u64 = 3;
-static HOSTED_DMA_ALLOCATION_LOCK: AtomicBool = AtomicBool::new(false);
+static HOSTED_DMA_ALLOCATION_GATE: nt_dma_manager::allocation_gate::AllocationGate =
+    nt_dma_manager::allocation_gate::AllocationGate::new();
 
-struct HostedDmaAllocationGuard;
-
-impl HostedDmaAllocationGuard {
-    fn try_acquire() -> Option<Self> {
-        HOSTED_DMA_ALLOCATION_LOCK.compare_exchange(
-            false, true, Ordering::Acquire, Ordering::Relaxed,
-        ).ok().map(|_| Self)
-    }
-
-    fn acquire() -> Self {
-        while HOSTED_DMA_ALLOCATION_LOCK.compare_exchange_weak(
-            false, true, Ordering::Acquire, Ordering::Relaxed,
-        ).is_err() {
-            core::hint::spin_loop();
-        }
-        Self
-    }
+struct HostedDmaAllocationGuard {
+    _lease: nt_dma_manager::allocation_gate::AllocationGuard<'static>,
 }
 
-impl Drop for HostedDmaAllocationGuard {
-    fn drop(&mut self) {
-        HOSTED_DMA_ALLOCATION_LOCK.store(false, Ordering::Release);
+impl HostedDmaAllocationGuard {
+    #[track_caller]
+    fn stamp() -> nt_dma_manager::allocation_gate::AllocationOwnerStamp {
+        let stack: u64;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags));
+        }
+        nt_dma_manager::allocation_gate::AllocationOwnerStamp {
+            // This is a diagnostic virtual stack page, not physical authority: component
+            // VSpaces can reuse worker VAs. The source site still identifies the held scope.
+            stack_page: stack & !0xfff,
+            source_line: core::panic::Location::caller().line(),
+        }
+    }
+
+    #[track_caller]
+    fn try_acquire() -> Option<Self> {
+        HOSTED_DMA_ALLOCATION_GATE.try_acquire(Self::stamp())
+            .ok().map(|lease| Self { _lease: lease })
+    }
+
+    #[track_caller]
+    fn acquire() -> Self {
+        use nt_dma_manager::allocation_gate::AllocationGateError;
+
+        let stamp = Self::stamp();
+        let mut reported = false;
+        loop {
+            match HOSTED_DMA_ALLOCATION_GATE.try_acquire(stamp) {
+                Ok(lease) => return Self { _lease: lease },
+                Err(AllocationGateError::Busy { holder }) => {
+                    if !reported {
+                        print_str(b"[dma-allocation-gate] waiter-stack/site/holder-stack/site=");
+                        for value in [stamp.stack_page, u64::from(stamp.source_line),
+                            holder.stack_page, u64::from(holder.source_line)] {
+                            print_str(b"/0x"); print_hex_u64(value);
+                        }
+                        print_str(b"\n");
+                        reported = true;
+                    }
+                    core::hint::spin_loop();
+                }
+                Err(AllocationGateError::InvalidOwner) => {
+                    // Every native stack is a lower-canonical mapped VA and every call site
+                    // is a nonzero source line. Refuse an invalid internal stamp explicitly.
+                    panic!("DMA allocation gate invalid native owner stamp");
+                }
+            }
+        }
     }
 }
 const HOSTED_DMA_RECORD_FLAG_WRITE_TO_DEVICE: u64 = 1;
