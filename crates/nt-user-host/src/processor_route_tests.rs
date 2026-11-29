@@ -17,6 +17,8 @@ use nt_component_suspension::{
     LiveNormalTerminal, RootReplyIdentity,
 };
 
+use nt_delay_execution::{due_time, Queue as DelayQueue, TimeSnapshot, WaitActivation, WaitOwner, Waiter};
+
 fn binding() -> ThreadBinding<u8> {
     ThreadBinding {
         pi: 3,
@@ -607,4 +609,138 @@ fn parked_processor_cancellation_requires_exact_caller_and_positive_stop() {
         .unwrap_err();
     assert_eq!(error, DeferredProcessorError::CancelUncertain);
     assert!(unsafe { cancelling.after_checked_native_cancel(true, true) }.is_ok());
+}
+
+fn executor_timer_waiter(
+    job: LiveJobId,
+    thread: ThreadBinding<u8>,
+    thread_generation: u64,
+) -> Waiter<LiveJobId> {
+    Waiter {
+        deadline: due_time(-10, 100, 1_000),
+        sequence: 0,
+        owner: WaitOwner::Executor(job),
+        thread_id: thread.tid,
+        badge: thread.badge,
+        activation: WaitActivation {
+            process: thread.process,
+            thread_generation,
+        },
+        observation: None,
+    }
+}
+
+#[test]
+fn executor_timer_ticket_requires_a_matching_live_queue_owner() {
+    use core::num::NonZeroU64;
+
+    let fixture = job();
+    let mut queue = DelayQueue::<LiveJobId>::new();
+    let sequence = queue
+        .insert(executor_timer_waiter(fixture.job, binding(), 9))
+        .unwrap();
+    let checked =
+        crate::delay_timer_ticket::checked_executor_timer_wait(&queue, sequence, fixture.job)
+            .expect("the queue issued this job's exact timer entry");
+    assert_eq!(checked.job(), fixture.job);
+    assert_eq!(checked.queue_sequence(), sequence);
+    assert_eq!(checked.thread_generation(), 9);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(&queue, sequence + 1, fixture.job,),
+        None
+    );
+
+    let mut foreign_thread = binding();
+    foreign_thread.tid += 1;
+    let foreign = job_with_identity(foreign_thread, placement().sched_context, true);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(&queue, sequence, foreign.job,),
+        None
+    );
+
+    // The adapter must read the retained queue row. Matching copied selectors
+    // supplied by the caller are not proof of the row's actual owner or activation.
+    for mismatch in 0..6 {
+        let mut waiter = executor_timer_waiter(fixture.job, binding(), 9);
+        match mismatch {
+            0 => waiter.owner = WaitOwner::RootReply(NonZeroU64::new(300).unwrap()),
+            1 => waiter.owner = WaitOwner::Executor(foreign.job),
+            2 => waiter.activation.process.generation = ProcessGeneration::Hosted(8),
+            3 => waiter.activation.thread_generation = 0,
+            4 => waiter.thread_id += 1,
+            _ => waiter.badge += 1,
+        }
+        let mut other_queue = DelayQueue::<LiveJobId>::new();
+        let other_sequence = other_queue.insert(waiter).unwrap();
+        assert_eq!(
+            crate::delay_timer_ticket::checked_executor_timer_wait(
+                &other_queue,
+                other_sequence,
+                fixture.job,
+            ),
+            None,
+            "mismatch {mismatch} must not mint a timer ticket"
+        );
+    }
+}
+
+#[test]
+fn entered_or_reused_queue_slot_cannot_mint_a_new_executor_timer_ticket() {
+    let fixture = job();
+    let mut queue = DelayQueue::<LiveJobId>::new();
+    let waiter = executor_timer_waiter(fixture.job, binding(), 9);
+    let original_sequence = queue.insert(waiter).unwrap();
+    let now = TimeSnapshot {
+        monotonic_100ns: 110,
+        system_time_100ns: 1_000,
+        clock_generation: 0,
+    };
+    let due = queue.begin_due(now).unwrap();
+    assert_eq!(due.waiter().sequence, original_sequence);
+    assert_eq!(queue.finish_due_exact(due, false), None);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(
+            &queue,
+            original_sequence,
+            fixture.job,
+        ),
+        None
+    );
+    let cancel = queue.begin_cancel_exact(due.waiter()).unwrap();
+    assert_eq!(queue.finish_cancel_exact(cancel, false), None);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(
+            &queue,
+            original_sequence,
+            fixture.job,
+        ),
+        None
+    );
+    assert_eq!(queue.finish_due_exact(due, true), None);
+    assert_eq!(
+        queue.finish_cancel_exact(cancel, true),
+        Some(cancel.waiter())
+    );
+
+    // The same physical queue slot and live job can be reused, but the queue's
+    // fresh sequence is authoritative; the old ticket cannot select this entry.
+    let replacement_sequence = queue.insert(waiter).unwrap();
+    assert_ne!(replacement_sequence, original_sequence);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(
+            &queue,
+            original_sequence,
+            fixture.job,
+        ),
+        None
+    );
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(
+            &queue,
+            replacement_sequence,
+            fixture.job,
+        )
+        .map(|ticket| ticket.queue_sequence()),
+        Some(replacement_sequence)
+    );
 }

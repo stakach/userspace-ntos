@@ -1,0 +1,32 @@
+//! Bridge a retained delay queue entry to the executor timer contract.
+//!
+//! A copied job identity or timestamp is not authority to park an executor.
+//! The exact queue-issued sequence must still select a waiting entry owned by
+//! that live job and the same hosted thread activation.
+
+use nt_component_suspension::{ExecutorTimerWait, LiveJobId};
+use nt_delay_execution::{Queue, WaitOwner};
+
+pub fn checked_executor_timer_wait(
+    queue: &Queue<LiveJobId>,
+    sequence: u64,
+    job: LiveJobId,
+) -> Option<ExecutorTimerWait> {
+    let waiter = queue.waiting_by_sequence(sequence)?;
+    if waiter.owner != WaitOwner::Executor(job) || waiter.activation.thread_generation == 0 {
+        return None;
+    }
+    // SAFETY: The queue itself issued this nonzero sequence and still retains its
+    // waiting entry. The constructor checks process, TID and badge against the
+    // table-issued job origin before returning a ticket.
+    unsafe {
+        ExecutorTimerWait::after_checked_queue_entry(
+            job,
+            waiter.sequence,
+            waiter.activation.process,
+            waiter.thread_id,
+            waiter.badge,
+            waiter.activation.thread_generation,
+        )
+    }
+}

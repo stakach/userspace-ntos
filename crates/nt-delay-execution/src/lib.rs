@@ -3,6 +3,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::{convert::Infallible, num::NonZeroU64};
 
 pub use nt_time::{Deadline, TimeSnapshot};
 
@@ -107,10 +108,16 @@ pub struct WaitActivation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Waiter {
+pub enum WaitOwner<E = Infallible> {
+    RootReply(NonZeroU64),
+    Executor(E),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Waiter<E = Infallible> {
     pub deadline: Deadline,
     pub sequence: u64,
-    pub reply_cap: u64,
+    pub owner: WaitOwner<E>,
     pub thread_id: u64,
     pub badge: u64,
     /// Required lifetime authority. The diagnostic below is optional timing only.
@@ -127,33 +134,33 @@ enum WaitPhase {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct WaitSlot {
-    waiter: Waiter,
+struct WaitSlot<E> {
+    waiter: Waiter<E>,
     phase: WaitPhase,
 }
 
-/// A due Reply effect entered for this exact queue record. Only the queue can mint it.
+/// A due effect entered for this exact queue record. Only the queue can mint it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DueClaim(Waiter);
+pub struct DueClaim<E = Infallible>(Waiter<E>);
 
-impl DueClaim {
-    pub const fn waiter(self) -> Waiter {
+impl<E: Copy> DueClaim<E> {
+    pub const fn waiter(self) -> Waiter<E> {
         self.0
     }
 }
 
 /// A cancellation effect entered for this exact queue record. Only the queue can mint it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CancelClaim(Waiter);
+pub struct CancelClaim<E = Infallible>(Waiter<E>);
 
-impl CancelClaim {
-    pub const fn waiter(self) -> Waiter {
+impl<E: Copy> CancelClaim<E> {
+    pub const fn waiter(self) -> Waiter<E> {
         self.0
     }
 }
 
-pub struct Queue {
-    slots: Vec<Option<WaitSlot>>,
+pub struct Queue<E = Infallible> {
+    slots: Vec<Option<WaitSlot<E>>>,
     next_sequence: u64,
     allocation_failures: u64,
     store_failures: u64,
@@ -165,7 +172,7 @@ pub enum InsertError {
     Capacity,
 }
 
-impl Queue {
+impl<E: Copy + Eq> Queue<E> {
     pub const fn new() -> Self {
         Self {
             slots: Vec::new(),
@@ -189,7 +196,7 @@ impl Queue {
     }
 
     /// Store a waiter and return its exact, nonzero queue ticket.
-    pub fn insert(&mut self, mut waiter: Waiter) -> Result<u64, InsertError> {
+    pub fn insert(&mut self, mut waiter: Waiter<E>) -> Result<u64, InsertError> {
         let Some(next_sequence) = self.next_sequence.checked_add(1) else {
             self.store_failures = self.store_failures.saturating_add(1);
             return Err(InsertError::SequenceExhausted);
@@ -227,9 +234,22 @@ impl Queue {
             .min()
     }
 
-    /// Claim the oldest due waiter's Reply without releasing the queue owner. A failed or
-    /// uncertain native Reply keeps this phase and cannot rearm or resend it.
-    pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<DueClaim> {
+    /// Read the queue-issued entry only before a due or cancellation effect has
+    /// entered. A copied sequence alone is not authority to start a worker timer.
+    pub fn waiting_by_sequence(&self, sequence: u64) -> Option<Waiter<E>> {
+        if sequence == 0 {
+            return None;
+        }
+        self.slots
+            .iter()
+            .flatten()
+            .find(|slot| slot.phase == WaitPhase::Waiting && slot.waiter.sequence == sequence)
+            .map(|slot| slot.waiter)
+    }
+
+    /// Claim the oldest due owner without releasing it. A failed or uncertain
+    /// native effect keeps this phase and cannot rearm or resend it.
+    pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
         let index = self
             .slots
             .iter()
@@ -251,7 +271,7 @@ impl Queue {
         &self,
         thread_id: u64,
         activation: WaitActivation,
-    ) -> Option<Waiter> {
+    ) -> Option<Waiter<E>> {
         self.slots
             .iter()
             .flatten()
@@ -264,9 +284,9 @@ impl Queue {
             .map(|slot| slot.waiter)
     }
 
-    /// A native Stop may cancel a due Reply that was already entered. Its exact owner stays
+    /// A native Stop may cancel a due effect that was already entered. Its exact owner stays
     /// retained until cancellation is positively acknowledged.
-    pub fn begin_cancel_exact(&mut self, waiter: Waiter) -> Option<CancelClaim> {
+    pub fn begin_cancel_exact(&mut self, waiter: Waiter<E>) -> Option<CancelClaim<E>> {
         let slot = self
             .slots
             .iter_mut()
@@ -279,8 +299,8 @@ impl Queue {
         Some(CancelClaim(slot.waiter))
     }
 
-    /// A positive due Reply receipt may retire only the same due-entered activation.
-    pub fn finish_due_exact(&mut self, claim: DueClaim, completed: bool) -> Option<Waiter> {
+    /// A positive due receipt may retire only the same due-entered activation.
+    pub fn finish_due_exact(&mut self, claim: DueClaim<E>, completed: bool) -> Option<Waiter<E>> {
         if !completed {
             return None;
         }
@@ -292,7 +312,11 @@ impl Queue {
     }
 
     /// A positive Stop/cancel receipt may retire only the same cancel-entered activation.
-    pub fn finish_cancel_exact(&mut self, claim: CancelClaim, completed: bool) -> Option<Waiter> {
+    pub fn finish_cancel_exact(
+        &mut self,
+        claim: CancelClaim<E>,
+        completed: bool,
+    ) -> Option<Waiter<E>> {
         if !completed {
             return None;
         }
@@ -304,7 +328,7 @@ impl Queue {
         slot.take().map(|slot| slot.waiter)
     }
 
-    pub fn has_thread_exact(&self, waiter: Waiter) -> bool {
+    pub fn has_thread_exact(&self, waiter: Waiter<E>) -> bool {
         self.slots
             .iter()
             .flatten()
@@ -358,7 +382,7 @@ impl Queue {
     }
 }
 
-impl Default for Queue {
+impl<E: Copy + Eq> Default for Queue<E> {
     fn default() -> Self {
         Self::new()
     }
@@ -367,13 +391,13 @@ impl Default for Queue {
 // Existing ordering and capacity tests use positively acknowledged transitions. These helpers
 // keep that fixture concise while production must enter and finish an exact effect separately.
 #[cfg(test)]
-impl Queue {
-    fn pop_due(&mut self, now: TimeSnapshot) -> Option<Waiter> {
+impl<E: Copy + Eq> Queue<E> {
+    fn pop_due(&mut self, now: TimeSnapshot) -> Option<Waiter<E>> {
         let claim = self.begin_due(now)?;
         self.finish_due_exact(claim, true)
     }
 
-    fn pop_thread(&mut self, thread_id: u64) -> Option<Waiter> {
+    fn pop_thread(&mut self, thread_id: u64) -> Option<Waiter<E>> {
         let waiter = self
             .slots
             .iter()
@@ -410,7 +434,7 @@ mod tests {
         Waiter {
             deadline,
             sequence: 99,
-            reply_cap: thread_id + 100,
+            owner: WaitOwner::RootReply(NonZeroU64::new(thread_id + 100).unwrap()),
             thread_id,
             badge: thread_id + 10,
             activation: WaitActivation {

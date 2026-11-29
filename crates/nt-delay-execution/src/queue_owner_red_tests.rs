@@ -12,7 +12,7 @@ fn waiter(thread_generation: u64) -> Waiter {
     Waiter {
         deadline: due_time(-10, 100, 1_000),
         sequence: 0,
-        reply_cap: 300,
+        owner: WaitOwner::RootReply(NonZeroU64::new(300).unwrap()),
         thread_id: 7,
         badge: 200,
         activation: WaitActivation {
@@ -131,7 +131,7 @@ fn stale_cancel_completion_cannot_retire_reused_due_reply() {
         .begin_due(now(110))
         .expect("replacement due Reply entered");
     let replacement = due.waiter();
-    assert_eq!(replacement.reply_cap, original.reply_cap);
+    assert_eq!(replacement.owner, original.owner);
     assert_eq!(replacement.thread_id, original.thread_id);
     assert_ne!(replacement.sequence, original.sequence);
     assert_ne!(replacement.activation, original.activation);
@@ -155,4 +155,122 @@ fn unrelated_thread_teardown_needs_no_delay_activation() {
     );
     assert_eq!(queue.finish_due_exact(due, true), Some(selected));
     assert!(!queue.has_thread_id(7));
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ExecutorJob(u64);
+
+fn typed_waiter(owner: WaitOwner<ExecutorJob>, thread_generation: u64) -> Waiter<ExecutorJob> {
+    Waiter {
+        deadline: due_time(-10, 100, 1_000),
+        sequence: 0,
+        owner,
+        thread_id: 7,
+        badge: 200,
+        activation: WaitActivation {
+            process: nt_types::ProcessIdentity {
+                pid: 4,
+                generation: nt_types::ProcessGeneration::Hosted(1),
+            },
+            thread_generation,
+        },
+        observation: None,
+    }
+}
+
+#[test]
+fn due_and_cancel_preserve_executor_owner_without_exposing_a_root_reply() {
+    use core::num::NonZeroU64;
+
+    let mut queue = Queue::<ExecutorJob>::new();
+    let root = typed_waiter(WaitOwner::RootReply(NonZeroU64::new(300).unwrap()), 1);
+    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 2);
+    let root_sequence = queue.insert(root).unwrap();
+    let executor_sequence = queue.insert(executor).unwrap();
+    assert_ne!(root_sequence, executor_sequence);
+    assert_eq!(queue.waiting_by_sequence(0), None);
+    assert_eq!(
+        queue.waiting_by_sequence(executor_sequence).unwrap().owner,
+        WaitOwner::Executor(ExecutorJob(41))
+    );
+
+    let root_due = queue.begin_due(now(110)).unwrap();
+    assert!(matches!(root_due.waiter().owner, WaitOwner::RootReply(cap) if cap.get() == 300));
+    assert_eq!(
+        queue.finish_due_exact(root_due, true),
+        Some(root_due.waiter())
+    );
+
+    let executor_due = queue.begin_due(now(110)).unwrap();
+    let held = executor_due.waiter();
+    assert_eq!(held.sequence, executor_sequence);
+    assert_eq!(held.owner, WaitOwner::Executor(ExecutorJob(41)));
+    assert_eq!(queue.waiting_by_sequence(executor_sequence), None);
+    assert_eq!(queue.finish_due_exact(executor_due, false), None);
+    assert!(queue.has_thread_exact(held));
+    assert!(queue.begin_due(now(110)).is_none());
+
+    let cancel = queue.begin_cancel_exact(held).unwrap();
+    assert_eq!(cancel.waiter().owner, WaitOwner::Executor(ExecutorJob(41)));
+    assert_eq!(queue.finish_cancel_exact(cancel, false), None);
+    assert_eq!(queue.finish_due_exact(executor_due, true), None);
+    assert_eq!(queue.begin_cancel_exact(held), None);
+    assert!(queue.has_thread_exact(held));
+    assert_eq!(queue.finish_cancel_exact(cancel, true), Some(held));
+
+    // The slot and thread identity may be reused, but neither old entered claim
+    // can retire the new generation of the executor job.
+    let replacement = typed_waiter(WaitOwner::Executor(ExecutorJob(42)), 3);
+    let replacement_sequence = queue.insert(replacement).unwrap();
+    assert_ne!(replacement_sequence, executor_sequence);
+    assert_eq!(queue.waiting_by_sequence(executor_sequence), None);
+    assert_eq!(
+        queue
+            .waiting_by_sequence(replacement_sequence)
+            .unwrap()
+            .owner,
+        WaitOwner::Executor(ExecutorJob(42))
+    );
+    assert_eq!(queue.finish_due_exact(executor_due, true), None);
+    assert_eq!(queue.finish_cancel_exact(cancel, true), None);
+    assert!(queue.has_thread_exact(Waiter {
+        sequence: replacement_sequence,
+        ..replacement
+    }));
+}
+
+#[test]
+fn executor_cancel_rejects_a_stale_ticket_activation_or_job() {
+    let mut queue = Queue::<ExecutorJob>::new();
+    let original = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 2);
+    let sequence = queue.insert(original).unwrap();
+    let exact = Waiter {
+        sequence,
+        ..original
+    };
+
+    assert_eq!(
+        queue.begin_cancel_exact(Waiter {
+            sequence: sequence + 1,
+            ..exact
+        }),
+        None
+    );
+    let mut wrong_process = exact;
+    wrong_process.activation.process.generation = nt_types::ProcessGeneration::Hosted(2);
+    assert_eq!(queue.begin_cancel_exact(wrong_process), None);
+    let mut wrong_thread = exact;
+    wrong_thread.activation.thread_generation += 1;
+    assert_eq!(queue.begin_cancel_exact(wrong_thread), None);
+    assert_eq!(
+        queue.begin_cancel_exact(Waiter {
+            owner: WaitOwner::Executor(ExecutorJob(42)),
+            ..exact
+        }),
+        None
+    );
+    assert!(queue.has_thread_exact(exact));
+    let cancel = queue.begin_cancel_exact(exact).unwrap();
+    assert_eq!(queue.finish_cancel_exact(cancel, false), None);
+    assert!(queue.has_thread_exact(exact));
 }

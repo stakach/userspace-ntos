@@ -12,7 +12,7 @@ fn waiter(deadline: Deadline, thread_id: u64) -> Waiter {
     Waiter {
         deadline,
         sequence: 0,
-        reply_cap: thread_id + 100,
+        owner: WaitOwner::RootReply(NonZeroU64::new(thread_id + 100).unwrap()),
         thread_id,
         badge: thread_id + 200,
         activation: WaitActivation {

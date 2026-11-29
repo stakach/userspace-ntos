@@ -17814,9 +17814,13 @@ fn trace_subsystem_delay_observation(
     let Some(age) = now_100ns.checked_sub(observation.parked_at_100ns) else { return; };
     if age < 10_000_000 || SAMPLES.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
     print_str(b"[csrss-wait] kind=delay pi/pid/pgen/tid/tgen/badge/seq/reply/cause/effect/age-ms=");
+    let reply_cap = match waiter.owner {
+        nt_delay_execution::WaitOwner::RootReply(cap) => cap.get(),
+        nt_delay_execution::WaitOwner::Executor(never) => match never {},
+    };
     for (index, value) in [observation.process_index as u64, observation.process_id,
         observation.process_generation, waiter.thread_id, observation.thread_generation,
-        waiter.badge, waiter.sequence, waiter.reply_cap, cause, u64::from(reply_effect),
+        waiter.badge, waiter.sequence, reply_cap, cause, u64::from(reply_effect),
         age / 10_000].into_iter().enumerate() {
         if index != 0 { print_str(b"/"); }
         print_u64(value);
@@ -17858,10 +17862,13 @@ unsafe fn delay_park(
     let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
         return false;
     };
+    let Some(reply_cap) = core::num::NonZeroU64::new(reply_cap) else {
+        return false;
+    };
     let waiter = nt_delay_execution::Waiter {
         deadline,
         sequence: 0,
-        reply_cap,
+        owner: nt_delay_execution::WaitOwner::RootReply(reply_cap),
         thread_id,
         badge,
         activation,
@@ -17899,15 +17906,19 @@ unsafe fn delay_wake_due(
     let mut woken = 0;
     while let Some(due) = queue.begin_due(now) {
         let waiter = due.waiter();
+        let reply_cap = match waiter.owner {
+            nt_delay_execution::WaitOwner::RootReply(cap) => cap.get(),
+            nt_delay_execution::WaitOwner::Executor(never) => match never {},
+        };
         let other_started = disk_census_ticks();
         DELAY_WAKE_LAST_BADGE.store(waiter.badge, Ordering::Relaxed);
         let reply_started = disk_census_ticks();
-        let replied = reply_parked_syscall(waiter.reply_cap, 0);
+        let replied = reply_parked_syscall(reply_cap, 0);
         trace_subsystem_delay_observation(waiter, now.monotonic_100ns, 1, replied);
         let reply_done = disk_census_ticks();
         DELAY_WAKE_REPLY_TICKS.fetch_add(reply_done.wrapping_sub(reply_started), Ordering::Relaxed);
         if queue.finish_due_exact(due, replied).is_some() {
-            release_reply_pool_cap(waiter.reply_cap);
+            release_reply_pool_cap(reply_cap);
             thread_wait_state_clear_badge_ready(handler, waiter.badge);
             DELAY_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
             woken += 1;
@@ -18451,7 +18462,10 @@ unsafe fn delay_cancel_thread(
     else { return false; };
     while let Some(waiter) = queue.oldest_thread_exact(thread_id, activation) {
         let Some(cancel) = queue.begin_cancel_exact(waiter) else { return false; };
-        let cap = waiter.reply_cap;
+        let cap = match waiter.owner {
+            nt_delay_execution::WaitOwner::RootReply(cap) => cap.get(),
+            nt_delay_execution::WaitOwner::Executor(never) => match never {},
+        };
         let cancelled = cancel_parked_reply_transport(cap);
         trace_subsystem_delay_observation(waiter, monotonic_time_100ns(), 2, cancelled);
         if queue.finish_cancel_exact(cancel, cancelled).is_some() {
@@ -34710,13 +34724,15 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                 monotonic_100ns: 1500,
             };
         // Park/wake: a waiter is NOT due before its deadline; positive completion retires it.
-        let mut q = Queue::new();
+        let mut q: Queue = Queue::new();
         let w = Waiter {
             deadline: Deadline::Relative {
                 monotonic_100ns: 1500,
             },
             sequence: 0,
-            reply_cap: 1,
+            owner: nt_delay_execution::WaitOwner::RootReply(
+                core::num::NonZeroU64::new(1).unwrap(),
+            ),
             thread_id: 7,
             badge: 3,
             activation: nt_delay_execution::WaitActivation {
@@ -34752,7 +34768,9 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                 monotonic_100ns: deadline_100ns,
             },
             sequence: 0,
-            reply_cap: 1,
+            owner: nt_delay_execution::WaitOwner::RootReply(
+                core::num::NonZeroU64::new(1).unwrap(),
+            ),
             thread_id,
             badge,
             activation: nt_delay_execution::WaitActivation {
@@ -34766,7 +34784,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         // Multiplex property: waiters from DIFFERENT badges park concurrently, so while one badge
         // is parked the loop can still progress another. Wakes happen in deadline order regardless
         // of badge (the earlier-deadline badge-5 waiter wakes before the badge-3 one).
-        let mut q = Queue::new();
+        let mut q: Queue = Queue::new();
         let ins1 = q.insert(mk(2000, 1, 3)).is_ok();
         let ins2 = q.insert(mk(1000, 2, 5)).is_ok();
         let cross = q.has_badge_other_than(3) && q.has_badge_other_than(5);
