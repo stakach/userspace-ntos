@@ -25,6 +25,7 @@ pub(crate) enum SubmitResult {
 }
 
 enum Phase {
+    Capture,
     WaitNative,
     Acquire,
     ReadyReply,
@@ -39,8 +40,12 @@ struct Work {
     caller: NativeHandleCaller,
     reference: Option<NativeThreadProcessReference>,
     source: PhysicalSource,
-    packet: win32k_subsystem::ProviderPoolPacketLease,
-    closure: MountedImageClosure,
+    packet: u64,
+    length: u64,
+    generation: u64,
+    captured: Option<win32k_subsystem::ProviderPoolPacketLease>,
+    closure: Option<MountedImageClosure>,
+    entered_effect: bool,
     phase: Phase,
     status: i32,
     module: u64,
@@ -54,23 +59,13 @@ static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 pub(crate) unsafe fn submit_routed_gdi_image(
     route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64,
     caller: NativeHandleCaller, source: PhysicalSource, packet: u64, length: u64,
+    generation: u64,
 ) -> SubmitResult {
-    use nt_pe_loader::system_image_request::{self, Request};
+    use nt_pe_loader::system_image_request;
     let _durable = allocator::enter_durable();
-    if length != system_image_request::PACKET_BYTES as u64 {
+    if length != system_image_request::PACKET_BYTES as u64 || generation == 0 {
         return SubmitResult::Ready((INVALID as i32, 0));
     }
-    let Ok((lease, bytes)) = win32k_subsystem::capture_provider_pool_packet(packet, length as usize)
-    else { return SubmitResult::Ready((INVALID as i32, 0)); };
-    let root = match system_image_request::decode(&bytes) {
-        Some(Request::Load(root)) => root,
-        Some(Request::Unload(_)) => return SubmitResult::Ready(
-            win32k_glue::image_loader::service_request(packet, length, source),
-        ),
-        None => return SubmitResult::Ready((INVALID as i32, 0)),
-    };
-    let Ok(closure) = MountedImageClosure::new(&root)
-    else { return SubmitResult::Ready((INVALID as i32, 0)); };
     let Ok(token) = runtime::next_service_wait_token()
     else { return SubmitResult::Ready((RESOURCES as i32, 0)); };
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -78,8 +73,9 @@ pub(crate) unsafe fn submit_routed_gdi_image(
         return SubmitResult::Ready((RESOURCES as i32, 0));
     }
     rows.push(Work {
-        route, dispatch, reply, token, caller, reference: None, source, packet: lease,
-        closure, phase: Phase::WaitNative, status: 0, module: 0, indeterminate: false,
+        route, dispatch, reply, token, caller, reference: None, source,
+        packet, length, generation, captured: None, closure: None, entered_effect: false,
+        phase: Phase::Capture, status: 0, module: 0, indeterminate: false,
     });
     if runtime::park_retained_service(route, token).is_err() {
         rows.pop().expect("unparked GDI image owner");
@@ -121,7 +117,9 @@ impl Work {
         }
         // The native mapping and load reference have no teardown operation yet. Keep their
         // exact provider/image owner after the Call is cancelled, without arming a retry timer.
-        if self.closure.mapped_effect() || self.module != 0 {
+        if self.closure.as_ref().is_some_and(MountedImageClosure::mapped_effect)
+            || self.module != 0 || self.entered_effect
+        {
             self.indeterminate = true;
             return Step::Wait;
         }
@@ -135,13 +133,15 @@ impl Work {
         );
         if cancelled {
             match self.phase {
-                Phase::WaitNative => {
+                Phase::Capture | Phase::WaitNative => {
                     self.status = CANCELLED as i32;
                     self.phase = Phase::ReadyReply;
                     return Step::Progress;
                 }
-                Phase::Acquire if !self.closure.reading() => {
-                    self.closure.abandon_pending_map(self.source.pml4);
+                Phase::Acquire if !self.closure.as_ref().is_some_and(MountedImageClosure::reading) => {
+                    if let Some(closure) = self.closure.as_mut() {
+                        closure.abandon_pending_map(self.source.pml4);
+                    }
                     self.status = CANCELLED as i32;
                     self.phase = Phase::ReadyReply;
                     return Step::Progress;
@@ -150,11 +150,12 @@ impl Work {
                     return self.finish_cancelled(handler);
                 }
                 // The mounted File owner must drain its exact I/O first.
-                Phase::Acquire => self.closure.request_cancel(),
+                Phase::Acquire => self.closure.as_mut()
+                    .expect("Acquire owns its mounted image closure").request_cancel(),
             }
         }
         if self.reference.is_none()
-            && matches!(self.phase, Phase::WaitNative | Phase::Acquire)
+            && matches!(self.phase, Phase::Capture | Phase::WaitNative | Phase::Acquire)
         {
             match handler.pm.reference_native_requestor(self.caller) {
                 Ok(reference) => self.reference = Some(reference),
@@ -165,24 +166,82 @@ impl Work {
                 }
             }
         }
-        let packet_live = if cancelled { true } else {
-            match win32k_subsystem::try_provider_pool_packet_lease_live(self.packet) {
-                Ok(live) => live,
+        // The saved physical source and packet generation are authority for the first copy.
+        // After Reply entry, only the exact saved route/dispatch/Reply/token may retire it;
+        // revalidating a live packet then could strand a committed acknowledgement.
+        if !cancelled && matches!(self.phase, Phase::Capture | Phase::WaitNative | Phase::Acquire)
+            && (runtime::physical_source(self.route).ok() != Some(self.source)
+            || !matches!(self.source.domain, PhysicalDomain::Provider { domain, .. }
+                if crate::win32k_provider_domain_is_current(domain)))
+        {
+            self.indeterminate = true;
+            return Step::Wait;
+        }
+        if !cancelled && matches!(self.phase, Phase::WaitNative | Phase::Acquire) {
+            let lease = self.captured.expect("mapped GDI image work owns its exact packet lease");
+            match win32k_subsystem::try_provider_pool_packet_lease_live(lease) {
+                Ok(true) => {},
+                Ok(false) | Err(win32k_subsystem::RootPoolError::InvalidIdentity) => {
+                    self.indeterminate = true;
+                    return Step::Wait;
+                }
                 Err(win32k_subsystem::RootPoolError::BusyNoEffect) => return Step::Wait,
                 Err(_) => {
                     self.indeterminate = true;
                     return Step::Wait;
                 }
             }
-        };
-        if !cancelled && (!packet_live
-            || runtime::physical_source(self.route).ok() != Some(self.source)
-            || !matches!(self.source.domain, PhysicalDomain::Provider { domain, .. }
-                if crate::win32k_provider_domain_is_current(domain))) {
-            self.indeterminate = true;
-            return Step::Wait;
         }
         match &mut self.phase {
+            Phase::Capture => {
+                use nt_pe_loader::system_image_request::{self, Request};
+                match win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                    self.packet, self.length as usize, self.generation,
+                ) {
+                    Ok((lease, bytes)) => {
+                        let Some(request) = system_image_request::decode(&bytes) else {
+                            self.status = INVALID as i32;
+                            self.phase = Phase::ReadyReply;
+                            return Step::Progress;
+                        };
+                        self.captured = Some(lease);
+                        match request {
+                            Request::Load(root) => {
+                                let Ok(closure) = MountedImageClosure::new(&root) else {
+                                    self.status = INVALID as i32;
+                                    self.phase = Phase::ReadyReply;
+                                    return Step::Progress;
+                                };
+                                self.closure = Some(closure);
+                                self.phase = Phase::WaitNative;
+                            }
+                            Request::Unload(handle) => {
+                                // The load-reference mutation has no rollback operation. A
+                                // cancellation after entry retains this exact work for audit.
+                                self.entered_effect = true;
+                                self.status = win32k_glue::image_loader::unload(handle);
+                                self.phase = Phase::ReadyReply;
+                            }
+                        }
+                        Step::Progress
+                    }
+                    Err(win32k_subsystem::RootPoolError::BusyNoEffect) => Step::Wait,
+                    Err(win32k_subsystem::RootPoolError::InvalidIdentity) => {
+                        self.status = INVALID as i32;
+                        self.phase = Phase::ReadyReply;
+                        Step::Progress
+                    }
+                    Err(win32k_subsystem::RootPoolError::InsufficientResources) => {
+                        self.status = RESOURCES as i32;
+                        self.phase = Phase::ReadyReply;
+                        Step::Progress
+                    }
+                    Err(win32k_subsystem::RootPoolError::Indeterminate) => {
+                        self.indeterminate = true;
+                        Step::Wait
+                    }
+                }
+            }
             Phase::WaitNative => {
                 if cancelled {
                     self.status = CANCELLED as i32;
@@ -199,7 +258,8 @@ impl Work {
                     Step::Wait
                 }
             }
-            Phase::Acquire => match self.closure.advance(self.source.pml4) {
+            Phase::Acquire => match self.closure.as_mut()
+                .expect("Acquire owns its mounted image closure").advance(self.source.pml4) {
                 ClosureStep::Progress => Step::Progress,
                 ClosureStep::Wait => Step::Wait,
                 ClosureStep::Indeterminate => {
@@ -213,7 +273,9 @@ impl Work {
                 }
                 ClosureStep::Mapped => {
                     let Ok((status, module)) = win32k_glue::image_loader::load_catalog_and_publish(
-                        self.closure.root(), self.source.pml4, self.closure.catalog(),
+                        self.closure.as_ref().expect("mapped GDI closure").root(),
+                        self.source.pml4,
+                        self.closure.as_ref().expect("mapped GDI closure").catalog(),
                     ) else { return Step::Wait; };
                     self.status = status;
                     self.module = module;

@@ -6920,7 +6920,7 @@ pub(crate) unsafe fn service_win32k_gdi_image_request(
         print_str(b" length="); print_u64(length); print_str(b"\n");
         SubmitResult::Ready((status as i32, 0))
     };
-    if spare != [0; 2] {
+    if spare[0] == 0 || spare[1] != 0 {
         return rejected(b"spare", nt_process::STATUS_INVALID_PARAMETER);
     }
     let (route, dispatch, caller) = match authenticate_win32k_service_request(
@@ -6964,7 +6964,7 @@ pub(crate) unsafe fn service_win32k_gdi_image_request(
         ),
         Some(nt_fs::InstalledImageReader::MountedVolume) => {
             crate::gdi_routed_image_work::submit_routed_gdi_image(
-                route, dispatch, reply_cap, caller, source, packet, length,
+                route, dispatch, reply_cap, caller, source, packet, length, spare[0],
             )
         }
         None => rejected(b"mount-route", nt_fs::STATUS_DEVICE_NOT_READY),

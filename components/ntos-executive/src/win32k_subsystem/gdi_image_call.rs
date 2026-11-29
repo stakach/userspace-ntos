@@ -138,7 +138,7 @@ unsafe fn set_information_inner(class: u64, buffer: u64, length: u64,
         (W32_GDI_LOAD_LABEL << 12) | 4,
         packet.address(),
         bytes.len() as u64,
-        0,
+        packet.native_identity().allocation_generation,
         0,
     );
     if words != 2

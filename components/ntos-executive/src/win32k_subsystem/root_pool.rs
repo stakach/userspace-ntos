@@ -77,13 +77,11 @@ unsafe fn validate_packet_locked(lease: ProviderPoolPacketLease) -> Result<(), R
     Ok(())
 }
 
-/// Capture a component-owned query packet and pin its exact generation in one physical-lock
-/// scope. Busy has no pool effect; the caller must retain its original Call and Reply for retry.
-pub(crate) unsafe fn try_capture_and_pin_root_provider_pool_packet(
+unsafe fn capture_packet_preflight(
     pointer: u64,
     length: usize,
     generation: u64,
-) -> Result<(ProviderPoolPacketLease, Vec<u8>, SharedPoolPin), RootPoolError> {
+) -> Result<nt_provider_wait::ProviderDomainIdentity, RootPoolError> {
     let provider = crate::current_win32k_provider_domain().ok_or(RootPoolError::InvalidIdentity)?;
     if generation == 0 || !provider_pool_contains(pointer) || length == 0
         || length as u64 >= WIN32K_POOL_FRAMES * 0x1000
@@ -95,6 +93,34 @@ pub(crate) unsafe fn try_capture_and_pin_root_provider_pool_packet(
     {
         return Err(RootPoolError::InvalidIdentity);
     }
+    Ok(provider)
+}
+
+/// The physical pool lock is held. A generation from the authenticated provider Call names
+/// the exact pinned packet; a later allocation at the same address cannot replace it.
+unsafe fn capture_packet_identity_locked(
+    memory: &ProviderPoolMemory,
+    pointer: u64,
+    length: usize,
+    generation: u64,
+) -> Result<(shared_pool::AllocationIdentity, u64), RootPoolError> {
+    let offset = pointer - WIN32K_POOL_VADDR;
+    let allocation = shared_pool::allocation_identity(memory, offset).map_err(pool_error)?;
+    let capacity = shared_pool::allocation_capacity(memory, offset).map_err(pool_error)?;
+    if allocation.allocation_generation != generation || capacity < length as u64 {
+        return Err(RootPoolError::InvalidIdentity);
+    }
+    Ok((allocation, capacity))
+}
+
+/// Capture a component-owned query packet and pin its exact generation in one physical-lock
+/// scope. Busy has no pool effect; the caller must retain its original Call and Reply for retry.
+pub(crate) unsafe fn try_capture_and_pin_root_provider_pool_packet(
+    pointer: u64,
+    length: usize,
+    generation: u64,
+) -> Result<(ProviderPoolPacketLease, Vec<u8>, SharedPoolPin), RootPoolError> {
+    let provider = capture_packet_preflight(pointer, length, generation)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|_| RootPoolError::InsufficientResources)?;
     bytes.resize(length, 0);
@@ -103,12 +129,7 @@ pub(crate) unsafe fn try_capture_and_pin_root_provider_pool_packet(
         return Err(RootPoolError::InvalidIdentity);
     }
     let mut memory = ProviderPoolMemory;
-    let offset = pointer - WIN32K_POOL_VADDR;
-    let allocation = shared_pool::allocation_identity(&memory, offset).map_err(pool_error)?;
-    let capacity = shared_pool::allocation_capacity(&memory, offset).map_err(pool_error)?;
-    if allocation.allocation_generation != generation || capacity < length as u64 {
-        return Err(RootPoolError::InvalidIdentity);
-    }
+    let (allocation, capacity) = capture_packet_identity_locked(&memory, pointer, length, generation)?;
     let native = match shared_pool::pin_exclusive(&mut memory, allocation) {
         Ok(pin) => pin,
         Err(shared_pool::PoolError::Corrupt) => {
@@ -124,6 +145,28 @@ pub(crate) unsafe fn try_capture_and_pin_root_provider_pool_packet(
     };
     let pin = SharedPoolPin { provider, allocation, native };
     Ok((lease, bytes, pin))
+}
+
+/// Copy the provider's already pinned packet in one root lock scope. The provider retains its
+/// pin until the exact service Reply; root must not acquire a second pin. Busy reads no packet
+/// bytes and leaves the original Call/Reply and generation in its retained Work.
+pub(crate) unsafe fn try_capture_root_provider_pool_packet_by_generation(
+    pointer: u64,
+    length: usize,
+    generation: u64,
+) -> Result<(ProviderPoolPacketLease, Vec<u8>), RootPoolError> {
+    let provider = capture_packet_preflight(pointer, length, generation)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| RootPoolError::InsufficientResources)?;
+    bytes.resize(length, 0);
+    let _pool = try_provider_pool_lock().ok_or(RootPoolError::BusyNoEffect)?;
+    if registered_provider_wait_domain() != Some(provider) {
+        return Err(RootPoolError::InvalidIdentity);
+    }
+    let memory = ProviderPoolMemory;
+    let (allocation, capacity) = capture_packet_identity_locked(&memory, pointer, length, generation)?;
+    core::ptr::copy_nonoverlapping(pointer as *const u8, bytes.as_mut_ptr(), length);
+    Ok((ProviderPoolPacketLease { pointer, length, provider, allocation, capacity }, bytes))
 }
 
 pub(crate) unsafe fn try_capture_root_provider_pool_packet(
