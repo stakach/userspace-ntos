@@ -941,6 +941,80 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual([events[0]["data"]["down"]
                           for events, _pause in self.performed[-1]], [True, False])
 
+    def test_verified_click_waits_out_recorded_arrow_to_busy_transition(self):
+        # Exact desktop-pointer receipts from KVM 46207536394. The second
+        # sample is a wider busy cursor, so its top-left pixel is not the
+        # arrow hotspot and cannot calibrate motion or authorize a click.
+        target = (925, 100)
+        proofs = iter((CursorProof((941, 89), "aim-1.ppm", "arrow-sha", (11, 21)),
+                       CursorProof((919, 86), "aim-2.ppm", "busy-sha", (21, 14)),
+                       CursorProof(target, "aim-3.ppm", "arrow-again-sha", (11, 21))))
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock,
+                                   cursor_probe=lambda _before, _after, _target: next(proofs))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0)
+        self.assertEqual(len(runner.cursor_receipts), 3)
+        self.assertTrue(runner.finished)
+        self.assertTrue(all(not any(event["type"] == "btn"
+                                    for events, _pause in batches for event in events)
+                            for batches in self.performed[:-1]))
+        self.assertEqual([events[0]["data"]["down"]
+                          for events, _pause in self.performed[-1]], [True, False])
+
+    def test_verified_click_does_not_treat_initial_busy_spinner_as_pointer_tip(self):
+        target = (925, 100)
+        proofs = iter((CursorProof(target, "busy-first.ppm", "busy-sha", (21, 14)),
+                       CursorProof(target, "busy-again.ppm", "busy-sha-2", (21, 14)),
+                       CursorProof(target, "arrow.ppm", "arrow-sha", (11, 21))))
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock,
+                                   cursor_probe=lambda _before, _after, _target: next(proofs))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0)
+        self.assertEqual(len(runner.cursor_receipts), 3)
+        self.assertTrue(all(not any(event["type"] == "btn"
+                                    for events, _pause in batches for event in events)
+                            for batches in self.performed[:-1]))
+        self.assertEqual([events[0]["data"]["down"]
+                          for events, _pause in self.performed[-1]], [True, False])
+
+    def test_verified_click_adopts_stable_ibeam_after_arrow_enters_edit(self):
+        target = (100, 690)
+        proofs = iter((CursorProof((95, 678), "arrow.ppm", "arrow-sha", (11, 21)),
+                       CursorProof(target, "ibeam-first.ppm", "ibeam-sha", (7, 19)),
+                       CursorProof(target, "ibeam-stable.ppm", "ibeam-sha-2", (7, 19))))
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock,
+                                   cursor_probe=lambda _before, _after, _target: next(proofs))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0)
+        self.assertEqual(len(runner.cursor_receipts), 3)
+        self.assertEqual(runner.cursor_receipts[1].get("shape_changed"), True)
+        self.assertTrue(all(not any(event["type"] == "btn"
+                                    for events, _pause in batches for event in events)
+                            for batches in self.performed[:-1]))
+        self.assertEqual([events[0]["data"]["down"]
+                          for events, _pause in self.performed[-1]], [True, False])
+
     def test_verified_click_rejects_material_opposite_motion_without_press(self):
         target = (925, 100)
         positions = iter(((957, 78), (961, 74)))

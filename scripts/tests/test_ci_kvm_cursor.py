@@ -20,6 +20,7 @@ from ci_kvm_cursor import measure_cursor_hotspot, cursor_is_at_target, prove_cur
 FIXTURES = Path(__file__).with_name("fixtures") / "cursor_45184256752"
 OUTSIDE_RADIUS = Path(__file__).with_name("fixtures") / "cursor_45233851099"
 ACCELERATED_OVERSHOOT = Path(__file__).with_name("fixtures") / "cursor_46031955425"
+CHANGING_ARTWORK = Path(__file__).with_name("fixtures") / "cursor_46207536394"
 ICON_SELECTION = Path(__file__).with_name("fixtures") / "icon_selection_45196431411"
 TARGET = (37, 470)
 ORIGIN = (32, 430)
@@ -68,6 +69,21 @@ class CursorProofTests(unittest.TestCase):
                                       ACCELERATED_OVERSHOOT / "aim2.ppm", (75, 100))
         self.assertEqual(proof.position, (151, 46))
         self.assertFalse(cursor_is_at_target(proof.position, (75, 100)))
+
+    def test_recorded_arrow_to_busy_transition_does_not_share_a_hotspot(self):
+        # KVM 46207536394: the requested correction was (-12,+9), but the
+        # cursor became a busy spinner. Top-left changed from (941,89) to
+        # (919,86); treating those as one hotspot falsely reported reverse y
+        # motion and aborted before the desktop click.
+        arrow = prove_cursor_position(CHANGING_ARTWORK / "baseline.ppm",
+                                      CHANGING_ARTWORK / "arrow.ppm", (45, 45))
+        busy = prove_cursor_position(CHANGING_ARTWORK / "baseline.ppm",
+                                     CHANGING_ARTWORK / "busy.ppm", (45, 45))
+        self.assertEqual(arrow.position, (61, 34))
+        self.assertEqual(busy.position, (39, 31))
+        self.assertEqual(arrow.footprint, (11, 21))
+        self.assertEqual(busy.footprint, (21, 14))
+        self.assertNotEqual(arrow.footprint, busy.footprint)
 
 
 if __name__ == "__main__":

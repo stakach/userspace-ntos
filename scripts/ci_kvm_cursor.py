@@ -1,8 +1,9 @@
 """Measure the guest cursor from two QMP framebuffer captures before clicking.
 
 The comparison is restricted to a bounded region around the target. The first frame has the
-cursor elsewhere; only pointer motion is allowed before the second frame. This
-keeps the measurement independent of the guest's cursor artwork and theme.
+cursor elsewhere; only pointer motion is allowed before the second frame. The
+measured footprint lets the interaction gate reject a changed cursor shape
+before treating its top-left pixel as the same hotspot.
 """
 
 from dataclasses import dataclass
@@ -26,10 +27,11 @@ class CursorProof:
     position: tuple | None
     image_name: str
     image_sha256: str
+    footprint: tuple | None = None
 
 
-def measure_cursor_hotspot(before, after, origin=(0, 0), search=None):
-    """Return the top-left cursor hotspot from changed pixels, or None.
+def _measure_cursor_geometry(before, after, origin=(0, 0), search=None):
+    """Return the changed cursor's top-left and dimensions, or two None values.
 
     ``origin`` maps a cropped recorded frame back to full-screen coordinates.
     Runtime captures use the full screen and a bounded ``search`` rectangle.
@@ -49,14 +51,25 @@ def measure_cursor_hotspot(before, after, origin=(0, 0), search=None):
                    for channel in range(3)) > DIFFERENCE_THRESHOLD:
                 changed.append((x, y))
     if len(changed) < 20:
-        return None
+        return None, None
     min_x = min(x for x, _ in changed)
     min_y = min(y for _, y in changed)
     max_x = max(x for x, _ in changed)
     max_y = max(y for _, y in changed)
     if max_x - min_x > 32 or max_y - min_y > 40:
-        return None
-    return min_x + origin[0], min_y + origin[1]
+        return None, None
+    return ((min_x + origin[0], min_y + origin[1]),
+            (max_x - min_x + 1, max_y - min_y + 1))
+
+
+def measure_cursor_hotspot(before, after, origin=(0, 0), search=None):
+    """Return the top-left changed cursor pixel, or None.
+
+    ``origin`` maps a cropped recorded frame back to full-screen coordinates.
+    Runtime captures use the full screen and a bounded ``search`` rectangle.
+    """
+    position, _footprint = _measure_cursor_geometry(before, after, origin, search)
+    return position
 
 
 def cursor_is_at_target(position, target):
@@ -74,7 +87,7 @@ def prove_cursor_position(before, after, target):
     top = max(0, target[1] - SEARCH_RADIUS)
     right = min(width, target[0] + SEARCH_RADIUS + 1)
     bottom = min(height, target[1] + SEARCH_RADIUS + 1)
-    position = measure_cursor_hotspot(before, after,
-                                      search=(left, top, right, bottom))
+    position, footprint = _measure_cursor_geometry(
+        before, after, search=(left, top, right, bottom))
     return CursorProof(position, after.name,
-                       hashlib.sha256(after.read_bytes()).hexdigest())
+                       hashlib.sha256(after.read_bytes()).hexdigest(), footprint)

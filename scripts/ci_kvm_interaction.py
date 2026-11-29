@@ -39,6 +39,7 @@ MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before rem
 # Frame differencing can move a measured hotspot by one pixel while the cursor
 # is stationary (KVM run 46141984183). Never treat that as calibration or reversal.
 CURSOR_JITTER_PIXELS = 1
+CURSOR_SHAPE_SETTLE = 0.8  # let a transient busy cursor return before measuring again
 POLL_SCHEDULING_SLACK = 1.0  # the bounded boot loop polls at most once per second
 CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
                "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
@@ -490,6 +491,9 @@ class InteractionRunner:
         self.perform(pointer_batches(target, self.script.screen))
         previous_position = None
         previous_correction = None
+        reference_footprint = None
+        pending_footprint = None
+        pending_position = None
         for attempt in range(1, MAX_CURSOR_AIMS + 1):
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
@@ -497,10 +501,60 @@ class InteractionRunner:
             receipt = {"event": "cursor-aim", "step": self.index + 1,
                        "attempt": attempt, "target": list(target),
                        "position": list(proof.position) if proof.position else None,
+                       "footprint": list(proof.footprint) if proof.footprint else None,
                        "baseline_file": baseline,
                        "file": proof.image_name, "image_sha256": proof.image_sha256}
+            # The observed busy spinner is wider than it is tall. Its top-left
+            # pixel is not a pointer tip, even if it happens to equal the target.
+            non_pointing_shape = (proof.footprint is not None
+                                  and proof.footprint[0] >= proof.footprint[1])
+            if not non_pointing_shape and reference_footprint is None:
+                reference_footprint = proof.footprint
+            shape_changed = (reference_footprint is not None
+                             and proof.footprint != reference_footprint)
+            shape_adopted = False
+            if shape_changed and not non_pointing_shape:
+                # A pointing cursor can change to another pointing shape over
+                # an edit control. Its new top-left is usable only after an
+                # unmoved second capture confirms the same footprint and place.
+                shape_adopted = (pending_footprint == proof.footprint
+                                 and pending_position is not None
+                                 and proof.position is not None
+                                 and all(abs(new - old) <= CURSOR_JITTER_PIXELS
+                                         for old, new in zip(pending_position, proof.position)))
+                if shape_adopted:
+                    reference_footprint = proof.footprint
+                    pending_footprint = None
+                    pending_position = None
+                    previous_position = None
+                    previous_correction = None
+                else:
+                    pending_footprint = proof.footprint
+                    pending_position = proof.position
+            elif non_pointing_shape:
+                pending_footprint = None
+                pending_position = None
+            else:
+                pending_footprint = None
+                pending_position = None
+            if non_pointing_shape:
+                receipt["non_pointing_shape"] = True
+            if shape_changed:
+                receipt["shape_changed"] = True
+            if shape_adopted:
+                receipt["shape_adopted"] = True
             self.cursor_receipts.append(receipt)
             self._record(receipt)
+            if non_pointing_shape or (shape_changed and not shape_adopted):
+                # The top-left changed pixel is not the same hotspot when the
+                # guest changes cursor artwork. Wait without moving or clicking;
+                # the bounded aim budget still limits a persistently busy guest.
+                previous_position = None
+                previous_correction = None
+                if attempt == MAX_CURSOR_AIMS:
+                    raise RuntimeError("guest cursor artwork did not prove a pointer tip")
+                self.perform([([], CURSOR_SHAPE_SETTLE)])
+                continue
             if cursor_is_at_target(proof.position, target):
                 self.perform(held_click_batches())
                 return
