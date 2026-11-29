@@ -326,6 +326,8 @@ pub(super) unsafe fn maintain(
             && !root_add_device_exclusive_pending()
             && !root_queued_callback_exclusive_pending()
             && !crate::driver_launch::unsettled_queued_callback()
+            && !crate::driver_launch::generic_file_pump_unsettled_after(0)
+            && !crate::driver_launch::hook_source_unsettled()
         {
             let ran_start_child = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
