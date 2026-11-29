@@ -198,15 +198,23 @@ pub(super) unsafe fn dispatch_exact_child_work(
     }
 }
 
+/// One authoritative predicate for both the read-only root recheck and the exact claim.
+fn claimable_start_child(row: &KeptBackend, epoch: u64) -> bool {
+    row.start_irp_id.is_some()
+        && row.refused_child_epoch != Some(epoch)
+        && matches!(&row.continuation,
+            Continuation::File(continuation) if continuation.child_work_ready())
+}
+
+/// A parent redrive may produce another child after the root's prior selector pass.
+pub(super) fn start_child_ready(epoch: u64) -> bool {
+    kept().resumable(|row| claimable_start_child(row, epoch)).next().is_some()
+}
+
 /// Claim the newest exact START parent that needs a child, without running a child or
 /// borrowing the table across the root's child pass. Older parents remain parked.
 pub(super) fn claim_newest_start_child(epoch: u64) -> Option<StartChildClaim> {
-    let id = kept().resumable(|row| {
-        row.start_irp_id.is_some()
-            && row.refused_child_epoch != Some(epoch)
-            && matches!(&row.continuation,
-                Continuation::File(continuation) if continuation.child_work_ready())
-    }).max()?;
+    let id = kept().resumable(|row| claimable_start_child(row, epoch)).max()?;
     let parent = kept().take_pump(id)?;
     Some(StartChildClaim { id, parent })
 }

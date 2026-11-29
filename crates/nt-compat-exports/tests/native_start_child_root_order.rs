@@ -436,6 +436,38 @@ fn retryable_start_parent_yields_root_even_when_redrive_returns_zero() {
         "the bounded redrive must run before yielding without admitting AddDevice");
 }
 
+/// Boot 46322943638 returned BasicDisplay's START parent, then i8042's retained parents
+/// resumed into a scheduler yield and another ready child. The latter appeared after the
+/// final selector pass, so a root break left it behind the mouse AddDevice wait.
+#[test]
+fn parent_redrive_rechecks_new_start_child_within_the_finite_root_budget() {
+    let maintenance = native_function(MAINTENANCE, "pub(super) unsafe fn maintain(");
+    let root = root_loop(&maintenance);
+    let parent = root.body.stmts.iter().find_map(|statement| {
+        let syn::Stmt::Expr(syn::Expr::If(parent), _) = statement else { return None };
+        calls_in_stmt(statement).iter().any(|call| call == "pending_start_parent_retryable")
+            .then_some(parent)
+    }).expect("retained START parent root fence");
+    let drive = parent.then_branch.stmts.iter().position(|statement| {
+        calls_in_stmt(statement).iter().any(|call| call == "drive_kept_pumps")
+    }).expect("retained parent redrive");
+    let (recheck_at, recheck) = parent.then_branch.stmts.iter().enumerate().find_map(|(at, statement)| {
+        let syn::Stmt::Expr(syn::Expr::If(recheck), _) = statement else { return None };
+        calls_in_stmt(statement).iter().any(|call| call == "pending_start_child_ready")
+            .then_some((at, recheck))
+    }).expect("recheck for a new child made ready by the parent redrive");
+    assert!(drive < recheck_at, "recheck only after the parent has resumed once");
+    let mut guard = DrainGuard::default();
+    guard.visit_expr(&recheck.cond);
+    assert!(guard.0.iter().any(|(counter, bound)|
+        counter == "start_child_steps" && *bound > 1 && *bound <= 64),
+        "a newly ready child may reenter the selector only within its finite per-turn budget");
+    let mut retry = LabelledContinues(0);
+    retry.visit_block(&recheck.then_branch);
+    assert_eq!(retry.0, 1,
+        "a new ready child must return to the root selector before AddDevice can park it");
+}
+
 #[test]
 fn selected_start_child_deposits_once_into_its_exact_retained_parent() {
     let step = native_function(
@@ -465,10 +497,15 @@ fn selected_start_child_deposits_once_into_its_exact_retained_parent() {
             && step_source.contains("deposit_start_child(claim, step)"),
         "both refusal and completed child paths must return the exact claimed START parent"
     );
-    let claim_source = function_body(BACKEND, "pub(super) fn claim_newest_start_child(");
+    let claim_source = function_body(BACKEND, "fn claimable_start_child(");
     assert!(
         claim_source.contains("row.start_irp_id.is_some()")
             && claim_source.contains("continuation.child_work_ready()"),
         "only an exact START parent with a ready child may be removed from its kept row"
     );
+    let claim = function_body(BACKEND, "pub(super) fn claim_newest_start_child(");
+    let ready = function_body(BACKEND, "pub(super) fn start_child_ready(");
+    assert!(claim.contains("claimable_start_child(row, epoch)")
+        && ready.contains("claimable_start_child(row, epoch)"),
+        "read-only recheck and one-use claim must share the same exact eligibility rule");
 }

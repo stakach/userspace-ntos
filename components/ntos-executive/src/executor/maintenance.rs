@@ -430,10 +430,14 @@ pub(super) unsafe fn maintain(
             && !hook_source_unsettled
             && crate::driver_launch::pending_start_parent_retryable()
         {
-            // A zero return can mean the exact parent remained kept after a no-effect
-            // restore refusal. Yield this root pass and retry at a later wake instead
-            // of admitting AddDevice over its retained START observation.
+            // A parent resume can expose another nested child after the prior selector
+            // pass. Recheck it within this turn's finite budget before yielding (#494).
             let _ = crate::driver_launch::drive_kept_pumps();
+            if start_child_steps < 64 && crate::driver_launch::pending_start_child_ready() {
+                continue 'queued_callback_settlement;
+            }
+            // A zero return can also leave an exact parent kept after a no-effect restore
+            // refusal. Yield this root pass rather than admitting AddDevice over it.
             break 'queued_callback_settlement;
         }
         let selected = {

@@ -240,6 +240,11 @@ pub(crate) fn pending_start_parent_retryable() -> bool {
     hosted_backend_pumps::start_child_probe(hosted_admission_epoch()).3 != 0
 }
 
+/// Whether an exact retained START has a child the root can claim in this admission epoch.
+pub(crate) fn pending_start_child_ready() -> bool {
+    hosted_backend_pumps::start_child_ready(hosted_admission_epoch())
+}
+
 /// Bounded frontier probe for STARTs whose root child has not yet run. It samples before
 /// AddDevice/callback settlement, where an early root return would hide the selector entirely.
 pub(crate) unsafe fn trace_pending_start_child_root_gate() {
