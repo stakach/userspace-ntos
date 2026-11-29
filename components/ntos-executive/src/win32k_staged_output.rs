@@ -328,6 +328,16 @@ pub(crate) unsafe fn quarantine_immediate(dispatch_id: u64, plan: StagedOutput) 
     captured
 }
 
+/// An abandoned caller cannot receive copyback. An exact completed provider may
+/// release its parked plan, but failed retention or quarantine is still uncertain.
+pub(crate) fn can_discard_abandoned(dispatch_id: u64) -> bool {
+    !parked().failed_retention() && !parked().is_quarantined(dispatch_id)
+}
+
+pub(crate) fn discard_abandoned(dispatch_id: u64) {
+    parked().discard(dispatch_id);
+}
+
 /// Copy back a completed dispatch. Uncertain writes retain the captured plan as evidence.
 pub(crate) unsafe fn copy_back_completed(
     handler: &mut ExecNtHandler,

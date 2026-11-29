@@ -215,6 +215,24 @@ impl<const N: usize> ArgSlotPool<N> {
         result: u64,
         outputs_settled: bool,
     ) -> Result<(), ArgSlotError> {
+        self.can_complete(exact, returned, result, outputs_settled)?;
+        for slot in &mut self.slots {
+            if matches!(slot, Slot::Entered { exact: stored, .. } if *stored == exact) {
+                *slot = Slot::Free;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the exact terminal without consuming a slot. This lets native output
+    /// ownership check every stage before it discards any of them.
+    pub fn can_complete(
+        &self,
+        exact: SharedPageLeaseIdentity,
+        returned: DispatchReturn,
+        result: u64,
+        outputs_settled: bool,
+    ) -> Result<(), ArgSlotError> {
         if !exact.is_valid() {
             return Err(ArgSlotError::InvalidIdentity);
         }
@@ -244,11 +262,6 @@ impl<const N: usize> ArgSlotPool<N> {
         }
         if count == 0 {
             return Err(ArgSlotError::Missing);
-        }
-        for slot in &mut self.slots {
-            if matches!(slot, Slot::Entered { exact: stored, .. } if *stored == exact) {
-                *slot = Slot::Free;
-            }
         }
         Ok(())
     }

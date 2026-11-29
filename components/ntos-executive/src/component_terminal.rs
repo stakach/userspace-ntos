@@ -642,14 +642,37 @@ unsafe fn process_output(
     if continuation.return_target.is_abandoned()
         && !matches!(continuation.destination, HostedContinuationDestination::InitialThread(_)) {
         if let NativeReturn::Hosted(dispatch) = terminal.returned {
-            if let Some(context) = dispatch.dispatch_context {
-                let client = continuation.pending.client();
-                if !win32k_bulk_mapping::complete_dispatch(
-                    context, client.pi, client.generation,
-                    dispatch.dispatch_return, dispatch.status,
-                ) {
-                    return Err(nt_process::STATUS_INVALID_HANDLE);
-                }
+            let client = continuation.pending.client();
+            let Some(context) = dispatch.dispatch_context else {
+                return Err(nt_process::STATUS_INVALID_HANDLE);
+            };
+            let exact = dispatch.arg_lease();
+            if terminal.status != dispatch.status
+                || terminal.rejected_repark.is_some()
+                || terminal.capture_refused.is_some()
+                || terminal.callback.is_some()
+                || exact.is_none_or(|identity| identity.client !=
+                win32k_glue::shared_page_client_identity(client))
+                || dispatch.dispatch_return.and_then(nt_user_callback::DispatchReturn::handler_value)
+                    != Some(dispatch.status)
+                || !win32k_staged_output::can_discard_abandoned(context.dispatch_id)
+                || win32k_arg_capture::can_complete_dispatch(
+                    context.dispatch_id, exact, dispatch.dispatch_return, dispatch.status,
+                ).is_err()
+            {
+                return Err(nt_process::STATUS_INVALID_HANDLE);
+            }
+            if !win32k_bulk_mapping::complete_dispatch(
+                context, client.pi, client.generation,
+                dispatch.dispatch_return, dispatch.status,
+            ) {
+                return Err(nt_process::STATUS_INVALID_HANDLE);
+            }
+            win32k_staged_output::discard_abandoned(context.dispatch_id);
+            if win32k_arg_capture::complete_dispatch(
+                context.dispatch_id, exact, dispatch.dispatch_return, dispatch.status, true,
+            ).is_err() {
+                return Err(nt_process::STATUS_INVALID_HANDLE);
             }
         }
         return Ok(());

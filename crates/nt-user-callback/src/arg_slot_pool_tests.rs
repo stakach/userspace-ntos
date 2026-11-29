@@ -139,3 +139,22 @@ fn missing_physical_return_can_be_distinguished_from_a_dispatch_without_slots() 
     assert!(!slots.has_dispatch(91));
     assert!(!slots.owns(lease, outer));
 }
+
+#[test]
+fn exact_terminal_preflight_keeps_entered_slot_until_output_is_disposed() {
+    let mut slots = ArgSlotPool::<1>::new();
+    let outer = owner(91, 1);
+    let lease = slots.reserve(outer).unwrap();
+    let live = entered(outer, 7);
+    slots.enter(outer, live).unwrap();
+    let returned = DispatchReturn::HandlerReturned(17);
+
+    assert!(slots.can_complete(entered(outer, 8), returned, 17, true).is_err());
+    assert!(slots.can_complete(live, DispatchReturn::Refused(17), 17, true).is_err());
+    assert!(slots.can_complete(live, returned, 17, false).is_err());
+    assert!(slots.can_complete(live, returned, 17, true).is_ok());
+    assert!(slots.owns(lease, outer), "preflight must not retire an entered lease");
+
+    slots.complete(live, returned, 17, true).unwrap();
+    assert!(!slots.owns(lease, outer));
+}

@@ -138,3 +138,24 @@ pub(crate) fn complete_dispatch(
         pool.complete(exact, returned, handler_result, outputs_settled)
     })
 }
+
+/// Check an entered lease before another abandoned-output stage is discarded.
+/// A dispatch with no ARG slots has nothing to retire.
+pub(crate) fn can_complete_dispatch(
+    dispatch_id: u64,
+    exact: Option<SharedPageLeaseIdentity>,
+    returned: Option<DispatchReturn>,
+    handler_result: u64,
+) -> Result<(), ArgSlotError> {
+    transition(|pool| {
+        if !pool.has_dispatch(dispatch_id) {
+            return Ok(());
+        }
+        let exact = exact.ok_or(ArgSlotError::InvalidIdentity)?;
+        if exact.dispatch.dispatch_id != dispatch_id {
+            return Err(ArgSlotError::WrongOwner);
+        }
+        let returned = returned.ok_or(ArgSlotError::UnmatchedReturn)?;
+        pool.can_complete(exact, returned, handler_result, true)
+    })
+}
