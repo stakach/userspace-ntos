@@ -72,20 +72,21 @@ pub(super) unsafe fn service(
     mi: u64,
     packet_address: u64,
     packet_bytes: u64,
-    reserved0: u64,
+    generation: u64,
     reserved1: u64,
-) -> i32 {
+    effect_entered: &mut bool,
+) -> Result<i32, spawn_hosts::GuiCopyoutPending> {
     use nt_user_host::gui_client_info_snapshot::{
         DesktopClientMapping, GuiClientInfoOwner, GuiClientInfoSnapshot, KeyboardLayoutClientInfo,
     };
     let invalid = nt_process::STATUS_INVALID_PARAMETER as i32;
     let reject = |stage: &[u8], status: i32| rejected(stage, status as u32, channel, None, &[]);
-    if reserved0 != 0
+    if generation == 0
         || reserved1 != 0
         || packet_bytes
             != core::mem::size_of::<win32k_subsystem::Win32kGuiClientInfoPacket>() as u64
     {
-        return reject(b"request-shape", invalid);
+        return Ok(reject(b"request-shape", invalid));
     }
     let (route, dispatch, caller) = match authenticate_win32k_service_request(
         channel,
@@ -95,23 +96,29 @@ pub(super) unsafe fn service(
         (win32k_subsystem::W32_GUI_CLIENT_INFO_LABEL << 12) | 4,
     ) {
         Ok(identity) => identity,
-        Err(status) => return reject(b"authentication", status as i32),
+        Err(status) => return Ok(reject(b"authentication", status as i32)),
+    };
+    let physical_source = match crate::provider_service_ingress::physical_win32k_provider(
+        channel, route, dispatch,
+    ) {
+        Ok(source) => source,
+        Err(status) => return Ok(reject(b"physical-provider", status as i32)),
     };
     let Some(logical) = channel.logical_caller else {
-        return reject(b"logical-caller", invalid);
+        return Ok(reject(b"logical-caller", invalid));
     };
     let Some(wait_owner) = win32k_glue::current_provider_poll_owner(channel) else {
-        return reject(b"poll-owner", invalid);
+        return Ok(reject(b"poll-owner", invalid));
     };
     let Some(provider) = crate::current_win32k_provider_domain() else {
-        return reject(b"provider-domain", invalid);
+        return Ok(reject(b"provider-domain", invalid));
     };
     if wait_owner.provider_domain != provider.domain
         || wait_owner.provider_generation != provider.generation
         || logical.thread() != caller.original_thread()
         || !validate_provider_logical_caller(logical)
     {
-        return rejected(
+        return Ok(rejected(
             b"caller-owner",
             invalid as u32,
             channel,
@@ -128,14 +135,30 @@ pub(super) unsafe fn service(
                 provider.domain,
                 provider.generation,
             ],
-        );
+        ));
     }
-    let (_, bytes) =
-        match win32k_subsystem::capture_provider_pool_packet(packet_address, packet_bytes as usize)
-        {
-            Ok(captured) => captured,
-            Err(status) => return reject(b"packet-capture", status as i32),
-        };
+    let retained = |capture_state| spawn_hosts::GuiCopyoutPending {
+        route, dispatch, reply_cap, tcb: channel.tcb,
+        client_pi: channel.client_pi, client_generation: channel.client_generation,
+        badge, mi, packet: packet_address, bytes: packet_bytes, generation,
+        physical_source, capture_state,
+    };
+    let (_, bytes) = match win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+        packet_address, packet_bytes as usize, generation,
+    ) {
+        Ok(captured) => captured,
+        Err(win32k_subsystem::RootPoolError::BusyNoEffect) => {
+            return Err(retained(spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect));
+        }
+        Err(win32k_subsystem::RootPoolError::Indeterminate) => {
+            *effect_entered = true;
+            return Err(retained(spawn_hosts::GuiCopyoutCaptureState::Indeterminate));
+        }
+        Err(win32k_subsystem::RootPoolError::InsufficientResources) =>
+            return Ok(reject(b"packet-capture-resources",
+                nt_process::STATUS_INSUFFICIENT_RESOURCES as i32)),
+        Err(_) => return Ok(reject(b"packet-capture", invalid)),
+    };
     let packet = core::ptr::read_unaligned(
         bytes.as_ptr() as *const win32k_subsystem::Win32kGuiClientInfoPacket
     );
@@ -146,16 +169,16 @@ pub(super) unsafe fn service(
         .as_mut()
         .and_then(|handler| handler.hosted_process_vspace(pi))
     else {
-        return reject(b"process-vspace", invalid);
+        return Ok(reject(b"process-vspace", invalid));
     };
     let handler = &mut *(SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler);
     let Some(process) = handler.capture_process_identity(pi) else {
-        return reject(b"process-identity", invalid);
+        return Ok(reject(b"process-identity", invalid));
     };
     let thread = caller.original_thread();
     let thread_info = match ps_object_backing::read_thread_win32(&handler.pm, thread) {
         Ok(thread_info) => thread_info,
-        Err(status) => return reject(b"canonical-thread-body", status as i32),
+        Err(status) => return Ok(reject(b"canonical-thread-body", status as i32)),
     };
     let expected = [
         pi as u64,
@@ -185,7 +208,7 @@ pub(super) unsafe fn service(
         || (packet.keyboard_present == 0
             && (packet.keyboard_hkl != 0 || packet.keyboard_codepage != 0))
     {
-        return reject(b"packet-owner", invalid);
+        return Ok(reject(b"packet-owner", invalid));
     }
     let admitted = GuiClientInfoOwner {
         process,
@@ -204,7 +227,7 @@ pub(super) unsafe fn service(
     };
     let keyboard = if packet.keyboard_present != 0 {
         let Ok(codepage) = u16::try_from(packet.keyboard_codepage) else {
-            return reject(b"keyboard-codepage", invalid);
+            return Ok(reject(b"keyboard-codepage", invalid));
         };
         Some(KeyboardLayoutClientInfo {
             hkl: packet.keyboard_hkl,
@@ -224,17 +247,18 @@ pub(super) unsafe fn service(
     let Ok(snapshot) =
         GuiClientInfoSnapshot::capture(claimed, admitted, packet.thread_info, mapping, keyboard)
     else {
-        return reject(b"snapshot-mapping", invalid);
+        return Ok(reject(b"snapshot-mapping", invalid));
     };
     let Some(teb_alias) = handler.hosted_gui_thread_teb_alias_for(logical) else {
-        return reject(b"teb-alias", invalid);
+        return Ok(reject(b"teb-alias", invalid));
     };
+    *effect_entered = true;
     let Some(mapped_delta) = win32k_glue::map_win32k_user_heap_into_client(handler, pml4, pi)
     else {
-        return reject(
+        return Ok(reject(
             b"heap-mapping",
             nt_process::STATUS_INSUFFICIENT_RESOURCES as i32,
-        );
+        ));
     };
     let current_process = handler.capture_process_identity(pi);
     let current_thread = handler.pm.thread_lifetime(thread.thread_id());
@@ -262,13 +286,13 @@ pub(super) unsafe fn service(
             current_provider.map_or(0, |provider| provider.domain),
             current_provider.map_or(0, |provider| provider.generation),
         ];
-        return rejected(
+        return Ok(rejected(
             b"post-map-revalidation",
             invalid as u32,
             channel,
             Some(&packet),
             &expected,
-        );
+        ));
     }
     let current = GuiClientInfoOwner {
         process: current_process.expect("revalidated GUI process disappeared"),
@@ -277,7 +301,7 @@ pub(super) unsafe fn service(
         dispatch: (route, dispatch, wait_owner.dispatch_id),
     };
     let Ok(values) = snapshot.values_for(current) else {
-        return reject(b"snapshot-owner", invalid);
+        return Ok(reject(b"snapshot-owner", invalid));
     };
     let old_pti = core::ptr::read_volatile((teb_alias + 0x78) as *const u64);
     core::ptr::write_volatile((teb_alias + 0x78) as *mut u64, values.win32_thread_info);
@@ -299,5 +323,5 @@ pub(super) unsafe fn service(
         values.client_thread_info,
         old_pti,
     );
-    0
+    Ok(0)
 }

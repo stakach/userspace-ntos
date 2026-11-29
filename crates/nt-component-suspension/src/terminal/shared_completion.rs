@@ -53,9 +53,40 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         reply_object: u64,
         local_retirement: Result<(), u32>,
     ) -> Result<Option<RetiredNestedRestore<C, T>>, LaneError> {
+        self.finish_shared_external_terminal(
+            route, dispatch, identity, reply_object, local_retirement,
+            SuspensionKind::NestedRestore,
+        )
+    }
+
+    /// Retire an ordinary GUI copyout after a genuine receive-half result reached the terminal.
+    /// This keeps the provider dispatch epoch for its separate final completion Call.
+    pub fn finish_shared_gui_copyout_terminal(
+        &mut self,
+        route: peer_registry::PeerRoute,
+        dispatch: LaneDispatchIdentity,
+        identity: TerminalIdentity,
+        reply_object: u64,
+        local_retirement: Result<(), u32>,
+    ) -> Result<Option<RetiredNestedRestore<C, T>>, LaneError> {
+        self.finish_shared_external_terminal(
+            route, dispatch, identity, reply_object, local_retirement,
+            SuspensionKind::GuiCopyout,
+        )
+    }
+
+    fn finish_shared_external_terminal(
+        &mut self,
+        route: peer_registry::PeerRoute,
+        dispatch: LaneDispatchIdentity,
+        identity: TerminalIdentity,
+        reply_object: u64,
+        local_retirement: Result<(), u32>,
+        kind: SuspensionKind,
+    ) -> Result<Option<RetiredNestedRestore<C, T>>, LaneError> {
         let record = self.terminal_record(identity, reply_object)?;
         let lane = self.lane(identity.lane())?;
-        if identity.key.kind != SuspensionKind::NestedRestore
+        if identity.key.kind != kind
             || route.identity().lane != identity.lane()
             || lane.shared_peer != Some(route)
             || dispatch != identity.dispatch

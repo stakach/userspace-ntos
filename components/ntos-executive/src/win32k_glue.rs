@@ -15,6 +15,8 @@ pub(crate) use nt_user_host::win32k_dispatch_outcome::{
 mod pending_dispatch;
 #[path = "win32k_receive.rs"]
 mod receive;
+#[path = "ordinary_gui_copyout_owner.rs"]
+pub(crate) mod ordinary_gui_copyout_owner;
 #[path = "win32k_lane_diagnostics.rs"]
 mod lane_diagnostics;
 pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prepare_service_wait_yield,
@@ -30,12 +32,14 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
     resume_suspended_root_maintenance_component,
     RootIngressUnwindPumpCompletion, classify_root_ingress_unwind_result,
     resume_root_ingress_after_unwind_receive,
-    resume_suspended_nested_restore_receive, resume_nested_gui_copyout_reply,
+    resume_suspended_nested_restore_receive, resume_nested_gui_copyout_capture,
+    resume_nested_gui_copyout_reply,
     NestedRestorePumpCompletion,
     settle_nested_restore_result};
 pub(crate) use pending_dispatch::{
     shared_page_client_identity, try_capture_exact_shared_resume_snapshot,
     select_and_restore_shared_resume_snapshot,
+    select_and_restore_shared_resume_snapshot_outcome, SharedResumeSelection,
     restore_shared_resume_snapshot_effect, SharedResumeRestoreEffect, SharedResumeSnapshot,
     take_pending_lpc_wait_dispatch, take_pending_provider_wait_dispatch,
     pending_yield_observation, fence_pending_yield,
@@ -4701,6 +4705,7 @@ unsafe fn retire_win32k_on_wall(pr: &crate::spawn_hosts::PumpResult) {
         || pr.service_wait_yield.is_some()
         || pr.maintenance_yield.is_some() || pr.nested_restore_yield.is_some()
         || pr.nested_restore_quarantined.is_some()
+        || pr.gui_copyout_pending.is_some() || pr.gui_copyout_reply.is_some()
     {
         return;
     }
@@ -5207,6 +5212,80 @@ unsafe fn complete_resumed_dispatch(
         release_dispatch_output_stage(dispatch);
     }
     ProviderWaitPumpCompletion::Completed(completed)
+}
+
+/// Classify a genuine ordinary GUI copyout receive-half return using the same typed wait and
+/// terminal owners as provider resumes. The caller retains the returned pump until one of those
+/// owners accepts it; a shape without an existing transfer remains fenced in its GUI row.
+pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
+    snapshot: SuspendedPumpSnapshot,
+    mut pump: crate::spawn_hosts::PumpResult,
+) -> ProviderWaitPumpCompletion {
+    let dispatch = snapshot.dispatch;
+    let client = snapshot.client;
+    pump.dispatch_return = capture_win32k_dispatch_return(
+        pump.dispatch_return_receipt, dispatch.dispatch_id, dispatch.ssn,
+        pump.result, pump.completed,
+    );
+    settle_pump_page(dispatch, client, &pump, b"ordinary-gui-copyout");
+    retire_win32k_on_wall(&pump);
+    if let Some(yielded) = pump.receive_yield() {
+        return ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
+            yielded,
+            snapshot: SuspendedPumpSnapshot {
+                pump, shared_resume: yielded.shared_resume, ..snapshot
+            },
+        });
+    }
+    if let Some(yielded) = pump.service_wait_yield {
+        return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            yielded,
+            snapshot: SuspendedPumpSnapshot {
+                pump, shared_resume: capture_shared_resume_snapshot(dispatch, client), ..snapshot
+            },
+        });
+    }
+    if pump.provider_wait_suspended() {
+        let Some(request) = pump.provider_wait_request else {
+            return ProviderWaitPumpCompletion::Failed(nt_process::STATUS_UNSUCCESSFUL as i32);
+        };
+        return ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
+            request, dispatch, client,
+            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+            nested_user_callback: false,
+            arg_snapshot_len: snapshot.arg_snapshot_len,
+            arg_snapshot: snapshot.arg_snapshot,
+        });
+    }
+    if pump.lpc_wait_suspended {
+        let Some(request) = win32k_subsystem::capture_lpc_wait_request() else {
+            return ProviderWaitPumpCompletion::Failed(nt_process::STATUS_INVALID_PARAMETER as i32);
+        };
+        return ProviderWaitPumpCompletion::LpcReparked(PendingLpcWaitDispatch {
+            request, dispatch, client,
+            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+            nested_user_callback: false,
+            arg_snapshot_len: snapshot.arg_snapshot_len,
+            arg_snapshot: snapshot.arg_snapshot,
+        });
+    }
+    if pump.callback_suspended {
+        return ProviderWaitPumpCompletion::UserCallbackSuspended;
+    }
+    if !pump.completed {
+        return ProviderWaitPumpCompletion::Failed(pump.status);
+    }
+    complete_resumed_dispatch(
+        dispatch, client, false, snapshot.arg_snapshot_len, snapshot.arg_snapshot, pump,
+    )
+}
+
+pub(crate) unsafe fn settle_ordinary_gui_nested_repark_page(
+    dispatch: UserCallbackDispatchContext,
+    client: Win32kClientContext,
+    pump: &crate::spawn_hosts::PumpResult,
+) {
+    settle_pump_page(dispatch, client, pump, b"ordinary-gui-nested-repark");
 }
 
 pub(crate) unsafe fn resume_suspended_lpc_wait_component(
@@ -8271,6 +8350,20 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             }
         }
     };
+    let gui_reservation = if let Some((ticket, context, slot)) = standard_claim.as_ref() {
+        match ordinary_gui_copyout_owner::reserve() {
+            Some(reservation) => Some(reservation),
+            None => {
+                let _ = crate::win32k_pump_owner::quarantine_capture(*ticket);
+                retain_initial_pump_failure(
+                    *slot, crate::win32k_pump_owner::SourcePumpRetained::Ticket(*ticket),
+                    &context.channel, displaced_parent,
+                );
+                core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous_dispatch);
+                return (nt_process::STATUS_INSUFFICIENT_RESOURCES as u64, false).into();
+            }
+        }
+    } else { None };
     let mut pr = crate::spawn_hosts::component_pump(&ch);
     if let Some((ticket, context, slot)) = standard_claim {
         pr = match transfer_initial_standard_pump(ticket, context, displaced_parent, pr) {
@@ -8283,6 +8376,32 @@ unsafe fn win32k_dispatch_wide_observed_inner(
                 return (nt_process::STATUS_UNSUCCESSFUL as u64, false).into();
             }
         };
+    }
+    if let Some(reservation) = gui_reservation {
+        if pr.gui_copyout_pending.is_some() || pr.gui_copyout_reply.is_some() {
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            if !ordinary_gui_copyout_owner::retain_ordinary_gui_copyout(
+                reservation, pr, ch, dispatch, client, outer_callback.map(|(_, token)| token),
+                arg_snapshot_len, arg_snapshot,
+            ) {
+                let _ = ordinary_gui_copyout_owner::cancel(reservation);
+                if let Some((_, context, slot)) = standard_claim {
+                    let current_reply = ch.ingress_route.and_then(|route|
+                        crate::spawn_hosts::shared_ingress::owner::runtime::current_reply(route).ok()
+                    ).unwrap_or(0);
+                    retain_initial_pump_failure(
+                        slot,
+                        crate::win32k_pump_owner::SourcePumpRetained::Offered {
+                            context, displaced_parent, pump: pr, current_reply,
+                        }, &ch, displaced_parent,
+                    );
+                }
+                core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous_dispatch);
+                return (nt_process::STATUS_UNSUCCESSFUL as u64, false).into();
+            }
+        } else {
+            let _ = ordinary_gui_copyout_owner::cancel(reservation);
+        }
     }
     if let Some(claim) = source_claim.as_mut() {
         let recorded = crate::win32k_pump_owner::record_return(claim.ticket, pr);
@@ -8379,6 +8498,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     } else if pr.provider_wait_suspended() || pr.lpc_wait_suspended
         || pr.receive_yield().is_some() || pr.root_ingress_yield().is_some()
         || pr.service_wait_yield.is_some()
+        || pr.gui_copyout_pending.is_some() || pr.gui_copyout_reply.is_some()
         || pr.maintenance_yield.is_some() || pr.nested_restore_yield.is_some()
         || pr.nested_restore_quarantined.is_some() {
         true
@@ -8573,6 +8693,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         // provider-wait and LPC-wait records retain a lane/request but no returned pump.
         let child_has_durable_pump = pr.receive_yield().is_some()
             || pr.root_ingress_yield().is_some() || pr.service_wait_yield.is_some()
+            || pr.gui_copyout_pending.is_some() || pr.gui_copyout_reply.is_some()
             || pr.maintenance_yield.is_some() || pr.nested_restore_yield.is_some()
             || pr.nested_restore_quarantined.is_some() || source_claim.is_some();
         let terminal = pr.completed && lane_transition_ok && !child_suspended;
@@ -8600,6 +8721,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     if nested_user_callback {
         if pr.callback_suspended || pr.provider_wait_suspended() || pr.lpc_wait_suspended
             || pr.service_wait_yield.is_some()
+            || pr.gui_copyout_pending.is_some() || pr.gui_copyout_reply.is_some()
             || pr.nested_restore_yield.is_some() || pr.nested_restore_quarantined.is_some()
         {
             trace_nested_callback_frontier(
@@ -8638,6 +8760,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         && pr.receive_yield().is_none()
         && pr.root_ingress_yield().is_none()
         && pr.service_wait_yield.is_none()
+        && pr.gui_copyout_pending.is_none() && pr.gui_copyout_reply.is_none()
         && pr.maintenance_yield.is_none()
         && pr.nested_restore_yield.is_none()
         && pr.nested_restore_quarantined.is_none()

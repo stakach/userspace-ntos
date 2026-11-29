@@ -61,8 +61,10 @@ use hosted_quiesce::dump_all_hosted_thread_quiesce;
 
 #[path = "component_continuation.rs"]
 mod component_continuation;
-use component_continuation::{HostedContinuationDestination, HostedNativeContinuation,
-    PendingComponentDispatch, PendingNestedTerminalDispatch};
+pub(crate) use component_continuation::HostedContinuationDestination;
+use component_continuation::{HostedNativeContinuation,
+    PendingComponentDispatch, PendingNestedTerminalDispatch,
+    PendingOrdinaryGuiTerminalDispatch};
 pub(crate) use component_continuation::{ComponentNativeContinuation, ComponentSuspensionCompletion};
 #[path = "root_maintenance_owner.rs"]
 pub(crate) mod root_maintenance_owner;
@@ -84,6 +86,7 @@ pub(crate) mod component_resume;
 mod component_return;
 #[path = "component_callback_transfer.rs"]
 mod component_callback_transfer;
+pub(crate) use component_callback_transfer::CallbackTransfer as GuiCallbackTransfer;
 #[path = "kernel_provider_activation.rs"]
 pub(crate) mod kernel_provider_activation;
 #[path = "synchronous_file_retry.rs"]
@@ -684,6 +687,8 @@ pub(crate) unsafe fn trace_stale_suspension_frames(lane_index: u64, lane_generat
                         (5, 0, pending.snapshot.dispatch.dispatch_id, pending.snapshot.dispatch.ssn, 0, no_wait_details),
                     Some(component_continuation::PendingComponentDispatch::NestedRestore(_)) =>
                         (6, 0, 0, 0, 0, no_wait_details),
+                    Some(component_continuation::PendingComponentDispatch::GuiCopyout(_)) =>
+                        (8, 0, 0, 0, 0, no_wait_details),
                     None => (7, 0, 0, 0, 0, no_wait_details),
                 };
             rows[count][..12].copy_from_slice(&[
@@ -1798,6 +1803,24 @@ fn component_expected_owner(
         PendingComponentDispatch::ServiceWait(pending) => service_wait_expected_owner(pending),
         PendingComponentDispatch::RootMaintenance(pending) => Some(pending.yielded.owner),
         PendingComponentDispatch::NestedRestore(pending) => Some(pending.ticket.key().owner()),
+        PendingComponentDispatch::GuiCopyout(pending) => {
+            let identity = crate::current_win32k_provider_domain()?;
+            let owner = nt_provider_wait::ProviderWaitOwner {
+                provider_domain: identity.domain,
+                provider_generation: identity.generation,
+                caller: nt_component_suspension::SuspensionCaller::Hosted(
+                    nt_component_suspension::SuspensionHostedClient {
+                        client_pi: pending.client.pi,
+                        client_generation: pending.client.generation,
+                        client_tid: pending.client.tid,
+                        client_badge: pending.client.badge,
+                    },
+                ),
+                dispatch_id: unsafe { win32k_glue::ordinary_gui_copyout_owner::pending(pending.ticket)? }
+                    .dispatch.dispatch_id,
+            };
+            owner.is_valid().then_some(owner)
+        }
     }
 }
 
@@ -1848,6 +1871,9 @@ fn component_suspension_key(
             nt_component_suspension::SuspensionKey::nested_restore(
                 pending.ticket.key().scope().sequence(),
             )
+        }
+        PendingComponentDispatch::GuiCopyout(pending) => {
+            nt_component_suspension::SuspensionKey::gui_copyout(pending.ticket.generation())
         }
     }
 }
@@ -2814,6 +2840,19 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
         || win32k_glue::pending_root_maintenance_dispatch_is_some()
     { return RetryNoEffect; }
     let destination = HostedContinuationDestination::InitialThread(origin);
+    if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_unparked() {
+        let Some(pending) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
+            return Retained;
+        };
+        if pending.callback_token.is_some() || pending.pump.reply_cap == 0
+            || !win32k_glue::win32k_client_context_is_admitted(pending.client)
+        { return Retained; }
+        return if win32k_glue::ordinary_gui_copyout_owner::attach_root(
+            ticket, reply_cap, destination,
+        ) && win32k_glue::ordinary_gui_copyout_owner::mark_root_parked(ticket, reply_cap) {
+            Accepted
+        } else { Retained };
+    }
     if let Some(pending) = win32k_glue::take_pending_receive_dispatch() {
         let Some(transfer) = retained_initial_callback_transfer(
             pending.snapshot.dispatch.lane, pending.snapshot.callback_token,
@@ -2918,6 +2957,237 @@ pub(crate) unsafe fn reply_retained_initial_creation(reply_cap: u64, status: u32
     true
 }
 
+/// Settle one ordinary GUI copyout without waking the original syscall on pool contention.
+/// The GUI owner retains the root Reply until a real terminal or later wait accepts it.
+unsafe fn run_ordinary_gui_copyout(
+    ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
+    handler: *mut ExecNtHandler,
+) -> bool {
+    use win32k_glue::ProviderWaitPumpCompletion;
+    let Some((root_reply, destination)) =
+        win32k_glue::ordinary_gui_copyout_owner::return_target(ticket) else { return false; };
+    let Some(snapshot) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
+        return false;
+    };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    if !(lanes.running() == Some(snapshot.dispatch.lane))
+        || lanes.active_dispatch_identity(snapshot.dispatch.lane).ok().flatten()
+            .is_none_or(|identity| identity.epoch() != snapshot.dispatch.dispatch_id)
+        || lanes.binding(snapshot.dispatch.lane).ok()
+            .is_none_or(|binding| binding.reply_object != snapshot.pump.reply_cap)
+    {
+        return false;
+    }
+    // Reserve callback storage before the physical receive half can yield one. A pool Busy
+    // retry drops this unused reservation; a real callback captures into it immediately.
+    let mut callback_reservation = if win32k_glue::ordinary_gui_copyout_owner::needs_callback_reservation(ticket) {
+        match GuiCallbackTransfer::reserve() {
+            Ok(reservation) => Some(reservation),
+            Err(_) => return false,
+        }
+    } else { None };
+    match win32k_glue::ordinary_gui_copyout_owner::resume_capture_and_reply(ticket) {
+        Ok(None) => return false,
+        Err(_status) => {
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            return false;
+        }
+        Ok(Some(_)) => {}
+    }
+    let Some(snapshot) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
+        return false;
+    };
+    if snapshot.pump.callback_suspended
+        && win32k_glue::ordinary_gui_copyout_owner::callback_token(ticket).is_none()
+    {
+        if !win32k_glue::ordinary_gui_copyout_owner::begin_callback_capture(ticket) {
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            return false;
+        }
+        let Some(mut transfer) = callback_reservation.take() else {
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            return false;
+        };
+        let token = match transfer.capture(
+            snapshot.client, snapshot.dispatch.lane, snapshot.dispatch.dispatch_id,
+        ) {
+            Ok(token) => token,
+            Err(_) => {
+                win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+                return false;
+            }
+        };
+        if win32k_glue::ordinary_gui_copyout_owner::store_callback(ticket, token, transfer).is_err() {
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            return false;
+        }
+    }
+    let Some(route) = snapshot.channel.ingress_route else {
+        win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+        return false;
+    };
+    let Some(domain) = crate::current_win32k_provider_domain() else { return false; };
+    let owner = nt_component_suspension::SuspensionOwner {
+        provider_domain: domain.domain,
+        provider_generation: domain.generation,
+        dispatch_id: snapshot.dispatch.dispatch_id,
+        caller: nt_component_suspension::SuspensionCaller::Hosted(
+            nt_component_suspension::SuspensionHostedClient {
+                client_pi: snapshot.client.pi,
+                client_generation: snapshot.client.generation,
+                client_tid: snapshot.client.tid,
+                client_badge: snapshot.client.badge,
+            },
+        ),
+    };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let Some(dispatch) = lanes.active_dispatch_identity(snapshot.dispatch.lane).ok().flatten()
+    else { return false; };
+    if !owner.is_valid()
+        || crate::spawn_hosts::shared_ingress::owner::runtime::channel_route(&snapshot.channel)
+            .ok().flatten() != Some(route)
+        || crate::spawn_hosts::shared_ingress::owner::runtime::dispatch(route).ok() != Some(dispatch)
+        || lanes.binding(snapshot.dispatch.lane).ok()
+            .is_none_or(|binding| binding.reply_object != snapshot.pump.reply_cap)
+    {
+        win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+        return false;
+    }
+    if snapshot.pump.nested_restore_yield.is_some()
+        || snapshot.pump.nested_restore_quarantined.is_some()
+    {
+        let Some(shared_resume) = win32k_glue::try_capture_exact_shared_resume_snapshot(
+            snapshot.dispatch, snapshot.client,
+        ) else {
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            return false;
+        };
+        let Some(reservation) = nested_restore_owner::reserve_capacity() else { return false; };
+        let mut nested_snapshot = snapshot;
+        nested_snapshot.shared_resume = shared_resume;
+        let pending = win32k_glue::PendingNestedRestoreDispatch {
+            snapshot: nested_snapshot,
+            origin: win32k_glue::NestedRestoreOrigin {
+                nested_user_callback: false,
+                outer_callback: None,
+                registered_client: true,
+                owner: Some(owner),
+            },
+        };
+        let Ok(_nested) = nested_restore_owner::retain(
+            reservation, pending, root_reply, destination, true,
+        ) else { return false; };
+        win32k_glue::settle_ordinary_gui_nested_repark_page(
+            snapshot.dispatch, snapshot.client, &snapshot.pump,
+        );
+        return win32k_glue::ordinary_gui_copyout_owner::retire_transferred_wait(ticket);
+    }
+    let Some(classified) = win32k_glue::ordinary_gui_copyout_owner::classify_once(ticket)
+    else { return false; };
+    let admitted = match classified {
+        ProviderWaitPumpCompletion::Reparked(next)
+            if provider_wait_expected_owner(next) == Some(owner) =>
+                provider_wait_admit_with_transfer(
+                    &mut *handler, next, root_reply, NestedWaitTransfer::None, destination,
+                ),
+        ProviderWaitPumpCompletion::LpcReparked(next)
+            if lpc_wait_expected_owner(next) == Some(owner) =>
+                lpc_wait_admit_with_transfer(
+                    &mut *handler, next, root_reply, NestedWaitTransfer::None, destination,
+                ),
+        ProviderWaitPumpCompletion::ReceiveReparked(next)
+            if next.yielded.owner == owner =>
+                receive_admit_with_transfer(
+                    next, root_reply, NestedWaitTransfer::None, destination,
+                ),
+        ProviderWaitPumpCompletion::ServiceReparked(next)
+            if service_wait_expected_owner(next) == Some(owner) =>
+                service_wait_admit_with_transfer(
+                    next, root_reply, NestedWaitTransfer::None, destination,
+                ),
+        ProviderWaitPumpCompletion::Completed(completed) => {
+            let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
+                return false;
+            };
+            let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+                pending: PendingComponentDispatch::GuiCopyout(
+                    PendingOrdinaryGuiTerminalDispatch { ticket, client: snapshot.client },
+                ),
+                return_target, destination,
+            });
+            let reply = snapshot.pump.reply_cap;
+            let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .retain_gui_copyout_terminal_owned(
+                    route, dispatch, reply, owner, ticket.generation(),
+                    next_dispatcher_wait_sequence(), continuation,
+                    component_terminal::NativeTerminal::completed(completed),
+                );
+            return match terminal {
+                Ok(identity) => {
+                    if !win32k_glue::ordinary_gui_copyout_owner::mark_terminal(ticket, identity) {
+                        win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+                        return false;
+                    }
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        ProviderWaitPumpCompletion::UserCallbackSuspended => {
+            let Some(token) = win32k_glue::ordinary_gui_copyout_owner::callback_token(ticket)
+            else { return false; };
+            let Some(transfer) = win32k_glue::ordinary_gui_copyout_owner::take_callback(ticket)
+            else { return false; };
+            let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
+                let _ = win32k_glue::ordinary_gui_copyout_owner::restore_callback(ticket, transfer);
+                return false;
+            };
+            let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+                pending: PendingComponentDispatch::GuiCopyout(
+                    PendingOrdinaryGuiTerminalDispatch { ticket, client: snapshot.client },
+                ),
+                return_target, destination,
+            });
+            let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .retain_gui_copyout_callback_terminal_owned(
+                    route, dispatch, snapshot.pump.reply_cap, owner, ticket.generation(),
+                    token, next_dispatcher_wait_sequence(), continuation,
+                    component_terminal::NativeTerminal::nested_callback(transfer),
+                );
+            return match terminal {
+                Ok(identity) => {
+                    if !win32k_glue::ordinary_gui_copyout_owner::mark_terminal(ticket, identity) {
+                        win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+                        return false;
+                    }
+                    true
+                }
+                Err((_error, _continuation, mut payload)) => {
+                    if let Some(transfer) = payload.take_callback() {
+                        let _ = win32k_glue::ordinary_gui_copyout_owner::restore_callback(ticket, transfer);
+                    }
+                    false
+                }
+            };
+        }
+        _ => {
+            // Uncertain native shapes remain in the exact row; none can be represented as a
+            // successful GUI Reply or fabricated provider completion.
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            return false;
+        }
+    };
+    match admitted {
+        RetainedWaitAdmission::Accepted =>
+            win32k_glue::ordinary_gui_copyout_owner::retire_transferred_wait(ticket),
+        RetainedWaitAdmission::RefusedNoEffect => false,
+        RetainedWaitAdmission::Indeterminate => {
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            false
+        }
+    }
+}
+
 unsafe fn admit_pending_win32k_dispatch(
     handler: &mut ExecNtHandler,
     destination: HostedContinuationDestination,
@@ -2947,6 +3217,50 @@ unsafe fn admit_pending_win32k_dispatch(
         return PendingWin32kHandoff {
             callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
             maintenance_ticket, retained_failure, fenced: false,
+        };
+    }
+    if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_unparked() {
+        let Some(pending) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
+            trace_win32k_handoff_refusal(b"ordinary-gui-owner-absent");
+            return PendingWin32kHandoff {
+                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
+                maintenance_ticket, retained_failure: true, fenced: false,
+            };
+        };
+        admitted_dispatch_id = pending.dispatch.dispatch_id;
+        if destination != HostedContinuationDestination::Win32k || callback_suspended
+            || current_dispatch != Some(admitted_dispatch_id)
+            || pending.callback_token.is_some()
+            || pending.pump.reply_cap == 0
+            || !win32k_glue::win32k_client_context_is_admitted(pending.client)
+        {
+            trace_win32k_handoff_refusal(b"ordinary-gui-origin");
+            return PendingWin32kHandoff {
+                callback_suspended: false, admitted_dispatch_id, parked, provider_wait_admitted,
+                maintenance_ticket, retained_failure: true, fenced: false,
+            };
+        }
+        let root_reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+        let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+            trace_win32k_handoff_refusal(b"ordinary-gui-root-prepare");
+            return PendingWin32kHandoff {
+                callback_suspended: false, admitted_dispatch_id, parked, provider_wait_admitted,
+                maintenance_ticket, retained_failure: true, fenced: false,
+            };
+        };
+        if !win32k_glue::ordinary_gui_copyout_owner::attach_root(ticket, root_reply, destination)
+            || reply_park.try_commit().is_err()
+            || !win32k_glue::ordinary_gui_copyout_owner::mark_root_parked(ticket, root_reply)
+        {
+            trace_win32k_handoff_refusal(b"ordinary-gui-root-park");
+            return PendingWin32kHandoff {
+                callback_suspended: false, admitted_dispatch_id, parked, provider_wait_admitted,
+                maintenance_ticket, retained_failure: true, fenced: false,
+            };
+        }
+        return PendingWin32kHandoff {
+            callback_suspended: false, admitted_dispatch_id, parked: true,
+            provider_wait_admitted, maintenance_ticket, retained_failure, fenced: false,
         };
     }
     if win32k_glue::pending_root_ingress_dispatch_is_some() {
@@ -3235,7 +3549,8 @@ unsafe fn component_suspension_cancel_scope(
             | nt_component_suspension::SuspensionKind::RootIngress
             | nt_component_suspension::SuspensionKind::ServiceWait
             | nt_component_suspension::SuspensionKind::RootMaintenance
-            | nt_component_suspension::SuspensionKind::NestedRestore => return false,
+            | nt_component_suspension::SuspensionKind::NestedRestore
+            | nt_component_suspension::SuspensionKind::GuiCopyout => return false,
             nt_component_suspension::SuspensionKind::ProviderWait => {
                 (&mut *core::ptr::addr_of_mut!(PROVIDER_WAIT_ARBITER))
                     .cancel(nt_handler, wait_key.id, 0xC000_0120u32 as i32)
@@ -9704,8 +10019,9 @@ unsafe fn spawn_requested_hosted_exe(
     Ok(process_handle)
 }
 
-/// Copyout is synchronous with the originating physical win32k lane. Its pool allocation and
-/// desktop objects remain owned by that parked provider until the reply is acknowledged.
+/// The provider retains its pinned packet and desktop owners until this exact Call is answered.
+/// Pool Busy is a pre-effect refusal; the GUI pump transfers its physical Reply to a retained
+/// continuation without sending any status to the provider.
 pub(crate) unsafe fn service_win32k_gui_client_info(
     channel: &spawn_hosts::PumpChannel,
     reply_cap: u64,
@@ -9713,11 +10029,13 @@ pub(crate) unsafe fn service_win32k_gui_client_info(
     mi: u64,
     packet_address: u64,
     packet_bytes: u64,
-    reserved0: u64,
+    generation: u64,
     reserved1: u64,
-) -> i32 {
+    effect_entered: &mut bool,
+) -> Result<i32, spawn_hosts::GuiCopyoutPending> {
     hosted_gui_client_info::service(
-        channel, reply_cap, badge, mi, packet_address, packet_bytes, reserved0, reserved1,
+        channel, reply_cap, badge, mi, packet_address, packet_bytes, generation, reserved1,
+        effect_entered,
     )
 }
 

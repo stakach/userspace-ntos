@@ -237,6 +237,47 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         )
     }
 
+    /// Admit a completed ordinary GUI receive half directly to the existing terminal stages.
+    /// The caller retains its root Reply until terminal retirement acknowledges the transfer.
+    pub fn retain_gui_copyout_terminal_owned(
+        &mut self,
+        route: peer_registry::PeerRoute,
+        dispatch: LaneDispatchIdentity,
+        reply: u64,
+        owner: SuspensionOwner,
+        generation: u64,
+        admission_sequence: u64,
+        continuation: C,
+        payload: T,
+    ) -> Result<TerminalIdentity, (LaneError, C, T)> {
+        self.retain_external_terminal_with_callback_owned(
+            route, dispatch, reply, owner, SuspensionKey::gui_copyout(generation),
+            None, None, admission_sequence, continuation, payload,
+        )
+    }
+
+    /// Transfer one captured GUI callback above the already running ordinary dispatch.
+    pub fn retain_gui_copyout_callback_terminal_owned(
+        &mut self,
+        route: peer_registry::PeerRoute,
+        dispatch: LaneDispatchIdentity,
+        reply: u64,
+        owner: SuspensionOwner,
+        generation: u64,
+        callback_token: u64,
+        admission_sequence: u64,
+        continuation: C,
+        payload: T,
+    ) -> Result<TerminalIdentity, (LaneError, C, T)> {
+        if callback_token == 0 {
+            return Err((LaneError::InvalidIdentity, continuation, payload));
+        }
+        self.retain_external_terminal_with_callback_owned(
+            route, dispatch, reply, owner, SuspensionKey::gui_copyout(generation),
+            None, Some(callback_token), admission_sequence, continuation, payload,
+        )
+    }
+
     fn retain_nested_restored_terminal_with_callback_owned(
         &mut self,
         nested: NestedRestoreKey,
@@ -249,10 +290,27 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         let scope = nested.scope();
         let route = scope.route();
         let dispatch = scope.dispatch();
+        self.retain_external_terminal_with_callback_owned(
+            route, dispatch, nested.parent_reply(), nested.owner(),
+            SuspensionKey::nested_restore(scope.sequence()), outer_callback_token,
+            new_callback_token, admission_sequence, continuation, payload,
+        )
+    }
+
+    fn retain_external_terminal_with_callback_owned(
+        &mut self,
+        route: peer_registry::PeerRoute,
+        dispatch: LaneDispatchIdentity,
+        reply: u64,
+        owner: SuspensionOwner,
+        key: SuspensionKey,
+        outer_callback_token: Option<u64>,
+        new_callback_token: Option<u64>,
+        admission_sequence: u64,
+        continuation: C,
+        payload: T,
+    ) -> Result<TerminalIdentity, (LaneError, C, T)> {
         let handle = dispatch.lane();
-        let reply = nested.parent_reply();
-        let owner = nested.owner();
-        let key = SuspensionKey::nested_restore(scope.sequence());
         let preflight = (|| -> Result<(u64, LaneBinding), LaneError> {
             if admission_sequence == 0 || !owner.is_valid() || !key.is_valid()
                 || route.identity().lane != handle || dispatch.lane() != handle

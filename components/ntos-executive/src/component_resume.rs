@@ -87,10 +87,11 @@ pub(crate) unsafe fn trace_source_selected_resume_snapshot(
                 PendingComponentDispatch::ServiceWait(_) => 4,
                 PendingComponentDispatch::RootMaintenance(_) => 5,
                 PendingComponentDispatch::NestedRestore(_) => 6,
+                PendingComponentDispatch::GuiCopyout(_) => 9,
             };
             let reply = hosted.return_target.can_resume();
             let client = win32k_glue::win32k_client_context_is_admitted(hosted.pending.client());
-            (kind, reply, client, reply && client && kind != 5 && kind != 6)
+            (kind, reply, client, reply && client && kind != 5 && kind != 6 && kind != 9)
         }
         ComponentNativeContinuation::Kernel(_) => (7, false, false, false),
         ComponentNativeContinuation::RootIngress(_) => (8, false, false, false),
@@ -179,7 +180,8 @@ unsafe fn eligible(
     match continuation {
         ComponentNativeContinuation::Hosted(hosted) => {
             if matches!(hosted.pending, PendingComponentDispatch::RootMaintenance(_)
-                | PendingComponentDispatch::NestedRestore(_)) {
+                | PendingComponentDispatch::NestedRestore(_)
+                | PendingComponentDispatch::GuiCopyout(_)) {
                 return false;
             }
             let reply_ready = hosted.return_target.can_resume();
@@ -372,12 +374,18 @@ fn runtime_ready(handler: *const ExecNtHandler) -> bool {
 /// Timer callbacks only query this demand; they never claim or execute a selected continuation.
 pub(crate) unsafe fn next_deadline(pm: &nt_process::ProcessManager) -> Option<u64> {
     let nested = nested_restore_owner::next_deadline();
+    let gui = win32k_glue::ordinary_gui_copyout_owner::next_deadline();
+    let retained = match (nested, gui) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    };
     if component_execution_is_busy()
         && !kernel_provider_activation::has_stopped_wait_work(pm)
     {
-        return nested;
+        return retained;
     }
-    match (nested, retained_deadline()) {
+    match (retained, retained_deadline()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
         (None, None) => None,
@@ -402,6 +410,7 @@ unsafe fn observe_demand(pm: &nt_process::ProcessManager) -> ResumeDemand {
         kernel_provider_activation::has_stopped_wait_work(pm),
         || {
             next_ready(pm).is_some()
+                || win32k_glue::ordinary_gui_copyout_owner::next_retry().is_some()
                 || root_maintenance_owner::next_returned_ticket().is_some()
                 || (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).frames().any(|(_, frame)| {
                     frame.key.kind == nt_component_suspension::SuspensionKind::RootMaintenance
@@ -840,6 +849,14 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         }
         nested_restore_owner::defer_retry(ticket);
         let _ = drain_terminals(handler);
+    }
+    if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry() {
+        let _message = crate::ipc_message::SavedMessageBuffer::capture();
+        let _durable = allocator::enter_durable();
+        win32k_glue::ordinary_gui_copyout_owner::defer_retry(ticket);
+        if super::run_ordinary_gui_copyout(ticket, handler) {
+            let _ = drain_terminals(handler);
+        }
     }
     if crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume() {
         trace_selected_resume_gate(b"root-parent-after-nested", 0);

@@ -2066,6 +2066,7 @@ struct PumpLoopOutcome {
     nested_restore_quarantined: Option<shared_ingress::owner::runtime::nested::NestedRestoreTicket>,
     nested_restore_seh_retained: bool,
     gui_copyout_reply: Option<GuiCopyoutReply>,
+    gui_copyout_pending: Option<GuiCopyoutPending>,
     wall_ip: u64,
     wall_addr: u64,
     wall_label: u64,
@@ -2105,6 +2106,7 @@ impl PumpLoopOutcome {
             nested_restore_quarantined: None,
             nested_restore_seh_retained: false,
             gui_copyout_reply: None,
+            gui_copyout_pending: None,
             wall_ip: 0,
             wall_addr: 0,
             wall_label: 0,
@@ -2246,6 +2248,94 @@ pub(crate) struct GuiCopyoutReply {
     client_generation: u64,
     reply_cap: u64,
     status: i32,
+}
+
+/// Pool capture retained the physical Call and Reply. Only BusyNoEffect permits retry of the
+/// same pinned allocation generation; Indeterminate fences the original owner in place.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum GuiCopyoutCaptureState {
+    BusyNoEffect,
+    Indeterminate,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GuiCopyoutPending {
+    pub route: nt_component_suspension::peer_registry::PeerRoute,
+    pub dispatch: nt_component_suspension::LaneDispatchIdentity,
+    pub reply_cap: u64,
+    pub tcb: u64,
+    pub client_pi: u64,
+    pub client_generation: u64,
+    pub badge: u64,
+    pub mi: u64,
+    pub packet: u64,
+    pub bytes: u64,
+    pub generation: u64,
+    pub physical_source: shared_ingress::owner::runtime::PhysicalSource,
+    pub capture_state: GuiCopyoutCaptureState,
+}
+
+impl GuiCopyoutPending {
+    pub(crate) fn matches_channel(self, channel: &PumpChannel) -> bool {
+        channel.ingress_route == Some(self.route)
+            && channel.tcb == self.tcb
+            && channel.client_pi == self.client_pi
+            && channel.client_generation == self.client_generation
+            && channel.pml4 == self.physical_source.pml4
+            && channel.tcb == self.physical_source.tcb
+            && self.reply_cap != 0 && self.generation != 0
+    }
+}
+
+/// Retry only the first, certified no-effect packet capture. A ready status is stored on the
+/// same PumpResult; its owner must restore and validate the physical GUI page before Reply.
+pub(crate) unsafe fn resume_gui_copyout_capture(
+    channel: &PumpChannel,
+    pump: &mut PumpResult,
+    effect_entered: &mut bool,
+) -> Result<bool, u32> {
+    use shared_ingress::owner::runtime;
+    let pending = pump.gui_copyout_pending.ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    if *effect_entered || pending.capture_state != GuiCopyoutCaptureState::BusyNoEffect
+        || !pending.matches_channel(channel)
+        || pump.reply_cap != pending.reply_cap
+        || runtime::channel_route(channel).ok().flatten() != Some(pending.route)
+        || runtime::dispatch(pending.route).ok() != Some(pending.dispatch)
+        || runtime::current_reply(pending.route).ok() != Some(pending.reply_cap)
+        || crate::provider_service_ingress::physical_win32k_provider(
+            channel, pending.route, pending.dispatch,
+        ).ok() != Some(pending.physical_source)
+        || pump.gui_copyout_reply.is_some()
+    {
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    }
+    match crate::service_sec_image::service_win32k_gui_client_info(
+        channel, pending.reply_cap, pending.badge, pending.mi,
+        pending.packet, pending.bytes, pending.generation, 0, effect_entered,
+    ) {
+        Err(retry) => {
+            if *effect_entered || retry.capture_state != GuiCopyoutCaptureState::BusyNoEffect
+                || retry.physical_source != pending.physical_source
+                || retry.route != pending.route
+                || retry.dispatch != pending.dispatch || retry.reply_cap != pending.reply_cap
+                || retry.packet != pending.packet || retry.bytes != pending.bytes
+                || retry.generation != pending.generation
+            {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            }
+            Ok(false)
+        }
+        Ok(status) => {
+            pump.gui_copyout_pending = None;
+            pump.gui_copyout_reply = Some(GuiCopyoutReply {
+                route: Some(pending.route), tcb: pending.tcb,
+                client_pi: pending.client_pi,
+                client_generation: pending.client_generation,
+                reply_cap: pending.reply_cap, status,
+            });
+            Ok(true)
+        }
+    }
 }
 
 impl GuiCopyoutReply {
@@ -2465,6 +2555,8 @@ pub(crate) struct PumpResult {
     /// The true service result and still-bound physical Reply. A nested parent owner decides
     /// whether its exact page is active before this Reply may be sent.
     pub gui_copyout_reply: Option<GuiCopyoutReply>,
+    /// Exact pinned packet and still-bound Reply after a no-effect pool lock refusal.
+    pub gui_copyout_pending: Option<GuiCopyoutPending>,
     /// The adapter refused this dispatch before the component was entered: no request was
     /// delivered, so the target keeps its retained Call and remains dispatchable.
     pub refused_before_entry: bool,
@@ -2504,7 +2596,7 @@ impl PumpResult {
             || self.ingress_yield.is_some() || self.service_wait_yield.is_some()
             || self.maintenance_yield.is_some() || self.nested_restore_yield.is_some()
             || self.nested_restore_quarantined.is_some()
-            || self.gui_copyout_reply.is_some()
+            || self.gui_copyout_reply.is_some() || self.gui_copyout_pending.is_some()
     }
 
     /// An adapter's genuine admission failure, never a provider completion or resumable yield.
@@ -2531,6 +2623,7 @@ impl PumpResult {
             nested_restore_quarantined: None,
             nested_restore_seh_retained: false,
             gui_copyout_reply: None,
+            gui_copyout_pending: None,
             refused_before_entry: true,
             wall_ip: 0,
             wall_addr: 0,
@@ -3085,24 +3178,50 @@ pub(crate) unsafe fn component_pump_continue_nested_restore_receive(
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
     component_pump_continue_receive_half_scoped(
-        ch, previous, false, previous.nested_restore_seh_retained, true, None, true,
+        ch, previous, false, previous.nested_restore_seh_retained, true, None, true, None,
     )
 }
 
-/// The root owner has retained the service result and verified that this parent's exact page
-/// is active. Enter the one pending Reply and continue its receive; a pre-entry refusal leaves
-/// the same typed result with the caller, while an entered effect is never replayed.
-pub(crate) unsafe fn component_pump_continue_nested_gui_copyout_reply(
-    ch: &PumpChannel,
-    previous: &PumpResult,
-) -> Result<PumpResult, u32> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GuiCopyoutClaimError {
+    BusyNoEffect,
+    InvalidIdentity,
+}
+
+impl GuiCopyoutClaimError {
+    pub(crate) const fn status(self) -> u32 {
+        match self {
+            Self::BusyNoEffect => nt_process::STATUS_INSUFFICIENT_RESOURCES,
+            Self::InvalidIdentity => nt_process::STATUS_INVALID_PARAMETER,
+        }
+    }
+}
+
+/// A live SEH slot is reserved before the outer owner marks the physical Reply entered.
+/// Dropping an unused claim retires that no-effect reservation without sending the Reply.
+pub(crate) struct GuiCopyoutReplyClaim {
+    channel: PumpChannel,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply_cap: u64,
+    seh: Option<hosted_seh_pump::SehLease>,
+}
+
+impl Drop for GuiCopyoutReplyClaim {
+    fn drop(&mut self) {
+        if let Some(mut seh) = self.seh.take() {
+            if !seh.finish(&self.channel, self.reply_cap, false) {
+                unsafe {
+                    crate::provider_bugcheck::report(0xc4, [self.reply_cap, self.channel.tcb, 0x583, 1]);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn exact_gui_copyout_reply(ch: &PumpChannel, previous: &PumpResult) -> Option<GuiCopyoutReply> {
     use shared_ingress::owner::runtime;
-    let Some(reply) = previous.gui_copyout_reply else {
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
-    };
-    let Some(route) = reply.route() else {
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
-    };
+    let reply = previous.gui_copyout_reply?;
+    let route = reply.route()?;
     if !reply.matches_channel(ch) || previous.reply_cap != reply.reply_cap()
         || previous.completed || previous.callback_suspended
         || previous.provider_wait_suspended() || previous.lpc_wait_suspended
@@ -3111,14 +3230,70 @@ pub(crate) unsafe fn component_pump_continue_nested_gui_copyout_reply(
         || previous.service_wait_yield.is_some() || previous.maintenance_yield.is_some()
         || previous.nested_restore_yield.is_some()
         || previous.nested_child_work.is_some()
+        || previous.gui_copyout_pending.is_some()
         || previous.nested_restore_quarantined.is_some()
         || runtime::channel_route(ch).ok().flatten() != Some(route)
         || runtime::current_reply(route).ok() != Some(reply.reply_cap())
     {
+        return None;
+    }
+    Some(reply)
+}
+
+/// This is the sole retryable pre-entry refusal for an ordinary ready GUI Reply. A failed
+/// SehLease claim does not mutate its slot or enter the physical Reply.
+pub(crate) unsafe fn claim_gui_copyout_reply(
+    ch: &PumpChannel,
+    previous: &PumpResult,
+    expected_dispatch: nt_component_suspension::LaneDispatchIdentity,
+) -> Result<GuiCopyoutReplyClaim, GuiCopyoutClaimError> {
+    use shared_ingress::owner::runtime;
+    let reply = exact_gui_copyout_reply(ch, previous)
+        .ok_or(GuiCopyoutClaimError::InvalidIdentity)?;
+    let route = reply.route().ok_or(GuiCopyoutClaimError::InvalidIdentity)?;
+    if runtime::dispatch(route).ok() != Some(expected_dispatch) {
+        return Err(GuiCopyoutClaimError::InvalidIdentity);
+    }
+    let Some(seh) = hosted_seh_pump::SehLease::claim(ch, reply.reply_cap(), false) else {
+        return Err(if exact_gui_copyout_reply(ch, previous).is_some()
+            && runtime::dispatch(route).ok() == Some(expected_dispatch) {
+            GuiCopyoutClaimError::BusyNoEffect
+        } else {
+            GuiCopyoutClaimError::InvalidIdentity
+        });
+    };
+    let claim = GuiCopyoutReplyClaim {
+        channel: *ch, dispatch: expected_dispatch,
+        reply_cap: reply.reply_cap(), seh: Some(seh),
+    };
+    if runtime::dispatch(route).ok() != Some(expected_dispatch) {
+        return Err(GuiCopyoutClaimError::InvalidIdentity);
+    }
+    Ok(claim)
+}
+
+/// Called only after the durable owner has marked its one-use Reply gate entered. Any error
+/// here is fenced as uncertain; the pre-entry SEH refusal was resolved by the claim phase.
+pub(crate) unsafe fn component_pump_continue_claimed_gui_copyout_reply(
+    ch: &PumpChannel,
+    previous: &PumpResult,
+    mut claim: GuiCopyoutReplyClaim,
+    retain_for_nested_parent: bool,
+) -> Result<PumpResult, u32> {
+    use shared_ingress::owner::runtime;
+    let reply = exact_gui_copyout_reply(ch, previous)
+        .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    let route = reply.route().ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    if claim.reply_cap != reply.reply_cap()
+        || claim.channel.ingress_route != ch.ingress_route
+        || claim.channel.tcb != ch.tcb || claim.channel.pml4 != ch.pml4
+        || runtime::dispatch(route).ok() != Some(claim.dispatch)
+    {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
+    let seh = claim.seh.take().ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
     component_pump_continue_receive_half_scoped(
-        ch, previous, false, false, true, Some(reply), true,
+        ch, previous, false, false, true, Some(reply), retain_for_nested_parent, Some(seh),
     )
 }
 
@@ -3174,7 +3349,7 @@ unsafe fn component_pump_continue_receive_half(
 ) -> Result<PumpResult, u32> {
     component_pump_continue_receive_half_scoped(
         ch, previous, serviced_scheduler_yield, resume_retained_seh,
-        return_on_seh_refusal, None, false,
+        return_on_seh_refusal, None, false, None,
     )
 }
 
@@ -3186,6 +3361,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
     return_on_seh_refusal: bool,
     gui_reply: Option<GuiCopyoutReply>,
     retain_gui_copyout_for_nested_parent: bool,
+    claimed_seh: Option<hosted_seh_pump::SehLease>,
 ) -> Result<PumpResult, u32> {
     if let Some(yielded) = previous.receive_yield() {
         crate::win32k_glue::trace_receive_phase(
@@ -3194,7 +3370,8 @@ unsafe fn component_pump_continue_receive_half_scoped(
     }
     crate::provider_bugcheck::stop_if_pending();
     let mut reply_cap = previous.reply_cap;
-    let Some(mut seh) = hosted_seh_pump::SehLease::claim(ch, reply_cap, resume_retained_seh) else {
+    let Some(mut seh) = claimed_seh.or_else(||
+        hosted_seh_pump::SehLease::claim(ch, reply_cap, resume_retained_seh)) else {
         if return_on_seh_refusal {
             return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
         }
@@ -4131,12 +4308,23 @@ unsafe fn component_pump_loop(
         } else if label == crate::win32k_subsystem::W32_GUI_CLIENT_INFO_LABEL
             && ch.caps.kind == ReqKind::Syscall
         {
-            let status = if shared_pump::authenticated_badge(ch, msg.badge) {
+            let mut effect_entered = false;
+            let result = if shared_pump::authenticated_badge(ch, msg.badge) {
                 crate::service_sec_image::service_win32k_gui_client_info(
                     ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3,
+                    &mut effect_entered,
                 )
             } else {
-                nt_process::STATUS_INVALID_PARAMETER as i32
+                Ok(nt_process::STATUS_INVALID_PARAMETER as i32)
+            };
+            let status = match result {
+                Ok(status) => status,
+                Err(pending) => {
+                    assert!(pending.capture_state != GuiCopyoutCaptureState::BusyNoEffect
+                        || !effect_entered, "GUI pool Busy followed a copyout effect");
+                    outcome.gui_copyout_pending = Some(pending);
+                    break;
+                }
             };
             match reply_to_gui_copyout_service(
                 ch, &msg, *reply_cap, status, retain_gui_copyout_for_nested_parent,
@@ -6839,7 +7027,7 @@ unsafe fn pump_finish_slice(
             || outcome.nested_restore_yield.is_some()
             || outcome.nested_child_work.is_some()
             || outcome.nested_restore_quarantined.is_some()
-            || outcome.gui_copyout_reply.is_some(),
+            || outcome.gui_copyout_reply.is_some() || outcome.gui_copyout_pending.is_some(),
         outcome.callback_suspended || outcome.provider_wait_suspended
             || outcome.provider_wait_capture_refusal.is_some() || outcome.lpc_wait_suspended,
     ) {
@@ -6873,6 +7061,7 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
         && outcome.nested_child_work.is_none()
         && outcome.nested_restore_quarantined.is_none()
         && outcome.gui_copyout_reply.is_none()
+        && outcome.gui_copyout_pending.is_none()
     {
         pump_wall_state_diag(ch, outcome);
         crate::print_str(b"[pump] WALL label=");
@@ -6957,7 +7146,7 @@ unsafe fn pump_result_from_outcome(
         || outcome.maintenance_yield.is_some()
         || outcome.nested_restore_yield.is_some()
         || matches!(outcome.nested_child_work, Some(NestedChildWorkState::Ready(_)))
-        || outcome.gui_copyout_reply.is_some()
+        || outcome.gui_copyout_reply.is_some() || outcome.gui_copyout_pending.is_some()
     {
         let status = nt_user_callback::STATUS_PENDING;
         (status, status as u32 as u64)
@@ -6997,6 +7186,7 @@ unsafe fn pump_result_from_outcome(
         nested_restore_quarantined: outcome.nested_restore_quarantined,
         nested_restore_seh_retained: outcome.nested_restore_seh_retained,
         gui_copyout_reply: outcome.gui_copyout_reply,
+        gui_copyout_pending: outcome.gui_copyout_pending,
         refused_before_entry: false,
         wall_ip: outcome.wall_ip,
         wall_addr: outcome.wall_addr,

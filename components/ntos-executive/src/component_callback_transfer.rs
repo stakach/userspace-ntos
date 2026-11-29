@@ -28,7 +28,7 @@ struct PreparedCallback {
 /// Owns one callback's immutable input and canonical parent through separately acknowledged
 /// preparation, private context installation, and callback-stack publication. The terminal
 /// coordinator retains the native reply and the stage ticket; this value never sends a Reply.
-pub(super) struct CallbackTransfer {
+pub(crate) struct CallbackTransfer {
     input: Vec<u8>,
     binding: Option<CallbackTransferBinding>,
     parent: Option<[u64; 20]>,
@@ -38,7 +38,7 @@ pub(super) struct CallbackTransfer {
 
 impl CallbackTransfer {
     /// Reserve and initialize all payload storage before the provider is resumed.
-    pub(super) fn reserve() -> Result<Self, u32> {
+    pub(crate) fn reserve() -> Result<Self, u32> {
         let _durable = crate::allocator::enter_durable();
         let mut input = Vec::new();
         input
@@ -71,7 +71,7 @@ impl CallbackTransfer {
 
     /// Capture while the provider still owns the shared-bank execution token. Later preparation
     /// reads only this owned input, never whichever request another lane published most recently.
-    pub(super) unsafe fn capture(
+    pub(crate) unsafe fn capture(
         &mut self,
         client: Win32kClientContext,
         lane: nt_component_suspension::LaneHandle,

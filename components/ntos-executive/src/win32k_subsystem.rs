@@ -9740,12 +9740,16 @@ unsafe fn publish_gui_client_info_for_dispatch(
         .and_then(Result::ok)
         .map(|(_, pin)| pin)
         .unwrap_or_else(|| crate::provider_bugcheck::report(0xc4, [W32_GUI_CLIENT_INFO_LABEL, address, 6, 0]));
+    let packet_generation = provider_pool_allocation_identity(address)
+        .map(|identity| identity.allocation_generation)
+        .filter(|generation| *generation != 0)
+        .unwrap_or_else(|| crate::provider_bugcheck::report(0xc4, [W32_GUI_CLIENT_INFO_LABEL, address, 7, 0]));
     write_volatile(address as *mut Win32kGuiClientInfoPacket, packet);
     let (words, raw, _, _, _) = crate::driver_launch::call_on4_raw(
         (W32_GUI_CLIENT_INFO_LABEL << 12) | 4,
         address,
         bytes,
-        0,
+        packet_generation,
         0,
     );
     if words != 1 || raw != 0 {

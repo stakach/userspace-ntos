@@ -687,6 +687,27 @@ pub(crate) unsafe fn select_and_restore_shared_resume_snapshot(
     dispatch: nt_user_callback::DispatchContext,
     client: Win32kClientContext,
 ) -> (bool, bool) {
+    match select_and_restore_shared_resume_snapshot_outcome(snapshot, dispatch, client) {
+        SharedResumeSelection::Applied => (true, true),
+        SharedResumeSelection::RefusedNoEffect => (false, false),
+        SharedResumeSelection::Indeterminate { selected } => (selected, false),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SharedResumeSelection {
+    RefusedNoEffect,
+    Applied,
+    Indeterminate { selected: bool },
+}
+
+/// Preserve whether a refused restore was certified pre-effect. A page write or client-window
+/// selection with uncertain outcome cannot authorize another physical GUI Reply attempt.
+pub(crate) unsafe fn select_and_restore_shared_resume_snapshot_outcome(
+    snapshot: SharedResumeSnapshot,
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+) -> SharedResumeSelection {
     let identity = nt_user_callback::SharedPageLeaseIdentity {
         dispatch, client: shared_page_client_identity(client),
     };
@@ -697,31 +718,30 @@ pub(crate) unsafe fn select_and_restore_shared_resume_snapshot(
     let Ok(parked) = parked else {
         // Another dispatch holds the page, or this one never parked: nothing is written and
         // the caller retains its pending owner.
-        return (false, false);
+        return SharedResumeSelection::RefusedNoEffect;
     };
     let Some(parked) = nt_user_callback::select_authoritative_resume_snapshot(
         identity, snapshot.header, snapshot.request[0], retained_full, parked,
     ) else {
         crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-identity");
-        return (false, false);
+        return SharedResumeSelection::Indeterminate { selected: false };
     };
     let snapshot = SharedResumeSnapshot::from_lease_snapshot(parked);
     if !super::select_win32k_client_window(client) {
         crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-select");
-        return (false, false);
+        return SharedResumeSelection::Indeterminate { selected: false };
     }
-    let restored = match restore_shared_resume_snapshot_effect(snapshot, dispatch, client) {
+    match restore_shared_resume_snapshot_effect(snapshot, dispatch, client) {
         SharedResumeRestoreEffect::Applied(page) => {
             crate::win32k_shared_page_authority::audit_restored(
                 identity, page.lease_snapshot(client), b"resume");
-            true
+            SharedResumeSelection::Applied
         }
         SharedResumeRestoreEffect::NoPageWrite | SharedResumeRestoreEffect::Uncertain => {
             crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume");
-            false
+            SharedResumeSelection::Indeterminate { selected: true }
         }
-    };
-    (true, restored)
+    }
 }
 
 /// A provider-wait resume deferred behind its Source IOCTL child (or retained without effect):

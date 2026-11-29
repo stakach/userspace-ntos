@@ -40,6 +40,10 @@ impl NativeTerminal {
         payload
     }
 
+    pub(super) fn take_callback(&mut self) -> Option<component_callback_transfer::CallbackTransfer> {
+        self.callback.take()
+    }
+
     pub(super) const fn completed(dispatch: win32k_glue::CompletedWin32kDispatch) -> Self {
         Self {
             returned: NativeReturn::Hosted(dispatch),
@@ -242,6 +246,7 @@ struct PendingSharedReturn {
     ready: bool,
     maintenance_ticket: Option<root_maintenance_owner::RootMaintenanceTicket>,
     nested_ticket: Option<nested_restore_owner::NestedRestoreOwnerTicket>,
+    gui_ticket: Option<win32k_glue::ordinary_gui_copyout_owner::Ticket>,
     continue_repark: Option<nt_component_suspension::SharedContinueRepark>,
 }
 
@@ -255,6 +260,7 @@ impl PendingSharedReturn {
         ready: bool,
         maintenance_ticket: Option<root_maintenance_owner::RootMaintenanceTicket>,
         nested_ticket: Option<nested_restore_owner::NestedRestoreOwnerTicket>,
+        gui_ticket: Option<win32k_glue::ordinary_gui_copyout_owner::Ticket>,
     ) -> Option<Self> {
         let continue_repark = match action {
             SharedReturn::ContinueAndRepark(token) => Some(
@@ -267,6 +273,7 @@ impl PendingSharedReturn {
         Some(Self {
             route, dispatch, reply, action, entered: false, ready,
             maintenance_ticket, nested_ticket, continue_repark,
+            gui_ticket,
         })
     }
 }
@@ -297,7 +304,7 @@ unsafe fn reserve_root_maintenance_shared_return(
         return false;
     }
     let Some(pending) = PendingSharedReturn::new(
-        route, dispatch, reply, action, false, Some(ticket), None,
+        route, dispatch, reply, action, false, Some(ticket), None, None,
     ) else { return false; };
     (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index] = Some(pending);
     true
@@ -320,7 +327,33 @@ unsafe fn reserve_nested_restore_shared_return(
         || (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].is_some()
     { return false; }
     let Some(pending) = PendingSharedReturn::new(
-        route, dispatch, reply, action, false, None, Some(ticket),
+        route, dispatch, reply, action, false, None, Some(ticket), None,
+    ) else { return false; };
+    (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index] = Some(pending);
+    true
+}
+
+unsafe fn reserve_ordinary_gui_shared_return(
+    identity: TerminalIdentity,
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    action: SharedReturn,
+    ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
+) -> bool {
+    let index = identity.lane().index as usize;
+    let Some(snapshot) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
+        return false;
+    };
+    if index >= COMPONENT_EXECUTION_LANE_CAPACITY
+        || snapshot.channel.ingress_route != Some(route)
+        || snapshot.dispatch.lane != dispatch.lane()
+        || snapshot.pump.reply_cap != reply
+        || !win32k_glue::ordinary_gui_copyout_owner::can_retire_terminal(ticket, identity)
+        || (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].is_some()
+    { return false; }
+    let Some(pending) = PendingSharedReturn::new(
+        route, dispatch, reply, action, false, None, None, Some(ticket),
     ) else { return false; };
     (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index] = Some(pending);
     true
@@ -352,6 +385,7 @@ pub(super) unsafe fn drain_shared_returns() -> u64 {
         if !pending.ready {
             let maintenance_ticket = pending.maintenance_ticket;
             let nested_ticket = pending.nested_ticket;
+            let gui_ticket = pending.gui_ticket;
             if let Some(ticket) = maintenance_ticket {
                 // Pure terminal retirement may already have succeeded when a physical owner
                 // retirement refused. Keep this reservation fenced until the exact row retires.
@@ -359,15 +393,20 @@ pub(super) unsafe fn drain_shared_returns() -> u64 {
             } else if let Some(ticket) = nested_ticket {
                 if !nested_restore_owner::retire_terminal(ticket) { continue; }
                 (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))[index] = None;
+            } else if let Some(ticket) = gui_ticket {
+                if !win32k_glue::ordinary_gui_copyout_owner::retire_terminal(ticket) { continue; }
+                (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))[index] = None;
             } else { continue; }
             let Some(pending) = (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index]
                 .as_mut() else { continue };
             if pending.ready || pending.maintenance_ticket != maintenance_ticket
                 || pending.nested_ticket != nested_ticket
+                || pending.gui_ticket != gui_ticket
             { continue; }
             pending.ready = true;
             pending.maintenance_ticket = None;
             pending.nested_ticket = None;
+            pending.gui_ticket = None;
         }
         let Some(pending) = (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].as_ref()
         else { continue };
@@ -1074,6 +1113,10 @@ pub(super) unsafe fn drain(
                     PendingComponentDispatch::NestedRestore(pending) => Some(pending.ticket),
                     _ => None,
                 };
+                let gui_ticket = match continuation.pending {
+                    PendingComponentDispatch::GuiCopyout(pending) => Some(pending.ticket),
+                    _ => None,
+                };
                 if matches!(continuation.pending, PendingComponentDispatch::RootMaintenance(_))
                     && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
                         || !maintenance_ticket.is_some_and(|ticket| root_maintenance_owner::can_retire(ticket)))
@@ -1105,6 +1148,24 @@ pub(super) unsafe fn drain(
                 }
                 if let (Some(ticket), Some((route, dispatch, action))) = (nested_ticket, shared) {
                     if !reserve_nested_restore_shared_return(
+                        identity, route, dispatch, reply_object, action, ticket,
+                    ) {
+                        cursor = Some(order);
+                        continue;
+                    }
+                }
+                if matches!(continuation.pending, PendingComponentDispatch::GuiCopyout(_))
+                    && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
+                        || !gui_ticket.is_some_and(|ticket|
+                            win32k_glue::ordinary_gui_copyout_owner::can_retire_terminal(ticket, identity)))
+                {
+                    report_retained_failure(identity.lane(), b"ordinary-gui-owner-missing",
+                        None, Some(phase), callback_owned);
+                    cursor = Some(order);
+                    continue;
+                }
+                if let (Some(ticket), Some((route, dispatch, action))) = (gui_ticket, shared) {
+                    if !reserve_ordinary_gui_shared_return(
                         identity, route, dispatch, reply_object, action, ticket,
                     ) {
                         cursor = Some(order);
@@ -1159,9 +1220,36 @@ pub(super) unsafe fn drain(
                                 false
                             }
                         }
+                    } else if let Some(ticket) = gui_ticket {
+                        match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                            .finish_shared_gui_copyout_terminal(
+                                route, dispatch, identity, reply_object, local,
+                            ) {
+                            Ok(Some(_retired)) => {
+                                let owner_retired = win32k_glue::ordinary_gui_copyout_owner::retire_terminal(ticket);
+                                if owner_retired {
+                                    let index = identity.lane().index as usize;
+                                    if let Some(pending) =
+                                        (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index]
+                                            .as_mut()
+                                    {
+                                        pending.ready = true;
+                                        pending.gui_ticket = None;
+                                    }
+                                    (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))
+                                        [identity.lane().index as usize] = None;
+                                }
+                                owner_retired
+                            }
+                            Ok(None) | Err(_) => {
+                                (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))
+                                    [identity.lane().index as usize] = None;
+                                false
+                            }
+                        }
                     } else {
                     if let Some(pending) = PendingSharedReturn::new(
-                        route, dispatch, reply_object, action, true, None, None,
+                        route, dispatch, reply_object, action, true, None, None, None,
                     ) {
                         match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
                             .finish_shared_terminal(route, dispatch, identity, reply_object, local)

@@ -142,6 +142,79 @@ fn ack_all(lanes: &mut Lanes, terminal: TerminalIdentity) {
 }
 
 #[test]
+fn ordinary_gui_terminal_refuses_stale_reply_and_retires_only_after_ack() {
+    let mut lanes = Lanes::new(2, 4);
+    let mut peers = peer_registry::PeerRegistry::new(20, 2);
+    let (lane, mut registration) = lanes.allocate_shared_staged(
+        &mut peers, 1, 2,
+        LaneBinding { executor_id: 10, receive_endpoint: 20, reply_object: 30 },
+    ).unwrap();
+    let route = peers.publish_lane(&mut registration, 1, 2, &lanes).unwrap();
+    lanes.begin_startup(lane, 30, |_, _| Ok::<_, u8>(ReplyBindingObservation::Free)).unwrap();
+    lanes.complete_startup(lane, 30, bound).unwrap();
+    lanes.begin_dispatch(lane, 30).unwrap();
+    let dispatch = lanes.active_dispatch_identity(lane).unwrap().unwrap();
+    let owner = SuspensionOwner { provider_domain: 1, provider_generation: 2,
+        caller: SuspensionCaller::Kernel { lane }, dispatch_id: dispatch.epoch() };
+
+    let refused = lanes.retain_gui_copyout_terminal_owned(
+        route, dispatch, 31, owner, 7, 1, 123, 789,
+    );
+    assert!(refused.is_err());
+    assert_eq!(lanes.suspension_count(lane), Ok(0));
+    let terminal = lanes.retain_gui_copyout_terminal_owned(
+        route, dispatch, 30, owner, 7, 1, 123, 789,
+    ).unwrap();
+    assert_eq!(terminal.key(), SuspensionKey::gui_copyout(7));
+    assert!(lanes.finish_shared_gui_copyout_terminal(
+        route, dispatch, terminal, 30, Ok(())
+    ).is_err());
+    for stage in [TerminalStage::Output, TerminalStage::Context,
+        TerminalStage::Publication, TerminalStage::Reply] {
+        let mut attempt = lanes.begin_terminal_stage(terminal, 30, stage).unwrap();
+        lanes.record_terminal_stage(&mut attempt, 30, TerminalStageOutcome::Acknowledged).unwrap();
+    }
+    let retired = lanes.finish_shared_gui_copyout_terminal(
+        route, dispatch, terminal, 30, Ok(()),
+    ).unwrap().unwrap();
+    assert_eq!(retired.continuation, 123);
+    assert_eq!(retired.payload, 789);
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::Running));
+    assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
+}
+
+#[test]
+fn ordinary_gui_callback_token_publishes_only_after_terminal_ack() {
+    let mut lanes = Lanes::new(2, 4);
+    let mut peers = peer_registry::PeerRegistry::new(20, 2);
+    let (lane, mut registration) = lanes.allocate_shared_staged(
+        &mut peers, 1, 2,
+        LaneBinding { executor_id: 10, receive_endpoint: 20, reply_object: 30 },
+    ).unwrap();
+    let route = peers.publish_lane(&mut registration, 1, 2, &lanes).unwrap();
+    lanes.begin_startup(lane, 30, |_, _| Ok::<_, u8>(ReplyBindingObservation::Free)).unwrap();
+    lanes.complete_startup(lane, 30, bound).unwrap();
+    lanes.begin_dispatch(lane, 30).unwrap();
+    let dispatch = lanes.active_dispatch_identity(lane).unwrap().unwrap();
+    let owner = SuspensionOwner { provider_domain: 1, provider_generation: 2,
+        caller: SuspensionCaller::Kernel { lane }, dispatch_id: dispatch.epoch() };
+    let terminal = lanes.retain_gui_copyout_callback_terminal_owned(
+        route, dispatch, 30, owner, 8, 77, 1, 123, 789,
+    ).unwrap();
+    assert_eq!(lanes.external_top(lane), Ok(None));
+    for stage in [TerminalStage::Output, TerminalStage::Context,
+        TerminalStage::Publication, TerminalStage::Reply] {
+        let mut attempt = lanes.begin_terminal_stage(terminal, 30, stage).unwrap();
+        lanes.record_terminal_stage(&mut attempt, 30, TerminalStageOutcome::Acknowledged).unwrap();
+    }
+    let retired = lanes.finish_shared_gui_copyout_terminal(
+        route, dispatch, terminal, 30, Ok(()),
+    ).unwrap().unwrap();
+    assert_eq!(retired.continuation, 123);
+    assert_eq!(lanes.external_top(lane), Ok(Some(77)));
+}
+
+#[test]
 fn shared_root_maintenance_retires_only_after_reply_ack_and_keeps_dispatch_epoch() {
     let mut lanes = Lanes::new(2, 4);
     let mut peers = peer_registry::PeerRegistry::new(20, 2);

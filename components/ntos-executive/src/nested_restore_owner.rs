@@ -36,6 +36,11 @@ struct Row {
     due_at: u64,
     shared_leases: nt_user_callback::SharedPageLeaseStack<2>,
     displaced_shared_resume: Option<win32k_glue::SharedResumeSnapshot>,
+    pending_gui_copyout: Option<crate::spawn_hosts::PumpResult>,
+    gui_copyout_effect_entered: bool,
+    /// Native GUI capture, claim or Reply may reenter and grow ROWS. Keep the original pump
+    /// in this row while refusing another pass for the same ticket.
+    gui_copyout_in_flight: bool,
     quarantined_parent_pump: Option<crate::spawn_hosts::PumpResult>,
     quarantined_child_pump: Option<QuarantinedChildPump>,
     quarantined_child_job_result: Option<QuarantinedChildJobResult>,
@@ -240,6 +245,9 @@ unsafe fn prepare_row(
         due_at: if root_already_parked { monotonic_time_100ns() } else { 0 },
         shared_leases: nt_user_callback::SharedPageLeaseStack::new(),
         displaced_shared_resume: None,
+        pending_gui_copyout: None,
+        gui_copyout_effect_entered: false,
+        gui_copyout_in_flight: false,
         quarantined_parent_pump: None,
         quarantined_child_pump: None,
         quarantined_child_job_result: None,
@@ -293,10 +301,14 @@ pub(crate) unsafe fn next_retry() -> Option<NestedRestoreOwnerTicket> {
     let now = monotonic_time_100ns();
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, row)| {
         let row = row.as_ref()?;
-        (row.root_parked && row.due_at <= now && row.callback_failure.is_none()
+        (row.root_parked && row.due_at <= now && !row.gui_copyout_in_flight
+            && row.callback_failure.is_none()
             && (!row.result_entered || row.result.is_some())
+            && (row.frame.phase() != NestedRestorePhase::Receiving
+                || row.pending_gui_copyout.is_some())
             && matches!(row.frame.phase(),
             NestedRestorePhase::Retained | NestedRestorePhase::Restored
+                | NestedRestorePhase::Receiving
                 | NestedRestorePhase::ResultRetained))
             .then_some(NestedRestoreOwnerTicket {
                 index, generation: row.generation, key: row.frame.key(),
@@ -306,10 +318,14 @@ pub(crate) unsafe fn next_retry() -> Option<NestedRestoreOwnerTicket> {
 
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten()
-        .filter(|row| row.root_parked && row.callback_failure.is_none()
+        .filter(|row| row.root_parked && !row.gui_copyout_in_flight
+            && row.callback_failure.is_none()
             && (!row.result_entered || row.result.is_some())
+            && (row.frame.phase() != NestedRestorePhase::Receiving
+                || row.pending_gui_copyout.is_some())
             && matches!(row.frame.phase(),
             NestedRestorePhase::Retained | NestedRestorePhase::Restored
+                | NestedRestorePhase::Receiving
                 | NestedRestorePhase::ResultRetained))
         .map(|row| row.due_at)
         .min()
@@ -596,6 +612,21 @@ pub(crate) enum NestedRestorePassOutcome {
     ResultRetained,
 }
 
+/// Confirm that this parent still owns the singleton publication before a retained GUI
+/// copyout or Reply enters any native effect. A displaced page is an ordinary refusal.
+unsafe fn nested_gui_page_active(pending: win32k_glue::PendingNestedRestoreDispatch) -> bool {
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch: pending.snapshot.dispatch,
+        client: win32k_glue::shared_page_client_identity(pending.snapshot.client),
+    };
+    let physical = win32k_glue::try_capture_exact_shared_resume_snapshot(
+        pending.snapshot.dispatch, pending.snapshot.client,
+    ).and_then(|snapshot| snapshot.lease_snapshot(pending.snapshot.client));
+    crate::win32k_shared_page_authority::admit_exact_reply(
+        identity, physical.as_ref(), (),
+    ).is_ok()
+}
+
 /// One outer turn advances at most one physical restore or receive-half entry. The frame phase
 /// is committed before each fallible effect; a later turn cannot replay an acknowledged restore
 /// or an already-entered receive. Terminal/wait transfer consumes only `ResultRetained`.
@@ -603,20 +634,25 @@ pub(crate) unsafe fn run_one(
     ticket: NestedRestoreOwnerTicket,
 ) -> NestedRestorePassOutcome {
     let Some(pending) = pending(ticket) else { return NestedRestorePassOutcome::Refused; };
-    let row = (&mut *core::ptr::addr_of_mut!(ROWS))
-        .get_mut(ticket.index).and_then(Option::as_mut);
-    let Some(row) = row else { return NestedRestorePassOutcome::Refused; };
-    if !exact(row, ticket) || !row.root_parked || !row.return_target.can_resume() {
-        return NestedRestorePassOutcome::Refused;
-    }
-    if row.frame.phase() == NestedRestorePhase::ResultRetained {
-        return NestedRestorePassOutcome::ResultRetained;
-    }
-    if row.frame.phase() == NestedRestorePhase::Retained {
-        if row.frame.begin_retry(ticket.key).is_err() {
+    let restoring = {
+        let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut);
+        let Some(row) = row else { return NestedRestorePassOutcome::Refused; };
+        if !exact(row, ticket) || !row.root_parked || !row.return_target.can_resume()
+            || row.gui_copyout_in_flight
+        {
             return NestedRestorePassOutcome::Refused;
         }
-        // End the row borrow before the nested pump may allocate, invoke IPC or access the owner.
+        if row.frame.phase() == NestedRestorePhase::ResultRetained {
+            return NestedRestorePassOutcome::ResultRetained;
+        }
+        let restoring = row.frame.phase() == NestedRestorePhase::Retained;
+        if restoring && row.frame.begin_retry(ticket.key).is_err() {
+            return NestedRestorePassOutcome::Refused;
+        }
+        restoring
+    };
+    if restoring {
         let restore = crate::spawn_hosts::component_pump_restore_nested_parent(
             &pending.snapshot.channel, &pending.snapshot.pump,
         );
@@ -640,59 +676,216 @@ pub(crate) unsafe fn run_one(
             }
         }
     }
-    let row = (&mut *core::ptr::addr_of_mut!(ROWS))
-        .get_mut(ticket.index).and_then(Option::as_mut);
-    let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
-    if !exact(row, ticket) { return NestedRestorePassOutcome::Quarantined; }
-    if row.callback_reservation.is_none() {
-        let Ok(reservation) = component_callback_transfer::CallbackTransfer::reserve() else {
-            return NestedRestorePassOutcome::Refused;
-        };
-        row.callback_reservation = Some(reservation);
-    }
-    if row.frame.begin_receive(ticket.key).is_err() {
+    let has_pending_gui = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref)
+        .is_some_and(|row| exact(row, ticket)
+            && row.frame.phase() == NestedRestorePhase::Receiving
+            && row.pending_gui_copyout.is_some());
+    if has_pending_gui && !nested_gui_page_active(pending)
+    {
         return NestedRestorePassOutcome::Refused;
     }
-    let result = win32k_glue::resume_suspended_nested_restore_receive(pending);
-    let row = (&mut *core::ptr::addr_of_mut!(ROWS))
-        .get_mut(ticket.index).and_then(Option::as_mut);
-    let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
-    if !exact(row, ticket) { return NestedRestorePassOutcome::Quarantined; }
-    if row.frame.phase() != NestedRestorePhase::Receiving {
-        row.quarantined_parent_pump = result.ok();
-        return NestedRestorePassOutcome::Quarantined;
-    }
-    let mut pump = match result {
-        Ok(pump) => pump,
-        Err(_) => {
-            // Client-window selection can have native mapping effects before it refuses.
-            // Without a separate certified no-effect receipt the receive entry cannot replay.
+    let receiving = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref)
+        .is_some_and(|row| exact(row, ticket)
+            && row.frame.phase() == NestedRestorePhase::Receiving);
+    let mut pump = if receiving {
+        // The receive half already entered. Retry only the packet capture certified to have
+        // made no effect. Copy the pump before native service can reenter and grow ROWS.
+        let (mut retained, mut effect_entered) = {
+            let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut);
+            let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+            if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving
+                || row.gui_copyout_in_flight
+            {
+                return NestedRestorePassOutcome::Quarantined;
+            }
+            let Some(retained) = row.pending_gui_copyout else {
+                return NestedRestorePassOutcome::Quarantined;
+            };
+            row.gui_copyout_in_flight = true;
+            (retained, row.gui_copyout_effect_entered)
+        };
+        let attempt = if retained.gui_copyout_pending.is_some() {
+            Some(win32k_glue::resume_nested_gui_copyout_capture(
+                pending, &mut retained, &mut effect_entered,
+            ))
+        } else { None };
+        let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut);
+        let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+        if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving
+            || row.pending_gui_copyout.is_none() || !row.gui_copyout_in_flight
+        {
+            return NestedRestorePassOutcome::Quarantined;
+        }
+        row.gui_copyout_effect_entered = effect_entered;
+        row.gui_copyout_in_flight = false;
+        match attempt {
+            Some(Ok(false)) => return NestedRestorePassOutcome::Refused,
+            Some(Err(_)) => {
+                row.quarantined_parent_pump = Some(retained);
+                row.pending_gui_copyout = None;
+                let _ = row.frame.quarantine_receive(ticket.key);
+                return NestedRestorePassOutcome::Quarantined;
+            }
+            Some(Ok(true)) | None => {}
+        }
+        if retained.gui_copyout_reply.is_none() {
+            row.quarantined_parent_pump = Some(retained);
+            row.pending_gui_copyout = None;
             let _ = row.frame.quarantine_receive(ticket.key);
             return NestedRestorePassOutcome::Quarantined;
+        }
+        row.pending_gui_copyout = None;
+        retained
+    } else {
+        let needs_reservation = (&*core::ptr::addr_of!(ROWS))
+            .get(ticket.index).and_then(Option::as_ref)
+            .is_some_and(|row| exact(row, ticket) && row.callback_reservation.is_none());
+        let reservation = if needs_reservation {
+            let Ok(reservation) = component_callback_transfer::CallbackTransfer::reserve() else {
+                return NestedRestorePassOutcome::Refused;
+            };
+            Some(reservation)
+        } else { None };
+        {
+            let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut);
+            let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+            if !exact(row, ticket) { return NestedRestorePassOutcome::Quarantined; }
+            if row.callback_reservation.is_none() {
+                row.callback_reservation = reservation;
+            }
+            if row.frame.begin_receive(ticket.key).is_err() {
+                return NestedRestorePassOutcome::Refused;
+            }
+        }
+        let result = win32k_glue::resume_suspended_nested_restore_receive(pending);
+        let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut);
+        let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+        if !exact(row, ticket) { return NestedRestorePassOutcome::Quarantined; }
+        if row.frame.phase() != NestedRestorePhase::Receiving {
+            row.quarantined_parent_pump = result.ok();
+            return NestedRestorePassOutcome::Quarantined;
+        }
+        match result {
+            Ok(pump) => pump,
+            Err(_) => {
+                // An entered receive may have mapping effects; it is never replayed.
+                let _ = row.frame.quarantine_receive(ticket.key);
+                return NestedRestorePassOutcome::Quarantined;
+            }
         }
     };
-    while let Some(reply) = pump.gui_copyout_reply {
+    if pump.gui_copyout_pending.is_some() {
         let row = (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut);
         let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
-        if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
-            return NestedRestorePassOutcome::Quarantined;
-        }
-        // This row is the durable owner before any physical Reply is attempted. A child Reply
-        // must never be parked behind the parent it is needed to restore.
-        row.quarantined_parent_pump = Some(pump);
-        if !reply.matches_channel(&pending.snapshot.channel)
-            || reply.route() != Some(ticket.key.scope().route())
-            || reply.reply_cap() != ticket.key.parent_reply()
+        if pump.gui_copyout_pending.is_some_and(|copyout|
+            copyout.capture_state == crate::spawn_hosts::GuiCopyoutCaptureState::Indeterminate)
         {
+            row.quarantined_parent_pump = Some(pump);
             let _ = row.frame.quarantine_receive(ticket.key);
             return NestedRestorePassOutcome::Quarantined;
         }
-        let continued = win32k_glue::resume_nested_gui_copyout_reply(pending, pump);
+        if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving
+            || !pump.gui_copyout_pending.is_some_and(|copyout|
+                copyout.matches_channel(&pending.snapshot.channel)
+                    && copyout.reply_cap == ticket.key.parent_reply())
+        {
+            row.quarantined_parent_pump = Some(pump);
+            let _ = row.frame.quarantine_receive(ticket.key);
+            return NestedRestorePassOutcome::Quarantined;
+        }
+        row.pending_gui_copyout = Some(pump);
+        return NestedRestorePassOutcome::Refused;
+    }
+    while let Some(reply) = pump.gui_copyout_reply {
+        // A displaced page is a certified pre-effect refusal. Retain the already-completed
+        // copyout and its original Reply; the next turn must not capture or copy out again.
+        if !nested_gui_page_active(pending) {
+            let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut);
+            let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+            if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+                return NestedRestorePassOutcome::Quarantined;
+            }
+            row.pending_gui_copyout = Some(pump);
+            row.gui_copyout_in_flight = false;
+            return NestedRestorePassOutcome::Refused;
+        }
+        {
+            let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut);
+            let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+            if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+                return NestedRestorePassOutcome::Quarantined;
+            }
+            // The claim is pre-effect, but it may reenter. Retain the pump before entering it.
+            row.pending_gui_copyout = Some(pump);
+            row.gui_copyout_in_flight = true;
+        }
+        let claim = match crate::spawn_hosts::claim_gui_copyout_reply(
+            &pending.snapshot.channel, &pump, ticket.key.scope().dispatch(),
+        ) {
+            Ok(claim) => claim,
+            Err(crate::spawn_hosts::GuiCopyoutClaimError::BusyNoEffect) => {
+                let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+                    .get_mut(ticket.index).and_then(Option::as_mut);
+                let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+                if !exact(row, ticket) || !row.gui_copyout_in_flight {
+                    return NestedRestorePassOutcome::Quarantined;
+                }
+                row.pending_gui_copyout = Some(pump);
+                row.gui_copyout_in_flight = false;
+                return NestedRestorePassOutcome::Refused;
+            }
+            Err(crate::spawn_hosts::GuiCopyoutClaimError::InvalidIdentity) => {
+                let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+                    .get_mut(ticket.index).and_then(Option::as_mut);
+                let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+                if !exact(row, ticket) || !row.gui_copyout_in_flight {
+                    return NestedRestorePassOutcome::Quarantined;
+                }
+                row.pending_gui_copyout = None;
+                row.quarantined_parent_pump = Some(pump);
+                row.gui_copyout_in_flight = false;
+                let _ = row.frame.quarantine_receive(ticket.key);
+                return NestedRestorePassOutcome::Quarantined;
+            }
+        };
+        // This row is the durable owner before any physical Reply is attempted. A child Reply
+        // must never be parked behind the parent it is needed to restore.
+        {
+            let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut);
+            let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+            if !exact(row, ticket) || !row.gui_copyout_in_flight
+                || row.frame.phase() != NestedRestorePhase::Receiving
+            {
+                return NestedRestorePassOutcome::Quarantined;
+            }
+            row.pending_gui_copyout = None;
+            row.quarantined_parent_pump = Some(pump);
+            if !reply.matches_channel(&pending.snapshot.channel)
+                || reply.route() != Some(ticket.key.scope().route())
+                || reply.reply_cap() != ticket.key.parent_reply()
+            {
+                row.gui_copyout_in_flight = false;
+                let _ = row.frame.quarantine_receive(ticket.key);
+                return NestedRestorePassOutcome::Quarantined;
+            }
+        }
+        let continued = win32k_glue::resume_nested_gui_copyout_reply(pending, pump, claim);
         let row = (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut);
         let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
-        if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+        if !exact(row, ticket) || !row.gui_copyout_in_flight
+            || row.frame.phase() != NestedRestorePhase::Receiving
+        {
             return NestedRestorePassOutcome::Quarantined;
         }
         match continued {
@@ -701,26 +894,52 @@ pub(crate) unsafe fn run_one(
                 // may yield another Reply, which is retained by this same row on the next pass.
                 row.quarantined_parent_pump = None;
                 pump = next;
+                if pump.gui_copyout_pending.is_some() {
+                    row.pending_gui_copyout = Some(pump);
+                    row.gui_copyout_effect_entered = false;
+                    row.gui_copyout_in_flight = false;
+                    return NestedRestorePassOutcome::Refused;
+                }
+                if pump.gui_copyout_reply.is_some() {
+                    // Keep the next ready Reply and the in-flight fence across its page probe.
+                    row.pending_gui_copyout = Some(pump);
+                    row.gui_copyout_in_flight = true;
+                }
             }
             Err(_) => {
                 // The effect is not certified as absent, so retain and fence its one-shot Reply.
+                row.gui_copyout_in_flight = false;
                 let _ = row.frame.quarantine_receive(ticket.key);
                 return NestedRestorePassOutcome::Quarantined;
             }
         }
     }
+    let mut next = pending;
+    next.snapshot.pump = pump;
+    {
+        let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut);
+        let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+        if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+            return NestedRestorePassOutcome::Quarantined;
+        }
+        row.quarantined_parent_pump = Some(pump);
+        row.gui_copyout_in_flight = true;
+    }
+    let shared_resume = win32k_glue::try_capture_exact_shared_resume_snapshot(
+        pending.snapshot.dispatch, pending.snapshot.client,
+    );
     let row = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut);
     let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
-    if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+    if !exact(row, ticket) || !row.gui_copyout_in_flight
+        || row.frame.phase() != NestedRestorePhase::Receiving
+    {
         return NestedRestorePassOutcome::Quarantined;
     }
-    let mut next = pending;
-    next.snapshot.pump = pump;
-    let Some(shared_resume) = win32k_glue::try_capture_exact_shared_resume_snapshot(
-        pending.snapshot.dispatch, pending.snapshot.client,
-    ) else {
+    let Some(shared_resume) = shared_resume else {
         row.quarantined_parent_pump = Some(pump);
+        row.gui_copyout_in_flight = false;
         let _ = row.frame.quarantine_receive(ticket.key);
         return NestedRestorePassOutcome::Quarantined;
     };
@@ -728,8 +947,12 @@ pub(crate) unsafe fn run_one(
     row.displaced_shared_resume = None;
     if let Err((_, retained)) = row.frame.record_receive_result(ticket.key, next) {
         row.quarantined_parent_pump = Some(retained.snapshot.pump);
+        row.gui_copyout_in_flight = false;
         return NestedRestorePassOutcome::Quarantined;
     }
+    row.pending_gui_copyout = None;
+    row.quarantined_parent_pump = None;
+    row.gui_copyout_in_flight = false;
     NestedRestorePassOutcome::ResultRetained
 }
 

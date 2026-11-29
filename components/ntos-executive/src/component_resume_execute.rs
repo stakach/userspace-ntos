@@ -38,6 +38,7 @@ fn trace_repark_failure(
         Some(PendingComponentDispatch::ServiceWait(_)) => b"service-wait",
         Some(PendingComponentDispatch::RootMaintenance(_)) => b"root-maintenance",
         Some(PendingComponentDispatch::NestedRestore(_)) => b"nested-restore",
+        Some(PendingComponentDispatch::GuiCopyout(_)) => b"gui-copyout",
     });
     print_str(b" error=");
     print_str(match error {
@@ -105,7 +106,8 @@ pub(crate) unsafe fn run_hosted(
     };
     if matches!(continuation.pending, PendingComponentDispatch::Receive(_)
         | PendingComponentDispatch::RootMaintenance(_)
-        | PendingComponentDispatch::NestedRestore(_)) {
+        | PendingComponentDispatch::NestedRestore(_)
+        | PendingComponentDispatch::GuiCopyout(_)) {
         trace_preclaim_refusal(b"unsupported-pending-kind", trace_lane, trace_key, trace_owner, 0);
         return None;
     }
@@ -249,6 +251,7 @@ pub(crate) unsafe fn run_hosted(
         }
         PendingComponentDispatch::RootMaintenance(_) => return None,
         PendingComponentDispatch::NestedRestore(_) => return None,
+        PendingComponentDispatch::GuiCopyout(_) => return None,
         PendingComponentDispatch::ServiceWait(pending) => {
             let traced = pending.snapshot.callback_token.map(|token| {
                 (pending.snapshot.dispatch, pending.snapshot.client, pending.yielded.token, token)
@@ -908,7 +911,8 @@ unsafe fn finish_hosted_resume(
                 }
                 PendingComponentDispatch::Receive(_) | PendingComponentDispatch::ServiceWait(_)
                 | PendingComponentDispatch::RootMaintenance(_)
-                | PendingComponentDispatch::NestedRestore(_) => {
+                | PendingComponentDispatch::NestedRestore(_)
+                | PendingComponentDispatch::GuiCopyout(_) => {
                     unreachable!("nested and service waits transfer before readiness admission")
                 }
             }

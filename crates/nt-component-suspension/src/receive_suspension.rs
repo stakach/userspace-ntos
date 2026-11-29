@@ -38,7 +38,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
                     }),
                 SuspensionKind::ServiceWait | SuspensionKind::ProviderWait
                     | SuspensionKind::LpcRequest | SuspensionKind::RootMaintenance => frame.nested_child.is_some(),
-                SuspensionKind::NestedRestore => true,
+                SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout => true,
             }
             || !matches!(frame.phase, SuspensionPhase::Resuming { .. }
                 | SuspensionPhase::MaintenanceResuming { .. })

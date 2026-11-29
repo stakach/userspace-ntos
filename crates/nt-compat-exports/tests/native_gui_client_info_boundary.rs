@@ -42,8 +42,10 @@ fn gui_copyout_authenticates_before_capture_and_revalidates_before_teb_writes() 
     let mut calls = Calls::default();
     calls.visit_block(&function(&file, "service").block);
     let index = |name: &str| calls.0.iter().position(|call| call == name).unwrap();
-    assert!(index("authenticate_win32k_service_request") < index("capture_provider_pool_packet"));
-    assert!(index("capture_provider_pool_packet") < index("read_unaligned"));
+    let capture = index("try_capture_root_provider_pool_packet_by_generation");
+    assert!(index("authenticate_win32k_service_request") < index("physical_win32k_provider"));
+    assert!(index("physical_win32k_provider") < capture);
+    assert!(capture < index("read_unaligned"));
     assert!(index("read_unaligned") < index("capture"));
     assert!(index("capture") < index("map_win32k_user_heap_into_client"));
     assert!(index("map_win32k_user_heap_into_client") < index("values_for"));

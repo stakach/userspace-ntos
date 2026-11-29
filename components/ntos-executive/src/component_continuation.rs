@@ -10,6 +10,7 @@ pub(super) enum PendingComponentDispatch {
     ServiceWait(win32k_glue::PendingServiceWaitDispatch),
     RootMaintenance(win32k_glue::PendingRootMaintenanceDispatch),
     NestedRestore(PendingNestedTerminalDispatch),
+    GuiCopyout(PendingOrdinaryGuiTerminalDispatch),
 }
 
 /// A real returned receive half transferred from its independent nested parent owner. The
@@ -17,6 +18,12 @@ pub(super) enum PendingComponentDispatch {
 #[derive(Clone, Copy)]
 pub(super) struct PendingNestedTerminalDispatch {
     pub(super) ticket: nested_restore_owner::NestedRestoreOwnerTicket,
+    pub(super) client: win32k_glue::Win32kClientContext,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingOrdinaryGuiTerminalDispatch {
+    pub(super) ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
     pub(super) client: win32k_glue::Win32kClientContext,
 }
 
@@ -29,6 +36,7 @@ impl PendingComponentDispatch {
             Self::ServiceWait(pending) => pending.snapshot.client,
             Self::RootMaintenance(pending) => pending.snapshot.client,
             Self::NestedRestore(pending) => pending.client,
+            Self::GuiCopyout(pending) => pending.client,
         }
     }
 }
@@ -82,7 +90,7 @@ pub(super) struct HostedNativeContinuation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HostedContinuationDestination {
+pub(crate) enum HostedContinuationDestination {
     Win32k,
     InitialThread(nt_user_host::process_create_callout::InitialThreadReplyOrigin<HostedThreadRole>),
 }

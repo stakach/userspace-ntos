@@ -258,10 +258,31 @@ pub(crate) unsafe fn resume_suspended_nested_restore_receive(
     if let Ok(pump) = &result {
         // A GUI copyout Reply is still bound. Its row must retain and adjudicate that Reply
         // before page settlement may park this publication or a child may replace it.
-        if pump.gui_copyout_reply.is_some() { return result; }
+        if pump.gui_copyout_reply.is_some() || pump.gui_copyout_pending.is_some() {
+            return result;
+        }
         settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, pump,
             b"nested-restore-resume");
     }
+    result
+}
+
+/// Retry a nested GUI packet only with its original dispatch selected. The provider poll
+/// owner is derived from this active dispatch, so the saved Reply and packet generation alone
+/// cannot authorize copyout while a different nested frame occupies the shared page.
+pub(crate) unsafe fn resume_nested_gui_copyout_capture(
+    pending: PendingNestedRestoreDispatch,
+    pump: &mut crate::spawn_hosts::PumpResult,
+    effect_entered: &mut bool,
+) -> Result<bool, u32> {
+    let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+    core::ptr::write(
+        core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), pending.snapshot.dispatch,
+    );
+    let result = crate::spawn_hosts::resume_gui_copyout_capture(
+        &pending.snapshot.channel, pump, effect_entered,
+    );
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
     result
 }
 
@@ -270,6 +291,7 @@ pub(crate) unsafe fn resume_suspended_nested_restore_receive(
 pub(crate) unsafe fn resume_nested_gui_copyout_reply(
     pending: PendingNestedRestoreDispatch,
     pump: crate::spawn_hosts::PumpResult,
+    claim: crate::spawn_hosts::GuiCopyoutReplyClaim,
 ) -> Result<crate::spawn_hosts::PumpResult, u32> {
     let dispatch = pending.snapshot.dispatch;
     let client = pending.snapshot.client;
@@ -289,12 +311,12 @@ pub(crate) unsafe fn resume_nested_gui_copyout_reply(
     }
     let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
     core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), dispatch);
-    let result = crate::spawn_hosts::component_pump_continue_nested_gui_copyout_reply(
-        &pending.snapshot.channel, &pump,
+    let result = crate::spawn_hosts::component_pump_continue_claimed_gui_copyout_reply(
+        &pending.snapshot.channel, &pump, claim, true,
     );
     core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
     if let Ok(next) = &result {
-        if next.gui_copyout_reply.is_none() {
+        if next.gui_copyout_reply.is_none() && next.gui_copyout_pending.is_none() {
             settle_pump_page(dispatch, client, next, b"nested-gui-copyout-reply");
         }
     }
@@ -396,6 +418,7 @@ unsafe fn trace_receive_failure(
                 nt_component_suspension::SuspensionKind::LpcRequest => 4,
                 nt_component_suspension::SuspensionKind::RootMaintenance => 5,
                 nt_component_suspension::SuspensionKind::NestedRestore => 6,
+                nt_component_suspension::SuspensionKind::GuiCopyout => 8,
             });
             print_str(b"/");
             print_u64(frame.key.id);

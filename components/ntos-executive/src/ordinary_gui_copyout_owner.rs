@@ -1,0 +1,625 @@
+//! The original ordinary GUI Call and Reply while its client-info packet is copied out.
+//!
+//! Pool Busy is a certified pre-effect refusal. The returned pump stays here until the same
+//! pinned packet is captured; an uncertain effect or Reply never makes the Call replayable.
+
+use super::*;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Ticket {
+    index: usize,
+    generation: u64,
+}
+
+impl Ticket {
+    pub(crate) const fn generation(self) -> u64 { self.generation }
+}
+
+struct Row {
+    generation: u64,
+    snapshot: SuspendedPumpSnapshot,
+    effect_entered: bool,
+    /// A native capture, page write, or Reply can reenter this owner and grow ROWS. Fence the
+    /// exact ticket before releasing its row borrow; reentry may not repeat that effect.
+    native_in_flight: bool,
+    root_reply: Option<u64>,
+    root_parked: bool,
+    destination: Option<crate::service_sec_image::HostedContinuationDestination>,
+    page_restored: bool,
+    reply_gate: nt_component_suspension::GuiCopyoutReplyGate,
+    classified: Option<ProviderWaitPumpCompletion>,
+    callback_capture_entered: bool,
+    callback_token: Option<u64>,
+    callback_transfer: Option<crate::service_sec_image::GuiCallbackTransfer>,
+    terminal: Option<nt_component_suspension::TerminalIdentity>,
+    due_at: u64,
+}
+
+enum Slot {
+    Reserved(u64),
+    Retained(Row),
+}
+
+static mut ROWS: Vec<Option<Slot>> = Vec::new();
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Reserve the owner before the initial provider pump enters native effects. A returned GUI
+/// packet then transfers with no allocation; a non-GUI return releases this reservation.
+pub(crate) unsafe fn reserve() -> Option<Ticket> {
+    let rows = &mut *core::ptr::addr_of_mut!(ROWS);
+    let index = if let Some(index) = rows.iter().position(Option::is_none) {
+        index
+    } else {
+        let _durable = crate::allocator::enter_durable();
+        rows.try_reserve(1).ok()?;
+        rows.push(None);
+        rows.len() - 1
+    };
+    let generation = NEXT_GENERATION.try_update(
+        Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1),
+    ).ok()?;
+    rows[index] = Some(Slot::Reserved(generation));
+    Some(Ticket { index, generation })
+}
+
+pub(crate) unsafe fn cancel(ticket: Ticket) -> bool {
+    let Some(slot) = (&mut *core::ptr::addr_of_mut!(ROWS)).get_mut(ticket.index) else {
+        return false;
+    };
+    if matches!(slot, Some(Slot::Reserved(generation)) if *generation == ticket.generation) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// The caller still owns the physical shared page. Capture its exact bytes before settlement.
+/// Any failed capture retains and fences the Call; reconstructing it later from a badge or cap
+/// would make a different client publication authoritative.
+pub(crate) unsafe fn retain_ordinary_gui_copyout(
+    ticket: Ticket,
+    pump: crate::spawn_hosts::PumpResult,
+    channel: crate::spawn_hosts::PumpChannel,
+    dispatch: UserCallbackDispatchContext,
+    client: Win32kClientContext,
+    callback_token: Option<u64>,
+    arg_snapshot_len: u32,
+    arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
+) -> bool {
+    if pump.gui_copyout_pending.is_none() && pump.gui_copyout_reply.is_none() {
+        return false;
+    }
+    let Some(shared_resume) = try_capture_exact_shared_resume_snapshot(dispatch, client) else {
+        // The reserved slot still owns the returned pump only through this stack. A missing
+        // snapshot is an indeterminate publication and cannot be safely resumed.
+        return false;
+    };
+    let quarantined = pump.gui_copyout_pending.is_some_and(|pending|
+        pending.capture_state == crate::spawn_hosts::GuiCopyoutCaptureState::Indeterminate
+            || !pending.matches_channel(&channel)
+            || pending.reply_cap != pump.reply_cap
+            || pending.dispatch.lane() != dispatch.lane)
+        || pump.gui_copyout_reply.is_some_and(|reply|
+            !reply.matches_channel(&channel) || reply.reply_cap() != pump.reply_cap);
+    let rows = &mut *core::ptr::addr_of_mut!(ROWS);
+    let Some(slot) = rows.get_mut(ticket.index) else { return false; };
+    if !matches!(slot, Some(Slot::Reserved(generation)) if *generation == ticket.generation) {
+        return false;
+    }
+    *slot = Some(Slot::Retained(Row {
+        generation: ticket.generation,
+        snapshot: SuspendedPumpSnapshot {
+            pump, channel, dispatch, client, shared_resume, callback_token,
+            arg_snapshot_len, arg_snapshot,
+        },
+        effect_entered: quarantined || pump.gui_copyout_reply.is_some(),
+        native_in_flight: false,
+        root_reply: None,
+        root_parked: false,
+        destination: None,
+        page_restored: false,
+        reply_gate: {
+            let mut gate = nt_component_suspension::GuiCopyoutReplyGate::new();
+            if quarantined { gate.quarantine(); }
+            gate
+        },
+        classified: None,
+        callback_capture_entered: false,
+        callback_token: None,
+        callback_transfer: None,
+        terminal: None,
+        due_at: monotonic_time_100ns(),
+    }));
+    true
+}
+
+fn exact(row: &Row, ticket: Ticket) -> bool {
+    row.generation == ticket.generation
+}
+
+pub(crate) unsafe fn pending_dispatch() -> Option<u64> {
+    (&*core::ptr::addr_of!(ROWS)).iter().flatten().find_map(|slot| {
+        let Slot::Retained(row) = slot else { return None; };
+        (row.root_reply.is_none()).then_some(row.snapshot.dispatch.dispatch_id)
+    })
+}
+
+pub(crate) unsafe fn pending(ticket: Ticket) -> Option<SuspendedPumpSnapshot> {
+    let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref) else { return None; };
+    exact(row, ticket).then_some(row.snapshot)
+}
+
+pub(crate) unsafe fn return_target(
+    ticket: Ticket,
+) -> Option<(u64, crate::service_sec_image::HostedContinuationDestination)> {
+    let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref) else { return None; };
+    (exact(row, ticket) && row.root_parked).then_some((row.root_reply?, row.destination?))
+}
+
+pub(crate) unsafe fn needs_callback_reservation(ticket: Ticket) -> bool {
+    (&*core::ptr::addr_of!(ROWS)).get(ticket.index)
+        .and_then(Option::as_ref)
+        .is_some_and(|slot| matches!(slot,
+            Slot::Retained(row) if exact(row, ticket) && row.root_parked
+                && !row.reply_gate.entered() && !row.reply_gate.quarantined()))
+}
+
+/// Classify the native result once. A refused pure admission may retry the transfer, never the
+/// physical GUI Reply or the completion-side client unregister/output capture.
+pub(crate) unsafe fn classify_once(ticket: Ticket) -> Option<ProviderWaitPumpCompletion> {
+    let (snapshot, pump) = {
+        let row = match (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut) {
+            Some(Slot::Retained(row)) if exact(row, ticket) && row.root_parked
+                && row.reply_gate.entered() && !row.reply_gate.quarantined()
+                && row.terminal.is_none() => row,
+            _ => return None,
+        };
+        if row.native_in_flight { return None; }
+        if let Some(classified) = row.classified { return Some(classified); }
+        row.native_in_flight = true;
+        (row.snapshot, row.snapshot.pump)
+    };
+    let result = classify_ordinary_gui_copyout_result(snapshot, pump);
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return None; };
+    if !exact(row, ticket) || !row.native_in_flight || row.classified.is_some() {
+        return None;
+    }
+    row.classified = Some(result);
+    row.native_in_flight = false;
+    Some(result)
+}
+
+pub(crate) unsafe fn mark_terminal(
+    ticket: Ticket, terminal: nt_component_suspension::TerminalIdentity,
+) -> bool {
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
+    if !exact(row, ticket) || row.terminal.is_some()
+        || !matches!(row.classified, Some(ProviderWaitPumpCompletion::Completed(_)
+            | ProviderWaitPumpCompletion::UserCallbackSuspended))
+    { return false; }
+    row.terminal = Some(terminal);
+    true
+}
+
+pub(crate) unsafe fn can_retire_terminal(
+    ticket: Ticket, terminal: nt_component_suspension::TerminalIdentity,
+) -> bool {
+    (&*core::ptr::addr_of!(ROWS)).get(ticket.index)
+        .and_then(Option::as_ref)
+        .is_some_and(|slot| matches!(slot,
+            Slot::Retained(row) if exact(row, ticket) && row.root_parked
+                && row.terminal == Some(terminal)))
+}
+
+pub(crate) unsafe fn retire_terminal(ticket: Ticket) -> bool {
+    let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref) else { return false; };
+    if !exact(row, ticket) || row.terminal.is_none() || row.native_in_flight { return false; }
+    (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
+    true
+}
+
+pub(crate) unsafe fn retire_transferred_wait(ticket: Ticket) -> bool {
+    let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref) else { return false; };
+    if !exact(row, ticket) || row.terminal.is_some() || row.native_in_flight
+        || !(row.classified.is_some()
+            || row.snapshot.pump.nested_restore_yield.is_some()
+            || row.snapshot.pump.nested_restore_quarantined.is_some())
+    {
+        return false;
+    }
+    (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
+    true
+}
+
+pub(crate) unsafe fn begin_callback_capture(ticket: Ticket) -> bool {
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
+    if !exact(row, ticket) || !row.reply_gate.entered()
+        || !row.snapshot.pump.callback_suspended || row.callback_capture_entered
+    { return false; }
+    row.callback_capture_entered = true;
+    true
+}
+
+pub(crate) unsafe fn callback_token(ticket: Ticket) -> Option<u64> {
+    let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref) else { return None; };
+    exact(row, ticket).then_some(row.callback_token).flatten()
+}
+
+pub(crate) unsafe fn store_callback(
+    ticket: Ticket,
+    token: u64,
+    transfer: crate::service_sec_image::GuiCallbackTransfer,
+) -> Result<(), crate::service_sec_image::GuiCallbackTransfer> {
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return Err(transfer); };
+    if !exact(row, ticket) || !row.callback_capture_entered
+        || row.callback_transfer.is_some() || row.callback_token.is_some() || token == 0
+    { return Err(transfer); }
+    row.callback_token = Some(token);
+    row.callback_transfer = Some(transfer);
+    Ok(())
+}
+
+pub(crate) unsafe fn take_callback(
+    ticket: Ticket,
+) -> Option<crate::service_sec_image::GuiCallbackTransfer> {
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return None; };
+    if !exact(row, ticket) || row.callback_token.is_none() || row.terminal.is_some() {
+        return None;
+    }
+    row.callback_transfer.take()
+}
+
+pub(crate) unsafe fn restore_callback(
+    ticket: Ticket,
+    transfer: crate::service_sec_image::GuiCallbackTransfer,
+) -> Result<(), crate::service_sec_image::GuiCallbackTransfer> {
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return Err(transfer); };
+    if !exact(row, ticket) || row.callback_token.is_none()
+        || row.callback_transfer.is_some() || row.terminal.is_some()
+    { return Err(transfer); }
+    row.callback_transfer = Some(transfer);
+    Ok(())
+}
+
+/// Attach the exact outer return destination before RootReplyPark rotates its selector.
+pub(crate) unsafe fn attach_root(
+    ticket: Ticket,
+    root_reply: u64,
+    destination: crate::service_sec_image::HostedContinuationDestination,
+) -> bool {
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
+    if !exact(row, ticket) || row.root_parked || root_reply == 0 {
+        return false;
+    }
+    if row.root_reply.is_some() {
+        return row.root_reply == Some(root_reply) && row.destination == Some(destination);
+    }
+    row.root_reply = Some(root_reply);
+    row.destination = Some(destination);
+    true
+}
+
+pub(crate) unsafe fn mark_root_parked(ticket: Ticket, root_reply: u64) -> bool {
+    let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
+    if !exact(row, ticket) || row.root_reply != Some(root_reply) || row.root_parked {
+        return false;
+    }
+    row.root_parked = true;
+    true
+}
+
+pub(crate) unsafe fn next_unparked() -> Option<Ticket> {
+    (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, slot)| {
+        let Slot::Retained(row) = slot.as_ref()? else { return None; };
+        (!row.root_parked).then_some(Ticket { index, generation: row.generation })
+    })
+}
+
+pub(crate) unsafe fn quarantine(ticket: Ticket) {
+    if let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut)
+    {
+        if exact(row, ticket) { row.reply_gate.quarantine(); }
+    }
+}
+
+unsafe fn clear_native_in_flight(ticket: Ticket) {
+    if let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut)
+    {
+        if exact(row, ticket) { row.native_in_flight = false; }
+    }
+}
+
+/// A Busy row is retried with its original packet; a Ready row is never copied out twice.
+/// Physical page refusal returns without touching the held Reply or the retained result.
+pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<crate::spawn_hosts::PumpResult>, u32> {
+    // No reference into ROWS survives a native call: reentrant dispatch can reserve a GUI
+    // owner and reallocate the Vec. The in-flight fence also forbids an inner turn replaying
+    // this ticket before the outer turn has recorded the returned effect.
+    let (mut snapshot, mut pump, mut effect_entered, page_restored) = {
+        let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut) else {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            };
+        if !exact(row, ticket) || row.reply_gate.quarantined() || !row.root_parked {
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        }
+        if row.native_in_flight { return Ok(None); }
+        if row.reply_gate.entered() { return Ok(Some(row.snapshot.pump)); }
+        row.native_in_flight = true;
+        let pump = row.snapshot.pump;
+        (row.snapshot, pump, row.effect_entered, row.page_restored)
+    };
+    if pump.gui_copyout_pending.is_some() {
+        let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+        core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), snapshot.dispatch);
+        let captured = crate::spawn_hosts::resume_gui_copyout_capture(
+            &snapshot.channel, &mut pump, &mut effect_entered,
+        );
+        core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
+        let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut) else {
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        };
+        if !exact(row, ticket) || !row.native_in_flight {
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        }
+        row.snapshot.pump = pump;
+        row.effect_entered = effect_entered;
+        match captured {
+            Ok(false) => {
+                row.native_in_flight = false;
+                row.due_at = monotonic_time_100ns().saturating_add(1_600_000);
+                return Ok(None);
+            }
+            Ok(true) => {}
+            Err(status) => {
+                row.reply_gate.quarantine();
+                row.native_in_flight = false;
+                return Err(status);
+            }
+        }
+        snapshot.pump = pump;
+    }
+    let Some(reply) = pump.gui_copyout_reply.filter(|reply|
+        reply.matches_channel(&snapshot.channel)) else {
+        quarantine(ticket);
+        clear_native_in_flight(ticket);
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    };
+    if !page_restored {
+        match select_and_restore_shared_resume_snapshot_outcome(
+            snapshot.shared_resume, snapshot.dispatch, snapshot.client,
+        ) {
+            SharedResumeSelection::Applied => {
+                let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+                    .get_mut(ticket.index).and_then(Option::as_mut) else {
+                    return Err(nt_process::STATUS_INVALID_PARAMETER);
+                };
+                if !exact(row, ticket) || !row.native_in_flight {
+                    return Err(nt_process::STATUS_INVALID_PARAMETER);
+                }
+                row.page_restored = true;
+            }
+            SharedResumeSelection::RefusedNoEffect => {
+                let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+                    .get_mut(ticket.index).and_then(Option::as_mut) else {
+                    return Err(nt_process::STATUS_INVALID_PARAMETER);
+                };
+                if !exact(row, ticket) || !row.native_in_flight {
+                    return Err(nt_process::STATUS_INVALID_PARAMETER);
+                }
+                let _ = row.reply_gate.page_refused();
+                row.native_in_flight = false;
+                row.due_at = monotonic_time_100ns().saturating_add(1_600_000);
+                return Ok(None);
+            }
+            SharedResumeSelection::Indeterminate { .. } => {
+                quarantine(ticket);
+                clear_native_in_flight(ticket);
+                return Err(nt_process::STATUS_UNSUCCESSFUL);
+            }
+        }
+    }
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch: snapshot.dispatch, client: shared_page_client_identity(snapshot.client),
+    };
+    let physical = try_capture_exact_shared_resume_snapshot(snapshot.dispatch, snapshot.client)
+        .and_then(|page| page.lease_snapshot(snapshot.client));
+    if crate::win32k_shared_page_authority::admit_exact_reply(
+        identity, physical.as_ref(), reply,
+    ).is_err() {
+        let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut) else {
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        };
+        if !exact(row, ticket) || !row.native_in_flight {
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        }
+        let _ = row.reply_gate.page_refused();
+        row.native_in_flight = false;
+        row.due_at = monotonic_time_100ns().saturating_add(1_600_000);
+        return Ok(None);
+    }
+    let Some(expected_dispatch) = (&*core::ptr::addr_of!(
+        crate::service_sec_image::COMPONENT_SUSPENSIONS
+    )).active_dispatch_identity(snapshot.dispatch.lane).ok().flatten() else {
+        quarantine(ticket);
+        clear_native_in_flight(ticket);
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    };
+    if expected_dispatch.epoch() != snapshot.dispatch.dispatch_id {
+        quarantine(ticket);
+        clear_native_in_flight(ticket);
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    }
+    // A SEH lease may be temporarily unavailable before any physical Reply. Claim it now,
+    // while the exact page is admitted, so a certified refusal can park this publication and
+    // retry the original Ready Reply without consuming its one-use gate.
+    let claim = match crate::spawn_hosts::claim_gui_copyout_reply(
+        &snapshot.channel, &pump, expected_dispatch,
+    ) {
+        Ok(claim) => claim,
+        Err(crate::spawn_hosts::GuiCopyoutClaimError::BusyNoEffect) => {
+            settle_pump_page(
+                snapshot.dispatch, snapshot.client, &pump, b"ordinary-gui-seh-busy",
+            );
+            let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut) else {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            };
+            if !exact(row, ticket) || !row.native_in_flight {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            }
+            row.page_restored = false;
+            row.native_in_flight = false;
+            row.due_at = monotonic_time_100ns().saturating_add(1_600_000);
+            return Ok(None);
+        }
+        Err(crate::spawn_hosts::GuiCopyoutClaimError::InvalidIdentity) => {
+            quarantine(ticket);
+            clear_native_in_flight(ticket);
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        }
+    };
+    // The owner records this fence before the physical Reply. An uncertain native result keeps
+    // the original Call and root Reply quarantined; neither operation is replayed.
+    let entered = {
+        match (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut) {
+            Some(Slot::Retained(row)) =>
+                exact(row, ticket) && row.native_in_flight && row.reply_gate.begin_reply(),
+            _ => false,
+        }
+    };
+    if !entered {
+        drop(claim);
+        quarantine(ticket);
+        clear_native_in_flight(ticket);
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    }
+    let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), snapshot.dispatch);
+    let result = crate::spawn_hosts::component_pump_continue_claimed_gui_copyout_reply(
+        &snapshot.channel, &pump, claim, false,
+    );
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
+    match result {
+        Ok(next) if next.gui_copyout_pending.is_some() || next.gui_copyout_reply.is_some() => {
+            {
+                let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+                    .get_mut(ticket.index).and_then(Option::as_mut) else {
+                    return Err(nt_process::STATUS_INVALID_PARAMETER);
+                };
+                if !exact(row, ticket) || !row.native_in_flight {
+                    return Err(nt_process::STATUS_INVALID_PARAMETER);
+                }
+                row.snapshot.pump = next;
+                if !row.reply_gate.advance_after_ack() {
+                    row.reply_gate.quarantine();
+                    row.native_in_flight = false;
+                    return Err(nt_process::STATUS_INVALID_PARAMETER);
+                }
+            }
+            // This acknowledged receive may have published a different GUI packet on the
+            // singleton page. Capture and park that exact publication before another dispatch
+            // can take the page; a later retry must restore these new bytes, not the prior ones.
+            let Some(shared_resume) = try_capture_exact_shared_resume_snapshot(
+                snapshot.dispatch, snapshot.client,
+            ) else {
+                quarantine(ticket);
+                clear_native_in_flight(ticket);
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            };
+            settle_pump_page(
+                snapshot.dispatch, snapshot.client, &next, b"ordinary-gui-followup",
+            );
+            let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut) else {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            };
+            if !exact(row, ticket) || !row.native_in_flight {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            }
+            row.snapshot.shared_resume = shared_resume;
+            row.page_restored = false;
+            row.effect_entered = next.gui_copyout_reply.is_some();
+            row.due_at = monotonic_time_100ns();
+            row.native_in_flight = false;
+            Ok(None)
+        }
+        Ok(next) => {
+            let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut) else {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            };
+            if !exact(row, ticket) || !row.native_in_flight {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            }
+            row.snapshot.pump = next;
+            row.native_in_flight = false;
+            Ok(Some(next))
+        }
+        Err(status) => {
+            let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+                .get_mut(ticket.index).and_then(Option::as_mut) else {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            };
+            if !exact(row, ticket) || !row.native_in_flight {
+                return Err(nt_process::STATUS_INVALID_PARAMETER);
+            }
+            row.reply_gate.quarantine();
+            row.native_in_flight = false;
+            Err(status)
+        }
+    }
+}
+
+pub(crate) unsafe fn next_retry() -> Option<Ticket> {
+    let now = monotonic_time_100ns();
+    (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, slot)| {
+        let Slot::Retained(row) = slot.as_ref()? else { return None; };
+        (row.root_parked && !row.native_in_flight && !row.reply_gate.quarantined()
+            && row.terminal.is_none()
+            && row.due_at <= now).then_some(Ticket { index, generation: row.generation })
+    })
+}
+
+/// Pace a refused transfer before entering its next native attempt. A newly acknowledged GUI
+/// packet may publish an immediate deadline afterward; a pure refusal keeps this bounded one.
+pub(crate) unsafe fn defer_retry(ticket: Ticket) {
+    let due_at = monotonic_time_100ns().saturating_add(1_600_000);
+    if let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut)
+    {
+        if exact(row, ticket) && row.root_parked && !row.native_in_flight
+            && !row.reply_gate.quarantined() && row.terminal.is_none()
+        {
+            row.due_at = due_at;
+        }
+    }
+}
+
+pub(crate) unsafe fn next_deadline() -> Option<u64> {
+    (&*core::ptr::addr_of!(ROWS)).iter().flatten().filter_map(|slot| {
+        let Slot::Retained(row) = slot else { return None; };
+        (row.root_parked && !row.native_in_flight && !row.reply_gate.quarantined()
+            && row.terminal.is_none()).then_some(row.due_at)
+    }).min()
+}
