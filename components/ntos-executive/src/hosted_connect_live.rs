@@ -183,8 +183,11 @@ pub(super) unsafe fn with_hook_sequence<R>(
     reverse_owner_id: u64,
     f: impl FnOnce(&RetainedConnectForward, &mut I8042ConnectHookSequence) -> R,
 ) -> Option<R> {
-    let work = rows().iter_mut().flatten()
-        .find(|work| work.reverse_owner_id == reverse_owner_id && work.source.source_pin_owned())?;
+    let work = rows().iter_mut().flatten().find(|work| {
+        work.reverse_owner_id == reverse_owner_id && work.provider_entered
+            && !work.blocked && !work.source_acknowledged && !work.port_acknowledged
+            && work.source.source_pin_owned()
+    })?;
     let forward = work.source.forward()?;
     Some(f(forward, &mut work.sequence))
 }

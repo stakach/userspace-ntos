@@ -72018,6 +72018,12 @@ pub(crate) unsafe fn parked_hosted_connect_source_channel(
     hosted_connect_live::parked_source_channel(ch)
 }
 
+pub(crate) unsafe fn entered_hosted_connect_hook_channel(
+    ch: &crate::spawn_hosts::PumpChannel,
+) -> bool {
+    hosted_input_hook_live::entered_connect_hook_channel(ch)
+}
+
 pub(crate) unsafe fn service_hosted_connect_forward(
     ch: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,

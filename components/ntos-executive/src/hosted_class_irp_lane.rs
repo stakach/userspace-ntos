@@ -310,6 +310,23 @@ pub(crate) unsafe fn is_channel(ch: &crate::spawn_hosts::PumpChannel) -> bool {
         .is_some_and(|(index, inst)| matches_channel(index, inst, ch))
 }
 
+/// The canonical IRP currently entered on this exact physical class worker. The worker's
+/// route, TCB, domain and bank must all match before a nested owner may keep it receiving.
+pub(super) unsafe fn entered_irp_for_channel(
+    ch: &crate::spawn_hosts::PumpChannel,
+) -> Option<(usize, u64)> {
+    let (index, inst) = instance_for_shared(ch.shared_va)?;
+    if !matches_channel(index, inst, ch) { return None; }
+    let domain = ch.physical_domain?;
+    let row = (&*core::ptr::addr_of!(LANES)).iter().find(|row| {
+        row.instance == index && row.domain == domain
+            && row.pml4 == ch.pml4 && row.executive_shared == ch.shared_va
+            && row.route == ch.ingress_route && row.tcb == ch.tcb
+            && row.phase == Phase::Entered
+    })?;
+    Some((index, row.active_irp?))
+}
+
 pub(super) unsafe fn prepare(instance_index: usize) -> Result<(), nt_status::NtStatus> {
     if let Some(index) = index_for(instance_index) {
         // A startup whose scheduler yield kept the worker held continues here; until it

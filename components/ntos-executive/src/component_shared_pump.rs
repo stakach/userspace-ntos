@@ -1677,6 +1677,9 @@ pub(super) unsafe fn service_wait_yields(ch: &PumpChannel) -> bool {
     // The exact class source has already parked its CONNECT Call. Its retained owner must
     // redrive the port provider before this receiver can deliver the first service Reply.
     if crate::driver_launch::parked_hosted_connect_source_channel(ch) { return false; }
+    // An entered CONNECT may synchronously call its exact class HOOK worker. That worker's
+    // physical dispatch must finish before the provider can return to the parked source.
+    if crate::driver_launch::entered_hosted_connect_hook_channel(ch) { return false; }
     let yields = matches!(runtime::channel_route(ch).and_then(|route| route.ok_or(runtime::Error::UnknownPeer))
         .and_then(|route| runtime::physical_source(route)),
         Ok(source) if matches!(source.domain, runtime::PhysicalDomain::Hosted(_))

@@ -194,6 +194,38 @@ pub(super) fn class_dispatch_active(
     })
 }
 
+/// Keep the exact entered HOOK receiver in the nested pump while its CONNECT provider owns
+/// the synchronous class dispatch. The transient alias was published only after the retained
+/// CONNECT row authenticated its entered phase and source pin; this check never reborrows that
+/// row while the provider holds a mutable port dispatch. Another class IRP must still yield.
+pub(super) unsafe fn entered_connect_hook_channel(
+    ch: &crate::spawn_hosts::PumpChannel,
+) -> bool {
+    let Some(alias) = active().last().copied() else { return false; };
+    let Ok(prepared) = hosted_reverse_class_projection::validate(alias.owner_id) else {
+        return false;
+    };
+    if prepared.port_do_registration != alias.class_target
+        || prepared.source_port_do_registration != alias.class_source
+        || hosted_reverse_class_projection::port_source_for_hook(alias.owner_id)
+            != Ok(alias.port_device)
+    { return false; }
+    let Some((class_index, class_instance, _)) =
+        hosted_driver_device_route_by_device_id(alias.class_target.device_id().raw())
+    else { return false; };
+    let Some((worker_index, active_irp)) =
+        hosted_class_irp_lane::entered_irp_for_channel(ch) else { return false; };
+    let Some(executing_irp) = hosted_file_owners::unique_executing_device_irp(
+        alias.class_target.device_id()) else { return false; };
+    if instance_domain_identity(class_instance) != ch.physical_domain
+        || worker_index != class_index || active_irp != executing_irp.raw()
+    { return false; }
+    let Ok(Some(route)) = runtime::channel_route(ch) else { return false; };
+    Some(route) == ch.ingress_route
+        && runtime::dispatch(route).is_ok()
+        && matches!(runtime::current_reply(route), Ok(reply) if reply == ch.reply_cap)
+}
+
 fn port_sources() -> &'static mut Vec<Box<PortSource>> {
     unsafe { &mut *core::ptr::addr_of_mut!(PORT_SOURCES) }
 }
