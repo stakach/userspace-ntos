@@ -1,10 +1,10 @@
-//! Proof-only native passive executor for issue #382.
+//! Native passive executors for issue #382.
 //!
-//! This worker never receives production ingress or borrows `LoopState`. Its first receive is
-//! private; the kernel's checked SC-unbind ACK is the only authority for publishing readiness.
-//! Worker-specific caps and mapped frames remain with this owner on failure or an uncertain
-//! effect. The root's paging-structure cache and failed SC construction rows retain their own
-//! resources through their existing owners.
+//! The diagnostic worker is proof-only. The processor worker handles its typed private calls;
+//! the timer worker remains in private receive until timer routing is admitted. None borrows
+//! `LoopState`. The kernel's checked SC-unbind ACK proves readiness. Worker-specific caps and
+//! mapped frames remain with this owner on failure or an uncertain effect. The root's paging
+//! cache and failed SC construction rows retain their own resources.
 
 use alloc::boxed::Box;
 
@@ -38,7 +38,7 @@ mod processor_route;
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
 const WORKER_SLOT: nt_executive_layout::root::ExecutorWorkerSlot =
-    match nt_executive_layout::root::executor_worker_slot(0) {
+    match nt_executive_layout::root::executor_worker_slot(NativeWorkerRole::Diagnostic.worker_slot()) {
         Some(slot) => slot,
         None => panic!("diagnostic executor slot must fit the root address plan"),
     };
@@ -52,11 +52,32 @@ const _: () = {
     assert!(IPC_VA + 0x1000 <= nt_executive_layout::root::EXECUTOR_WORKERS.end());
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeWorkerRole {
+    Diagnostic,
+    Processor,
+    Timer,
+}
+
+impl NativeWorkerRole {
+    const fn worker_slot(self) -> usize {
+        match self {
+            Self::Diagnostic => 0,
+            Self::Processor => 1,
+            Self::Timer => 2,
+        }
+    }
+
+    const fn supervisor_slot(self) -> usize {
+        self.worker_slot()
+    }
+}
+
 struct WorkerEntryArgs {
     endpoint: u64,
     reply: u64,
     expected_local: *const ExecutorLocal,
-    production: bool,
+    role: NativeWorkerRole,
     #[cfg(feature = "executor-processor-number-route")]
     processor_route: core::sync::atomic::AtomicPtr<nt_user_host::processor_route::ProcessorReadRoute>,
     #[cfg(feature = "executor-processor-number-route")]
@@ -136,12 +157,15 @@ pub(crate) struct NativeWorkerProbe {
     private_replies: RootReplySlotTable,
     diagnostic: NativePassiveWorker,
     production: NativePassiveWorker,
+    timer: NativePassiveWorker,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_probe_attempted: bool,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     supervisor: Option<Box<NativeSupervisorProbe>>,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     production_supervisor: Option<Box<NativeSupervisorProbe>>,
+    #[cfg(feature = "executor-fault-supervisor-probe")]
+    timer_supervisor: Option<Box<NativeSupervisorProbe>>,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_call: Option<FaultCallOwner>,
     #[cfg(feature = "executor-processor-number-route")]
@@ -152,11 +176,15 @@ impl NativeWorkerProbe {
     pub(crate) fn try_new_boxed() -> Result<Box<Self>, ProbeFailure> {
         let _durable = allocator::enter_durable();
         let (table, root) =
-            ExecutorTable::try_new(2).map_err(|_| ProbeFailure::at(b"executor-table", u64::MAX))?;
-        let private_replies = RootReplySlotTable::new(2)
+            ExecutorTable::try_new(3).map_err(|_| ProbeFailure::at(b"executor-table", u64::MAX))?;
+        let private_replies = RootReplySlotTable::new(3)
             .map_err(|_| ProbeFailure::at(b"private-reply-table", u64::MAX))?;
-        let production_slot = nt_executive_layout::root::executor_worker_slot(1)
+        let production_slot = nt_executive_layout::root::executor_worker_slot(
+            NativeWorkerRole::Processor.worker_slot())
             .ok_or(ProbeFailure::at(b"production-address-slot", 1))?;
+        let timer_slot = nt_executive_layout::root::executor_worker_slot(
+            NativeWorkerRole::Timer.worker_slot())
+            .ok_or(ProbeFailure::at(b"timer-address-slot", 2))?;
         try_box(
             Self {
                 table,
@@ -165,12 +193,15 @@ impl NativeWorkerProbe {
                 private_replies,
                 diagnostic: NativePassiveWorker::new(WORKER_SLOT),
                 production: NativePassiveWorker::new(production_slot),
+                timer: NativePassiveWorker::new(timer_slot),
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_probe_attempted: false,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 supervisor: None,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 production_supervisor: None,
+                #[cfg(feature = "executor-fault-supervisor-probe")]
+                timer_supervisor: None,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_call: None,
                 #[cfg(feature = "executor-processor-number-route")]
@@ -188,11 +219,11 @@ impl NativeWorkerProbe {
     /// The root task must be the sole accessor of the published owner throughout bootstrap.
     /// The root's CSpace and VSpace must still be the active native address space.
     pub(crate) unsafe fn start(&mut self) -> Result<(), ProbeFailure> {
-        unsafe { self.start_one(false) }
+        unsafe { self.start_one(NativeWorkerRole::Diagnostic) }
     }
 
-    /// Admit the production worker independently of the diagnostic worker's state. The two
-    /// physical TCB/Reply/endpoint owners and address slots remain distinct when both exist.
+    /// Admit the processor worker independently of the diagnostic worker's state. Their
+    /// physical TCB/Reply/endpoint owners and address slots remain distinct.
     #[cfg(feature = "executor-fault-supervisor-probe")]
     pub(crate) unsafe fn start_production(&mut self) -> Result<(), ProbeFailure> {
         #[cfg(not(feature = "executor-processor-number-route"))]
@@ -202,7 +233,7 @@ impl NativeWorkerProbe {
         {
             return Err(ProbeFailure::at(b"diagnostic-not-faulted", 0));
         }
-        unsafe { self.start_one(true)?; }
+        unsafe { self.start_one(NativeWorkerRole::Processor)?; }
         if self.production.executor
             .and_then(|executor| self.table.state(executor).ok())
             != Some(ExecutorState::Idle)
@@ -212,8 +243,32 @@ impl NativeWorkerProbe {
         Ok(())
     }
 
-    unsafe fn start_one(&mut self, production: bool) -> Result<(), ProbeFailure> {
-        let worker = if production { &mut self.production } else { &mut self.diagnostic };
+    /// Admit an idle, separately supervised timer worker without occupying the
+    /// processor worker's exact TCB, endpoint, private Reply, FS, or SC owner.
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) unsafe fn start_timer_production(&mut self) -> Result<(), ProbeFailure> {
+        if self.production.executor
+            .and_then(|executor| self.table.state(executor).ok())
+            != Some(ExecutorState::Idle)
+        {
+            return Err(ProbeFailure::at(b"processor-worker-not-idle", 1));
+        }
+        unsafe { self.start_one(NativeWorkerRole::Timer)?; }
+        if self.timer.executor
+            .and_then(|executor| self.table.state(executor).ok())
+            != Some(ExecutorState::Idle)
+        {
+            return Err(ProbeFailure::at(b"timer-worker-not-idle", 2));
+        }
+        Ok(())
+    }
+
+    unsafe fn start_one(&mut self, role: NativeWorkerRole) -> Result<(), ProbeFailure> {
+        let worker = match role {
+            NativeWorkerRole::Diagnostic => &mut self.diagnostic,
+            NativeWorkerRole::Processor => &mut self.production,
+            NativeWorkerRole::Timer => &mut self.timer,
+        };
         // A checked error can still leave a partially constructed native owner, and an
         // indeterminate effect must never be replayed. Reject every later attempt before it can
         // overwrite a retained cap, mapping, FS claim or bootstrap state.
@@ -357,7 +412,7 @@ impl NativeWorkerProbe {
                 endpoint,
                 reply,
                 expected_local: base,
-                production,
+                role,
                 #[cfg(feature = "executor-processor-number-route")]
                 processor_route: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 #[cfg(feature = "executor-processor-number-route")]
@@ -396,11 +451,12 @@ impl NativeWorkerProbe {
         // YieldTo then reports IllegalOperation because the target is already blocked; only
         // the checked unbind ACK below proves the blocked receive and offered Reply.
         let yield_status = sel4_rt::tcb_yield_to(tcb);
-        crate::print_str(if production {
-            b"[executor-production-worker] yield-status="
-        } else {
-            b"[executor-passive-worker-probe] yield-status="
-        });
+        let yield_prefix: &[u8] = match role {
+            NativeWorkerRole::Diagnostic => b"[executor-passive-worker-probe] yield-status=",
+            NativeWorkerRole::Processor => b"[executor-production-worker] yield-status=",
+            NativeWorkerRole::Timer => b"[executor-timer-worker] yield-status=",
+        };
+        crate::print_str(yield_prefix);
         crate::print_hex_u64(yield_status);
         crate::print_str(b"\n");
         worker.bootstrap
@@ -429,16 +485,29 @@ impl NativeWorkerProbe {
             .map_err(|_| ProbeFailure::at(b"ready-proof", u64::MAX))?,
         );
         #[cfg(feature = "executor-fault-supervisor-probe")]
-        if production {
+        if role != NativeWorkerRole::Diagnostic {
             // Keep the worker Unready until its separate fault receiver is installed. A
             // refusal retains both owners, with no path to the run token or a second attempt.
-            self.production_supervisor = Some(
-                NativeSupervisorProbe::try_new_boxed_for_worker(1)?
-            );
-            let supervisor = self.production_supervisor.as_mut()
-                .ok_or(ProbeFailure::at(b"production-supervisor-owner", 0))?;
+            let owner = match role {
+                NativeWorkerRole::Processor => &mut self.production_supervisor,
+                NativeWorkerRole::Timer => &mut self.timer_supervisor,
+                NativeWorkerRole::Diagnostic =>
+                    return Err(ProbeFailure::at(b"supervisor-role", 0)),
+            };
+            *owner = Some(NativeSupervisorProbe::try_new_boxed_for_worker(
+                role.supervisor_slot())?);
+            let (owner_stage, handler_stage): (&'static [u8], &'static [u8]) = match role {
+                NativeWorkerRole::Processor =>
+                    (b"production-supervisor-owner", b"production-fault-handler"),
+                NativeWorkerRole::Timer =>
+                    (b"timer-supervisor-owner", b"timer-fault-handler"),
+                NativeWorkerRole::Diagnostic =>
+                    return Err(ProbeFailure::at(b"supervisor-role", 0)),
+            };
+            let supervisor = owner.as_mut()
+                .ok_or(ProbeFailure::at(owner_stage, role.supervisor_slot() as u64))?;
             let fault_endpoint = unsafe { supervisor.prepare(tcb, reply)? };
-            checked(b"production-fault-handler", unsafe {
+            checked(handler_stage, unsafe {
                 tcb_set_space_r(tcb, fault_endpoint, 0, 0)
             })?;
         }
@@ -732,7 +801,7 @@ extern "C" fn worker_entry(args: *const WorkerEntryArgs) -> ! {
         unsafe { core::arch::asm!("ud2", options(noreturn)) }
     }
     #[cfg(feature = "executor-processor-number-route")]
-    if args.production {
+    if args.role == NativeWorkerRole::Processor {
         processor_route::worker_loop(args)
     }
     unsafe {

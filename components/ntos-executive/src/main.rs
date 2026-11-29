@@ -29728,6 +29728,17 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         print_str(b"[executor-passive-worker-probe] PASS\n");
                         #[cfg(feature = "executor-processor-number-route")]
                         print_str(b"[executor-production-worker] PASS\n");
+                        #[cfg(feature = "executor-processor-number-route")]
+                        match unsafe { owner.start_timer_production() } {
+                            Ok(()) => print_str(b"[executor-timer-worker] PASS slot=2 supervisor=2\n"),
+                            Err(error) => {
+                                print_str(b"[executor-timer-worker] FAIL slot=2 stage=");
+                                print_str(error.stage);
+                                print_str(b" status=");
+                                print_hex_u64(error.status);
+                                print_str(b"\n");
+                            }
+                        }
                         #[cfg(all(feature = "executor-fault-supervisor-probe", not(feature = "executor-processor-number-route")))]
                         let production_allowed = match unsafe { owner.prove_supervised_fault_once() } {
                             Ok(()) => {

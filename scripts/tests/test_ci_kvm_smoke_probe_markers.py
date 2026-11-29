@@ -8,9 +8,68 @@ from scripts.ci_kvm_probe_markers import verify_probe_markers
 PASSIVE = b"[executor-passive-worker-probe] PASS"
 SUPERVISOR = b"[executor-fault-supervisor-probe] PASS"
 PRODUCTION = b"[executor-production-worker] PASS"
+TIMER = b"[executor-timer-worker] PASS slot=2 supervisor=2"
+
+
+def processor_probe_log(*, timer=(TIMER,)):
+    """One checked production-worker processor call with optional timer proof lines."""
+    route = (b"[executor-processor-route] pi=3 pid=42 tid=512 "
+             b"badge=68 result=0x0000000000000002")
+    return b"\n".join((
+        PRODUCTION,
+        b"[pm-dynamic] allocated hosted process pi=3 pid=42 parent=9 "
+        b"image=processor_probe.exe token=1 inherited pgen=7 at_100ns=10",
+        b"[smss] [processor-probe] call",
+        b"[smss] [processor-probe] display-return",
+        *timer,
+        route,
+        b"[smss] [processor-probe] result=0x00000002",
+    )) + b"\n"
 
 
 class ExecutorProbeMarkerTests(unittest.TestCase):
+    def test_timer_worker_requires_one_exact_slot_two_proof_before_processor_receipt(self):
+        self.assertEqual(verify_probe_markers(
+            processor_probe_log(), require_processor_route=True,
+            require_timer_worker=True,
+        ), [])
+        # Existing processor-only acceptance must remain usable before the timer gate is requested.
+        self.assertEqual(verify_probe_markers(
+            processor_probe_log(timer=()), require_processor_route=True,
+        ), [])
+
+    def test_timer_worker_rejects_missing_duplicate_wrong_identity_and_refusal(self):
+        for timer in (
+            (),
+            (TIMER, TIMER),
+            (b"[executor-timer-worker] PASS slot=1 supervisor=2",),
+            (b"[executor-timer-worker] PASS slot=2 supervisor=1",),
+            (TIMER + b" extra",),
+            (TIMER, b"[executor-timer-worker] PASS slot=1 supervisor=1"),
+            (b"[executor-timer-worker] FAIL slot=2 stage=supervision", TIMER),
+            (TIMER, b"[executor-timer-worker] FAIL slot=2 stage=retire"),
+        ):
+            with self.subTest(timer=timer):
+                self.assertTrue(verify_probe_markers(
+                    processor_probe_log(timer=timer), require_processor_route=True,
+                    require_timer_worker=True,
+                ))
+
+    def test_timer_worker_must_follow_production_pass_and_precede_checked_receipt(self):
+        without_timer = processor_probe_log(timer=())
+        route = (b"[executor-processor-route] pi=3 pid=42 tid=512 "
+                 b"badge=68 result=0x0000000000000002\n")
+        for out_of_order in (
+            TIMER + b"\n" + without_timer,
+            without_timer.replace(route, route + TIMER + b"\n", 1),
+            without_timer + TIMER + b"\n",
+        ):
+            with self.subTest(log=out_of_order):
+                self.assertTrue(verify_probe_markers(
+                    out_of_order, require_processor_route=True,
+                    require_timer_worker=True,
+                ))
+
     def test_processor_route_requires_checked_real_syscall_on_each_boot(self):
         route = (b"[executor-processor-route] pi=3 pid=42 tid=512 "
                  b"badge=68 result=0x0000000000000002")

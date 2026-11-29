@@ -63,6 +63,10 @@ on:
         description: Require a checked NtGetCurrentProcessorNumber production worker receipt on each boot
         type: boolean
         default: false
+      executor_timer_worker_probe:
+        description: Require a separate supervised slot-2 timer worker before the checked processor route
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,6 +92,7 @@ jobs:
       - name: Validate executor probe and interaction inputs
         env:
           PROCESSOR_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '' }}
+          TIMER_WORKER: ${{ inputs.executor_timer_worker_probe && '1' || '' }}
           PASSIVE_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '' }}
           FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
           INTERACT: ${{ inputs.interact && '1' || '' }}
@@ -95,6 +100,10 @@ jobs:
         run: |
           if [ -n "$PROCESSOR_ROUTE" ] && { [ -n "$PASSIVE_PROBE" ] || [ -n "$FAULT_SUPERVISOR_PROBE" ]; }; then
             echo 'executor_processor_number_route cannot be combined with diagnostic passive/fault probes: route startup does not emit their PASS markers' >&2
+            exit 1
+          fi
+          if [ -n "$TIMER_WORKER" ] && [ -z "$PROCESSOR_ROUTE" ]; then
+            echo 'executor_timer_worker_probe requires executor_processor_number_route=true' >&2
             exit 1
           fi
           if [ "$INTERACTION_PROFILE" = processor-route ] && [ -z "$INTERACT" ]; then
@@ -326,12 +335,14 @@ jobs:
           REQUIRE_PASSIVE_WORKER_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '' }}
           REQUIRE_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
           REQUIRE_PROCESSOR_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '' }}
+          REQUIRE_TIMER_WORKER: ${{ inputs.executor_timer_worker_probe && '1' || '' }}
         run: |
           set -euo pipefail
           probe_args=()
           if [ -n "$REQUIRE_PASSIVE_WORKER_PROBE" ]; then probe_args+=(--require-passive); fi
           if [ -n "$REQUIRE_FAULT_SUPERVISOR_PROBE" ]; then probe_args+=(--require-supervisor); fi
           if [ -n "$REQUIRE_PROCESSOR_ROUTE" ]; then probe_args+=(--require-processor-route); fi
+          if [ -n "$REQUIRE_TIMER_WORKER" ]; then probe_args+=(--require-timer-worker); fi
           interact_args=()
           if [ -n "$INTERACT" ]; then
             case "$INTERACTION_PROFILE" in

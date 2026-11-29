@@ -14,10 +14,10 @@ PROBES = (
 
 
 def verify_probe_markers(log: bytes, *, require_passive=False, require_supervisor=False,
-                         require_processor_route=False):
+                         require_processor_route=False, require_timer_worker=False):
     """Return failures; a later PASS cannot erase a prior refusal in this boot."""
     required = PROBES if require_supervisor else PROBES[:1] if require_passive else ()
-    if not required and not require_processor_route:
+    if not required and not require_processor_route and not require_timer_worker:
         return []
     lines = [line.strip() for line in log.splitlines()]
     errors = []
@@ -32,6 +32,28 @@ def verify_probe_markers(log: bytes, *, require_passive=False, require_superviso
             pass_positions.append(passes[0])
     if len(pass_positions) == len(required) and pass_positions != sorted(set(pass_positions)):
         errors.append("native executor proofs appeared out of order")
+    if require_timer_worker:
+        timer_marker = b"[executor-timer-worker]"
+        timer_pass = timer_marker + b" PASS slot=2 supervisor=2"
+        timer_positions = [index for index, line in enumerate(lines) if line == timer_pass]
+        if any(line.startswith(timer_marker + b" FAIL") for line in lines):
+            errors.append("timer worker reported a native refusal")
+        if any(line.startswith(timer_marker + b" PASS") and line != timer_pass
+               for line in lines):
+            errors.append("timer worker reported a nonexact admission")
+        if len(timer_positions) != 1:
+            errors.append("timer worker needs one exact slot-2 admission proof")
+        elif require_processor_route:
+            production = b"[executor-production-worker] PASS"
+            production_positions = [index for index, line in enumerate(lines)
+                                    if line == production]
+            route_positions = [index for index, line in enumerate(lines)
+                               if line.startswith(b"[executor-processor-route] pi=")]
+            if (len(production_positions) != 1 or not route_positions
+                    or not production_positions[0] < timer_positions[0] < route_positions[0]):
+                errors.append("timer worker proof must precede the checked processor route")
+        else:
+            errors.append("timer worker proof requires a checked processor route")
     if require_processor_route:
         production = b"[executor-production-worker] PASS"
         if production not in lines:
@@ -83,6 +105,7 @@ def main(argv=None):
     parser.add_argument("--require-passive", action="store_true")
     parser.add_argument("--require-supervisor", action="store_true")
     parser.add_argument("--require-processor-route", action="store_true")
+    parser.add_argument("--require-timer-worker", action="store_true")
     args = parser.parse_args(argv)
     try:
         log = args.log.read_bytes()
@@ -93,6 +116,7 @@ def main(argv=None):
         require_passive=args.require_passive,
         require_supervisor=args.require_supervisor,
         require_processor_route=args.require_processor_route,
+        require_timer_worker=args.require_timer_worker,
     )
     for error in errors:
         print(f"native executor proof: {error}", file=sys.stderr)
