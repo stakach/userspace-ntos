@@ -24,6 +24,67 @@ use crate::spawn_hosts::shared_ingress::owner::runtime::{
     finish_deferred_processor_query,
 };
 use core::sync::atomic::Ordering;
+use core::fmt::Write;
+
+// Read-only, bounded receipt for the first production processor route. Both sides print the
+// physical worker caps and job nonce so a missing private Call can be distinguished from a
+// refused owner transition without inferring success from a parked hosted Reply.
+static PROCESSOR_ROUTE_TRACE_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn trace_processor_owner(stage: &[u8], owner: &ProcessorCallOwner,
+    worker: &NativePassiveWorker, detail: [u64; 3]) {
+    if PROCESSOR_ROUTE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = writeln!(record,
+        "[executor-processor-step] stage={} phase/pi/tid/caller-tcb/hosted-reply/seq={}/{}/{}/{}/{}/{} worker-tcb/endpoint/reply/nonce/route/ready={}/{}/{}/{}/{}/{} detail={}/{}/{}",
+        core::str::from_utf8(stage).unwrap_or("?"), owner.phase as u64,
+        owner.caller.pi, owner.caller.tid, owner.caller.tcb, owner.hosted_reply.cap(),
+        owner.ticket.admission_sequence, worker.tcb.as_ref().map_or(0, |cap| cap.value()),
+        worker.endpoint.as_ref().map_or(0, |cap| cap.value()),
+        worker.reply.as_ref().map_or(0, |cap| cap.value()),
+        owner.job.map_or(0, |job| job.nonce()), u8::from(owner.route.is_some()),
+        u8::from(owner.ready.is_some()), detail[0], detail[1], detail[2]);
+    sel4_rt::print_record(record.bytes());
+}
+
+fn trace_processor_probe(stage: &[u8], probe: &NativeWorkerProbe, detail: [u64; 3]) {
+    if let Some(owner) = probe.processor_call.as_ref() {
+        trace_processor_owner(stage, owner, &probe.production, detail);
+    }
+}
+
+fn trace_processor_worker(stage: &[u8], args: &WorkerEntryArgs, detail: [u64; 3]) {
+    if PROCESSOR_ROUTE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    let mut record = nt_printf::record::RecordBuffer::<256>::new();
+    let _ = writeln!(record,
+        "[executor-processor-worker] stage={} endpoint/reply/published-nonce/route={}/{}/{}/{} detail={}/{}/{}",
+        core::str::from_utf8(stage).unwrap_or("?"), args.endpoint, args.reply,
+        args.processor_nonce.load(Ordering::Acquire),
+        u8::from(!args.processor_route.load(Ordering::Acquire).is_null()),
+        detail[0], detail[1], detail[2]);
+    sel4_rt::print_record(record.bytes());
+}
+
+fn trace_processor_rollback(stage: &[u8], owner: &ProcessorCallOwner) {
+    if PROCESSOR_ROUTE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    let mut record = nt_printf::record::RecordBuffer::<256>::new();
+    let _ = writeln!(record,
+        "[executor-processor-rollback] stage={} phase/pi/tid/reply/seq/nonce/intent={}/{}/{}/{}/{}/{}/{}",
+        core::str::from_utf8(stage).unwrap_or("?"), owner.phase as u64,
+        owner.caller.pi, owner.caller.tid, owner.hosted_reply.cap(),
+        owner.ticket.admission_sequence, owner.job.map_or(0, |job| job.nonce()),
+        u8::from(owner.call_marker_intent));
+    sel4_rt::print_record(record.bytes());
+}
+
+fn trace_processor_settlement(stage: &[u8], owner: &ProcessorCallOwner,
+    worker: &NativePassiveWorker) {
+    trace_processor_owner(stage, owner, worker,
+        [owner.checked_result.map_or(u64::MAX, u64::from),
+            u64::from(owner.reply_attempted),
+            u64::from(owner.hosted_reply_acknowledged)]);
+}
 
 /// Root's durable owner for one physical worker Call. The worker only borrows `route` through
 /// the separately boxed, atomically published entry arguments. A terminal or hosted Reply
@@ -229,12 +290,20 @@ impl NativeWorkerProbe {
         processor_call: &mut Option<Box<ProcessorCallOwner>>,
     ) -> bool {
         let Some(owner) = processor_call.as_mut() else { return false; };
-        let Some(deferred) = owner.deferred.take() else { return false; };
+        let Some(deferred) = owner.deferred.take() else {
+            trace_processor_rollback(b"restore-missing-deferred", owner);
+            return false;
+        };
         match unsafe { restore_deferred_processor_query(owner.ticket, deferred) } {
-            Ok(()) => { *processor_call = None; true }
+            Ok(()) => {
+                trace_processor_rollback(b"restore-ok", owner);
+                *processor_call = None;
+                true
+            }
             Err((_, deferred)) => {
                 owner.deferred = Some(deferred);
                 owner.phase = ProcessorPhase::RestorePending;
+                trace_processor_rollback(b"restore-refused", owner);
                 false
             }
         }
@@ -245,15 +314,23 @@ impl NativeWorkerProbe {
         nt_handler: &mut ExecNtHandler,
     ) -> bool {
         let Some(owner) = processor_call.as_mut() else { return false; };
-        if owner.phase != ProcessorPhase::NoEffectPending { return false; }
-        let Some(receipt) = owner.no_effect.take() else { return false; };
+        if owner.phase != ProcessorPhase::NoEffectPending {
+            trace_processor_rollback(b"no-effect-wrong-phase", owner);
+            return false;
+        }
+        let Some(receipt) = owner.no_effect.take() else {
+            trace_processor_rollback(b"no-effect-missing-receipt", owner);
+            return false;
+        };
         if owner.call_marker_intent {
             let Some(job) = owner.job else {
                 owner.no_effect = Some(receipt);
+                trace_processor_rollback(b"demote-missing-job", owner);
                 return false;
             };
             if unsafe { demote_deferred_processor_before_call(owner.ticket, job, &receipt) }.is_err() {
                 owner.no_effect = Some(receipt);
+                trace_processor_rollback(b"demote-refused", owner);
                 return false;
             }
             owner.call_marker_intent = false;
@@ -264,6 +341,7 @@ impl NativeWorkerProbe {
                 Err((_, route, receipt)) => {
                     owner.route = Some(route);
                     owner.no_effect = Some(receipt);
+                    trace_processor_rollback(b"route-cancel-refused", owner);
                     return false;
                 }
             }
@@ -274,6 +352,7 @@ impl NativeWorkerProbe {
                 Err((_, ready, receipt)) => {
                     owner.ready = Some(ready);
                     owner.no_effect = Some(receipt);
+                    trace_processor_rollback(b"ready-defer-refused", owner);
                     return false;
                 }
             }
@@ -282,10 +361,12 @@ impl NativeWorkerProbe {
             deferred
         } else {
             owner.no_effect = Some(receipt);
+            trace_processor_rollback(b"no-effect-missing-query", owner);
             return false;
         };
         owner.deferred = Some(deferred);
         owner.phase = ProcessorPhase::RestorePending;
+        trace_processor_rollback(b"no-effect-restore", owner);
         unsafe { Self::restore_unstarted_processor(processor_call) }
     }
 
@@ -301,6 +382,7 @@ impl NativeWorkerProbe {
             if !matches!(unsafe { finish_acknowledged_deferred_processor_reply(
                 owner.ticket, job) }, Ok(true))
             {
+                trace_processor_settlement(b"hosted-ack-pending", owner, &self.production);
                 return false;
             }
             owner.hosted_reply_acknowledged = true;
@@ -313,11 +395,17 @@ impl NativeWorkerProbe {
                     let Some(observation) = (unsafe { LiveHostedReplySettlementObservation
                         ::after_checked_native_completion(wait_reply_pool_ref(),
                             owner.hosted_reply, IngressReplyObservation::Acknowledged) })
-                    else { return false; };
+                    else {
+                        trace_processor_settlement(b"settlement-observation-pending", owner,
+                            &self.production);
+                        return false;
+                    };
                     observation
                 };
                 let Some(root) = self.root.as_ref() else {
                     owner.refused_settlement = Some(observation);
+                    trace_processor_settlement(b"settlement-root-missing", owner,
+                        &self.production);
                     return false;
                 };
                 match self.table.observe_live_hosted_reply_settlement(
@@ -326,11 +414,14 @@ impl NativeWorkerProbe {
                     Ok(settlement) => owner.settlement = Some(settlement),
                     Err((_, observation)) => {
                         owner.refused_settlement = Some(observation);
+                        trace_processor_settlement(b"settlement-table-refused", owner,
+                            &self.production);
                         return false;
                     }
                 }
             }
             if owner.route.is_none() || owner.settlement.is_none() {
+                trace_processor_settlement(b"settlement-route-missing", owner, &self.production);
                 return false;
             }
             let route = owner.route.take().expect("checked retained route");
@@ -340,12 +431,16 @@ impl NativeWorkerProbe {
             {
                 owner.route = Some(route);
                 owner.settlement = Some(settlement);
+                trace_processor_settlement(b"settlement-placement-refused", owner,
+                    &self.production);
                 return false;
             }
             owner.placement_settled = true;
         }
         if !owner.deferred_finished {
             if unsafe { finish_deferred_processor_query(owner.ticket, job) }.is_err() {
+                trace_processor_settlement(b"settlement-deferred-refused", owner,
+                    &self.production);
                 return false;
             }
             owner.deferred_finished = true;
@@ -353,9 +448,11 @@ impl NativeWorkerProbe {
         if unsafe { crate::spawn_hosts::shared_ingress::owner::runtime
             ::release_hosted_reply(hosted_cap) }.is_err()
         {
+            trace_processor_settlement(b"settlement-release-refused", owner, &self.production);
             crate::print_str(b"[executor-processor-route] FAIL stage=semantic-release\n");
             return false;
         }
+        trace_processor_settlement(b"settlement-terminal", owner, &self.production);
         let caller = owner.caller;
         crate::print_str(b"[executor-processor-route] pi=");
         crate::print_u64(caller.pi as u64);
@@ -378,10 +475,19 @@ impl NativeWorkerProbe {
         let Some(owner) = self.processor_call.as_mut() else { return; };
         if owner.phase != ProcessorPhase::Accepted { return; }
         if !owner.reply_attempted {
-            let (Some(job), Some(result)) = (owner.job, owner.checked_result) else { return; };
+            let (Some(job), Some(result)) = (owner.job, owner.checked_result) else {
+                trace_processor_settlement(b"hosted-reply-owner-missing", owner, &self.production);
+                return;
+            };
             let ticket = owner.ticket;
             owner.reply_attempted = true;
-            if unsafe { reply_deferred_processor(ticket, job, 1, [result as u64, 0, 0, 0]) }.is_ok() {
+            trace_processor_owner(b"hosted-reply-entry", owner, &self.production,
+                [result as u64, owner.hosted_reply.cap(), job.nonce()]);
+            let sent = unsafe { reply_deferred_processor(ticket, job, 1,
+                [result as u64, 0, 0, 0]) }.is_ok();
+            trace_processor_owner(b"hosted-reply-return", owner, &self.production,
+                [result as u64, u64::from(sent), job.nonce()]);
+            if sent {
                 if let Some(owner) = self.processor_call.as_mut() {
                     owner.hosted_reply_acknowledged = true;
                 }
@@ -400,8 +506,15 @@ impl NativeWorkerProbe {
         nt_handler: &mut ExecNtHandler,
     ) -> bool {
         let Some(owner) = processor_call.as_mut() else { return false; };
-        let Some(job) = owner.job else { return false; };
-        let Some(run) = owner.run.take() else { return false; };
+        let Some(job) = owner.job else {
+            trace_processor_rollback(b"abort-missing-job", owner);
+            return false;
+        };
+        let Some(run) = owner.run.take() else {
+            trace_processor_rollback(b"abort-missing-run", owner);
+            return false;
+        };
+        trace_processor_rollback(b"abort-table-entry", owner);
         let receipt = match unsafe { table.abort_live_job_before_native(
             run, job, wait_reply_pool_ref(), owner.hosted_reply, endpoint,
         ) } {
@@ -411,11 +524,13 @@ impl NativeWorkerProbe {
             }
             Err((_, run)) => {
                 owner.run = Some(run);
+                trace_processor_rollback(b"abort-table-refused", owner);
                 return false;
             }
         };
         owner.no_effect = Some(receipt);
         owner.phase = ProcessorPhase::NoEffectPending;
+        trace_processor_rollback(b"abort-table-ok", owner);
         unsafe { Self::finish_processor_no_effect(processor_call, nt_handler) }
     }
 
@@ -531,10 +646,13 @@ impl NativeWorkerProbe {
             crate::print_str(b"\n");
         }
         self.processor_call = Some(owner);
+        trace_processor_probe(b"table-resume-entry", self,
+            [executor.index() as u64, executor.generation(), 0]);
         let token = self.root.take().expect("checked root token");
         let run = match self.table.resume(token, ExecutorResume::Unrouted) {
             Ok(run) => run,
             Err((_, token)) => {
+                trace_processor_probe(b"table-resume-refused", self, [0; 3]);
                 self.root = Some(token);
                 let _ = unsafe { Self::restore_unstarted_processor(&mut self.processor_call) };
                 return attempted;
@@ -544,13 +662,16 @@ impl NativeWorkerProbe {
             let owner = self.processor_call.as_mut().expect("owner");
             owner.run = Some(run);
             owner.phase = ProcessorPhase::RunUnbound;
+            trace_processor_probe(b"table-resume-wrong-executor", self, [0; 3]);
             unsafe { self.reconcile_active_processor_number(nt_handler) };
             return attempted;
         }
         self.processor_call.as_mut().expect("owner").run = Some(run);
         self.processor_call.as_mut().expect("owner").phase = ProcessorPhase::RunUnbound;
+        trace_processor_probe(b"table-resume-ok", self, [0; 3]);
         let run = self.processor_call.as_ref().and_then(|owner| owner.run.as_ref()).expect("run");
         if self.table.bind_fault(run, binding).is_err() {
+            trace_processor_probe(b"fault-bind-refused", self, [0; 3]);
             unsafe { self.reconcile_active_processor_number(nt_handler) };
             return attempted;
         }
@@ -558,18 +679,21 @@ impl NativeWorkerProbe {
         self.processor_call.as_mut().expect("owner").fault_binding = unsafe {
             ExecutorFaultBinding::from_native(executor, &claim, private_reply, supervisor_reply)
         };
+        trace_processor_probe(b"fault-bind-ok", self, [0; 3]);
         let run = self.processor_call.as_ref().and_then(|owner| owner.run.as_ref()).expect("run");
         let job = match unsafe { self.table.bind_live_job(run, wait_reply_pool_ref(),
             hosted_reply, endpoint_claim, ingress) } {
             Ok(job) => job,
             Err((_, ingress)) => {
                 self.processor_call.as_mut().expect("owner").refused_ingress = Some(ingress);
+                trace_processor_probe(b"job-bind-refused", self, [0; 3]);
                 unsafe { self.reconcile_active_processor_number(nt_handler) };
                 return attempted;
             }
         };
         self.processor_call.as_mut().expect("owner").job = Some(job);
         self.processor_call.as_mut().expect("owner").phase = ProcessorPhase::JobBoundNoCall;
+        trace_processor_probe(b"job-bind-ok", self, [0; 3]);
         let deferred = self.processor_call.as_mut().expect("owner").deferred.take()
             .expect("checked-out exact CALLS owner");
         let ready = match deferred.redrive_once(caller.binding(), ticket.placement,
@@ -578,6 +702,7 @@ impl NativeWorkerProbe {
             Ok(ready) => ready,
             Err((_, deferred)) => {
                 self.processor_call.as_mut().expect("owner").deferred = Some(deferred);
+                trace_processor_probe(b"deferred-redrive-refused", self, [0; 3]);
                 let _ = unsafe { Self::abort_processor_before_call(
                     &mut self.table, &mut self.root, &mut self.processor_call,
                     endpoint_claim, nt_handler) };
@@ -585,9 +710,11 @@ impl NativeWorkerProbe {
             }
         };
         self.processor_call.as_mut().expect("owner").ready = Some(ready);
+        trace_processor_probe(b"deferred-redrive-ok", self, [core as u64, 0, 0]);
         let route = match unsafe { nt_handler.thread_runtime.acquire_processor_route(caller, job) } {
             Ok(route) => route,
             Err(_) => {
+                trace_processor_probe(b"route-acquire-refused", self, [0; 3]);
                 let _ = unsafe { Self::abort_processor_before_call(
                     &mut self.table, &mut self.root, &mut self.processor_call,
                     endpoint_claim, nt_handler) };
@@ -595,39 +722,49 @@ impl NativeWorkerProbe {
             }
         };
         self.processor_call.as_mut().expect("owner").route = Some(route);
+        trace_processor_probe(b"route-acquire-ok", self, [0; 3]);
         if unsafe { mark_deferred_processor_call_entry_intent(ticket, job) }.is_err() {
+            trace_processor_probe(b"entry-intent-refused", self, [0; 3]);
             let _ = unsafe { Self::abort_processor_before_call(
                 &mut self.table, &mut self.root, &mut self.processor_call,
                 endpoint_claim, nt_handler) };
             return attempted;
         }
         self.processor_call.as_mut().expect("owner").call_marker_intent = true;
+        trace_processor_probe(b"entry-intent-ok", self, [0; 3]);
         let run = self.processor_call.as_ref().and_then(|owner| owner.run.as_ref()).expect("run");
         if self.table.mark_live_job_call_entered(run, job,
             unsafe { wait_reply_pool_ref() }, hosted_reply, endpoint_claim).is_err()
         {
+            trace_processor_probe(b"table-call-enter-refused", self, [0; 3]);
             let _ = unsafe { Self::abort_processor_before_call(
                 &mut self.table, &mut self.root, &mut self.processor_call,
                 endpoint_claim, nt_handler) };
             return attempted;
         }
+        trace_processor_probe(b"table-call-enter-ok", self, [0; 3]);
         if unsafe { mark_deferred_processor_call_entered(ticket, job) }.is_err() {
             // The table has recorded Call entry. No private syscall may occur without
             // confirmed matching CALLS ownership; retain both instead of replaying.
             self.processor_call.as_mut().expect("owner").phase = ProcessorPhase::Entered;
+            trace_processor_probe(b"calls-call-enter-refused", self, [0; 3]);
             crate::print_str(b"[executor-processor-route] FAIL stage=call-owner\n");
             return attempted;
         }
         self.processor_call.as_mut().expect("owner").call_marker_intent = false;
         self.processor_call.as_mut().expect("owner").phase = ProcessorPhase::Entered;
+        trace_processor_probe(b"calls-call-enter-ok", self, [0; 3]);
         let route_ptr = self.processor_call.as_mut().and_then(|owner| owner.route.as_mut())
             .expect("entered job retains placement") as *mut ProcessorReadRoute;
         entry_args.processor_route.store(route_ptr, Ordering::Release);
         entry_args.processor_nonce.store(job.nonce(), Ordering::Release);
+        trace_processor_probe(b"private-call-entry", self, [job.nonce(), 0, 0]);
         let (info, result, echoed) = private_call(endpoint, reply, job.nonce());
+        trace_processor_probe(b"private-call-return", self, [info, result, echoed]);
         let exact = info == 2 && result <= u32::MAX as u64 && echoed == job.nonce()
             && unsafe { sel4_rt::reply_binding::query_exact_offer(tcb, reply, endpoint) } == Ok(true);
         self.processor_call.as_mut().expect("owner").private_result_exact = exact;
+        trace_processor_probe(b"private-result-check", self, [u64::from(exact), info, echoed]);
         let terminal = if exact {
             unsafe { ExactPassiveReceiveProof::after_checked_query(executor, endpoint_claim, private_reply) }
                 .and_then(|rearm| unsafe { LiveNormalTerminal::acknowledged(
@@ -636,7 +773,10 @@ impl NativeWorkerProbe {
         } else {
             unsafe { LiveNormalTerminal::uncertain(job, private_reply) }
         };
-        let Some(terminal) = terminal else { return attempted; };
+        let Some(terminal) = terminal else {
+            trace_processor_probe(b"private-terminal-unavailable", self, [0; 3]);
+            return attempted;
+        };
         let run = self.processor_call.as_mut().expect("owner").run.take().expect("run");
         let checked_result = match self.table.accept_live_terminal(run, terminal) {
             Ok((token, checked)) => { self.root = Some(token); checked }
@@ -645,12 +785,14 @@ impl NativeWorkerProbe {
                 owner.run = Some(run);
                 owner.refused_terminal = Some(terminal);
                 owner.refused_terminal_error = Some(error);
+                trace_processor_probe(b"private-terminal-refused", self, [0; 3]);
                 crate::print_str(b"[executor-processor-route] FAIL stage=private-terminal\n");
                 return attempted;
             }
         };
         self.processor_call.as_mut().expect("owner").checked_result = Some(checked_result);
         self.processor_call.as_mut().expect("owner").phase = ProcessorPhase::Accepted;
+        trace_processor_probe(b"private-terminal-accepted", self, [checked_result as u64, 0, 0]);
         entry_args.processor_route.store(core::ptr::null_mut(), Ordering::Release);
         entry_args.processor_nonce.store(0, Ordering::Release);
         unsafe { self.send_checked_processor_reply(nt_handler) };
@@ -683,6 +825,7 @@ fn private_receive(args: &WorkerEntryArgs) -> (u64, u64) {
 fn private_reply_receive(args: &WorkerEntryArgs, label: u64, result: u32, nonce: u64) -> (u64, u64) {
     let info: u64;
     let word: u64;
+    trace_processor_worker(b"reply-receive-entry", args, [label, result as u64, nonce]);
     unsafe {
         core::arch::asm!(
             "syscall",
@@ -699,18 +842,24 @@ fn private_reply_receive(args: &WorkerEntryArgs, label: u64, result: u32, nonce:
             options(nostack),
         );
     }
+    trace_processor_worker(b"reply-receive-next", args, [info, word, nonce]);
     (info, word)
 }
 
 pub(super) fn worker_loop(args: &WorkerEntryArgs) -> ! {
+    trace_processor_worker(b"receive-entry", args, [0; 3]);
     let mut request = private_receive(args);
     loop {
+        trace_processor_worker(b"receive-return", args, [request.0, request.1, 0]);
         if request.0 != ((PROCESSOR_QUERY_LABEL << 12) | 1) {
+            trace_processor_worker(b"receive-label-refused", args, [request.0, request.1, 0]);
             unsafe { core::arch::asm!("ud2", options(noreturn)) }
         }
         let nonce = args.processor_nonce.load(core::sync::atomic::Ordering::Acquire);
         let route = args.processor_route.load(core::sync::atomic::Ordering::Acquire);
         if nonce == 0 || request.1 != nonce || route.is_null() {
+            trace_processor_worker(b"receive-owner-refused", args,
+                [request.1, nonce, u64::from(route.is_null())]);
             unsafe { core::arch::asm!("ud2", options(noreturn)) }
         }
         // SAFETY: root publishes this pointer only after placing the move-only route in the
@@ -718,8 +867,14 @@ pub(super) fn worker_loop(args: &WorkerEntryArgs) -> ! {
         // Label 3 is a private no-value terminal. Root retains the exact job, loan and hosted
         // Reply; an unreadable or inconsistent core is never encoded as an ULONG for the guest.
         request = match unsafe { (&*route).result() } {
-            Ok(core) => private_reply_receive(args, 2, core, nonce),
-            Err(_) => private_reply_receive(args, 3, 0, nonce),
+            Ok(core) => {
+                trace_processor_worker(b"placement-result", args, [core as u64, nonce, 0]);
+                private_reply_receive(args, 2, core, nonce)
+            }
+            Err(_) => {
+                trace_processor_worker(b"placement-refused", args, [nonce, 0, 0]);
+                private_reply_receive(args, 3, 0, nonce)
+            }
         };
     }
 }
