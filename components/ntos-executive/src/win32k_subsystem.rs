@@ -2065,6 +2065,15 @@ pub fn provider_pool_census() -> ProviderPoolCensus {
     }
 }
 
+/// A root diagnostic cannot wait for a component lane holding this physical lock.
+/// Missing data is an unavailable sample, never a fabricated zero census.
+pub(crate) fn try_provider_pool_census() -> Option<ProviderPoolCensus> {
+    unsafe {
+        let _guard = try_provider_pool_lock()?;
+        shared_pool::census(&ProviderPoolMemory).ok()
+    }
+}
+
 /// Every 16384th registration, print live provider allocations per arena, so a leaking
 /// arena shows as a count that only grows.
 fn trace_provider_allocation_census(catalog: &nt_provider_wait::ProviderAllocationCatalog) {

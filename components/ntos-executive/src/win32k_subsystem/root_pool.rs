@@ -377,5 +377,5 @@ pub(crate) fn root_provider_pool_census() -> Option<ProviderPoolCensus> {
     if registered_provider_wait_domain() != Some(provider) {
         return None;
     }
-    Some(provider_pool_census())
+    try_provider_pool_census()
 }

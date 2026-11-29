@@ -154,3 +154,25 @@ fn root_census_does_not_probe_an_optional_unmapped_gui_pool() {
     assert!(!calls.0.iter().any(|call| call == "provider_pool_census"),
         "executive census must not use the child-side shared-memory helper directly");
 }
+
+#[test]
+fn root_census_skips_a_busy_provider_pool_instead_of_spinning() {
+    let census = root_api("root_provider_pool_census");
+    let mut calls = Calls::default();
+    calls.visit_item_fn(&census);
+    assert!(calls.0.iter().any(|call| call == "try_provider_pool_census"),
+        "root must take a single nonblocking census attempt while a component may hold the pool lock");
+    assert!(!calls.0.iter().any(|call| call == "provider_pool_census"),
+        "root must not enter the legacy blocking census helper");
+    let attempt = root_api("try_provider_pool_census");
+    assert!(matches!(&attempt.sig.output, ReturnType::Type(_, result)
+        if matches!(&**result, Type::Path(path)
+            if path.path.segments.last().is_some_and(|segment| segment.ident == "Option"))),
+        "Busy must leave this optional diagnostic sample unavailable");
+    let mut calls = Calls::default();
+    calls.visit_item_fn(&attempt);
+    assert_eq!(calls.0.iter().filter(|call| *call == "try_provider_pool_lock").count(), 1,
+        "diagnostic sample takes exactly one physical lock attempt");
+    assert!(!calls.0.iter().any(|call| call == "provider_pool_lock"),
+        "the root diagnostic cannot block while its provider is suspended");
+}
