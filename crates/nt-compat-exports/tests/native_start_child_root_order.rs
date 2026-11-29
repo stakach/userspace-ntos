@@ -1,6 +1,7 @@
 //! Boot 46309050263 retained three START children that were ready with no root gate, yet the
 //! root entered a fresh AddDevice turn and waited there before reaching the START selector.
-//! This checks the native root ordering and the one-use ownership of the selected child.
+//! Boot 46311623279 then ran one START child, but its invocation-wide one-child flag admitted
+//! AddDevice while another START child was ready. Check bounded root drain and exact ownership.
 
 use syn::visit::{self, Visit};
 
@@ -98,12 +99,124 @@ impl<'ast> Visit<'ast> for RootLoop<'ast> {
     }
 }
 
+fn root_loop<'ast>(maintenance: &'ast syn::ItemFn) -> &'ast syn::ExprLoop {
+    let mut finder = RootLoop(None);
+    finder.visit_item_fn(maintenance);
+    finder.0.expect("callback/AddDevice root settlement loop")
+}
+
+struct RootLoopParent<'ast>(Option<(&'ast syn::Block, usize)>);
+
+impl<'ast> Visit<'ast> for RootLoopParent<'ast> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        for (index, statement) in block.stmts.iter().enumerate() {
+            if matches!(statement, syn::Stmt::Expr(syn::Expr::Loop(loop_expr), _)
+                if loop_expr.label.as_ref().is_some_and(|label|
+                    label.name.ident == "queued_callback_settlement"))
+            {
+                assert!(self.0.is_none(), "one callback settlement root loop");
+                self.0 = Some((block, index));
+            }
+        }
+        visit::visit_block(self, block);
+    }
+}
+
+fn start_child_statement(root: &syn::ExprLoop) -> &syn::Stmt {
+    let matches = root
+        .body
+        .stmts
+        .iter()
+        .filter(|statement| {
+            calls_in_stmt(statement)
+                .iter()
+                .any(|name| name == "run_one_pending_start_child_step")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(matches.len(), 1, "one START selector in the root loop");
+    matches[0]
+}
+
+fn finite_budget(name: &str) -> Option<u64> {
+    MAINTENANCE.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix("const ")?;
+        let (declared, value) = rest.split_once('=')?;
+        if declared.trim().split(':').next()?.trim() != name {
+            return None;
+        }
+        value.trim().trim_end_matches(';').parse().ok()
+    })
+}
+
+#[derive(Default)]
+struct DrainGuard(Vec<(String, u64)>);
+
+impl<'ast> Visit<'ast> for DrainGuard {
+    fn visit_expr_binary(&mut self, expression: &'ast syn::ExprBinary) {
+        if matches!(expression.op, syn::BinOp::Lt(_)) {
+            if let syn::Expr::Path(counter) = expression.left.as_ref() {
+                if let Some(counter) = counter.path.get_ident() {
+                    let bound = match expression.right.as_ref() {
+                        syn::Expr::Lit(literal) => match &literal.lit {
+                            syn::Lit::Int(number) => number.base10_parse().ok(),
+                            _ => None,
+                        },
+                        syn::Expr::Path(path) => path
+                            .path
+                            .get_ident()
+                            .and_then(|id| finite_budget(&id.to_string())),
+                        _ => None,
+                    };
+                    if let Some(bound) = bound {
+                        self.0.push((counter.to_string(), bound));
+                    }
+                }
+            }
+        }
+        visit::visit_expr_binary(self, expression);
+    }
+}
+
+struct CounterIncrement<'a> {
+    name: &'a str,
+    count: usize,
+}
+
+impl<'ast> Visit<'ast> for CounterIncrement<'_> {
+    fn visit_expr_binary(&mut self, expression: &'ast syn::ExprBinary) {
+        if matches!(expression.op, syn::BinOp::AddAssign(_))
+            && matches!(expression.left.as_ref(), syn::Expr::Path(path)
+                if path.path.is_ident(self.name))
+            && matches!(expression.right.as_ref(), syn::Expr::Lit(literal)
+                if matches!(&literal.lit, syn::Lit::Int(number)
+                    if number.base10_parse::<u64>().ok() == Some(1)))
+        {
+            self.count += 1;
+        }
+        visit::visit_expr_binary(self, expression);
+    }
+}
+
+struct LabelledContinues(usize);
+
+impl<'ast> Visit<'ast> for LabelledContinues {
+    fn visit_expr_continue(&mut self, expression: &'ast syn::ExprContinue) {
+        if expression
+            .label
+            .as_ref()
+            .is_some_and(|label| label.ident == "queued_callback_settlement")
+        {
+            self.0 += 1;
+        }
+        visit::visit_expr_continue(self, expression);
+    }
+}
+
 #[test]
 fn ready_start_child_runs_after_callback_settlement_before_new_add_device_admission() {
     let maintenance = native_function(MAINTENANCE, "pub(super) unsafe fn maintain(");
-    let mut finder = RootLoop(None);
-    finder.visit_item_fn(&maintenance);
-    let root = finder.0.expect("callback/AddDevice root settlement loop");
+    let root = root_loop(&maintenance);
     let positions = |name: &str| {
         root.body
             .stmts
@@ -178,6 +291,81 @@ fn ready_start_child_runs_after_callback_settlement_before_new_add_device_admiss
         !retained_paths.0.iter().any(|name| name == "Exit"),
         "Retained File settlement must not exit the root turn"
     );
+}
+
+#[test]
+fn additional_ready_start_children_are_drained_with_a_finite_budget_before_add_device() {
+    let maintenance = native_function(MAINTENANCE, "pub(super) unsafe fn maintain(");
+    let root = root_loop(&maintenance);
+    let start = start_child_statement(root);
+    let syn::Stmt::Expr(syn::Expr::If(selector), _) = start else {
+        panic!("START selection must be a guarded root statement");
+    };
+    let mut guard = DrainGuard::default();
+    guard.visit_expr(&selector.cond);
+    let (counter, bound) = guard
+        .0
+        .into_iter()
+        .find(|(_, bound)| *bound > 1)
+        .expect("START root drain needs a finite per-turn step budget greater than one");
+    assert!(
+        bound <= 64,
+        "START drain must yield after a finite, fair number of steps"
+    );
+
+    let mut parent = RootLoopParent(None);
+    parent.visit_item_fn(&maintenance);
+    let (parent_block, root_index) = parent.0.expect("block enclosing callback settlement loop");
+    assert!(
+        parent_block.stmts[..root_index].iter().any(|statement| {
+            matches!(statement, syn::Stmt::Local(local)
+            if matches!(&local.pat, syn::Pat::Ident(pat)
+                if pat.mutability.is_some() && pat.ident.to_string() == counter)
+            && local.init.as_ref().is_some_and(|init|
+                matches!(init.expr.as_ref(), syn::Expr::Lit(lit)
+                    if matches!(&lit.lit, syn::Lit::Int(number)
+                        if number.base10_parse::<u64>().ok() == Some(0)))))
+        }),
+        "the bounded START count must reset for each root turn, outside callback retries"
+    );
+
+    let ran_branch = selector
+        .then_branch
+        .stmts
+        .iter()
+        .find_map(|statement| {
+            let syn::Stmt::Expr(syn::Expr::If(if_expr), _) = statement else {
+                return None;
+            };
+            matches!(if_expr.cond.as_ref(), syn::Expr::Path(path)
+            if path.path.is_ident("ran_start_child"))
+            .then_some(if_expr)
+        })
+        .expect("only a completed START step may consume the drain budget");
+    let mut increment = CounterIncrement {
+        name: &counter,
+        count: 0,
+    };
+    increment.visit_block(&ran_branch.then_branch);
+    assert_eq!(increment.count, 1,
+        "each selected START child consumes exactly one budget unit after its one-use claim/deposit");
+
+    let mut file_matches = FileSettlementMatches::default();
+    file_matches.visit_stmt(start);
+    let settled = file_matches
+        .0
+        .first()
+        .and_then(|settlement| {
+            settlement
+                .arms
+                .iter()
+                .find(|arm| last_pattern_name(&arm.pat).as_deref() == Some("Settled"))
+        })
+        .expect("selected START child File settlement needs a Settled branch");
+    let mut retry = LabelledContinues(0);
+    retry.visit_expr(&settled.body);
+    assert!(retry.0 > 0,
+        "after one START child settles, recheck callbacks and select another ready START before AddDevice");
 }
 
 #[test]

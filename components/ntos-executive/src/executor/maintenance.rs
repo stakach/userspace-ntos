@@ -231,7 +231,7 @@ pub(super) unsafe fn maintain(
             root_event_consumed = true;
         }
     }
-    let mut ran_start_child_this_turn = false;
+    let mut start_child_steps = 0;
     'queued_callback_settlement: loop {
         // Every receive below arms the turn's retry shot unless this pass finds its child
         // awaiting a lane going idle (#420).
@@ -321,7 +321,7 @@ pub(super) unsafe fn maintain(
         // A retained START may have a ready File child even while a different AddDevice
         // row is ready. Run that child at the flat root before entering a new AddDevice
         // provider, which can park this turn before the later maintenance pass (#494).
-        if !ran_start_child_this_turn
+        if start_child_steps < 64
             && lp.ingress.root_add_device_turn.is_none()
             && !root_add_device_exclusive_pending()
             && !root_queued_callback_exclusive_pending()
@@ -334,7 +334,7 @@ pub(super) unsafe fn maintain(
                 crate::driver_launch::run_one_pending_start_child_step()
             };
             if ran_start_child {
-                ran_start_child_this_turn = true;
+                start_child_steps += 1;
                 match settle_queued_callbacks() {
                     ConnectPumpSettlement::Settled => {
                         if !settle_parked_queued_callback_turn(&mut lp.ingress.root_queued_callback_turn) {
@@ -399,6 +399,11 @@ pub(super) unsafe fn maintain(
                     }
                 }
             }
+        }
+        // A finite root pass cannot admit another AddDevice while ready START children
+        // may remain. Continue ordinary maintenance and take a fresh root retry shot.
+        if start_child_steps == 64 {
+            break 'queued_callback_settlement;
         }
         let selected = {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
