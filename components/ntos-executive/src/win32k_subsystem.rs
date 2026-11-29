@@ -18038,6 +18038,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             t, header.dispatch_id, client_pi, process_id, generation, thread_id,
         );
     }
+    trace_bitblt_receipt(b"after-copyout", header.dispatch_id, ssn, result);
     if output_stage_valid {
         let staged_message = read_volatile((a0 + 8) as *const u32);
         let output_length =
@@ -18071,6 +18072,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             .merged(callback_flushes.receipt())
             .pack(),
     );
+    trace_bitblt_receipt(b"terminal", header.dispatch_id, ssn, result);
     (result as u32 as i32, result)
 }
 
@@ -18886,6 +18888,34 @@ unsafe fn record_win32k_handler_return(dispatch_id: u64, ssn: u64, ret: u64) {
     write_volatile((address + 8) as *mut u64, words[1]);
     write_volatile((address + 24) as *mut u64, words[3]);
     write_volatile((address + 16) as *mut u64, words[2]);
+    trace_bitblt_receipt(b"handler", dispatch_id, ssn, ret);
+}
+
+/// #577: distinguish an absent handler publication from a later nested overwrite.
+unsafe fn trace_bitblt_receipt(phase: &[u8], dispatch_id: u64, ssn: u64, result: u64) {
+    if ssn != 0x1008 {
+        return;
+    }
+    static TRACES: AtomicU64 = AtomicU64::new(0);
+    if TRACES.fetch_add(1, Ordering::Relaxed) >= 256 {
+        return;
+    }
+    let address = WIN32K_SHARED_VADDR + SH_DISPATCH_RETURN;
+    let frame = (WIN32K_SHARED_VADDR + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
+    let current = read_volatile(core::ptr::addr_of!((*frame).header.dispatch_id));
+    let words = [
+        read_volatile(address as *const u64),
+        read_volatile((address + 8) as *const u64),
+        read_volatile((address + 16) as *const u64),
+        read_volatile((address + 24) as *const u64),
+    ];
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<256>::new();
+    let _ = writeln!(record,
+        "[bitblt-receipt] phase={} dispatch={} current={} result=0x{:x} words={:?}",
+        core::str::from_utf8(phase).unwrap_or("?"), dispatch_id, current, result, words,
+    );
+    sel4_rt::print_record(record.bytes());
 }
 
 /// Resolve a win32k SSN (>= [`WIN32K_SERVICE_BASE`]) through the registered NtUser/NtGdi SSDT and
