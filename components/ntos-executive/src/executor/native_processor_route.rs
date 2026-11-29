@@ -26,15 +26,13 @@ use crate::spawn_hosts::shared_ingress::owner::runtime::{
 use core::sync::atomic::Ordering;
 use core::fmt::Write;
 
-// Read-only, bounded receipt for the first production processor route. Both sides print the
+// Read-only, bounded receipts for the first production processor route. Both sides print the
 // physical worker caps and job nonce so a missing private Call can be distinguished from a
 // refused owner transition without inferring success from a parked hosted Reply.
-static PROCESSOR_ROUTE_TRACE_COUNT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
 
 fn trace_processor_owner(stage: &[u8], owner: &ProcessorCallOwner,
     worker: &NativePassiveWorker, detail: [u64; 3]) {
-    if PROCESSOR_ROUTE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    if owner.trace_count.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
         "[executor-processor-step] stage={} phase/pi/tid/caller-tcb/hosted-reply/seq={}/{}/{}/{}/{}/{} worker-tcb/endpoint/reply/nonce/route/ready={}/{}/{}/{}/{}/{} detail={}/{}/{}",
@@ -55,7 +53,7 @@ fn trace_processor_probe(stage: &[u8], probe: &NativeWorkerProbe, detail: [u64; 
 }
 
 fn trace_processor_worker(stage: &[u8], args: &WorkerEntryArgs, detail: [u64; 3]) {
-    if PROCESSOR_ROUTE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    if args.processor_trace_count.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
     let mut record = nt_printf::record::RecordBuffer::<256>::new();
     let _ = writeln!(record,
         "[executor-processor-worker] stage={} endpoint/reply/published-nonce/route={}/{}/{}/{} detail={}/{}/{}",
@@ -67,7 +65,7 @@ fn trace_processor_worker(stage: &[u8], args: &WorkerEntryArgs, detail: [u64; 3]
 }
 
 fn trace_processor_rollback(stage: &[u8], owner: &ProcessorCallOwner) {
-    if PROCESSOR_ROUTE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    if owner.trace_count.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
     let mut record = nt_printf::record::RecordBuffer::<256>::new();
     let _ = writeln!(record,
         "[executor-processor-rollback] stage={} phase/pi/tid/reply/seq/nonce/intent={}/{}/{}/{}/{}/{}/{}",
@@ -102,6 +100,7 @@ enum ProcessorPhase {
 }
 
 pub(super) struct ProcessorCallOwner {
+    trace_count: core::sync::atomic::AtomicU64,
     phase: ProcessorPhase,
     pub(super) ticket: ProcessorDeferredTicket,
     pub(super) deferred: Option<DeferredProcessorQuery<HostedThreadRole>>,
@@ -622,6 +621,7 @@ impl NativeWorkerProbe {
             caller.mechanism.sched_context, hosted_reply,
         ) }) else { return initial_preflight_block(b"hosted-ingress", ticket, trace_initial); };
         let Ok(mut owner) = try_box(ProcessorCallOwner {
+            trace_count: core::sync::atomic::AtomicU64::new(0),
             phase: ProcessorPhase::CheckedOut,
             ticket, deferred: None, ready: None, call_marker_intent: false,
             run: None, job: None, hosted_reply, route: None, settlement: None,

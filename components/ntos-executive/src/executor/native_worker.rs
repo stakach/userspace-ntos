@@ -61,6 +61,8 @@ struct WorkerEntryArgs {
     processor_route: core::sync::atomic::AtomicPtr<nt_user_host::processor_route::ProcessorReadRoute>,
     #[cfg(feature = "executor-processor-number-route")]
     processor_nonce: core::sync::atomic::AtomicU64,
+    #[cfg(feature = "executor-processor-number-route")]
+    processor_trace_count: core::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -360,6 +362,8 @@ impl NativeWorkerProbe {
                 processor_route: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 #[cfg(feature = "executor-processor-number-route")]
                 processor_nonce: core::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "executor-processor-number-route")]
+                processor_trace_count: core::sync::atomic::AtomicU64::new(0),
             },
             b"entry-alloc",
         )?);
