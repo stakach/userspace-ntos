@@ -64,7 +64,7 @@ class ParseScriptTests(unittest.TestCase):
                 search = script.steps[start_index + 2]
                 launch = script.steps[start_index + 3]
                 self.assertEqual(focus.name, "search-focus")
-                self.assertEqual(focus.actions, (("verified_click", (100, 690)),))
+                self.assertEqual(focus.actions, (("verified_click_if_needed", (100, 690)),))
                 self.assertEqual(focus.readiness_poll_seconds, 1.5)
                 self.assertEqual(focus.wait_seconds, 30)
                 self.assertEqual(search.name, "command-prompt-search")
@@ -92,7 +92,8 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",
                           "search-focus", "command-prompt-search", "command-prompt", "ver"])
-        self.assertEqual(script.steps[3].actions, (("verified_click", (100, 690)),))
+        self.assertEqual(script.steps[3].actions,
+                         (("verified_click_if_needed", (100, 690)),))
         self.assertEqual(script.steps[4].actions, (("type", "command"),))
         self.assertEqual(script.steps[5].actions, (("key", ("ret",)),))
         self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
@@ -309,6 +310,69 @@ class InteractionRunnerTests(unittest.TestCase):
         return InteractionRunner(parse_script(DOCUMENT), perform or self.performed.append,
                                  capture or self.captured.append, self.log, self.clock)
 
+    def test_recorded_blinking_search_focus_skips_uncertain_click(self):
+        # KVM 46254068625: the neutral frame already had the Start edit caret,
+        # while a later aim frame lacked it because the caret blinked. The
+        # I-beam over placeholder text was too sparse for safe pointer proof.
+        # Neither a missed blink nor QMP motion may authorize a button.
+        # Full-frame hashes: neutral 6abcf6896fa94b226e2dc9c296ce993804e16c7e805b0b882b7f2cf95839f22d,
+        # aim-35 ade516e98225f4a628a97a9a474da807380bdc494df4ee213179a8b5adc71b79.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_click_if_needed": [100, 690]}],
+                                    "wait_seconds": 30, "readiness_poll_seconds": 1.5},
+                                   {"name": "command-prompt-search", "actions": [
+                                       {"type": "command"}], "wait_seconds": 0}]})
+        fixtures = Path(__file__).parent / "fixtures"
+        frames = iter(("search_focus_aim35_46254068625.ppm.gz",
+                       "search_focus_neutral_46254068625.ppm.gz",
+                       "search_focus_aim35_46254068625.ppm.gz",
+                       "search_focus_neutral_46254068625.ppm.gz"))
+        crop_hashes = {"search_focus_aim35_46254068625.ppm.gz":
+                       "a107697d4382a57f45bd5f727ef5d0173c58ae251ee5cbc0ad455cada636ce31",
+                       "search_focus_neutral_46254068625.ppm.gz":
+                       "3f97e3dc38e6b672b5f6345d8c88576aa07a5b43f9b237a9b295076573722d62"}
+
+        def prove(name):
+            fixture = next(frames)
+            crop = gzip.decompress((fixtures / fixture).read_bytes())
+            digest = hashlib.sha256(crop).hexdigest()
+            self.assertEqual(digest, crop_hashes[fixture])
+            _, _, _, pixels = crop.split(b"\n", 3)
+            return VisualProof(contains_search_focus_caret(
+                12, 23, pixels, origin=(12, 678)), image_name=name,
+                image_sha256=digest)
+
+        runner = InteractionRunner(
+            script, self.performed.append, self.captured.append, self.log, self.clock,
+            checks={"search-focus": prove},
+            cursor_probe=lambda *_args: self.fail("focused edit must not aim or click"))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.index, 1, "query waits for a second focus receipt")
+        self.assertFalse(any(event["type"] in ("btn", "key") for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.clock.now = 2
+        runner.advance(2)
+        self.assertEqual(runner.index, 1, "a blinking post-step caret still gates input")
+        self.assertFalse(any(event["type"] == "key" for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.clock.now = 4
+        runner.advance(4)
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.finished)
+        self.assertFalse(any(event["type"] == "btn" for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.assertEqual(sum(event["type"] == "key" for batch in self.performed
+                             for events, _ in batch for event in events), 14)
+        receipts = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([receipt["passed"] for receipt in receipts
+                          if receipt["event"] == "focus-precheck"], [False, True])
+        self.assertEqual([receipt["button_sent"] for receipt in receipts
+                          if receipt.get("kind") == "verified_click_if_needed"], [False])
+
     def test_low_gain_requires_matching_axes_and_pointing_arrow(self):
         neutral, target = (0, 767), (925, 100)
         gain = measured_low_gain(neutral, target, (195, 626), (11, 21), 112)
@@ -323,7 +387,10 @@ class InteractionRunnerTests(unittest.TestCase):
     def test_profile_search_click_waits_for_measured_cursor(self):
         profile = json.loads(DEFAULT_SCRIPT.read_text())
         focus = next(step for step in profile["steps"] if step["name"] == "search-focus")
-        self.assertEqual(focus["actions"], [{"verified_click": [100, 690]}])
+        self.assertEqual(focus["actions"], [{"verified_click_if_needed": [100, 690]}])
+        # Exercise the unconditional measured-click contract separately from
+        # the profile's already-focused conditional path.
+        focus["actions"] = [{"verified_click": [100, 690]}]
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [{"name": "baseline", "actions": [],
                                           "wait_seconds": 0}, focus]})
@@ -352,7 +419,7 @@ class InteractionRunnerTests(unittest.TestCase):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [{"name": "baseline", "actions": [], "wait_seconds": 0},
                                          {"name": "search-focus",
-                                          "actions": [{"verified_click": [100, 690]}],
+                                          "actions": [{"verified_click_if_needed": [100, 690]}],
                                           "wait_seconds": 30, "readiness_poll_seconds": 1.5},
                                          {"name": "command-prompt-search",
                                           "actions": [{"type": "command"}], "wait_seconds": 0}]})
@@ -388,7 +455,11 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual(runner.failures, 0)
         self.assertTrue(runner.finished)
         receipts = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual(len([r for r in receipts if r.get("kind") == "verified_click"]), 1)
+        self.assertEqual([receipt["passed"] for receipt in receipts
+                          if receipt["event"] == "focus-precheck"], [False] * 5)
+        self.assertEqual(len([r for r in receipts
+                              if r.get("kind") == "verified_click_if_needed"
+                              and r.get("button_sent")]), 1)
         self.assertEqual(len([r for r in receipts if r.get("kind") == "type"]), 1)
         self.assertFalse(any(r["event"] == "readiness-retry" for r in receipts))
         self.assertTrue(runner.checkpoints["search-focus"].passed)

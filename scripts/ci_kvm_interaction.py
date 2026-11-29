@@ -37,6 +37,7 @@ CLICK_HOLD = 0.15  # a lone click holds long enough for the guest to read the pr
 KEY_PAUSE = 0.05
 POINTER_ACTIONS = ("move", "click", "double_click")
 VERIFIED_POINTER_ACTION = "verified_click"
+CONDITIONAL_POINTER_ACTION = "verified_click_if_needed"
 # A moving guest may emit many framebuffer frames before one physical correction
 # has settled. Keep motion and observation budgets independent.
 MAX_CURSOR_CORRECTIONS = 7
@@ -64,6 +65,10 @@ LOW_GAIN_SETTLE_SECONDS = 65
 CURSOR_JITTER_PIXELS = 1
 CURSOR_SHAPE_SETTLE = 0.8  # observe still frames while queued motion or busy artwork settles
 MIN_CURSOR_ACHROMATIC_PIXELS = 8  # enough outline/fill pixels to reject blue busy animation
+# The Start search caret blinks. Sample the neutral, pre-click framebuffer for
+# a short finite interval before attempting a cursor measurement over its edit.
+SEARCH_FOCUS_PRECHECK_SAMPLES = 5
+SEARCH_FOCUS_PRECHECK_PAUSE = 0.6
 POLL_SCHEDULING_SLACK = 1.0  # the bounded boot loop polls at most once per second
 CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
                "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
@@ -129,7 +134,7 @@ def _action(value, screen, field):
     if not isinstance(value, dict) or len(value) != 1:
         raise ValueError(f"{field} must be an object with exactly one action")
     (kind, argument), = value.items()
-    if kind in (*POINTER_ACTIONS, VERIFIED_POINTER_ACTION):
+    if kind in (*POINTER_ACTIONS, VERIFIED_POINTER_ACTION, CONDITIONAL_POINTER_ACTION):
         return kind, _point(argument, screen, f"{field}.{kind}")
     if kind == "key":
         if (not isinstance(argument, list) or not argument
@@ -184,6 +189,9 @@ def parse_script(document):
                             f"{field}.readiness_poll_seconds")
             if not 1 <= poll <= wait:
                 raise ValueError(f"{field}.readiness_poll_seconds must be >= 1 and <= wait_seconds")
+        if (any(action[0] == CONDITIONAL_POINTER_ACTION for action in parsed_actions)
+                and poll is None):
+            raise ValueError(f"{field} conditional click requires a readiness poll")
         steps.append(Step(name, parsed_actions, wait, poll))
     return Script(screen, settle, tuple(steps), arm)
 
@@ -248,7 +256,7 @@ def chord_batches(codes):
 def action_batches(action, screen):
     """Expand one parsed action into (QMP input events, pause seconds) batches."""
     kind, argument = action
-    if kind == VERIFIED_POINTER_ACTION:
+    if kind in (VERIFIED_POINTER_ACTION, CONDITIONAL_POINTER_ACTION):
         raise ValueError("verified click needs a framebuffer checkpoint")
     if kind in POINTER_ACTIONS:
         batches = pointer_batches(argument, screen)
@@ -482,13 +490,15 @@ class InteractionRunner:
     def _act(self, step):
         for number, action in enumerate(step.actions, 1):
             try:
-                if action[0] == VERIFIED_POINTER_ACTION:
-                    self._verified_click(step, action[1])
+                if action[0] in (VERIFIED_POINTER_ACTION, CONDITIONAL_POINTER_ACTION):
+                    button_sent = self._verified_click(
+                        step, action[1], skip_if_ready=action[0] == CONDITIONAL_POINTER_ACTION)
                     if self.halted:
                         return
                     self._record({"event": "action", "step": self.index + 1,
                                   "name": step.name, "action": number,
-                                  "kind": action[0], "argument": list(action[1])})
+                                  "kind": action[0], "argument": list(action[1]),
+                                  "button_sent": button_sent})
                     continue
                 self.perform(action_batches(action, self.script.screen))
                 self._record({"event": "action", "step": self.index + 1, "name": step.name,
@@ -501,7 +511,7 @@ class InteractionRunner:
                 self.halted = True
                 return
 
-    def _verified_click(self, step, target):
+    def _verified_click(self, step, target, *, skip_if_ready=False):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         # The prior frame can contain the old cursor inside the target's search region
@@ -512,6 +522,31 @@ class InteractionRunner:
         prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
         baseline = prefix + "-neutral.ppm"
         self.capture(baseline)
+        if skip_if_ready:
+            if step.name not in self.checks:
+                raise RuntimeError("conditional click requires a visual readiness check")
+            # The Start menu may already have focused its edit. Its exact
+            # insertion caret is stronger evidence than an unmeasurable I-beam
+            # over placeholder glyphs. A negative blink is not proof of focus
+            # loss, so retry observation briefly before the one-click path.
+            for attempt in range(1, SEARCH_FOCUS_PRECHECK_SAMPLES + 1):
+                if attempt > 1:
+                    self.perform([([], SEARCH_FOCUS_PRECHECK_PAUSE)])
+                    baseline = f"{prefix}-focus-precheck-{attempt}.ppm"
+                    self.capture(baseline)
+                proof = self.checks[step.name](baseline)
+                if proof.fatal:
+                    raise RuntimeError(proof.error or "search focus precheck failed")
+                if (proof.passed and (proof.image_name != baseline
+                                      or not proof.image_sha256.strip())):
+                    raise RuntimeError("search focus precheck has no exact frame identity")
+                self._record({"event": "focus-precheck", "step": self.index + 1,
+                              "attempt": attempt, "passed": proof.passed,
+                              "file": baseline, "image_sha256": proof.image_sha256})
+                if proof.passed:
+                    # The ordinary post-step readiness capture must still
+                    # prove focus again before the query can be typed.
+                    return False
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
         self.perform(pointer_batches(target, self.script.screen))
@@ -625,7 +660,7 @@ class InteractionRunner:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             if cursor_is_at_target(proof.position, target):
                 self.perform(held_click_batches())
-                return
+                return True
             correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None
                                 else MAX_CURSOR_CORRECTIONS)
             if corrections == correction_limit:
