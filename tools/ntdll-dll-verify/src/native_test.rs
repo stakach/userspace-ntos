@@ -181,7 +181,12 @@ fn main() -> ExitCode {
         eprintln!("usage: nt-native-test-verify <fixture.exe> <our-ntdll.dll> [file-acceptance|processor-probe]");
         return ExitCode::FAILURE;
     };
-    match verify(Path::new(&args[0]), Path::new(&args[1]), expected_imports, subsystem) {
+    match verify(
+        Path::new(&args[0]),
+        Path::new(&args[1]),
+        expected_imports,
+        subsystem,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("FAIL static artifact: {error}");
