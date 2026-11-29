@@ -1969,6 +1969,7 @@ static HOSTED_HAL_TRANSLATE_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 const HOSTED_HAL_TRANSLATE_TRACE_CAP: u64 = 32;
 static HOSTED_INTERRUPT_VECTOR_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static HOSTED_INTERRUPT_CONNECT_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOSTED_INTERRUPT_CONNECT_ENTRY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static HOSTED_INTERRUPT_BROKER_REJECTION_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 const HOSTED_INTERRUPT_TRACE_CAP: u64 = 32;
 static HOSTED_PROVIDER_EXPORT_INCOMPLETE_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -5215,6 +5216,21 @@ fn trace_hosted_io_connect_interrupt(
     print_hex64(projection);
     print_str(b" status=0x");
     print_hex(status as u32);
+    print_str(b"\n");
+}
+
+/// The provider may block before the existing return receipt, for example while the
+/// mouse START is still enclosed by a class CREATE. Log the generic call entry once.
+fn trace_hosted_io_connect_interrupt_entry(vector: u32, granted_vector: u32) {
+    if HOSTED_INTERRUPT_CONNECT_ENTRY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed)
+        >= HOSTED_INTERRUPT_TRACE_CAP
+    {
+        return;
+    }
+    print_str(b"[hosted-interrupt] IoConnectInterrupt entry vector/grant=");
+    print_u64(vector as u64);
+    print_str(b"/");
+    print_u64(granted_vector as u64);
     print_str(b"\n");
 }
 
@@ -11710,6 +11726,7 @@ fn s_io_connect_interrupt_selected(
             read_volatile((sh + SH_RESOURCE_INTERRUPT_VECTOR) as *const u32);
         let granted_affinity =
             read_volatile((sh + SH_RESOURCE_INTERRUPT_AFFINITY) as *const u64);
+        trace_hosted_io_connect_interrupt_entry(vector, granted_vector);
         if interrupt_obj_out.is_null()
             || service_routine == 0
             || (!line_based && (vector == 0 || irql == 0 || sync_irql < irql || affinity == 0))

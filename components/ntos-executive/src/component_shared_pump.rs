@@ -1032,6 +1032,17 @@ unsafe fn trace_enclosed_dispatch_wait(
     }
     crate::print_str(b"\n");
     trace_enclosed_receive_candidates(n);
+    // An IRQ line cannot be inferred from a parked PnP stack. This atomic census is safe
+    // inside the enclosed pump and distinguishes a latched event from a pre-registration
+    // provider stall without reading the root-owned IRQ line table.
+    let (received, pending, serviced, deferred, acknowledged) =
+        crate::driver_launch::hosted_irq_delivery_census();
+    crate::print_str(b"[parked-dispatch-irq] sample/received/pending/serviced/deferred/acknowledged=");
+    for value in [n, received, pending, serviced, deferred, acknowledged] {
+        crate::print_str(b"/");
+        crate::print_u64(value);
+    }
+    crate::print_str(b"\n");
 }
 
 /// These copied active receive rows identify the enclosing candidate without following a
