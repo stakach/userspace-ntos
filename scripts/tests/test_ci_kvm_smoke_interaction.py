@@ -127,6 +127,12 @@ class ParseScriptTests(unittest.TestCase):
         # interactive Command Prompt shortcut could launch (KVM 45468676396).
         self.assertEqual(script.arm, "idle")
         self.assertEqual(script.settle_seconds, 10)
+        # The processor route exercises the same Start search and Return action.
+        # KVM 46251335393 caught a startup console painting between those steps
+        # because this profile alone still armed at the earlier desktop seal.
+        processor_route = (Path(__file__).resolve().parents[1]
+                           / "kvm_processor_route_interaction_steps.json")
+        self.assertEqual(load_script(processor_route).arm, "idle")
         with tempfile.TemporaryDirectory() as directory:
             serial = Path(directory) / "serial.log"
             serial.write_bytes(
