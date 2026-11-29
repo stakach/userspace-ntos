@@ -408,6 +408,35 @@ fn deposited_start_children_return_before_new_add_device_admission() {
 }
 
 #[test]
+fn retryable_start_parent_yields_root_even_when_redrive_returns_zero() {
+    let maintenance = native_function(MAINTENANCE, "pub(super) unsafe fn maintain(");
+    let root = root_loop(&maintenance);
+    let candidates = root.body.stmts.iter().filter(|statement| {
+        calls_in_stmt(statement).iter().any(|call| call == "pending_start_parent_retryable")
+    }).collect::<Vec<_>>();
+    assert_eq!(candidates.len(), 1, "one retained START parent admission fence");
+    let syn::Stmt::Expr(syn::Expr::If(parent), _) = candidates[0] else {
+        panic!("the retained START parent fence must guard AddDevice at the root");
+    };
+    let mut condition = Calls::default();
+    condition.visit_expr(&parent.cond);
+    assert!(condition.0.iter().any(|call| call == "pending_start_parent_retryable"));
+    assert!(!condition.0.iter().any(|call| call == "drive_kept_pumps"),
+        "a redrive returning zero must not turn a retryable START parent into AddDevice permission");
+
+    let drive = parent.then_branch.stmts.iter().position(|statement| {
+        calls_in_stmt(statement).iter().any(|call| call == "drive_kept_pumps")
+    }).expect("try one exact retained-parent redrive inside the guarded root turn");
+    let yield_root = parent.then_branch.stmts.iter().position(|statement| {
+        matches!(statement, syn::Stmt::Expr(syn::Expr::Break(exit), _)
+            if exit.label.as_ref().is_some_and(|label|
+                label.ident == "queued_callback_settlement"))
+    }).expect("yield the root turn after redrive, including a zero-progress attempt");
+    assert!(drive < yield_root,
+        "the bounded redrive must run before yielding without admitting AddDevice");
+}
+
+#[test]
 fn selected_start_child_deposits_once_into_its_exact_retained_parent() {
     let step = native_function(
         DRIVER,

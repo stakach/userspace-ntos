@@ -429,8 +429,11 @@ pub(super) unsafe fn maintain(
             && !generic_file_unsettled
             && !hook_source_unsettled
             && crate::driver_launch::pending_start_parent_retryable()
-            && crate::driver_launch::drive_kept_pumps() != 0
         {
+            // A zero return can mean the exact parent remained kept after a no-effect
+            // restore refusal. Yield this root pass and retry at a later wake instead
+            // of admitting AddDevice over its retained START observation.
+            let _ = crate::driver_launch::drive_kept_pumps();
             break 'queued_callback_settlement;
         }
         let selected = {
