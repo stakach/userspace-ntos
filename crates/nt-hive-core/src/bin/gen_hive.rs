@@ -55,6 +55,7 @@ enum GeneratedHiveProfile {
     FileAcceptance,
     FontCleanup,
     Win32kSehProbe,
+    ProcessorProbe,
 }
 
 fn generated_hive_profile_from_name(name: &str) -> Option<GeneratedHiveProfile> {
@@ -70,6 +71,7 @@ fn generated_hive_profile_from_name(name: &str) -> Option<GeneratedHiveProfile> 
         "file-acceptance" => Some(GeneratedHiveProfile::FileAcceptance),
         "font-cleanup" => Some(GeneratedHiveProfile::FontCleanup),
         "win32k-seh-probe" => Some(GeneratedHiveProfile::Win32kSehProbe),
+        "processor-probe" => Some(GeneratedHiveProfile::ProcessorProbe),
         _ => None,
     }
 }
@@ -78,7 +80,7 @@ fn generated_hive_profile_from_env() -> GeneratedHiveProfile {
     match std::env::var("NTOS_IMAGE_PROFILE") {
         Ok(value) => generated_hive_profile_from_name(&value).unwrap_or_else(|| {
             panic!(
-                "unsupported NTOS_IMAGE_PROFILE '{value}'; supported: production, pending-start, live-device-action, seh-driver, seh-terminal-unhandled, seh-terminal-exit, mup-provider, source-irp-integration, file-acceptance, font-cleanup, win32k-seh-probe"
+                "unsupported NTOS_IMAGE_PROFILE '{value}'; supported: production, pending-start, live-device-action, seh-driver, seh-terminal-unhandled, seh-terminal-exit, mup-provider, source-irp-integration, file-acceptance, font-cleanup, win32k-seh-probe, processor-probe"
             )
         }),
         Err(std::env::VarError::NotPresent) => GeneratedHiveProfile::Production,
@@ -1295,7 +1297,8 @@ fn build_hive_with_configuration(
         }
         GeneratedHiveProfile::Production
         | GeneratedHiveProfile::FontCleanup
-        | GeneratedHiveProfile::Win32kSehProbe => 0,
+        | GeneratedHiveProfile::Win32kSehProbe
+        | GeneratedHiveProfile::ProcessorProbe => 0,
     };
     install_generated_network_adapters(&mut hive, &network_adapters, initial_network_devnodes);
     seed_generated_network_setup(&mut hive, &network_adapters);
@@ -1393,7 +1396,18 @@ mod tests {
             Some(GeneratedHiveProfile::MupProviderIntegration)
         );
         assert_eq!(generated_hive_profile_from_name("pending"), None);
+        assert_eq!(generated_hive_profile_from_name("processor-probe"),
+                   Some(GeneratedHiveProfile::ProcessorProbe));
         assert_eq!(generated_hive_profile_from_name(""), None);
+    }
+
+    #[test]
+    fn processor_probe_keeps_the_production_startup_hive() {
+        let hive = build_hive_with_configuration(
+            generated_e1000_adapters(1), GeneratedDisplayMode::DEFAULT,
+            GeneratedHiveProfile::ProcessorProbe,
+        );
+        assert!(hive.open_key(r"ControlSet001\Control\Session Manager").is_none());
     }
 
     #[test]

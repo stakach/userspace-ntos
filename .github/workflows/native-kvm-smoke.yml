@@ -17,7 +17,7 @@ on:
         description: Source-built acceptance fixture profile; production uses only the released userspace and our ntdll
         type: choice
         default: production
-        options: [production, win32k-seh-probe]
+        options: [production, win32k-seh-probe, processor-probe]
       resume_run_id:
         description: Exact KVM workflow run whose published writable disk should continue (blank builds fresh)
         type: string
@@ -103,6 +103,10 @@ jobs:
           fi
           if [ "$INTERACTION_PROFILE" = processor-route ] && [ -z "$PROCESSOR_ROUTE" ]; then
             echo 'processor-route interaction profile requires executor_processor_number_route=true' >&2
+            exit 1
+          fi
+          if [ "$INTERACTION_PROFILE" = processor-route ] && [ "${{ inputs.image_profile || 'production' }}" != processor-probe ]; then
+            echo 'processor-route interaction requires the isolated processor-probe image' >&2
             exit 1
           fi
       - name: Validate disk continuation mode

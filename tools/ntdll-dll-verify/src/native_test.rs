@@ -42,11 +42,22 @@ const FILE_IMPORTS: &[&str] = &[
     "NtQueryInformationProcess",
 ];
 
+const PROCESSOR_IMPORTS: &[&str] = &[
+    "NtDisplayString",
+    "NtGetCurrentProcessorNumber",
+    "NtTerminateProcess",
+];
+
 fn require(condition: bool, message: &str) -> Result<(), String> {
     condition.then_some(()).ok_or_else(|| message.to_owned())
 }
 
-fn verify(exe_path: &Path, dll_path: &Path, expected_imports: &[&str]) -> Result<(), String> {
+fn verify(
+    exe_path: &Path,
+    dll_path: &Path,
+    expected_imports: &[&str],
+    expected_subsystem: u16,
+) -> Result<(), String> {
     let exe_bytes = std::fs::read(exe_path).map_err(|e| format!("fixture: {e}"))?;
     let dll_bytes = std::fs::read(dll_path).map_err(|e| format!("ntdll: {e}"))?;
     let exe = PeFile::parse(&exe_bytes).map_err(|e| format!("fixture parse: {e:?}"))?;
@@ -58,8 +69,8 @@ fn verify(exe_path: &Path, dll_path: &Path, expected_imports: &[&str]) -> Result
         )?;
     }
     require(
-        exe.subsystem() == 1,
-        "fixture must use the native subsystem",
+        exe.subsystem() == expected_subsystem,
+        "fixture uses the wrong subsystem",
     )?;
     require(
         exe.subsystem_version() == (5, 2),
@@ -160,15 +171,17 @@ fn verify(exe_path: &Path, dll_path: &Path, expected_imports: &[&str]) -> Result
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let expected_imports: &[&str] = if args.len() == 2 {
-        &IMPORTS
+    let (expected_imports, subsystem): (&[&str], u16) = if args.len() == 2 {
+        (&IMPORTS, 1)
     } else if args.len() == 3 && args[2] == "file-acceptance" {
-        FILE_IMPORTS
+        (FILE_IMPORTS, 1)
+    } else if args.len() == 3 && args[2] == "processor-probe" {
+        (PROCESSOR_IMPORTS, 3)
     } else {
-        eprintln!("usage: nt-native-test-verify <fixture.exe> <our-ntdll.dll> [file-acceptance]");
+        eprintln!("usage: nt-native-test-verify <fixture.exe> <our-ntdll.dll> [file-acceptance|processor-probe]");
         return ExitCode::FAILURE;
     };
-    match verify(Path::new(&args[0]), Path::new(&args[1]), expected_imports) {
+    match verify(Path::new(&args[0]), Path::new(&args[1]), expected_imports, subsystem) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("FAIL static artifact: {error}");

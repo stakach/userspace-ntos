@@ -1,5 +1,9 @@
 # Lessons
 
+## Prove A GUI Wrapper Reached Its Callback
+- ReactOS `rundll32` tries `W`, then `A`, then the unsuffixed export. W/A lookup misses alone do not show that the unsuffixed export failed or that the callback ran.
+- For a zero-argument NT syscall, use a source-built caller with an exact import and call, and require a native route receipt. Keep the caller in an isolated image profile so production LiberNT binaries and the accepted disk remain unchanged.
+
 ## Read The Exact Interaction Receipt Before Naming A Failure
 - A completed-step count names the last success, not the failed step. Read the next action and checkpoint receipts before reporting which visual gate failed.
 - A missing framebuffer cursor can be a rendering state even when the visible target is valid. Keep strict measured clicks where the cursor is visible; for a text edit where it is absent, make the effect observable through the exact typed query and result before sending Enter. Never accept a blinking caret as cursor proof.

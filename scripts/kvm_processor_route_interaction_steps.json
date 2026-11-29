@@ -9,7 +9,7 @@
     {"name": "search-focus", "actions": [{"verified_click_if_needed": [100, 690]}], "wait_seconds": 30, "readiness_poll_seconds": 1.5},
     {"name": "command-prompt-search", "actions": [{"type": "command"}], "wait_seconds": 10, "readiness_poll_seconds": 2},
     {"name": "command-prompt", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "processor-route", "actions": [{"type": "rundll32.exe ntdll.dll,NtGetCurrentProcessorNumber\n"}], "wait_seconds": 20},
+    {"name": "processor-route", "actions": [{"type": "processor_probe.exe\n"}], "wait_seconds": 20},
     {"name": "ver", "actions": [{"type": "ver\n"}], "wait_seconds": 20}
   ]
 }

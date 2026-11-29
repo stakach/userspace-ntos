@@ -49,6 +49,12 @@ def keys(batches):
 
 
 class ParseScriptTests(unittest.TestCase):
+    def test_processor_route_uses_direct_ntdll_caller(self):
+        script = load_script(Path(__file__).resolve().parents[1]
+                             / "kvm_processor_route_interaction_steps.json")
+        step = next(step for step in script.steps if step.name == "processor-route")
+        self.assertEqual(step.actions, (("type", "processor_probe.exe\n"),))
+
     def test_desktop_profiles_prove_search_before_entering_command_prompt(self):
         # KVM 46204372543 moved the pointer into the edit only after a retry;
         # button input was sent before the cursor reached its target. Measure
