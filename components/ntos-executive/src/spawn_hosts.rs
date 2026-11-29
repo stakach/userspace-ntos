@@ -4537,15 +4537,28 @@ unsafe fn component_pump_loop(
         } else if label == crate::win32k_subsystem::W32_PROCESS_QUERY_LABEL
             && ch.caps.kind == ReqKind::Syscall
         {
-            let status = if shared_pump::authenticated_badge(ch, msg.badge) {
+            let result = if shared_pump::authenticated_badge(ch, msg.badge) {
                 crate::service_sec_image::service_win32k_process_query_request(
                     ch, *reply_cap, msg.badge, msg.mi,
                     msg.m0, msg.m1, msg.m2, msg.m3,
                 )
             } else {
-                nt_process::STATUS_INVALID_PARAMETER as i32
+                crate::service_sec_image::ProcessQuerySubmit::Ready(
+                    nt_process::STATUS_INVALID_PARAMETER as i32,
+                )
             };
-            pump_reply_recv_into!(ch, *reply_cap, msg, 1, status as u32 as u64);
+            match result {
+                crate::service_sec_image::ProcessQuerySubmit::Ready(status) => {
+                    pump_reply_recv_into!(ch, *reply_cap, msg, 1, status as u32 as u64);
+                }
+                crate::service_sec_image::ProcessQuerySubmit::Deferred => {
+                    if shared_pump::service_wait_yields(ch) {
+                        outcome.provider_wait_suspended = true;
+                        break;
+                    }
+                    msg = pump_recv(ch, *reply_cap);
+                }
+            }
             continue;
         } else if label == crate::win32k_subsystem::W32_ACTIVE_CONSOLE_LABEL
             && ch.caps.kind == ReqKind::Syscall

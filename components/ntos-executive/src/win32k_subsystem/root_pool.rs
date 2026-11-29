@@ -77,6 +77,55 @@ unsafe fn validate_packet_locked(lease: ProviderPoolPacketLease) -> Result<(), R
     Ok(())
 }
 
+/// Capture a component-owned query packet and pin its exact generation in one physical-lock
+/// scope. Busy has no pool effect; the caller must retain its original Call and Reply for retry.
+pub(crate) unsafe fn try_capture_and_pin_root_provider_pool_packet(
+    pointer: u64,
+    length: usize,
+    generation: u64,
+) -> Result<(ProviderPoolPacketLease, Vec<u8>, SharedPoolPin), RootPoolError> {
+    let provider = crate::current_win32k_provider_domain().ok_or(RootPoolError::InvalidIdentity)?;
+    if generation == 0 || !provider_pool_contains(pointer) || length == 0
+        || length as u64 >= WIN32K_POOL_FRAMES * 0x1000
+        || !pointer.checked_add(length as u64).is_some_and(|end| {
+            end <= WIN32K_POOL_VADDR + WIN32K_POOL_FRAMES * 0x1000
+        })
+        || registered_provider_wait_domain() != Some(provider)
+        || !provider_pool_ready()
+    {
+        return Err(RootPoolError::InvalidIdentity);
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| RootPoolError::InsufficientResources)?;
+    bytes.resize(length, 0);
+    let _pool = try_provider_pool_lock().ok_or(RootPoolError::BusyNoEffect)?;
+    if registered_provider_wait_domain() != Some(provider) {
+        return Err(RootPoolError::InvalidIdentity);
+    }
+    let mut memory = ProviderPoolMemory;
+    let offset = pointer - WIN32K_POOL_VADDR;
+    let allocation = shared_pool::allocation_identity(&memory, offset).map_err(pool_error)?;
+    let capacity = shared_pool::allocation_capacity(&memory, offset).map_err(pool_error)?;
+    if allocation.allocation_generation != generation || capacity < length as u64 {
+        return Err(RootPoolError::InvalidIdentity);
+    }
+    let native = match shared_pool::pin_exclusive(&mut memory, allocation) {
+        Ok(pin) => pin,
+        Err(shared_pool::PoolError::Corrupt) => {
+            // A pin-token write may have entered before the header write failed. Retain the
+            // physical owner rather than reporting a retryable no-effect refusal.
+            crate::provider_bugcheck::report(0xc4, [pointer, length as u64, generation, 119]);
+        }
+        Err(error) => return Err(pool_error(error)),
+    };
+    core::ptr::copy_nonoverlapping(pointer as *const u8, bytes.as_mut_ptr(), length);
+    let lease = ProviderPoolPacketLease {
+        pointer, length, provider, allocation, capacity,
+    };
+    let pin = SharedPoolPin { provider, allocation, native };
+    Ok((lease, bytes, pin))
+}
+
 pub(crate) unsafe fn try_capture_root_provider_pool_packet(
     lease: ProviderPoolPacketLease,
 ) -> Result<Vec<u8>, RootPoolError> {
@@ -102,6 +151,28 @@ pub(crate) unsafe fn try_publish_root_provider_pool_packet(
     validate_packet_locked(lease)?;
     core::ptr::copy_nonoverlapping(bytes.as_ptr(), lease.pointer as *mut u8, bytes.len());
     Ok(())
+}
+
+/// Release an exact component packet pin without waiting for a suspended component lane.
+/// Busy changes neither the pin nor its allocation; callers retain both for a later root turn.
+pub(crate) unsafe fn try_release_root_provider_pool_packet_pin(
+    lease: ProviderPoolPacketLease,
+    pin: SharedPoolPin,
+) -> Result<(), RootPoolError> {
+    if pin.provider != lease.provider || pin.allocation != lease.allocation {
+        return Err(RootPoolError::InvalidIdentity);
+    }
+    validate_packet_range(lease)?;
+    let _pool = try_provider_pool_lock().ok_or(RootPoolError::BusyNoEffect)?;
+    validate_packet_locked(lease)?;
+    match shared_pool::release_pin(&mut ProviderPoolMemory, pin.native) {
+        Ok(()) => Ok(()),
+        Err(shared_pool::PoolError::Corrupt) => {
+            crate::provider_bugcheck::report(0xc4, [lease.pointer, lease.length as u64, 0, 120]);
+        }
+        // A release failure after lock entry cannot establish that the pin still exists.
+        Err(_) => Err(RootPoolError::Indeterminate),
+    }
 }
 
 pub(crate) unsafe fn try_allocate_root_provider_pool_allocation(

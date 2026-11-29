@@ -127,7 +127,13 @@ mod provider_file_objects;
 pub(crate) use provider_file_objects::service_win32k_file_object_request;
 #[path = "process_information_native.rs"]
 mod process_information_native;
-pub(crate) use process_information_native::service_win32k_process_query_request;
+pub(crate) use process_information_native::{
+    ProcessQuerySubmit, service_win32k_process_query_request,
+    redrive as redrive_win32k_process_query,
+    next_deadline as win32k_process_query_next_deadline,
+    wake_due as win32k_process_query_wake_due,
+    has_outstanding as win32k_process_query_has_outstanding,
+};
 
 pub(crate) static FILE_IO_DELIVERY_RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 

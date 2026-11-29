@@ -673,6 +673,7 @@ pub(super) unsafe fn maintain(
         crate::service_sec_image::section_extend_work::redrive(&mut nt_handler);
         crate::provider_section_broker::redrive(nt_handler as *mut _);
         crate::gdi_routed_image_work::redrive(&mut nt_handler);
+        crate::service_sec_image::redrive_win32k_process_query(&*nt_handler);
         crate::provider_directory_broker::redrive(nt_handler as *mut _);
         crate::provider_mm_section_objects::redrive(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_driver_io_create_file(nt_handler as *mut _);

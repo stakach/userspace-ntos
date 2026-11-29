@@ -1957,13 +1957,22 @@ impl shared_pool::PoolMemory for ProviderPoolMemory {
     }
 }
 
-struct ProviderPoolLockGuard;
+/// The physical word is shared by the component and root. Legacy callers still use word 1
+/// until their Busy results have retained owners; new root work uses an explicit tagged claim.
+struct ProviderPoolLockGuard(nt_hosted_runtime::HostedPoolLockHolder);
+
+const LEGACY_PROVIDER_POOL_HOLDER: nt_hosted_runtime::HostedPoolLockHolder =
+    nt_hosted_runtime::HostedPoolLockHolder::Unknown(1);
 
 impl Drop for ProviderPoolLockGuard {
     fn drop(&mut self) {
         unsafe {
-            (&*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64))
-                .store(0, Ordering::Release);
+            let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
+            if let Err(actual) = nt_hosted_runtime::release_hosted_pool_lock(lock, self.0) {
+                crate::provider_bugcheck::report(0xc4, [
+                    WIN32K_POOL_VADDR, self.0.word(), actual.map_or(0, |owner| owner.word()), 121,
+                ]);
+            }
         }
     }
 }
@@ -1982,23 +1991,36 @@ unsafe fn provider_pool_lock() -> Option<ProviderPoolLockGuard> {
     }
     let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
     let mut poll = LockPoll::new(b"provider-pool");
-    while lock
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    while nt_hosted_runtime::try_acquire_hosted_pool_lock(lock, LEGACY_PROVIDER_POOL_HOLDER).is_err() {
         poll.yield_once();
     }
-    Some(ProviderPoolLockGuard)
+    Some(ProviderPoolLockGuard(LEGACY_PROVIDER_POOL_HOLDER))
 }
 
+/// Root acquisition is one attempt. A suspended component holder cannot be scheduled by
+/// spinning here; callers must keep their exact work when this returns `None`.
 unsafe fn try_provider_pool_lock() -> Option<ProviderPoolLockGuard> {
     if !provider_pool_ready() {
         return None;
     }
     let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
-    lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .ok()
-        .map(|_| ProviderPoolLockGuard)
+    nt_hosted_runtime::try_acquire_hosted_pool_lock(
+        lock, nt_hosted_runtime::HostedPoolLockHolder::Root,
+    ).ok().map(|()| ProviderPoolLockGuard(nt_hosted_runtime::HostedPoolLockHolder::Root))
+}
+
+/// Explicit component acquisition for callers that can wait on their own lane. The physical
+/// stack value identifies the holder for diagnostics; the exact tag owns the release.
+unsafe fn component_provider_pool_lock() -> Option<ProviderPoolLockGuard> {
+    if !provider_pool_ready() { return None; }
+    let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
+    let holder = nt_hosted_runtime::HostedPoolLockHolder::Component {
+        stack_pointer: current_stack_pointer(),
+    };
+    while nt_hosted_runtime::try_acquire_hosted_pool_lock(lock, holder).is_err() {
+        crate::yield_now();
+    }
+    Some(ProviderPoolLockGuard(holder))
 }
 
 unsafe fn provider_metadata_pool_lock() -> Option<(ProviderMetadataGuard, ProviderPoolLockGuard)> {
@@ -2013,7 +2035,7 @@ unsafe fn provider_metadata_pool_lock() -> Option<(ProviderMetadataGuard, Provid
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            return Some((metadata, ProviderPoolLockGuard));
+            return Some((metadata, ProviderPoolLockGuard(LEGACY_PROVIDER_POOL_HOLDER)));
         }
         drop(metadata);
         poll.yield_once();
@@ -2266,7 +2288,7 @@ pub(crate) unsafe fn pin_component_provider_pool_packet_exact(
 ) -> Option<SharedPoolPin> {
     if !provider_pool_contains(pointer) || generation == 0 || length == 0 { return None; }
     let provider = registered_provider_wait_domain()?;
-    let _guard = provider_pool_lock()?;
+    let _guard = component_provider_pool_lock()?;
     let mut memory = ProviderPoolMemory;
     let offset = pointer - WIN32K_POOL_VADDR;
     let identity = shared_pool::allocation_identity(&memory, offset).ok()?;
@@ -2281,7 +2303,7 @@ pub(crate) unsafe fn pin_component_provider_pool_packet_exact(
 
 pub(crate) unsafe fn release_component_provider_pool_packet_exact(pin: SharedPoolPin) -> bool {
     if registered_provider_wait_domain() != Some(pin.provider) { return false; }
-    let Some(_guard) = provider_pool_lock() else { return false; };
+    let Some(_guard) = component_provider_pool_lock() else { return false; };
     let mut memory = ProviderPoolMemory;
     shared_pool::release_pin(&mut memory, pin.native).is_ok()
 }
@@ -2353,31 +2375,12 @@ pub(crate) unsafe fn retire_pinned_root_provider_pool_packet(
     shared_pool::retire_pinned(&mut memory, pin.native).is_ok()
 }
 
-/// Release a pin on a component-owned packet after its exact response is published. The component
-/// retains allocation ownership and frees it only after the synchronous broker call returns.
-pub(crate) unsafe fn release_component_provider_pool_packet_pin(
-    lease: ProviderPoolPacketLease,
-    pin: SharedPoolPin,
-) -> bool {
-    if registered_provider_wait_domain() != Some(lease.provider)
-        || pin.provider != lease.provider
-        || pin.allocation != lease.allocation
-    {
-        return false;
-    }
-    let Some(_pool) = provider_pool_lock() else { return false; };
-    let mut memory = ProviderPoolMemory;
-    let offset = lease.pointer - WIN32K_POOL_VADDR;
-    shared_pool::allocation_identity(&memory, offset) == Ok(lease.allocation)
-        && shared_pool::allocation_capacity(&memory, offset) == Ok(lease.capacity)
-        && shared_pool::release_pin(&mut memory, pin.native).is_ok()
-}
-
 mod root_pool;
 pub(crate) use root_pool::{RootProviderPoolAllocation, allocate_root_provider_pool_allocation,
     retire_root_provider_pool_allocation, root_provider_pool_census, RootPoolError,
     try_allocate_root_provider_pool_allocation, try_retire_root_provider_pool_allocation,
-    try_capture_root_provider_pool_packet, try_publish_root_provider_pool_packet};
+    try_capture_and_pin_root_provider_pool_packet, try_capture_root_provider_pool_packet,
+    try_publish_root_provider_pool_packet, try_release_root_provider_pool_packet_pin};
 
 pub(crate) unsafe fn capture_provider_pool_packet(
     pointer: u64,
