@@ -267,14 +267,11 @@ impl Queue {
     /// A native Stop may cancel a due Reply that was already entered. Its exact owner stays
     /// retained until cancellation is positively acknowledged.
     pub fn begin_cancel_exact(&mut self, waiter: Waiter) -> Option<CancelClaim> {
-        let Some(slot) = self
+        let slot = self
             .slots
             .iter_mut()
             .flatten()
-            .find(|slot| slot.waiter == waiter)
-        else {
-            return None;
-        };
+            .find(|slot| slot.waiter == waiter)?;
         if slot.phase == WaitPhase::CancelEntered {
             return None;
         }

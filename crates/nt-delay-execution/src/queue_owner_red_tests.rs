@@ -101,7 +101,10 @@ fn stale_thread_activation_cannot_cancel_recycled_waiter() {
     queue.insert(waiter(2)).unwrap();
     assert_eq!(queue.begin_cancel_exact(stale), None);
     assert_eq!(queue.finish_due_exact(due, true), None);
-    let replacement = queue.begin_due(now(110)).expect("new activation entered").waiter();
+    let replacement = queue
+        .begin_due(now(110))
+        .expect("new activation entered")
+        .waiter();
     assert_ne!(replacement.sequence, stale.sequence);
     assert_ne!(replacement.observation, stale.observation);
     assert_eq!(
@@ -116,13 +119,17 @@ fn stale_cancel_completion_cannot_retire_reused_due_reply() {
     let mut queue = Queue::new();
     queue.insert(waiter(1)).unwrap();
     let original = queue.oldest_thread_exact(7, waiter(1).activation).unwrap();
-    let cancel = queue.begin_cancel_exact(original).expect("first cancel entered");
+    let cancel = queue
+        .begin_cancel_exact(original)
+        .expect("first cancel entered");
     assert_eq!(queue.finish_cancel_exact(cancel, true), Some(original));
 
     // The Reply capability and TID can be reused, but the issued ticket and thread
     // generation identify a different owner. The old cancel receipt cannot retire it.
     queue.insert(waiter(2)).unwrap();
-    let due = queue.begin_due(now(110)).expect("replacement due Reply entered");
+    let due = queue
+        .begin_due(now(110))
+        .expect("replacement due Reply entered");
     let replacement = due.waiter();
     assert_eq!(replacement.reply_cap, original.reply_cap);
     assert_eq!(replacement.thread_id, original.thread_id);
