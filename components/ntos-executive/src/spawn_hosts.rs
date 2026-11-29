@@ -3400,6 +3400,35 @@ unsafe fn pump_deliver_initial_request(
     Some(pump_reply_recv(ch, reply_cap, REQUEST_TAG_LEN, request_tag))
 }
 
+// This trace runs inside the provider pump before its Reply. Read only the copied channel,
+// received message and result: root row/authority lookups can fault this isolated path.
+static GUI_COPYOUT_LIVE_TRACES: AtomicU64 = AtomicU64::new(0);
+static GUI_COPYOUT_OTHER_TRACES: AtomicU64 = AtomicU64::new(0);
+
+fn trace_gui_copyout_reply_boundary(
+    channel: &PumpChannel, message: &PumpMessage, reply: u64, status: i32,
+) {
+    let live = status == 0;
+    let sample = if live {
+        GUI_COPYOUT_LIVE_TRACES.fetch_add(1, Ordering::Relaxed)
+    } else {
+        GUI_COPYOUT_OTHER_TRACES.fetch_add(1, Ordering::Relaxed)
+    };
+    if sample >= if live { 16 } else { 4 } { return; }
+    let route = channel.ingress_route;
+    print_str(b"[gui-copyout-reply-diag] sample/live/status/tcb/reply/badge/mi/packet/bytes/client-pi/client-generation/route-domain/route-domain-generation/route-lane-generation/route-badge=");
+    for value in [sample + 1, u64::from(live), status as u32 as u64,
+        channel.tcb, reply, message.badge, message.mi, message.m0, message.m1,
+        channel.client_pi, channel.client_generation,
+        route.map_or(0, |route| route.identity().domain),
+        route.map_or(0, |route| route.identity().domain_generation),
+        route.map_or(0, |route| route.identity().lane.generation),
+        route.map_or(0, |route| route.badge())] {
+        print_hex_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 #[inline(never)]
 unsafe fn component_pump_loop(
     ch: &PumpChannel,
@@ -3986,6 +4015,7 @@ unsafe fn component_pump_loop(
             } else {
                 nt_process::STATUS_INVALID_PARAMETER as i32
             };
+            trace_gui_copyout_reply_boundary(ch, &msg, *reply_cap, status);
             pump_reply_recv_into!(ch, *reply_cap, msg, 1, status as u32 as u64);
             continue;
         } else if label == crate::win32k_subsystem::W32_FILE_QUERY_DELIVERED_LABEL

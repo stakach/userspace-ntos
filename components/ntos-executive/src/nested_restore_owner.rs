@@ -63,6 +63,44 @@ fn exact(row: &Row, ticket: NestedRestoreOwnerTicket) -> bool {
     row.generation == ticket.generation && row.frame.key() == ticket.key
 }
 
+// Restore failures remain visible after the first completed child transitions.
+static GUI_CHILD_FINISH_TRACES: AtomicU64 = AtomicU64::new(0);
+static GUI_CHILD_FINISH_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn trace_child_finish(
+    stage: &[u8], effect: &[u8], ticket: NestedRestoreOwnerTicket,
+    child: nt_user_callback::DispatchContext, terminal: bool, yielded: bool,
+) {
+    let row = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref)
+        .filter(|row| exact(row, ticket));
+    let (phase, parent_dispatch, parent_lane_generation, provider_tcb,
+        client_generation, displaced, leases) =
+        row.map(|row| {
+            let pending = row.frame.continuation_ref(ticket.key).ok().copied();
+            (row.frame.phase() as u64,
+                pending.map_or(ticket.key.owner().dispatch_id,
+                    |pending| pending.snapshot.dispatch.dispatch_id),
+                pending.map_or(0,
+                    |pending| pending.snapshot.dispatch.lane.generation),
+                pending.map_or(0, |pending| pending.snapshot.channel.tcb),
+                pending.map_or(0, |pending| pending.snapshot.client.generation),
+                row.displaced_shared_resume.is_some(),
+                row.shared_leases.len())
+        }).unwrap_or((u64::MAX, ticket.key.owner().dispatch_id, 0,
+            0, 0, false, 0));
+    print_str(b"[gui-child-finish-diag] stage/effect/row/gen/phase/parent-dispatch/parent-lane-gen/provider-tcb/client-generation/route-badge/child-dispatch/child-lane-gen/terminal/yielded/displaced/leases/parent-reply/root-reply=");
+    print_str(stage); print_str(b"/"); print_str(effect); print_str(b"/");
+    for value in [ticket.index as u64, ticket.generation, phase, parent_dispatch,
+        parent_lane_generation, provider_tcb, client_generation,
+        ticket.key.scope().route().badge(), child.dispatch_id, child.lane.generation,
+        u64::from(terminal), u64::from(yielded), u64::from(displaced),
+        leases as u64, ticket.key.parent_reply(), ticket.key.root_reply()] {
+        print_hex_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 fn retain_callback_failure(
     row: &mut Row,
     ticket: NestedRestoreOwnerTicket,
@@ -428,10 +466,34 @@ pub(crate) unsafe fn finish_displacing_child(
     terminal: bool,
     yielded: Option<win32k_glue::SharedResumeSnapshot>,
 ) -> bool {
+    let sample = GUI_CHILD_FINISH_TRACES.fetch_add(1, Ordering::Relaxed);
+    if sample < 16 {
+        trace_child_finish(b"enter", b"pending", ticket, dispatch, terminal, yielded.is_some());
+    }
+    let (finished, effect) = finish_displacing_child_inner(
+        ticket, dispatch, client, terminal, yielded,
+    );
+    let trace_failure = !finished
+        && GUI_CHILD_FINISH_FAILURE_TRACES.fetch_add(1, Ordering::Relaxed) < 32;
+    if sample < 16 || trace_failure {
+        trace_child_finish(b"exit", effect, ticket, dispatch, terminal, yielded.is_some());
+    }
+    finished
+}
+
+/// The original transition is kept separate so its mutable row borrow ends before the
+/// read-only exit observation. Effect names describe the row's acknowledged restore result.
+unsafe fn finish_displacing_child_inner(
+    ticket: NestedRestoreOwnerTicket,
+    dispatch: nt_user_callback::DispatchContext,
+    client: win32k_glue::Win32kClientContext,
+    terminal: bool,
+    yielded: Option<win32k_glue::SharedResumeSnapshot>,
+) -> (bool, &'static [u8]) {
     let Some(row) = (&mut *core::ptr::addr_of_mut!(ROWS))
-        .get_mut(ticket.index).and_then(Option::as_mut) else { return false };
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return (false, b"missing-row") };
     if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
-        return false;
+        return (false, b"wrong-row-or-phase");
     }
     let child = nt_user_callback::SharedPageLeaseIdentity {
         dispatch, client: win32k_glue::shared_page_client_identity(client),
@@ -444,15 +506,15 @@ pub(crate) unsafe fn finish_displacing_child(
     } else { false };
     if !finished {
         let _ = row.frame.quarantine_receive(ticket.key);
-        return false;
+        return (false, b"child-lease-refused");
     }
     let Some(parent_snapshot) = row.displaced_shared_resume else {
         let _ = row.frame.quarantine_receive(ticket.key);
-        return false;
+        return (false, b"missing-parent-snapshot");
     };
     let Some(parent) = row.frame.continuation_ref(ticket.key).ok().copied() else {
         let _ = row.frame.quarantine_receive(ticket.key);
-        return false;
+        return (false, b"missing-parent-continuation");
     };
     let identity = nt_user_callback::SharedPageLeaseIdentity {
         dispatch: parent.snapshot.dispatch,
@@ -460,25 +522,32 @@ pub(crate) unsafe fn finish_displacing_child(
     };
     let Some(page) = parent_snapshot.lease_snapshot(parent.snapshot.client) else {
         let _ = row.frame.quarantine_receive(ticket.key);
-        return false;
+        return (false, b"invalid-parent-page");
     };
-    if !win32k_glue::select_and_restore_shared_resume_snapshot(
+    let (selected, restored) = win32k_glue::select_and_restore_shared_resume_snapshot(
         parent_snapshot, parent.snapshot.dispatch, parent.snapshot.client,
-    ).1
-    {
+    );
+    if !restored {
         let _ = row.shared_leases.acknowledge_restore(
             identity, nt_user_callback::SharedPageRestoreEffect::Uncertain,
         );
         let _ = row.frame.quarantine_receive(ticket.key);
-        return false;
+        // The restore API reports only a boolean here; its refused/no-write and uncertain
+        // physical effects both pin this row as Uncertain, without authorizing another write.
+        let effect: &'static [u8] = if selected {
+            b"restore-write-refused"
+        } else {
+            b"reacquire-or-select-refused"
+        };
+        return (false, effect);
     }
     if row.shared_leases.acknowledge_restore(
         identity, nt_user_callback::SharedPageRestoreEffect::Applied(page),
     ).is_err() || row.shared_leases.finish(identity, Some(page)).is_err() {
         let _ = row.frame.quarantine_receive(ticket.key);
-        return false;
+        return (false, b"applied-row-refused");
     }
-    true
+    (true, b"applied")
 }
 
 /// Keep a nonterminal child pump whose outcome has no other durable pending owner. Neither its
