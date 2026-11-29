@@ -117,8 +117,9 @@ jobs:
           MIGRATE_RUN_ID: ${{ inputs.migrate_run_id }}
           MIGRATE_RUN_ATTEMPT: ${{ inputs.migrate_run_attempt }}
         run: |
-          if [ "$IMAGE_PROFILE" != production ] && [ -n "$MIGRATE_RUN_ID" ]; then
-            echo 'an isolated fixture profile cannot migrate a production disk' >&2
+          if [ "$IMAGE_PROFILE" != production ] && [ "$IMAGE_PROFILE" != processor-probe ] \
+             && [ -n "$MIGRATE_RUN_ID" ]; then
+            echo 'this image profile has no cross-commit migration contract' >&2
             exit 1
           fi
           if [ -n "$RESUME_RUN_ID" ] && [ -n "$MIGRATE_RUN_ID" ]; then

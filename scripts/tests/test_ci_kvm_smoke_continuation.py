@@ -312,6 +312,50 @@ class ContinuationTests(unittest.TestCase):
             with self.assertRaisesRegex(disk.ContinuationError, "source_ref"):
                 disk.verify_migration_manifest(changed, 101, 2, self.current, self.run)
 
+    def test_processor_probe_migration_accepts_only_the_same_profile(self):
+        self.current["image_profile"] = "processor-probe"
+        self.manifest["image_profile"] = "processor-probe"
+        self.manifest["generated_hive_sha256"] = sha(b"generated hive")
+        disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
+        for source_profile in ("production", "win32k-seh-probe"):
+            with self.subTest(source_profile=source_profile):
+                changed = {**self.manifest, "image_profile": source_profile}
+                with self.assertRaisesRegex(disk.ContinuationError, "image_profile"):
+                    disk.verify_migration_manifest(changed, 101, 2, self.current, self.run)
+        self.current["image_profile"] = "production"
+        with self.assertRaisesRegex(disk.ContinuationError, "image_profile"):
+            disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
+        self.current["image_profile"] = "win32k-seh-probe"
+        self.manifest["image_profile"] = "win32k-seh-probe"
+        with self.assertRaisesRegex(disk.ContinuationError, "no contract"):
+            disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
+
+    def test_processor_probe_migration_refuses_wrong_hive_or_disk_hash(self):
+        self.current["image_profile"] = "processor-probe"
+        self.manifest["image_profile"] = "processor-probe"
+        self.manifest["generated_hive_sha256"] = sha(b"different generated hive")
+        incoming = self.paths["IN"] / "disk.img"
+        with patch.object(disk, "expected_build", return_value=self.current), \
+             patch.object(disk, "ROOT", self.root), \
+             patch.object(disk, "api_run", return_value=self.run), \
+             patch.object(disk, "source_is_ancestor", return_value=True), \
+             patch.object(disk, "esp_geometry", return_value=(1024, 4096)), \
+             patch.object(disk, "esp_file", return_value=b"generated hive"), \
+             patch.object(disk, "no_qemu_owner"):
+            self.run["head_sha"] = "1" * 40
+            self.manifest["source_head_sha"] = "1" * 40
+            (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
+            with self.assertRaisesRegex(disk.ContinuationError, "generated hives differ"):
+                disk.migrate(101, 2, "test-token")
+            self.manifest["generated_hive_sha256"] = sha(b"generated hive")
+            self.manifest["disk_sha256"] = sha(b"wrong disk")
+            (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
+            with self.assertRaisesRegex(disk.ContinuationError, "source disk SHA-256 mismatch"):
+                disk.migrate(101, 2, "test-token")
+        self.assertEqual(incoming.read_bytes(), self.advanced)
+        self.assertEqual(self.paths["DISK"].read_bytes(), self.baseline)
+        self.assertFalse(self.paths["BACKUP"].exists())
+
     def test_migration_accepts_an_ancestor_kernel_submodule_only(self):
         self.run["head_sha"] = "9" * 40
         self.manifest["source_head_sha"] = "9" * 40
@@ -588,6 +632,61 @@ class ContinuationTests(unittest.TestCase):
         })
         self.assertEqual(candidate_files["Windows/system32/nt-seh-linkage.dll"], b"new helper")
         self.assertEqual(source_files["Windows/system32/nt-seh-linkage.dll"], b"old helper")
+
+    def test_processor_probe_migration_requires_identical_staged_executable(self):
+        self.current["image_profile"] = "processor-probe"
+        staged = self.root / "rust-micro/.tmp/simpleboot-esp"
+        (staged / "Windows/system32").mkdir(parents=True)
+        (staged / "simpleboot.cfg").write_bytes(b"boot config")
+        probe = "Windows/system32/processor_probe.exe"
+        (staged / probe).write_bytes(b"verified processor probe")
+        for name in disk.MIGRATED_FILES:
+            target = staged / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"new " + name.encode())
+        manifest = self.root / "rust-micro/vendor/libernt/manifest.txt"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("acpi_sha256=" + sha(b"released acpi") + "\n")
+        self.paths["IN"].joinpath("disk.img").write_bytes(b"\0" * 8192)
+        self.enterContext(patch.object(disk, "ROOT", self.root))
+        source = self.paths["IN"] / "disk.img"
+        candidate = self.paths["MIGRATION_CANDIDATE"]
+        source_probe = b"verified processor probe"
+        generated_probe = b"verified processor probe"
+        candidate_files = {name: b"old " + name.encode() for name in disk.MIGRATED_FILES}
+
+        def read_file(image, offset, name):
+            if name == disk.RELEASED_ACPI:
+                return b"released acpi"
+            if image == self.paths["DISK"]:
+                if name == probe:
+                    return generated_probe
+                return (staged / name).read_bytes()
+            if name == "simpleboot.cfg":
+                return b"boot config"
+            if name == probe:
+                return source_probe
+            if image == candidate:
+                return candidate_files[name]
+            if image == source:
+                return b"old " + name.encode()
+            raise AssertionError(name)
+
+        with patch.object(disk, "esp_geometry", return_value=(1024, 4096)), \
+             patch.object(disk, "esp_file", side_effect=read_file), \
+             patch.object(disk, "driver_inventory", return_value={"acpi.sys"}), \
+             patch.object(disk, "replace_esp_file", side_effect=lambda _image, _offset, name, path:
+                          candidate_files.__setitem__(name, path.read_bytes())), \
+             patch.object(disk, "region_digest", return_value="same"):
+            # The unchanged source-built fixture is allowed to remain on the disk.
+            disk.patch_migration_esp(candidate, source, self.current)
+            source_probe = b"stale processor probe"
+            with self.assertRaisesRegex(disk.ContinuationError, "processor_probe.exe"):
+                disk.patch_migration_esp(candidate, source, self.current)
+            source_probe = b"verified processor probe"
+            generated_probe = b"corrupt generated probe"
+            with self.assertRaisesRegex(disk.ContinuationError, "processor_probe.exe"):
+                disk.patch_migration_esp(candidate, source, self.current)
 
     def test_migration_refuses_source_only_ancestor_driver(self):
         manifest = self.root / "rust-micro/vendor/libernt/manifest.txt"

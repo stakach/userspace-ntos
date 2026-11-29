@@ -366,10 +366,10 @@ def verify_migration_run(run: dict, run_id: int, attempt: int, current: dict) ->
 
 def verify_migration_manifest(value: dict, run_id: int, attempt: int,
                               current: dict, run: dict) -> None:
-    # Other profiles can stage native fixtures and a different initial hive. Their
-    # code/data migration set needs its own explicit contract.
-    if current["image_profile"] != "production":
-        raise ContinuationError("cross-commit migration is limited to production images")
+    # Only these profiles have a complete code and staged-fixture migration contract.
+    # The exact profile match below still rejects cross-profile migration.
+    if current["image_profile"] not in ("production", "processor-probe"):
+        raise ContinuationError("cross-commit migration has no contract for this image profile")
     expected = {
         "source_run_id": run_id, "source_run_attempt": attempt,
         "source_head_sha": run["head_sha"], "source_ref": migration_source_ref(run),
@@ -581,11 +581,12 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict) -> dict:
     source_drivers = driver_inventory(source, offset)
     if source_drivers != driver_inventory(DISK, offset):
         raise ContinuationError("source driver inventory differs from current image")
-    # These production overlays are left on the installed disk. Refuse a code
-    # migration if one changed rather than silently booting an old native test
-    # driver with the new rootserver. The source-built SEH helper migrates with
-    # the rootserver and ntdll through the verified file/readback path below.
+    # These overlays are left on the installed disk. Refuse a code migration
+    # if one changed rather than silently booting an old native fixture with
+    # the new rootserver. The SEH helper migrates through the readback path below.
     stable_overlays = ["simpleboot.cfg"]
+    if current["image_profile"] == "processor-probe":
+        stable_overlays.append("Windows/system32/processor_probe.exe")
     release_tree = ROOT / "rust-micro/.tmp/libernt/tree"
     driver_stage = staged / "Windows/system32/drivers"
     if driver_stage.is_dir():
@@ -599,9 +600,9 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict) -> dict:
         if staged_file.is_file():
             expected = staged_file.read_bytes()
             if esp_file(DISK, offset, name) != expected or esp_file(source, offset, name) != expected:
-                raise ContinuationError(f"unmigrated production overlay {name} differs")
+                raise ContinuationError(f"unmigrated overlay {name} differs")
         else:
-            raise ContinuationError(f"production overlay {name} is missing")
+            raise ContinuationError(f"unmigrated overlay {name} is missing")
     changes = {}
     for name, stage_name in MIGRATED_FILES.items():
         staged_file = staged / stage_name
