@@ -47,42 +47,41 @@ fn passes_source(function: &ItemFn, callee: &str) {
 #[test]
 fn native_gdi_loader_uses_authenticated_physical_source() {
     let ingress_source = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
-    let driver_source = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let work_source = include_str!("../../../components/ntos-executive/src/gdi_routed_image_work.rs");
     let glue_source = include_str!("../../../components/ntos-executive/src/win32k_glue.rs");
     let loader_source = include_str!("../../../components/ntos-executive/src/win32k_image_loader.rs");
     let ingress = function(ingress_source, "service_win32k_gdi_image_request");
     assert!(calls(&ingress).0.iter().any(|(name, arguments)| {
         name == "physical_source" && arguments.len() == 1 && is_name(&arguments[0], "route")
     }), "GDI ingress must derive caller VSpace from its authenticated route");
-    passes_source(&ingress, "service_win32k_gdi_image_request");
-    passes_source(&function(driver_source, "service_win32k_gdi_image_request"), "service_gdi_image_request");
-    passes_source(&function(glue_source, "service_gdi_image_request"), "service_request");
-
-    let loader = function(loader_source, "service_request");
-    struct CallerPml4(bool);
-    impl<'ast> Visit<'ast> for CallerPml4 {
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if matches!(&local.pat, syn::Pat::Ident(name) if name.ident == "pml4")
-                && local.init.as_ref().is_some_and(|init| {
-                    matches!(&*init.expr, Expr::Field(field)
-                        if is_name(&field.base, "source")
-                            && matches!(&field.member, syn::Member::Named(name) if name == "pml4"))
-                })
-            {
-                self.0 = true;
-            }
-            syn::visit::visit_local(self, local);
-        }
+    passes_source(&ingress, "submit_routed_gdi_image");
+    let work = syn::parse_file(work_source).expect("routed GDI work parses");
+    assert!(work.items.iter().any(|item| matches!(item,
+        Item::Struct(owner) if owner.ident == "Work"
+            && owner.fields.iter().any(|field| field.ident.as_ref().is_some_and(|name| name == "source")
+                && matches!(&field.ty, syn::Type::Path(path)
+                    if path.path.segments.last().is_some_and(|part| part.ident == "PhysicalSource"))))),
+        "retained GDI work must own the authenticated physical source");
+    let advance = work.items.iter().find_map(|item| match item {
+        Item::Impl(implementation) if matches!(implementation.self_ty.as_ref(), syn::Type::Path(path)
+            if path.path.is_ident("Work")) => implementation.items.iter().find_map(|member| match member {
+                syn::ImplItem::Fn(method) if method.sig.ident == "advance" => Some(method),
+                _ => None,
+            }),
+        _ => None,
+    }).expect("retained GDI work advance");
+    let mut work_calls = Calls::default();
+    work_calls.visit_block(&advance.block);
+    let source_pml4 = |expression: &Expr| matches!(expression,
+        Expr::Field(pml4) if matches!(&pml4.member, syn::Member::Named(name) if name == "pml4")
+            && matches!(pml4.base.as_ref(), Expr::Field(source)
+                if matches!(&source.member, syn::Member::Named(name) if name == "source")
+                    && is_name(&source.base, "self")));
+    for loader in ["load_boot_and_publish", "load_catalog_and_publish"] {
+        assert!(work_calls.0.iter().any(|(name, arguments)|
+            name == loader && arguments.iter().any(source_pml4)),
+            "{loader} must map into the retained physical caller VSpace");
     }
-    let mut caller_pml4 = CallerPml4(false);
-    caller_pml4.visit_block(&loader.block);
-    assert!(calls(&loader).0.iter().any(|(name, arguments)| {
-        name == "load_installed" && arguments.iter().any(|argument| {
-            (caller_pml4.0 && is_name(argument, "pml4")) || matches!(argument, Expr::Field(field)
-                if is_name(&field.base, "source")
-                    && matches!(&field.member, syn::Member::Named(name) if name == "pml4"))
-        })
-    }), "GDI load must map into the retained physical caller VSpace");
     for source in [glue_source, loader_source] {
         assert!(!source.contains("WIN32K_GDI_LOADER_PML4"), "ambient loader VSpace is not caller authority");
         assert!(!source.contains("fn register_win32k_gdi_loader"), "ambient loader registration must be removed");
