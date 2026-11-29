@@ -11,7 +11,8 @@ from unittest import mock
 
 from scripts.ci_kvm_interaction import (
     DEFAULT_SCRIPT, InteractionRunner, action_batches, chord_batches, load_script,
-    parse_script, pointer_batches, relative_deltas, screenshot_name, text_chords,
+    measured_low_gain, parse_script, pointer_batches, relative_deltas,
+    screenshot_name, text_chords,
 )
 from scripts.ci_kvm_smoke import (DESKTOP_EPOCH_SEALED_RECORD, SerialPanicDetector,
                                   send_input_batches)
@@ -301,6 +302,17 @@ class InteractionRunnerTests(unittest.TestCase):
     def runner(self, perform=None, capture=None):
         return InteractionRunner(parse_script(DOCUMENT), perform or self.performed.append,
                                  capture or self.captured.append, self.log, self.clock)
+
+    def test_low_gain_requires_matching_axes_and_pointing_arrow(self):
+        neutral, target = (0, 767), (925, 100)
+        gain = measured_low_gain(neutral, target, (195, 626), (11, 21), 112)
+        self.assertAlmostEqual(gain, 0.211, places=2)
+        self.assertIsNone(measured_low_gain(neutral, target, (195, 500),
+                                            (11, 21), 112))
+        self.assertIsNone(measured_low_gain(neutral, target, (195, 626),
+                                            (7, 19), 112))
+        self.assertIsNone(measured_low_gain(neutral, target, (195, 626),
+                                            (11, 21), 0))
 
     def test_profile_search_click_waits_for_measured_cursor(self):
         profile = json.loads(DEFAULT_SCRIPT.read_text())
@@ -1093,6 +1105,172 @@ class InteractionRunnerTests(unittest.TestCase):
                             for batches in calls[:-1]))
         self.assertTrue(cursor_is_at_target(tuple(runner.cursor_receipts[-1]["position"]),
                                             target))
+
+    def test_verified_click_converges_with_recorded_low_guest_gain(self):
+        # KVM 46217025324: the corner-to-target request (925,-667) moved the
+        # arrow only (195,-141). Every later 4-unit packet is likewise consumed
+        # at 21% gain. A target-local detector and 7x12 raw corrections cannot
+        # cover the remaining 730 pixels. A button remains forbidden until a
+        # fresh stable arrow receipt is within the strict three-pixel margin.
+        target = (925, 100)
+        position = [0, 767]
+        calls = []
+        button_positions = []
+
+        def perform(batches):
+            calls.append(batches)
+            if len(calls) == 2:
+                position[:] = [195, 626]
+            elif len(calls) > 2:
+                dx, dy = rel_sum(batches)
+                position[0] += round(dx * 0.21)
+                position[1] += round(dy * 0.21)
+            if any(event["type"] == "btn" for events, _pause in batches
+                   for event in events):
+                button_positions.append(tuple(position))
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(
+            script, perform, self.captured.append, self.log, self.clock,
+            cursor_probe=lambda _before, after, _target:
+                CursorProof(tuple(position), after, "captured-frame-sha", (11, 21), 112))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.finished)
+        self.assertEqual(len(button_positions), 1)
+        self.assertTrue(cursor_is_at_target(button_positions[0], target))
+        self.assertLessEqual(self.clock.now - runner.armed_at, 80)
+        corrections = [rel_sum(batches) for batches in calls[2:-1]
+                       if rel_sum(batches) != (0, 0)]
+        self.assertLessEqual(len(corrections), 10)
+        self.assertEqual(max(map(abs, corrections[0])), 256)
+        self.assertTrue(all(max(map(abs, correction)) <= 512
+                            for correction in corrections))
+        self.assertTrue(all(0.21 * max(map(abs, correction)) <= 128
+                            for correction in corrections))
+
+    def test_low_gain_correction_refuses_no_progress_without_button(self):
+        target = (925, 100)
+        calls = []
+
+        def perform(batches):
+            calls.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(
+            script, perform, self.captured.append, self.log, self.clock,
+            cursor_probe=lambda _before, after, _target:
+                CursorProof((195, 626), after, "captured-frame-sha", (11, 21), 112))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("no progress", self.log.read_text())
+        self.assertEqual(sum(rel_sum(batches) != (0, 0) for batches in calls[2:]), 1)
+        self.assertFalse(any(event["type"] == "btn" for batch in calls
+                             for events, _pause in batch for event in events))
+
+    def test_low_gain_correction_refuses_changed_pointing_shape_off_target(self):
+        target = (925, 100)
+        samples = 0
+        calls = []
+
+        def perform(batches):
+            calls.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def probe(_before, after, _target):
+            nonlocal samples
+            samples += 1
+            if samples <= 2:
+                return CursorProof((195, 626), after, "arrow-sha", (11, 21), 112)
+            return CursorProof((200, 620), after, "ibeam-sha", (7, 19), 20)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, self.captured.append,
+                                   self.log, self.clock, cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("shape changed", self.log.read_text())
+        self.assertFalse(any(event["type"] == "btn" for batch in calls
+                             for events, _pause in batch for event in events))
+
+    def test_low_gain_correction_refuses_changed_hotspot_at_target(self):
+        # The arrow's top-left and an I-beam's top-left are different physical
+        # points. A new shape centered near the requested target cannot inherit
+        # an arrow correction receipt and authorize a button.
+        target = (925, 100)
+        samples = 0
+        calls = []
+
+        def perform(batches):
+            calls.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def probe(_before, after, _target):
+            nonlocal samples
+            samples += 1
+            if samples <= 2:
+                return CursorProof((195, 626), after, "arrow-sha", (11, 21), 112)
+            return CursorProof(target, after, "ibeam-sha", (7, 19), 20)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, self.captured.append,
+                                   self.log, self.clock, cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("shape changed", self.log.read_text())
+        self.assertFalse(any(event["type"] == "btn" for batch in calls
+                             for events, _pause in batch for event in events))
+
+    def test_low_gain_correction_refuses_reverse_motion_without_button(self):
+        target = (925, 100)
+        calls = []
+        samples = 0
+
+        def perform(batches):
+            calls.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def probe(_before, after, _target):
+            nonlocal samples
+            samples += 1
+            position = (195, 626) if samples <= 2 else (192, 629)
+            return CursorProof(position, after, "arrow-sha", (11, 21), 112)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, self.captured.append,
+                                   self.log, self.clock, cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("opposite the correction", self.log.read_text())
+        self.assertFalse(any(event["type"] == "btn" for batch in calls
+                             for events, _pause in batch for event in events))
 
     def test_verified_click_waits_for_seventh_measured_frame_after_initial_overshoot(self):
         # A live FileBasic boot measured these six hotspots while aiming at neutral wallpaper.

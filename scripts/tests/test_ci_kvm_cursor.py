@@ -8,13 +8,17 @@ and b77ffca21cbb03e0eb00bdb9d05116a60e5e3a6b5fd2a0b980aaa4871ee34489.
 The uncut PPMs stay with the KVM run evidence.
 """
 
+import gzip
+import hashlib
 import sys
 from pathlib import Path
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ci_kvm_cursor import measure_cursor_hotspot, cursor_is_at_target, prove_cursor_position
+from ci_kvm_ppm import read_ppm
 
 
 FIXTURES = Path(__file__).with_name("fixtures") / "cursor_45184256752"
@@ -23,11 +27,67 @@ ACCELERATED_OVERSHOOT = Path(__file__).with_name("fixtures") / "cursor_460319554
 CHANGING_ARTWORK = Path(__file__).with_name("fixtures") / "cursor_46207536394"
 ANIMATED_BUSY = Path(__file__).with_name("fixtures") / "cursor_46210878658"
 ICON_SELECTION = Path(__file__).with_name("fixtures") / "icon_selection_45196431411"
+LOW_GAIN = Path(__file__).with_name("fixtures") / "cursor_46217025324"
+LOW_GAIN_SHA256 = {
+    "neutral": "d6481e90d3f4626915b58270c18547f5c9516408f450be417fe91b50b2c09690",
+    "aim-1": "fcfa8246f978c47b7054a25c2976175737430c869e2d29c8319e3eb7a169534e",
+    "aim-36": "b2fec4dec875292dec4f61cb35d6c98f3970c483dbe1b9d35026a76341ab9558",
+}
 TARGET = (37, 470)
 ORIGIN = (32, 430)
 
 
 class CursorProofTests(unittest.TestCase):
+    def test_recorded_low_gain_arrow_is_acquired_before_correction(self):
+        # KVM 46217025324 pinned the cursor at (0,767), then requested
+        # (925,100). The guest settled at (195,626), outside target-local
+        # search. The exact saved frames also contain unrelated UI changes.
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for name in ("neutral", "aim-1", "aim-36"):
+                frame = Path(directory) / f"{name}.ppm"
+                pixels = gzip.decompress((LOW_GAIN / f"{name}.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(pixels).hexdigest(), LOW_GAIN_SHA256[name])
+                frame.write_bytes(pixels)
+                frames[name] = frame
+            for name in ("aim-1", "aim-36"):
+                proof = prove_cursor_position(frames["neutral"], frames[name],
+                                              (925, 100), neutral=(0, 767))
+                self.assertEqual(proof.position, (195, 626))
+                self.assertEqual(proof.footprint, (11, 21))
+                self.assertGreaterEqual(proof.achromatic_pixels, 100)
+                self.assertFalse(cursor_is_at_target(proof.position, (925, 100)))
+            unchanged = prove_cursor_position(frames["aim-1"], frames["aim-36"],
+                                              (925, 100), neutral=(0, 767))
+            self.assertIsNone(unchanged.position,
+                              "desktop changes without cursor motion are not an aim")
+            width, height, pixels = read_ppm(frames["aim-1"])
+            ambiguous = bytearray(pixels)
+            # Duplicate the exact pointing arrow into a second point on the
+            # motion corridor. Two plausible cursors cannot authorize input.
+            for row in range(21):
+                source = ((626 + row) * width + 195) * 3
+                destination = ((478 + row) * width + 400) * 3
+                ambiguous[destination:destination + 33] = pixels[source:source + 33]
+            duplicate = Path(directory) / "ambiguous.ppm"
+            duplicate.write_bytes(f"P6\n{width} {height}\n255\n".encode() + ambiguous)
+            uncertain = prove_cursor_position(frames["neutral"], duplicate,
+                                              (925, 100), neutral=(0, 767))
+            self.assertIsNone(uncertain.position,
+                              "two valid arrow candidates must fail closed")
+            target_change = bytearray(pixels)
+            for row in range(21):
+                source = ((626 + row) * width + 195) * 3
+                destination = ((100 + row) * width + 925) * 3
+                target_change[destination:destination + 33] = pixels[source:source + 33]
+            target_decoy = Path(directory) / "target-decoy.ppm"
+            target_decoy.write_bytes(f"P6\n{width} {height}\n255\n".encode()
+                                     + target_change)
+            target_uncertain = prove_cursor_position(
+                frames["neutral"], target_decoy, (925, 100), neutral=(0, 767))
+            self.assertIsNone(target_uncertain.position,
+                              "target-local UI change cannot hide a real corridor arrow")
+
     def test_recorded_boot1_click_was_on_target(self):
         position = measure_cursor_hotspot(FIXTURES / "boot1-before.ppm",
                                           FIXTURES / "boot1-after.ppm", ORIGIN)

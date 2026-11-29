@@ -15,7 +15,8 @@ import time
 if __package__:
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_cursor import prove_cursor_position
-    from .ci_kvm_interaction import DEFAULT_SCRIPT, InteractionRunner, load_script, screenshot_name
+    from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
+                                     neutral_cursor_point, screenshot_name)
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                      read_run_state, request_quit)
     from .ci_kvm_verdict import DESKTOP_SEALED, EXECUTIVE_PANIC, InteractionOutcome, boot_verdict
@@ -31,7 +32,8 @@ if __package__:
 else:
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_cursor import prove_cursor_position
-    from ci_kvm_interaction import DEFAULT_SCRIPT, InteractionRunner, load_script, screenshot_name
+    from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
+                                    neutral_cursor_point, screenshot_name)
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                     read_run_state, request_quit)
     from ci_kvm_verdict import DESKTOP_SEALED, EXECUTIVE_PANIC, InteractionOutcome, boot_verdict
@@ -1182,7 +1184,8 @@ def main():
                 checks=checks,
                 serial_offset=lambda: LOG.stat().st_size,
                 cursor_probe=lambda before, after, target: prove_cursor_position(
-                    ROOT / before, ROOT / after, target))
+                    ROOT / before, ROOT / after, target,
+                    neutral=neutral_cursor_point(target, interaction_script.screen)))
             seal_detector = SerialPanicDetector(LOG, DESKTOP_EPOCH_SEALED_RECORD)
         def capture_terminal_evidence(reason):
             nonlocal captured, stall_captured

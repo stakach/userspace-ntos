@@ -16,9 +16,13 @@ import re
 import time
 
 try:
-    from .ci_kvm_cursor import SEARCH_RADIUS, cursor_is_at_target
+    from .ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
+                                CORRIDOR_ARROW_FOOTPRINT, SEARCH_RADIUS,
+                                cursor_is_at_target)
 except ImportError:
-    from ci_kvm_cursor import SEARCH_RADIUS, cursor_is_at_target
+    from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
+                               CORRIDOR_ARROW_FOOTPRINT, SEARCH_RADIUS,
+                               cursor_is_at_target)
 
 
 DEFAULT_SCRIPT = Path(__file__).with_name("kvm_interaction_steps.json")
@@ -39,6 +43,16 @@ MAX_CURSOR_CORRECTIONS = 7
 MAX_CURSOR_SETTLE_SECONDS = 30
 MAX_CURSOR_SAMPLES = 48
 MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before remeasuring
+# A pinned corner and two stable arrow receipts can measure a consistently low
+# guest gain. Only that mode sends larger staged movement, still remeasuring
+# after every stage and bounding the predicted guest movement to 128 pixels.
+LOW_GAIN_MIN = 0.1
+LOW_GAIN_MAX = 0.5
+LOW_GAIN_FIRST_CORRECTION = 256
+LOW_GAIN_CORRECTION = 512
+LOW_GAIN_PREDICTED_STEP = 128
+LOW_GAIN_MAX_CORRECTIONS = 10
+LOW_GAIN_SETTLE_SECONDS = 65
 # Frame differencing can move a measured hotspot by one pixel while the cursor
 # is stationary (KVM run 46141984183). Never treat that as calibration or reversal.
 CURSOR_JITTER_PIXELS = 1
@@ -257,7 +271,9 @@ def relative_pointer_batches(dx, dy):
     return batches
 
 
-def bounded_cursor_correction(position, target, gain=1):
+def bounded_cursor_correction(position, target, gain=1,
+                              max_correction=MAX_CURSOR_CORRECTION,
+                              max_observed=None):
     """Request one small correction, then require a new measured position.
 
     ``gain`` comes from the previous requested and observed correction. The cap
@@ -265,11 +281,31 @@ def bounded_cursor_correction(position, target, gain=1):
     """
     delta = ((target[0] - position[0]) / gain,
              (target[1] - position[1]) / gain)
-    scale = min(1, MAX_CURSOR_CORRECTION / max(abs(delta[0]), abs(delta[1])))
+    limit = max_correction
+    if max_observed is not None:
+        limit = min(limit, max_observed / gain)
+    scale = min(1, limit / max(abs(delta[0]), abs(delta[1])))
     correction = tuple(round(axis * scale) for axis in delta)
     if correction == (0, 0):
         raise RuntimeError("guest cursor movement too coarse to correct safely")
     return correction
+
+
+def measured_low_gain(neutral, target, position, footprint, achromatic_pixels):
+    """Trust a low initial gain only when two axes agree on one pointing arrow."""
+    if (footprint != CORRIDOR_ARROW_FOOTPRINT
+            or achromatic_pixels < CORRIDOR_ARROW_ACHROMATIC_PIXELS):
+        return None
+    requested = tuple(end - start for start, end in zip(neutral, target))
+    observed = tuple(end - start for start, end in zip(neutral, position))
+    if any(axis == 0 for axis in requested):
+        return None
+    ratios = tuple(moved / sent for sent, moved in zip(requested, observed))
+    gain = sum(ratios) / 2
+    if (not LOW_GAIN_MIN <= gain <= LOW_GAIN_MAX
+            or abs(ratios[0] - ratios[1]) > max(0.03, gain * 0.2)):
+        return None
+    return gain
 
 
 def held_click_batches():
@@ -461,11 +497,13 @@ class InteractionRunner:
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
         self.perform(pointer_batches(target, self.script.screen))
-        settle_deadline = self.clock() + MAX_CURSOR_SETTLE_SECONDS
+        aim_started_at = self.clock()
+        settle_deadline = aim_started_at + MAX_CURSOR_SETTLE_SECONDS
         corrections = 0
         candidate = None
         calibration = None
         reference_footprint = None
+        low_gain = None
         for attempt in range(1, MAX_CURSOR_SAMPLES + 1):
             if self.clock() > settle_deadline:
                 raise RuntimeError("guest cursor did not settle within bounded time")
@@ -507,10 +545,18 @@ class InteractionRunner:
                 self.perform([([], CURSOR_SHAPE_SETTLE)])
                 continue
             candidate = (proof.position, proof.footprint)
+            if (corrections == 0 and reference_footprint is None
+                    and low_gain is None):
+                low_gain = measured_low_gain(neutral, target, proof.position,
+                                             proof.footprint, proof.achromatic_pixels)
+                if low_gain is not None:
+                    settle_deadline = aim_started_at + LOW_GAIN_SETTLE_SECONDS
+            if low_gain is not None and shape_changed:
+                raise RuntimeError("low-gain cursor shape changed before click")
             if shape_changed:
                 calibration = None
             reference_footprint = proof.footprint
-            gain = 1
+            gain = low_gain if low_gain is not None else 1
             if calibration is not None:
                 previous_position, previous_footprint, previous_correction = calibration
                 if previous_footprint == proof.footprint:
@@ -522,19 +568,47 @@ class InteractionRunner:
                     requested = sum(axis * axis for axis in previous_correction)
                     observed = sum(sent * moved for sent, moved
                                    in zip(previous_correction, movement))
+                    if low_gain is not None:
+                        if (max(map(abs, movement)) <= CURSOR_JITTER_PIXELS
+                                or observed <= 0):
+                            raise RuntimeError("low-gain cursor made no progress")
+                        axis_gains = [moved / sent for sent, moved
+                                      in zip(previous_correction, movement)
+                                      if abs(sent) >= 8]
+                        if (any(axis_gain <= 0 for axis_gain in axis_gains)
+                                or (len(axis_gains) == 2
+                                    and abs(axis_gains[0] - axis_gains[1])
+                                    > max(0.05, low_gain * 0.3))):
+                            raise RuntimeError("low-gain cursor movement disagrees by axis")
                     if observed > 0 and max(map(abs, movement)) > CURSOR_JITTER_PIXELS:
                         gain = observed / requested
+                        if low_gain is not None:
+                            if not 0.05 <= gain <= 0.75:
+                                raise RuntimeError("low-gain cursor response changed unexpectedly")
+                            low_gain = gain
                 calibration = None
             if self.clock() > settle_deadline:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             if cursor_is_at_target(proof.position, target):
                 self.perform(held_click_batches())
                 return
-            if corrections == MAX_CURSOR_CORRECTIONS:
+            correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None
+                                else MAX_CURSOR_CORRECTIONS)
+            if corrections == correction_limit:
                 raise RuntimeError("guest cursor missed target after bounded correction")
-            correction = bounded_cursor_correction(proof.position, target, gain)
+            if low_gain is None:
+                correction = bounded_cursor_correction(proof.position, target, gain)
+            else:
+                stage_limit = (LOW_GAIN_FIRST_CORRECTION if corrections == 0
+                               else LOW_GAIN_CORRECTION)
+                correction = bounded_cursor_correction(
+                    proof.position, target, gain, stage_limit, LOW_GAIN_PREDICTED_STEP)
             self.perform(relative_pointer_batches(*correction))
             corrections += 1
+            if low_gain is not None:
+                self._record({"event": "cursor-low-gain-correction",
+                              "step": self.index + 1, "correction": corrections,
+                              "requested": list(correction), "measured_gain": round(gain, 4)})
             calibration = (proof.position, proof.footprint, correction)
             candidate = None
         raise RuntimeError("guest cursor did not settle within bounded samples")
