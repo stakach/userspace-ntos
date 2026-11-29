@@ -80,6 +80,7 @@ unsafe fn fat_read_file(_: &Fs, _: u32, length: u32, _: u64) -> u32 {{
     length
 }}
 unsafe fn loaded_name(_: &str, _: u64) -> Option<(u64, u32)> {{ None }}
+unsafe fn abandon_pending_reservation(_: &str, _: u64) {{}}
 pub struct ImageSnapshot;
 unsafe fn load_snapshot(_: &str, _: &[u8], _: u64, _: u64, length: u32,
     _: Option<&[ImageSnapshot]>) -> Result<(u64, u32), LoadFailure> {{

@@ -72,7 +72,12 @@ fn root_retirement_keeps_pin_until_atomic_exact_free() {
 
 #[test]
 fn root_allocation_publishes_owned_exclusive_pin_under_one_try_lock() {
-    let function = root_api("try_allocate_root_provider_pool_allocation");
+    let wrapper = root_api("try_allocate_root_provider_pool_allocation");
+    let mut wrapper_calls = Calls::default();
+    wrapper_calls.visit_item_fn(&wrapper);
+    assert!(wrapper_calls.0.iter().any(|call| call == "try_allocate_root_provider_pool_allocation_with"),
+        "ordinary root allocation must use the atomic initialized path");
+    let function = root_api("try_allocate_root_provider_pool_allocation_with");
     let calls = assert_nonblocking(&function);
     assert!(calls.0.iter().any(|call| call == "allocate"));
     assert!(calls.0.iter().any(|call| call == "pin_exclusive"),
@@ -118,7 +123,7 @@ fn assert_root_admission_before_shared_access(function: &syn::ItemFn) {
 
 #[test]
 fn root_pool_entries_refuse_unadmitted_gui_before_shared_metadata() {
-    for name in ["allocate_root_provider_pool_allocation", "try_allocate_root_provider_pool_allocation",
+    for name in ["allocate_root_provider_pool_allocation", "try_allocate_root_provider_pool_allocation_with",
         "validate_packet_range", "retire_root_provider_pool_allocation"] {
         assert_root_admission_before_shared_access(&root_api(name));
     }
