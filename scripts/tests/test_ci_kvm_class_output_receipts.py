@@ -38,6 +38,11 @@ class ClassOutputReceiptTests(unittest.TestCase):
     def test_accepts_one_parked_provider_class_name_and_matching_guest_bytes(self):
         self.assertEqual(verify_class_output_receipts(complete()), [])
 
+    def test_accepts_actual_ntdisplaystring_serial_prefix(self):
+        log = complete().replace(b"[class-output-probe] ",
+                                 b"[smss] [class-output-probe] ")
+        self.assertEqual(verify_class_output_receipts(log), [])
+
     def test_direct_or_session_fast_path_cannot_substitute_for_a_park(self):
         direct = native("direct", kind="class-name", wait="none")
         session = (b"[win32k-session] explorer.exe NtUserGetAtomName "

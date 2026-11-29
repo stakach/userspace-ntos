@@ -8,6 +8,7 @@ import sys
 
 GUEST = b"[class-output-probe] "
 NATIVE = b"[win32k-class-output] "
+DISPLAY_PREFIX = b"[smss] "
 STAGES = (b"park", b"handler-return", b"capture", b"copyback", b"reply")
 IDENTITY = (b"dispatch", b"ssn", b"pi", b"pid", b"pgen", b"tid", b"lane")
 HASH = re.compile(rb"0x[0-9a-fA-F]{16}\Z")
@@ -39,6 +40,11 @@ def verify_class_output_receipts(log: bytes) -> list[str]:
     previously completed subsequence.
     """
     lines = [line.strip() for line in log.splitlines()]
+    # The guest emits through NtDisplayString, which the executive prefixes
+    # before writing the text to the same serial stream as native receipts.
+    lines = [line.removeprefix(DISPLAY_PREFIX)
+             if line.startswith(DISPLAY_PREFIX + GUEST) else line
+             for line in lines]
     guest = [(index, line) for index, line in enumerate(lines)
              if line.startswith(GUEST)]
     native = [(index, line, _fields(line, NATIVE)) for index, line in enumerate(lines)
