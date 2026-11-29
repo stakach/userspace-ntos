@@ -39,8 +39,9 @@ fn issued_ticket_is_nonzero_exact_across_slot_reuse_and_exhaustion() {
         queue.has_thread_exact(first),
         "first issued ticket must be nonzero"
     );
-    assert_eq!(queue.begin_due(now(110, 1_010)), Some(first));
-    assert_eq!(queue.finish_exact(first, true), Some(first));
+    let first_due = queue.begin_due(now(110, 1_010)).unwrap();
+    assert_eq!(first_due.waiter(), first);
+    assert_eq!(queue.finish_due_exact(first_due, true), Some(first));
 
     // A reservation and reuse of the same physical slot and numeric Reply identity
     // must preserve FIFO order without reissuing the retired ticket.
@@ -59,12 +60,14 @@ fn issued_ticket_is_nonzero_exact_across_slot_reuse_and_exhaustion() {
         sequence: 3,
         ..peer
     };
-    assert!(!queue.begin_cancel_exact(first));
-    assert_eq!(queue.begin_due(now(110, 1_010)), Some(second));
-    assert_eq!(queue.finish_exact(first, true), None);
-    assert_eq!(queue.finish_exact(second, true), Some(second));
-    assert_eq!(queue.begin_due(now(110, 1_010)), Some(third));
-    assert_eq!(queue.finish_exact(third, true), Some(third));
+    assert_eq!(queue.begin_cancel_exact(first), None);
+    let second_due = queue.begin_due(now(110, 1_010)).unwrap();
+    assert_eq!(second_due.waiter(), second);
+    assert_eq!(queue.finish_due_exact(first_due, true), None);
+    assert_eq!(queue.finish_due_exact(second_due, true), Some(second));
+    let third_due = queue.begin_due(now(110, 1_010)).unwrap();
+    assert_eq!(third_due.waiter(), third);
+    assert_eq!(queue.finish_due_exact(third_due, true), Some(third));
 
     // The last available ticket is retained; exhaustion cannot mutate that owner.
     queue.next_sequence = u64::MAX - 1;
@@ -78,8 +81,9 @@ fn issued_ticket_is_nonzero_exact_across_slot_reuse_and_exhaustion() {
     assert_eq!(queue.store_failures(), failures + 1);
     assert!(queue.has_thread_exact(last));
     assert_eq!(queue.len(), 1);
-    assert_eq!(queue.begin_due(now(110, 1_010)), Some(last));
-    assert_eq!(queue.finish_exact(last, true), Some(last));
+    let last_due = queue.begin_due(now(110, 1_010)).unwrap();
+    assert_eq!(last_due.waiter(), last);
+    assert_eq!(queue.finish_due_exact(last_due, true), Some(last));
     assert!(queue.is_empty());
     assert_eq!(queue.next_sequence, u64::MAX);
 }

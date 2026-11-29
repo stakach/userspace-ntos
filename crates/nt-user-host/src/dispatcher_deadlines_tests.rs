@@ -72,9 +72,9 @@ fn collection_preserves_due_records_across_dispatcher_handoff() {
     );
     assert_eq!(queue.len(), 1);
     let due = queue.begin_due(now(110, 1_100)).unwrap();
-    assert_eq!(due.reply_cap, 17);
+    assert_eq!(due.waiter().reply_cap, 17);
     assert!(queue.begin_due(now(110, 1_100)).is_none());
-    assert_eq!(queue.finish_exact(due, true), Some(due));
+    assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
     assert!(timers.expire_next_due(now(110, 1_100)).is_some());
     assert!(timers.expire_next_due(now(110, 1_100)).is_none());
 }
@@ -121,8 +121,8 @@ fn a_timer_pass_keeps_its_snapshot_when_the_system_clock_changes_between_sources
         clock.set_system_time(20, changed).unwrap();
         let expiry = timers.expire_next_due(sampled);
         assert_eq!(delay.is_some(), due);
-        if let Some(waiter) = delay {
-            assert_eq!(queue.finish_exact(waiter, true), Some(waiter));
+        if let Some(due) = delay {
+            assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
         }
         assert_eq!(expiry.is_some(), due);
         assert_eq!(collected.delay.is_some_and(|target| target <= 10), due);
@@ -134,8 +134,8 @@ fn a_timer_pass_keeps_its_snapshot_when_the_system_clock_changes_between_sources
         let fresh = clock.snapshot(20);
         assert_ne!(fresh.clock_generation, sampled.clock_generation);
         if !due {
-            let waiter = queue.begin_due(fresh).unwrap();
-            assert_eq!(queue.finish_exact(waiter, true), Some(waiter));
+            let due = queue.begin_due(fresh).unwrap();
+            assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
             assert!(timers.expire_next_due(fresh).is_some());
         }
         assert!(queue.begin_due(fresh).is_none());

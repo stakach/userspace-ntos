@@ -132,6 +132,26 @@ struct WaitSlot {
     phase: WaitPhase,
 }
 
+/// A due Reply effect entered for this exact queue record. Only the queue can mint it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DueClaim(Waiter);
+
+impl DueClaim {
+    pub const fn waiter(self) -> Waiter {
+        self.0
+    }
+}
+
+/// A cancellation effect entered for this exact queue record. Only the queue can mint it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CancelClaim(Waiter);
+
+impl CancelClaim {
+    pub const fn waiter(self) -> Waiter {
+        self.0
+    }
+}
+
 pub struct Queue {
     slots: Vec<Option<WaitSlot>>,
     next_sequence: u64,
@@ -209,7 +229,7 @@ impl Queue {
 
     /// Claim the oldest due waiter's Reply without releasing the queue owner. A failed or
     /// uncertain native Reply keeps this phase and cannot rearm or resend it.
-    pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<Waiter> {
+    pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<DueClaim> {
         let index = self
             .slots
             .iter()
@@ -223,7 +243,7 @@ impl Queue {
             .map(|(index, _)| index)?;
         let slot = self.slots[index].as_mut()?;
         slot.phase = WaitPhase::DueEntered;
-        Some(slot.waiter)
+        Some(DueClaim(slot.waiter))
     }
 
     /// Select only the lifetime currently being torn down, even if its TID was recycled.
@@ -246,30 +266,43 @@ impl Queue {
 
     /// A native Stop may cancel a due Reply that was already entered. Its exact owner stays
     /// retained until cancellation is positively acknowledged.
-    pub fn begin_cancel_exact(&mut self, waiter: Waiter) -> bool {
+    pub fn begin_cancel_exact(&mut self, waiter: Waiter) -> Option<CancelClaim> {
         let Some(slot) = self
             .slots
             .iter_mut()
             .flatten()
             .find(|slot| slot.waiter == waiter)
         else {
-            return false;
+            return None;
         };
         if slot.phase == WaitPhase::CancelEntered {
-            return false;
+            return None;
         }
         slot.phase = WaitPhase::CancelEntered;
-        true
+        Some(CancelClaim(slot.waiter))
     }
 
-    /// Only a positive result for the same entered activation permits Reply and slot reuse.
-    pub fn finish_exact(&mut self, waiter: Waiter, completed: bool) -> Option<Waiter> {
+    /// A positive due Reply receipt may retire only the same due-entered activation.
+    pub fn finish_due_exact(&mut self, claim: DueClaim, completed: bool) -> Option<Waiter> {
         if !completed {
             return None;
         }
         let slot = self.slots.iter_mut().find(|slot| {
             slot.as_ref()
-                .is_some_and(|slot| slot.waiter == waiter && slot.phase != WaitPhase::Waiting)
+                .is_some_and(|slot| slot.waiter == claim.0 && slot.phase == WaitPhase::DueEntered)
+        })?;
+        slot.take().map(|slot| slot.waiter)
+    }
+
+    /// A positive Stop/cancel receipt may retire only the same cancel-entered activation.
+    pub fn finish_cancel_exact(&mut self, claim: CancelClaim, completed: bool) -> Option<Waiter> {
+        if !completed {
+            return None;
+        }
+        let slot = self.slots.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|slot| {
+                slot.waiter == claim.0 && slot.phase == WaitPhase::CancelEntered
+            })
         })?;
         slot.take().map(|slot| slot.waiter)
     }
@@ -339,8 +372,8 @@ impl Default for Queue {
 #[cfg(test)]
 impl Queue {
     fn pop_due(&mut self, now: TimeSnapshot) -> Option<Waiter> {
-        let waiter = self.begin_due(now)?;
-        self.finish_exact(waiter, true)
+        let claim = self.begin_due(now)?;
+        self.finish_due_exact(claim, true)
     }
 
     fn pop_thread(&mut self, thread_id: u64) -> Option<Waiter> {
@@ -351,8 +384,8 @@ impl Queue {
             .filter(|slot| slot.phase == WaitPhase::Waiting && slot.waiter.thread_id == thread_id)
             .min_by_key(|slot| slot.waiter.sequence)?
             .waiter;
-        self.begin_cancel_exact(waiter).then_some(())?;
-        self.finish_exact(waiter, true)
+        let claim = self.begin_cancel_exact(waiter)?;
+        self.finish_cancel_exact(claim, true)
     }
 }
 

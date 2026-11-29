@@ -17896,7 +17896,8 @@ unsafe fn delay_wake_due(
     now: nt_time::TimeSnapshot,
 ) -> u64 {
     let mut woken = 0;
-    while let Some(waiter) = queue.begin_due(now) {
+    while let Some(due) = queue.begin_due(now) {
+        let waiter = due.waiter();
         let other_started = disk_census_ticks();
         DELAY_WAKE_LAST_BADGE.store(waiter.badge, Ordering::Relaxed);
         let reply_started = disk_census_ticks();
@@ -17904,7 +17905,7 @@ unsafe fn delay_wake_due(
         trace_subsystem_delay_observation(waiter, now.monotonic_100ns, 1, replied);
         let reply_done = disk_census_ticks();
         DELAY_WAKE_REPLY_TICKS.fetch_add(reply_done.wrapping_sub(reply_started), Ordering::Relaxed);
-        if queue.finish_exact(waiter, replied).is_some() {
+        if queue.finish_due_exact(due, replied).is_some() {
             release_reply_pool_cap(waiter.reply_cap);
             thread_wait_state_clear_badge_ready(handler, waiter.badge);
             DELAY_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -18448,11 +18449,11 @@ unsafe fn delay_cancel_thread(
         .and_then(|pi| delay_wait_activation(handler, pi, thread_id))
     else { return false; };
     while let Some(waiter) = queue.oldest_thread_exact(thread_id, activation) {
-        if !queue.begin_cancel_exact(waiter) { return false; }
+        let Some(cancel) = queue.begin_cancel_exact(waiter) else { return false; };
         let cap = waiter.reply_cap;
         let cancelled = cancel_parked_reply_transport(cap);
         trace_subsystem_delay_observation(waiter, monotonic_time_100ns(), 2, cancelled);
-        if queue.finish_exact(waiter, cancelled).is_some() {
+        if queue.finish_cancel_exact(cancel, cancelled).is_some() {
             release_reply_pool_cap(cap);
         }
         print_str(b"[delay] CANCEL tid=");
@@ -34729,7 +34730,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         let parked =
             q.next_deadline(at(1000, 2000)) == Some(1500) && q.begin_due(at(1499, 2499)).is_none();
         let woken = q.begin_due(at(1500, 2500))
-            .and_then(|waiter| q.finish_exact(waiter, true))
+            .and_then(|due| q.finish_due_exact(due, true))
             .map(|waiter| waiter.thread_id) == Some(7) && q.len() == 0;
         immediate && future && inserted && parked && woken
     };
@@ -34769,11 +34770,11 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         let ins2 = q.insert(mk(1000, 2, 5)).is_ok();
         let cross = q.has_badge_other_than(3) && q.has_badge_other_than(5);
         let first = q.begin_due(at(1000))
-            .and_then(|waiter| q.finish_exact(waiter, true))
+            .and_then(|due| q.finish_due_exact(due, true))
             .map(|waiter| (waiter.thread_id, waiter.badge)) == Some((2, 5));
         let second_not_yet = q.begin_due(at(1500)).is_none();
         let second = q.begin_due(at(2000))
-            .and_then(|waiter| q.finish_exact(waiter, true))
+            .and_then(|due| q.finish_due_exact(due, true))
             .map(|waiter| (waiter.thread_id, waiter.badge)) == Some((1, 3));
         ins1 && ins2 && cross && first && second_not_yet && second
     };
