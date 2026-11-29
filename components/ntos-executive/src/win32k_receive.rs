@@ -1495,7 +1495,7 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             );
         }
     };
-    settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
+    settle_service_wait_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
         b"service-wait-resume");
     if pump.provider_wait_capture_refusal.is_some() {
         return ServiceWaitPumpCompletion::CaptureRefused(pending, pump, channel);

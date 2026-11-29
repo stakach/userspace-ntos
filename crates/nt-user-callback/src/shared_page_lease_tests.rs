@@ -444,6 +444,103 @@ fn a_resumed_dispatch_that_waits_again_parks_before_its_next_resume() {
     assert!(!page.is_held());
 }
 
+// #577: a zero-word dispatch Call proves transport completion, but only an authenticated
+// handler-return receipt permits the shared-page owner to settle as Completed. The decision is
+// pure so the native service-wait path can make it before calling SharedPageAuthority::settle.
+#[test]
+fn service_wait_receipt_decides_page_settlement_before_releasing_owner() {
+    let owner = identity(0xb07, 1);
+    let stranger = identity(0xb08, 1);
+    let result = 1;
+    let cases = [
+        (None, true, SharedPagePumpSettlement::Retained),
+        (
+            Some(DispatchReturnReceipt::from_words([0; 4])),
+            true,
+            SharedPagePumpSettlement::Retained,
+        ),
+        (
+            Some(DispatchReturnReceipt::handler_returned(
+                stranger.dispatch.dispatch_id, owner.dispatch.ssn, result,
+            )),
+            true,
+            SharedPagePumpSettlement::Retained,
+        ),
+        (
+            Some(DispatchReturnReceipt::handler_returned(
+                owner.dispatch.dispatch_id, owner.dispatch.ssn, result + 1,
+            )),
+            true,
+            SharedPagePumpSettlement::Retained,
+        ),
+        (
+            Some(DispatchReturnReceipt::handler_returned(
+                owner.dispatch.dispatch_id, owner.dispatch.ssn, result,
+            )),
+            false,
+            SharedPagePumpSettlement::Retained,
+        ),
+        (
+            Some(DispatchReturnReceipt::refused(
+                owner.dispatch.dispatch_id, owner.dispatch.ssn, result as u32,
+            )),
+            true,
+            SharedPagePumpSettlement::Retained,
+        ),
+        (
+            Some(DispatchReturnReceipt::handler_returned(
+                owner.dispatch.dispatch_id, owner.dispatch.ssn, result,
+            )),
+            true,
+            SharedPagePumpSettlement::Completed,
+        ),
+    ];
+    for (receipt, completed, expected) in cases {
+        let mut page = SharedPageAuthority::<1>::new();
+        page.enter(owner, ()).expect("the service-wait dispatch owns the page");
+        page.settle(owner, SharedPagePumpSettlement::Yielded(Some(snapshot(owner, 1))))
+            .expect("the exact page is parked across the wait");
+        let saved = page.reacquire(owner).expect("only the original dispatch resumes");
+        page.acknowledge_restore(owner, SharedPageRestoreEffect::Applied(saved))
+            .expect("the original publication is restored");
+
+        let settlement = completed_pump_page_settlement(
+            SharedPageTerminalContract::HandlerReturn,
+            receipt, owner.dispatch.dispatch_id, owner.dispatch.ssn, result, completed,
+        );
+        assert_eq!(settlement, expected);
+        page.settle(owner, settlement).expect("exact owner settles its page");
+        if expected == SharedPagePumpSettlement::Retained {
+            assert_eq!(page.audit_holder(), SharedPageAuditHolder::Active(owner.dispatch.dispatch_id));
+            assert!(page.is_held());
+            assert!(page.enter(stranger, ()).is_err(), "another writer cannot reuse an uncertain page");
+        } else {
+            assert_eq!(page.audit_holder(), SharedPageAuditHolder::None);
+            assert!(!page.is_held());
+            page.enter(stranger, ()).expect("authenticated handler return releases the page");
+        }
+    }
+}
+
+#[test]
+fn provider_transport_completion_releases_its_page_without_an_ssdt_receipt() {
+    let owner = identity(0xb09, 1);
+    assert_eq!(
+        completed_pump_page_settlement(
+            SharedPageTerminalContract::Transport, None,
+            owner.dispatch.dispatch_id, owner.dispatch.ssn, 0, true,
+        ),
+        SharedPagePumpSettlement::Completed,
+    );
+    assert_eq!(
+        completed_pump_page_settlement(
+            SharedPageTerminalContract::Transport, None,
+            owner.dispatch.dispatch_id, owner.dispatch.ssn, 0, false,
+        ),
+        SharedPagePumpSettlement::Retained,
+    );
+}
+
 #[test]
 fn a_yield_without_its_exact_page_pins_the_owner() {
     let owner = identity(40, 1);

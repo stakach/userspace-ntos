@@ -4,7 +4,7 @@
 //! its caller transfers the complete validated publication into the top lease. The lease is
 //! returned once to the existing durable pending owner; it is not an independent identity cache.
 
-use crate::{CallbackHeader, DispatchContext, SharedCallbackPublication};
+use crate::{CallbackHeader, DispatchContext, DispatchReturn, DispatchReturnReceipt, SharedCallbackPublication};
 
 /// Exact client identity attached to an active win32k dispatch and its shared request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -523,10 +523,42 @@ impl<const N: usize> SharedPageAuthority<N> {
 pub enum SharedPagePumpSettlement {
     /// The dispatch suspended (callback, wait, yield). `None`: its exact page was not stable.
     Yielded(Option<SharedPageSnapshot>),
-    /// The handler returned: the page has no writer.
+    /// The terminal contract completed: the page has no writer.
     Completed,
     /// Neither: a refused or uncertain return keeps the active owner and its page.
     Retained,
+}
+
+/// The terminal proof a completed pump owes its shared-page owner. Provider and source
+/// requests complete at the transport boundary; SSDT service-wait resumes owe a handler return.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedPageTerminalContract {
+    Transport,
+    HandlerReturn,
+}
+
+/// A completed SSDT service-wait releases its page only when the matching provider handler
+/// returned. Missing, zeroed, refused, or unauthenticated receipts leave its owner active.
+pub fn completed_pump_page_settlement(
+    contract: SharedPageTerminalContract,
+    receipt: Option<DispatchReturnReceipt>,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    completed: bool,
+) -> SharedPagePumpSettlement {
+    if !completed {
+        return SharedPagePumpSettlement::Retained;
+    }
+    if contract == SharedPageTerminalContract::Transport {
+        return SharedPagePumpSettlement::Completed;
+    }
+    match receipt.map(|receipt| receipt.authenticate(dispatch_id, ssn, result, completed)) {
+        Some(Ok(DispatchReturn::HandlerReturned(value))) if value == result => {
+            SharedPagePumpSettlement::Completed
+        }
+        _ => SharedPagePumpSettlement::Retained,
+    }
 }
 
 impl<const N: usize> SharedPageAuthority<N> {

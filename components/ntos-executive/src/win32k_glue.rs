@@ -61,7 +61,7 @@ use pending_dispatch::{
     capture_initial_arg_snapshot, capture_lpc_wait_repark, capture_provider_wait_repark,
     capture_shared_resume_snapshot, park_callback_suspended_page, park_deferred_source_ioctl_page,
     reacquire_parked_callback_page,
-    settle_pump_page,
+    settle_pump_page, settle_service_wait_pump_page,
     SuspendedPumpSnapshot,
     LPC_WAIT_LAST_PUMP_SUSPENDED, LPC_WAIT_PENDING_DISPATCH, PROVIDER_WAIT_LAST_PUMP_SUSPENDED,
     PROVIDER_WAIT_PENDING_DISPATCH,

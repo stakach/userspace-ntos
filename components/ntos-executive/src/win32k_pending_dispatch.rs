@@ -495,6 +495,32 @@ pub(crate) unsafe fn settle_pump_page(
     pump: &crate::spawn_hosts::PumpResult,
     site: &[u8],
 ) {
+    settle_pump_page_with_proof(
+        dispatch, client, pump, site, nt_user_callback::SharedPageTerminalContract::Transport,
+    );
+}
+
+/// A suspended SSDT service wait resumes the same handler. Its transport Call may finish
+/// before the handler has published a return receipt, so only that exact receipt releases
+/// the page. Other request classes have different terminal contracts.
+pub(crate) unsafe fn settle_service_wait_pump_page(
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    pump: &crate::spawn_hosts::PumpResult,
+    site: &[u8],
+) {
+    settle_pump_page_with_proof(
+        dispatch, client, pump, site, nt_user_callback::SharedPageTerminalContract::HandlerReturn,
+    );
+}
+
+unsafe fn settle_pump_page_with_proof(
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    pump: &crate::spawn_hosts::PumpResult,
+    site: &[u8],
+    terminal_contract: nt_user_callback::SharedPageTerminalContract,
+) {
     use nt_user_callback::SharedPagePumpSettlement as Settlement;
     let settlement = if pump.provider_wait_capture_refusal.is_some() || pump.refused_before_entry {
         Settlement::Retained
@@ -506,7 +532,14 @@ pub(crate) unsafe fn settle_pump_page(
         Settlement::Yielded(try_capture_exact_shared_resume_snapshot(dispatch, client)
             .and_then(|snapshot| snapshot.lease_snapshot(client)))
     } else if pump.completed {
-        Settlement::Completed
+        nt_user_callback::completed_pump_page_settlement(
+            terminal_contract,
+            pump.dispatch_return_receipt,
+            dispatch.dispatch_id,
+            dispatch.ssn,
+            pump.result,
+            pump.completed,
+        )
     } else {
         Settlement::Retained
     };
