@@ -256,8 +256,47 @@ pub(crate) unsafe fn resume_suspended_nested_restore_receive(
     );
     core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
     if let Ok(pump) = &result {
+        // A GUI copyout Reply is still bound. Its row must retain and adjudicate that Reply
+        // before page settlement may park this publication or a child may replace it.
+        if pump.gui_copyout_reply.is_some() { return result; }
         settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, pump,
             b"nested-restore-resume");
+    }
+    result
+}
+
+/// Complete one root-retained GUI copyout Reply only while the exact parent publication is
+/// physically present and the shared-page authority still names that parent as active.
+pub(crate) unsafe fn resume_nested_gui_copyout_reply(
+    pending: PendingNestedRestoreDispatch,
+    pump: crate::spawn_hosts::PumpResult,
+) -> Result<crate::spawn_hosts::PumpResult, u32> {
+    let dispatch = pending.snapshot.dispatch;
+    let client = pending.snapshot.client;
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch, client: shared_page_client_identity(client),
+    };
+    let Some(reply) = pump.gui_copyout_reply.filter(|reply|
+        reply.matches_channel(&pending.snapshot.channel)) else {
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    };
+    let physical = try_capture_exact_shared_resume_snapshot(dispatch, client)
+        .and_then(|snapshot| snapshot.lease_snapshot(client));
+    if crate::win32k_shared_page_authority::admit_exact_reply(
+        identity, physical.as_ref(), reply,
+    ).is_err() {
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    }
+    let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), dispatch);
+    let result = crate::spawn_hosts::component_pump_continue_nested_gui_copyout_reply(
+        &pending.snapshot.channel, &pump,
+    );
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
+    if let Ok(next) = &result {
+        if next.gui_copyout_reply.is_none() {
+            settle_pump_page(dispatch, client, next, b"nested-gui-copyout-reply");
+        }
     }
     result
 }

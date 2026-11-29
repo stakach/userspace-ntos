@@ -30,7 +30,8 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
     resume_suspended_root_maintenance_component,
     RootIngressUnwindPumpCompletion, classify_root_ingress_unwind_result,
     resume_root_ingress_after_unwind_receive,
-    resume_suspended_nested_restore_receive, NestedRestorePumpCompletion,
+    resume_suspended_nested_restore_receive, resume_nested_gui_copyout_reply,
+    NestedRestorePumpCompletion,
     settle_nested_restore_result};
 pub(crate) use pending_dispatch::{
     shared_page_client_identity, try_capture_exact_shared_resume_snapshot,

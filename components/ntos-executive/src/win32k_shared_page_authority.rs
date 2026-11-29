@@ -90,6 +90,14 @@ pub(crate) fn is_held() -> bool {
     transition(|authority| authority.is_held())
 }
 
+/// Transfer a Reply candidate to the sender only when root has captured the exact physical
+/// publication. The lock covers this pure decision and is dropped before native Reply.
+pub(crate) fn admit_exact_reply<R>(
+    identity: SharedPageLeaseIdentity, physical: Option<&SharedPageSnapshot>, reply: R,
+) -> Result<R, R> {
+    transition(|authority| authority.admit_exact_reply(identity, physical, reply))
+}
+
 /// Audit mode only: put the authority back in a consistent state after a refused transition.
 fn repair(f: impl FnOnce(&mut SharedPageAuthority<MAX_PARKED>)) {
     if !ENFORCING {

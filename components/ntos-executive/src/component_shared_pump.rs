@@ -1731,6 +1731,7 @@ pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<(), runtime:
             &mut reply,
             nt_user_host::component_pump::ComponentPumpAccounting::new(false),
             &mut seh.pump,
+            false,
         );
         let suspended = outcome.callback_suspended
             || outcome.provider_wait_suspended

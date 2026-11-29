@@ -662,7 +662,7 @@ pub(crate) unsafe fn run_one(
         row.quarantined_parent_pump = result.ok();
         return NestedRestorePassOutcome::Quarantined;
     }
-    let pump = match result {
+    let mut pump = match result {
         Ok(pump) => pump,
         Err(_) => {
             // Client-window selection can have native mapping effects before it refuses.
@@ -671,6 +671,50 @@ pub(crate) unsafe fn run_one(
             return NestedRestorePassOutcome::Quarantined;
         }
     };
+    while let Some(reply) = pump.gui_copyout_reply {
+        let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut);
+        let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+        if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+            return NestedRestorePassOutcome::Quarantined;
+        }
+        // This row is the durable owner before any physical Reply is attempted. A child Reply
+        // must never be parked behind the parent it is needed to restore.
+        row.quarantined_parent_pump = Some(pump);
+        if !reply.matches_channel(&pending.snapshot.channel)
+            || reply.route() != Some(ticket.key.scope().route())
+            || reply.reply_cap() != ticket.key.parent_reply()
+        {
+            let _ = row.frame.quarantine_receive(ticket.key);
+            return NestedRestorePassOutcome::Quarantined;
+        }
+        let continued = win32k_glue::resume_nested_gui_copyout_reply(pending, pump);
+        let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+            .get_mut(ticket.index).and_then(Option::as_mut);
+        let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+        if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+            return NestedRestorePassOutcome::Quarantined;
+        }
+        match continued {
+            Ok(next) => {
+                // The entered continuation owns the old Reply's effect. A second GUI service
+                // may yield another Reply, which is retained by this same row on the next pass.
+                row.quarantined_parent_pump = None;
+                pump = next;
+            }
+            Err(_) => {
+                // The effect is not certified as absent, so retain and fence its one-shot Reply.
+                let _ = row.frame.quarantine_receive(ticket.key);
+                return NestedRestorePassOutcome::Quarantined;
+            }
+        }
+    }
+    let row = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut);
+    let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+    if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
+        return NestedRestorePassOutcome::Quarantined;
+    }
     let mut next = pending;
     next.snapshot.pump = pump;
     let Some(shared_resume) = win32k_glue::try_capture_exact_shared_resume_snapshot(

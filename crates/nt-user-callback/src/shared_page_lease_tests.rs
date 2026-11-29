@@ -82,6 +82,90 @@ fn nested_copyout_restores_parked_parent_handler_receipt_with_full_caller_payloa
 }
 
 #[test]
+fn exact_active_query_refuses_recycled_or_unrestored_page_owners() {
+    let parent = identity(0xb07, 1);
+    let mut recycled = parent;
+    recycled.client.generation = 2;
+    let mut wrong_tcb = parent;
+    wrong_tcb.client.tcb += 1;
+    let mut wrong_lane = parent;
+    wrong_lane.dispatch.lane.generation += 1;
+    let saved = snapshot(parent, 0x1234);
+    let mut page = SharedPageAuthority::<2>::new();
+
+    assert!(!page.is_exact_active(parent));
+    page.enter(parent, ()).expect("parent owns the page");
+    assert!(page.is_exact_active(parent));
+    for foreign in [recycled, wrong_tcb, wrong_lane] {
+        assert!(!page.is_exact_active(foreign), "all identity generations must match");
+    }
+    page.capture_and_park(parent, saved).expect("parent publication retained");
+    assert!(!page.is_exact_active(parent), "parked authority is not active");
+    let restored = page.reacquire(parent).expect("exact parent reacquires");
+    assert!(!page.is_exact_active(parent), "reacquired but unwritten page is restoring");
+    page.acknowledge_restore(parent, SharedPageRestoreEffect::Applied(restored))
+        .expect("exact publication restored");
+    assert!(page.is_exact_active(parent));
+    page.finish_active(parent).expect("terminal owner released");
+    assert!(!page.is_exact_active(parent));
+
+    page.enter(parent, ()).expect("parent enters again");
+    page.capture_and_park(parent, saved).expect("parent parks again");
+    page.reacquire(parent).expect("parent begins uncertain restore");
+    assert_eq!(page.acknowledge_restore(parent, SharedPageRestoreEffect::Uncertain),
+        Err(SharedPageLeaseError::Uncertain));
+    assert!(!page.is_exact_active(parent), "uncertainty never authorizes a Reply");
+}
+
+#[test]
+fn gui_copyout_reply_admission_preserves_exact_status_and_refused_ownership() {
+    #[derive(Debug, Eq, PartialEq)]
+    struct Reply { capability: u64, status: i32 }
+
+    let parent = identity(0xb07, 1);
+    let child = identity(0xb08, 1);
+    let mut wrong_generation = parent;
+    wrong_generation.client.generation += 1;
+    let parent_page = snapshot(parent, 0x1234);
+    let child_page = snapshot(child, 0x5678);
+    let status = 0xc000_000d_u32 as i32;
+
+    let mut authority = SharedPageAuthority::<2>::new();
+    authority.enter(parent, ()).unwrap();
+    let mut held = Some(Reply { capability: 0xddd, status });
+    let refused = authority.admit_exact_reply(
+        parent, Some(&child_page), held.take().unwrap(),
+    ).expect_err("a foreign physical child page cannot release the parent Reply");
+    held = Some(refused);
+    let mut child_current = SharedPageAuthority::<2>::new();
+    child_current.enter(parent, ()).unwrap();
+    child_current.capture_and_park(parent, parent_page).unwrap();
+    child_current.enter(child, ()).unwrap();
+    let refused = child_current.admit_exact_reply(
+        parent, Some(&child_page), held.take().unwrap(),
+    ).expect_err("the current child cannot authorize its parked parent's Reply");
+    held = Some(refused);
+    let refused = authority.admit_exact_reply(
+        wrong_generation, Some(&parent_page), held.take().unwrap(),
+    ).expect_err("client generation is part of Reply authority");
+    held = Some(refused);
+    let sent = authority.admit_exact_reply(
+        parent, Some(&parent_page), held.take().unwrap(),
+    ).expect("the active parent and exact physical page release the Reply");
+    assert_eq!(sent, Reply { capability: 0xddd, status });
+    assert!(held.is_none(), "the retained Reply was transferred once");
+
+    authority.capture_and_park(parent, parent_page).unwrap();
+    authority.reacquire(parent).unwrap();
+    assert_eq!(authority.acknowledge_restore(parent, SharedPageRestoreEffect::Uncertain),
+        Err(SharedPageLeaseError::Uncertain));
+    let retained = authority.admit_exact_reply(
+        parent, Some(&parent_page), Reply { capability: 0xeee, status },
+    ).expect_err("uncertain restoration cannot release the Reply");
+    assert_eq!(retained, Reply { capability: 0xeee, status });
+}
+
+#[test]
 fn nested_copyout_refuses_foreign_generation_parked_receipt() {
     let parent = identity(0xb07, 1);
     let foreign = identity(0xb07, 2);

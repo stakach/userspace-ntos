@@ -619,6 +619,28 @@ pub enum SharedPageAuditHolder {
 }
 
 impl<const N: usize> SharedPageAuthority<N> {
+    /// Memory-only authority check for the exact current writer. A caller must also verify the
+    /// physical publication before treating a Reply as safe to send.
+    pub fn is_exact_active(&self, identity: SharedPageLeaseIdentity) -> bool {
+        identity.is_valid()
+            && matches!(self.current, Some(PageAuthorityState::Active(owner)) if owner == identity)
+    }
+
+    /// Transfer a retained Reply only when both the authority and the physical publication
+    /// name the same live dispatch. Refusal gives the unchanged Reply back to its owner.
+    pub fn admit_exact_reply<R>(
+        &self, identity: SharedPageLeaseIdentity,
+        physical: Option<&SharedPageSnapshot>, reply: R,
+    ) -> Result<R, R> {
+        if self.is_exact_active(identity)
+            && physical.is_some_and(|page| page.matches(identity))
+        {
+            Ok(reply)
+        } else {
+            Err(reply)
+        }
+    }
+
     /// The dispatch currently holding the page, for audit reports.
     pub fn audit_holder(&self) -> SharedPageAuditHolder {
         match self.current {
