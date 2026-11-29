@@ -147,7 +147,7 @@ pub(super) unsafe fn maintain(
                 // one ready parked row makes one exact private worker attempt. A busy
                 // older placement does not starve later independent callers.
                 let attempted = crate::ipc_message::preserving_received(|| unsafe {
-                    (&mut *owner).drive_deferred_processor_number(&mut nt_handler, ticket)
+                    (&mut *owner).drive_deferred_processor_number(&mut nt_handler, ticket, false)
                 });
                 if attempted { break; }
             }

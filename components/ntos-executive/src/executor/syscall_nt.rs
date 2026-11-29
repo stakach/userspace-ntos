@@ -248,6 +248,13 @@ pub(super) unsafe fn syscall_nt_route(
         Ok(false)
     };
     let processor_number_target = route == nt_syscall_abi::NativeIngressRoute::ProcessorNumber;
+    if processor_number_target {
+        print_str(b"[executor-processor-route] stage=dispatch pi=");
+        print_u64(pi as u64);
+        print_str(b" tid=");
+        print_u64(caller.tid);
+        print_str(b"\n");
+    }
     if processor_number_target && native_call_transport
         && nt_syscall_abi::zero_arg_processor_ingress(
             native_ingress_request.as_ref(),

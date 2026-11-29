@@ -23,6 +23,13 @@ pub(super) unsafe fn native_call(
         .expect("native ingress lost its owned argument words");
     const NATIVE_TAIL_STAGE_MR: usize = 32;
     let ssn = lp.msg.m0; // MR0
+    if ssn == nt_syscall_abi::NT_GET_CURRENT_PROCESSOR_NUMBER_SSN as u64 {
+        print_str(b"[executor-processor-route] stage=native-ingress pi=");
+        print_u64(pi as u64);
+        print_str(b" length=");
+        print_u64(request.length() as u64);
+        print_str(b"\n");
+    }
     let rsp = lp.msg.m1; // MR1 = caller rsp (diagnostics and stack-resident pointer validation)
     let arg1 = lp.msg.m2; // MR2
     let arg2 = lp.msg.m3; // MR3

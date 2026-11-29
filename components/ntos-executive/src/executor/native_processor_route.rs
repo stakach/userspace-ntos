@@ -82,6 +82,21 @@ fn detached_receive() -> ProcessorDispatch {
     }
 }
 
+/// Name the first preflight frontier once; maintenance retries retain the exact parked owner.
+fn initial_preflight_block(stage: &'static [u8], ticket: ProcessorDeferredTicket,
+    trace_initial: bool) -> bool {
+    if trace_initial {
+        crate::print_str(b"[executor-processor-route] stage=preflight-block reason=");
+        crate::print_str(stage);
+        crate::print_str(b" pi=");
+        crate::print_u64(ticket.caller.pi as u64);
+        crate::print_str(b" tid=");
+        crate::print_u64(ticket.caller.tid);
+        crate::print_str(b"\n");
+    }
+    false
+}
+
 /// Current ingress enters the existing CALLS owner before any private worker or table effect.
 /// A pre-park refusal retains the original selected Reply and yields no ULONG value.
 pub(crate) unsafe fn park_current_processor_number(
@@ -415,7 +430,12 @@ impl NativeWorkerProbe {
             Ok(ticket) => ticket,
             Err(outcome) => return outcome,
         };
-        unsafe { self.drive_deferred_processor_number(nt_handler, ticket) };
+        crate::print_str(b"[executor-processor-route] stage=parked pi=");
+        crate::print_u64(caller.pi as u64);
+        crate::print_str(b" tid=");
+        crate::print_u64(caller.tid);
+        crate::print_str(b"\n");
+        unsafe { self.drive_deferred_processor_number(nt_handler, ticket, true) };
         detached_receive()
     }
 
@@ -425,44 +445,49 @@ impl NativeWorkerProbe {
         &mut self,
         nt_handler: &mut ExecNtHandler,
         ticket: ProcessorDeferredTicket,
+        trace_initial: bool,
     ) -> bool {
         let mut attempted = false;
         if self.processor_call.is_some() {
             let _ = unsafe { self.settle_acknowledged_processor(nt_handler) };
         }
         if self.processor_call.is_some() || self.root.is_none() {
-            return attempted;
+            return initial_preflight_block(b"worker-owned", ticket, trace_initial);
         }
         let Some(caller) = nt_handler.thread_runtime.executable_by_tid(ticket.caller.tid)
             .filter(|runtime| runtime.binding() == ticket.caller
                 && runtime.mechanism.sched_context == ticket.placement.sched_context)
-        else { return attempted; };
+        else { return initial_preflight_block(b"caller-changed", ticket, trace_initial); };
         let Ok(core) = nt_handler.thread_runtime.known_physical_core(ticket.caller,
-            ticket.placement.sched_context) else { return attempted; };
+            ticket.placement.sched_context) else {
+            return initial_preflight_block(b"physical-core", ticket, trace_initial);
+        };
         let worker = &self.production;
-        let Some(executor) = worker.executor else { return attempted; };
+        let Some(executor) = worker.executor else {
+            return initial_preflight_block(b"worker-missing", ticket, trace_initial);
+        };
         if self.table.state(executor) != Ok(ExecutorState::Idle)
             || nt_handler.thread_runtime.executable_by_tid(caller.tid).is_none_or(|published| {
                 published.binding() != caller.binding()
                     || published.mechanism.sched_context != caller.mechanism.sched_context
             })
         {
-            return attempted;
+            return initial_preflight_block(b"worker-not-idle", ticket, trace_initial);
         }
         let (Some(identity), Some(anchor), Some(tcb), Some(endpoint), Some(reply),
             Some(private_reply), Some(endpoint_claim), Some(entry_args)) = (
                 worker.identity, worker.anchor, worker.tcb.as_ref(), worker.endpoint.as_ref(),
                 worker.reply.as_ref(), worker.private_reply, worker.ingress_claim.as_ref(),
                 worker.entry_args.as_ref(),
-            ) else { return attempted; };
+        ) else { return initial_preflight_block(b"worker-incomplete", ticket, trace_initial); };
         let (tcb, endpoint, reply) = (tcb.value(), endpoint.value(), reply.value());
         let Some(supervisor_cap) = self.production_supervisor.as_ref()
             .and_then(|supervisor| supervisor.fault_reply())
-        else { return attempted; };
+        else { return initial_preflight_block(b"supervisor-missing", ticket, trace_initial); };
         let Ok(mut fault_replies) = RootReplySlotTable::new(1)
-        else { return attempted; };
+        else { return initial_preflight_block(b"fault-reply-table", ticket, trace_initial); };
         let Ok(supervisor_reply) = fault_replies.insert_used(supervisor_cap)
-        else { return attempted; };
+        else { return initial_preflight_block(b"supervisor-reply", ticket, trace_initial); };
         let hosted_reply = ticket.reply;
         let hosted_cap = hosted_reply.cap();
         if unsafe { wait_reply_pool_ref().state(hosted_reply) } != Ok(RootReplySlotState::Used)
@@ -470,17 +495,17 @@ impl NativeWorkerProbe {
                 != Ok(ReplyBindingObservation::BoundToTarget)
             || unsafe { sel4_rt::reply_binding::query_exact_offer(tcb, reply, endpoint) } != Ok(true)
         {
-            return attempted;
+            return initial_preflight_block(b"reply-binding", ticket, trace_initial);
         }
         let Ok(claim) = self.locals.physical_claim_for(anchor, identity, executor)
-        else { return attempted; };
+        else { return initial_preflight_block(b"physical-claim", ticket, trace_initial); };
         let Some(binding) = (unsafe { ExecutorFaultBinding::from_native(
             executor, &claim, private_reply, supervisor_reply,
-        ) }) else { return attempted; };
+        ) }) else { return initial_preflight_block(b"fault-binding", ticket, trace_initial); };
         let Some(ingress) = (unsafe { HostedIngressClaim::after_checked_native_ingress(
             caller.pi, caller.process, caller.tid, caller.badge, caller.tcb,
             caller.mechanism.sched_context, hosted_reply,
-        ) }) else { return attempted; };
+        ) }) else { return initial_preflight_block(b"hosted-ingress", ticket, trace_initial); };
         let Ok(mut owner) = try_box(ProcessorCallOwner {
             phase: ProcessorPhase::CheckedOut,
             ticket, deferred: None, ready: None, call_marker_intent: false,
@@ -491,11 +516,20 @@ impl NativeWorkerProbe {
             checked_result: None, reply_attempted: false,
             hosted_reply_acknowledged: false,
             placement_settled: false, deferred_finished: false, caller,
-        }, b"processor-call-owner") else { return attempted; };
+        }, b"processor-call-owner") else {
+            return initial_preflight_block(b"owner-allocation", ticket, trace_initial);
+        };
         owner.deferred = match unsafe { take_deferred_processor_query(ticket) } {
             Ok(deferred) => { attempted = true; Some(deferred) },
-            Err(_) => return attempted,
+            Err(_) => return initial_preflight_block(b"deferred-checkout", ticket, trace_initial),
         };
+        if trace_initial {
+            crate::print_str(b"[executor-processor-route] stage=worker-attempt pi=");
+            crate::print_u64(caller.pi as u64);
+            crate::print_str(b" tid=");
+            crate::print_u64(caller.tid);
+            crate::print_str(b"\n");
+        }
         self.processor_call = Some(owner);
         let token = self.root.take().expect("checked root token");
         let run = match self.table.resume(token, ExecutorResume::Unrouted) {

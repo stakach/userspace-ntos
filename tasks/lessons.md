@@ -1039,3 +1039,6 @@ diagnosis-free failure.
 ## Verify emitted CRT memory exports before boot
 - A weak ntdll `memset` or `memcpy` body written with `write_bytes` or `copy_nonoverlapping` can lower to its own intrinsic symbol. One native PE build emitted `jmp` to its own entry for both exports, and SMSS spun while resetting its module table; a prior build from identical source emitted working bodies.
 - Inspect the generated PE entry bytes and the indirect call path, not just the Rust source or export names. Keep the ntdll memory symbols strong and omit the competing `compiler-builtins-mem` definitions in the ntdll build. Use intrinsic-free implementations and a PE verifier gate before staging the source-built DLL.
+
+## Distinguish Handler Entry From User-Mode Return
+- A serial line emitted inside `NtDisplayString` proves that the handler ran, but it does not prove its Reply reached the caller or that the caller entered the next syscall. Place the next fixture marker after the first call returns, and trace exact ingress before diagnosing the later route.

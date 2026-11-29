@@ -38,15 +38,42 @@ def verify_probe_markers(log: bytes, *, require_passive=False, require_superviso
             errors.append("production worker did not pass its native admission")
         if any(line.startswith(b"[executor-processor-route] FAIL") for line in lines):
             errors.append("processor route reported a retained failure")
-        receipt = re.compile(
-            rb"\[executor-processor-route\] pi=[0-9]+ pid=[0-9]+ "
-            rb"tid=[0-9]+ badge=[0-9]+ result=0x[0-9a-fA-F]+"
+        launch = re.compile(
+            rb"\[pm-dynamic\] allocated hosted process pi=([0-9]+) pid=([0-9]+) "
+            rb".* image=processor_probe\.exe .*"
         )
-        receipts = [index for index, line in enumerate(lines) if receipt.fullmatch(line)]
-        if not receipts:
-            errors.append("processor route did not complete a checked production syscall")
-        elif production in lines and receipts[0] <= lines.index(production):
-            errors.append("processor route receipt preceded production worker admission")
+        receipt = re.compile(
+            rb"\[executor-processor-route\] pi=([0-9]+) pid=([0-9]+) "
+            rb"tid=[0-9]+ badge=[0-9]+ result=0x([0-9a-fA-F]{16})"
+        )
+        result = re.compile(rb"\[smss\] \[processor-probe\] result=0x([0-9a-fA-F]{8})")
+        call_marker = b"[smss] [processor-probe] call"
+        display_return = b"[smss] [processor-probe] display-return"
+        verified = False
+        for start, line in enumerate(lines):
+            process = launch.fullmatch(line)
+            if process is None or production not in lines[:start]:
+                continue
+            stage = 0
+            checked_value = None
+            for index in range(start + 1, len(lines)):
+                current = lines[index]
+                if stage == 0 and current == call_marker:
+                    stage = 1
+                elif stage == 1 and current == display_return:
+                    stage = 2
+                elif stage == 2 and (checked := receipt.fullmatch(current)):
+                    if checked.group(1, 2) == process.group(1, 2):
+                        checked_value = int(checked.group(3), 16)
+                        stage = 3
+                elif stage == 3 and (returned := result.fullmatch(current)):
+                    if int(returned.group(1), 16) == checked_value:
+                        verified = True
+                        break
+            if verified:
+                break
+        if not verified:
+            errors.append("processor probe did not return from a checked production syscall")
     return errors
 
 
