@@ -216,6 +216,8 @@ pub(crate) mod private_residency;
 
 #[path = "exec_registry_value_name.rs"]
 mod registry_value_name;
+#[path = "exec_display_string.rs"]
+mod display_string;
 #[path = "exec_installer_progress.rs"]
 mod installer_progress;
 #[path = "exec_install_pipe_diagnostic.rs"]
@@ -35154,7 +35156,10 @@ impl ExecNtHandler {
             // NtDisplayString(*String[R10]=args[0] = PUNICODE_STRING). smss prints boot/status text;
             // route it to the serial console.
             NativeService::NtDisplayString => unsafe {
-                let s16 = smss_read_ustr(args[0]);
+                let s16 = match self.capture_display_string(args[0]) {
+                    Ok(string) => string,
+                    Err(status) => return status,
+                };
                 print_str(b"[smss] ");
                 for &w in &s16 {
                     let b = w as u8;
