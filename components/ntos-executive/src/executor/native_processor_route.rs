@@ -327,7 +327,13 @@ impl NativeWorkerProbe {
                 trace_processor_rollback(b"demote-missing-job", owner);
                 return false;
             };
-            if unsafe { demote_deferred_processor_before_call(owner.ticket, job, &receipt) }.is_err() {
+            let Some(route) = owner.route.as_ref() else {
+                owner.no_effect = Some(receipt);
+                trace_processor_rollback(b"demote-missing-route", owner);
+                return false;
+            };
+            if unsafe { demote_deferred_processor_before_call(owner.ticket, job, &receipt,
+                route) }.is_err() {
                 owner.no_effect = Some(receipt);
                 trace_processor_rollback(b"demote-refused", owner);
                 return false;
@@ -479,10 +485,15 @@ impl NativeWorkerProbe {
                 return;
             };
             let ticket = owner.ticket;
+            let Some(route) = owner.route.as_ref() else {
+                trace_processor_settlement(b"hosted-reply-route-missing", owner,
+                    &self.production);
+                return;
+            };
             owner.reply_attempted = true;
             trace_processor_owner(b"hosted-reply-entry", owner, &self.production,
                 [result as u64, owner.hosted_reply.cap(), job.nonce()]);
-            let sent = unsafe { reply_deferred_processor(ticket, job, 1,
+            let sent = unsafe { reply_deferred_processor(ticket, job, route, 1,
                 [result as u64, 0, 0, 0]) }.is_ok();
             trace_processor_owner(b"hosted-reply-return", owner, &self.production,
                 [result as u64, u64::from(sent), job.nonce()]);
@@ -723,7 +734,9 @@ impl NativeWorkerProbe {
         };
         self.processor_call.as_mut().expect("owner").route = Some(route);
         trace_processor_probe(b"route-acquire-ok", self, [0; 3]);
-        if unsafe { mark_deferred_processor_call_entry_intent(ticket, job) }.is_err() {
+        let route = self.processor_call.as_ref().and_then(|owner| owner.route.as_ref())
+            .expect("acquired processor route");
+        if unsafe { mark_deferred_processor_call_entry_intent(ticket, job, route) }.is_err() {
             trace_processor_probe(b"entry-intent-refused", self, [0; 3]);
             let _ = unsafe { Self::abort_processor_before_call(
                 &mut self.table, &mut self.root, &mut self.processor_call,
@@ -743,7 +756,9 @@ impl NativeWorkerProbe {
             return attempted;
         }
         trace_processor_probe(b"table-call-enter-ok", self, [0; 3]);
-        if unsafe { mark_deferred_processor_call_entered(ticket, job) }.is_err() {
+        let route = self.processor_call.as_ref().and_then(|owner| owner.route.as_ref())
+            .expect("retained processor route");
+        if unsafe { mark_deferred_processor_call_entered(ticket, job, route) }.is_err() {
             // The table has recorded Call entry. No private syscall may occur without
             // confirmed matching CALLS ownership; retain both instead of replaying.
             self.processor_call.as_mut().expect("owner").phase = ProcessorPhase::Entered;

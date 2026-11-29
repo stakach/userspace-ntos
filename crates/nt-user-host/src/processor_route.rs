@@ -31,6 +31,24 @@ pub struct ProcessorReadRoute {
 }
 
 impl ProcessorReadRoute {
+    pub fn job(&self) -> LiveJobId { self.job }
+
+    /// Check the original move-only loan against its retained physical owner and live job.
+    /// A copied binding, placement, or nonce cannot attest an active route.
+    pub fn matches_retained_owner<R: Copy + Eq>(
+        &self,
+        owner: &PlacementReadOwner,
+        caller: ThreadBinding<R>,
+        placement: PlacementIdentity,
+        job: LiveJobId,
+    ) -> bool {
+        self.placement == placement
+            && self.job == job
+            && job.origin().matches(caller.pi, caller.process, caller.tid,
+                caller.badge, caller.tcb, placement.sched_context)
+            && owner.owns_active_loan(&self.loan, placement, job.nonce())
+    }
+
     /// Root must call this after binding the exact live job and while holding the published
     /// runtime and its physical TCB/SC. `worker_placement` is the identity sent with the Call.
     ///

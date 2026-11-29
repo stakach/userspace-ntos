@@ -4,9 +4,12 @@ use crate::processor_deferred_query::{
 };
 use crate::processor_route::{ProcessorReadRoute, ProcessorRouteError};
 use crate::thread_binding::ThreadBinding;
+use crate::thread_publication::ThreadPublicationSlot;
+use crate::thread_slot::{ProcessorRuntimeIdentity, RuntimeIdentity, ThreadIngressError, ThreadRuntimeSlot};
 use crate::thread_physical_placement::{
-    PhysicalPlacementOwner, PlacementEffect, PlacementIdentity, PlacementReadOwner,
+    PhysicalPlacementOwner, PlacementEffect, PlacementError, PlacementIdentity, PlacementReadOwner,
 };
+use core::cell::Cell;
 use nt_component_suspension::executor_local::{
     PhysicalTcbClaim, PhysicalWorkerEndpointClaim, TcbIdentity,
 };
@@ -111,6 +114,101 @@ fn job() -> JobFixture {
 
 fn read_owner() -> PlacementReadOwner {
     PlacementReadOwner::try_new(PhysicalPlacementOwner::new(placement(), 2, 4).unwrap()).unwrap()
+}
+
+#[derive(Debug)]
+struct PublishedProcessorRuntime {
+    binding: ThreadBinding<u8>,
+    placement: PlacementIdentity,
+    publication: ThreadPublicationSlot,
+    owner: PlacementReadOwner,
+    other_busy: Cell<bool>,
+}
+
+impl RuntimeIdentity for PublishedProcessorRuntime {
+    type Role = u8;
+
+    fn binding(&self) -> ThreadBinding<u8> { self.binding }
+    fn publication(&self) -> &ThreadPublicationSlot { &self.publication }
+    fn control_busy(&self) -> bool { !self.owner.may_retire() }
+}
+
+impl ProcessorRuntimeIdentity for PublishedProcessorRuntime {
+    fn processor_placement(&self) -> PlacementIdentity { self.placement }
+    fn processor_loan_owner(&self) -> Option<&PlacementReadOwner> { Some(&self.owner) }
+    fn processor_loan_owner_mut(&mut self) -> Option<&mut PlacementReadOwner> {
+        Some(&mut self.owner)
+    }
+    fn other_processor_control_busy(&self) -> bool { self.other_busy.get() }
+}
+
+#[test]
+fn retained_processor_loan_revalidates_owner_without_readmitting_external_ingress() {
+    let mut fixture = job_with_identity(binding(), placement().sched_context, false);
+    let mut slot = ThreadRuntimeSlot::empty();
+    slot.insert(PublishedProcessorRuntime {
+        binding: binding(),
+        placement: placement(),
+        publication: ThreadPublicationSlot::empty(),
+        owner: read_owner(),
+        other_busy: Cell::new(false),
+    }).unwrap();
+    let mut foreign = binding();
+    foreign.process.generation = ProcessGeneration::Hosted(8);
+    let mut foreign_placement = placement();
+    foreign_placement.sched_context += 1;
+    let route = unsafe {
+        let runtime = slot.ordinary_mut().unwrap();
+        ProcessorReadRoute::acquire(
+            &mut runtime.owner, binding(), binding(), placement(), placement(), fixture.job,
+        )
+    }.unwrap();
+    assert_eq!(slot.admit_ingress(binding().badge, Some(binding().process)).unwrap_err(),
+        ThreadIngressError::Publishing);
+    slot.owner().unwrap().other_busy.set(true);
+    assert!(slot.retained_processor_owner(binding(), placement(), fixture.job, &route).is_none());
+    assert!(slot.retained_processor_loan_mut(binding(), placement(), fixture.job, &route).is_none());
+    slot.owner().unwrap().other_busy.set(false);
+    assert!(slot.retained_processor_owner(foreign, placement(), fixture.job, &route).is_none());
+    assert!(slot.retained_processor_owner(binding(), foreign_placement, fixture.job, &route).is_none());
+    assert!(slot.retained_processor_loan_mut(foreign, placement(), fixture.job, &route).is_none());
+    assert!(slot.retained_processor_loan_mut(binding(), foreign_placement, fixture.job, &route).is_none());
+    assert!(slot.retained_processor_owner(binding(), placement(), fixture.job, &route).is_some(),
+        "the exact retained owner must remain readable under its own processor loan");
+    let mut other = job_with_identity(binding(), placement().sched_context, false);
+    let mut foreign_owner = read_owner();
+    let foreign_route = unsafe { ProcessorReadRoute::acquire(
+        &mut foreign_owner, binding(), binding(), placement(), placement(), other.job,
+    ) }.unwrap();
+    assert!(slot.retained_processor_owner(binding(), placement(), other.job,
+        &foreign_route).is_none());
+    assert!(slot.retained_processor_owner(binding(), placement(), fixture.job,
+        &foreign_route).is_none());
+    assert!(slot.retained_processor_loan_mut(binding(), placement(), other.job,
+        &foreign_route).is_none());
+    let owner = slot.retained_processor_loan_mut(binding(), placement(), fixture.job, &route)
+        .expect("the exact retained owner must be available to cancel its own processor loan");
+    let (_other_token, foreign_no_effect) = unsafe {
+        other.table.abort_live_job_before_native(
+            other.run, other.job, &other.hosted_owner,
+            other.hosted_reply, &other.endpoint,
+        )
+    }.unwrap();
+    let (error, route, foreign_no_effect) = route
+        .cancel_before_native(owner, foreign_no_effect).unwrap_err();
+    assert_eq!(error, ProcessorRouteError::WrongJob);
+    assert!(!owner.may_retire());
+    let _foreign_no_effect = foreign_route.cancel_before_native(
+        &mut foreign_owner, foreign_no_effect).unwrap();
+    let (_token, no_effect) = unsafe {
+        fixture.table.abort_live_job_before_native(
+            fixture.run, fixture.job, &fixture.hosted_owner,
+            fixture.hosted_reply, &fixture.endpoint,
+        )
+    }.unwrap();
+    let _no_effect = route.cancel_before_native(owner, no_effect).unwrap();
+    assert!(owner.may_retire());
+    assert!(slot.admit_ingress(binding().badge, Some(binding().process)).is_ok());
 }
 
 #[test]
@@ -382,6 +480,9 @@ fn absent_post_replyrecv_proof_or_uncertain_call_retains_the_original_loan() {
     );
     route.retain_unresolved(&mut owner).unwrap();
     assert!(!owner.may_retire());
+    assert!(matches!(unsafe { ProcessorReadRoute::acquire(
+        &mut owner, binding(), binding(), placement(), placement(), fixture.job,
+    ) }, Err(ProcessorRouteError::Placement(PlacementError::Busy))));
 }
 
 #[test]

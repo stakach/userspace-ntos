@@ -432,6 +432,15 @@ impl PlacementReadOwner {
         Ok(())
     }
 
+    pub(crate) fn owns_active_loan(
+        &self,
+        loan: &PlacementReadLoan,
+        identity: PlacementIdentity,
+        nonce: u64,
+    ) -> bool {
+        self.check_loan(loan, identity, nonce).is_ok()
+    }
+
     fn release_active_loan(
         &mut self,
         loan: PlacementReadLoan,

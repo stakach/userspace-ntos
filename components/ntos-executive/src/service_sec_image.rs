@@ -6183,6 +6183,30 @@ pub(crate) unsafe fn hosted_ingress_binding(
     (&*handler).admit_hosted_thread_ingress(badge).ok().map(|runtime| runtime.binding())
 }
 
+/// Revalidate only the already retained processor job. Ordinary new ingress remains fenced
+/// while its physical placement loan is active.
+pub(crate) unsafe fn hosted_processor_binding(
+    caller: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+    placement: nt_user_host::thread_physical_placement::PlacementIdentity,
+    job: nt_component_suspension::LiveJobId,
+    route: &nt_user_host::processor_route::ProcessorReadRoute,
+) -> Option<nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>> {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null() { return None; }
+    let handler = &*handler;
+    let current = handler.capture_thread_process_identity(caller.pi, caller.tid);
+    let attached_generation = hosted_process_runtime_for_pi(caller.pi)
+        .map(|runtime| runtime.generation);
+    if current != Some(caller.process)
+        || !current.is_some_and(|process| {
+            nt_user_host::process_identity::hosted_runtime_attachment_matches(
+                process, attached_generation)
+        })
+    { return None; }
+    handler.thread_runtime.retained_processor_owner(caller, placement, job, route)
+        .map(|runtime| runtime.binding())
+}
+
 /// Called only after a provider operation returned; no handler borrow crosses its execution.
 pub(crate) unsafe fn service_observe_desktop_gui_for(
     caller: nt_user_host::provider_logical_caller::ProviderLogicalCaller,

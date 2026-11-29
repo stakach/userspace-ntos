@@ -17,6 +17,15 @@ pub trait RuntimeIdentity {
     }
 }
 
+/// Physical identity retained by a published runtime while a processor job owns its read loan.
+pub trait ProcessorRuntimeIdentity: RuntimeIdentity {
+    fn processor_placement(&self) -> crate::thread_physical_placement::PlacementIdentity;
+    fn processor_loan_owner(&self) -> Option<&crate::thread_physical_placement::PlacementReadOwner>;
+    fn processor_loan_owner_mut(&mut self) -> Option<&mut crate::thread_physical_placement::PlacementReadOwner>;
+    /// Other control operations remain excluded while this exact processor loan is active.
+    fn other_processor_control_busy(&self) -> bool;
+}
+
 /// Adapter for moving a constructor's complete partial inventory into its original reservation.
 /// Partial payloads must retain all allocated slots, object caps and memory/alias owners, including
 /// failed allocations. Journal reconciliation is a separate, later, fallible operation.
@@ -476,6 +485,44 @@ impl<R: RuntimeIdentity> ThreadRuntimeSlot<R> {
                 None
             }
         }
+    }
+}
+
+impl<R: ProcessorRuntimeIdentity> ThreadRuntimeSlot<R> {
+    /// Revalidate a published owner through its exact active move-only route.
+    pub fn retained_processor_owner(
+        &self,
+        expected: ThreadBinding<R::Role>,
+        placement: crate::thread_physical_placement::PlacementIdentity,
+        job: nt_component_suspension::LiveJobId,
+        route: &crate::processor_route::ProcessorReadRoute,
+    ) -> Option<&R> {
+        let State::Published(runtime) = &self.state else { return None; };
+        if runtime.publication().is_busy() || runtime.other_processor_control_busy()
+            || runtime.binding().tcb <= 1 || runtime.binding() != expected
+            || runtime.processor_placement() != placement
+            || !route.matches_retained_owner(runtime.processor_loan_owner()?, expected,
+                placement, job)
+        { return None; }
+        Some(runtime)
+    }
+
+    /// Mutably access only the placement owner named by this move-only route and live job.
+    pub fn retained_processor_loan_mut(
+        &mut self,
+        expected: ThreadBinding<R::Role>,
+        placement: crate::thread_physical_placement::PlacementIdentity,
+        job: nt_component_suspension::LiveJobId,
+        route: &crate::processor_route::ProcessorReadRoute,
+    ) -> Option<&mut crate::thread_physical_placement::PlacementReadOwner> {
+        let State::Published(runtime) = &mut self.state else { return None; };
+        if runtime.publication().is_busy() || runtime.other_processor_control_busy()
+            || runtime.binding().tcb <= 1 || runtime.binding() != expected
+            || runtime.processor_placement() != placement
+            || !route.matches_retained_owner(runtime.processor_loan_owner()?, expected,
+                placement, job)
+        { return None; }
+        runtime.processor_loan_owner_mut()
     }
 }
 

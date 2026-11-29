@@ -924,6 +924,37 @@ impl HostedThreadRuntimeTable {
             .ok_or(ProcessorRouteError::WrongIdentity)
     }
 
+    #[cfg(feature = "executor-processor-number-route")]
+    fn processor_placement_loan_mut(
+        &mut self,
+        caller: HostedThreadRuntime,
+        route: &nt_user_host::processor_route::ProcessorReadRoute,
+    ) -> Result<&mut nt_user_host::thread_physical_placement::PlacementReadOwner,
+        nt_user_host::processor_route::ProcessorRouteError> {
+        use nt_user_host::processor_route::ProcessorRouteError;
+        let placement = nt_user_host::thread_physical_placement::PlacementIdentity {
+            process: caller.process,
+            tid: caller.tid,
+            tcb: caller.tcb,
+            sched_context: caller.mechanism.sched_context,
+        };
+        self.entries.iter_mut()
+            .find_map(|slot| slot.retained_processor_loan_mut(
+                caller.binding(), placement, route.job(), route))
+            .ok_or(ProcessorRouteError::WrongIdentity)
+    }
+
+    pub(crate) fn retained_processor_owner(
+        &self,
+        caller: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+        placement: nt_user_host::thread_physical_placement::PlacementIdentity,
+        job: nt_component_suspension::LiveJobId,
+        route: &nt_user_host::processor_route::ProcessorReadRoute,
+    ) -> Option<HostedThreadRuntime> {
+        self.entries.iter().find_map(|slot| slot.retained_processor_owner(
+            caller, placement, job, route).map(|owner| owner.runtime))
+    }
+
     /// Root's revalidated native ingress lends the exact hosted placement to one table job.
     #[cfg(feature = "executor-processor-number-route")]
     pub(crate) unsafe fn acquire_processor_route(
@@ -955,7 +986,7 @@ impl HostedThreadRuntimeTable {
     ) -> Result<(), (nt_user_host::processor_route::ProcessorRouteError,
         nt_user_host::processor_route::ProcessorReadRoute,
         nt_component_suspension::LiveJobSettlement)> {
-        let owner = match self.processor_placement_mut(caller) {
+        let owner = match self.processor_placement_loan_mut(caller, &route) {
             Ok(owner) => owner,
             Err(error) => return Err((error, route, settlement)),
         };
@@ -972,7 +1003,7 @@ impl HostedThreadRuntimeTable {
         (nt_user_host::processor_route::ProcessorRouteError,
         nt_user_host::processor_route::ProcessorReadRoute,
         nt_component_suspension::LiveJobNoEffect)> {
-        let owner = match self.processor_placement_mut(caller) {
+        let owner = match self.processor_placement_loan_mut(caller, &route) {
             Ok(owner) => owner,
             Err(error) => return Err((error, route, no_effect)),
         };
@@ -1358,6 +1389,16 @@ impl HostedThreadRuntimes {
         unsafe { (&mut *self.table).acquire_processor_route(caller, job) }
     }
 
+    pub(crate) fn retained_processor_owner(
+        &self,
+        caller: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+        placement: nt_user_host::thread_physical_placement::PlacementIdentity,
+        job: nt_component_suspension::LiveJobId,
+        route: &nt_user_host::processor_route::ProcessorReadRoute,
+    ) -> Option<HostedThreadRuntime> {
+        unsafe { (&*self.table).retained_processor_owner(caller, placement, job, route) }
+    }
+
     #[cfg(feature = "executor-processor-number-route")]
     pub(crate) fn settle_processor_route(
         &mut self,
@@ -1711,6 +1752,33 @@ impl RuntimeIdentity for HostedThreadRuntimeOwner {
         self.suspension.is_pending()
             || self.priority_transition_pending.get()
             || self.physical_placement.as_ref().is_some_and(|owner| !owner.may_retire())
+            || self.initial_creation.try_borrow().map_or(true, |owner| owner.is_some())
+    }
+}
+
+impl nt_user_host::thread_slot::ProcessorRuntimeIdentity for HostedThreadRuntimeOwner {
+    fn processor_placement(&self) ->
+        nt_user_host::thread_physical_placement::PlacementIdentity {
+        nt_user_host::thread_physical_placement::PlacementIdentity {
+            process: self.runtime.process,
+            tid: self.runtime.tid,
+            tcb: self.runtime.tcb,
+            sched_context: self.runtime.mechanism.sched_context,
+        }
+    }
+
+    fn processor_loan_owner(&self) ->
+        Option<&nt_user_host::thread_physical_placement::PlacementReadOwner> {
+        self.physical_placement.as_ref()
+    }
+
+    fn processor_loan_owner_mut(&mut self) ->
+        Option<&mut nt_user_host::thread_physical_placement::PlacementReadOwner> {
+        self.physical_placement.as_mut()
+    }
+
+    fn other_processor_control_busy(&self) -> bool {
+        self.suspension.is_pending() || self.priority_transition_pending.get()
             || self.initial_creation.try_borrow().map_or(true, |owner| owner.is_some())
     }
 }
