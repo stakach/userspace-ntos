@@ -17971,6 +17971,38 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     // are reported with this dispatch, not with a dispatch nested inside one of them.
     let callback_flushes = current_lane_callback_flushes().enter_dispatch();
     let paint_window_valid = paint_stage_valid && resolve_window_handle(a0) != 0;
+    let handler_owner = registered_provider_wait_domain().and_then(|provider| {
+        if !header.matches_dispatch_identity(
+            header.dispatch_id, header.client_pi, thread_id, header.client_badge,
+        ) || u64::from(header.client_pi) != client_pi
+            || !hosted_owner.is_none_or(|owner| {
+                let nt_provider_wait::SuspensionCaller::Hosted(caller) = owner.caller else {
+                    return false;
+                };
+                owner.dispatch_id == header.dispatch_id
+                    && owner.provider_domain == provider.domain
+                    && owner.provider_generation == provider.generation
+                    && caller.client_pi == header.client_pi
+                    && caller.client_generation == generation
+                    && caller.client_tid == thread_id
+                    && caller.client_badge == header.client_badge
+            })
+        {
+            return None;
+        }
+        Some(nt_user_callback::ProviderPageIdentity {
+            dispatch_id: header.dispatch_id,
+            ssn,
+            client_pi: header.client_pi,
+            process_id,
+            process_generation: generation,
+            thread_id,
+            client_badge: header.client_badge,
+            provider_domain: provider.domain,
+            provider_generation: provider.generation,
+        })
+    });
+    let mut handler_return = None;
     let result = if ssn == SSN_WIN32_JOB_USER_HANDLE {
         dispatch_win32_job_user_handle(
             a0,
@@ -17987,9 +18019,15 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     } else if let Some(denied_result) = enforce_win32_job_ui_policy(ssn, a0, a1) {
         denied_result
     } else if matches!(ssn, 0x1036 | 0x10AD) {
-        dispatch_ssn_with_job_atom_namespace(process_index, ssn, a0, a1, a2, a3)
+        let outcome = dispatch_ssn_with_job_atom_namespace(
+            process_index, ssn, a0, a1, a2, a3, handler_owner,
+        );
+        handler_return = outcome.handler_return;
+        outcome.result
     } else {
-        dispatch_ssn(ssn, a0, a1, a2, a3)
+        let outcome = dispatch_ssn(ssn, a0, a1, a2, a3, handler_owner);
+        handler_return = outcome.handler_return;
+        outcome.result
     };
     if let Some(seeded) = last_error_view {
         let after = read_volatile(
@@ -18038,7 +18076,6 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             t, header.dispatch_id, client_pi, process_id, generation, thread_id,
         );
     }
-    trace_bitblt_receipt(b"after-copyout", header.dispatch_id, ssn, result);
     if output_stage_valid {
         let staged_message = read_volatile((a0 + 8) as *const u32);
         let output_length =
@@ -18064,15 +18101,23 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             output_length,
         );
     }
+    // A nested root call can restore an older page after the foreign handler returned. Carry
+    // that handler's one-shot proof on this stack until the original page is current again.
+    if let (Some(mut returned), Some(owner)) = (handler_return, handler_owner) {
+        if let Some(current) = terminal_provider_page_identity(owner, request) {
+            if let Some(receipt) = returned.take_for_terminal_page(current) {
+                publish_win32k_handler_return(receipt);
+            }
+        }
+    }
     // Publish only after the original SSN returns. A nested dispatch may use the same shared
-    // slot while this stack is suspended; this final write restores the exact parent's receipt.
+    // slot while this stack is suspended; this final write restores the exact parent's batch.
     write_volatile(
         (WIN32K_SHARED_VADDR + SH_REQ_BATCH_RECORDS) as *mut u64,
         nt_user_callback::GdiBatchFlushReceipt { records: flushed_records, failed_flushes: 0 }
             .merged(callback_flushes.receipt())
             .pack(),
     );
-    trace_bitblt_receipt(b"terminal", header.dispatch_id, ssn, result);
     (result as u32 as i32, result)
 }
 
@@ -18520,6 +18565,7 @@ unsafe fn dispatch_broadcast_system_message(
                 message,
                 wparam,
                 lparam,
+                None,
             );
         } else {
             let _ = dispatch_message_call_direct(
@@ -18607,7 +18653,7 @@ unsafe fn dispatch_job_scoped_broadcast(
             }
         };
         for target in targets {
-            let _ = dispatch_ssn(SSN_NT_USER_POST_MESSAGE, target.hwnd, a1, a2, a3);
+            let _ = dispatch_ssn(SSN_NT_USER_POST_MESSAGE, target.hwnd, a1, a2, a3, None);
         }
         return Some(1);
     }
@@ -18753,7 +18799,8 @@ unsafe fn dispatch_ssn_with_job_atom_namespace(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> u64 {
+    owner: Option<nt_user_callback::ProviderPageIdentity>,
+) -> Win32kSsnOutcome {
     let process = process_ctx_w32process(process_index);
     let cell = (WIN32K_CODE_VA + G_ATOM_TABLE_RVA) as *mut u64;
     let previous = read_volatile(cell);
@@ -18768,21 +18815,25 @@ unsafe fn dispatch_ssn_with_job_atom_namespace(
         session = WIN32K_SESSION_ATOM_TABLE.load(Ordering::Acquire);
     }
     if session == 0 {
-        return nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES as u64;
+        return Win32kSsnOutcome::without_handler(
+            nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES as u64,
+        );
     }
 
     let policy = win32_job_ui_policy();
     let restrictions = policy.restrictions_for_process(process);
     let selected = if restrictions & nt_win32k_job::JOB_OBJECT_UILIMIT_GLOBALATOMS != 0 {
         let Some(table) = policy.private_atom_table_for_process(process) else {
-            return nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES as u64;
+            return Win32kSsnOutcome::without_handler(
+                nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES as u64,
+            );
         };
         table
     } else {
         session
     };
     write_volatile(cell, selected);
-    let result = dispatch_ssn(ssn, a0, a1, a2, a3);
+    let result = dispatch_ssn(ssn, a0, a1, a2, a3, owner);
     write_volatile(cell, previous);
     result
 }
@@ -18879,49 +18930,81 @@ unsafe fn observe_gdi_handle_return(ssn: u64, handle: u64) {
     print_str(b" BAD\n");
 }
 
-/// Commit operation provenance after the foreign handler has genuinely returned.
-unsafe fn record_win32k_handler_return(dispatch_id: u64, ssn: u64, ret: u64) {
-    let words = nt_user_callback::DispatchReturnReceipt::handler_returned(dispatch_id, ssn, ret).words();
+/// One SSDT attempt. Only the foreign-call return path can carry handler provenance.
+struct Win32kSsnOutcome {
+    result: u64,
+    handler_return: Option<nt_user_callback::RetainedHandlerReturn>,
+}
+
+impl Win32kSsnOutcome {
+    const fn without_handler(result: u64) -> Self {
+        Self { result, handler_return: None }
+    }
+
+    fn from_foreign_handler(
+        result: u64,
+        owner: Option<nt_user_callback::ProviderPageIdentity>,
+    ) -> Self {
+        let handler_return = owner.and_then(|owner| {
+            let receipt = nt_user_callback::DispatchReturnReceipt::handler_returned(
+                owner.dispatch_id, owner.ssn, result,
+            );
+            nt_user_callback::RetainedHandlerReturn::from_handler_return(
+                owner, receipt, result,
+            ).ok()
+        });
+        Self { result, handler_return }
+    }
+}
+
+/// Compare the restored physical page with the stack-local caller before writing a receipt.
+unsafe fn terminal_provider_page_identity(
+    owner: nt_user_callback::ProviderPageIdentity,
+    request: u64,
+) -> Option<nt_user_callback::ProviderPageIdentity> {
+    let sh = WIN32K_SHARED_VADDR;
+    let frame = (sh + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
+    let header = read_volatile(core::ptr::addr_of!((*frame).header));
+    if !header.matches_dispatch_identity(
+        owner.dispatch_id, owner.client_pi, owner.thread_id, owner.client_badge,
+    ) || read_volatile((sh + SH_REQ_KIND) as *const u64) != request
+        || request & !(WIN32K_REQUEST_USER_ORIGIN | WIN32K_REQUEST_HOSTED_PS_OWNER)
+            != WIN32K_REQUEST_SSDT
+    {
+        return None;
+    }
+    let provider = registered_provider_wait_domain()?;
+    Some(nt_user_callback::ProviderPageIdentity {
+        dispatch_id: header.dispatch_id,
+        ssn: read_volatile((sh + SH_REQ_SSN) as *const u64),
+        client_pi: read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64).try_into().ok()?,
+        process_id: read_volatile((sh + SH_REQ_PROCESS_ID) as *const u64),
+        process_generation: read_volatile((sh + SH_REQ_GENERATION) as *const u64),
+        thread_id: read_volatile((sh + SH_REQ_THREAD_ID) as *const u64),
+        client_badge: header.client_badge,
+        provider_domain: provider.domain,
+        provider_generation: provider.generation,
+    })
+}
+
+/// Commit an authenticated handler return only after nested copyout has restored its page.
+unsafe fn publish_win32k_handler_return(receipt: nt_user_callback::DispatchReturnReceipt) {
+    let words = receipt.words();
     let address = WIN32K_SHARED_VADDR + SH_DISPATCH_RETURN;
     write_volatile((address + 16) as *mut u64, 0);
     write_volatile(address as *mut u64, words[0]);
     write_volatile((address + 8) as *mut u64, words[1]);
     write_volatile((address + 24) as *mut u64, words[3]);
     write_volatile((address + 16) as *mut u64, words[2]);
-    trace_bitblt_receipt(b"handler", dispatch_id, ssn, ret);
-}
-
-/// #577: distinguish an absent handler publication from a later nested overwrite.
-unsafe fn trace_bitblt_receipt(phase: &[u8], dispatch_id: u64, ssn: u64, result: u64) {
-    if ssn != 0x1008 {
-        return;
-    }
-    static TRACES: AtomicU64 = AtomicU64::new(0);
-    if TRACES.fetch_add(1, Ordering::Relaxed) >= 256 {
-        return;
-    }
-    let address = WIN32K_SHARED_VADDR + SH_DISPATCH_RETURN;
-    let frame = (WIN32K_SHARED_VADDR + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
-    let current = read_volatile(core::ptr::addr_of!((*frame).header.dispatch_id));
-    let words = [
-        read_volatile(address as *const u64),
-        read_volatile((address + 8) as *const u64),
-        read_volatile((address + 16) as *const u64),
-        read_volatile((address + 24) as *const u64),
-    ];
-    use core::fmt::Write;
-    let mut record = nt_printf::record::RecordBuffer::<256>::new();
-    let _ = writeln!(record,
-        "[bitblt-receipt] phase={} dispatch={} current={} result=0x{:x} words={:?}",
-        core::str::from_utf8(phase).unwrap_or("?"), dispatch_id, current, result, words,
-    );
-    sel4_rt::print_record(record.bytes());
 }
 
 /// Resolve a win32k SSN (>= [`WIN32K_SERVICE_BASE`]) through the registered NtUser/NtGdi SSDT and
 /// invoke its handler with the correct win64 register/stack args. Returns the pointer-width handler
 /// result (or `STATUS_INVALID_SYSTEM_SERVICE` in the low 32 bits if the SSN is invalid).
-unsafe fn dispatch_ssn(ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+unsafe fn dispatch_ssn(
+    ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+    owner: Option<nt_user_callback::ProviderPageIdentity>,
+) -> Win32kSsnOutcome {
     let frame = (WIN32K_SHARED_VADDR + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
     let dispatch_id = read_volatile(core::ptr::addr_of!((*frame).header.dispatch_id));
     const STATUS_INVALID_SYSTEM_SERVICE: u64 = 0xC000_001Cu32 as u64;
@@ -18929,31 +19012,31 @@ unsafe fn dispatch_ssn(ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let base = read_volatile((WIN32K_SHARED_VADDR + SH_SSDT_BASE) as *const u64);
     let count = read_volatile((WIN32K_SHARED_VADDR + SH_SSDT_COUNT) as *const u32) as u64;
     if base == 0 || ssn < WIN32K_SERVICE_BASE {
-        return STATUS_INVALID_SYSTEM_SERVICE;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
     }
     let idx = ssn - WIN32K_SERVICE_BASE;
     if count != 0 && idx >= count {
-        return STATUS_INVALID_SYSTEM_SERVICE;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
     }
     let handler = read_volatile((base + idx * 8) as *const u64);
     if handler == 0 {
-        return STATUS_INVALID_SYSTEM_SERVICE;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
     }
     // Reconstruct a genuine N-arg win64 call using the arity win32k registered through
     // KeAddSystemServiceTable's SSPT/KiArgumentTable. Real client syscalls read stack args from the
     // attached caller stack; executive-originated calls must stage enough explicit args up front.
     let Some(nargs) = registered_win32k_provider_argc(ssn) else {
-        return STATUS_INVALID_SYSTEM_SERVICE;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
     };
     if nargs > WIN32K_MAX_SERVICE_ARGS {
-        return STATUS_INVALID_SYSTEM_SERVICE;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
     }
     let sh = WIN32K_SHARED_VADDR;
     let caller_sp = read_volatile((sh + SH_REQ_CALLER_SP) as *const u64);
     let staged_nargs = read_volatile((sh + SH_REQ_NARGS) as *const u64);
     let request_client_pi = read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64);
     if staged_nargs > WIN32K_MAX_SERVICE_ARGS {
-        return STATUS_INVALID_PARAMETER;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_PARAMETER);
     }
     if nargs > 4 {
         if caller_sp != 0 {
@@ -18962,10 +19045,10 @@ unsafe fn dispatch_ssn(ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             if let Err(status) =
                 nt_syscall_abi::user_stack_args::validate_user_stack_argument_tail(caller_sp, nargs)
             {
-                return status as u32 as u64;
+                return Win32kSsnOutcome::without_handler(status as u32 as u64);
             }
         } else if staged_nargs < nargs {
-            return STATUS_INVALID_PARAMETER;
+            return Win32kSsnOutcome::without_handler(STATUS_INVALID_PARAMETER);
         }
     }
     let s = |i: u64| {
@@ -19009,11 +19092,11 @@ unsafe fn dispatch_ssn(ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         WIN32K_EXPLORER_SETWNDPROC_CLIENT_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     if nargs > 16 {
-        return STATUS_INVALID_SYSTEM_SERVICE;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
     }
     let boundary = read_volatile(WIN32K_SEH_FOREIGN_CALL16_VA as *const u64);
     if boundary == 0 {
-        return STATUS_INVALID_SYSTEM_SERVICE;
+        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
     }
     let mut args = [0u64; 16];
     args[..4].copy_from_slice(&[a0, a1, a2, a3]);
@@ -19099,10 +19182,13 @@ unsafe fn dispatch_ssn(ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             print_str(b"\n");
         }
     }
-    record_win32k_handler_return(dispatch_id, ssn, ret);
     observe_gdi_handle_return(ssn, ret);
 
-    ret
+    // The shared page may belong to a nested dispatch until this handler's enclosing
+    // win32k_dispatch has finished its own root copyout. Keep the real return on this stack.
+    Win32kSsnOutcome::from_foreign_handler(
+        ret, owner.filter(|owner| owner.dispatch_id == dispatch_id && owner.ssn == ssn),
+    )
 }
 
 /// Select the executive's explicitly retained initialization caller without creating GUI state.

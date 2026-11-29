@@ -10,6 +10,8 @@ pub use arg_slot_pool::{ArgSlotError, ArgSlotLease, ArgSlotPool};
 pub use gdi_batch_flush::{CallbackFlushLedger, DispatchFlushScope, GdiBatchFlushReceipt};
 mod private_arg_stage;
 mod shared_page_lease;
+mod retained_handler_return;
+pub use retained_handler_return::{ProviderPageIdentity, RetainedHandlerReturn};
 pub use private_arg_stage::{ArgStageError, DirtyArgSpan, PrivateArgStage};
 pub use shared_page_lease::{
     completed_pump_page_settlement, select_authoritative_resume_snapshot,

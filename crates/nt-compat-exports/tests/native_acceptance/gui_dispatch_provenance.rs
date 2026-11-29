@@ -56,25 +56,25 @@ fn gui_dispatch_provenance_originates_after_the_actual_ssdt_handler_return() {
         .iter()
         .position(|name| name == "call")
         .expect("existing actual SSDT invocation");
-    let receipt = names
+    let retained = names
         .iter()
-        .position(|name| name == "record_win32k_handler_return")
-        .expect("transport completion alone currently credits context refusal as GUI success");
+        .position(|name| name == "from_foreign_handler")
+        .expect("only the actual foreign return may mint a handler proof");
     assert!(
-        invoke < receipt,
+        invoke < retained,
         "handler receipt is not dispatch or context-admission intent"
     );
     struct ReceiptArguments(bool);
     impl<'ast> Visit<'ast> for ReceiptArguments {
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
             if matches!(&*call.func, syn::Expr::Path(path)
-                if path.path.segments.last().unwrap().ident == "record_win32k_handler_return")
+                if path.path.segments.last().unwrap().ident == "from_foreign_handler")
             {
                 let mut names = Names::default();
                 for argument in &call.args {
                     names.visit_expr(argument);
                 }
-                for required in ["dispatch_id", "ssn", "ret"] {
+                for required in ["dispatch_id", "ssn", "ret", "owner"] {
                     assert!(
                         names.0.iter().any(|name| name == required),
                         "actual handler receipt must retain original {required}"
@@ -88,6 +88,17 @@ fn gui_dispatch_provenance_originates_after_the_actual_ssdt_handler_return() {
     let mut receipt = ReceiptArguments(false);
     receipt.visit_item_fn(&dispatch);
     assert!(receipt.0);
+
+    let terminal = function(&source("win32k_subsystem.rs"), "win32k_dispatch");
+    let names = calls(&terminal);
+    let copyout = names.iter().position(|name| name == "publish_gui_client_info_for_dispatch")
+        .expect("nested GUI copyout runs before terminal publication");
+    let take = names.iter().position(|name| name == "take_for_terminal_page")
+        .expect("the retained handler return checks the restored parent page");
+    let publish = names.iter().position(|name| name == "publish_win32k_handler_return")
+        .expect("only the checked return is published");
+    assert!(copyout < take && take < publish,
+        "the exact handler proof is committed after nested copyout restores its page");
 }
 
 #[test]
