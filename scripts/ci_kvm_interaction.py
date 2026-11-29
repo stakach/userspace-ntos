@@ -43,6 +43,12 @@ MAX_CURSOR_CORRECTIONS = 7
 MAX_CURSOR_SETTLE_SECONDS = 30
 MAX_CURSOR_SAMPLES = 48
 MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before remeasuring
+# A previously measured arrow may turn into the guest's animated busy ring at
+# the target. Extend only passive observation; no movement or button is allowed
+# until two fresh arrow receipts recover at the exact target.
+BUSY_CURSOR_SETTLE_SECONDS = 90
+BUSY_CURSOR_MAX_SAMPLES = 128
+BUSY_CURSOR_TARGET_RADIUS = 32
 # A pinned corner and two stable arrow receipts can measure a consistently low
 # guest gain. Only that mode sends larger staged movement, still remeasuring
 # after every stage and bounding the predicted guest movement to 128 pixels.
@@ -308,6 +314,18 @@ def measured_low_gain(neutral, target, position, footprint, achromatic_pixels):
     return gain
 
 
+def busy_cursor_near_target(proof, target):
+    """Recognize the bounded blue ring seen after a verified arrow correction."""
+    if (proof.position is None or proof.footprint is None
+            or proof.achromatic_pixels != 0):
+        return False
+    width, height = proof.footprint
+    return (13 <= width <= 22 and 13 <= height <= 22
+            and max(abs(axis - requested)
+                    for axis, requested in zip(proof.position, target))
+            <= BUSY_CURSOR_TARGET_RADIUS)
+
+
 def held_click_batches():
     return [(_button(True), CLICK_HOLD), (_button(False), BUTTON_PAUSE)]
 
@@ -504,7 +522,10 @@ class InteractionRunner:
         calibration = None
         reference_footprint = None
         low_gain = None
-        for attempt in range(1, MAX_CURSOR_SAMPLES + 1):
+        busy_wait = False
+        for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
+            if attempt > MAX_CURSOR_SAMPLES and not busy_wait:
+                raise RuntimeError("guest cursor did not settle within bounded samples")
             if self.clock() > settle_deadline:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             name = f"{prefix}-aim-{attempt}.ppm"
@@ -522,6 +543,12 @@ class InteractionRunner:
                               for old, new in zip(candidate[0], proof.position)))
             shape_changed = (reference_footprint is not None
                              and proof.footprint != reference_footprint)
+            if (not busy_wait and reference_footprint == CORRIDOR_ARROW_FOOTPRINT
+                    and not pointing and busy_cursor_near_target(proof, target)):
+                busy_wait = True
+                settle_deadline = aim_started_at + BUSY_CURSOR_SETTLE_SECONDS
+                candidate = None
+                calibration = None
             receipt = {"event": "cursor-aim", "step": self.index + 1,
                        "attempt": attempt, "target": list(target),
                        "position": list(proof.position) if proof.position else None,
@@ -533,10 +560,14 @@ class InteractionRunner:
                 receipt["non_pointing_shape"] = True
             if shape_changed:
                 receipt["shape_changed"] = True
+            if busy_wait and not pointing:
+                receipt["busy_wait"] = True
             if stable and shape_changed:
                 receipt["shape_adopted"] = True
             self.cursor_receipts.append(receipt)
             self._record(receipt)
+            if busy_wait and pointing and proof.footprint != reference_footprint:
+                raise RuntimeError("busy cursor recovered with a different pointing shape")
             if not pointing or not stable:
                 # A QMP movement ACK is not proof that the guest consumed every
                 # PS/2 packet. Wait for two same-shape, still pointing frames;
@@ -592,6 +623,8 @@ class InteractionRunner:
             if cursor_is_at_target(proof.position, target):
                 self.perform(held_click_batches())
                 return
+            if busy_wait:
+                raise RuntimeError("busy cursor recovered away from target")
             correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None
                                 else MAX_CURSOR_CORRECTIONS)
             if corrections == correction_limit:

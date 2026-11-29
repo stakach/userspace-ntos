@@ -1155,6 +1155,134 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertTrue(all(0.21 * max(map(abs, correction)) <= 128
                             for correction in corrections))
 
+    def test_recorded_arrow_busy_arrow_waits_passively_for_fresh_target_proof(self):
+        # KVM 46221018071: four corrected pairs of stable arrow receipts ended
+        # at (937,91). The next move reached the target but showed an animated
+        # busy ring for the remaining 25 seconds of the old 30-second bound.
+        # Model a longer active interval and require two fresh pointing frames
+        # before a click; neither the spinner nor elapsed time authorizes input.
+        target = (925, 100)
+        arrows = [(973, 65), (961, 74), (949, 83), (937, 91)]
+        samples = [(position, (11, 21), 112) for position in arrows for _ in range(2)]
+        samples += [((914, 92), ((15, 21), (21, 15), (18, 21))[i % 3], 0)
+                    for i in range(60)]
+        samples += [(target, (11, 21), 112)] * 2
+        sample_number = 0
+        movement_while_busy = []
+        button_samples = []
+
+        def perform(batches):
+            if 9 <= sample_number <= 68 and rel_sum(batches) != (0, 0):
+                movement_while_busy.append(rel_sum(batches))
+            if any(event["type"] == "btn" for events, _pause in batches
+                   for event in events):
+                button_samples.append(sample_number)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def capture(name):
+            self.captured.append(name)
+            if "-aim-" in name:
+                self.clock.now += 0.2
+
+        def probe(_before, after, _target):
+            nonlocal sample_number
+            position, footprint, ink = samples[sample_number]
+            sample_number += 1
+            return CursorProof(position, after, "recorded-frame-sha", footprint, ink)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, capture, self.log, self.clock,
+                                   cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.finished)
+        self.assertEqual(sample_number, len(samples))
+        self.assertEqual(movement_while_busy, [])
+        self.assertEqual(button_samples, [len(samples)])
+        self.assertGreater(self.clock.now, 30)
+        self.assertLess(self.clock.now, 90)
+
+    def test_busy_cursor_never_resolves_before_its_bound_without_click(self):
+        target = (925, 100)
+        samples = 0
+        calls = []
+
+        def perform(batches):
+            calls.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def capture(name):
+            self.captured.append(name)
+            if "-aim-" in name:
+                self.clock.now += 0.2
+
+        def probe(_before, after, _target):
+            nonlocal samples
+            samples += 1
+            if samples <= 2:
+                return CursorProof((937, 91), after, "arrow-sha", (11, 21), 112)
+            return CursorProof((914, 92), after, "busy-sha", (20, 19), 0)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, capture, self.log, self.clock,
+                                   cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("bounded time", self.log.read_text())
+        self.assertGreater(samples, 48)
+        self.assertGreaterEqual(self.clock.now, 90)
+        self.assertFalse(any(event["type"] == "btn" for batch in calls
+                             for events, _pause in batch for event in events))
+        corrections = [rel_sum(batch) for batch in calls[2:]
+                       if rel_sum(batch) != (0, 0)]
+        self.assertEqual(len(corrections), 1,
+                         "busy artwork must not cause another physical correction")
+
+    def test_busy_cursor_recovery_off_target_refuses_another_move(self):
+        target = (925, 100)
+        samples = 0
+        calls = []
+
+        def perform(batches):
+            calls.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def probe(_before, after, _target):
+            nonlocal samples
+            samples += 1
+            if samples <= 2:
+                return CursorProof((937, 91), after, "arrow-sha", (11, 21), 112)
+            if samples <= 7:
+                return CursorProof((914, 92), after, "busy-sha", (20, 19), 0)
+            return CursorProof((930, 105), after, "arrow-sha", (11, 21), 112)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, self.captured.append,
+                                   self.log, self.clock, cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("recovered away from target", self.log.read_text())
+        self.assertFalse(any(event["type"] == "btn" for batch in calls
+                             for events, _pause in batch for event in events))
+        corrections = [rel_sum(batch) for batch in calls[2:]
+                       if rel_sum(batch) != (0, 0)]
+        self.assertEqual(len(corrections), 1)
+
     def test_low_gain_correction_refuses_no_progress_without_button(self):
         target = (925, 100)
         calls = []
