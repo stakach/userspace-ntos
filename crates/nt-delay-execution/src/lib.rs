@@ -149,7 +149,7 @@ impl Queue {
     pub const fn new() -> Self {
         Self {
             slots: Vec::new(),
-            next_sequence: 0,
+            next_sequence: 1,
             allocation_failures: 0,
             store_failures: 0,
         }
@@ -168,32 +168,34 @@ impl Queue {
         true
     }
 
-    pub fn insert(&mut self, mut waiter: Waiter) -> Result<(), InsertError> {
+    /// Store a waiter and return its exact, nonzero queue ticket.
+    pub fn insert(&mut self, mut waiter: Waiter) -> Result<u64, InsertError> {
         let Some(next_sequence) = self.next_sequence.checked_add(1) else {
             self.store_failures = self.store_failures.saturating_add(1);
             return Err(InsertError::SequenceExhausted);
         };
+        let issued_sequence = self.next_sequence;
         if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
-            waiter.sequence = self.next_sequence;
+            waiter.sequence = issued_sequence;
             self.next_sequence = next_sequence;
             *slot = Some(WaitSlot {
                 waiter,
                 phase: WaitPhase::Waiting,
             });
-            return Ok(());
+            return Ok(issued_sequence);
         }
         if self.slots.len() == self.slots.capacity() && self.slots.try_reserve(1).is_err() {
             self.allocation_failures = self.allocation_failures.saturating_add(1);
             self.store_failures = self.store_failures.saturating_add(1);
             return Err(InsertError::Capacity);
         }
-        waiter.sequence = self.next_sequence;
+        waiter.sequence = issued_sequence;
         self.next_sequence = next_sequence;
         self.slots.push(Some(WaitSlot {
             waiter,
             phase: WaitPhase::Waiting,
         }));
-        Ok(())
+        Ok(issued_sequence)
     }
 
     pub fn next_deadline(&self, now: TimeSnapshot) -> Option<u64> {

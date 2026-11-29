@@ -27,6 +27,64 @@ fn waiter(deadline: Deadline, thread_id: u64) -> Waiter {
 }
 
 #[test]
+fn issued_ticket_is_nonzero_exact_across_slot_reuse_and_exhaustion() {
+    let mut queue = Queue::new();
+    let original = waiter(due_time(-10, 100, 1_000), 7);
+    assert_eq!(queue.insert(original), Ok(1));
+    let first = Waiter {
+        sequence: 1,
+        ..original
+    };
+    assert!(
+        queue.has_thread_exact(first),
+        "first issued ticket must be nonzero"
+    );
+    assert_eq!(queue.begin_due(now(110, 1_010)), Some(first));
+    assert_eq!(queue.finish_exact(first, true), Some(first));
+
+    // A reservation and reuse of the same physical slot and numeric Reply identity
+    // must preserve FIFO order without reissuing the retired ticket.
+    assert!(queue.reserve_capacity(queue.capacity() + 1));
+    let mut replacement = original;
+    replacement.activation.thread_generation += 1;
+    assert_eq!(queue.insert(replacement), Ok(2));
+    let second = Waiter {
+        sequence: 2,
+        ..replacement
+    };
+    assert!(queue.has_thread_exact(second));
+    let peer = waiter(original.deadline, 8);
+    assert_eq!(queue.insert(peer), Ok(3));
+    let third = Waiter {
+        sequence: 3,
+        ..peer
+    };
+    assert!(!queue.begin_cancel_exact(first));
+    assert_eq!(queue.begin_due(now(110, 1_010)), Some(second));
+    assert_eq!(queue.finish_exact(first, true), None);
+    assert_eq!(queue.finish_exact(second, true), Some(second));
+    assert_eq!(queue.begin_due(now(110, 1_010)), Some(third));
+    assert_eq!(queue.finish_exact(third, true), Some(third));
+
+    // The last available ticket is retained; exhaustion cannot mutate that owner.
+    queue.next_sequence = u64::MAX - 1;
+    assert_eq!(queue.insert(original), Ok(u64::MAX - 1));
+    let last = Waiter {
+        sequence: u64::MAX - 1,
+        ..original
+    };
+    let failures = queue.store_failures();
+    assert_eq!(queue.insert(original), Err(InsertError::SequenceExhausted));
+    assert_eq!(queue.store_failures(), failures + 1);
+    assert!(queue.has_thread_exact(last));
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.begin_due(now(110, 1_010)), Some(last));
+    assert_eq!(queue.finish_exact(last, true), Some(last));
+    assert!(queue.is_empty());
+    assert_eq!(queue.next_sequence, u64::MAX);
+}
+
+#[test]
 fn reused_queue_slot_keeps_each_captured_wait_owner_and_park_time() {
     let mut queue = Queue::new();
     let deadline = due_time(-10, 100, 1_000);
@@ -61,11 +119,10 @@ fn reused_queue_slot_keeps_each_captured_wait_owner_and_park_time() {
 fn growing_nonempty_capacity_preserves_waiters_and_fifo() {
     let mut queue = Queue::new();
     assert!(queue.reserve_capacity(8));
-    let first = waiter(due_time(-10, 100, 1_000), 1);
+    let mut first = waiter(due_time(-10, 100, 1_000), 1);
     let mut second = waiter(first.deadline, 2);
-    second.sequence = 1;
-    queue.insert(first).unwrap();
-    queue.insert(second).unwrap();
+    first.sequence = queue.insert(first).unwrap();
+    second.sequence = queue.insert(second).unwrap();
     let target = queue.capacity() + 1;
     assert!(queue.reserve_capacity(target));
     assert!(queue.capacity() >= target);
@@ -82,7 +139,7 @@ fn reservation_preserves_holes_and_sequence_for_reused_slots() {
     let deadline = due_time(-10, 0, 1_000);
     queue.insert(waiter(deadline, 1)).unwrap();
     queue.insert(waiter(deadline, 2)).unwrap();
-    assert_eq!(queue.pop_thread(1).unwrap().sequence, 0);
+    assert_eq!(queue.pop_thread(1).unwrap().sequence, 1);
     for minimum in [0, queue.capacity(), queue.capacity() + 1] {
         assert!(queue.reserve_capacity(minimum));
         assert_eq!(queue.records(), 2);
@@ -92,15 +149,15 @@ fn reservation_preserves_holes_and_sequence_for_reused_slots() {
     assert_eq!(queue.records(), 2);
     let older = queue.pop_due(now(10, 1_010)).unwrap();
     let newer = queue.pop_due(now(10, 1_010)).unwrap();
-    assert_eq!((older.thread_id, older.sequence), (2, 1));
-    assert_eq!((newer.thread_id, newer.sequence), (3, 2));
+    assert_eq!((older.thread_id, older.sequence), (2, 2));
+    assert_eq!((newer.thread_id, newer.sequence), (3, 3));
 }
 
 #[test]
 fn failed_reservation_retains_exact_ownership_and_order() {
     let mut queue = Queue::new();
-    let first = waiter(due_time(-10, 0, 1_000), 1);
-    queue.insert(first).unwrap();
+    let mut first = waiter(due_time(-10, 0, 1_000), 1);
+    first.sequence = queue.insert(first).unwrap();
     let capacity = queue.capacity();
     // Capacity overflow is deterministic and does not ask the allocator for huge memory.
     assert!(!queue.reserve_capacity(usize::MAX));
@@ -113,20 +170,18 @@ fn failed_reservation_retains_exact_ownership_and_order() {
     assert_eq!(queue.allocation_failures(), 1);
     queue.insert(waiter(first.deadline, 2)).unwrap();
     assert_eq!(queue.pop_due(now(10, 1_010)), Some(first));
-    assert_eq!(queue.pop_due(now(10, 1_010)).unwrap().sequence, 1);
+    assert_eq!(queue.pop_due(now(10, 1_010)).unwrap().sequence, 2);
 }
 
 #[test]
 fn handoff_preserves_timeout_domains_and_infinite_wait_ownership() {
     let mut bootstrap = Queue::new();
-    let relative = waiter(due_time(-100, 10, 1_000), 1);
+    let mut relative = waiter(due_time(-100, 10, 1_000), 1);
     let mut absolute = waiter(due_time(1_200, 10, 1_000), 2);
-    absolute.sequence = 1;
     let mut infinite = waiter(Deadline::Infinite, 3);
-    infinite.sequence = 2;
-    bootstrap.insert(relative).unwrap();
-    bootstrap.insert(absolute).unwrap();
-    bootstrap.insert(infinite).unwrap();
+    relative.sequence = bootstrap.insert(relative).unwrap();
+    absolute.sequence = bootstrap.insert(absolute).unwrap();
+    infinite.sequence = bootstrap.insert(infinite).unwrap();
     let mut runtime = bootstrap;
     assert!(runtime.reserve_capacity(64));
     // A system-clock jump expires only the absolute waiter, not the monotonic one.
@@ -145,10 +200,10 @@ fn exhausted_sequence_cannot_alias_an_older_timer_ticket() {
     let mut queue = Queue::new();
     let original = waiter(due_time(-10, 100, 1_000), 7);
     queue.insert(original).unwrap();
-    assert_eq!(queue.pop_thread(original.thread_id).unwrap().sequence, 0);
+    assert_eq!(queue.pop_thread(original.thread_id).unwrap().sequence, 1);
 
     // The original slot may be reused, but its sequence must never be issued again.
-    // A wrapping counter would eventually mint sequence zero for a different caller.
+    // A wrapping counter would eventually reissue a ticket for a different caller.
     queue.next_sequence = u64::MAX;
     let replacement = waiter(due_time(-20, 200, 1_100), 8);
     assert_eq!(
