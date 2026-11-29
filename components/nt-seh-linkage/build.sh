@@ -20,7 +20,8 @@ mkdir -p "$OUT"
     /export:SehForeignCall16 \
     /export:SehExecuteHandlerForException /export:SehExecuteHandlerForUnwind \
     /export:SehRaiseStatus /export:SehRaiseAccessViolation \
-    /export:SehProbeForWrite /export:SehProbePaintMarker,DATA \
+    /export:SehProbeForWrite /export:SehProbeForRead \
+    /export:SehProbePaintMarker,DATA \
     /export:SehUnwindEx /export:SehUnwind /export:SehResumeContext \
     /export:SehFaultEntry /export:SehRaiseDispatch,DATA \
     /export:SehUnwindDispatch,DATA /export:SehFaultDispatch,DATA \

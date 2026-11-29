@@ -14,6 +14,7 @@
  * void SehRaiseStatus(uint32_t status);
  * void SehRaiseAccessViolation(void);  // does not return
  * void SehProbeForWrite(void *address, size_t length, size_t alignment);
+ * void SehProbeForRead(const void *address, size_t length, size_t alignment);
  * void SehUnwindEx(void *target_frame, void *target_ip, void *exception_record,
  *                  void *return_value, void *context_record, void *history_table);
  * void SehUnwind(void *target_frame, void *target_ip, void *exception_record,
@@ -444,34 +445,15 @@ SehProbeForWrite:
     movq %rcx, 0x20(%rsp)
     movq %rdx, 0x28(%rsp)
     movq %r8, 0x30(%rsp)
+    callq SehValidateUserProbe
+    testl %eax, %eax
+    jnz .Lprobe_raise_status
+    movq 0x28(%rsp), %rdx
     testq %rdx, %rdx
     jz .Lprobe_done
-
-    /* Match validate_user_probe's supported alignment set. */
-    cmpq $1, %r8
-    je .Lprobe_alignment_valid
-    cmpq $2, %r8
-    je .Lprobe_alignment_valid
-    cmpq $4, %r8
-    je .Lprobe_alignment_valid
-    cmpq $8, %r8
-    je .Lprobe_alignment_valid
-    cmpq $16, %r8
-    je .Lprobe_alignment_valid
-    movl $0xc000000d, %ecx  /* STATUS_INVALID_PARAMETER */
-    callq SehRaiseStatus
-    ud2
-.Lprobe_alignment_valid:
-    leaq -1(%r8), %rax
-    testq %rax, %rcx
-    jnz .Lprobe_misaligned
+    movq 0x20(%rsp), %rcx
     leaq -1(%rdx), %rax
     addq %rcx, %rax
-    jc .Lprobe_access_violation
-    movabsq $0x00007fffffff0000, %r9
-    cmpq %r9, %rax
-    jae .Lprobe_access_violation
-
     movq %rcx, %r10
     movq %rax, %r11
     shrq $12, %r11
@@ -507,12 +489,8 @@ SehProbeForWrite:
     addq $0x48, %rsp
     retq
 
-.Lprobe_misaligned:
-    movl $0x80000002, %ecx  /* STATUS_DATATYPE_MISALIGNMENT */
-    callq SehRaiseStatus
-    ud2
-.Lprobe_access_violation:
-    movl $0xc0000005, %ecx  /* STATUS_ACCESS_VIOLATION */
+.Lprobe_raise_status:
+    movl %eax, %ecx
     callq SehRaiseStatus
     ud2
 .Lprobe_unbound:
@@ -537,6 +515,65 @@ SehUnwind:
     movq $0, 0x28(%rsp)
     callq SehUnwindEx
     ud2
+    .seh_endproc
+
+    /* NT ProbeForRead validates alignment and the user-address extent only.
+       It must not touch pages: a later copy owns any resident-page fault. */
+    .globl SehProbeForRead
+    .seh_proc SehProbeForRead
+SehProbeForRead:
+    subq $0x28, %rsp
+    .seh_stackalloc 0x28
+    .seh_endprologue
+    callq SehValidateUserProbe
+    testl %eax, %eax
+    jz .Lread_probe_done
+    movl %eax, %ecx
+    callq SehRaiseStatus
+    ud2
+.Lread_probe_done:
+    addq $0x28, %rsp
+    retq
+    .seh_endproc
+
+    /* One arithmetic authority for both probes. Zero means valid, otherwise
+       EAX holds the NTSTATUS to raise in the calling admitted PE frame. */
+    .seh_proc SehValidateUserProbe
+SehValidateUserProbe:
+    .seh_endprologue
+    testq %rdx, %rdx
+    jz .Lvalidate_probe_valid
+    cmpq $1, %r8
+    je .Lvalidate_probe_alignment_valid
+    cmpq $2, %r8
+    je .Lvalidate_probe_alignment_valid
+    cmpq $4, %r8
+    je .Lvalidate_probe_alignment_valid
+    cmpq $8, %r8
+    je .Lvalidate_probe_alignment_valid
+    cmpq $16, %r8
+    je .Lvalidate_probe_alignment_valid
+    movl $0xc000000d, %eax  /* unsupported alignment: fail closed */
+    retq
+.Lvalidate_probe_alignment_valid:
+    leaq -1(%r8), %rax
+    testq %rax, %rcx
+    jnz .Lvalidate_probe_misaligned
+    leaq -1(%rdx), %rax
+    addq %rcx, %rax
+    jc .Lvalidate_probe_access_violation
+    movabsq $0x00007fffffff0000, %r9
+    cmpq %r9, %rax
+    jae .Lvalidate_probe_access_violation
+.Lvalidate_probe_valid:
+    xorl %eax, %eax
+    retq
+.Lvalidate_probe_misaligned:
+    movl $0x80000002, %eax  /* STATUS_DATATYPE_MISALIGNMENT */
+    retq
+.Lvalidate_probe_access_violation:
+    movl $0xc0000005, %eax  /* STATUS_ACCESS_VIOLATION */
+    retq
     .seh_endproc
 
     .section .rdata,"dr"

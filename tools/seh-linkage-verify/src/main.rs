@@ -10,7 +10,7 @@ use nt_unwind::{
 };
 use sha2::{Digest, Sha256};
 
-const EXPORTS: [&str; 17] = [
+const EXPORTS: [&str; 18] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -28,6 +28,7 @@ const EXPORTS: [&str; 17] = [
     "SehUnwind",
     "SehProbeForWrite",
     "SehProbePaintMarker",
+    "SehProbeForRead",
 ];
 const RAISE_PROLOGUE: [u8; 8] = [0x9c, 0x48, 0x81, 0xec, 0xf0, 0x04, 0x00, 0x00];
 const RAISE_UNWIND_CODES: [u8; 6] = [8, 1, 0x9e, 0, 1, 2];
@@ -41,10 +42,24 @@ const RESUME_TRANSFER: [u8; 11] = [
 const RESUME_FUNCTION_LEN: u32 = 0xb4;
 const PROBE_FOR_WRITE_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xec, 0x48];
 const PROBE_FOR_WRITE_UNWIND_CODES: [u8; 2] = [4, 0x82];
+const PROBE_FOR_READ_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xec, 0x28];
+const PROBE_FOR_READ_UNWIND_CODES: [u8; 2] = [4, 0x42];
+// Reviewed no-touch wrapper and shared arithmetic validator. A changed digest
+// requires disassembly review before accepting this source-built PE.
+const PROBE_FOR_READ_CODE_SHA256: [u8; 32] = [
+    0xf3, 0x69, 0x74, 0x16, 0x7e, 0xc7, 0x60, 0x61, 0x0e, 0x19, 0x35, 0xbf, 0x68, 0xd1, 0x46, 0x4c,
+    0x68, 0xff, 0x2f, 0x5a, 0x51, 0x0d, 0xae, 0x36, 0x60, 0x96, 0xe4, 0x7c, 0xc1, 0x07, 0x0a, 0x74,
+];
+const PROBE_FOR_READ_FUNCTION_LEN: usize = 27;
+const PROBE_VALIDATE_CODE_SHA256: [u8; 32] = [
+    0xbb, 0x39, 0xbc, 0x17, 0xe9, 0x66, 0x26, 0x8e, 0xe8, 0xa6, 0xd3, 0x9c, 0x68, 0xd5, 0xe0, 0x00,
+    0xb8, 0xad, 0xae, 0x69, 0xe9, 0x79, 0xa7, 0xb2, 0xf7, 0x0c, 0xa5, 0xab, 0x6e, 0x03, 0x31, 0x69,
+];
+const PROBE_VALIDATE_FUNCTION_LEN: usize = 89;
 // Reviewed x64 validation, first-byte page RMW, callback and PE-owned paint witness store.
 const PROBE_FOR_WRITE_CODE_SHA256: [u8; 32] = [
-    0x4f, 0x02, 0xda, 0xa4, 0xdf, 0xbc, 0x5d, 0xf9, 0xc9, 0x1d, 0x04, 0x2e, 0xbc, 0xc2, 0x53, 0x36,
-    0xce, 0x48, 0xfd, 0xce, 0x35, 0xc2, 0x7e, 0xb6, 0x02, 0xfb, 0x1c, 0x0e, 0xd7, 0x81, 0x13, 0x82,
+    0xba, 0x8b, 0x17, 0x94, 0xc0, 0x5f, 0x4e, 0x1b, 0x23, 0x48, 0xb0, 0xe4, 0xc4, 0x94, 0x2d, 0x74,
+    0xf9, 0xa9, 0x1f, 0x47, 0xba, 0x96, 0xfc, 0x00, 0x7c, 0x2e, 0xe7, 0x2f, 0x2d, 0x09, 0xfe, 0xdf,
 ];
 const RESUME_CODE_SHA256: [u8; 32] = [
     0x38, 0xe2, 0x78, 0xe1, 0xc3, 0x86, 0xb3, 0x2a, 0xa0, 0x9f, 0x0f, 0x1b, 0xcd, 0x1e, 0x70, 0x0b,
@@ -627,7 +642,7 @@ fn verify_probe_for_write_entry(
         || header.count_of_codes != 1
         || header.frame_register != 0
         || header.frame_offset != 0
-        || function_len != 251
+        || function_len != 175
         || digest.as_slice() != PROBE_FOR_WRITE_CODE_SHA256
         || mapped
             .bytes
@@ -657,6 +672,142 @@ fn verify_probe_for_write_entry(
     {
         return Err(format!(
             "SehProbeForWrite code or unwind metadata invalid: len={} sha256={digest:x}",
+            code.len()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_probe_for_read_entry(
+    pe: &PeFile<'_>,
+    mapped: &nt_pe_loader::MappedImage,
+    image: &BorrowedExceptionImage<'_>,
+    export: &ExportedSymbol,
+) -> Result<(), String> {
+    let pc = mapped
+        .load_base
+        .checked_add(u64::from(export.rva))
+        .ok_or("probe-for-read entry VA overflow")?;
+    let function = match image.lookup_exception_function(pc) {
+        Ok(ExceptionFunction::Function {
+            image_base,
+            function,
+        }) if image_base == mapped.load_base && function.begin == export.rva => function,
+        other => {
+            return Err(format!(
+                "SehProbeForRead lacks exact runtime function: {other:?}"
+            ))
+        }
+    };
+    let header_bytes: [u8; 4] = mapped
+        .bytes
+        .get(function.unwind_info as usize..function.unwind_info as usize + 4)
+        .ok_or("SehProbeForRead unwind header outside image")?
+        .try_into()
+        .map_err(|_| "SehProbeForRead unwind header malformed")?;
+    let header = UnwindInfoHeader::parse(&header_bytes);
+    let function_len = function
+        .end
+        .checked_sub(function.begin)
+        .ok_or("SehProbeForRead runtime function reversed")? as usize;
+    let code = mapped
+        .bytes
+        .get(function.begin as usize..function.end as usize)
+        .ok_or("SehProbeForRead body outside image")?;
+    let digest = Sha256::digest(code);
+    let helper_pc = mapped
+        .load_base
+        .checked_add(u64::from(function.end))
+        .ok_or("probe validation helper VA overflow")?;
+    let helper = match image.lookup_exception_function(helper_pc) {
+        Ok(ExceptionFunction::Function {
+            image_base,
+            function: helper,
+        }) if image_base == mapped.load_base && helper.begin == function.end => helper,
+        other => {
+            return Err(format!(
+                "SehValidateUserProbe lacks exact runtime function: {other:?}"
+            ))
+        }
+    };
+    let helper_code = mapped
+        .bytes
+        .get(helper.begin as usize..helper.end as usize)
+        .ok_or("SehValidateUserProbe body outside image")?;
+    let helper_digest = Sha256::digest(helper_code);
+    let helper_header_bytes: [u8; 4] = mapped
+        .bytes
+        .get(helper.unwind_info as usize..helper.unwind_info as usize + 4)
+        .ok_or("SehValidateUserProbe unwind header outside image")?
+        .try_into()
+        .map_err(|_| "SehValidateUserProbe unwind header malformed")?;
+    let helper_header = UnwindInfoHeader::parse(&helper_header_bytes);
+    if code.get(4) != Some(&0xe8)
+        || i32::from_le_bytes(
+            code.get(5..9)
+                .ok_or("SehProbeForRead helper call missing")?
+                .try_into()
+                .map_err(|_| "SehProbeForRead helper displacement malformed")?,
+        ) != (helper.begin as i64 - (function.begin as i64 + 9)) as i32
+        || helper_header.version != 1
+        || helper_header.flags != 0
+        || helper_header.is_chained()
+        || helper_header.size_of_prolog != 0
+        || helper_header.count_of_codes != 0
+        || helper_header.frame_register != 0
+        || helper_header.frame_offset != 0
+        || helper_code.len() != PROBE_VALIDATE_FUNCTION_LEN
+        || helper_digest.as_slice() != PROBE_VALIDATE_CODE_SHA256
+        || !pe.sections().iter().any(|section| {
+            section.name_str() == ".text"
+                && section_contains(section, helper.begin, helper_code.len())
+                && section.is_readable()
+                && section.is_executable()
+                && !section.is_writable()
+        })
+        || !pe.sections().iter().any(|section| {
+            section_contains(section, helper.unwind_info, 4)
+                && section.is_readable()
+                && !section.is_writable()
+                && !section.is_executable()
+        })
+    {
+        return Err(format!(
+            "SehValidateUserProbe code or unwind metadata invalid: len={} sha256={helper_digest:x}",
+            helper_code.len()
+        ));
+    }
+    if header.version != 1
+        || header.flags != 0
+        || header.is_chained()
+        || header.size_of_prolog != PROBE_FOR_READ_PROLOGUE.len() as u8
+        || header.count_of_codes != 1
+        || header.frame_register != 0
+        || header.frame_offset != 0
+        || function_len != PROBE_FOR_READ_FUNCTION_LEN
+        || digest.as_slice() != PROBE_FOR_READ_CODE_SHA256
+        || mapped
+            .bytes
+            .get(export.rva as usize..export.rva as usize + 4)
+            != Some(PROBE_FOR_READ_PROLOGUE.as_slice())
+        || mapped
+            .bytes
+            .get(function.unwind_info as usize + 4..function.unwind_info as usize + 6)
+            != Some(PROBE_FOR_READ_UNWIND_CODES.as_slice())
+        || mapped
+            .bytes
+            .get(function.end as usize - 1..function.end as usize)
+            != Some(&[0xc3][..])
+        || !pe.sections().iter().any(|section| {
+            section.name_str() == ".text"
+                && section_contains(section, export.rva, function_len)
+                && section.is_readable()
+                && section.is_executable()
+                && !section.is_writable()
+        })
+    {
+        return Err(format!(
+            "SehProbeForRead code or unwind metadata invalid: len={} sha256={digest:x}",
             code.len()
         ));
     }
@@ -951,6 +1102,12 @@ fn verify(path: &str) -> Result<(), String> {
     }
     if !exports
         .iter()
+        .any(|export| export.name == "SehProbeForRead")
+    {
+        return Err("missing SehProbeForRead export in source-built PE".into());
+    }
+    if !exports
+        .iter()
         .any(|export| export.name == "SehProbePaintMarker")
     {
         return Err("missing SehProbePaintMarker slot in source-built PE".into());
@@ -990,6 +1147,10 @@ fn verify(path: &str) -> Result<(), String> {
         }
         if export.name == "SehProbeForWrite" {
             verify_probe_for_write_entry(&pe, &mapped, &image, &export)?;
+            continue;
+        }
+        if export.name == "SehProbeForRead" {
+            verify_probe_for_read_entry(&pe, &mapped, &image, &export)?;
             continue;
         }
         if export.name == "SehRaiseAccessViolation" {

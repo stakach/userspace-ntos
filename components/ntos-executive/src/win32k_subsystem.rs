@@ -2927,12 +2927,6 @@ fn reject_user_probe(error: nt_compat_exports::memory::UserProbeError) -> ! {
     panic!("win32k user-buffer probe failed")
 }
 
-extern "win64" fn s_probe_for_read(address: u64, length: u64, alignment: u64) {
-    if let Err(error) = nt_compat_exports::memory::validate_user_probe(address, length, alignment) {
-        reject_user_probe(error);
-    }
-}
-
 /// Return a paint slot descriptor without touching the probed address. The admitted PE probe
 /// performs the witness store, so a late write fault remains in its unwindable Win64 frame.
 pub(crate) extern "win64" fn s_probe_paint_marker(address: u64, length: u64, alignment: u64) -> u64 {
@@ -15805,7 +15799,7 @@ fn register_trampolines() -> bool {
         "KeBugCheckEx",
         crate::provider_bugcheck::ke_bug_check_ex as *const () as usize as u64,
     );
-    reg.bind("ProbeForRead", s_probe_for_read as *const () as usize as u64);
+    reg.bind("ProbeForRead", seh.probe_for_read_va);
     reg.bind("ProbeForWrite", seh.probe_for_write_va);
     reg.bind("RtlGetVersion", s_rtl_get_version as *const () as usize as u64);
     reg.bind("RtlSetActiveConsoleId", s_rtl_set_active_console_id as *const () as usize as u64);

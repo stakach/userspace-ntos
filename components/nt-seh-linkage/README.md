@@ -19,6 +19,7 @@ void SehCallFinally(void (*finally)(unsigned char, void *), void *establisher_fr
 void SehRaiseStatus(uint32_t status); /* traps without a dispatcher */
 void SehRaiseAccessViolation(void); /* raises STATUS_ACCESS_VIOLATION, nonreturning */
 void SehProbeForWrite(void *address, size_t length, size_t alignment);
+void SehProbeForRead(const void *address, size_t length, size_t alignment);
 void SehUnwindEx(void *target_frame, void *target_ip, void *exception_record,
                  void *return_value, void *context_record, void *history_table);
 void SehUnwind(void *target_frame, void *target_ip, void *exception_record,
@@ -40,9 +41,11 @@ first argument; `CLANG` and `RUST_LLD` select the cross compiler and linker.
 The executive build stages the verified DLL in the OS image and maps it RX/RO_NX into each hosted
 driver domain. `SehProbeForWrite` validates the user range, reads and writes the first byte of
 each covered page, and writes the authenticated paint-slot witness inside its admitted PE frame.
-This lets a win32k caller's SEH handler catch a late buffer fault. `SehUnwindEx` captures a full
-caller context on its own stack, copies it to the
-caller's aligned `ContextRecord`, and passes a fixed sidecar to its nonreturning dispatch slot.
+This lets a win32k caller's SEH handler catch a late buffer fault. `SehProbeForRead` validates
+range and alignment without touching pages, as in NT5. Invalid read probes raise through the
+same admitted PE exception path. `SehUnwindEx` captures a full caller context on its own stack,
+copies it to the caller's aligned `ContextRecord`, and passes a fixed sidecar to its nonreturning
+dispatch slot.
 `SehUnwind` supplies its own aligned stack-local `CONTEXT` and null history table to that same
 entry, matching the four-argument NT `RtlUnwind` contract.
 The sidecar contains the six original Win64 arguments, captured context VA and entry RSP. The

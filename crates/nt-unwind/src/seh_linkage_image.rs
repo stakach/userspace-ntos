@@ -13,7 +13,7 @@ use nt_pe_loader::{
     DIRECTORY_ENTRY_EXPORT,
 };
 
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 18] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -31,6 +31,7 @@ const NAMES: [&str; 17] = [
     "SehUnwind",
     "SehProbeForWrite",
     "SehProbePaintMarker",
+    "SehProbeForRead",
 ];
 const RAISE_LEN: u32 = 0x12a;
 const ACCESS_VIOLATION_LEN: u32 = 10;
@@ -57,6 +58,7 @@ pub struct SehLinkageImage {
     pub raise_va: u64,
     pub access_violation_va: u64,
     pub probe_for_write_va: u64,
+    pub probe_for_read_va: u64,
     pub unwind_entry_va: u64,
     pub legacy_unwind_va: u64,
     pub foreign_call2_va: u64,
@@ -178,6 +180,7 @@ impl SehLinkageImage {
             self.raise_va,
             self.access_violation_va,
             self.probe_for_write_va,
+            self.probe_for_read_va,
             self.unwind_entry_va,
             self.legacy_unwind_va,
             self.foreign_call2_va,
@@ -257,6 +260,7 @@ fn checked_export_rvas(
     let legacy_unwind = found[14].ok_or(SehLinkageImageError::Exports)?;
     let probe_for_write = found[15].ok_or(SehLinkageImageError::Exports)?;
     let probe_paint_marker_slot = found[16].ok_or(SehLinkageImageError::Exports)?;
+    let probe_for_read = found[17].ok_or(SehLinkageImageError::Exports)?;
     if !placed_in_section(sections, raise, RAISE_LEN, true)
         || !placed_in_section(sections, access_violation, ACCESS_VIOLATION_LEN, true)
         || !placed_in_section(sections, resume, RESUME_LEN, true)
@@ -265,6 +269,7 @@ fn checked_export_rvas(
         || !placed_in_section(sections, unwind_entry, 1, true)
         || !placed_in_section(sections, legacy_unwind, 1, true)
         || !placed_in_section(sections, probe_for_write, 1, true)
+        || !placed_in_section(sections, probe_for_read, 1, true)
         || !placed_in_section(sections, probe_paint_marker_slot, 8, false)
         || probe_paint_marker_slot & 7 != 0
         || probe_paint_marker_slot.abs_diff(slot) < 8
@@ -301,7 +306,7 @@ pub fn admit(
         return Err(SehLinkageImageError::InvalidImage);
     }
     let exports = pe.exports().map_err(|_| SehLinkageImageError::Exports)?;
-    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot] =
+    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read] =
         checked_export_rvas(
             &exports,
             pe.sections(),
@@ -383,6 +388,10 @@ pub fn admit(
             .load_base
             .checked_add(u64::from(probe_for_write))
             .ok_or(SehLinkageImageError::AddressOverflow)?,
+        probe_for_read_va: mapped
+            .load_base
+            .checked_add(u64::from(probe_for_read))
+            .ok_or(SehLinkageImageError::AddressOverflow)?,
         unwind_entry_va,
         legacy_unwind_va,
         foreign_call2_va,
@@ -414,7 +423,7 @@ mod tests {
         let rvas = [
             0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700,
             0x1800,
-            0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018,
+            0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00,
         ];
         let exports = NAMES
             .iter()
@@ -454,7 +463,7 @@ mod tests {
         let (exports, sections, directory) = fixture();
         assert_eq!(
             checked_export_rvas(&exports, &sections, directory),
-            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018])
+            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00])
         );
         let mut missing = exports.clone();
         missing.pop();
@@ -532,6 +541,12 @@ mod tests {
         missing_marker_slot[16].name = missing_marker_slot[6].name.clone();
         assert_eq!(
             checked_export_rvas(&missing_marker_slot, &sections, directory),
+            Err(SehLinkageImageError::Exports)
+        );
+        let mut missing_read_probe = exports.clone();
+        missing_read_probe[17].name = missing_read_probe[15].name.clone();
+        assert_eq!(
+            checked_export_rvas(&missing_read_probe, &sections, directory),
             Err(SehLinkageImageError::Exports)
         );
     }
@@ -740,6 +755,12 @@ mod tests {
             }),
             Err(SehLinkageImageError::ExceptionMetadata)
         );
+        assert_eq!(
+            linkage.validate_catalog(&LinkageCatalog {
+                invalid_pc: Some(linkage.probe_for_read_va),
+            }),
+            Err(SehLinkageImageError::ExceptionMetadata)
+        );
     }
 
     struct RaiseFixture {
@@ -796,6 +817,7 @@ mod tests {
             raise_va: 0x5000,
             access_violation_va: 0x5a00,
             probe_for_write_va: 0x5c00,
+            probe_for_read_va: 0x5d00,
             unwind_entry_va: 0x5600,
             legacy_unwind_va: 0x5b00,
             foreign_call2_va: 0x5700,
