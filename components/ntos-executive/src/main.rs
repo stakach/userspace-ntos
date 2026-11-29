@@ -260,6 +260,7 @@ pub(crate) use img_spawn::*;
 mod win32k_glue;
 mod win32k_pump_owner;
 mod win32k_shared_page_authority;
+mod win32k_arg_capture;
 pub(crate) use win32k_glue::*;
 pub(crate) use win32k_session_runtime::*;
 mod driver_launch;

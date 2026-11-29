@@ -607,17 +607,19 @@ fn provider_wait_page_for_current_lane() -> *mut nt_provider_wait::ProviderWaitS
         .expect("registered lane has a provider wait page")
         as *mut nt_provider_wait::ProviderWaitSharedPage
 }
-/// The cross-address-space ARG-MARSHAL frame: mapped RW in BOTH the executive and the win32k
+/// The cross-address-space ARG-MARSHAL pages: mapped RW in BOTH the executive and the win32k
 /// component (within the pool PT window). The executive copies a dispatched syscall's user buffers
 /// here (sized per the win32k SSN signature); win32k's handler reads/writes them in its own context;
-/// the executive copies out-params back to the caller on reply. The first four pages remain the
-/// general marshal arena; the final page contains dispatch-scoped `MSG` output slots which stay
-/// leased while an outer dispatch is parked behind a user-mode callback.
+/// the executive copies out-params back to the caller on reply. Four general marshal pages may
+/// be overwritten by one call. Three separate pages retain exact ARG capture leases across parked
+/// calls. The final two pages hold independently leased message and paint outputs.
 pub const WIN32K_ARG_VADDR: u64 = 0x0000_0100_071A_0000;
 pub const WIN32K_ARG_GENERAL_FRAMES: u64 = 4;
-pub const WIN32K_ARG_FRAMES: u64 = WIN32K_ARG_GENERAL_FRAMES + 2;
 pub const WIN32K_ARG_GENERAL_BYTES: u64 = WIN32K_ARG_GENERAL_FRAMES * 0x1000;
-pub const WIN32K_MESSAGE_STAGE_BASE: u64 = WIN32K_ARG_VADDR + WIN32K_ARG_GENERAL_BYTES;
+pub const WIN32K_ARG_CAPTURE_BASE: u64 = WIN32K_ARG_VADDR + WIN32K_ARG_GENERAL_BYTES;
+pub const WIN32K_ARG_CAPTURE_FRAMES: u64 = 3;
+pub const WIN32K_ARG_FRAMES: u64 = WIN32K_ARG_GENERAL_FRAMES + WIN32K_ARG_CAPTURE_FRAMES + 2;
+pub const WIN32K_MESSAGE_STAGE_BASE: u64 = WIN32K_ARG_CAPTURE_BASE + WIN32K_ARG_CAPTURE_FRAMES * 0x1000;
 pub const WIN32K_MESSAGE_STAGE_SLOT_BYTES: u64 = 64;
 pub const WIN32K_MESSAGE_STAGE_SLOTS: u64 = 0x1000 / WIN32K_MESSAGE_STAGE_SLOT_BYTES;
 pub const WIN32K_MESSAGE_STAGE_OUTPUT_LENGTH_OFFSET: u64 = 56;
@@ -628,6 +630,8 @@ pub const WIN32K_PAINT_STAGE_PROBE_BYTES_OFFSET: u64 = 112;
 pub const WIN32K_PAINT_STAGE_OUTPUT_LENGTH_OFFSET: u64 = 120;
 const _: () = assert!(WIN32K_PAINT_STAGE_PROBE_BYTES_OFFSET >= nt_user_callback::BEGIN_PAINT_OUTPUT_BYTES as u64);
 const _: () = assert!(WIN32K_PAINT_STAGE_PROBE_BYTES_OFFSET + 8 == WIN32K_PAINT_STAGE_OUTPUT_LENGTH_OFFSET);
+const _: () = assert!(WIN32K_ARG_VADDR + WIN32K_ARG_GENERAL_BYTES == WIN32K_ARG_CAPTURE_BASE);
+const _: () = assert!(WIN32K_ARG_CAPTURE_BASE + WIN32K_ARG_CAPTURE_FRAMES * 0x1000 == WIN32K_MESSAGE_STAGE_BASE);
 const _: () = assert!(
     WIN32K_SHARED_VADDR + 0x1000 <= WIN32K_ARG_VADDR
 );

@@ -592,12 +592,11 @@ pub(super) unsafe fn syscall(
                                     lp.exit.faults as usize,
                                     scratch_base,
                                 );
-                                match nt_user_callback::decide_completed_callback(
+                                let action = nt_user_callback::decide_completed_callback(
                                     dispatch_ssn, dispatch_status, dispatch_return, effect,
-                                ) {
-                                    nt_user_callback::CompletedCallbackAction::RestartUnchanged => {
-                                        outer_dispatch_completed = true;
-                                    }
+                                );
+                                match action {
+                                    nt_user_callback::CompletedCallbackAction::RestartUnchanged => {}
                                     nt_user_callback::CompletedCallbackAction::RestartWithZero => {
                                         if !win32k_glue::complete_staged_user_callback_context(
                                             callback_context, 0,
@@ -608,7 +607,6 @@ pub(super) unsafe fn syscall(
                                                 b"callback-zero-context-uncertain",
                                             );
                                         }
-                                        outer_dispatch_completed = true;
                                     }
                                     nt_user_callback::CompletedCallbackAction::Quarantine => {
                                         return fence_uncertain_callback_completion(
@@ -618,6 +616,24 @@ pub(super) unsafe fn syscall(
                                         );
                                     }
                                 }
+                                let dispatch_id = dispatch.dispatch_context
+                                    .map(|context| context.dispatch_id).unwrap_or(0);
+                                if let Err(error) = crate::win32k_arg_capture::complete_dispatch(
+                                    dispatch_id, dispatch.arg_lease(), dispatch_return,
+                                    dispatch_status, true,
+                                ) {
+                                    print_str(b"[win32k-arg-capture] retained callback dispatch/error=");
+                                    print_u64(dispatch_id);
+                                    print_str(b"/");
+                                    print_u64(error as u64);
+                                    print_str(b"\n");
+                                    return fence_uncertain_callback_completion(
+                                        &mut lp.exit, procs, pfilled, filled_pages,
+                                        pi, current_tid, dispatch_ssn,
+                                        b"callback-arg-capture-uncertain",
+                                    );
+                                }
+                                outer_dispatch_completed = true;
                             }
                             if outer_dispatch_completed {
                                 pfilled[pi] = *filled_pages;

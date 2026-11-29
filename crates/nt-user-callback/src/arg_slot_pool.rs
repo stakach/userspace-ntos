@@ -121,6 +121,19 @@ impl<const N: usize> ArgSlotPool<N> {
         }
     }
 
+    /// Whether a dispatch still owns any reserved or entered slot. The native
+    /// terminal uses this to distinguish a no-slot call from a lost physical
+    /// handler-return receipt without inventing a completion token.
+    pub fn has_dispatch(&self, dispatch_id: u64) -> bool {
+        dispatch_id != 0
+            && self.slots.iter().any(|slot| match slot {
+                Slot::Reserved { owner, .. } | Slot::Entered { owner, .. } => {
+                    owner.dispatch_id == dispatch_id
+                }
+                Slot::Free => false,
+            })
+    }
+
     /// Cancel only a reservation that has not entered the provider.
     pub fn cancel(
         &mut self,

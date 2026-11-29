@@ -709,9 +709,10 @@ unsafe fn process_output(
         }
         _ => nt_user_callback::CompletedEffect::Uncertain,
     };
-    match nt_user_callback::decide_completed_callback(
+    let action = nt_user_callback::decide_completed_callback(
         dispatch.ssn, dispatch.status, dispatch.dispatch_return, effect,
-    ) {
+    );
+    match action {
         nt_user_callback::CompletedCallbackAction::RestartUnchanged => {}
         nt_user_callback::CompletedCallbackAction::RestartWithZero => terminal.status = 0,
         nt_user_callback::CompletedCallbackAction::Quarantine => {
@@ -719,6 +720,18 @@ unsafe fn process_output(
             // Win32 failure result. Keep this terminal and its bound Reply for review.
             return Err(nt_process::STATUS_UNSUCCESSFUL);
         }
+    }
+    let dispatch_id = dispatch.dispatch_context.map(|context| context.dispatch_id).unwrap_or(0);
+    if let Err(error) = crate::win32k_arg_capture::complete_dispatch(
+        dispatch_id, dispatch.arg_lease(), dispatch.dispatch_return,
+        dispatch.status, true,
+    ) {
+        print_str(b"[win32k-arg-capture] retained terminal dispatch/error=");
+        print_u64(dispatch_id);
+        print_str(b"/");
+        print_u64(error as u64);
+        print_str(b"\n");
+        return Err(nt_process::STATUS_UNSUCCESSFUL);
     }
     Ok(())
 }

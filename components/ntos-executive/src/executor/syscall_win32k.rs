@@ -381,17 +381,16 @@ pub(super) unsafe fn syscall_win32k_route(
         ).is_ok());
     // #419: own the shared page and ARG bank before the first ARG write. Dropped unpromoted
     // (a local refusal before dispatch), the reservation is cancelled with no effect.
+    let arg_owner = nt_user_callback::SharedPageProvisionalIdentity {
+        dispatch_id,
+        client: win32k_glue::shared_page_client_identity(dispatch_client),
+        request_ssn: effective_ssn,
+        request_kind: win32k_subsystem::WIN32K_REQUEST_SSDT,
+    };
     let _root_page_reservation = if sc.wl_milestone_park {
         None // An intentional park dispatches nothing.
     } else {
-        match crate::win32k_shared_page_authority::reserve(
-            nt_user_callback::SharedPageProvisionalIdentity {
-                dispatch_id,
-                client: win32k_glue::shared_page_client_identity(dispatch_client),
-                request_ssn: effective_ssn,
-                request_kind: win32k_subsystem::WIN32K_REQUEST_SSDT,
-            },
-        ) {
+        match crate::win32k_shared_page_authority::reserve(arg_owner) {
             Ok(held) => Some(held),
             Err(error) => {
                 // Busy: nothing of this Call has run, and every hosted Call is retained in its
@@ -423,6 +422,7 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     };
+    let mut arg_capture = CaptureScope::new(_root_page_reservation.as_ref().map(|_| arg_owner));
     W32_CLIENT_PI.store(pi as u64, Ordering::Relaxed);
     // Count every win32k dispatch for census/gate evidence. This is deliberately not a
     // liveness policy: real GUI clients can make thousands of win32k calls while still
@@ -705,7 +705,7 @@ pub(super) unsafe fn syscall_win32k_route(
         // a FINDEXISTINGCURICONPARAM. The resource string can be MAKEINTRESOURCE, in
         // which case Length is zero and Buffer is the integer identity; preserve that
         // descriptor shape while rebasing only real counted-string buffers.
-        match stage_cursor_lookup_args(
+        match stage_cursor_lookup_args(&mut arg_capture,
             pi as u64,
             d_a0,
             d_a1,
@@ -743,11 +743,11 @@ pub(super) unsafe fn syscall_win32k_route(
         }
     } else if lp.msg.m0 == 0x10b4 {
         let captured = register_class_process.and_then(|process| {
-            let name = try_capture_client_string_arg_for(
+            let name = try_capture_client_string_arg_for(&mut arg_capture,
                 pi as u64, process, d_a1, false, false,
                 filled_pages, lp.exit.faults as usize, scratch_base,
             )?;
-            let version = try_capture_client_string_arg_for(
+            let version = try_capture_client_string_arg_for(&mut arg_capture,
                 pi as u64, process, d_a2, false, false,
                 filled_pages, lp.exit.faults as usize, scratch_base,
             )?;
@@ -785,7 +785,7 @@ pub(super) unsafe fn syscall_win32k_route(
         // capture or shell message registration can fault on a foreign user pointer while
         // inside an explorer callback.
         let capture = nt_handler.capture_process_identity(pi).and_then(|process| {
-            try_capture_client_string_arg_for(
+            try_capture_client_string_arg_for(&mut arg_capture,
                 pi as u64,
                 process,
                 d_a0,
@@ -889,9 +889,13 @@ pub(super) unsafe fn syscall_win32k_route(
                 scratch_base,
             );
             if let (Some(pbpp), Some(b_internal)) = (pbpp, b_internal) {
-                let fixed_slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed)
-                    % RC_ARG_CAPTURE_SLOTS;
-                let fixed_base = rc_arg_slot_base(fixed_slot);
+                let fixed_base = arg_capture.reserve_slot()
+                    .map(|slot| rc_arg_slot_base(slot as u64))
+                    .unwrap_or(0);
+                if fixed_base == 0 {
+                    get_icon_info_probe_failed = true;
+                    get_icon_info_probe_failure = GET_ICON_INFO_FAIL_DESC_COPY;
+                } else {
                 core::ptr::write_bytes(
                     fixed_base as *mut u8,
                     0,
@@ -909,7 +913,7 @@ pub(super) unsafe fn syscall_win32k_route(
                     }
                 }
                 if d_a2 != 0 {
-                    match stage_unicode_string_output_for_win32k(
+                    match stage_unicode_string_output_for_win32k(&mut arg_capture,
                         pi as u64,
                         d_a2,
                         scratch_base,
@@ -927,7 +931,7 @@ pub(super) unsafe fn syscall_win32k_route(
                     }
                 }
                 if !get_icon_info_probe_failed && d_a3 != 0 {
-                    match stage_unicode_string_output_for_win32k(
+                    match stage_unicode_string_output_for_win32k(&mut arg_capture,
                         pi as u64,
                         d_a3,
                         scratch_base,
@@ -977,6 +981,7 @@ pub(super) unsafe fn syscall_win32k_route(
                         print_hex_u64(d_a3);
                         print_str(b"\n");
                     }
+                }
                 }
             } else {
                 get_icon_info_probe_failed = true;
@@ -2053,7 +2058,7 @@ pub(super) unsafe fn syscall_win32k_route(
             let flags = client_read_u64_for(
                 pi as u64, process, addresses[2], scratch_base,
             )?;
-            let staged_klid = capture_required_client_unicode_string_arg(
+            let staged_klid = capture_required_client_unicode_string_arg(&mut arg_capture,
                 pi as u64, process, pusz_klid, scratch_base,
             )?;
             Some((pusz_klid, staged_klid, dw_new_kl, flags))
@@ -2667,7 +2672,7 @@ pub(super) unsafe fn syscall_win32k_route(
         // the DC. Capture interactive clients' counted strings at the executive boundary
         // so nested GDI calls from user callbacks do not hand isolated win32k a foreign
         // user VA. Non-interactive services take the light path below.
-        d_a0 = capture_client_string_arg(
+        d_a0 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a0,
             false,
@@ -2675,7 +2680,7 @@ pub(super) unsafe fn syscall_win32k_route(
             lp.exit.faults as usize,
             scratch_base,
         );
-        d_a2 = capture_client_string_arg(
+        d_a2 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a2,
             false,
@@ -2683,7 +2688,7 @@ pub(super) unsafe fn syscall_win32k_route(
             lp.exit.faults as usize,
             scratch_base,
         );
-        d_a1 = capture_client_devmodew_arg(
+        d_a1 = capture_client_devmodew_arg(&mut arg_capture,
             pi as u64,
             d_a1,
             scratch_base,
@@ -2716,9 +2721,14 @@ pub(super) unsafe fn syscall_win32k_route(
                 open_dcw_hspool = hspool;
                 open_dcw_dhpdev_out = dhpdev_out;
                 if dhpdev_out != 0 {
-                    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed)
-                        % RC_ARG_CAPTURE_SLOTS;
-                    let staged_out = rc_arg_slot_base(slot);
+                    let staged_out = arg_capture.reserve_slot()
+                        .map(|slot| rc_arg_slot_base(slot as u64))
+                        .unwrap_or(0);
+                    if staged_out == 0 {
+                        // The ARG pool has no free slot. The root short-circuits this
+                        // call before provider entry below.
+                        open_dcw_stack_arg_count = 0;
+                    } else {
                     core::ptr::write_bytes(
                         staged_out as *mut u8,
                         0,
@@ -2727,6 +2737,7 @@ pub(super) unsafe fn syscall_win32k_route(
                     open_dcw_stack_args = [b_display, hspool, staged_out];
                     open_dcw_stack_arg_count = open_dcw_stack_args.len();
                     open_dcw_dhpdev_copyout = (dhpdev_out, staged_out);
+                    }
                 }
             }
         }
@@ -2821,7 +2832,7 @@ pub(super) unsafe fn syscall_win32k_route(
         let original_a1 = d_a1;
         let original_a2 = d_a2;
         let original_a3 = d_a3;
-        d_a1 = capture_client_string_arg(
+        d_a1 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a1,
             true,
@@ -2829,7 +2840,7 @@ pub(super) unsafe fn syscall_win32k_route(
             lp.exit.faults as usize,
             scratch_base,
         );
-        d_a2 = capture_client_string_arg(
+        d_a2 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a2,
             true,
@@ -2837,7 +2848,7 @@ pub(super) unsafe fn syscall_win32k_route(
             lp.exit.faults as usize,
             scratch_base,
         );
-        d_a3 = capture_client_string_arg(
+        d_a3 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a3,
             true,
@@ -2859,7 +2870,7 @@ pub(super) unsafe fn syscall_win32k_route(
                 prefill_client_large_string_pages_for(
                     pi as u64, process, d_a1, scratch_base, &reg, dll_pe_store.as_slice(),
                 );
-                try_capture_client_string_arg_for(
+                try_capture_client_string_arg_for(&mut arg_capture,
                     pi as u64, process, d_a1, true, true,
                     filled_pages, lp.exit.faults as usize, scratch_base,
                 )
@@ -2899,7 +2910,7 @@ pub(super) unsafe fn syscall_win32k_route(
         // at the executive boundary before isolated win32k's SpiSetWallpaper probes it.
         if d_a2 != 0 {
             let captured = nt_handler.capture_process_identity(pi).and_then(|process| {
-                try_capture_client_string_arg_for(
+                try_capture_client_string_arg_for(&mut arg_capture,
                     pi as u64, process, d_a2, false, false,
                     filled_pages, lp.exit.faults as usize, scratch_base,
                 )
@@ -2929,7 +2940,7 @@ pub(super) unsafe fn syscall_win32k_route(
         // installing cursor/icon frames. Stage that graph into provider-owned shared memory
         // so animated cursor setup cannot leave win32k with client-private aspcur/aicur
         // pointers that later fault during WM_PAINT icon drawing.
-        match stage_cursor_icon_data_args(
+        match stage_cursor_icon_data_args(&mut arg_capture,
             pi as u64,
             nt_handler.hosted_process_generation(pi).unwrap_or(0),
             d_a0,
@@ -2955,7 +2966,7 @@ pub(super) unsafe fn syscall_win32k_route(
         let captured_graph = register_class_process
             .ok_or(RegisterClassGraphCaptureError::Probe)
             .and_then(|process| {
-                capture_register_class_graph(
+                capture_register_class_graph(&mut arg_capture,
                     pi as u64,
                     process,
                     a0,
@@ -3038,7 +3049,7 @@ pub(super) unsafe fn syscall_win32k_route(
         == Some(nt_exe_image::HostedProcessRole::InteractiveShellBootstrap);
     let get_atom_name_capture = if lp.msg.m0 == 0x10ad {
         let capture = nt_handler.capture_process_identity(pi).and_then(|process| {
-            capture_get_atom_name_out(
+            capture_get_atom_name_out(&mut arg_capture,
                 pi as u64, process, a1, scratch_base,
             )
         });
@@ -3079,7 +3090,7 @@ pub(super) unsafe fn syscall_win32k_route(
             .then(|| nt_handler.capture_process_identity(pi))
             .flatten()
             .and_then(|process| {
-                capture_get_class_info_graph(
+                capture_get_class_info_graph(&mut arg_capture,
                     pi as u64,
                     process,
                     a1,
@@ -3104,7 +3115,7 @@ pub(super) unsafe fn syscall_win32k_route(
     };
     let get_class_name_capture = if lp.msg.m0 == 0x107c {
         let capture = nt_handler.capture_process_identity(pi).and_then(|process| {
-            capture_get_class_name_out(pi as u64, process, a2, scratch_base)
+            capture_get_class_name_out(&mut arg_capture, pi as u64, process, a2, scratch_base)
         });
         if let Some(capture) = capture {
             d_a2 = capture.desc_out;
@@ -3290,6 +3301,9 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut dispatch_entered = false;
     let mut dispatch_context = None;
     let mut uncertain_immediate_class_output = None;
+    let mut class_output_rejected_before_write = false;
+    let mut authenticated_handler_result = None;
+    let mut direct_outputs_settled = true;
     if register_class_invalid_parameter {
         // ReactOS' InvalidParameter path sets this Win32 error before returning a zero
         // class atom. The exact logical caller guards the root alias to the caller TEB.
@@ -3307,6 +3321,20 @@ pub(super) unsafe fn syscall_win32k_route(
     let (mut st, mut ok): (u64, bool) = if sc.wl_milestone_park {
         // The bootstrap milestone owner handles this intentional park below.
         (0, false)
+    } else if let Some(error) = arg_capture.error() {
+        // The provider has not entered. Cancel every pre-entry reservation on scope
+        // drop and return the service's ordinary zero failure value. Never forward
+        // an unstaged pointer or reuse a slot held by a parked dispatch.
+        if ARG_CAPTURE_REFUSAL_TRACE.fetch_add(1, Ordering::Relaxed) < 16 {
+            print_str(b"[win32k-arg-capture] pre-entry refusal dispatch/ssn/error=");
+            print_u64(dispatch_id);
+            print_str(b"/0x");
+            print_hex_u64(lp.msg.m0);
+            print_str(b"/");
+            print_u64(error as u64);
+            print_str(b"\n");
+        }
+        (0, true)
     } else if message_output_stage_failed {
         (0xC000_009A, true)
     } else if paint_output_stage_failed {
@@ -3863,6 +3891,8 @@ pub(super) unsafe fn syscall_win32k_route(
             &mut dispatch_entered,
             &mut dispatch_context,
         );
+        authenticated_handler_result = dispatch_return
+            .and_then(nt_user_callback::DispatchReturn::handler_value);
         trace_cursor_lookup_owner(
             "provider-return", client, lp.msg.m0, dispatch_id,
             dispatch_context.map(|context| context.lane),
@@ -3939,7 +3969,16 @@ pub(super) unsafe fn syscall_win32k_route(
                         uncertain_immediate_class_output = Some(plan);
                         r = (0, false);
                     }
-                    Err(_) => r = plan.failure_result(),
+                    Err(crate::service_sec_image::win32k_staged_output::CopyBackFailed::BeforeClientWrite)
+                        if class_output =>
+                    {
+                        class_output_rejected_before_write = true;
+                        r = plan.failure_result();
+                    }
+                    Err(_) => {
+                        direct_outputs_settled = false;
+                        r = plan.failure_result();
+                    }
                 }
             }
         }
@@ -3960,6 +3999,7 @@ pub(super) unsafe fn syscall_win32k_route(
                     bytes,
                     scratch_base,
                 ) {
+                    direct_outputs_settled = false;
                     r = (0, true);
                 }
             }
@@ -4323,6 +4363,7 @@ pub(super) unsafe fn syscall_win32k_route(
                 output,
                 scratch_base,
             ) {
+                direct_outputs_settled = false;
                 let failures = WIN32K_MSG_COPY_FAILURES.fetch_add(1, Ordering::Relaxed);
                 if failures < 8 {
                     print_str(b"[win32k-svc] GUI MSG copy-out failed ssn=0x");
@@ -4591,6 +4632,38 @@ pub(super) unsafe fn syscall_win32k_route(
             a1, a2, a3,
             Some((st, ok, callback_suspended, sc.component_suspension_park_request)),
         );
+    }
+    if dispatch_entered && !callback_suspended && !handoff.parked
+        && !sc.redirected_user_callback
+    {
+        let outputs_settled = ok && direct_outputs_settled
+            && (authenticated_handler_result == Some(st)
+                || (class_output_rejected_before_write && st == 0));
+        let exact = dispatch_context.map(|dispatch| nt_user_callback::SharedPageLeaseIdentity {
+            dispatch,
+            client: win32k_glue::shared_page_client_identity(dispatch_client),
+        });
+        if let Err(error) = crate::win32k_arg_capture::complete_dispatch(
+            dispatch_id, exact, dispatch_return,
+            authenticated_handler_result.unwrap_or(st), outputs_settled,
+        ) {
+            print_str(b"[win32k-arg-capture] direct completion retained dispatch/error=");
+            print_u64(dispatch_id);
+            print_str(b"/");
+            print_u64(error as u64);
+            print_str(b"\n");
+            // The provider may still own a captured input or an output write.
+            // Keep this caller and its Reply fenced rather than report success.
+            let _ = fence_win32k_handoff_caller(b"arg-capture-unsettled", pi, current_tid, lp.msg.m0);
+            procs[pi].faults = lp.exit.faults;
+            procs[pi].first = lp.exit.first;
+            procs[pi].ntfaults = lp.exit.ntfaults;
+            pfilled[pi] = *filled_pages;
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = lp.msg.m0;
+            lp.exit.record(b"win32k-arg-capture-retained");
+            return ControlFlow::Break(Turn::Exit);
+        }
     }
     }
     ControlFlow::Continue(())

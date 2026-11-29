@@ -1481,6 +1481,8 @@ const WIN32K_STATIC_IMPORT_ALIGN: u64 = 0x0010_0000;
 #[derive(Clone, Copy)]
 pub(crate) struct CompletedWin32kDispatch {
     pub dispatch_context: Option<nt_user_callback::DispatchContext>,
+    /// The original provider-entry client, retained across callback and wait paths.
+    pub arg_client: Option<nt_user_callback::SharedPageClientIdentity>,
     pub dispatch_return: Option<nt_user_callback::DispatchReturn>,
     pub batch_records: u64,
     pub logical_caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
@@ -1502,6 +1504,7 @@ impl CompletedWin32kDispatch {
     pub(crate) const fn new(ssn: u64, args: [u64; 4], caller_sp: u64, status: u64) -> Self {
         Self {
             dispatch_context: None,
+            arg_client: None,
             logical_caller: None,
             dispatch_return: None,
             batch_records: 0,
@@ -1514,6 +1517,13 @@ impl CompletedWin32kDispatch {
             arg_snapshot_len: 0,
             arg_snapshot: [0; COMPLETED_ARG_SNAPSHOT_BYTES],
         }
+    }
+
+    pub(crate) fn arg_lease(self) -> Option<nt_user_callback::SharedPageLeaseIdentity> {
+        Some(nt_user_callback::SharedPageLeaseIdentity {
+            dispatch: self.dispatch_context?,
+            client: self.arg_client?,
+        })
     }
 
     pub(crate) unsafe fn capture_arg_snapshot(&mut self, len: u64) -> bool {
@@ -4238,12 +4248,10 @@ pub(crate) unsafe fn restart_staged_user_callback_context(
         floating_point: None,
         debug: None,
     };
-    matches!(
-        crate::spawn_hosts::shared_ingress::owner::runtime::restart_hosted(
-            reply, context.client_tcb, &update,
-        ),
-        Ok(Ok(()))
-    )
+    let restart = crate::spawn_hosts::shared_ingress::owner::runtime::restart_hosted(
+        reply, context.client_tcb, &update,
+    );
+    matches!(restart, Ok(Ok(())))
 }
 
 pub(crate) unsafe fn tcb_unset_breakpoint(tcb: u64, bp_num: u64) -> u64 {
@@ -5165,6 +5173,7 @@ unsafe fn complete_resumed_dispatch(
         pump.result,
     );
     completed.dispatch_context = Some(dispatch);
+    completed.arg_client = Some(shared_page_client_identity(client));
     completed.logical_caller = client.logical_caller;
     completed.dispatch_return = pump.dispatch_return;
     completed.batch_records = completed_gdi_batch_records(pump.dispatch_return, pump.result, pump.completed);
@@ -5386,6 +5395,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
         pump.result,
     );
     completed.dispatch_context = Some(pending.dispatch);
+    completed.arg_client = Some(shared_page_client_identity(client));
     completed.logical_caller = client.logical_caller;
     completed.dispatch_return = pump.dispatch_return;
     completed.batch_records = completed_gdi_batch_records(pump.dispatch_return, pump.result, pump.completed);
@@ -6400,6 +6410,7 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         component.result,
     );
     outer_dispatch.dispatch_context = Some(dispatch_context);
+    outer_dispatch.arg_client = Some(shared_page_client_identity(completed_context));
     outer_dispatch.logical_caller = completed_logical_caller;
     outer_dispatch.dispatch_return = component.dispatch_return;
     outer_dispatch.batch_records = completed_gdi_batch_records(
@@ -8088,12 +8099,11 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         }
     }
     // #419: the page's writer from here until this dispatch parks or completes.
+    let exact_page = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch, client: shared_page_client_identity(client),
+    };
     if !crate::win32k_shared_page_authority::promote_page(
-        page_reservation,
-        nt_user_callback::SharedPageLeaseIdentity {
-            dispatch, client: shared_page_client_identity(client),
-        },
-        b"funnel-publish",
+        page_reservation, exact_page, b"funnel-publish",
     ) {
         if let Some(ticket) = displaced_parent {
             let _ = crate::nested_restore_owner::abort_displaced_shared_resume(ticket);
@@ -8103,6 +8113,17 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         } else if registered_client {
             unregister_win32k_dispatch_client(dispatch_id, client.pi, client.tid, client.badge);
         }
+        return (nt_process::STATUS_INVALID_PARAMETER as u64, false).into();
+    }
+    if let Err(error) = crate::win32k_arg_capture::enter(page_reservation, exact_page) {
+        // An ARG slot may not be exposed to the provider under an unmatched lane.
+        // The page and all such slots remain owned for diagnosis; no request was
+        // published, so the caller is never told that its syscall completed.
+        print_str(b"[win32k-arg-capture] exact entry refused dispatch/error=");
+        print_u64(dispatch_id);
+        print_str(b"/");
+        print_u64(error as u64);
+        print_str(b"\n");
         return (nt_process::STATUS_INVALID_PARAMETER as u64, false).into();
     }
     let previous_dispatch = publish_initial_win32k_request(

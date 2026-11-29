@@ -5,6 +5,7 @@ use crate::exec_handler::HostedCreatePublication;
 use crate::fault_stack_diagnostics::read_fault_stack_word;
 use crate::*;
 use nt_user_host::hosted_return_target::HostedReturnTarget;
+use crate::win32k_arg_capture::CaptureScope;
 
 #[path = "child_main_publication.rs"]
 pub(crate) mod child_main_publication;
@@ -3838,6 +3839,7 @@ unsafe fn drain_deferred_user_callback_returns(
         let mut retained_reply = false;
         let mut staged_context = None;
         let mut action = nt_user_callback::CompletedCallbackAction::Quarantine;
+        let mut completed_arg_terminal = None;
         if let Some(completion) = completion {
             let completion_pi = deferred.pi as usize;
             effects_ok = completion_pi < MAX_PI;
@@ -3902,6 +3904,12 @@ unsafe fn drain_deferred_user_callback_returns(
                             );
                             effects_ok = action != nt_user_callback::CompletedCallbackAction::Quarantine;
                             outer_dispatch_completed = effects_ok;
+                            if effects_ok {
+                                completed_arg_terminal = Some((
+                                    dispatch.dispatch_context.map(|context| context.dispatch_id).unwrap_or(0),
+                                    dispatch.arg_lease(), dispatch.dispatch_return, dispatch.status,
+                                ));
+                            }
                         }
                     } else if effects_ok {
                         action = nt_user_callback::CompletedCallbackAction::RestartUnchanged;
@@ -4000,9 +4008,24 @@ unsafe fn drain_deferred_user_callback_returns(
             quarantine_deferred_user_callback_return(slot, deferred, staged_context, None);
             continue;
         }
-        if action == nt_user_callback::CompletedCallbackAction::Quarantine
-            || !win32k_glue::restart_staged_user_callback_context(context, deferred.reply_cap)
-        {
+        if action == nt_user_callback::CompletedCallbackAction::Quarantine {
+            quarantine_deferred_user_callback_return(slot, deferred, staged_context, None);
+            continue;
+        }
+        if let Some((dispatch_id, exact, returned, result)) = completed_arg_terminal {
+            if let Err(error) = crate::win32k_arg_capture::complete_dispatch(
+                dispatch_id, exact, returned, result, true,
+            ) {
+                print_str(b"[win32k-arg-capture] retained callback terminal dispatch/error=");
+                print_u64(dispatch_id);
+                print_str(b"/");
+                print_u64(error as u64);
+                print_str(b"\n");
+                quarantine_deferred_user_callback_return(slot, deferred, staged_context, None);
+                continue;
+            }
+        }
+        if !win32k_glue::restart_staged_user_callback_context(context, deferred.reply_cap) {
             quarantine_deferred_user_callback_return(slot, deferred, staged_context, None);
             continue;
         }
@@ -9982,16 +10005,14 @@ unsafe fn observe_completed_dialog_modal_dispatch(
     let _ = winlogon_dialog_modal_observe(dispatch.ssn, dispatch.status, hwnd, message);
 }
 
-/// Capture region inside the shared win32k ARG frame (4 pages, mapped in BOTH the executive and
-/// win32k). SSN 0x10FA (`NtUserProcessConnect`) uses the frame from offset 0, so captures live in the
-/// upper pages. Slots are handed out ROUND-ROBIN: window creation re-enters win32k through user-mode
-/// callbacks (WM_NCCREATE/WM_CREATE ...), so a nested dispatch must not clobber an outer capture.
-const RC_ARG_CAPTURE_BASE: u64 = 0x1000;
+/// Capture region in dedicated shared win32k ARG pages, after the four general marshal pages.
+/// Each slot has an exact dispatch owner until the authenticated provider return and its caller
+/// outputs settle; nested callbacks cannot overwrite a parked capture.
 const RC_ARG_CAPTURE_SLOT: u64 = 0x0240;
-const RC_ARG_CAPTURE_SLOTS: u64 = 0x0010;
+const RC_ARG_CAPTURE_SLOTS: u64 = crate::win32k_arg_capture::SLOT_COUNT as u64;
 const _: () = assert!(
-    RC_ARG_CAPTURE_BASE + RC_ARG_CAPTURE_SLOT * RC_ARG_CAPTURE_SLOTS
-        <= win32k_subsystem::WIN32K_ARG_GENERAL_BYTES
+    RC_ARG_CAPTURE_SLOT * RC_ARG_CAPTURE_SLOTS
+        <= win32k_subsystem::WIN32K_ARG_CAPTURE_FRAMES * 0x1000
 );
 const RC_CLASS_MENU_DESC_OFF: u64 = 0x0080;
 const RC_CLASS_MENU_BUF_OFF: u64 = 0x00A0;
@@ -10005,8 +10026,8 @@ const DEVMODEW_MIN_BYTES: usize = 0x48;
 /// Covers a MAX_PATH UTF-16 wallpaper name plus its terminator within one capture slot.
 const RC_ARG_BUF_CAP: u64 = RC_ARG_CAPTURE_SLOT - 0x20;
 const RC_WALLPAPER_MAX_BYTES: u64 = 260 * 2;
-static RC_ARG_CAPTURE_NEXT: AtomicU64 = AtomicU64::new(0);
 static REGISTER_CLASS_CAPTURE_REJECT_TRACE: AtomicU64 = AtomicU64::new(0);
+static ARG_CAPTURE_REFUSAL_TRACE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct CapturedStringArg {
@@ -10030,6 +10051,7 @@ struct CapturedStringArg {
 /// own probe when capture fails; exact-witness callers use `try_capture_client_string_arg_for`
 /// and fail the request before provider dispatch instead.
 unsafe fn capture_client_string_arg(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     sp_va: u64,
     large: bool,
@@ -10037,12 +10059,13 @@ unsafe fn capture_client_string_arg(
     nfilled: usize,
     scratch_base: u64,
 ) -> u64 {
-    try_capture_client_string_arg(pi, sp_va, large, false, filled_pages, nfilled, scratch_base)
+    try_capture_client_string_arg(arg_capture, pi, sp_va, large, false, filled_pages, nfilled, scratch_base)
         .map(|capture| capture.desc)
         .unwrap_or(sp_va)
 }
 
 unsafe fn try_capture_client_string_arg(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     sp_va: u64,
     large: bool,
@@ -10051,12 +10074,13 @@ unsafe fn try_capture_client_string_arg(
     nfilled: usize,
     scratch_base: u64,
 ) -> Option<CapturedStringArg> {
-    try_capture_client_string_arg_impl(
+    try_capture_client_string_arg_impl(arg_capture,
         pi, None, sp_va, large, capture_empty_buffer, scratch_base,
     )
 }
 
 unsafe fn try_capture_client_string_arg_for(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
     sp_va: u64,
@@ -10066,7 +10090,7 @@ unsafe fn try_capture_client_string_arg_for(
     nfilled: usize,
     scratch_base: u64,
 ) -> Option<CapturedStringArg> {
-    try_capture_client_string_arg_impl(
+    try_capture_client_string_arg_impl(arg_capture,
         pi, Some(process), sp_va, large, capture_empty_buffer, scratch_base,
     )
 }
@@ -10102,6 +10126,7 @@ unsafe fn client_read_u64_for(
 }
 
 unsafe fn try_capture_client_string_arg_impl(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process: Option<nt_memory_manager::ProcessIdentity>,
     sp_va: u64,
@@ -10125,7 +10150,7 @@ unsafe fn try_capture_client_string_arg_impl(
     };
     let terminator_bytes = if ansi { 1 } else { 2 };
     let stage_buffer = length != 0 || (capture_empty_buffer && buffer != 0);
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let slot = arg_capture.reserve_slot()? as u64;
     let desc = rc_arg_slot_base(slot);
     let buf = desc + 0x20;
     let captured_buffer = if stage_buffer {
@@ -10182,6 +10207,7 @@ unsafe fn try_capture_client_string_arg_impl(
 }
 
 unsafe fn capture_client_devmodew_arg(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     devmode: u64,
     scratch_base: u64,
@@ -10215,7 +10241,8 @@ unsafe fn capture_client_devmodew_arg(
         return devmode;
     }
 
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let Some(slot) = arg_capture.reserve_slot() else { return devmode };
+    let slot = slot as u64;
     let staged = rc_arg_slot_base(slot);
     core::ptr::write_bytes(staged as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
     let mut bytes = [0u8; RC_ARG_CAPTURE_SLOT as usize];
@@ -10232,6 +10259,7 @@ unsafe fn capture_client_devmodew_arg(
 }
 
 unsafe fn capture_required_client_unicode_string_arg(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
     descriptor: u64,
@@ -10255,7 +10283,7 @@ unsafe fn capture_required_client_unicode_string_arg(
         return None;
     }
 
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let slot = arg_capture.reserve_slot()? as u64;
     let desc = rc_arg_slot_base(slot);
     let buf = desc + 0x20;
     core::ptr::write_bytes(desc as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
@@ -10403,7 +10431,7 @@ impl CapturedGetIconInfo {
 }
 
 fn rc_arg_slot_base(slot: u64) -> u64 {
-    win32k_subsystem::WIN32K_ARG_VADDR + RC_ARG_CAPTURE_BASE + slot * RC_ARG_CAPTURE_SLOT
+    win32k_subsystem::WIN32K_ARG_CAPTURE_BASE + slot * RC_ARG_CAPTURE_SLOT
 }
 
 fn is_int_resource_value(value: u64) -> bool {
@@ -10411,6 +10439,7 @@ fn is_int_resource_value(value: u64) -> bool {
 }
 
 unsafe fn capture_get_class_info_graph(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
     class_name: u64,
@@ -10425,8 +10454,8 @@ unsafe fn capture_get_class_info_graph(
     if class_name == 0 || wnd_class == 0 {
         return None;
     }
-    let class_slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
-    let out_slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let class_slot = arg_capture.reserve_slot()? as u64;
+    let out_slot = arg_capture.reserve_slot()? as u64;
     let class_base = rc_arg_slot_base(class_slot);
     let out_base = rc_arg_slot_base(out_slot);
     core::ptr::write_bytes(class_base as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
@@ -10505,6 +10534,7 @@ unsafe fn copy_back_get_class_info(
 }
 
 unsafe fn capture_get_class_name_out(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
     class_name: u64,
@@ -10534,7 +10564,7 @@ unsafe fn capture_get_class_name_out(
         return None;
     }
 
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let slot = arg_capture.reserve_slot()? as u64;
     let desc_out = rc_arg_slot_base(slot);
     let buffer_out = desc_out + 0x20;
     core::ptr::write_bytes(desc_out as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
@@ -10588,6 +10618,7 @@ unsafe fn copy_back_get_class_name(
 }
 
 unsafe fn capture_get_atom_name_out(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
     atom_name: u64,
@@ -10609,7 +10640,7 @@ unsafe fn capture_get_atom_name_out(
     }
 
     let staged_max = (maximum as u64).min(RC_ARG_BUF_CAP) as u16;
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let slot = arg_capture.reserve_slot()? as u64;
     let desc_out = rc_arg_slot_base(slot);
     let buffer_out = desc_out + 0x20;
     core::ptr::write_bytes(desc_out as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
@@ -10675,6 +10706,7 @@ unsafe fn stage_session_atom_name(
 }
 
 unsafe fn stage_unicode_string_output_for_win32k(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     descriptor: u64,
     scratch_base: u64,
@@ -10700,7 +10732,7 @@ unsafe fn stage_unicode_string_output_for_win32k(
         return None;
     }
 
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let slot = arg_capture.reserve_slot()? as u64;
     let desc_out = rc_arg_slot_base(slot);
     let buffer_out = desc_out + GET_ICON_INFO_STRING_BUF_OFF;
     core::ptr::write_bytes(desc_out as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
@@ -10730,6 +10762,7 @@ enum RegisterClassGraphCaptureError {
 }
 
 unsafe fn capture_register_class_graph(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
     wnd_class: u64,
@@ -10757,9 +10790,8 @@ unsafe fn capture_register_class_graph(
         return Err(RegisterClassGraphCaptureError::Probe);
     }
 
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
-    let base =
-        win32k_subsystem::WIN32K_ARG_VADDR + RC_ARG_CAPTURE_BASE + slot * RC_ARG_CAPTURE_SLOT;
+    let slot = arg_capture.reserve_slot().ok_or(RegisterClassGraphCaptureError::Probe)? as u64;
+    let base = win32k_subsystem::WIN32K_ARG_CAPTURE_BASE + slot * RC_ARG_CAPTURE_SLOT;
     let wnd_out = base;
     let menu_out = base + WNDCLASSEXW_SIZE as u64 + 0x10;
     let menu_desc_out = base + RC_CLASS_MENU_DESC_OFF;
@@ -10991,6 +11023,7 @@ unsafe fn capture_find_existing_cursor_key(
 }
 
 unsafe fn stage_cursor_lookup_args(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     module_descriptor: u64,
     resource_descriptor: u64,
@@ -10999,7 +11032,7 @@ unsafe fn stage_cursor_lookup_args(
     nfilled: usize,
     scratch_base: u64,
 ) -> Option<(u64, u64, u64)> {
-    let module = try_capture_client_string_arg(
+    let module = try_capture_client_string_arg(arg_capture,
         pi,
         module_descriptor,
         false,
@@ -11008,7 +11041,7 @@ unsafe fn stage_cursor_lookup_args(
         nfilled,
         scratch_base,
     )?;
-    let resource = try_capture_client_string_arg(
+    let resource = try_capture_client_string_arg(arg_capture,
         pi,
         resource_descriptor,
         false,
@@ -11030,7 +11063,7 @@ unsafe fn stage_cursor_lookup_args(
         return None;
     }
 
-    let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
+    let slot = arg_capture.reserve_slot()? as u64;
     let param_out = rc_arg_slot_base(slot);
     core::ptr::write_bytes(param_out as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
     core::ptr::copy_nonoverlapping(params.as_ptr(), param_out as *mut u8, params.len());
@@ -11074,6 +11107,7 @@ unsafe fn capture_cursor_set_data_key(
 }
 
 unsafe fn stage_optional_cursor_string_arg(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     descriptor: u64,
     filled_pages: &[u64],
@@ -11083,7 +11117,7 @@ unsafe fn stage_optional_cursor_string_arg(
     if descriptor == 0 {
         return Some(0);
     }
-    try_capture_client_string_arg(
+    try_capture_client_string_arg(arg_capture,
         pi,
         descriptor,
         false,
@@ -11100,6 +11134,7 @@ unsafe fn stage_optional_cursor_string_arg(
 /// `ajifRate` into kernel memory and rewrites the three pointers. The isolated provider needs the
 /// same ownership boundary because the original pointers are process-private client VAs.
 unsafe fn stage_cursor_icon_data_args(
+    arg_capture: &mut CaptureScope,
     pi: u64,
     process_generation: u64,
     hcursor: u64,
@@ -11110,14 +11145,14 @@ unsafe fn stage_cursor_icon_data_args(
     nfilled: usize,
     scratch_base: u64,
 ) -> Option<(u64, u64, u64, win32k_bulk_mapping::BulkStage)> {
-    let staged_module = stage_optional_cursor_string_arg(
+    let staged_module = stage_optional_cursor_string_arg(arg_capture,
         pi,
         module_descriptor,
         filled_pages,
         nfilled,
         scratch_base,
     )?;
-    let staged_resource = stage_optional_cursor_string_arg(
+    let staged_resource = stage_optional_cursor_string_arg(arg_capture,
         pi,
         resource_descriptor,
         filled_pages,

@@ -118,3 +118,24 @@ fn only_exact_settled_handler_return_releases_an_entered_slot() {
         "terminal release is one-shot"
     );
 }
+
+#[test]
+fn missing_physical_return_can_be_distinguished_from_a_dispatch_without_slots() {
+    let mut slots = ArgSlotPool::<1>::new();
+    assert!(!slots.has_dispatch(91));
+    let outer = owner(91, 1);
+    let lease = slots.reserve(outer).unwrap();
+    assert!(slots.has_dispatch(91));
+    slots.enter(outer, entered(outer, 7)).unwrap();
+    assert!(slots.has_dispatch(91));
+    assert!(!slots.has_dispatch(92));
+    slots.complete(
+        entered(outer, 7),
+        DispatchReturn::HandlerReturned(1),
+        1,
+        true,
+    )
+    .unwrap();
+    assert!(!slots.has_dispatch(91));
+    assert!(!slots.owns(lease, outer));
+}
