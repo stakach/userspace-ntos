@@ -39,14 +39,15 @@ fn every_retained_settlement_arm_waits_and_records_no_exit() {
             assert!(!arm.contains("exit.record("), "{file} exits on Retained: {arm}");
         }
     }
-    assert_eq!(retained_arms, 4, "every root settlement site has an explicit Retained arm");
+    assert_eq!(retained_arms, 5, "every root settlement site has an explicit Retained arm");
 }
 
 #[test]
 fn exit_reasons_reachable_from_settlement_are_blocked_only() {
     let maintenance = EXECUTOR[0].1;
     for arm in arms(maintenance, "ConnectPumpSettlement::Blocked =>") {
-        assert!(arm.contains("add-device-connect-blocked") || arm.contains("queued-callback-unsettled"),
+        assert!(arm.contains("add-device-connect-blocked") || arm.contains("queued-callback-unsettled")
+            || arm.contains("start-child-callback-blocked"),
             "unexpected Blocked exit: {arm}");
     }
     for reason in ["add-device-connect-retained"] {
