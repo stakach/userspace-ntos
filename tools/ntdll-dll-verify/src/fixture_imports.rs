@@ -26,13 +26,6 @@ pub(crate) fn registry_run_contract() -> ImportContract {
     imports
 }
 
-pub(crate) fn class_output_contract() -> ImportContract {
-    let mut imports = process_receipt_contract();
-    imports.insert(("win32u.dll", "NtUserGetForegroundWindow"));
-    imports.insert(("win32u.dll", "NtUserGetClassName"));
-    imports
-}
-
 fn require(condition: bool, message: &str) -> Result<(), String> {
     condition.then_some(()).ok_or_else(|| message.to_owned())
 }

@@ -1,9 +1,7 @@
 //! Strict build-only checks for the isolated win32k SEH probe fixtures.
 mod fixture_imports;
 
-use fixture_imports::{
-    class_output_contract, process_receipt_contract, registry_run_contract, ImportContract,
-};
+use fixture_imports::{process_receipt_contract, registry_run_contract, ImportContract};
 use std::{path::Path, process::ExitCode};
 
 fn contract(gui: bool) -> ImportContract {
@@ -12,6 +10,13 @@ fn contract(gui: bool) -> ImportContract {
     }
     let mut imports = process_receipt_contract();
     imports.insert(("win32u.dll", "NtGdiCombineTransform"));
+    imports
+}
+
+fn class_output_contract() -> ImportContract {
+    let mut imports = process_receipt_contract();
+    imports.insert(("win32u.dll", "NtUserGetForegroundWindow"));
+    imports.insert(("win32u.dll", "NtUserGetClassName"));
     imports
 }
 
