@@ -367,6 +367,18 @@ impl<E: Copy + Eq> Queue<E> {
         })
     }
 
+    /// Confirm that this queue still retains the exact entered cancellation. A copied claim
+    /// from another queue or a retired row cannot authorize an executor teardown effect.
+    pub fn cancel_claim_is_current(&self, claim: CancelClaim<E>) -> bool {
+        if self.identity == 0 || claim.queue_identity != self.identity {
+            return false;
+        }
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.phase == WaitPhase::CancelEntered && slot.waiter == claim.waiter)
+    }
+
     /// A positive due receipt may retire only the same due-entered activation.
     pub fn finish_due_exact(&mut self, claim: DueClaim<E>, completed: bool) -> Option<Waiter<E>> {
         if !completed || self.identity == 0 || claim.queue_identity != self.identity {

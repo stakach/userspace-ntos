@@ -883,3 +883,78 @@ fn entered_executor_due_requires_the_park_ticket_and_current_queue_phase() {
     );
     assert!(root_queue.has_thread_exact(root_due.waiter()));
 }
+
+#[test]
+fn entered_executor_cancel_requires_its_park_ticket_and_physical_queue() {
+    let fixture = job();
+    let waiter = executor_timer_waiter(fixture.job, binding(), 9);
+    let now = TimeSnapshot {
+        monotonic_100ns: 110,
+        system_time_100ns: 1_000,
+        clock_generation: 0,
+    };
+    let mut queue = DelayQueue::<LiveJobId>::new();
+    let sequence = queue.insert(waiter).unwrap();
+    let parked = crate::delay_timer_ticket::checked_executor_timer_wait(
+        &queue,
+        sequence,
+        fixture.job,
+    )
+    .unwrap();
+    let due = queue.begin_due(now).unwrap();
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&queue, due, parked),
+        Some(due),
+    );
+
+    let cancel = queue.begin_cancel_exact(due.waiter()).unwrap();
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&queue, due, parked),
+        None,
+        "entered cancellation supersedes the due claim",
+    );
+    assert_eq!(queue.finish_due_exact(due, true), None);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_cancel(&queue, cancel, parked),
+        Some(cancel),
+    );
+    assert_eq!(queue.finish_cancel_exact(cancel, false), None);
+    assert!(queue.has_thread_exact(cancel.waiter()));
+
+    let mut foreign_queue = DelayQueue::<LiveJobId>::new();
+    let foreign_sequence = foreign_queue.insert(waiter).unwrap();
+    assert_eq!(foreign_sequence, sequence);
+    let foreign_parked = crate::delay_timer_ticket::checked_executor_timer_wait(
+        &foreign_queue,
+        foreign_sequence,
+        fixture.job,
+    )
+    .unwrap();
+    let foreign_due = foreign_queue.begin_due(now).unwrap();
+    let foreign_cancel = foreign_queue.begin_cancel_exact(foreign_due.waiter()).unwrap();
+    assert_eq!(foreign_cancel.waiter(), cancel.waiter());
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_cancel(&foreign_queue, cancel, parked),
+        None,
+        "another queue cannot present this queue's cancellation claim",
+    );
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_cancel(
+            &foreign_queue,
+            foreign_cancel,
+            parked,
+        ),
+        None,
+        "a park ticket from another queue cannot authorize its current cancellation",
+    );
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_cancel(
+            &foreign_queue,
+            foreign_cancel,
+            foreign_parked,
+        ),
+        Some(foreign_cancel),
+    );
+    assert!(foreign_queue.has_thread_exact(foreign_cancel.waiter()));
+    assert_eq!(queue.finish_cancel_exact(cancel, true), Some(cancel.waiter()));
+}

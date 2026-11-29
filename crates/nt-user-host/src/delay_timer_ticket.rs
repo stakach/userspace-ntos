@@ -5,7 +5,7 @@
 //! entry owned by that live job and the same hosted thread activation.
 
 use nt_component_suspension::{ExecutorTimerWait, LiveJobId};
-use nt_delay_execution::{DueClaim, Queue, WaitOwner};
+use nt_delay_execution::{CancelClaim, DueClaim, Queue, WaitOwner};
 
 pub fn checked_executor_timer_wait(
     queue: &Queue<LiveJobId>,
@@ -52,4 +52,23 @@ pub fn checked_executor_timer_due(
         return None;
     }
     Some(due)
+}
+
+/// A Stop may cancel a due effect already entered. Admit only the current cancellation of the
+/// same queue row that issued the parked executor ticket; an uncertain effect retains both.
+pub fn checked_executor_timer_cancel(
+    queue: &Queue<LiveJobId>,
+    cancel: CancelClaim<LiveJobId>,
+    parked: ExecutorTimerWait,
+) -> Option<CancelClaim<LiveJobId>> {
+    let waiter = cancel.waiter();
+    if !queue.cancel_claim_is_current(cancel)
+        || queue.identity()?.get() != parked.queue_identity()
+        || waiter.owner != WaitOwner::Executor(parked.job())
+        || waiter.sequence != parked.queue_sequence()
+        || waiter.activation.thread_generation != parked.thread_generation()
+    {
+        return None;
+    }
+    Some(cancel)
 }
