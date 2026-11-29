@@ -222,6 +222,7 @@ pub(super) unsafe fn retain_capture_refused(
 
 static DELIVERY_FAILURES: AtomicU64 = AtomicU64::new(0);
 static SHARED_RETURN_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_BITBLT_OUTPUT_TRACES: AtomicU64 = AtomicU64::new(0);
 static RETIRED: AtomicU64 = AtomicU64::new(0);
 static CALLBACK_HANDOFFS: AtomicU64 = AtomicU64::new(0);
 
@@ -712,6 +713,21 @@ unsafe fn process_output(
     let action = nt_user_callback::decide_completed_callback(
         dispatch.ssn, dispatch.status, dispatch.dispatch_return, effect,
     );
+    if action == nt_user_callback::CompletedCallbackAction::Quarantine
+        && dispatch.ssn == 0x1008
+        && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        && client.role == Some(HostedThreadRole::WinlogonWorker { slot: 1 })
+        && WINLOGON_BITBLT_OUTPUT_TRACES.fetch_add(1, Ordering::Relaxed) < 32
+    {
+        let mut record = nt_printf::record::RecordBuffer::<384>::new();
+        let _ = writeln!(record,
+            "[winlogon-bitblt-output] pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} dispatch={:?} effect={:?} status=0x{:x} return={:?}",
+            client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
+            dispatch.dispatch_context.map(|context| (context.dispatch_id, context.lane)),
+            effect, dispatch.status, dispatch.dispatch_return,
+        );
+        sel4_rt::print_record(record.bytes());
+    }
     match action {
         nt_user_callback::CompletedCallbackAction::RestartUnchanged => {}
         nt_user_callback::CompletedCallbackAction::RestartWithZero => terminal.status = 0,
