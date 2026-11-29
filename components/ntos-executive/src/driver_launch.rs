@@ -257,6 +257,44 @@ pub(crate) unsafe fn trace_pending_start_child_root_gate() {
     print_u64(retryable); print_str(b"/"); print_u64(gates); print_str(b"\n");
 }
 
+/// The actual flat-root START selector gate, sampled after callback settlement. Keep the
+/// local AddDevice turn separate from the global fence: either can prevent selection.
+pub(crate) fn trace_start_child_selector_gate(
+    steps: usize,
+    local_add_device: Option<(u64, nt_driver_start::PendingOperationReservation)>,
+    add_device_exclusive: bool,
+    queued_callback_exclusive: bool,
+    queued_callback_unsettled: bool,
+    generic_file_unsettled: bool,
+    hook_source_unsettled: bool,
+) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (retained, ready, refused, retryable) =
+        hosted_backend_pumps::start_child_probe(hosted_admission_epoch());
+    if retained == 0 { return; }
+    let gates = u64::from(local_add_device.is_some())
+        | (u64::from(add_device_exclusive) << 1)
+        | (u64::from(queued_callback_exclusive) << 2)
+        | (u64::from(queued_callback_unsettled) << 3)
+        | (u64::from(generic_file_unsettled) << 4)
+        | (u64::from(hook_source_unsettled) << 5)
+        | (u64::from(steps >= 64) << 6);
+    let owner_slot = local_add_device.map_or(0, |(_, owner)| owner.slot() as u64);
+    let state = retained.min(0xff) | (ready.min(0xff) << 8)
+        | (refused.min(0xff) << 16) | (retryable.min(0xff) << 24)
+        | (gates << 32) | (owner_slot.min(0xff) << 40)
+        | ((steps as u64).min(0xff) << 48);
+    let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if LAST.swap(state, Ordering::Relaxed) == state && n > 8 && !n.is_power_of_two() { return; }
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    let _ = writeln!(record,
+        "[start-child-select] n/retained/ready/refused/retryable/steps/gates={}/{}/{}/{}/{}/{}/{} local-owner={:?}",
+        n, retained, ready, refused, retryable, steps, gates, local_add_device);
+    sel4_rt::print_record(record.bytes());
+}
+
 /// Whether a kept backend pump returned since the last call (#420). The root opens its hosted
 /// I/O pass on this, so a kept return is collected without an unrelated trigger.
 pub(crate) fn take_backend_pump_return_wake() -> bool {

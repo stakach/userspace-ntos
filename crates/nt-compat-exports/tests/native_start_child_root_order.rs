@@ -249,8 +249,14 @@ fn ready_start_child_runs_after_callback_settlement_before_new_add_device_admiss
     let child_statement = calls_in_stmt(&root.body.stmts[start[0]]);
     assert!(child_statement.contains(&"settle_queued_callbacks".to_string()));
     assert!(child_statement.contains(&"settle_suspended_file_pumps".to_string()));
-    assert!(child_statement.contains(&"generic_file_pump_unsettled_after".to_string()));
-    assert!(child_statement.contains(&"hook_source_unsettled".to_string()));
+    let earlier_calls = root.body.stmts[..start[0]]
+        .iter().flat_map(calls_in_stmt).collect::<Vec<_>>();
+    assert!(earlier_calls.contains(&"generic_file_pump_unsettled_after".to_string()));
+    assert!(earlier_calls.contains(&"hook_source_unsettled".to_string()));
+    let mut selector_paths = Paths::default();
+    selector_paths.visit_stmt(&root.body.stmts[start[0]]);
+    assert!(selector_paths.0.iter().any(|name| name == "generic_file_unsettled"));
+    assert!(selector_paths.0.iter().any(|name| name == "hook_source_unsettled"));
 
     let mut all_calls = Calls::default();
     all_calls.visit_item_fn(&maintenance);

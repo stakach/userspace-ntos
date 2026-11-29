@@ -321,13 +321,27 @@ pub(super) unsafe fn maintain(
         // A retained START may have a ready File child even while a different AddDevice
         // row is ready. Run that child at the flat root before entering a new AddDevice
         // provider, which can park this turn before the later maintenance pass (#494).
+        let local_add_device = lp.ingress.root_add_device_turn.as_ref().map(|turn| match turn.owner() {
+            RootAddDeviceOwner::DriverStart(owner) => (1, owner),
+            RootAddDeviceOwner::PnpRebalance(owner) => (2, owner),
+        });
+        let add_device_exclusive = root_add_device_exclusive_pending();
+        let queued_callback_exclusive = root_queued_callback_exclusive_pending();
+        let queued_callback_unsettled = crate::driver_launch::unsettled_queued_callback();
+        let generic_file_unsettled = crate::driver_launch::generic_file_pump_unsettled_after(0);
+        let hook_source_unsettled = crate::driver_launch::hook_source_unsettled();
+        crate::driver_launch::trace_start_child_selector_gate(
+            start_child_steps, local_add_device, add_device_exclusive,
+            queued_callback_exclusive, queued_callback_unsettled,
+            generic_file_unsettled, hook_source_unsettled,
+        );
         if start_child_steps < 64
-            && lp.ingress.root_add_device_turn.is_none()
-            && !root_add_device_exclusive_pending()
-            && !root_queued_callback_exclusive_pending()
-            && !crate::driver_launch::unsettled_queued_callback()
-            && !crate::driver_launch::generic_file_pump_unsettled_after(0)
-            && !crate::driver_launch::hook_source_unsettled()
+            && local_add_device.is_none()
+            && !add_device_exclusive
+            && !queued_callback_exclusive
+            && !queued_callback_unsettled
+            && !generic_file_unsettled
+            && !hook_source_unsettled
         {
             let ran_start_child = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
