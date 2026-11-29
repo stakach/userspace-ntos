@@ -235,6 +235,11 @@ pub(crate) unsafe fn run_one_pending_start_child_step() -> bool {
     true
 }
 
+/// A deposited child makes its exact retained START parent eligible for one root resume.
+pub(crate) fn pending_start_parent_retryable() -> bool {
+    hosted_backend_pumps::start_child_probe(hosted_admission_epoch()).3 != 0
+}
+
 /// Bounded frontier probe for STARTs whose root child has not yet run. It samples before
 /// AddDevice/callback settlement, where an early root return would hide the selector entirely.
 pub(crate) unsafe fn trace_pending_start_child_root_gate() {

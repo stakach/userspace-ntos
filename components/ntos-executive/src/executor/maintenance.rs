@@ -419,6 +419,20 @@ pub(super) unsafe fn maintain(
         if start_child_steps == 64 {
             break 'queued_callback_settlement;
         }
+        // The prior START child deposit can make its kept parent retryable. Resume that
+        // parent before a fresh AddDevice parks this root turn; a real return wakes the
+        // ordinary I/O redrive below, where its exact ticket is collected once (#494).
+        if local_add_device.is_none()
+            && !add_device_exclusive
+            && !queued_callback_exclusive
+            && !queued_callback_unsettled
+            && !generic_file_unsettled
+            && !hook_source_unsettled
+            && crate::driver_launch::pending_start_parent_retryable()
+            && crate::driver_launch::drive_kept_pumps() != 0
+        {
+            break 'queued_callback_settlement;
+        }
         let selected = {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             run_one_pending_add_device_child_step(nt_handler as *mut _)

@@ -2,6 +2,8 @@
 //! root entered a fresh AddDevice turn and waited there before reaching the START selector.
 //! Boot 46311623279 then ran one START child, but its invocation-wide one-child flag admitted
 //! AddDevice while another START child was ready. Check bounded root drain and exact ownership.
+//! Boot 46315277825 drained both children, then admitted AddDevice before redriving their
+//! retryable parents; neither START returned before the root parked on the new provider.
 
 use syn::visit::{self, Visit};
 
@@ -372,6 +374,37 @@ fn additional_ready_start_children_are_drained_with_a_finite_budget_before_add_d
     retry.visit_expr(&settled.body);
     assert!(retry.0 > 0,
         "after one START child settles, recheck callbacks and select another ready START before AddDevice");
+}
+
+#[test]
+fn deposited_start_children_return_before_new_add_device_admission() {
+    let maintenance = native_function(MAINTENANCE, "pub(super) unsafe fn maintain(");
+    let root = root_loop(&maintenance);
+    let positions = |name: &str| {
+        root.body.stmts.iter().enumerate().filter_map(|(index, statement)| {
+            calls_in_stmt(statement).iter().any(|call| call == name).then_some(index)
+        }).collect::<Vec<_>>()
+    };
+    let child = positions("run_one_pending_start_child_step");
+    assert_eq!(child.len(), 1, "one exact child selector in this root pass");
+    let parent_redrives = ["drive_kept_pumps", "redrive_pending_start_parents", "drain_root_restores"]
+        .into_iter().flat_map(positions).collect::<Vec<_>>();
+    assert_eq!(parent_redrives.len(), 1,
+        "after depositing every ready START child, the root must redrive its retained parent once");
+    let add_device_child = positions("run_one_pending_add_device_child_step")[0];
+    let fresh_add_device = positions("ready_flat_root_add_device")[0];
+    assert!(child[0] < parent_redrives[0]
+        && parent_redrives[0] < add_device_child
+        && add_device_child < fresh_add_device,
+        "a retryable START parent must collect its real return before another AddDevice may park the root");
+
+    // The backend's existing one-use return path is the authority for this observation.
+    // A source-only root call that invents success would not satisfy the contract.
+    let backend = function_body(BACKEND, "pub(super) unsafe fn redrive(");
+    assert!(backend.contains("kept.continuation.retryable()")
+        && backend.contains("continuation.resume(&mut output)")
+        && backend.contains("kept().returned(id, (result, output))"),
+        "redrive must select a recorded START continuation and publish only its real returned result");
 }
 
 #[test]
