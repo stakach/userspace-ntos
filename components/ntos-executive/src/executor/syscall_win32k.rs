@@ -11,6 +11,8 @@ use super::loop_receive::receive;
 use super::*;
 use crate::executor::local;
 
+const WIN32_ERROR_INVALID_PARAMETER: u32 = 87;
+
 /// Observe only a diagnostic string that the normal GDI text-extent route has already copied.
 /// This does not probe guest memory, change arguments, or influence the provider's return value.
 unsafe fn trace_fatal_dialog_text(
@@ -605,6 +607,7 @@ pub(super) unsafe fn syscall_win32k_route(
         .then(|| nt_handler.capture_process_identity(pi))
         .flatten();
     let mut register_class_probe_failed = false;
+    let mut register_class_invalid_parameter = false;
     let mut register_class_strings = None;
     let mut register_class_graph = None;
     let mut register_class_stack_args = [0u64; 3];
@@ -755,6 +758,17 @@ pub(super) unsafe fn syscall_win32k_route(
             });
             Some((name, version, [tail[0]?, tail[1]?, tail[2]?]))
         });
+        // ReactOS' invalid-parameter path can still enter UserRegisterClass with a zeroed
+        // captured name. Preserve the provider's valid atom/string contract before dispatch.
+        if let Some((name, version, _)) = captured {
+            register_class_invalid_parameter =
+                !nt_kernel_exec::user_class::valid_register_class_name(name.length, name.buffer)
+                    || !nt_kernel_exec::user_class::valid_register_class_name(
+                        version.length,
+                        version.buffer,
+                    );
+        }
+        let captured = captured.filter(|_| !register_class_invalid_parameter);
         if let Some((name, version, tail)) = captured {
             d_a1 = name.desc;
             d_a2 = version.desc;
@@ -2937,17 +2951,32 @@ pub(super) unsafe fn syscall_win32k_route(
         }
     }
     if lp.msg.m0 == 0x10b4 && !register_class_probe_failed {
-        if let Some(graph) = register_class_process.and_then(|process| {
-            capture_register_class_graph(
-                pi as u64, process, a0, a3,
-                filled_pages, lp.exit.faults as usize, scratch_base,
-            )
-        }) {
-            d_a0 = graph.wnd;
-            d_a3 = graph.menu;
-            register_class_graph = Some(graph);
-        } else {
-            register_class_probe_failed = true;
+        let captured_graph = register_class_process
+            .ok_or(RegisterClassGraphCaptureError::Probe)
+            .and_then(|process| {
+                capture_register_class_graph(
+                    pi as u64,
+                    process,
+                    a0,
+                    a3,
+                    filled_pages,
+                    lp.exit.faults as usize,
+                    scratch_base,
+                )
+            });
+        match captured_graph {
+            Ok(graph) => {
+                d_a0 = graph.wnd;
+                d_a3 = graph.menu;
+                register_class_graph = Some(graph);
+            }
+            Err(error) => {
+                register_class_probe_failed = true;
+                register_class_invalid_parameter = matches!(
+                    error,
+                    RegisterClassGraphCaptureError::InvalidParameter
+                );
+            }
         }
     }
     let cursor_identity_key = if lp.msg.m0 == 0x103d {
@@ -3258,6 +3287,20 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut dispatch_return = None;
     let mut dispatch_entered = false;
     let mut dispatch_context = None;
+    if register_class_invalid_parameter {
+        // ReactOS' InvalidParameter path sets this Win32 error before returning a zero
+        // class atom. The exact logical caller guards the root alias to the caller TEB.
+        if let Some(last_error_address) = dispatch_client
+            .logical_caller
+            .and_then(|caller| nt_handler.hosted_gui_thread_teb_alias_for(caller))
+            .and_then(|teb| teb.checked_add(nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE))
+        {
+            core::ptr::write_volatile(
+                last_error_address as *mut u32,
+                WIN32_ERROR_INVALID_PARAMETER,
+            );
+        }
+    }
     let (mut st, mut ok): (u64, bool) = if sc.wl_milestone_park {
         // The bootstrap milestone owner handles this intentional park below.
         (0, false)

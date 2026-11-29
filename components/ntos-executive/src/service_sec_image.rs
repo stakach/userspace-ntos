@@ -9926,6 +9926,7 @@ const DEVMODEW_MIN_BYTES: usize = 0x48;
 const RC_ARG_BUF_CAP: u64 = RC_ARG_CAPTURE_SLOT - 0x20;
 const RC_WALLPAPER_MAX_BYTES: u64 = 260 * 2;
 static RC_ARG_CAPTURE_NEXT: AtomicU64 = AtomicU64::new(0);
+static REGISTER_CLASS_CAPTURE_REJECT_TRACE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct CapturedStringArg {
@@ -10590,6 +10591,12 @@ unsafe fn stage_unicode_string_output_for_win32k(
     })
 }
 
+#[derive(Clone, Copy)]
+enum RegisterClassGraphCaptureError {
+    Probe,
+    InvalidParameter,
+}
+
 unsafe fn capture_register_class_graph(
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
@@ -10598,7 +10605,7 @@ unsafe fn capture_register_class_graph(
     filled_pages: &[u64],
     nfilled: usize,
     scratch_base: u64,
-) -> Option<CapturedRegisterClassGraph> {
+) -> Result<CapturedRegisterClassGraph, RegisterClassGraphCaptureError> {
     use nt_kernel_exec::user_class::WNDCLASSEXW_SIZE;
 
     let mut wnd = [0u8; WNDCLASSEXW_SIZE];
@@ -10607,7 +10614,7 @@ unsafe fn capture_register_class_graph(
             pi, Some(process), wnd_class, &mut wnd, scratch_base,
         )
     {
-        return None;
+        return Err(RegisterClassGraphCaptureError::Probe);
     }
     let mut menu = [0u8; 24];
     if class_menu == 0
@@ -10615,7 +10622,7 @@ unsafe fn capture_register_class_graph(
             pi, Some(process), class_menu, &mut menu, scratch_base,
         )
     {
-        return None;
+        return Err(RegisterClassGraphCaptureError::Probe);
     }
 
     let slot = RC_ARG_CAPTURE_NEXT.fetch_add(1, Ordering::Relaxed) % RC_ARG_CAPTURE_SLOTS;
@@ -10628,10 +10635,35 @@ unsafe fn capture_register_class_graph(
     let menu_buf_cap = RC_ARG_CAPTURE_SLOT - RC_CLASS_MENU_BUF_OFF;
     core::ptr::write_bytes(base as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
     core::ptr::copy_nonoverlapping(wnd.as_ptr(), wnd_out as *mut u8, wnd.len());
+    let mut staged_wnd = [0u8; WNDCLASSEXW_SIZE];
+    core::ptr::copy_nonoverlapping(
+        wnd_out as *const u8,
+        staged_wnd.as_mut_ptr(),
+        staged_wnd.len(),
+    );
+    let valid_client_header = nt_kernel_exec::user_class::valid_register_class_header(&wnd);
+    if !valid_client_header || staged_wnd != wnd {
+        if REGISTER_CLASS_CAPTURE_REJECT_TRACE.fetch_add(1, Ordering::Relaxed) < 16 {
+            print_str(b"[w32marshal] RegisterClassExWOW rejected class header pi=");
+            print_u64(pi);
+            print_str(b" client-cbsize=0x");
+            print_hex_u64(u32::from_le_bytes(wnd[..4].try_into().unwrap()) as u64);
+            print_str(b" staged-cbsize=0x");
+            print_hex_u64(u32::from_le_bytes(staged_wnd[..4].try_into().unwrap()) as u64);
+            print_str(b" changed=");
+            print_u64((staged_wnd != wnd) as u64);
+            print_str(b"\n");
+        }
+        return Err(if valid_client_header {
+            RegisterClassGraphCaptureError::Probe
+        } else {
+            RegisterClassGraphCaptureError::InvalidParameter
+        });
+    }
 
     let menu_descriptor = u64::from_le_bytes(menu[16..24].try_into().unwrap());
     if menu_descriptor == 0 {
-        return None;
+        return Err(RegisterClassGraphCaptureError::Probe);
     }
     if !stage_unicode_string_descriptor_for_win32k(
         pi,
@@ -10642,11 +10674,16 @@ unsafe fn capture_register_class_graph(
         menu_buf_cap,
         scratch_base,
     ) {
-        return None;
+        return Err(RegisterClassGraphCaptureError::Probe);
+    }
+    let menu_length = core::ptr::read_unaligned(menu_desc_out as *const u16) as u64;
+    let menu_buffer = core::ptr::read_unaligned((menu_desc_out + 8) as *const u64);
+    if !nt_kernel_exec::user_class::valid_register_class_menu_name(menu_length, menu_buffer) {
+        return Err(RegisterClassGraphCaptureError::InvalidParameter);
     }
     menu[16..24].copy_from_slice(&menu_desc_out.to_le_bytes());
     core::ptr::copy_nonoverlapping(menu.as_ptr(), menu_out as *mut u8, menu.len());
-    Some(CapturedRegisterClassGraph {
+    Ok(CapturedRegisterClassGraph {
         wnd: wnd_out,
         menu: menu_out,
         menu_desc: menu_desc_out,

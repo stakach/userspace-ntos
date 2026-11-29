@@ -8,6 +8,32 @@ pub const FNID_BUILTIN_FIRST: u32 = 0x02a1;
 pub const FNID_BUILTIN_LAST: u32 = 0x02aa;
 pub const CLASS_ATOM_NAME_CAP: usize = 255;
 
+/// Fields that ReactOS validates before registering any window class. Its invalid-parameter
+/// path can still call UserRegisterClass with an empty captured name, so reject these at the
+/// cross-VSpace boundary before the provider sees them.
+pub fn valid_register_class_header(raw: &[u8]) -> bool {
+    if raw.len() < WNDCLASSEXW_SIZE {
+        return false;
+    }
+    let u32_at = |offset: usize| u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+    let i32_at = |offset: usize| i32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+    let u64_at = |offset: usize| u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
+    u32_at(0) as usize == WNDCLASSEXW_SIZE
+        && i32_at(0x10) >= 0
+        && i32_at(0x14) >= 0
+        && u64_at(0x18) != 0
+}
+
+/// A zero-length class or version name must carry a real integer atom. A zero-length menu
+/// name may also be absent; nonzero counted strings are validated during capture.
+pub fn valid_register_class_name(length: u64, buffer: u64) -> bool {
+    length != 0 || (1..=u16::MAX as u64).contains(&buffer)
+}
+
+pub fn valid_register_class_menu_name(length: u64, buffer: u64) -> bool {
+    length != 0 || buffer <= u16::MAX as u64
+}
+
 pub fn register_class_tail_addresses(sp: u64) -> Option<[u64; 3]> {
     if sp == 0 {
         return None;
@@ -85,20 +111,10 @@ impl BuiltinClassKey {
     ) -> Option<Self> {
         let u32_at =
             |offset: usize| u32::from_le_bytes(wnd_class[offset..offset + 4].try_into().unwrap());
-        let i32_at =
-            |offset: usize| i32::from_le_bytes(wnd_class[offset..offset + 4].try_into().unwrap());
-        let u64_at =
-            |offset: usize| u64::from_le_bytes(wnd_class[offset..offset + 8].try_into().unwrap());
         let style = u32_at(0x04);
-        let class_extra = i32_at(0x10);
-        let window_extra = i32_at(0x14);
-        let instance = u64_at(0x18);
-        if u32_at(0) as usize != WNDCLASSEXW_SIZE
+        if !valid_register_class_header(wnd_class)
             || class_name.is_none()
             || class_version.is_none()
-            || class_extra < 0
-            || window_extra < 0
-            || instance == 0
             || style & CS_GLOBALCLASS == 0
             || !(FNID_BUILTIN_FIRST..=FNID_BUILTIN_LAST).contains(&fn_id)
             || flags != 0
@@ -162,6 +178,38 @@ pub fn integer_atom_name(atom: u16, out: &mut [u16]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_class_headers_before_win32k_dispatch() {
+        let mut valid = wnd_class();
+        assert!(valid_register_class_header(&valid));
+        for size in [0, 0x48, 0x4f, 0x51, u32::MAX] {
+            valid[..4].copy_from_slice(&size.to_le_bytes());
+            assert!(!valid_register_class_header(&valid), "cbSize={size:#x}");
+        }
+        assert!(!valid_register_class_header(&wnd_class()[..3]));
+        valid = wnd_class();
+        valid[0x10..0x14].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(!valid_register_class_header(&valid));
+        valid = wnd_class();
+        valid[0x14..0x18].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(!valid_register_class_header(&valid));
+        valid = wnd_class();
+        valid[0x18..0x20].fill(0);
+        assert!(!valid_register_class_header(&valid));
+    }
+
+    #[test]
+    fn rejects_zero_length_nonatom_class_names_and_invalid_menu_names() {
+        assert!(valid_register_class_name(2, 0x1_0000));
+        assert!(valid_register_class_name(0, 1));
+        assert!(valid_register_class_name(0, 0xffff));
+        assert!(!valid_register_class_name(0, 0));
+        assert!(!valid_register_class_name(0, 0x1_0000));
+        assert!(valid_register_class_menu_name(0, 0));
+        assert!(valid_register_class_menu_name(0, 0xffff));
+        assert!(!valid_register_class_menu_name(0, 0x1_0000));
+    }
 
     #[test]
     fn register_class_tail_requires_a_nonwrapping_stack_pointer() {
