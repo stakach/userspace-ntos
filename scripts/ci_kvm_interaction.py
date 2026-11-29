@@ -164,8 +164,9 @@ def parse_script(document):
         retry = raw.get("retry_actions_once", False)
         if not isinstance(retry, bool) or (retry and
                 (name != "search-focus" or poll is None or len(parsed_actions) != 1
-                 or parsed_actions[0][0] != "click" or wait < 2 * poll)):
-            raise ValueError(f"{field}.retry_actions_once requires a polled search-focus click and two probes")
+                 or parsed_actions[0][0] != VERIFIED_POINTER_ACTION
+                 or wait < 2 * poll)):
+            raise ValueError(f"{field}.retry_actions_once requires a measured search-focus click and two probes")
         steps.append(Step(name, parsed_actions, wait, poll, retry))
     return Script(screen, settle, tuple(steps), arm)
 
@@ -423,7 +424,7 @@ class InteractionRunner:
                                     self.pre_retry_image_sha256 = proof.image_sha256
                                     self._record({"event": "readiness-retry", "step": self.index + 1,
                                                   "name": step.name, "after_probe": self.poll_attempt})
-                                    self._act(step)
+                                    self._act(step, retry=True)
                                     if self.halted:
                                         break
                                     self.retried_actions = True
@@ -449,11 +450,11 @@ class InteractionRunner:
             self.next_at = now
         return shots
 
-    def _act(self, step):
+    def _act(self, step, *, retry=False):
         for number, action in enumerate(step.actions, 1):
             try:
                 if action[0] == VERIFIED_POINTER_ACTION:
-                    self._verified_click(step, action[1])
+                    self._verified_click(step, action[1], retry=retry)
                     if self.halted:
                         return
                     self._record({"event": "action", "step": self.index + 1,
@@ -471,7 +472,7 @@ class InteractionRunner:
                 self.halted = True
                 return
 
-    def _verified_click(self, step, target):
+    def _verified_click(self, step, target, *, retry=False):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         # The prior frame can contain the old cursor inside the target's search region
@@ -479,7 +480,10 @@ class InteractionRunner:
         # capture a baseline with the old cursor safely outside that region.
         neutral = neutral_cursor_point(target, self.script.screen)
         self.perform(pointer_batches(neutral, self.script.screen))
-        baseline = screenshot_name(self.index + 1, step).removesuffix(".ppm") + "-neutral.ppm"
+        prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
+        if retry:
+            prefix += "-retry"
+        baseline = prefix + "-neutral.ppm"
         self.capture(baseline)
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
@@ -487,8 +491,7 @@ class InteractionRunner:
         previous_position = None
         previous_correction = None
         for attempt in range(1, MAX_CURSOR_AIMS + 1):
-            name = screenshot_name(self.index + 1, step).removesuffix(".ppm")
-            name += f"-aim-{attempt}.ppm"
+            name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
             proof = self.cursor_probe(baseline, name, target)
             receipt = {"event": "cursor-aim", "step": self.index + 1,
