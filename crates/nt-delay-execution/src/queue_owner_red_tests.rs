@@ -141,6 +141,62 @@ fn stale_cancel_completion_cannot_retire_reused_due_reply() {
 }
 
 #[test]
+fn claims_from_an_identically_populated_queue_cannot_complete_this_queues_waiter() {
+    let mut first = Queue::new();
+    let mut second = Queue::new();
+    let original = waiter(1);
+    assert_eq!(first.insert(original), second.insert(original));
+
+    let first_due = first.begin_due(now(110)).unwrap();
+    let second_due = second.begin_due(now(110)).unwrap();
+    let exact = second_due.waiter();
+    assert_eq!(first_due.waiter(), exact);
+    assert!(!second.due_claim_is_current(first_due));
+    assert_eq!(second.finish_due_exact(first_due, true), None);
+    assert!(second.has_thread_exact(exact));
+    assert!(second.due_claim_is_current(second_due));
+
+    let first_cancel = first.begin_cancel_exact(exact).unwrap();
+    let second_cancel = second.begin_cancel_exact(exact).unwrap();
+    assert_eq!(first_cancel.waiter(), second_cancel.waiter());
+    assert_eq!(second.finish_cancel_exact(first_cancel, true), None);
+    assert!(second.has_thread_exact(exact));
+    assert_eq!(second.finish_due_exact(second_due, true), None);
+    assert_eq!(second.finish_cancel_exact(second_cancel, true), Some(exact));
+}
+
+#[test]
+fn exhausted_queue_identities_do_not_wrap_or_publish_a_waiter() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let invalid = AtomicU64::new(0);
+    let mut queue = Queue::new();
+    assert_eq!(
+        queue.insert_with_identity_source(waiter(1), &invalid),
+        Err(InsertError::IdentityExhausted)
+    );
+    assert_eq!(invalid.load(Ordering::Relaxed), 0);
+    assert!(queue.is_empty());
+
+    let source = AtomicU64::new(u64::MAX);
+    assert_eq!(
+        queue.insert_with_identity_source(waiter(1), &source),
+        Err(InsertError::IdentityExhausted)
+    );
+    assert_eq!(source.load(Ordering::Relaxed), u64::MAX);
+    assert!(queue.is_empty());
+    assert_eq!(queue.identity, 0);
+
+    let available = AtomicU64::new(1);
+    assert_eq!(
+        queue.insert_with_identity_source(waiter(1), &available),
+        Ok(1)
+    );
+    assert_eq!(queue.identity, 1);
+    assert_eq!(available.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn unrelated_thread_teardown_needs_no_delay_activation() {
     let mut queue = Queue::new();
     assert!(!queue.has_thread_id(7));

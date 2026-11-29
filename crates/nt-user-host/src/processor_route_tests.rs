@@ -744,3 +744,118 @@ fn entered_or_reused_queue_slot_cannot_mint_a_new_executor_timer_ticket() {
         Some(replacement_sequence)
     );
 }
+
+#[test]
+fn entered_executor_due_requires_the_park_ticket_and_current_queue_phase() {
+    use core::num::NonZeroU64;
+    use nt_component_suspension::ExecutorTimerWait;
+
+    let fixture = job();
+    let waiter = executor_timer_waiter(fixture.job, binding(), 9);
+    let now = TimeSnapshot {
+        monotonic_100ns: 110,
+        system_time_100ns: 1_000,
+        clock_generation: 0,
+    };
+    let mut queue = DelayQueue::<LiveJobId>::new();
+    let sequence = queue.insert(waiter).unwrap();
+    let parked =
+        crate::delay_timer_ticket::checked_executor_timer_wait(&queue, sequence, fixture.job)
+            .unwrap();
+    let due = queue.begin_due(now).unwrap();
+
+    // Claiming due leaves the exact owner in the queue, but closes the Waiting
+    // phase. The ticket issued at park is the only valid resume selector.
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(&queue, sequence, fixture.job),
+        None,
+    );
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&queue, due, parked),
+        Some(due),
+    );
+    assert_eq!(queue.finish_due_exact(due, false), None);
+    assert!(queue.has_thread_exact(due.waiter()));
+
+    // A copied ticket with a different thread generation cannot resume this
+    // parked job even though the job and queue sequence still match.
+    let caller = binding();
+    let wrong_generation = unsafe {
+        ExecutorTimerWait::after_checked_queue_entry(
+            fixture.job,
+            sequence,
+            caller.process,
+            caller.tid,
+            caller.badge,
+            10,
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&queue, due, wrong_generation),
+        None,
+    );
+
+    let cancel = queue.begin_cancel_exact(due.waiter()).unwrap();
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&queue, due, parked),
+        None,
+        "an entered cancellation supersedes this due claim",
+    );
+    assert_eq!(queue.finish_due_exact(due, true), None);
+    assert_eq!(queue.finish_cancel_exact(cancel, false), None);
+    assert!(queue.has_thread_exact(cancel.waiter()));
+    assert_eq!(
+        queue.finish_cancel_exact(cancel, true),
+        Some(cancel.waiter())
+    );
+
+    // Reusing the physical queue slot cannot make its old ticket valid again.
+    let replacement_sequence = queue.insert(waiter).unwrap();
+    let replacement_ticket = crate::delay_timer_ticket::checked_executor_timer_wait(
+        &queue,
+        replacement_sequence,
+        fixture.job,
+    )
+    .unwrap();
+    let replacement_due = queue.begin_due(now).unwrap();
+    assert_ne!(sequence, replacement_sequence);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&queue, replacement_due, parked),
+        None,
+    );
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(
+            &queue,
+            replacement_due,
+            replacement_ticket,
+        ),
+        Some(replacement_due),
+    );
+
+    // Queue sequences start locally. An identical entry in another queue is
+    // not the physical owner that minted this due claim.
+    let mut foreign_queue = DelayQueue::<LiveJobId>::new();
+    let foreign_sequence = foreign_queue.insert(waiter).unwrap();
+    assert_eq!(foreign_sequence, sequence);
+    let foreign_due = foreign_queue.begin_due(now).unwrap();
+    assert_eq!(foreign_due.waiter(), due.waiter());
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&foreign_queue, due, parked),
+        None,
+    );
+
+    // A root Reply entry must never be accepted as an executor timer wake,
+    // even when its numeric sequence and activation match the parked ticket.
+    let mut root_queue = DelayQueue::<LiveJobId>::new();
+    let mut root_waiter = waiter;
+    root_waiter.owner = WaitOwner::RootReply(NonZeroU64::new(300).unwrap());
+    root_queue.insert(root_waiter).unwrap();
+    let root_due = root_queue.begin_due(now).unwrap();
+    assert_eq!(root_due.waiter().sequence, sequence);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(&root_queue, root_due, parked),
+        None,
+    );
+    assert!(root_queue.has_thread_exact(root_due.waiter()));
+}

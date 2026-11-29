@@ -3,7 +3,13 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::{convert::Infallible, num::NonZeroU64};
+use core::{
+    convert::Infallible,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_QUEUE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 pub use nt_time::{Deadline, TimeSnapshot};
 
@@ -141,26 +147,33 @@ struct WaitSlot<E> {
 
 /// A due effect entered for this exact queue record. Only the queue can mint it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DueClaim<E = Infallible>(Waiter<E>);
+pub struct DueClaim<E = Infallible> {
+    queue_identity: u64,
+    waiter: Waiter<E>,
+}
 
 impl<E: Copy> DueClaim<E> {
     pub const fn waiter(self) -> Waiter<E> {
-        self.0
+        self.waiter
     }
 }
 
 /// A cancellation effect entered for this exact queue record. Only the queue can mint it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CancelClaim<E = Infallible>(Waiter<E>);
+pub struct CancelClaim<E = Infallible> {
+    queue_identity: u64,
+    waiter: Waiter<E>,
+}
 
 impl<E: Copy> CancelClaim<E> {
     pub const fn waiter(self) -> Waiter<E> {
-        self.0
+        self.waiter
     }
 }
 
 pub struct Queue<E = Infallible> {
     slots: Vec<Option<WaitSlot<E>>>,
+    identity: u64,
     next_sequence: u64,
     allocation_failures: u64,
     store_failures: u64,
@@ -168,6 +181,7 @@ pub struct Queue<E = Infallible> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InsertError {
+    IdentityExhausted,
     SequenceExhausted,
     Capacity,
 }
@@ -176,6 +190,7 @@ impl<E: Copy + Eq> Queue<E> {
     pub const fn new() -> Self {
         Self {
             slots: Vec::new(),
+            identity: 0,
             next_sequence: 1,
             allocation_failures: 0,
             store_failures: 0,
@@ -196,32 +211,54 @@ impl<E: Copy + Eq> Queue<E> {
     }
 
     /// Store a waiter and return its exact, nonzero queue ticket.
-    pub fn insert(&mut self, mut waiter: Waiter<E>) -> Result<u64, InsertError> {
+    pub fn insert(&mut self, waiter: Waiter<E>) -> Result<u64, InsertError> {
+        self.insert_with_identity_source(waiter, &NEXT_QUEUE_IDENTITY)
+    }
+
+    fn insert_with_identity_source(
+        &mut self,
+        mut waiter: Waiter<E>,
+        source: &AtomicU64,
+    ) -> Result<u64, InsertError> {
         let Some(next_sequence) = self.next_sequence.checked_add(1) else {
             self.store_failures = self.store_failures.saturating_add(1);
             return Err(InsertError::SequenceExhausted);
         };
         let issued_sequence = self.next_sequence;
-        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
-            waiter.sequence = issued_sequence;
-            self.next_sequence = next_sequence;
-            *slot = Some(WaitSlot {
-                waiter,
-                phase: WaitPhase::Waiting,
-            });
-            return Ok(issued_sequence);
-        }
-        if self.slots.len() == self.slots.capacity() && self.slots.try_reserve(1).is_err() {
+        let free_slot = self.slots.iter().position(Option::is_none);
+        if free_slot.is_none()
+            && self.slots.len() == self.slots.capacity()
+            && self.slots.try_reserve(1).is_err()
+        {
             self.allocation_failures = self.allocation_failures.saturating_add(1);
             self.store_failures = self.store_failures.saturating_add(1);
             return Err(InsertError::Capacity);
         }
+        if self.identity == 0 {
+            let identity = source.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                if next == 0 {
+                    None
+                } else {
+                    next.checked_add(1)
+                }
+            });
+            let Ok(identity) = identity else {
+                self.store_failures = self.store_failures.saturating_add(1);
+                return Err(InsertError::IdentityExhausted);
+            };
+            self.identity = identity;
+        }
         waiter.sequence = issued_sequence;
         self.next_sequence = next_sequence;
-        self.slots.push(Some(WaitSlot {
+        let entry = Some(WaitSlot {
             waiter,
             phase: WaitPhase::Waiting,
-        }));
+        });
+        if let Some(slot) = free_slot {
+            self.slots[slot] = entry;
+        } else {
+            self.slots.push(entry);
+        }
         Ok(issued_sequence)
     }
 
@@ -250,6 +287,9 @@ impl<E: Copy + Eq> Queue<E> {
     /// Claim the oldest due owner without releasing it. A failed or uncertain
     /// native effect keeps this phase and cannot rearm or resend it.
     pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
+        if self.identity == 0 {
+            return None;
+        }
         let index = self
             .slots
             .iter()
@@ -263,7 +303,23 @@ impl<E: Copy + Eq> Queue<E> {
             .map(|(index, _)| index)?;
         let slot = self.slots[index].as_mut()?;
         slot.phase = WaitPhase::DueEntered;
-        Some(DueClaim(slot.waiter))
+        Some(DueClaim {
+            queue_identity: self.identity,
+            waiter: slot.waiter,
+        })
+    }
+
+    /// Confirm that this queue still owns the exact due-entered claim. A Stop
+    /// may move the same retained waiter into CancelEntered before the worker
+    /// effect is attempted; its old DueClaim must then cease to select a wake.
+    pub fn due_claim_is_current(&self, claim: DueClaim<E>) -> bool {
+        if self.identity == 0 || claim.queue_identity != self.identity {
+            return false;
+        }
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.phase == WaitPhase::DueEntered && slot.waiter == claim.waiter)
     }
 
     /// Select only the lifetime currently being torn down, even if its TID was recycled.
@@ -287,6 +343,9 @@ impl<E: Copy + Eq> Queue<E> {
     /// A native Stop may cancel a due effect that was already entered. Its exact owner stays
     /// retained until cancellation is positively acknowledged.
     pub fn begin_cancel_exact(&mut self, waiter: Waiter<E>) -> Option<CancelClaim<E>> {
+        if self.identity == 0 {
+            return None;
+        }
         let slot = self
             .slots
             .iter_mut()
@@ -296,17 +355,21 @@ impl<E: Copy + Eq> Queue<E> {
             return None;
         }
         slot.phase = WaitPhase::CancelEntered;
-        Some(CancelClaim(slot.waiter))
+        Some(CancelClaim {
+            queue_identity: self.identity,
+            waiter: slot.waiter,
+        })
     }
 
     /// A positive due receipt may retire only the same due-entered activation.
     pub fn finish_due_exact(&mut self, claim: DueClaim<E>, completed: bool) -> Option<Waiter<E>> {
-        if !completed {
+        if !completed || self.identity == 0 || claim.queue_identity != self.identity {
             return None;
         }
         let slot = self.slots.iter_mut().find(|slot| {
-            slot.as_ref()
-                .is_some_and(|slot| slot.waiter == claim.0 && slot.phase == WaitPhase::DueEntered)
+            slot.as_ref().is_some_and(|slot| {
+                slot.waiter == claim.waiter && slot.phase == WaitPhase::DueEntered
+            })
         })?;
         slot.take().map(|slot| slot.waiter)
     }
@@ -317,12 +380,12 @@ impl<E: Copy + Eq> Queue<E> {
         claim: CancelClaim<E>,
         completed: bool,
     ) -> Option<Waiter<E>> {
-        if !completed {
+        if !completed || self.identity == 0 || claim.queue_identity != self.identity {
             return None;
         }
         let slot = self.slots.iter_mut().find(|slot| {
             slot.as_ref().is_some_and(|slot| {
-                slot.waiter == claim.0 && slot.phase == WaitPhase::CancelEntered
+                slot.waiter == claim.waiter && slot.phase == WaitPhase::CancelEntered
             })
         })?;
         slot.take().map(|slot| slot.waiter)

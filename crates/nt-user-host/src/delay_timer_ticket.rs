@@ -5,7 +5,7 @@
 //! that live job and the same hosted thread activation.
 
 use nt_component_suspension::{ExecutorTimerWait, LiveJobId};
-use nt_delay_execution::{Queue, WaitOwner};
+use nt_delay_execution::{DueClaim, Queue, WaitOwner};
 
 pub fn checked_executor_timer_wait(
     queue: &Queue<LiveJobId>,
@@ -29,4 +29,24 @@ pub fn checked_executor_timer_wait(
             waiter.activation.thread_generation,
         )
     }
+}
+
+/// Admit an entered due claim only for the ticket minted from this queue's
+/// Waiting row before `begin_due` changed its phase. Neither a copied ticket
+/// nor an old DueClaim authorizes a wake after cancellation or slot reuse.
+/// The caller keeps this claim until the exact worker terminal is acknowledged.
+pub fn checked_executor_timer_due(
+    queue: &Queue<LiveJobId>,
+    due: DueClaim<LiveJobId>,
+    parked: ExecutorTimerWait,
+) -> Option<DueClaim<LiveJobId>> {
+    let waiter = due.waiter();
+    if !queue.due_claim_is_current(due)
+        || waiter.owner != WaitOwner::Executor(parked.job())
+        || waiter.sequence != parked.queue_sequence()
+        || waiter.activation.thread_generation != parked.thread_generation()
+    {
+        return None;
+    }
+    Some(due)
 }
