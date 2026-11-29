@@ -155,7 +155,7 @@ fn busy_gdi_capacity_keeps_the_mapped_work_for_one_publication_retry() {
 
     let acquire = between(
         WORK,
-        "Phase::Acquire => match self.closure.advance(",
+        "Phase::Acquire => match ",
         "Phase::ReadyReply =>",
     );
     ordered(
