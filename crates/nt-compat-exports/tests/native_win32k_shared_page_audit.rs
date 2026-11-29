@@ -74,10 +74,19 @@ fn every_win32k_pump_return_settles_the_page_once() {
     ] {
         let body = enclosing_fn(source, pump);
         let after = &body[body.find(pump).unwrap()..];
-        assert_eq!(after.matches("settle_pump_page(").count(), 1,
+        let settlement = if pump == "component_pump_continue_service_wait(" {
+            "settle_service_wait_pump_page("
+        } else {
+            "settle_pump_page("
+        };
+        assert_eq!(after.matches(settlement).count(), 1,
             "{pump} settles the shared page exactly once after it returns");
     }
     let pending = compact(PENDING);
+    assert!(pending.contains("SharedPageTerminalContract::HandlerReturn"),
+        "service waits require a handler receipt before page release");
+    assert!(pending.contains("SharedPageTerminalContract::Transport"),
+        "provider and source requests keep their transport terminal contract");
     assert!(!pending.contains("fnreparked("), "no exit-by-exit park wrapper remains");
 }
 
