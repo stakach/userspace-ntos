@@ -88,6 +88,7 @@ mod native_file_target_open_work;
 mod native_directory_effect_work;
 mod provider_section_broker;
 mod gdi_routed_image_work;
+mod hosted_kernel_win32k_source_armed;
 mod mounted_image_closure;
 mod mounted_query_directory_trace;
 mod mounted_provider_open_trace;
@@ -3224,6 +3225,7 @@ const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
 const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 /// A kept backend pump returned while a row's copy or ACK waited for it (#420).
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;
+const DELAY_TIMER_SOURCE_SOURCE_ARMED: u64 = 57;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
@@ -18021,6 +18023,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(25, service_sec_image::section_extend_work::wake_due(now_100ns))
         + subdrain!(19, provider_section_broker::wake_due(now_100ns))
         + subdrain!(19, gdi_routed_image_work::wake_due(now_100ns))
+        + subdrain!(19, hosted_kernel_win32k_source_armed::wake_due(now_100ns))
         + subdrain!(19, service_sec_image::win32k_process_query_wake_due(now_100ns))
         + subdrain!(21, provider_directory_broker::wake_due(now_100ns))
         + subdrain!(22, native_directory_open_work::wake_due(now_100ns))

@@ -464,6 +464,7 @@ pub(super) unsafe fn announce_pending(
     if !source_irp::system_buffer_live(&pin) || pin.address() != packet {
         crate::provider_bugcheck::report(0xc4, [W32_SOURCE_ARMED_LABEL, packet, identity.nonce, 97]);
     }
+    let packet_generation = pin.native_identity().allocation_generation;
     {
         let _metadata = ProviderMetadataGuard::acquire();
         let rows = &mut *core::ptr::addr_of_mut!(ARMED_PACKETS);
@@ -478,7 +479,8 @@ pub(super) unsafe fn announce_pending(
         crate::provider_bugcheck::report(0xc4, [W32_SOURCE_ARMED_LABEL, packet, identity.nonce, 99]);
     }
     let (words, status, _, _, _) = crate::driver_launch::call_on4_raw(
-        (W32_SOURCE_ARMED_LABEL << 12) | 4, packet, PACKET_BYTES as u64, 0, 0,
+        (W32_SOURCE_ARMED_LABEL << 12) | 4, packet, PACKET_BYTES as u64,
+        packet_generation, 0,
     );
     if !valid_status_word(words, status) || status != 0 {
         // An uncertain acknowledgement retains both source ownership and its packet.

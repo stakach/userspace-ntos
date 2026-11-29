@@ -71659,39 +71659,27 @@ pub(crate) unsafe fn service_win32k_source_fsd(
 }
 
 pub(crate) unsafe fn service_win32k_source_armed(
-    channel: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
     packet: u64,
     length: u64,
-) -> i32 {
-    use nt_io_manager::source_pending_armed::{self as wire, PendingSourceKind};
-    let _durable = crate::allocator::enter_durable();
-    let route = match crate::spawn_hosts::shared_ingress::owner::runtime::channel_route(channel) {
-        Ok(Some(route)) => route,
-        _ => return nt_process::STATUS_INVALID_HANDLE as i32,
-    };
-    if length != wire::PACKET_BYTES as u64 {
-        return nt_process::STATUS_INVALID_PARAMETER as i32;
-    }
-    let (lease, bytes) =
-        match crate::win32k_subsystem::capture_provider_pool_packet(packet, wire::PACKET_BYTES) {
-        Ok(captured) => captured,
-        Err(status) => return status as i32,
-    };
-    let identity = match wire::decode(&bytes) {
-        Ok(identity) => identity,
-        Err(_) => return nt_process::STATUS_INVALID_PARAMETER as i32,
-    };
-    if !crate::win32k_subsystem::provider_pool_packet_lease_live(lease) {
-        return nt_process::STATUS_INVALID_PARAMETER as i32;
-    }
-    let result = match identity.kind {
+    generation: u64,
+) -> Option<i32> {
+    crate::hosted_kernel_win32k_source_armed::submit(
+        route, dispatch, reply, packet, length, generation,
+    )
+}
+
+pub(crate) unsafe fn arm_win32k_source_pending(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    identity: nt_io_manager::source_pending_armed::PendingArmedIdentity,
+) -> Result<(), i32> {
+    use nt_io_manager::source_pending_armed::PendingSourceKind;
+    match identity.kind {
         PendingSourceKind::Ioctl => hosted_kernel_win32k_source_ioctl::arm_pending(route, identity),
         PendingSourceKind::Pnp => hosted_kernel_win32k_source_pnp::arm_pending(route, identity),
         PendingSourceKind::Fsd => hosted_kernel_win32k_source_fsd::arm_pending(route, identity),
-    };
-    match result {
-        Ok(()) => 0,
-        Err(status) => status,
     }
 }
 

@@ -7546,17 +7546,20 @@ pub(crate) unsafe fn service_win32k_source_armed_request(
     packet: u64,
     length: u64,
     spare: [u64; 2],
-) -> i32 {
-    if spare != [0; 2] {
-        return nt_process::STATUS_INVALID_PARAMETER as i32;
+) -> Option<i32> {
+    if spare[0] == 0 || spare[1] != 0 {
+        return Some(nt_process::STATUS_INVALID_PARAMETER as i32);
     }
-    if let Err(status) = authenticate_win32k_service_request(
+    let (route, dispatch, _) = match authenticate_win32k_service_request(
         channel, reply_cap, badge, mi,
         (crate::win32k_subsystem::W32_SOURCE_ARMED_LABEL << 12) | 4,
     ) {
-        return status as i32;
-    }
-    crate::driver_launch::service_win32k_source_armed(channel, packet, length)
+        Ok(authenticated) => authenticated,
+        Err(status) => return Some(status as i32),
+    };
+    crate::driver_launch::service_win32k_source_armed(
+        route, dispatch, reply_cap, packet, length, spare[0],
+    )
 }
 
 pub(crate) unsafe fn service_win32k_file_query_delivered(

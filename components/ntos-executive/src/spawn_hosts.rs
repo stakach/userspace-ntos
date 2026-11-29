@@ -4112,14 +4112,21 @@ unsafe fn component_pump_loop(
         } else if label == crate::win32k_subsystem::W32_SOURCE_ARMED_LABEL
             && ch.caps.kind == ReqKind::Syscall
         {
-            let status = if shared_pump::authenticated_badge(ch, msg.badge) {
+            let result = if shared_pump::authenticated_badge(ch, msg.badge) {
                 crate::service_sec_image::service_win32k_source_armed_request(
                     ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, [msg.m2, msg.m3],
                 )
             } else {
-                nt_process::STATUS_INVALID_PARAMETER as i32
+                Some(nt_process::STATUS_INVALID_PARAMETER as i32)
             };
-            pump_reply_recv_into!(ch, *reply_cap, msg, 1, status as u32 as u64);
+            if let Some(status) = result {
+                pump_reply_recv_into!(ch, *reply_cap, msg, 1, status as u32 as u64);
+            } else if shared_pump::service_wait_yields(ch) {
+                outcome.provider_wait_suspended = true;
+                break;
+            } else {
+                msg = pump_recv(ch, *reply_cap);
+            }
             continue;
         } else if label == crate::win32k_subsystem::W32_GUI_CLIENT_INFO_LABEL
             && ch.caps.kind == ReqKind::Syscall
