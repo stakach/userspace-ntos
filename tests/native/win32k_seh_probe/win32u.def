@@ -1,0 +1,3 @@
+LIBRARY win32u.dll
+EXPORTS
+NtGdiCombineTransform

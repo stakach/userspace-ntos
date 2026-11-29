@@ -54,6 +54,7 @@ enum GeneratedHiveProfile {
     SourceIrpIntegration,
     FileAcceptance,
     FontCleanup,
+    Win32kSehProbe,
 }
 
 fn generated_hive_profile_from_name(name: &str) -> Option<GeneratedHiveProfile> {
@@ -68,6 +69,7 @@ fn generated_hive_profile_from_name(name: &str) -> Option<GeneratedHiveProfile> 
         "source-irp-integration" => Some(GeneratedHiveProfile::SourceIrpIntegration),
         "file-acceptance" => Some(GeneratedHiveProfile::FileAcceptance),
         "font-cleanup" => Some(GeneratedHiveProfile::FontCleanup),
+        "win32k-seh-probe" => Some(GeneratedHiveProfile::Win32kSehProbe),
         _ => None,
     }
 }
@@ -76,7 +78,7 @@ fn generated_hive_profile_from_env() -> GeneratedHiveProfile {
     match std::env::var("NTOS_IMAGE_PROFILE") {
         Ok(value) => generated_hive_profile_from_name(&value).unwrap_or_else(|| {
             panic!(
-                "unsupported NTOS_IMAGE_PROFILE '{value}'; supported: production, pending-start, live-device-action, seh-driver, seh-terminal-unhandled, seh-terminal-exit, mup-provider, source-irp-integration, file-acceptance, font-cleanup"
+                "unsupported NTOS_IMAGE_PROFILE '{value}'; supported: production, pending-start, live-device-action, seh-driver, seh-terminal-unhandled, seh-terminal-exit, mup-provider, source-irp-integration, file-acceptance, font-cleanup, win32k-seh-probe"
             )
         }),
         Err(std::env::VarError::NotPresent) => GeneratedHiveProfile::Production,
@@ -1149,6 +1151,11 @@ fn build_hive_with_configuration(
         hive.set_value(manager, "BootExecute", RegistryValueType::MultiSz,
             encode_multi_sz(&["font_run_setup"]));
     }
+    if profile == GeneratedHiveProfile::Win32kSehProbe {
+        let manager = hive.create_key(r"ControlSet001\Control\Session Manager");
+        hive.set_value(manager, "BootExecute", RegistryValueType::MultiSz,
+            encode_multi_sz(&["seh_probe_run_setup"]));
+    }
     // A recognizable marker the executive reads back: ...\NtosTest\Answer = REG_DWORD 42.
     let key = hive.create_key(r"ControlSet001\Services\NtosTest");
     hive.set_dword(key, "Answer", 42);
@@ -1286,7 +1293,9 @@ fn build_hive_with_configuration(
             );
             1
         }
-        GeneratedHiveProfile::Production | GeneratedHiveProfile::FontCleanup => 0,
+        GeneratedHiveProfile::Production
+        | GeneratedHiveProfile::FontCleanup
+        | GeneratedHiveProfile::Win32kSehProbe => 0,
     };
     install_generated_network_adapters(&mut hive, &network_adapters, initial_network_devnodes);
     seed_generated_network_setup(&mut hive, &network_adapters);
@@ -1539,6 +1548,27 @@ mod tests {
         for service in ["SourceIrpProbeTarget", "NtosMupProviderTest", "SehDriverTest"] {
             assert!(hive.open_key(&format!(r"ControlSet001\Services\{}", service)).is_none());
         }
+    }
+
+    #[test]
+    fn win32k_seh_probe_profile_uses_native_setup_without_replacing_the_shell() {
+        let profile = generated_hive_profile_from_name("win32k-seh-probe")
+            .expect("isolated win32k SEH probe profile");
+        let production = build_hive();
+        let hive = build_hive_with_configuration(
+            generated_e1000_adapters(1), GeneratedDisplayMode::DEFAULT,
+            profile,
+        );
+        let path = r"ControlSet001\Control\Session Manager";
+        assert!(production.open_key(path)
+            .and_then(|key| production.query_value(key, "BootExecute")).is_none());
+        let manager = hive.open_key(path).expect("native probe setup command");
+        assert_eq!(hive.query_value(manager, "BootExecute"),
+            Some((RegistryValueType::MultiSz,
+                  encode_multi_sz(&["seh_probe_run_setup"]).as_slice())));
+        assert!(hive.open_key(r"Software\Microsoft\Windows\CurrentVersion\Run").is_none());
+        assert!(hive.query_value(manager, "Shell").is_none());
+        assert!(hive.query_value(manager, "Userinit").is_none());
     }
 
     #[test]

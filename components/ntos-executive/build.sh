@@ -13,6 +13,9 @@ IMAGE_PROFILE="${NTOS_IMAGE_PROFILE:-production}"
 if [ "$IMAGE_PROFILE" = source-irp-integration ]; then
   set -- "$@" --features source-irp-integration
 fi
+if [ "$IMAGE_PROFILE" = win32k-seh-probe ]; then
+  set -- "$@" --features win32k-seh-probe-receipt
+fi
 if [ "${NTOS_MUP_PROVIDER_KERNEL_ONLY:-0}" = 1 ]; then
   if [ "$IMAGE_PROFILE" != mup-provider ]; then
     echo "NTOS_MUP_PROVIDER_KERNEL_ONLY requires NTOS_IMAGE_PROFILE=mup-provider" >&2

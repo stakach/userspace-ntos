@@ -20,6 +20,10 @@ path = "src/native_test.rs"
 name = "nt-font-test-verify"
 path = "src/font_test.rs"
 
+[[bin]]
+name = "nt-win32k-seh-probe-verify"
+path = "src/win32k_seh_probe_test.rs"
+
 [dependencies]
 nt-pe-loader = { path = "../../crates/nt-pe-loader" }
 nt-syscall-abi = { path = "../../crates/nt-syscall-abi" }

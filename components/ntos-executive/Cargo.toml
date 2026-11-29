@@ -24,6 +24,8 @@ debug-trace = []
 mup-provider-kernel-only = []
 # Validation-only win32k-origin IRP caller; excluded from production images.
 source-irp-integration = []
+# Isolated native win32k SEH fixture receipts; production serial stays bounded.
+win32k-seh-probe-receipt = []
 # Native preboot check that the current TCB's FS anchor selects its executor-local block.
 executor-local-fs-probe = []
 # Checked bootstrap of one native passive executor; used by the default processor route.

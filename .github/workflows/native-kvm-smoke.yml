@@ -13,6 +13,11 @@ on:
         type: choice
         default: '1'
         options: ['1', '2']
+      image_profile:
+        description: Source-built acceptance fixture profile; production uses only the released userspace and our ntdll
+        type: choice
+        default: production
+        options: [production, win32k-seh-probe]
       resume_run_id:
         description: Exact KVM workflow run whose published writable disk should continue (blank builds fresh)
         type: string
@@ -102,11 +107,16 @@ jobs:
           fi
       - name: Validate disk continuation mode
         env:
+          IMAGE_PROFILE: ${{ inputs.image_profile || 'production' }}
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
           RESUME_RUN_ATTEMPT: ${{ inputs.resume_run_attempt }}
           MIGRATE_RUN_ID: ${{ inputs.migrate_run_id }}
           MIGRATE_RUN_ATTEMPT: ${{ inputs.migrate_run_attempt }}
         run: |
+          if [ "$IMAGE_PROFILE" != production ] && [ -n "$MIGRATE_RUN_ID" ]; then
+            echo 'an isolated fixture profile cannot migrate a production disk' >&2
+            exit 1
+          fi
           if [ -n "$RESUME_RUN_ID" ] && [ -n "$MIGRATE_RUN_ID" ]; then
             echo 'exact-head continuation and cross-commit migration are exclusive' >&2
             exit 1
@@ -228,6 +238,7 @@ jobs:
             native-kvm-build-v2-${{ runner.os }}-
       - name: Build native image from verified pinned LiberNT release
         env:
+          NTOS_IMAGE_PROFILE: ${{ inputs.image_profile || 'production' }}
           NTOS_GUEST_WORKER_MULTICORE: ${{ inputs.multicore && '1' || '0' }}
           NTOS_EXECUTOR_LOCAL_FS_PROBE: ${{ inputs.executor_local_fs_probe && '1' || '0' }}
           NTOS_EXECUTOR_PASSIVE_WORKER_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '0' }}
@@ -235,8 +246,16 @@ jobs:
           NTOS_EXECUTOR_PROCESSOR_NUMBER_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '0' }}
         run: |
           set -o pipefail
-          bash rust-micro/scripts/test_simpleboot_source.sh
-          ./run.sh --build-only 2>&1 | tee native-kvm-build.log
+          {
+            bash rust-micro/scripts/test_simpleboot_source.sh
+            if [ "$NTOS_IMAGE_PROFILE" = win32k-seh-probe ]; then
+              # The fixture links to our actual ntdll and verifies its imports
+              # against the pinned released win32u before any image staging.
+              bash scripts/build_ntdll_dll.sh
+              bash tests/native/win32k_seh_probe/build.sh
+            fi
+            ./run.sh --build-only
+          } 2>&1 | tee native-kvm-build.log
           sha256sum rust-micro/.tmp/disk.img > native-kvm-image.sha256
           sha256sum rust-micro/.tmp/rootserver.elf > native-kvm-rootserver.sha256
           cp .tmp/nt-ntdll.dll native-kvm-ntdll.dll
@@ -377,6 +396,13 @@ jobs:
                 > "native-kvm-installer-phase${suffix}.json"
             fi
           done
+      - name: Verify exact native win32k SEH recovery receipt
+        if: always() && inputs.image_profile == 'win32k-seh-probe'
+        run: |
+          serial=native-kvm-smoke.log
+          if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then serial=native-kvm-smoke-boot1.log; fi
+          python3 tests/native/win32k_seh_probe/verify_log.py "$serial" \
+            | tee native-kvm-win32k-seh-proof.txt
       # A disk is published from a boot that passed the desktop gate, or from a failed boot the
       # runner marked as worth continuing: it went idle after setup completed and a user logged
       # on, or it ran its whole bound without a fault. The manifest records
@@ -419,6 +445,7 @@ jobs:
             native-kvm-smoke-boot1.log
             native-kvm-smoke-boot1.ppm
             native-kvm-installer-phase-boot1.json
+            native-kvm-win32k-seh-proof.txt
             native-kvm-qemu-int-tail.log
             native-kvm-qemu-int-tail-boot1.log
             native-kvm-guest-reset-state.json
