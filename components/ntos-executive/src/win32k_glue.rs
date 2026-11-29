@@ -7497,7 +7497,23 @@ fn capture_win32k_dispatch_return(
     receipt: Option<nt_user_callback::DispatchReturnReceipt>,
     dispatch_id: u64, ssn: u64, result: u64, completed: bool,
 ) -> Option<nt_user_callback::DispatchReturn> {
-    receipt?.authenticate(dispatch_id, ssn, result, completed).ok()
+    let outcome = receipt
+        .ok_or(nt_user_callback::DispatchReturnError::Incomplete)
+        .and_then(|receipt| receipt.authenticate(dispatch_id, ssn, result, completed));
+    if ssn == 0x1008 && outcome.is_err() {
+        static BITBLT_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+        if BITBLT_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed) < 32 {
+            use core::fmt::Write;
+            let mut record = nt_printf::record::RecordBuffer::<320>::new();
+            let _ = writeln!(record,
+                "[win32k-return-refusal] dispatch={} result=0x{:x} completed={} receipt={:?} error={:?}",
+                dispatch_id, result, completed, receipt.map(|receipt| receipt.words()),
+                outcome.as_ref().err(),
+            );
+            sel4_rt::print_record(record.bytes());
+        }
+    }
+    outcome.ok()
 }
 
 /// The provider writes this packed `GdiBatchFlushReceipt` immediately before the same physical
