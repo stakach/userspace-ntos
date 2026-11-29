@@ -231,6 +231,7 @@ pub(super) unsafe fn maintain(
             root_event_consumed = true;
         }
     }
+    let mut ran_start_child_this_turn = false;
     'queued_callback_settlement: loop {
         // Every receive below arms the turn's retry shot unless this pass finds its child
         // awaiting a lane going idle (#420).
@@ -315,6 +316,86 @@ pub(super) unsafe fn maintain(
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"add-device-connect-blocked");
                 return ControlFlow::Break(Turn::Exit);
+            }
+        }
+        // A retained START may have a ready File child even while a different AddDevice
+        // row is ready. Run that child at the flat root before entering a new AddDevice
+        // provider, which can park this turn before the later maintenance pass (#494).
+        if !ran_start_child_this_turn
+            && lp.ingress.root_add_device_turn.is_none()
+            && !root_add_device_exclusive_pending()
+            && !root_queued_callback_exclusive_pending()
+            && !crate::driver_launch::unsettled_queued_callback()
+        {
+            let ran_start_child = {
+                let _message = crate::ipc_message::SavedMessageBuffer::capture();
+                crate::driver_launch::run_one_pending_start_child_step()
+            };
+            if ran_start_child {
+                ran_start_child_this_turn = true;
+                match settle_queued_callbacks() {
+                    ConnectPumpSettlement::Settled => {
+                        if !settle_parked_queued_callback_turn(&mut lp.ingress.root_queued_callback_turn) {
+                            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                            lp.exit.stop_ssn = 0;
+                            lp.exit.record(b"start-child-callback-settle");
+                            return ControlFlow::Break(Turn::Exit);
+                        }
+                    }
+                    ConnectPumpSettlement::AwaitingLocalChild
+                    | ConnectPumpSettlement::RetryableRestore => {
+                        match park_queued_callback_root_receive(
+                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
+                            &mut root_event_consumed, true,
+                        ) {
+                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
+                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        }
+                    }
+                    ConnectPumpSettlement::Retained => {
+                        match wait_retained_settlement(
+                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
+                            &mut root_event_consumed, true,
+                        ) {
+                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
+                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        }
+                    }
+                    ConnectPumpSettlement::Blocked => {
+                        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                        lp.exit.stop_ssn = 0;
+                        lp.exit.record(b"start-child-callback-blocked");
+                        return ControlFlow::Break(Turn::Exit);
+                    }
+                }
+                match settle_suspended_file_pumps() {
+                    ConnectPumpSettlement::Settled => continue 'queued_callback_settlement,
+                    ConnectPumpSettlement::AwaitingLocalChild
+                    | ConnectPumpSettlement::RetryableRestore => {
+                        match wait_retained_settlement(
+                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
+                            &mut root_event_consumed, true,
+                        ) {
+                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
+                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        }
+                    }
+                    ConnectPumpSettlement::Retained => {
+                        match wait_retained_settlement(
+                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
+                            &mut root_event_consumed, true,
+                        ) {
+                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
+                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        }
+                    }
+                    ConnectPumpSettlement::Blocked => {
+                        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                        lp.exit.stop_ssn = 0;
+                        lp.exit.record(b"start-child-file-blocked");
+                        return ControlFlow::Break(Turn::Exit);
+                    }
+                }
             }
         }
         let selected = {
@@ -801,61 +882,6 @@ pub(super) unsafe fn maintain(
         // A provider may clear the shared publication fence in this pass. Retry the
         // exact parked first-thread Reply after settlement, before receiving again.
         crate::exec_handler::initial_thread_creation::redrive_retry_no_effect(&mut nt_handler);
-        // START owns a parked physical parent. Its selected child enters only after the
-        // queued callback, AddDevice and Hook root turns above have settled. Reconcile any
-        // younger owner the child creates before a later pass can restore START.
-        if !crate::driver_launch::unsettled_queued_callback()
-            && !root_add_device_exclusive_pending()
-            && !root_queued_callback_exclusive_pending()
-        {
-            let ran_start_child = {
-                let _message = crate::ipc_message::SavedMessageBuffer::capture();
-                crate::driver_launch::run_one_pending_start_child_step()
-            };
-            if ran_start_child {
-                match settle_queued_callbacks() {
-                    ConnectPumpSettlement::Settled => {
-                        if !settle_parked_queued_callback_turn(&mut lp.ingress.root_queued_callback_turn) {
-                            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                            lp.exit.stop_ssn = 0;
-                            lp.exit.record(b"start-child-callback-settle");
-                            return ControlFlow::Break(Turn::Exit);
-                        }
-                    }
-                    ConnectPumpSettlement::AwaitingLocalChild
-                    | ConnectPumpSettlement::RetryableRestore => {
-                        match park_queued_callback_root_receive(
-                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
-                            &mut root_event_consumed, false,
-                        ) {
-                            QueuedCallbackPark::Retry => unreachable!(),
-                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        }
-                    }
-                    ConnectPumpSettlement::Retained => {
-                        match wait_retained_settlement(
-                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
-                            &mut root_event_consumed, false,
-                        ) {
-                            QueuedCallbackPark::Retry => unreachable!(),
-                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        }
-                    }
-                    ConnectPumpSettlement::Blocked => {
-                        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                        lp.exit.stop_ssn = 0;
-                        lp.exit.record(b"start-child-callback-blocked");
-                        return ControlFlow::Break(Turn::Exit);
-                    }
-                }
-                if !matches!(settle_suspended_file_pumps(), ConnectPumpSettlement::Settled) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"start-child-file-unsettled");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-            }
-        }
     }
     if alpc_reply_committed.is_some() {
         let _ = lpc_component_reply_commit_drain(&mut nt_handler);
