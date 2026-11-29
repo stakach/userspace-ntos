@@ -100,6 +100,27 @@ impl SharedPageSnapshot {
     }
 }
 
+/// Restore the page the authority actually parked for this dispatch. A caller's older copy
+/// may carry a full payload but predate handler-return and other nested publications.
+pub fn select_authoritative_resume_snapshot(
+    identity: SharedPageLeaseIdentity,
+    retained_header: CallbackHeader,
+    retained_ssn: u64,
+    retained_full: Option<SharedPageSnapshot>,
+    parked: SharedPageSnapshot,
+) -> Option<SharedPageSnapshot> {
+    if !retained_header.matches_dispatch_identity(
+        identity.dispatch.dispatch_id, identity.client.pi,
+        identity.client.tid, identity.client.badge,
+    ) || retained_ssn != identity.dispatch.ssn
+        || retained_full.is_some_and(|caller| !caller.matches(identity))
+        || !parked.matches(identity)
+    {
+        return None;
+    }
+    Some(parked)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SharedPageLeaseError {
     InvalidIdentity,

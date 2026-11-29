@@ -289,23 +289,6 @@ impl SharedResumeSnapshot {
         }
     }
 
-    /// A callback frame retains its request and publication but not the payload it was
-    /// published with. When the parked page is that same publication, restore it whole, so the
-    /// restore is the exact page and the reply is then written over it by its owner.
-    pub(crate) fn with_parked_payload(
-        self, parked: Option<nt_user_callback::SharedPageSnapshot>,
-    ) -> Self {
-        match parked {
-            Some(page) if self.payload.is_none()
-                && page.publication == self.callback_publication()
-                && page.header.matches_dispatch_identity(
-                    self.header.dispatch_id, self.header.client_pi,
-                    self.header.client_tid, self.header.client_badge,
-                ) => Self::from_lease_snapshot(page),
-            _ => self,
-        }
-    }
-
     pub(crate) fn from_callback_publication(
         header: nt_user_callback::CallbackHeader,
         publication: nt_user_callback::SharedCallbackPublication,
@@ -708,14 +691,21 @@ pub(crate) unsafe fn select_and_restore_shared_resume_snapshot(
         dispatch, client: shared_page_client_identity(client),
     };
     // #419: the parked dispatch takes the page back before restoring its publication.
+    let retained_full = snapshot.lease_snapshot(client);
     let parked = crate::win32k_shared_page_authority::audit_reacquire(
-        identity, snapshot.lease_snapshot(client), b"resume");
-    if parked.is_err() && crate::win32k_shared_page_authority::ENFORCING {
+        identity, retained_full, b"resume");
+    let Ok(parked) = parked else {
         // Another dispatch holds the page, or this one never parked: nothing is written and
         // the caller retains its pending owner.
         return (false, false);
-    }
-    let snapshot = snapshot.with_parked_payload(parked.ok());
+    };
+    let Some(parked) = nt_user_callback::select_authoritative_resume_snapshot(
+        identity, snapshot.header, snapshot.request[0], retained_full, parked,
+    ) else {
+        crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-identity");
+        return (false, false);
+    };
+    let snapshot = SharedResumeSnapshot::from_lease_snapshot(parked);
     if !super::select_win32k_client_window(client) {
         crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-select");
         return (false, false);

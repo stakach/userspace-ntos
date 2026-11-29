@@ -12,7 +12,8 @@ mod private_arg_stage;
 mod shared_page_lease;
 pub use private_arg_stage::{ArgStageError, DirtyArgSpan, PrivateArgStage};
 pub use shared_page_lease::{
-    completed_pump_page_settlement, SharedPageTerminalContract,
+    completed_pump_page_settlement, select_authoritative_resume_snapshot,
+    SharedPageTerminalContract,
     SharedPageClientIdentity, SharedPageLeaseError, SharedPageLeaseIdentity,
     SharedPageProvisionalIdentity, SharedPageReservationEffect,
     SharedPageAuditHolder, SharedPageAuthority, SharedPageLeaseStack, SharedPagePumpSettlement,

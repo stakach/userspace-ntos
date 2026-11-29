@@ -38,6 +38,79 @@ fn snapshot(owner: SharedPageLeaseIdentity, marker: u64) -> SharedPageSnapshot {
     }
 }
 
+fn with_dispatch_return(
+    mut page: SharedPageSnapshot,
+    receipt: DispatchReturnReceipt,
+) -> SharedPageSnapshot {
+    // The native shared request snapshot keeps SH_DISPATCH_RETURN's four words at 32..36.
+    let mut request = *page.publication.request();
+    request[32..36].copy_from_slice(&receipt.words());
+    page.publication = SharedCallbackPublication::new(request, *page.publication.context());
+    page
+}
+
+// #577: BitBlt wrote its exact handler-return receipt, then GUI client-info copyout yielded
+// to nested root work. A previously captured parent snapshot still carries a full callback
+// payload but zero receipt; selecting it must not erase the newer authoritative parked page.
+#[test]
+fn nested_copyout_restores_parked_parent_handler_receipt_with_full_caller_payload() {
+    let parent = identity(0xb07, 1);
+    let child = identity(0xb08, 1);
+    let old_parent = snapshot(parent, 0x1234);
+    let receipt = DispatchReturnReceipt::handler_returned(
+        parent.dispatch.dispatch_id, parent.dispatch.ssn, 1,
+    );
+    let returned_parent = with_dispatch_return(old_parent, receipt);
+    let mut page = SharedPageAuthority::<2>::new();
+    page.enter(parent, ()).expect("parent owns its publication");
+    page.capture_and_park(parent, returned_parent)
+        .expect("nested work parks the parent after handler return");
+    page.enter(child, ()).expect("child temporarily owns the page");
+    page.finish_active(child).expect("child returned without retaining the page");
+    let parked = page.reacquire(parent).expect("only the exact parent can reacquire");
+
+    let selected = select_authoritative_resume_snapshot(
+        parent, old_parent.header, old_parent.request_ssn, Some(old_parent), parked,
+    )
+        .expect("both snapshots claim the same parent");
+    assert_eq!(selected, parked, "the authoritative parked receipt must survive copyout");
+    assert_eq!(&selected.publication.request()[32..36], &receipt.words());
+    assert_eq!(
+        page.acknowledge_restore(parent, SharedPageRestoreEffect::Applied(selected)),
+        Ok(()),
+    );
+}
+
+#[test]
+fn nested_copyout_refuses_foreign_generation_parked_receipt() {
+    let parent = identity(0xb07, 1);
+    let foreign = identity(0xb07, 2);
+    let old_parent = snapshot(parent, 0x1234);
+    let foreign_page = with_dispatch_return(
+        snapshot(foreign, 0x1234),
+        DispatchReturnReceipt::handler_returned(foreign.dispatch.dispatch_id, foreign.dispatch.ssn, 1),
+    );
+    assert_eq!(
+        select_authoritative_resume_snapshot(
+            parent, old_parent.header, old_parent.request_ssn, Some(old_parent), foreign_page,
+        ),
+        None,
+        "a matching numeric dispatch id cannot override the physical client generation",
+    );
+}
+
+#[test]
+fn nested_copyout_restores_authoritative_page_when_caller_has_no_payload() {
+    let parent = identity(0xb09, 1);
+    let parked = snapshot(parent, 0x55);
+    assert_eq!(
+        select_authoritative_resume_snapshot(
+            parent, parked.header, parked.request_ssn, None, parked,
+        ),
+        Some(parked),
+    );
+}
+
 #[test]
 fn parked_page_restores_outer_callback_payload_after_nested_overwrite() {
     let outer = identity(91, 1);
