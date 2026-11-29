@@ -33,13 +33,17 @@ CLICK_HOLD = 0.15  # a lone click holds long enough for the guest to read the pr
 KEY_PAUSE = 0.05
 POINTER_ACTIONS = ("move", "click", "double_click")
 VERIFIED_POINTER_ACTION = "verified_click"
-# Six measurements may end one capped correction short after an accelerated first move.
-MAX_CURSOR_AIMS = 7
+# A moving guest may emit many framebuffer frames before one physical correction
+# has settled. Keep motion and observation budgets independent.
+MAX_CURSOR_CORRECTIONS = 7
+MAX_CURSOR_SETTLE_SECONDS = 30
+MAX_CURSOR_SAMPLES = 48
 MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before remeasuring
 # Frame differencing can move a measured hotspot by one pixel while the cursor
 # is stationary (KVM run 46141984183). Never treat that as calibration or reversal.
 CURSOR_JITTER_PIXELS = 1
-CURSOR_SHAPE_SETTLE = 0.8  # let a transient busy cursor return before measuring again
+CURSOR_SHAPE_SETTLE = 0.8  # observe still frames while queued motion or busy artwork settles
+MIN_CURSOR_ACHROMATIC_PIXELS = 8  # enough outline/fill pixels to reject blue busy animation
 POLL_SCHEDULING_SLACK = 1.0  # the bounded boot loop polls at most once per second
 CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
                "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
@@ -489,96 +493,83 @@ class InteractionRunner:
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
         self.perform(pointer_batches(target, self.script.screen))
-        previous_position = None
-        previous_correction = None
+        settle_deadline = self.clock() + MAX_CURSOR_SETTLE_SECONDS
+        corrections = 0
+        candidate = None
+        calibration = None
         reference_footprint = None
-        pending_footprint = None
-        pending_position = None
-        for attempt in range(1, MAX_CURSOR_AIMS + 1):
+        for attempt in range(1, MAX_CURSOR_SAMPLES + 1):
+            if self.clock() > settle_deadline:
+                raise RuntimeError("guest cursor did not settle within bounded time")
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
             proof = self.cursor_probe(baseline, name, target)
+            # The recorded arrow has an achromatic outline/fill, while every
+            # measured blue busy-animation frame has none. A black I-beam also
+            # supplies achromatic ink. Footprint dimensions alone cannot tell
+            # a tall busy frame from a pointing cursor.
+            pointing = (proof.position is not None and proof.footprint is not None
+                        and proof.achromatic_pixels >= MIN_CURSOR_ACHROMATIC_PIXELS)
+            stable = (pointing and candidate is not None
+                      and candidate[1] == proof.footprint
+                      and all(abs(new - old) <= CURSOR_JITTER_PIXELS
+                              for old, new in zip(candidate[0], proof.position)))
+            shape_changed = (reference_footprint is not None
+                             and proof.footprint != reference_footprint)
             receipt = {"event": "cursor-aim", "step": self.index + 1,
                        "attempt": attempt, "target": list(target),
                        "position": list(proof.position) if proof.position else None,
                        "footprint": list(proof.footprint) if proof.footprint else None,
+                       "achromatic_pixels": proof.achromatic_pixels,
                        "baseline_file": baseline,
                        "file": proof.image_name, "image_sha256": proof.image_sha256}
-            # The observed busy spinner is wider than it is tall. Its top-left
-            # pixel is not a pointer tip, even if it happens to equal the target.
-            non_pointing_shape = (proof.footprint is not None
-                                  and proof.footprint[0] >= proof.footprint[1])
-            if not non_pointing_shape and reference_footprint is None:
-                reference_footprint = proof.footprint
-            shape_changed = (reference_footprint is not None
-                             and proof.footprint != reference_footprint)
-            shape_adopted = False
-            if shape_changed and not non_pointing_shape:
-                # A pointing cursor can change to another pointing shape over
-                # an edit control. Its new top-left is usable only after an
-                # unmoved second capture confirms the same footprint and place.
-                shape_adopted = (pending_footprint == proof.footprint
-                                 and pending_position is not None
-                                 and proof.position is not None
-                                 and all(abs(new - old) <= CURSOR_JITTER_PIXELS
-                                         for old, new in zip(pending_position, proof.position)))
-                if shape_adopted:
-                    reference_footprint = proof.footprint
-                    pending_footprint = None
-                    pending_position = None
-                    previous_position = None
-                    previous_correction = None
-                else:
-                    pending_footprint = proof.footprint
-                    pending_position = proof.position
-            elif non_pointing_shape:
-                pending_footprint = None
-                pending_position = None
-            else:
-                pending_footprint = None
-                pending_position = None
-            if non_pointing_shape:
+            if proof.footprint is not None and not pointing:
                 receipt["non_pointing_shape"] = True
             if shape_changed:
                 receipt["shape_changed"] = True
-            if shape_adopted:
+            if stable and shape_changed:
                 receipt["shape_adopted"] = True
             self.cursor_receipts.append(receipt)
             self._record(receipt)
-            if non_pointing_shape or (shape_changed and not shape_adopted):
-                # The top-left changed pixel is not the same hotspot when the
-                # guest changes cursor artwork. Wait without moving or clicking;
-                # the bounded aim budget still limits a persistently busy guest.
-                previous_position = None
-                previous_correction = None
-                if attempt == MAX_CURSOR_AIMS:
-                    raise RuntimeError("guest cursor artwork did not prove a pointer tip")
+            if not pointing or not stable:
+                # A QMP movement ACK is not proof that the guest consumed every
+                # PS/2 packet. Wait for two same-shape, still pointing frames;
+                # spinner animation and queued motion use time, not corrections.
+                candidate = (proof.position, proof.footprint) if pointing else None
                 self.perform([([], CURSOR_SHAPE_SETTLE)])
                 continue
-            if cursor_is_at_target(proof.position, target):
-                self.perform(held_click_batches())
-                return
-            if proof.position is None:
-                raise RuntimeError("guest cursor not measurable near target")
-            if attempt < MAX_CURSOR_AIMS:
-                gain = 1
-                if previous_correction is not None:
+            candidate = (proof.position, proof.footprint)
+            if shape_changed:
+                calibration = None
+            reference_footprint = proof.footprint
+            gain = 1
+            if calibration is not None:
+                previous_position, previous_footprint, previous_correction = calibration
+                if previous_footprint == proof.footprint:
                     movement = (proof.position[0] - previous_position[0],
                                 proof.position[1] - previous_position[1])
                     if any(sent * observed < 0 and abs(observed) > CURSOR_JITTER_PIXELS
-                           for sent, observed
-                           in zip(previous_correction, movement)):
+                           for sent, observed in zip(previous_correction, movement)):
                         raise RuntimeError("guest cursor moved opposite the correction")
                     requested = sum(axis * axis for axis in previous_correction)
                     observed = sum(sent * moved for sent, moved
                                    in zip(previous_correction, movement))
                     if observed > 0 and max(map(abs, movement)) > CURSOR_JITTER_PIXELS:
                         gain = observed / requested
-                correction = bounded_cursor_correction(proof.position, target, gain)
-                self.perform(relative_pointer_batches(*correction))
-                previous_position = proof.position
-                previous_correction = correction
-        raise RuntimeError("guest cursor missed target after bounded correction")
+                calibration = None
+            if self.clock() > settle_deadline:
+                raise RuntimeError("guest cursor did not settle within bounded time")
+            if cursor_is_at_target(proof.position, target):
+                self.perform(held_click_batches())
+                return
+            if corrections == MAX_CURSOR_CORRECTIONS:
+                raise RuntimeError("guest cursor missed target after bounded correction")
+            correction = bounded_cursor_correction(proof.position, target, gain)
+            self.perform(relative_pointer_batches(*correction))
+            corrections += 1
+            calibration = (proof.position, proof.footprint, correction)
+            candidate = None
+        raise RuntimeError("guest cursor did not settle within bounded samples")
 
     def _fail(self, step, what, error):
         self.failures += 1

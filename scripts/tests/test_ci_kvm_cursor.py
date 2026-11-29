@@ -21,6 +21,7 @@ FIXTURES = Path(__file__).with_name("fixtures") / "cursor_45184256752"
 OUTSIDE_RADIUS = Path(__file__).with_name("fixtures") / "cursor_45233851099"
 ACCELERATED_OVERSHOOT = Path(__file__).with_name("fixtures") / "cursor_46031955425"
 CHANGING_ARTWORK = Path(__file__).with_name("fixtures") / "cursor_46207536394"
+ANIMATED_BUSY = Path(__file__).with_name("fixtures") / "cursor_46210878658"
 ICON_SELECTION = Path(__file__).with_name("fixtures") / "icon_selection_45196431411"
 TARGET = (37, 470)
 ORIGIN = (32, 430)
@@ -84,6 +85,16 @@ class CursorProofTests(unittest.TestCase):
         self.assertEqual(arrow.footprint, (11, 21))
         self.assertEqual(busy.footprint, (21, 14))
         self.assertNotEqual(arrow.footprint, busy.footprint)
+
+    def test_recorded_tall_busy_animation_lacks_pointing_ink(self):
+        arrow = prove_cursor_position(ANIMATED_BUSY / "baseline.ppm",
+                                      ANIMATED_BUSY / "arrow.ppm", (25, 30))
+        busy = prove_cursor_position(ANIMATED_BUSY / "baseline.ppm",
+                                     ANIMATED_BUSY / "busy.ppm", (25, 30))
+        self.assertEqual(arrow.footprint, (11, 21))
+        self.assertEqual(busy.footprint, (15, 21))
+        self.assertGreaterEqual(arrow.achromatic_pixels, 100)
+        self.assertEqual(busy.achromatic_pixels, 0)
 
 
 if __name__ == "__main__":

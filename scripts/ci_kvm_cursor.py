@@ -28,10 +28,11 @@ class CursorProof:
     image_name: str
     image_sha256: str
     footprint: tuple | None = None
+    achromatic_pixels: int = 0
 
 
 def _measure_cursor_geometry(before, after, origin=(0, 0), search=None):
-    """Return the changed cursor's top-left and dimensions, or two None values.
+    """Return changed cursor position, dimensions, and achromatic-pixel count.
 
     ``origin`` maps a cropped recorded frame back to full-screen coordinates.
     Runtime captures use the full screen and a bounded ``search`` rectangle.
@@ -44,22 +45,26 @@ def _measure_cursor_geometry(before, after, origin=(0, 0), search=None):
     if not (0 <= left < right <= width and 0 <= top < bottom <= height):
         raise ValueError("cursor search lies outside framebuffer")
     changed = []
+    achromatic_pixels = 0
     for y in range(top, bottom):
         for x in range(left, right):
             offset = (y * width + x) * 3
             if sum(abs(old[offset + channel] - new[offset + channel])
                    for channel in range(3)) > DIFFERENCE_THRESHOLD:
                 changed.append((x, y))
+                pixel = new[offset:offset + 3]
+                if max(pixel) - min(pixel) < 40:
+                    achromatic_pixels += 1
     if len(changed) < 20:
-        return None, None
+        return None, None, 0
     min_x = min(x for x, _ in changed)
     min_y = min(y for _, y in changed)
     max_x = max(x for x, _ in changed)
     max_y = max(y for _, y in changed)
     if max_x - min_x > 32 or max_y - min_y > 40:
-        return None, None
+        return None, None, 0
     return ((min_x + origin[0], min_y + origin[1]),
-            (max_x - min_x + 1, max_y - min_y + 1))
+            (max_x - min_x + 1, max_y - min_y + 1), achromatic_pixels)
 
 
 def measure_cursor_hotspot(before, after, origin=(0, 0), search=None):
@@ -68,7 +73,8 @@ def measure_cursor_hotspot(before, after, origin=(0, 0), search=None):
     ``origin`` maps a cropped recorded frame back to full-screen coordinates.
     Runtime captures use the full screen and a bounded ``search`` rectangle.
     """
-    position, _footprint = _measure_cursor_geometry(before, after, origin, search)
+    position, _footprint, _achromatic_pixels = _measure_cursor_geometry(
+        before, after, origin, search)
     return position
 
 
@@ -87,7 +93,8 @@ def prove_cursor_position(before, after, target):
     top = max(0, target[1] - SEARCH_RADIUS)
     right = min(width, target[0] + SEARCH_RADIUS + 1)
     bottom = min(height, target[1] + SEARCH_RADIUS + 1)
-    position, footprint = _measure_cursor_geometry(
+    position, footprint, achromatic_pixels = _measure_cursor_geometry(
         before, after, search=(left, top, right, bottom))
     return CursorProof(position, after.name,
-                       hashlib.sha256(after.read_bytes()).hexdigest(), footprint)
+                       hashlib.sha256(after.read_bytes()).hexdigest(),
+                       footprint, achromatic_pixels)
