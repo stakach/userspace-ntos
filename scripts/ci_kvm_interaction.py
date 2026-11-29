@@ -562,6 +562,9 @@ class InteractionRunner:
                 receipt["shape_changed"] = True
             if busy_wait and not pointing:
                 receipt["busy_wait"] = True
+                # No movement can be calibrated across an interval where the
+                # guest cursor was not a measurable pointing arrow.
+                calibration = None
             if stable and shape_changed:
                 receipt["shape_adopted"] = True
             self.cursor_receipts.append(receipt)
@@ -623,8 +626,6 @@ class InteractionRunner:
             if cursor_is_at_target(proof.position, target):
                 self.perform(held_click_batches())
                 return
-            if busy_wait:
-                raise RuntimeError("busy cursor recovered away from target")
             correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None
                                 else MAX_CURSOR_CORRECTIONS)
             if corrections == correction_limit:
