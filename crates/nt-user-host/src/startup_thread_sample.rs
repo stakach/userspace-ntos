@@ -103,4 +103,17 @@ impl<R: Copy + Eq, const N: usize> StartupThreadSampleRoster<R, N> {
         self.samples[role] += 1;
         Some(self.samples[role])
     }
+
+    /// Admit a sample only when the published binding has the expected role.
+    /// A wrong-role binding cannot replace the slot's owner or spend its budget.
+    pub fn claim_for_role(
+        &mut self, slot: usize, expected_role: R,
+        current: Option<ThreadBinding<R>>,
+        lifetime: Option<ThreadLifetime>, now_100ns: u64,
+    ) -> Option<u64> {
+        if current.as_ref().is_some_and(|binding| binding.role != expected_role) {
+            return None;
+        }
+        self.claim(slot, current, lifetime, now_100ns)
+    }
 }

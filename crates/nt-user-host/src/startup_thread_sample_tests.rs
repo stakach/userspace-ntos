@@ -94,3 +94,29 @@ fn startup_roles_keep_independent_generation_exact_budgets() {
     assert_eq!(roster.claim(2, Some(binding), Some(lifetime), 1100), Some(1));
     assert_eq!(roster.claim(3, Some(binding), Some(lifetime), 1100), None);
 }
+
+#[test]
+fn startup_worker_slot_rejects_main_binding_without_spending_budget() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Role { Main, Worker }
+
+    let (_, binding, lifetime) = captured();
+    let worker = ThreadBinding {
+        pi: binding.pi,
+        process: binding.process,
+        tid: binding.tid,
+        tcb: binding.tcb,
+        badge: binding.badge,
+        role: Role::Worker,
+        reservations: binding.reservations,
+    };
+    let main = ThreadBinding { role: Role::Main, ..worker };
+    let mut roster = StartupThreadSampleRoster::<Role, 2>::new(100, 2).unwrap();
+
+    assert_eq!(roster.claim_for_role(1, Role::Worker, Some(worker), Some(lifetime), 1000), Some(1));
+    assert_eq!(roster.claim_for_role(1, Role::Worker, Some(main), Some(lifetime), 1100), None,
+        "a main-thread binding cannot replace the worker slot's owner");
+    assert_eq!(roster.claim_for_role(1, Role::Worker, Some(worker), Some(lifetime), 1100), Some(2),
+        "wrong-role observations cannot consume the worker's finite budget");
+    assert_eq!(roster.claim_for_role(1, Role::Worker, Some(worker), Some(lifetime), 1200), None);
+}

@@ -9552,19 +9552,36 @@ impl ExecNtHandler {
         nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
         nt_process::ThreadLifetime,
     )> {
-        let runtime = self.thread_runtime.executable_by_role(pi, HostedThreadRole::Main)?;
-        let binding = runtime.binding();
+        let (binding, lifetime) = self.hosted_role_thread_sample_owner(pi, HostedThreadRole::Main)?;
         let tid = self.pm_main_tid_for_pi(pi)?;
+        if binding.tid != u64::from(tid) || binding.badge != self.hosted_process_top_badge(pi)? {
+            return None;
+        }
+        Some((binding, lifetime))
+    }
+
+    /// Current published role binding and PM lifetime for bounded diagnostics.
+    /// A role slot may be reused; PI, process generation, thread generation,
+    /// badge and TCB must all still name the same admitted live caller.
+    pub(crate) fn hosted_role_thread_sample_owner(
+        &self,
+        pi: usize,
+        role: HostedThreadRole,
+    ) -> Option<(
+        nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+        nt_process::ThreadLifetime,
+    )> {
+        let binding = self.thread_runtime.executable_by_role(pi, role)?.binding();
         let process = self.capture_process_identity(pi)?;
+        let tid = nt_process::ThreadId::try_from(binding.tid).ok()?;
         let lifetime = self.pm.thread_lifetime(tid)?;
         if binding.pi != pi
-            || binding.role != HostedThreadRole::Main
-            || binding.tid != u64::from(tid)
+            || binding.role != role
             || binding.process != process
-            || binding.badge != self.hosted_process_top_badge(pi)?
             || binding.tcb <= 1
-            || lifetime.process_id() != process.pid
             || self.pm.thread(tid)?.state == nt_process::ThreadState::Terminated
+            || !self.capture_provider_logical_caller(pi, binding.tid, binding.badge, binding.tcb)
+                .is_some_and(|caller| caller.thread() == lifetime)
         {
             return None;
         }
