@@ -412,6 +412,23 @@ static SET_CURSOR_ICON_DATA_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static STRETCH_DIBITS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static FIND_CURSOR_ICON_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static CURSOR_LOOKUP_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_BITBLT_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+
+fn traced_gui_call(
+    client: win32k_glue::Win32kClientContext,
+    ssn: u64,
+) -> Option<(&'static str, &'static AtomicU64, u64)> {
+    if ssn == 0x103d {
+        Some(("cursor-lookup", &CURSOR_LOOKUP_OWNER_TRACE, 4096))
+    } else if ssn == 0x1008
+        && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        && client.role == Some(HostedThreadRole::WinlogonWorker { slot: 1 })
+    {
+        Some(("winlogon-bitblt", &WINLOGON_BITBLT_OWNER_TRACE, 2048))
+    } else {
+        None
+    }
+}
 static CURSOR_LOOKUP_LAST_INCOMPLETE_DISPATCH: AtomicU64 = AtomicU64::new(0);
 static CURSOR_LOOKUP_LAST_INCOMPLETE_LANE_INDEX: AtomicU64 = AtomicU64::new(0);
 static CURSOR_LOOKUP_LAST_INCOMPLETE_LANE_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -433,16 +450,13 @@ pub(crate) fn trace_cursor_lookup_pump(
     lane: nt_component_suspension::LaneHandle,
     flags: u16,
 ) {
-    if ssn != 0x103d
-        || CURSOR_LOOKUP_OWNER_TRACE.fetch_add(1, Ordering::Relaxed) >= 4096
-    {
-        return;
-    }
+    let Some((label, budget, limit)) = traced_gui_call(client, ssn) else { return; };
+    if budget.fetch_add(1, Ordering::Relaxed) >= limit { return; }
     use core::fmt::Write;
     let mut record = nt_printf::record::RecordBuffer::<384>::new();
     let _ = writeln!(record,
-        "[cursor-lookup-pump] pi/pid/gen/tid/tcb={}/{}/{}/{}/{} dispatch={} lane={:?} flags=0x{:03x} bits=complete/callback/provider/lpc/receive/root/service/maintenance/nested/quarantine",
-        client.pi, client.pid, client.generation, client.tid, client.tcb,
+        "[{}-pump] pi/pid/gen/tid/tcb={}/{}/{}/{}/{} dispatch={} lane={:?} flags=0x{:03x} bits=complete/callback/provider/lpc/receive/root/service/maintenance/nested/quarantine",
+        label, client.pi, client.pid, client.generation, client.tid, client.tcb,
         dispatch_id, lane, flags);
     sel4_rt::print_record(record.bytes());
 }
@@ -459,17 +473,15 @@ pub(crate) unsafe fn trace_cursor_lookup_owner(
     not_completed: bool,
     callback_suspended: bool,
 ) {
-    if ssn != 0x103d {
-        return;
-    }
-    if stage == "provider-return" && not_completed {
+    let Some((label, budget, limit)) = traced_gui_call(client, ssn) else { return; };
+    if ssn == 0x103d && stage == "provider-return" && not_completed {
         if let Some(lane) = lane {
             CURSOR_LOOKUP_LAST_INCOMPLETE_LANE_INDEX.store(u64::from(lane.index), Ordering::Relaxed);
             CURSOR_LOOKUP_LAST_INCOMPLETE_LANE_GENERATION.store(lane.generation, Ordering::Relaxed);
         }
         CURSOR_LOOKUP_LAST_INCOMPLETE_DISPATCH.store(dispatch_id, Ordering::Relaxed);
     }
-    if CURSOR_LOOKUP_OWNER_TRACE.fetch_add(1, Ordering::Relaxed) >= 4096 {
+    if budget.fetch_add(1, Ordering::Relaxed) >= limit {
         return;
     }
     use core::fmt::Write;
@@ -478,8 +490,8 @@ pub(crate) unsafe fn trace_cursor_lookup_owner(
     );
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[cursor-lookup-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} original-tcb/seq/reply={:?} dispatch={} lane={:?} entered={} not-completed={} callback-suspended={}",
-        stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
+        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} original-tcb/seq/reply={:?} dispatch={} lane={:?} entered={} not-completed={} callback-suspended={}",
+        label, stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
         key, dispatch_id, lane, u8::from(entered), u8::from(not_completed),
         u8::from(callback_suspended));
     sel4_rt::print_record(record.bytes());
@@ -494,16 +506,13 @@ pub(crate) fn trace_cursor_lookup_lane(
     dispatch_id: u64,
     lane: nt_component_suspension::LaneHandle,
 ) {
-    if ssn != 0x103d
-        || CURSOR_LOOKUP_OWNER_TRACE.fetch_add(1, Ordering::Relaxed) >= 4096
-    {
-        return;
-    }
+    let Some((label, budget, limit)) = traced_gui_call(client, ssn) else { return; };
+    if budget.fetch_add(1, Ordering::Relaxed) >= limit { return; }
     use core::fmt::Write;
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[cursor-lookup-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} dispatch={} lane={:?} original-key=root-only",
-        stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
+        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} dispatch={} lane={:?} original-key=root-only",
+        label, stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
         dispatch_id, lane);
     sel4_rt::print_record(record.bytes());
 }
