@@ -169,6 +169,7 @@ fn call_on4(_: u64, op: u64, object: u64, pdo: u64, _: u64) -> (u64, u64, u64, u
 #[allow(clippy::too_many_arguments)]
 fn trace_hosted_io_connect_interrupt(_: u64, _: u64, _: u64, _: u32, _: u32,
     _: u64, _: u64, _: u64, _: i32) {}
+fn trace_hosted_io_connect_interrupt_entry(_: u32, _: u32) {}
 fn clear_dpc_diagnostics(sh: u64) {
     assert_eq!(sh, hosted_component_resource_shared_va());
 }

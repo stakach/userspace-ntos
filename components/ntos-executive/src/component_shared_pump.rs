@@ -1677,7 +1677,21 @@ pub(super) unsafe fn service_wait_yields(ch: &PumpChannel) -> bool {
     // The class HOOK worker runs inside an earlier AddDevice/CONNECT pump. Keep receiving on
     // this exact worker while its lower source is redriven; returning a provider-wait slice to
     // ordinary IRP dispatch would misclassify the live continuation as a transport wall.
-    if crate::driver_launch::hosted_class_irp_lane::is_channel(ch) { return false; }
+    if crate::driver_launch::hosted_class_irp_lane::is_channel(ch) {
+        if active_pnp_start_receive() {
+            static CLASS_WAIT_TRACE: AtomicU64 = AtomicU64::new(0);
+            if CLASS_WAIT_TRACE.fetch_add(1, Ordering::Relaxed) < 32 {
+                crate::print_str(b"[nested-pnp-class-wait] caller-line/tcb/reply/route=");
+                for value in [core::panic::Location::caller().line() as u64, ch.tcb,
+                    ch.reply_cap, ch.ingress_route.map_or(0, |route| route.badge())] {
+                    crate::print_str(b"/");
+                    crate::print_u64(value);
+                }
+                crate::print_str(b"\n");
+            }
+        }
+        return false;
+    }
     // The exact class source has already parked its CONNECT Call. Its retained owner must
     // redrive the port provider before this receiver can deliver the first service Reply.
     if crate::driver_launch::parked_hosted_connect_source_channel(ch) { return false; }
