@@ -197,6 +197,12 @@ impl<E: Copy + Eq> Queue<E> {
         }
     }
 
+    /// Physical instance identity exists only after this queue has published its first waiter.
+    /// It is a selector to pair a parked ticket with this queue, not authority over a row.
+    pub fn identity(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.identity)
+    }
+
     /// Reserve total record capacity without discarding waiters or restarting FIFO identity.
     pub fn reserve_capacity(&mut self, minimum: usize) -> bool {
         if self.slots.capacity() < minimum {

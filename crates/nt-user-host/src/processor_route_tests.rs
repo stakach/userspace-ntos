@@ -783,6 +783,7 @@ fn entered_executor_due_requires_the_park_ticket_and_current_queue_phase() {
     let wrong_generation = unsafe {
         ExecutorTimerWait::after_checked_queue_entry(
             fixture.job,
+            queue.identity().unwrap().get(),
             sequence,
             caller.process,
             caller.tid,
@@ -838,11 +839,34 @@ fn entered_executor_due_requires_the_park_ticket_and_current_queue_phase() {
     let mut foreign_queue = DelayQueue::<LiveJobId>::new();
     let foreign_sequence = foreign_queue.insert(waiter).unwrap();
     assert_eq!(foreign_sequence, sequence);
+    let foreign_parked = crate::delay_timer_ticket::checked_executor_timer_wait(
+        &foreign_queue,
+        foreign_sequence,
+        fixture.job,
+    )
+    .unwrap();
     let foreign_due = foreign_queue.begin_due(now).unwrap();
     assert_eq!(foreign_due.waiter(), due.waiter());
     assert_eq!(
         crate::delay_timer_ticket::checked_executor_timer_due(&foreign_queue, due, parked),
         None,
+    );
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(
+            &foreign_queue,
+            foreign_due,
+            parked,
+        ),
+        None,
+        "a ticket from another queue must not authorize this queue's own current due claim",
+    );
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_due(
+            &foreign_queue,
+            foreign_due,
+            foreign_parked,
+        ),
+        Some(foreign_due),
     );
 
     // A root Reply entry must never be accepted as an executor timer wake,

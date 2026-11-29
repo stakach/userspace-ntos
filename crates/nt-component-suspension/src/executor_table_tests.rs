@@ -883,6 +883,7 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
         ExecutorTimerWait::after_checked_queue_entry(
             job,
             1,
+            1,
             origin.process,
             origin.tid,
             origin.badge,
@@ -890,10 +891,26 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
         )
     }
     .unwrap();
+    assert_eq!(ticket.queue_identity(), 1);
     assert_eq!(
         unsafe {
             ExecutorTimerWait::after_checked_queue_entry(
                 job,
+                0,
+                1,
+                origin.process,
+                origin.tid,
+                origin.badge,
+                9,
+            )
+        },
+        None
+    );
+    assert_eq!(
+        unsafe {
+            ExecutorTimerWait::after_checked_queue_entry(
+                job,
+                1,
                 0,
                 origin.process,
                 origin.tid,
@@ -908,6 +925,7 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
             ExecutorTimerWait::after_checked_queue_entry(
                 job,
                 1,
+                1,
                 origin.process,
                 origin.tid,
                 origin.badge,
@@ -920,6 +938,7 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
         unsafe {
             ExecutorTimerWait::after_checked_queue_entry(
                 job,
+                1,
                 1,
                 origin.process,
                 origin.tid + 1,
@@ -934,6 +953,7 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
             ExecutorTimerWait::after_checked_queue_entry(
                 job,
                 1,
+                1,
                 origin.process,
                 origin.tid,
                 origin.badge + 1,
@@ -946,6 +966,7 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
         unsafe {
             ExecutorTimerWait::after_checked_queue_entry(
                 job,
+                1,
                 1,
                 ProcessIdentity {
                     pid: origin.process.pid,
@@ -972,6 +993,7 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
     let wrong_sequence = unsafe {
         ExecutorTimerWait::after_checked_queue_entry(
             job,
+            1,
             2,
             origin.process,
             origin.tid,
@@ -984,6 +1006,7 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
         ExecutorTimerWait::after_checked_queue_entry(
             job,
             1,
+            1,
             origin.process,
             origin.tid,
             origin.badge,
@@ -991,7 +1014,19 @@ fn live_timer_wait_keeps_its_job_and_reply_while_another_worker_runs() {
         )
     }
     .unwrap();
-    for wrong in [wrong_sequence, wrong_activation] {
+    let wrong_queue = unsafe {
+        ExecutorTimerWait::after_checked_queue_entry(
+            job,
+            2,
+            1,
+            origin.process,
+            origin.tid,
+            origin.badge,
+            9,
+        )
+    }
+    .unwrap();
+    for wrong in [wrong_sequence, wrong_activation, wrong_queue] {
         assert_eq!(
             root.refused(ExecutorResume::TimerDue(wrong)),
             ExecutorError::WrongTimerTicket

@@ -67,6 +67,7 @@ impl ExecutorWait {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutorTimerWait {
     job: LiveJobId,
+    queue_identity: u64,
     queue_sequence: u64,
     thread_generation: u64,
 }
@@ -74,26 +75,38 @@ pub struct ExecutorTimerWait {
 impl ExecutorTimerWait {
     /// # Safety
     /// The caller must hold the exact delay-queue entry issued for this job and verify its
-    /// nonwrapping sequence, process/thread activation, TID and badge against the retained
-    /// native queue owner. These copied values are selectors, not authority to wake a worker.
+    /// nonwrapping instance identity and sequence, process/thread activation, TID and badge
+    /// against the retained native queue owner. These copied values are selectors, not
+    /// authority to wake a worker.
     pub unsafe fn after_checked_queue_entry(
         job: LiveJobId,
+        queue_identity: u64,
         queue_sequence: u64,
         process: ProcessIdentity,
         tid: u64,
         badge: u64,
         thread_generation: u64,
     ) -> Option<Self> {
-        (queue_sequence != 0
+        (queue_identity != 0
+            && queue_sequence != 0
             && thread_generation != 0
             && job.origin.process == process
             && job.origin.tid == tid
             && job.origin.badge == badge)
-            .then_some(Self { job, queue_sequence, thread_generation })
+            .then_some(Self {
+                job,
+                queue_identity,
+                queue_sequence,
+                thread_generation,
+            })
     }
 
     pub const fn job(self) -> LiveJobId {
         self.job
+    }
+
+    pub const fn queue_identity(self) -> u64 {
+        self.queue_identity
     }
 
     pub const fn queue_sequence(self) -> u64 {

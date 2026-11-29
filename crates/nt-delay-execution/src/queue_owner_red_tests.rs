@@ -171,6 +171,7 @@ fn exhausted_queue_identities_do_not_wrap_or_publish_a_waiter() {
 
     let invalid = AtomicU64::new(0);
     let mut queue = Queue::new();
+    assert_eq!(queue.identity(), None);
     assert_eq!(
         queue.insert_with_identity_source(waiter(1), &invalid),
         Err(InsertError::IdentityExhausted)
@@ -186,6 +187,7 @@ fn exhausted_queue_identities_do_not_wrap_or_publish_a_waiter() {
     assert_eq!(source.load(Ordering::Relaxed), u64::MAX);
     assert!(queue.is_empty());
     assert_eq!(queue.identity, 0);
+    assert_eq!(queue.identity(), None);
 
     let available = AtomicU64::new(1);
     assert_eq!(
@@ -193,6 +195,7 @@ fn exhausted_queue_identities_do_not_wrap_or_publish_a_waiter() {
         Ok(1)
     );
     assert_eq!(queue.identity, 1);
+    assert_eq!(queue.identity(), NonZeroU64::new(1));
     assert_eq!(available.load(Ordering::Relaxed), 2);
 }
 
