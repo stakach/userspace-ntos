@@ -7,7 +7,7 @@ use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_io_manager::source_pending_armed::{self as wire, PendingArmedIdentity};
 
 use crate::{allocator, spawn_hosts, win32k_subsystem};
-use spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalSource};
+use spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalDomain, PhysicalSource};
 
 const INVALID: i32 = nt_process::STATUS_INVALID_PARAMETER as i32;
 const RESOURCES: i32 = nt_process::STATUS_INSUFFICIENT_RESOURCES as i32;
@@ -39,14 +39,10 @@ static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) unsafe fn submit(
     route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64,
-    packet: u64, length: u64, generation: u64,
+    source: PhysicalSource, packet: u64, length: u64, generation: u64,
 ) -> Option<i32> {
     let _durable = allocator::enter_durable();
     if length != wire::PACKET_BYTES as u64 || generation == 0 { return Some(INVALID); }
-    let source = match runtime::physical_source(route) {
-        Ok(source) => source,
-        Err(_) => return Some(nt_process::STATUS_INVALID_HANDLE as i32),
-    };
     let token = match runtime::next_service_wait_token() {
         Ok(token) => token,
         Err(_) => return Some(RESOURCES),
@@ -96,11 +92,19 @@ impl Work {
                 self.route, self.dispatch, self.reply, self.token,
             ).is_ok() { Step::Finished } else { Step::Wait };
         }
-        if matches!(self.phase, Phase::Capture | Phase::Validate | Phase::Arm)
-            && runtime::physical_source(self.route).ok() != Some(self.source)
-        {
-            self.indeterminate = true;
-            return Step::Wait;
+        if matches!(self.phase, Phase::Capture | Phase::Validate | Phase::Arm) {
+            let provider_current = match self.source.domain {
+                PhysicalDomain::Provider { catalog, domain } =>
+                    (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                        && crate::win32k_provider_domain_is_current(domain),
+                _ => false,
+            };
+            if runtime::physical_source(self.route).ok() != Some(self.source)
+                || !provider_current
+            {
+                self.indeterminate = true;
+                return Step::Wait;
+            }
         }
         match self.phase {
             Phase::Capture => match win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(

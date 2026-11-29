@@ -71662,12 +71662,13 @@ pub(crate) unsafe fn service_win32k_source_armed(
     route: nt_component_suspension::peer_registry::PeerRoute,
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     reply: u64,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
     packet: u64,
     length: u64,
     generation: u64,
 ) -> Option<i32> {
     crate::hosted_kernel_win32k_source_armed::submit(
-        route, dispatch, reply, packet, length, generation,
+        route, dispatch, reply, source, packet, length, generation,
     )
 }
 

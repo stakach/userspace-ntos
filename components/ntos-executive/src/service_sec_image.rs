@@ -7557,8 +7557,14 @@ pub(crate) unsafe fn service_win32k_source_armed_request(
         Ok(authenticated) => authenticated,
         Err(status) => return Some(status as i32),
     };
+    let source = match crate::provider_service_ingress::physical_win32k_provider(
+        channel, route, dispatch,
+    ) {
+        Ok(source) => source,
+        Err(status) => return Some(status as i32),
+    };
     crate::driver_launch::service_win32k_source_armed(
-        route, dispatch, reply_cap, packet, length, spare[0],
+        route, dispatch, reply_cap, source, packet, length, spare[0],
     )
 }
 

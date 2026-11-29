@@ -2,7 +2,7 @@
 //! physical provider pool lock when the root receives it, so packet capture must be
 //! a generation-bound, no-effect retry before the one-use arm and Reply ACK.
 
-use syn::{visit::{self, Visit}, Expr, Item, ReturnType, Type};
+use syn::{visit::{self, Visit}, Expr, ImplItem, Item, ReturnType, Type};
 
 const ROOT: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
@@ -150,4 +150,41 @@ fn source_armed_busy_is_a_retained_no_effect_phase_with_one_ack() {
     assert!(!busy_calls.0.iter().any(|name| name == "arm_win32k_source_pending" || name == "arm_pending"
         || name == "wake_service"),
         "Busy must retain the Call/Reply and perform neither source arming nor ACK");
+}
+
+#[test]
+fn retained_arming_refuses_a_replaced_provider_before_pool_capture() {
+    let file = syn::parse_file(include_str!(
+        "../../../components/ntos-executive/src/hosted_kernel_win32k_source_armed.rs"
+    )).expect("retained source-armed worker parses");
+    let advance = file.items.iter().find_map(|item| match item {
+        Item::Impl(block) if matches!(block.self_ty.as_ref(), Type::Path(path)
+            if path.path.is_ident("Work")) => block.items.iter().find_map(|item| match item {
+                ImplItem::Fn(method) if method.sig.ident == "advance" => Some(method),
+                _ => None,
+            }),
+        _ => None,
+    }).expect("retained arming advance");
+    let mut calls = Calls::default();
+    calls.visit_impl_item_fn(advance);
+    let current = calls.0.iter().position(|name| name == "win32k_provider_domain_is_current")
+        .expect("saved provider generation must remain current before dereferencing its packet");
+    let capture = calls.0.iter().position(|name|
+        name == "try_capture_root_provider_pool_packet_by_generation")
+        .expect("one generation-bound root capture");
+    assert!(current < capture,
+        "replacement provider pool must not authorize a stale retained route's packet");
+}
+
+#[test]
+fn source_armed_admission_binds_the_physical_provider_before_parking() {
+    let request = function(SERVICE, "service_win32k_source_armed_request");
+    let mut calls = Calls::default();
+    calls.visit_item_fn(&request);
+    let provider = calls.0.iter().position(|name| name == "physical_win32k_provider")
+        .expect("source-armed ingress must authenticate the exact current physical provider");
+    let parked = calls.0.iter().position(|name| name == "service_win32k_source_armed")
+        .expect("authenticated source-armed work submission");
+    assert!(provider < parked,
+        "a stale route must not park a Call against a replacement provider pool");
 }
