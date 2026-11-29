@@ -59,7 +59,6 @@ class Step:
     actions: tuple
     wait_seconds: float
     readiness_poll_seconds: float | None = None
-    retry_actions_once: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,8 +146,7 @@ def parse_script(document):
     for index, raw in enumerate(raw_steps, 1):
         field = f"steps[{index}]"
         if not isinstance(raw, dict) or set(raw) - {"name", "actions", "wait_seconds",
-                                                    "readiness_poll_seconds",
-                                                    "retry_actions_once"}:
+                                                    "readiness_poll_seconds"}:
             raise ValueError(f"{field} must be an object with name, actions and wait_seconds")
         name = raw.get("name")
         if not isinstance(name, str) or not STEP_NAME.fullmatch(name) or name in names:
@@ -166,13 +164,7 @@ def parse_script(document):
                             f"{field}.readiness_poll_seconds")
             if not 1 <= poll <= wait:
                 raise ValueError(f"{field}.readiness_poll_seconds must be >= 1 and <= wait_seconds")
-        retry = raw.get("retry_actions_once", False)
-        if not isinstance(retry, bool) or (retry and
-                (name != "search-focus" or poll is None or len(parsed_actions) != 1
-                 or parsed_actions[0][0] != VERIFIED_POINTER_ACTION
-                 or wait < 2 * poll)):
-            raise ValueError(f"{field}.retry_actions_once requires a measured search-focus click and two probes")
-        steps.append(Step(name, parsed_actions, wait, poll, retry))
+        steps.append(Step(name, parsed_actions, wait, poll))
     return Script(screen, settle, tuple(steps), arm)
 
 
@@ -310,8 +302,6 @@ class InteractionRunner:
         self.step_started_at = None
         self.step_deadline = None
         self.poll_attempt = 0
-        self.retried_actions = False
-        self.pre_retry_image_sha256 = None
         self.failures = 0
         self.checks = checks or {}
         self.checkpoints = {}
@@ -360,8 +350,6 @@ class InteractionRunner:
                 self.step_started_at = self.clock()
                 self.step_deadline = self.step_started_at + step.wait_seconds
                 self.poll_attempt = 0
-                self.retried_actions = False
-                self.pre_retry_image_sha256 = None
                 self.next_at = (self.step_started_at + step.readiness_poll_seconds
                                 if step.readiness_poll_seconds is not None
                                 else self.step_deadline)
@@ -400,10 +388,6 @@ class InteractionRunner:
                                 and (proof.image_name != name or not proof.image_sha256.strip())):
                             proof = replace(proof, passed=False, fatal=True,
                                             error="visual readiness proof does not identify the captured frame")
-                        if (proof.passed and self.retried_actions
-                                and proof.image_sha256 == self.pre_retry_image_sha256):
-                            proof = replace(proof, passed=False, fatal=True,
-                                            error="focus frame unchanged after click retry")
                         if (polling and frame_at > self.step_deadline
                                 + POLL_SCHEDULING_SLACK):
                             proof = replace(proof, passed=False,
@@ -425,20 +409,6 @@ class InteractionRunner:
                                 self.failures += 1
                                 self.halted = True
                             else:
-                                if step.retry_actions_once and not self.retried_actions:
-                                    self.pre_retry_image_sha256 = proof.image_sha256
-                                    self._record({"event": "readiness-retry", "step": self.index + 1,
-                                                  "name": step.name, "after_probe": self.poll_attempt})
-                                    self._act(step, retry=True)
-                                    if self.halted:
-                                        break
-                                    self.retried_actions = True
-                                    completed_at = self.clock()
-                                    if completed_at >= self.step_deadline:
-                                        self._fail(step, "readiness", RuntimeError(
-                                            "no time to prove focus after retry"))
-                                        self.halted = True
-                                        break
                                 interval = min(8, step.readiness_poll_seconds
                                                * 2 ** (self.poll_attempt - 1))
                                 self.next_at = min(self.step_deadline, completed_at + interval)
@@ -455,11 +425,11 @@ class InteractionRunner:
             self.next_at = now
         return shots
 
-    def _act(self, step, *, retry=False):
+    def _act(self, step):
         for number, action in enumerate(step.actions, 1):
             try:
                 if action[0] == VERIFIED_POINTER_ACTION:
-                    self._verified_click(step, action[1], retry=retry)
+                    self._verified_click(step, action[1])
                     if self.halted:
                         return
                     self._record({"event": "action", "step": self.index + 1,
@@ -477,7 +447,7 @@ class InteractionRunner:
                 self.halted = True
                 return
 
-    def _verified_click(self, step, target, *, retry=False):
+    def _verified_click(self, step, target):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         # The prior frame can contain the old cursor inside the target's search region
@@ -486,8 +456,6 @@ class InteractionRunner:
         neutral = neutral_cursor_point(target, self.script.screen)
         self.perform(pointer_batches(neutral, self.script.screen))
         prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
-        if retry:
-            prefix += "-retry"
         baseline = prefix + "-neutral.ppm"
         self.capture(baseline)
         self._record({"event": "cursor-baseline", "step": self.index + 1,

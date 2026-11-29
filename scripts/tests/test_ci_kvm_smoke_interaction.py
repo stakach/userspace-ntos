@@ -1,6 +1,8 @@
 """Scripted desktop interaction: strict step parsing, exact PS/2 event paths, safe pacing."""
 
 import copy
+import gzip
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -14,7 +16,7 @@ from scripts.ci_kvm_interaction import (
 from scripts.ci_kvm_smoke import (DESKTOP_EPOCH_SEALED_RECORD, SerialPanicDetector,
                                   send_input_batches)
 from scripts.ci_kvm_cursor import CursorProof, cursor_is_at_target
-from scripts.ci_kvm_visual_proof import VisualProof
+from scripts.ci_kvm_visual_proof import VisualProof, contains_search_focus_caret
 
 DOCUMENT = {
     "screen": [1024, 768],
@@ -63,8 +65,7 @@ class ParseScriptTests(unittest.TestCase):
                 self.assertEqual(focus.name, "search-focus")
                 self.assertEqual(focus.actions, (("verified_click", (100, 690)),))
                 self.assertEqual(focus.readiness_poll_seconds, 1.5)
-                self.assertTrue(focus.retry_actions_once)
-                self.assertGreaterEqual(focus.wait_seconds, 2 * focus.readiness_poll_seconds)
+                self.assertEqual(focus.wait_seconds, 30)
                 self.assertEqual(search.name, "command-prompt-search")
                 self.assertEqual(search.actions, (("type", "command"),))
                 self.assertEqual(search.readiness_poll_seconds, 2.0)
@@ -95,11 +96,11 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual(script.steps[5].actions, (("key", ("ret",)),))
         self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
 
-    def test_search_focus_retry_rejects_unmeasured_click(self):
+    def test_removed_search_retry_option_is_rejected(self):
         profile = json.loads(DEFAULT_SCRIPT.read_text())
         focus = next(step for step in profile["steps"] if step["name"] == "search-focus")
-        focus["actions"] = [{"click": [100, 690]}]
-        with self.assertRaisesRegex(ValueError, "measured search-focus click"):
+        focus["retry_actions_once"] = True
+        with self.assertRaisesRegex(ValueError, "must be an object"):
             parse_script({"screen": profile["screen"], "settle_seconds": 0,
                           "steps": [focus]})
 
@@ -327,82 +328,67 @@ class InteractionRunnerTests(unittest.TestCase):
                           for events, _ in self.performed[-1] for event in events
                           if event["type"] == "btn"], [True, False])
 
-    def test_search_retry_keeps_distinct_pointer_measurements(self):
+    def test_recorded_delayed_search_caret_never_replays_click_or_types_early(self):
+        # The exact no-caret and later caret crops from KVM 46213514957 model
+        # one delayed effect of the original, measured click.
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
-                               "steps": [{"name": "baseline", "actions": [],
-                                          "wait_seconds": 0},
+                               "steps": [{"name": "baseline", "actions": [], "wait_seconds": 0},
                                          {"name": "search-focus",
                                           "actions": [{"verified_click": [100, 690]}],
-                                          "wait_seconds": 8, "readiness_poll_seconds": 2,
-                                          "retry_actions_once": True}]})
-        proofs = iter(((False, "unfocused-sha"), (True, "focused-sha")))
+                                          "wait_seconds": 30, "readiness_poll_seconds": 1.5},
+                                         {"name": "command-prompt-search",
+                                          "actions": [{"type": "command"}], "wait_seconds": 0}]})
+        fixtures = Path(__file__).parent / "fixtures"
+
         def prove(name):
-            passed, digest = next(proofs)
-            return VisualProof(passed, image_name=name, image_sha256=digest)
-        runner = InteractionRunner(script, self.performed.append, self.captured.append,
-                                   self.log, self.clock, cursor_probe=lambda _before, name, target:
-                                   CursorProof(target, name, "cursor-sha", (7, 19), 20),
-                                   checks={"search-focus": prove})
+            frame = ("search_focus_delayed_caret_46213514957.ppm.gz" if self.clock.now >= 18
+                     else "search_focus_no_caret_46213514957.ppm.gz")
+            crop = gzip.decompress((fixtures / frame).read_bytes())
+            _, _, _, pixels = crop.split(b"\n", 3)
+            passed = contains_search_focus_caret(12, 23, pixels, origin=(12, 678))
+            return VisualProof(passed, image_name=name,
+                               image_sha256=hashlib.sha256(crop).hexdigest())
+
+        runner = InteractionRunner(
+            script, self.performed.append, self.captured.append, self.log, self.clock,
+            checks={"search-focus": prove},
+            cursor_probe=lambda _before, name, target: CursorProof(
+                target, name, "cursor-sha", (10, 18), 81))
         runner.arm(0)
         runner.advance(0)
-        self.clock.now = 2
-        runner.advance(2)
-        neutral = [name for name in self.captured if name.endswith("-neutral.ppm")]
-        aim = [name for name in self.captured if "-aim-" in name]
-        self.assertEqual(len(neutral), 2)
-        self.assertEqual(len(aim), 4)
-        self.assertEqual(len(set(neutral + aim)), 6, "retry must retain distinct still frames")
-        self.clock.now = 4
-        runner.advance(4)
+        for second in (2, 4, 8, 16):
+            self.clock.now = second
+            runner.advance(second)
+            self.assertEqual(runner.index, 1, "no typing before exact caret proof")
+            self.assertFalse(any(event["type"] == "key" for batch in self.performed
+                                 for events, _ in batch for event in events))
+        self.clock.now = 24
+        runner.advance(24)
+        buttons = [event["data"]["down"] for batch in self.performed
+                   for events, _ in batch for event in events if event["type"] == "btn"]
+        self.assertEqual(buttons, [True, False], "one measured click, no replay")
+        self.assertEqual(runner.failures, 0)
         self.assertTrue(runner.finished)
-        self.assertEqual(runner.failures, 0)
+        receipts = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(len([r for r in receipts if r.get("kind") == "verified_click"]), 1)
+        self.assertEqual(len([r for r in receipts if r.get("kind") == "type"]), 1)
+        self.assertFalse(any(r["event"] == "readiness-retry" for r in receipts))
+        self.assertTrue(runner.checkpoints["search-focus"].passed)
+        self.assertEqual(runner.checkpoints["search-focus"].image_sha256,
+                         "3f97e3dc38e6b672b5f6345d8c88576aa07a5b43f9b237a9b295076573722d62")
 
-    def test_search_focus_retries_one_settled_click_before_typing(self):
-        # 46199510408: QMP accepted click [100,690] inside the edit, but the
-        # captured placeholder had no insertion caret and typing missed it.
+    def test_search_focus_halts_without_query_after_caret_deadline(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [
                                    {"name": "baseline", "actions": [], "wait_seconds": 0},
                                    {"name": "search-focus", "actions": [{"verified_click": [100, 690]}],
-                                    "wait_seconds": 8, "readiness_poll_seconds": 2,
-                                    "retry_actions_once": True},
-                                   {"name": "command-prompt-search",
-                                    "actions": [{"type": "command"}], "wait_seconds": 0}]})
-        proofs = iter(((False, "unfocused-sha"), (True, "focused-sha")))
-        def prove(name):
-            passed, digest = next(proofs)
-            return VisualProof(passed, image_name=name, image_sha256=digest)
-        runner = InteractionRunner(script, self.performed.append, self.captured.append,
-                                   self.log, self.clock, checks={"search-focus": prove},
-                                   cursor_probe=lambda _before, name, target:
-                                   CursorProof(target, name, "cursor-sha", (7, 19), 20))
-        runner.arm(0)
-        runner.advance(0)
-        self.clock.now = 2
-        runner.advance(2)
-        self.assertEqual(len(self.performed), 8, "one measured retry after no-caret frame")
-        self.assertEqual(runner.index, 1, "do not type while focus remains unproven")
-        self.clock.now = 4
-        runner.advance(4)
-        self.assertEqual(len(self.performed), 9, "proven caret permits query typing")
-        self.assertEqual(runner.failures, 0)
-        self.assertEqual([entry["name"] for entry in map(json.loads,
-                        self.log.read_text().splitlines()) if entry["event"] == "checkpoint"],
-                         ["search-focus", "search-focus"])
-
-    def test_search_focus_still_halts_before_query_after_failed_retry(self):
-        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
-                               "steps": [
-                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
-                                   {"name": "search-focus", "actions": [{"verified_click": [100, 690]}],
-                                    "wait_seconds": 6, "readiness_poll_seconds": 2,
-                                    "retry_actions_once": True},
+                                    "wait_seconds": 6, "readiness_poll_seconds": 2},
                                    {"name": "command-prompt-search",
                                     "actions": [{"type": "command"}], "wait_seconds": 0}]})
         runner = InteractionRunner(script, self.performed.append, self.captured.append,
                                    self.log, self.clock,
                                    cursor_probe=lambda _before, name, target:
-                                   CursorProof(target, name, "cursor-sha", (7, 19), 20),
+                                   CursorProof(target, name, "cursor-sha", (10, 18), 81),
                                    checks={"search-focus": lambda name: VisualProof(
                                        False, error="caret absent", image_name=name,
                                        image_sha256="frame-sha")})
@@ -413,36 +399,10 @@ class InteractionRunnerTests(unittest.TestCase):
             runner.advance(second)
         self.assertTrue(runner.halted)
         self.assertEqual(runner.failures, 1)
-        self.assertEqual(len(self.performed), 8, "one measured retry, never type query")
-        self.assertEqual(runner.index, 1)
-
-    def test_search_focus_rejects_unchanged_frame_after_retry(self):
-        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
-                               "steps": [
-                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
-                                   {"name": "search-focus", "actions": [{"verified_click": [100, 690]}],
-                                    "wait_seconds": 8, "readiness_poll_seconds": 2,
-                                    "retry_actions_once": True},
-                                   {"name": "command-prompt-search",
-                                    "actions": [{"type": "command"}], "wait_seconds": 0}]})
-        proofs = iter((False, True))
-        def prove(name):
-            return VisualProof(next(proofs), image_name=name,
-                               image_sha256="unchanged-frame-sha")
-        runner = InteractionRunner(script, self.performed.append, self.captured.append,
-                                   self.log, self.clock, checks={"search-focus": prove},
-                                   cursor_probe=lambda _before, name, target:
-                                   CursorProof(target, name, "cursor-sha", (7, 19), 20))
-        runner.arm(0)
-        runner.advance(0)
-        for second in (2, 4):
-            self.clock.now = second
-            runner.advance(second)
-        self.assertTrue(runner.halted)
-        self.assertEqual(runner.failures, 1)
-        self.assertEqual(len(self.performed), 8, "unchanged frame cannot type query")
-        self.assertEqual(runner.checkpoints["search-focus"].error,
-                         "focus frame unchanged after click retry")
+        buttons = [event["data"]["down"] for batch in self.performed
+                   for events, _ in batch for event in events if event["type"] == "btn"]
+        self.assertEqual(buttons, [True, False], "no second click on absent caret")
+        self.assertEqual(runner.index, 1, "query remains gated on exact caret proof")
 
     def test_serial_offsets_bracket_input_and_screenshot(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,

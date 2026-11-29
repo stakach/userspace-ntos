@@ -22,6 +22,26 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
 
 
 class SearchFocusFrameTests(unittest.TestCase):
+    def test_recorded_late_caret_after_first_click(self):
+        # KVM 46213514957: the 68.96 s post-click probe had no caret, but the
+        # 84.18 s frame showed one before any second button packet was sent.
+        # Full-frame SHA-256: 91543ea54afe2238ec49ef79d2a39d2d1ebc402d931f45cdeecfcac222b7b4
+        # and 5017f0d305ba5860549d7c5e19daea1cb6c3162cda49cda51be9cbc2fd2795d9.
+        fixtures = Path(__file__).parent / "fixtures"
+        for name, digest, focused in (
+            ("search_focus_no_caret_46213514957.ppm.gz",
+             "a107697d4382a57f45bd5f727ef5d0173c58ae251ee5cbc0ad455cada636ce31", False),
+            ("search_focus_delayed_caret_46213514957.ppm.gz",
+             "3f97e3dc38e6b672b5f6345d8c88576aa07a5b43f9b237a9b295076573722d62", True),
+        ):
+            with self.subTest(frame=name):
+                crop = gzip.decompress((fixtures / name).read_bytes())
+                self.assertEqual(hashlib.sha256(crop).hexdigest(), digest)
+                magic, dimensions, maximum, pixels = crop.split(b"\n", 3)
+                self.assertEqual((magic, dimensions, maximum), (b"P6", b"12 23", b"255"))
+                self.assertEqual(ci_kvm_visual_proof.contains_search_focus_caret(
+                    12, 23, pixels, origin=(12, 678)), focused)
+
     def test_recorded_unfocused_placeholder_cannot_prove_focus(self):
         # Exact source frames, cropped to x=12..23, y=678..700. The failed
         # 46199510408 click landed inside the edit but left its placeholder and
