@@ -174,6 +174,19 @@ pub(crate) unsafe fn load_installed(name: &str, pml4: u64) -> Result<(u64, u32),
     if nt_fs::installed_image_reader(route) != Some(nt_fs::InstalledImageReader::BootReader) {
         return Err(LoadFailure::DeviceNotReady);
     }
+    // A previous attempt may have reserved the image before a no-effect pool refusal.
+    // Resume from those exact bytes instead of opening and reading a possibly changed file.
+    let provider = crate::current_win32k_provider_domain().ok_or(LoadFailure::NativeFailure)?;
+    let image_owner = WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire);
+    if let Some(row) = (&*core::ptr::addr_of!(DEMAND_RESERVATIONS)).iter().find(|row|
+        row.name == name && row.pml4 == pml4 && row.provider == provider
+            && row.image_owner == image_owner)
+    {
+        let path = copy_snapshot_bytes(&row.path)?;
+        let bytes = copy_snapshot_bytes(&row.bytes)?;
+        let length = u32::try_from(bytes.len()).map_err(|_| LoadFailure::InvalidImage)?;
+        return load_snapshot(&name, &path, pml4, bytes.as_ptr() as u64, length, None);
+    }
     let fs = exec_fs().ok_or(LoadFailure::NativeFailure)?;
     let mut path = crate::installed_layout::SYSTEM32_PREFIX.to_vec();
     path.extend_from_slice(name.as_bytes());
@@ -193,6 +206,13 @@ pub(crate) unsafe fn load_installed(name: &str, pml4: u64) -> Result<(u64, u32),
         return Err(LoadFailure::NativeFailure);
     }
     load_snapshot(&name, &path, pml4, source, location.1, None)
+}
+
+fn copy_snapshot_bytes(source: &[u8]) -> Result<Vec<u8>, LoadFailure> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(source.len()).map_err(|_| LoadFailure::InsufficientResources)?;
+    bytes.extend_from_slice(source);
+    Ok(bytes)
 }
 
 /// Map only bytes retained by the routed owner; recursive imports and forwarders consult the
@@ -654,50 +674,17 @@ pub(crate) unsafe fn unload(handle: u64) -> i32 {
     }
 }
 
-pub(crate) unsafe fn service_request(pointer: u64, length: u64,
-    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource) -> (i32, u64) {
-    use nt_pe_loader::system_image_request::{self, Request};
-    let rejected = |stage: &[u8], status: i32| {
-        print_str(b"[gdi-image-root] rejected stage="); print_str(stage);
-        print_str(b" status=0x"); print_hex(status as u32);
-        print_str(b" packet=0x"); print_hex_u64(pointer);
-        print_str(b" length="); print_u64(length); print_str(b"\n");
-        (status, 0)
+/// The deferred GDI Work retries a no-effect pool refusal while retaining the original Call.
+pub(crate) unsafe fn load_boot_and_publish(name: &str, pml4: u64) -> Result<(i32, u64), ()> {
+    let (base, size) = match load_installed(name, pml4) {
+        Ok(image) => image,
+        Err(LoadFailure::BusyNoEffect) => return Err(()),
+        Err(error) => return Ok((error.ntstatus(), 0)),
     };
-    if length != system_image_request::PACKET_BYTES as u64 {
-        return rejected(b"packet-length", 0xc000_000du32 as i32);
-    }
-    let _durable = crate::allocator::enter_durable();
-    let Ok((lease, bytes)) =
-        win32k_subsystem::capture_provider_pool_packet(pointer, length as usize)
-    else {
-        return rejected(b"packet-capture", 0xc000_000du32 as i32);
-    };
-    let Some(request) = system_image_request::decode(&bytes) else {
-        return rejected(b"packet-decode", 0xc000_000du32 as i32);
-    };
-    if !win32k_subsystem::provider_pool_packet_lease_live(lease) {
-        return rejected(b"packet-live", 0xc000_000du32 as i32);
-    }
-    match request {
-        Request::Unload(handle) => (unload(handle), 0),
-        Request::Load(name) => {
-            let pml4 = source.pml4;
-            if pml4 == 0 {
-                return rejected(b"caller-vspace", 0xc000_00a3u32 as i32);
-            }
-            let (base, size) = match load_installed(&name, pml4) {
-                Ok(image) => image,
-                Err(error) => return rejected(b"load-installed", error.ntstatus()),
-            };
-            match publish_loaded_image(&name, base, size) {
-                Ok(handle) => (0, handle),
-                Err(PublishImageError::Status(status)) => rejected(b"image-publication", status),
-                Err(PublishImageError::BusyNoEffect) => rejected(
-                    b"image-publication-busy", LoadFailure::BusyNoEffect.ntstatus(),
-                ),
-            }
-        }
+    match publish_loaded_image(name, base, size) {
+        Ok(handle) => Ok((0, handle)),
+        Err(PublishImageError::BusyNoEffect) => Err(()),
+        Err(PublishImageError::Status(status)) => Ok((status, 0)),
     }
 }
 

@@ -1,7 +1,7 @@
-//! Retained GDI system-image acquisition after the installed mount has a native provider.
+//! Retained GDI system-image acquisition from the selected installed-image reader.
 //!
-//! The provider's original Call owns its Reply until each mounted File read and native
-//! completion ACK of its `MountedImageClosure` has settled.
+//! The provider's original Call owns its Reply through packet capture, image loading, and
+//! any mounted File read and native completion ACK of its `MountedImageClosure`.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,10 +40,12 @@ struct Work {
     caller: NativeHandleCaller,
     reference: Option<NativeThreadProcessReference>,
     source: PhysicalSource,
+    reader: nt_fs::InstalledImageReader,
     packet: u64,
     length: u64,
     generation: u64,
     captured: Option<win32k_subsystem::ProviderPoolPacketLease>,
+    boot_name: Option<alloc::string::String>,
     closure: Option<MountedImageClosure>,
     entered_effect: bool,
     phase: Phase,
@@ -59,7 +61,7 @@ static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 pub(crate) unsafe fn submit_routed_gdi_image(
     route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64,
     caller: NativeHandleCaller, source: PhysicalSource, packet: u64, length: u64,
-    generation: u64,
+    generation: u64, reader: nt_fs::InstalledImageReader,
 ) -> SubmitResult {
     use nt_pe_loader::system_image_request;
     let _durable = allocator::enter_durable();
@@ -73,8 +75,9 @@ pub(crate) unsafe fn submit_routed_gdi_image(
         return SubmitResult::Ready((RESOURCES as i32, 0));
     }
     rows.push(Work {
-        route, dispatch, reply, token, caller, reference: None, source,
-        packet, length, generation, captured: None, closure: None, entered_effect: false,
+        route, dispatch, reply, token, caller, reference: None, source, reader,
+        packet, length, generation, captured: None, boot_name: None, closure: None,
+        entered_effect: false,
         phase: Phase::Capture, status: 0, module: 0, indeterminate: false,
     });
     if runtime::park_retained_service(route, token).is_err() {
@@ -207,13 +210,21 @@ impl Work {
                         self.captured = Some(lease);
                         match request {
                             Request::Load(root) => {
-                                let Ok(closure) = MountedImageClosure::new(&root) else {
-                                    self.status = INVALID as i32;
-                                    self.phase = Phase::ReadyReply;
-                                    return Step::Progress;
-                                };
-                                self.closure = Some(closure);
-                                self.phase = Phase::WaitNative;
+                                match self.reader {
+                                    nt_fs::InstalledImageReader::BootReader => {
+                                        self.boot_name = Some(root);
+                                        self.phase = Phase::Acquire;
+                                    }
+                                    nt_fs::InstalledImageReader::MountedVolume => {
+                                        let Ok(closure) = MountedImageClosure::new(&root) else {
+                                            self.status = INVALID as i32;
+                                            self.phase = Phase::ReadyReply;
+                                            return Step::Progress;
+                                        };
+                                        self.closure = Some(closure);
+                                        self.phase = Phase::WaitNative;
+                                    }
+                                }
                             }
                             Request::Unload(handle) => {
                                 // The load-reference mutation has no rollback operation. A
@@ -257,6 +268,24 @@ impl Work {
                 } else {
                     Step::Wait
                 }
+            }
+            Phase::Acquire if self.boot_name.is_some() => {
+                if self.source.pml4 == 0 {
+                    self.status = 0xc000_00a3u32 as i32;
+                    self.phase = Phase::ReadyReply;
+                    return Step::Progress;
+                }
+                // A dependency may map before a later pool refusal. Retain this exact owner
+                // across Busy and cancellation once loading has been entered.
+                self.entered_effect = true;
+                let name = self.boot_name.as_ref().expect("BootReader GDI image name");
+                let Ok((status, module)) = win32k_glue::image_loader::load_boot_and_publish(
+                    name, self.source.pml4,
+                ) else { return Step::Wait; };
+                self.status = status;
+                self.module = module;
+                self.phase = Phase::ReadyReply;
+                Step::Progress
             }
             Phase::Acquire => match self.closure.as_mut()
                 .expect("Acquire owns its mounted image closure").advance(self.source.pml4) {

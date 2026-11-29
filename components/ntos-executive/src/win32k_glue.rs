@@ -6895,10 +6895,6 @@ pub(crate) mod image_loader;
 #[cfg(feature = "source-irp-integration")]
 #[path = "source_irp_integration.rs"]
 pub(crate) mod source_irp_integration;
-pub(crate) unsafe fn service_gdi_image_request(pointer: u64, length: u64,
-    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource) -> (i32, u64) {
-    image_loader::service_request(pointer, length, source)
-}
 unsafe fn driver_image_frame_count(src_va: u64) -> Option<u64> {
     let e = core::ptr::read_unaligned((src_va + 0x3c) as *const u32) as u64;
     let nt = src_va.checked_add(e)?;

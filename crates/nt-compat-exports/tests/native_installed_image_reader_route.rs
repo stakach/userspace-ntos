@@ -36,6 +36,18 @@ static ROUTE: AtomicU8 = AtomicU8::new(0);
 static FAT_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 static FAT_READS: AtomicUsize = AtomicUsize::new(0);
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
+static WIN32K_ROOT_IMAGE_MAP_OWNER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+struct DemandRow {{
+    name: String,
+    pml4: u64,
+    provider: u64,
+    image_owner: u64,
+    path: Vec<u8>,
+    bytes: Vec<u8>,
+}}
+static mut DEMAND_RESERVATIONS: Vec<DemandRow> = Vec::new();
+fn current_win32k_provider_domain() -> Option<u64> {{ Some(1) }}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadFailure {{

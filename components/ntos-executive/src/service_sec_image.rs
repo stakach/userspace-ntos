@@ -6959,12 +6959,16 @@ pub(crate) unsafe fn service_win32k_gdi_image_request(
     match nt_fs::installed_image_reader(crate::fs_loader::exec_fs_mount_identity().and_then(
         crate::fs_loader::exec_block_route_kind,
     )) {
-        Some(nt_fs::InstalledImageReader::BootReader) => SubmitResult::Ready(
-            crate::driver_launch::service_win32k_gdi_image_request(packet, length, source),
-        ),
+        Some(nt_fs::InstalledImageReader::BootReader) => {
+            crate::gdi_routed_image_work::submit_routed_gdi_image(
+                route, dispatch, reply_cap, caller, source, packet, length, spare[0],
+                nt_fs::InstalledImageReader::BootReader,
+            )
+        }
         Some(nt_fs::InstalledImageReader::MountedVolume) => {
             crate::gdi_routed_image_work::submit_routed_gdi_image(
                 route, dispatch, reply_cap, caller, source, packet, length, spare[0],
+                nt_fs::InstalledImageReader::MountedVolume,
             )
         }
         None => rejected(b"mount-route", nt_fs::STATUS_DEVICE_NOT_READY),
