@@ -408,6 +408,12 @@ pub(crate) unsafe fn wake_gdi_image_service(
     status: i32,
     module: u64,
 ) -> Result<(), Error> {
+    print_str(b"[gdi-image-service] wake-attempt route/lane/epoch/reply/token/status/module=");
+    for value in [route.badge(), u64::from(dispatch.lane().index), dispatch.epoch(),
+        reply, token, status as u32 as u64, module] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
     wake_with_completion(
         route, dispatch, reply, token,
         ServiceCompletion::GdiImage { status, module },
@@ -663,6 +669,14 @@ unsafe fn wake_service_inner(
         trace_nested_pnp_service_wait(b"reply-entered", wait);
     }
     let (info, [m0, m1, m2, m3]) = completion.words();
+    if let ServiceCompletion::GdiImage { status, module } = completion {
+        print_str(b"[gdi-image-service] reply-enter route/lane/epoch/reply/token/status/module/info/word1=");
+        for value in [route.badge(), u64::from(dispatch.lane().index), dispatch.epoch(),
+            reply, token, status as u32 as u64, module, info, m1] {
+            print_str(b"/"); print_hex_u64(value);
+        }
+        print_str(b"\n");
+    }
     let owner = owner();
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let result = owner
@@ -684,6 +698,14 @@ unsafe fn wake_service_inner(
                 }
             },
         );
+    if matches!(completion, ServiceCompletion::GdiImage { .. }) {
+        print_str(b"[gdi-image-service] reply-result reply/token/acknowledged=");
+        for value in [reply, token,
+            u64::from(matches!(result, Ok(IngressReplyObservation::Acknowledged)))] {
+            print_str(b"/"); print_hex_u64(value);
+        }
+        print_str(b"\n");
+    }
     if !matches!(result, Ok(IngressReplyObservation::Acknowledged)) {
         return Err(Error::Reply);
     }

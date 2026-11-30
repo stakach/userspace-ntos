@@ -141,6 +141,12 @@ unsafe fn set_information_inner(class: u64, buffer: u64, length: u64,
         packet.native_identity().allocation_generation,
         0,
     );
+    print_str(b"[gdi-image-origin] broker-reply packet/generation/words/status/handle/spare/reserved=");
+    for value in [packet.address(), packet.native_identity().allocation_generation,
+        words, raw, handle, spare, reserved] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
     if words != 2
         || spare != 0
         || reserved != 0
