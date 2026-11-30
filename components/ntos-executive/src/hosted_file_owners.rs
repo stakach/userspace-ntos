@@ -235,6 +235,16 @@ struct Row {
     missing_domain_probe_consumed: bool,
 }
 
+impl Row {
+    fn live_route(&self) -> bool {
+        !self.authorities.is_empty()
+            && self.authorities.iter().all(|authority| authority.live())
+            && self.completion_storage.is_some_and(|(dependent, physical)| {
+                hosted_completion_storage_instance(dependent) == physical
+            })
+    }
+}
+
 /// Counts dispatches refused admission with nothing entered, for callers that retry them
 /// (#427): a nested child refused this way is waiting, not uncertain.
 static ADMISSION_REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -879,13 +889,7 @@ fn capture_projection_registration(
 }
 
 fn live_route(id: u64) -> bool {
-    !row(id).authorities.is_empty()
-        && row(id).authorities.iter().all(|authority| authority.live())
-        && row(id)
-            .completion_storage
-            .is_some_and(|(dependent, physical)| {
-                hosted_completion_storage_instance(dependent) == physical
-            })
+    row(id).live_route()
 }
 
 fn block(id: u64, payload: Payload, status: nt_status::NtStatus) {
@@ -1617,24 +1621,30 @@ pub(super) unsafe fn redrive_retryable_generic_file_pump() -> GenericFilePumpDri
 pub(super) unsafe fn redrive_retryable_generic_file_pump_after(
     floor: u64,
 ) -> GenericFilePumpDrive {
-    let selected = rows().iter().rev().find_map(|owner| {
+    let selected = rows().iter().enumerate().rev().find_map(|(index, owner)| {
         let identity = owner.hook_pump?;
         if owner.id <= floor || owner.flight != Flight::PumpSuspended
-            || !owner.hook_pump_claimed
+            || owner.primary_device != Some(identity.device)
+            || !owner.live_route()
             || generic_orphan_after(owner.id)
             || rows().iter().any(|inner| inner.id > owner.id
                 && inner.hook_pump.is_some()
                 && matches!(inner.flight,
                     Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked))
             || !matches!(owner.payload.as_ref(), Some(Payload::PumpSuspended(pump))
-                if pump.continuation.retry_without_new_child())
+                if pump.invocation.key() == identity.current_key
+                    && pump.continuation.retry_without_new_child()
+                    && !pump.continuation.child_work_ready())
         { return None; }
-        Some(GenericFilePumpSelector {
+        Some((index, GenericFilePumpSelector {
             row_id: owner.id, irp_id: owner.irp_id?, key: identity.current_key,
             hook_owner_id: identity.owner_id, device: identity.device,
-        })
+        }))
     });
-    selected.map_or(GenericFilePumpDrive::NoWork, |selector| {
+    selected.map_or(GenericFilePumpDrive::NoWork, |(index, selector)| {
+        // The child selector claims only rows with new child work. A receive-only retry has
+        // no child to claim it, so claim this same exact row before moving its invocation.
+        rows()[index].hook_pump_claimed = true;
         if rows().iter().any(|owner| owner.id == selector.row_id
             && owner.recorded_generic_child_ran.is_some())
         {
