@@ -1,0 +1,252 @@
+//! A nested File child may park its own service Call after both parents are restored.
+//! The original File row must retain that exact receive, rather than finish an
+//! incomplete pump and retire the provider (#494, boot 46333149783).
+
+use std::process::Command;
+
+const SCHEDULER: &str =
+    include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
+
+struct FixtureDirectory(std::path::PathBuf);
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn resumed_child_service_wait_remains_owned_by_its_file_row() {
+    // Compile the production classification after the nested child receive.
+    // This starts after any scheduler service and includes all native result
+    // branches up to the former incomplete-result fallthrough.
+    let body = SCHEDULER
+        .split_once("unsafe fn resume_pending_child_work(")
+        .expect("native nested child continuation")
+        .1;
+    let start = body
+        .find("    if let Some(crate::spawn_hosts::NestedChildWorkState::Ready(_)) = result.nested_child_work {")
+        .expect("post-receive child result classification");
+    let end = body[start..]
+        .find("\n}\n\n/// Preserve the exact dispatch generation")
+        .expect("end of nested child continuation");
+    let classification = &body[start..start + end];
+    let fixture = format!(
+        "{SUPPORT}\nfn classify(mut pending: PendingChildWorkRestore, mut result: PumpResult, mut channel: Channel, route: Route) -> HostedPumpRestore {{\n{classification}\n}}\n{CASES}"
+    );
+    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+        "nt-nested-child-dispatch-wait-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let input = directory.0.join("fixture.rs");
+    let binary = directory.0.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(
+        compiled.status.success(),
+        "nested child production classification fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr),
+    );
+    let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    assert!(
+        run.status.success(),
+        "nested child dispatch-wait ownership regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+const SUPPORT: &str = r#"
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Route(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Lane(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Identity { lane: Lane }
+impl Route { fn identity(self) -> Identity { Identity { lane: Lane(22) } } }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Dispatch { route: Route, epoch: u64 }
+impl Dispatch { fn lane(self) -> Lane { self.route.identity().lane } }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ServiceWait { route: Route, dispatch: Dispatch, reply: u64, token: u64 }
+#[derive(Clone, Copy, Debug)]
+struct Caps { parked_dispatch_yield: bool, kind: ReqKind }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReqKind { Irp }
+#[derive(Clone, Copy, Debug)]
+struct Channel { caps: Caps, reply_cap: u64, ingress_route: Option<Route>, pml4: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Caller(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Parent(u64);
+#[derive(Clone, Copy, Debug)]
+struct PumpResult {
+    service_wait_yield: Option<ServiceWait>,
+    nested_child_work: Option<spawn_hosts::NestedChildWorkState>,
+    nested_restore_yield: Option<u64>,
+    nested_restore_quarantined: Option<u64>,
+    scheduler_yielded: bool,
+    completed: bool,
+    reply_cap: u64,
+}
+impl PumpResult {
+    fn is_service_wait_yield(&self) -> bool {
+        self.reply_cap != 0 && self.service_wait_yield.is_some()
+            && self.nested_child_work.is_none()
+            && self.nested_restore_yield.is_none()
+            && self.nested_restore_quarantined.is_none()
+            && !self.scheduler_yielded && !self.completed
+    }
+}
+mod spawn_hosts {
+    #[derive(Clone, Copy, Debug)]
+    pub enum NestedChildWorkState { Ready(()), Quarantined(()) }
+}
+mod runtime {
+    use super::*;
+    pub fn dispatch(route: Route) -> Result<Dispatch, ()> {
+        (route == Route(7002)).then_some(Dispatch { route, epoch: 756 }).ok_or(())
+    }
+    pub fn current_reply(route: Route) -> Result<u64, ()> {
+        (route == Route(7002)).then_some(79045).ok_or(())
+    }
+    pub fn channel_route(channel: &Channel) -> Result<Option<Route>, ()> {
+        Ok(channel.ingress_route)
+    }
+    pub fn parked_service_wait_identity(route: Route, dispatch: Dispatch) -> Result<Option<(u64, u64)>, ()> {
+        Ok((route == Route(7002) && dispatch == Dispatch { route, epoch: 756 })
+            .then_some((79045, 54)))
+    }
+}
+mod provider_registry_caller {
+    use super::*;
+    pub fn resolve_retained(_: Route, _: Dispatch, _: u64) -> Result<Caller, ()> {
+        Ok(Caller(6150))
+    }
+}
+fn authenticate_component_completion(_: &Channel, _: &PumpResult) -> Result<(), ()> { Ok(()) }
+#[derive(Clone, Copy, Debug)]
+enum PendingReceiveMode { ChildWork, NestedRestore }
+#[derive(Clone, Copy, Debug)]
+struct PendingChildWorkRestore {
+    mode: PendingReceiveMode,
+    result: PumpResult,
+    channel: Channel,
+    dispatch: Dispatch,
+    caller: Option<Caller>,
+    inner_ticket: Option<u64>,
+    inner_restored: bool,
+    inner_receipt: Option<()>,
+    parent: Option<Parent>,
+    outer_restored: bool,
+    retryable: bool,
+}
+#[derive(Clone, Copy, Debug)]
+enum SchedulerYieldStep { Service }
+#[derive(Clone, Copy, Debug)]
+enum ReceiveResume { SchedulerService }
+#[derive(Clone, Copy, Debug)]
+struct EnteredPump {
+    channel: Channel,
+    route: Option<Route>,
+    caller: Option<Caller>,
+    parent: Option<Parent>,
+    result: PumpResult,
+    step: SchedulerYieldStep,
+    resume: ReceiveResume,
+    ordinals: (Option<u64>, Option<u64>),
+}
+#[derive(Clone, Copy, Debug)]
+struct PendingDispatchWait { entered: EnteredPump, wait: ServiceWait }
+#[derive(Clone, Copy, Debug)]
+enum HostedPumpRestore {
+    ChildWorkReady { result: PumpResult, parent: Option<Parent>, channel: Channel,
+        dispatch: Dispatch, caller: Option<Caller> },
+    ChildWorkPending(PendingChildWorkRestore),
+    ParkedDispatchWait(PendingDispatchWait),
+    Restored(PumpResult),
+}
+fn retain_uncertain_receive(
+    mut pending: PendingChildWorkRestore, result: PumpResult, channel: Channel, _: u64,
+) -> HostedPumpRestore {
+    pending.result = result;
+    pending.channel = channel;
+    pending.retryable = false;
+    HostedPumpRestore::ChildWorkPending(pending)
+}
+"#;
+
+const CASES: &str = r#"
+fn dispatch() -> Dispatch { Dispatch { route: Route(7002), epoch: 756 } }
+fn channel() -> Channel {
+    Channel { caps: Caps { parked_dispatch_yield: true, kind: ReqKind::Irp },
+        reply_cap: 79046, ingress_route: Some(Route(7002)), pml4: 0x1234 }
+}
+fn result(wait: ServiceWait) -> PumpResult {
+    PumpResult { service_wait_yield: Some(wait), nested_child_work: None,
+        nested_restore_yield: None, nested_restore_quarantined: None,
+        scheduler_yielded: false, completed: false, reply_cap: wait.reply }
+}
+fn pending() -> PendingChildWorkRestore {
+    PendingChildWorkRestore { mode: PendingReceiveMode::ChildWork,
+        result: result(ServiceWait { route: Route(7002), dispatch: dispatch(),
+            reply: 79046, token: 53 }), channel: channel(), dispatch: dispatch(),
+        caller: Some(Caller(6150)), inner_ticket: None, inner_restored: true,
+        inner_receipt: None, parent: None, outer_restored: true, retryable: true }
+}
+fn classify_wait(wait: ServiceWait, pending: PendingChildWorkRestore) -> HostedPumpRestore {
+    let channel = pending.channel;
+    classify(pending, result(wait), channel, Route(7002))
+}
+#[test]
+fn exact_wait_is_a_receive_only_file_continuation() {
+    let wait = ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 54 };
+    let HostedPumpRestore::ParkedDispatchWait(saved) = classify_wait(wait, pending()) else {
+        panic!("nested child wait fell through as an incomplete File transport result");
+    };
+    assert_eq!(saved.wait, wait);
+    assert_eq!(saved.entered.route, Some(wait.route));
+    assert_eq!(saved.entered.channel.reply_cap, wait.reply,
+        "the receive adopted a newer canonical service Call");
+    assert_eq!(saved.entered.parent, None);
+    assert!(saved.entered.result.is_service_wait_yield());
+}
+#[test]
+fn stale_reply_or_dispatch_cannot_claim_the_wait() {
+    for wait in [
+        ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79046, token: 54 },
+        ServiceWait { route: Route(7002), dispatch: Dispatch { epoch: 757, ..dispatch() },
+            reply: 79045, token: 54 },
+        ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 55 },
+        ServiceWait { route: Route(7003), dispatch: dispatch(), reply: 79045, token: 54 },
+    ] {
+        assert!(matches!(classify_wait(wait, pending()), HostedPumpRestore::ChildWorkPending(_)),
+            "stale authority must retain the original File owner without replay");
+    }
+}
+#[test]
+fn unrestored_parent_or_missing_capability_cannot_yield_to_root() {
+    let wait = ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 54 };
+    let mut parent = pending();
+    parent.parent = Some(Parent(9));
+    parent.outer_restored = false;
+    assert!(matches!(classify_wait(wait, parent), HostedPumpRestore::ChildWorkPending(_)),
+        "the outer parent must stay owned until physically restored");
+    let mut inner = pending();
+    inner.inner_ticket = Some(41);
+    inner.inner_restored = false;
+    assert!(matches!(classify_wait(wait, inner), HostedPumpRestore::ChildWorkPending(_)),
+        "the inner parent must stay owned until physically restored");
+    let mut no_cap = pending();
+    no_cap.channel.caps.parked_dispatch_yield = false;
+    assert!(matches!(classify_wait(wait, no_cap), HostedPumpRestore::ChildWorkPending(_)),
+        "only the File row's own retained receive can leave a parked wait at root");
+}
+"#;

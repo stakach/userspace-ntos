@@ -1378,6 +1378,32 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         pending.channel = channel;
         return HostedPumpRestore::ChildWorkPending(pending);
     }
+    if let Some(wait) = result.service_wait_yield {
+        // The nested receive has consumed its child step and restored both parents. Its
+        // newly parked Call is now the File row's receive-only continuation, provided the
+        // shared ingress still owns that exact dispatch, Reply and service wait token.
+        if !result.is_service_wait_yield()
+            || !channel.caps.parked_dispatch_yield
+            || !pending.inner_restored || !pending.outer_restored || pending.parent.is_some()
+            || wait.route != route || wait.dispatch != pending.dispatch
+            || wait.reply != result.reply_cap
+            || runtime::dispatch(wait.route).ok() != Some(wait.dispatch)
+            || runtime::current_reply(wait.route).ok() != Some(wait.reply)
+            || runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+                != Some((wait.reply, wait.token))
+        {
+            return retain_uncertain_receive(pending, result, channel, 16);
+        }
+        channel.reply_cap = wait.reply;
+        return HostedPumpRestore::ParkedDispatchWait(PendingDispatchWait {
+            entered: EnteredPump {
+                channel, route: Some(wait.route), caller: pending.caller, parent: None,
+                result, step: SchedulerYieldStep::Service,
+                resume: ReceiveResume::SchedulerService, ordinals: (None, None),
+            },
+            wait,
+        });
+    }
     if result.completed {
         // The generic authenticator reads the current dispatch. A resumed slice must also
         // prove that it is still completing the dispatch it originally retained.

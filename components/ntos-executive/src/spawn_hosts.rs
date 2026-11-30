@@ -2679,7 +2679,7 @@ impl PumpResult {
             && !self.lpc_wait_suspended
     }
 
-    fn is_service_wait_yield(&self) -> bool {
+    pub(crate) fn is_service_wait_yield(&self) -> bool {
         self.reply_cap != 0
             && self.service_wait_yield.is_some()
             && self.receive_yield().is_none()

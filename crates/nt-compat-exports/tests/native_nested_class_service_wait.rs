@@ -45,7 +45,7 @@ fn class_child_deferred_service_gets_exact_wait_owner() {
     );
     let service_wait_authority = section(
         SPAWN,
-        "    fn is_service_wait_yield(&self) -> bool {",
+        "    pub(crate) fn is_service_wait_yield(&self) -> bool {",
         "\n}\n\n/// One operation on a dedicated hosted-interrupt lane.",
     );
     let fixture = format!(

@@ -1473,7 +1473,11 @@ unsafe fn resume_generic_file_pump(
             return GenericFilePumpDrive::Blocked;
         }
         Err((invocation, continuation)) => {
-            let retryable = continuation.retry_without_new_child();
+            // A parked service Call is live even before its wake is acknowledged. Keep
+            // the exact File row; the retry selector resumes it only once ready.
+            let retryable = !matches!(nt_component_suspension::kept_dispatch_turn(
+                continuation.retry_without_new_child(), continuation.awaiting_own_wake(),
+            ), nt_component_suspension::KeptDispatchTurn::Fence);
             scheduler_yielded = continuation.scheduler_yield_pending();
             trace_generic_file_resume(
                 if scheduler_yielded { 21 } else if retryable { 18 } else { 20 }, selector,
