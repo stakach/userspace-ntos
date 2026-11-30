@@ -765,7 +765,7 @@ impl OwnedHostedPnpStartBatch {
                 let instance_id = &self.spec.devnodes[devnode_index].instance_id;
                 if try_publish_hosted_video_route(
                     device_id, &self.spec.service_name, instance_id, &mut self.report,
-                ) == crate::video_device::VideoPublicationProgress::Pending {
+                ).is_waiting() {
                     assert!(self.pending_video_publication.is_none());
                     self.pending_video_publication = Some((
                         devnode_index, DeferredVideoOwner::new(identity), true,
@@ -1113,7 +1113,7 @@ impl OwnedHostedPnpStartBatch {
                 let progress = try_publish_hosted_video_route(
                     device_id, &self.spec.service_name, instance_id, &mut self.report,
                 );
-                if progress == crate::video_device::VideoPublicationProgress::Pending {
+                if progress.is_waiting() {
                     return OwnedHostedPnpStartProgress::AwaitingCompletion;
                 }
                 self.pending_video_publication = None;
@@ -3618,7 +3618,7 @@ unsafe fn try_publish_hosted_video_route(
         &crate::video_device::HostedVideoDeviceRegistration {
             device_id,
             service_registry_path: service_registry_path.as_slice(),
-            allocate_projection: crate::win32k_subsystem::allocate_root_provider_pool_allocation,
+            allocate_projection: crate::win32k_subsystem::try_allocate_root_provider_pool_allocation,
         },
     );
     VIDEO_ROUTE_STAGE.store(5, core::sync::atomic::Ordering::Release);
@@ -3633,7 +3633,7 @@ fn record_video_route_publication(
     instance_id: &str,
     report: &mut HostedPnpStartReport,
 ) {
-    if progress == crate::video_device::VideoPublicationProgress::Pending {
+    if progress.is_waiting() {
         return;
     }
     let published = progress == crate::video_device::VideoPublicationProgress::Published;

@@ -77,6 +77,7 @@ const MOCKS: &str = r#"
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xc000_009au32 as i32;
+const STATUS_INVALID_PARAMETER: i32 = nt_process::STATUS_INVALID_PARAMETER as i32;
 static LOCK: AtomicU64 = AtomicU64::new(0);
 static REPLIES: AtomicU64 = AtomicU64::new(0);
 
@@ -120,6 +121,9 @@ fn submit_device_name(
     _: u64, _: u64, _: u64, _: u64, _: u64,
     _: u64, _: u64, _: u64, _: u64,
 ) -> Option<(i32, u64, u64, u64)> { unreachable!() }
+fn submit_related_device(
+    _: u64, _: u64, _: u64, _: u64, _: u64,
+) -> Option<(i32, u64, u64, u64)> { unreachable!() }
 fn submit_file_reference(
     route: u64, dispatch: u64, reply: u64, source: u64, caller: u64,
     handle: u64, access: u32, mode: u8,
@@ -130,6 +134,9 @@ fn submit_file_reference(
     None
 }
 mod provider_service_ingress {
+    pub fn authenticate(
+        _: &crate::spawn_hosts::PumpChannel, _: u64, _: u64, _: u64, _: u64,
+    ) -> Result<(u64, u64), u32> { unreachable!() }
     pub fn physical_win32k_provider(
         channel: &crate::spawn_hosts::PumpChannel, _: u64, _: u64,
     ) -> Result<u64, u32> { Ok(channel.source) }

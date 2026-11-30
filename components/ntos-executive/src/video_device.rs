@@ -15,7 +15,7 @@ use nt_io_manager::{
     WDM_X64_DRIVER_EXTENSION_SIZE, WDM_X64_DRIVER_OBJECT_SIZE,
 };
 use nt_status::NtStatus;
-use crate::win32k_subsystem::RootProviderPoolAllocation;
+use crate::win32k_subsystem::{RootPoolError, RootProviderPoolAllocation};
 use nt_video_miniport::{VIDEO_DEVICE_MAP_KEY, VIDEO_DEVICE_MAP_MAX_OBJECT_VALUE};
 
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
@@ -37,14 +37,51 @@ pub(crate) struct HostedVideoDeviceRegistration<'a> {
     pub(crate) service_registry_path: &'a [u8],
     /// Allocates the projected IO object bodies in the importing component's VSpace. Ownership stays
     /// in this module; the pointer values must still be dereferenceable by win32k.
-    pub(crate) allocate_projection: unsafe fn(u64) -> Option<RootProviderPoolAllocation>,
+    pub(crate) allocate_projection: VideoPoolAllocate,
+}
+
+type VideoPoolAllocate = unsafe fn(u64) -> Result<RootProviderPoolAllocation, RootPoolError>;
+type VideoOpenDetails = (nt_types::HandleValue, nt_io_manager::FileId, nt_io_manager::DeviceId, nt_types::ObjectId);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VideoPoolError {
+    BusyNoEffect,
+    Indeterminate,
+    Status(NtStatus),
+}
+
+impl From<RootPoolError> for VideoPoolError {
+    fn from(error: RootPoolError) -> Self {
+        match error {
+            RootPoolError::BusyNoEffect => Self::BusyNoEffect,
+            RootPoolError::Indeterminate => Self::Indeterminate,
+            RootPoolError::InvalidIdentity => Self::Status(NtStatus::INVALID_HANDLE),
+            RootPoolError::InsufficientResources => Self::Status(NtStatus::INSUFFICIENT_RESOURCES),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VideoPublicationProgress {
     Published,
     Pending,
+    Uncertain,
+    RollingBack,
     Failed,
+}
+
+impl VideoPublicationProgress {
+    pub(crate) const fn is_waiting(self) -> bool {
+        matches!(self, Self::Pending | Self::Uncertain | Self::RollingBack)
+    }
+}
+
+enum PendingVideoStage {
+    Opening(nt_io_manager::RetainedInternalOpen),
+    Projecting(VideoOpenDetails),
+    RollingBack,
+    Cleaning,
+    Polling,
 }
 
 /// A private CREATE and the exact route that requested it. The File handle stays inside the
@@ -54,11 +91,14 @@ struct PendingVideoPublication {
     route_info: crate::driver_launch::HostedVideoRouteInfo,
     metadata: VideoRegistrationMetadata,
     owner_id: u64,
-    open: nt_io_manager::RetainedInternalOpen,
-    allocate_projection: unsafe fn(u64) -> Option<RootProviderPoolAllocation>,
+    stage: PendingVideoStage,
+    allocate_projection: VideoPoolAllocate,
 }
 
 static mut PENDING_VIDEO_PUBLICATION: Option<PendingVideoPublication> = None;
+// A native pool effect without a conclusive receipt is never repeated, even if no File owner
+// existed yet. Keep the exact publication identity for diagnosis and later reconciliation.
+static mut VIDEO_PUBLICATION_UNCERTAIN: Option<crate::driver_launch::HostedVideoPublicationIdentity> = None;
 
 #[derive(Clone, Copy)]
 struct VideoRegistrationMetadata {
@@ -71,8 +111,17 @@ struct VideoRegistrationMetadata {
     service_registry_path_len: usize,
 }
 
-// Published metadata may outlive route replacement; these session owners retain every backing.
-static mut VIDEO_METADATA_ALLOCATIONS: Vec<RootProviderPoolAllocation> = Vec::new();
+struct VideoMetadataOwner {
+    identity: crate::driver_launch::HostedVideoPublicationIdentity,
+    metadata: VideoRegistrationMetadata,
+    allocation: RootProviderPoolAllocation,
+    published: bool,
+    uncertain: bool,
+}
+
+// Published metadata may outlive route replacement. Unpublished metadata has an exact receipt
+// that can be retired after every failed admission, including a deferred Busy cleanup.
+static mut VIDEO_METADATA_ALLOCATIONS: Vec<VideoMetadataOwner> = Vec::new();
 
 impl VideoRegistrationMetadata {
     fn ready(&self) -> bool {
@@ -327,16 +376,20 @@ impl Drop for PublicationGuard {
 pub(crate) unsafe fn video_create_in_flight() -> bool {
     VIDEO_PUBLICATION_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
         || (*addr_of!(PENDING_VIDEO_PUBLICATION)).is_some()
+        || (*addr_of!(VIDEO_PUBLICATION_UNCERTAIN)).is_some()
 }
 
 pub(crate) unsafe fn video_publication_pending_for(device_id: u64) -> bool {
     (*addr_of!(PENDING_VIDEO_PUBLICATION))
         .as_ref()
         .is_some_and(|pending| pending.identity.device_id == device_id)
+        || (*addr_of!(VIDEO_PUBLICATION_UNCERTAIN))
+            .is_some_and(|identity| identity.device_id == device_id)
 }
 
 pub(crate) unsafe fn video_file_owners_quiesced() -> bool {
     !VIDEO_PUBLICATION_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+        && (*addr_of!(VIDEO_PUBLICATION_UNCERTAIN)).is_none()
         && !video_projection_owners::has_owners()
 }
 
@@ -348,6 +401,9 @@ pub(crate) unsafe fn video_file_retirement_pending() -> u64 {
 pub(crate) unsafe fn publish_hosted_video_device_route(
     reg: &HostedVideoDeviceRegistration<'_>,
 ) -> VideoPublicationProgress {
+    if (*addr_of!(VIDEO_PUBLICATION_UNCERTAIN)).is_some() {
+        return VideoPublicationProgress::Uncertain;
+    }
     if let Some(pending) = (*addr_of!(PENDING_VIDEO_PUBLICATION)).as_ref() {
         return if pending.identity.device_id == reg.device_id {
             resume_hosted_video_device_route(reg.device_id)
@@ -371,19 +427,17 @@ pub(crate) unsafe fn publish_hosted_video_device_route(
     }
     let old_route = video_state_snapshot().route;
     if old_route.owner_id != 0
-        && video_projection_owners::pointer_reference_count(old_route.owner_id) != Some(0)
+        && !video_projection_owners::retirement_quiesced(old_route.owner_id)
     {
-        print_hosted_video_publish_failure(b"route-busy", None);
-        return VideoPublicationProgress::Failed;
+        return VideoPublicationProgress::Pending;
     }
     let Some(route_info) = crate::driver_launch::hosted_video_route_info(reg.device_id) else {
         print_hosted_video_publish_failure(b"route-info", None);
         return VideoPublicationProgress::Failed;
     };
     observation.stage(2); // before projected driver/device objects
-    if !ensure_video_objects(reg.allocate_projection) {
-        print_hosted_video_publish_failure(b"objects", None);
-        return VideoPublicationProgress::Failed;
+    if let Err(error) = ensure_video_objects(reg.allocate_projection) {
+        return video_pool_publication_error(identity, b"objects", error);
     }
     observation.stage(3); // after projected driver/device objects
     observation.stage(4); // before device identity binding
@@ -396,15 +450,16 @@ pub(crate) unsafe fn publish_hosted_video_device_route(
     }
     observation.stage(5); // after device identity binding
     observation.stage(6); // before metadata allocation
-    let Some(metadata) = video_registration_metadata_from_paths(
+    let metadata = match video_registration_metadata_from_paths(
+        identity,
         route_info.object_number,
         route_info.driver_object_path.as_slice(),
         route_info.device_path.as_slice(),
         reg.service_registry_path,
         reg.allocate_projection,
-    ) else {
-        print_hosted_video_publish_failure(b"metadata", None);
-        return VideoPublicationProgress::Failed;
+    ) {
+        Ok(metadata) => metadata,
+        Err(error) => return video_pool_publication_error(identity, b"metadata", error),
     };
     observation.stage(7); // after metadata allocation
     observation.stage(8); // before File owner reservation
@@ -412,7 +467,11 @@ pub(crate) unsafe fn publish_hosted_video_device_route(
         Ok(owner) => owner,
         Err(status) => {
             print_hosted_video_publish_failure(b"file-owner", Some(status));
-            return VideoPublicationProgress::Failed;
+            return progress_video_cleanup(PendingVideoPublication {
+                identity, route_info, metadata, owner_id: 0,
+                stage: PendingVideoStage::Cleaning,
+                allocate_projection: reg.allocate_projection,
+            });
         }
     };
     observation.owner_reserved(owner_id); // after File owner reservation
@@ -420,15 +479,17 @@ pub(crate) unsafe fn publish_hosted_video_device_route(
     match open_video_device_route(metadata) {
         Ok(nt_io_manager::InternalOpenProgress::Ready(Ok(details))) => {
             observation.stage(11); // after native IRP_MJ_CREATE
-            finish_hosted_video_device_route(
-                &mut observation, identity, &route_info, metadata, owner_id,
-                reg.allocate_projection, details,
-            )
+            progress_video_projection(&mut observation, PendingVideoPublication {
+                identity, route_info, metadata, owner_id,
+                stage: PendingVideoStage::Projecting(details),
+                allocate_projection: reg.allocate_projection,
+            })
         }
         Ok(nt_io_manager::InternalOpenProgress::Pending(open))
         | Ok(nt_io_manager::InternalOpenProgress::Fenced(open, _)) => {
             *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(PendingVideoPublication {
-                identity, route_info, metadata, owner_id, open,
+                identity, route_info, metadata, owner_id,
+                stage: PendingVideoStage::Opening(open),
                 allocate_projection: reg.allocate_projection,
             });
             observation.stage(20); // exact CREATE retained, no handle published
@@ -437,12 +498,19 @@ pub(crate) unsafe fn publish_hosted_video_device_route(
         Ok(nt_io_manager::InternalOpenProgress::Ready(Err(status))) | Err(status) => {
             video_projection_owners::retire(owner_id);
             print_hosted_video_publish_failure(b"open", Some(status));
-            VideoPublicationProgress::Failed
+            progress_video_cleanup(PendingVideoPublication {
+                identity, route_info, metadata, owner_id,
+                stage: PendingVideoStage::Cleaning,
+                allocate_projection: reg.allocate_projection,
+            })
         }
     }
 }
 
 pub(crate) unsafe fn resume_hosted_video_device_route(device_id: u64) -> VideoPublicationProgress {
+    if (*addr_of!(VIDEO_PUBLICATION_UNCERTAIN)).is_some() {
+        return VideoPublicationProgress::Uncertain;
+    }
     let Some(_publication) = PublicationGuard::enter() else {
         return VideoPublicationProgress::Pending;
     };
@@ -464,25 +532,126 @@ pub(crate) unsafe fn resume_hosted_video_device_route(device_id: u64) -> VideoPu
         print_hosted_video_publish_failure(b"pending-identity", None);
         return VideoPublicationProgress::Failed;
     }
-    match crate::driver_launch::poll_retained_io_device_open(pending.open) {
-        nt_io_manager::InternalOpenProgress::Pending(open)
-        | nt_io_manager::InternalOpenProgress::Fenced(open, _) => {
-            pending.open = open;
+    match core::mem::replace(&mut pending.stage, PendingVideoStage::Polling) {
+        PendingVideoStage::Opening(open) => match crate::driver_launch::poll_retained_io_device_open(open) {
+            nt_io_manager::InternalOpenProgress::Pending(open)
+            | nt_io_manager::InternalOpenProgress::Fenced(open, _) => {
+                pending.stage = PendingVideoStage::Opening(open);
+                *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(pending);
+                observation.stage(20);
+                VideoPublicationProgress::Pending
+            }
+            nt_io_manager::InternalOpenProgress::Ready(Err(status)) => {
+                video_projection_owners::retire(pending.owner_id);
+                print_hosted_video_publish_failure(b"open-completion", Some(status));
+                pending.stage = PendingVideoStage::Cleaning;
+                progress_video_cleanup(pending)
+            }
+            nt_io_manager::InternalOpenProgress::Ready(Ok(details)) => {
+                observation.stage(11);
+                pending.stage = PendingVideoStage::Projecting(details);
+                progress_video_projection(&mut observation, pending)
+            }
+        },
+        PendingVideoStage::Projecting(details) => {
+            pending.stage = PendingVideoStage::Projecting(details);
+            progress_video_projection(&mut observation, pending)
+        }
+        PendingVideoStage::RollingBack => {
+            pending.stage = PendingVideoStage::RollingBack;
+            progress_video_rollback(pending)
+        }
+        PendingVideoStage::Cleaning => {
+            pending.stage = PendingVideoStage::Cleaning;
+            progress_video_cleanup(pending)
+        }
+        PendingVideoStage::Polling => unreachable!("video publication stage cannot be polled twice"),
+    }
+}
+
+unsafe fn progress_video_projection(
+    observation: &mut PublicationObservation,
+    mut pending: PendingVideoPublication,
+) -> VideoPublicationProgress {
+    let PendingVideoStage::Projecting(details) = &pending.stage else {
+        unreachable!("completed video CREATE required before projection")
+    };
+    let progress = finish_hosted_video_device_route(
+        observation, pending.identity, &pending.route_info, pending.metadata,
+        pending.owner_id, pending.allocate_projection, *details,
+    );
+    match progress {
+        VideoPublicationProgress::Pending | VideoPublicationProgress::Uncertain => {
             *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(pending);
-            observation.stage(20);
+            progress
+        }
+        VideoPublicationProgress::RollingBack => {
+            pending.stage = PendingVideoStage::RollingBack;
+            progress_video_rollback(pending)
+        }
+        VideoPublicationProgress::Failed => {
+            pending.stage = PendingVideoStage::Cleaning;
+            progress_video_cleanup(pending)
+        }
+        VideoPublicationProgress::Published => VideoPublicationProgress::Published,
+    }
+}
+
+unsafe fn progress_video_cleanup(mut pending: PendingVideoPublication) -> VideoPublicationProgress {
+    pending.stage = PendingVideoStage::Cleaning;
+    if pending.owner_id != 0 && video_projection_owners::retirement_uncertain(pending.owner_id) {
+        *addr_of_mut!(VIDEO_PUBLICATION_UNCERTAIN) = Some(pending.identity);
+        *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(pending);
+        return VideoPublicationProgress::Uncertain;
+    }
+    match retire_unpublished_video_metadata(pending.identity, pending.metadata) {
+        Ok(()) => VideoPublicationProgress::Failed,
+        Err(VideoPoolError::BusyNoEffect) => {
+            *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(pending);
             VideoPublicationProgress::Pending
         }
-        nt_io_manager::InternalOpenProgress::Ready(Err(status)) => {
-            video_projection_owners::retire(pending.owner_id);
-            print_hosted_video_publish_failure(b"open-completion", Some(status));
-            VideoPublicationProgress::Failed
+        Err(_) => {
+            *addr_of_mut!(VIDEO_PUBLICATION_UNCERTAIN) = Some(pending.identity);
+            *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(pending);
+            VideoPublicationProgress::Uncertain
         }
-        nt_io_manager::InternalOpenProgress::Ready(Ok(details)) => {
-            observation.stage(11);
-            finish_hosted_video_device_route(
-                &mut observation, pending.identity, &pending.route_info, pending.metadata,
-                pending.owner_id, pending.allocate_projection, details,
-            )
+    }
+}
+
+unsafe fn progress_video_rollback(mut pending: PendingVideoPublication) -> VideoPublicationProgress {
+    pending.stage = PendingVideoStage::RollingBack;
+    match teardown_video_io_route() {
+        Ok(()) => {
+            (*addr_of_mut!(VIDEO_STATE)).metadata = None;
+            progress_video_cleanup(pending)
+        }
+        Err(VideoPoolError::BusyNoEffect) => {
+            *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(pending);
+            VideoPublicationProgress::Pending
+        }
+        Err(_) => {
+            *addr_of_mut!(VIDEO_PUBLICATION_UNCERTAIN) = Some(pending.identity);
+            *addr_of_mut!(PENDING_VIDEO_PUBLICATION) = Some(pending);
+            VideoPublicationProgress::Uncertain
+        }
+    }
+}
+
+unsafe fn video_pool_publication_error(
+    identity: crate::driver_launch::HostedVideoPublicationIdentity,
+    stage: &[u8],
+    error: VideoPoolError,
+) -> VideoPublicationProgress {
+    match error {
+        VideoPoolError::BusyNoEffect => VideoPublicationProgress::Pending,
+        VideoPoolError::Indeterminate => {
+            *addr_of_mut!(VIDEO_PUBLICATION_UNCERTAIN) = Some(identity);
+            print_hosted_video_publish_failure(stage, None);
+            VideoPublicationProgress::Uncertain
+        }
+        VideoPoolError::Status(status) => {
+            print_hosted_video_publish_failure(stage, Some(status));
+            VideoPublicationProgress::Failed
         }
     }
 }
@@ -493,8 +662,8 @@ unsafe fn finish_hosted_video_device_route(
     route_info: &crate::driver_launch::HostedVideoRouteInfo,
     metadata: VideoRegistrationMetadata,
     owner_id: u64,
-    allocate_projection: unsafe fn(u64) -> Option<RootProviderPoolAllocation>,
-    details: (nt_types::HandleValue, nt_io_manager::FileId, nt_io_manager::DeviceId, nt_types::ObjectId),
+    allocate_projection: VideoPoolAllocate,
+    details: VideoOpenDetails,
 ) -> VideoPublicationProgress {
     let (file_handle, file_id, opened_device, file_object_id) =
         (details.0.0, details.1.raw(), details.2.raw(), details.3.0);
@@ -527,18 +696,26 @@ unsafe fn finish_hosted_video_device_route(
         allocate_projection,
     ) {
         Ok(address) => address,
-        Err(status) => {
-            video_projection_owners::retire(owner_id);
-            print_hosted_video_publish_failure(b"file-projection", Some(status));
-            return VideoPublicationProgress::Failed;
+        Err(error) => {
+            if matches!(error, VideoPoolError::Status(_)) {
+                if !video_projection_owners::retire(owner_id)
+                    && video_projection_owners::retirement_uncertain(owner_id)
+                {
+                    return video_pool_publication_error(
+                        identity, b"file-retirement", VideoPoolError::Indeterminate,
+                    );
+                }
+            }
+            return video_pool_publication_error(identity, b"file-projection", error);
         }
     };
     observation.stage(13); // after File projection preparation
     observation.stage(14); // before old route teardown
-    if !teardown_video_io_route() {
-        video_projection_owners::retire(owner_id);
-        print_hosted_video_publish_failure(b"teardown", None);
-        return VideoPublicationProgress::Failed;
+    if let Err(error) = teardown_video_io_route() {
+        if matches!(error, VideoPoolError::Status(_)) {
+            video_projection_owners::retire(owner_id);
+        }
+        return video_pool_publication_error(identity, b"teardown", error);
     }
     observation.stage(15); // after old route teardown
     (*addr_of_mut!(VIDEO_STATE)).metadata = Some(metadata);
@@ -556,11 +733,14 @@ unsafe fn finish_hosted_video_device_route(
     );
     observation.stage(16); // before Configuration Manager DeviceMap writes
     if !publish_video_device_map(metadata) {
-        let _ = teardown_video_io_route();
-        (*addr_of_mut!(VIDEO_STATE)).metadata = None;
         (*addr_of_mut!(VIDEO_STATE)).ready = false;
         print_hosted_video_publish_failure(b"devicemap", None);
-        return VideoPublicationProgress::Failed;
+        return VideoPublicationProgress::RollingBack;
+    }
+    if !mark_video_metadata_published(identity, metadata) {
+        (*addr_of_mut!(VIDEO_STATE)).ready = false;
+        print_hosted_video_publish_failure(b"metadata-owner", None);
+        return VideoPublicationProgress::RollingBack;
     }
     observation.stage(17); // after Configuration Manager DeviceMap writes
     (*addr_of_mut!(VIDEO_STATE)).ready = true;
@@ -589,31 +769,32 @@ unsafe fn copy_ascii_metadata(src: &[u8], dst: u64) {
 }
 
 unsafe fn video_registration_metadata_from_paths(
+    identity: crate::driver_launch::HostedVideoPublicationIdentity,
     object_number: u32,
     driver_object_path: &[u8],
     device_path: &[u8],
     service_registry_path: &[u8],
-    allocate_projection: unsafe fn(u64) -> Option<RootProviderPoolAllocation>,
-) -> Option<VideoRegistrationMetadata> {
+    allocate_projection: VideoPoolAllocate,
+) -> Result<VideoRegistrationMetadata, VideoPoolError> {
     if !ascii_metadata_component_valid(driver_object_path)
         || !ascii_metadata_component_valid(device_path)
         || !ascii_metadata_component_valid(service_registry_path)
     {
-        return None;
+        return Err(VideoPoolError::Status(NtStatus::INVALID_PARAMETER));
     }
     let total_len = driver_object_path
         .len()
-        .checked_add(device_path.len())?
-        .checked_add(service_registry_path.len())?;
+        .checked_add(device_path.len())
+        .and_then(|length| length.checked_add(service_registry_path.len()))
+        .ok_or(VideoPoolError::Status(NtStatus::INVALID_PARAMETER))?;
     let total_len_u64 = total_len as u64;
     if total_len_u64 as usize != total_len {
-        return None;
+        return Err(VideoPoolError::Status(NtStatus::INVALID_PARAMETER));
     }
     let _durable = crate::allocator::enter_durable();
     let owners = &mut *addr_of_mut!(VIDEO_METADATA_ALLOCATIONS);
-    owners.try_reserve(1).ok()?;
-    let allocation = allocate_projection(total_len_u64)?;
-    owners.push(allocation);
+    owners.try_reserve(1).map_err(|_| VideoPoolError::Status(NtStatus::INSUFFICIENT_RESOURCES))?;
+    let allocation = allocate_projection(total_len_u64).map_err(VideoPoolError::from)?;
     let base = allocation.address();
     let driver_object_path_ptr = base;
     copy_ascii_metadata(driver_object_path, driver_object_path_ptr);
@@ -621,7 +802,7 @@ unsafe fn video_registration_metadata_from_paths(
     copy_ascii_metadata(device_path, device_path_ptr);
     let service_registry_path_ptr = device_path_ptr + device_path.len() as u64;
     copy_ascii_metadata(service_registry_path, service_registry_path_ptr);
-    Some(VideoRegistrationMetadata {
+    let metadata = VideoRegistrationMetadata {
         object_number,
         driver_object_path_ptr,
         driver_object_path_len: driver_object_path.len(),
@@ -629,7 +810,58 @@ unsafe fn video_registration_metadata_from_paths(
         device_path_len: device_path.len(),
         service_registry_path_ptr,
         service_registry_path_len: service_registry_path.len(),
+    };
+    owners.push(VideoMetadataOwner {
+        identity, metadata, allocation, published: false, uncertain: false,
+    });
+    Ok(metadata)
+}
+
+unsafe fn metadata_owner_index(
+    identity: crate::driver_launch::HostedVideoPublicationIdentity,
+    metadata: VideoRegistrationMetadata,
+) -> Option<usize> {
+    (*addr_of!(VIDEO_METADATA_ALLOCATIONS)).iter().position(|owner| {
+        owner.identity == identity
+            && owner.metadata.driver_object_path_ptr == metadata.driver_object_path_ptr
+            && owner.metadata.driver_object_path_len == metadata.driver_object_path_len
+            && owner.allocation.address() == metadata.driver_object_path_ptr
     })
+}
+
+unsafe fn mark_video_metadata_published(
+    identity: crate::driver_launch::HostedVideoPublicationIdentity,
+    metadata: VideoRegistrationMetadata,
+) -> bool {
+    let Some(index) = metadata_owner_index(identity, metadata) else { return false; };
+    let owners = &mut *addr_of_mut!(VIDEO_METADATA_ALLOCATIONS);
+    let owner = &mut owners[index];
+    if owner.uncertain || owner.published { return false; }
+    owner.published = true;
+    true
+}
+
+unsafe fn retire_unpublished_video_metadata(
+    identity: crate::driver_launch::HostedVideoPublicationIdentity,
+    metadata: VideoRegistrationMetadata,
+) -> Result<(), VideoPoolError> {
+    let index = metadata_owner_index(identity, metadata)
+        .ok_or(VideoPoolError::Indeterminate)?;
+    let owners = &mut *addr_of_mut!(VIDEO_METADATA_ALLOCATIONS);
+    if owners[index].published || owners[index].uncertain {
+        return Err(VideoPoolError::Indeterminate);
+    }
+    match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(owners[index].allocation) {
+        Ok(()) => {
+            owners.swap_remove(index);
+            Ok(())
+        }
+        Err(RootPoolError::BusyNoEffect) => Err(VideoPoolError::BusyNoEffect),
+        Err(_) => {
+            owners[index].uncertain = true;
+            Err(VideoPoolError::Indeterminate)
+        }
+    }
 }
 
 unsafe fn video_state_snapshot() -> VideoBridgeState {
@@ -688,20 +920,20 @@ pub(crate) fn video_device_projection_proofs() -> (u64, u64, u64, u64) {
 }
 
 #[inline(never)]
-unsafe fn ensure_video_objects(allocate_projection: unsafe fn(u64) -> Option<RootProviderPoolAllocation>) -> bool {
+unsafe fn ensure_video_objects(allocate_projection: VideoPoolAllocate) -> Result<(), VideoPoolError> {
     if video_state_snapshot().objects.ready() {
-        return true;
+        return Ok(());
     }
     let driver_len = WDM_X64_DRIVER_OBJECT_SIZE + WDM_X64_DRIVER_EXTENSION_SIZE;
     if video_state_snapshot().objects.driver == 0 {
-        let Some(allocation) = allocate_projection(driver_len as u64) else { return false; };
+        let allocation = allocate_projection(driver_len as u64).map_err(VideoPoolError::from)?;
         (*addr_of_mut!(VIDEO_STATE)).objects.driver_allocation = Some(allocation);
         (*addr_of_mut!(VIDEO_STATE)).objects.driver = allocation.address();
     }
     if video_state_snapshot().objects.device == 0 {
         let layout = nt_io_manager::WdmDeviceObjectAllocationLayout::plan(0)
             .expect("zero driver extension has a representable layout");
-        let Some(allocation) = allocate_projection(layout.allocation_size() as u64) else { return false; };
+        let allocation = allocate_projection(layout.allocation_size() as u64).map_err(VideoPoolError::from)?;
         (*addr_of_mut!(VIDEO_STATE)).objects.device_allocation = Some(allocation);
         (*addr_of_mut!(VIDEO_STATE)).objects.device = allocation.address();
     }
@@ -709,7 +941,7 @@ unsafe fn ensure_video_objects(allocate_projection: unsafe fn(u64) -> Option<Roo
     let driver = objects.driver;
     let device = objects.device;
     if driver == 0 || device == 0 {
-        return false;
+        return Err(VideoPoolError::Status(NtStatus::INVALID_PARAMETER));
     }
     let device_layout = nt_io_manager::WdmDeviceObjectAllocationLayout::plan(0)
         .expect("zero driver extension has a representable layout");
@@ -726,7 +958,7 @@ unsafe fn ensure_video_objects(allocate_projection: unsafe fn(u64) -> Option<Roo
     )
     .is_err()
     {
-        return false;
+        return Err(VideoPoolError::Status(NtStatus::INVALID_PARAMETER));
     }
     let initialized = write_wdm_device_object(
         core::slice::from_raw_parts_mut(device as *mut u8, device_layout.allocation_size()),
@@ -740,7 +972,7 @@ unsafe fn ensure_video_objects(allocate_projection: unsafe fn(u64) -> Option<Roo
     )
     .is_ok();
     (*addr_of_mut!(VIDEO_STATE)).objects.initialized = initialized;
-    initialized
+    if initialized { Ok(()) } else { Err(VideoPoolError::Status(NtStatus::INVALID_PARAMETER)) }
 }
 
 #[inline(never)]
@@ -805,22 +1037,26 @@ unsafe fn projected_video_route_ready() -> bool {
     video_state_snapshot().projected_ready()
 }
 
-unsafe fn teardown_video_io_route() -> bool {
+unsafe fn teardown_video_io_route() -> Result<(), VideoPoolError> {
     let route = video_state_snapshot().route;
     if route.owner_id != 0
-        && video_projection_owners::pointer_reference_count(route.owner_id) != Some(0)
+        && !video_projection_owners::retirement_quiesced(route.owner_id)
     {
-        return false;
+        return Err(VideoPoolError::BusyNoEffect);
     }
     (*addr_of_mut!(VIDEO_STATE)).ready = false;
     if route.owner_id != 0 {
         if !video_projection_owners::retire(route.owner_id) {
-            return false;
+            return Err(if video_projection_owners::retirement_uncertain(route.owner_id) {
+                VideoPoolError::Indeterminate
+            } else {
+                VideoPoolError::BusyNoEffect
+            });
         }
     }
     (*addr_of_mut!(VIDEO_STATE)).route = VideoIoRoute::empty();
     (*addr_of_mut!(VIDEO_STATE)).identity = None;
-    true
+    Ok(())
 }
 
 fn utf16le_nul_from_ascii(bytes: &[u8]) -> Option<Vec<u8>> {

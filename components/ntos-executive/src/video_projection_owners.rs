@@ -8,7 +8,8 @@ use nt_io_manager::{
     WDM_X64_FILE_OBJECT_SIZE,
 };
 use nt_status::NtStatus;
-use crate::win32k_subsystem::RootProviderPoolAllocation;
+use crate::win32k_subsystem::{RootPoolError, RootProviderPoolAllocation};
+use super::VideoPoolError;
 
 struct Row {
     id: u64,
@@ -21,6 +22,7 @@ struct Row {
     handle_closed: bool,
     retiring: bool,
     in_flight: bool,
+    uncertain: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +93,7 @@ pub(super) unsafe fn reserve() -> Result<u64, NtStatus> {
         handle_closed: false,
         retiring: false,
         in_flight: false,
+        uncertain: false,
     });
     if let Some(index) = vacant {
         rows_mut()[index] = row;
@@ -105,13 +108,13 @@ pub(super) unsafe fn reserve() -> Result<u64, NtStatus> {
 pub(super) unsafe fn attach_open(id: u64, handle: u64, file_id: u64) -> Result<(), NtStatus> {
     let index = index_for(id).ok_or(NtStatus::INVALID_HANDLE)?;
     let row = rows_mut()[index].as_mut().unwrap();
-    if handle == 0
-        || file_id == 0
-        || row.handle != 0
-        || row.file != 0
-        || row.retiring
-        || row.in_flight
-    {
+    if handle == 0 || file_id == 0 || row.retiring || row.in_flight || row.uncertain {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    if row.handle == handle && row.file == file_id {
+        return Ok(());
+    }
+    if row.handle != 0 || row.file != 0 {
         return Err(NtStatus::INVALID_PARAMETER);
     }
     row.handle = handle;
@@ -123,26 +126,47 @@ pub(super) unsafe fn prepare(
     id: u64,
     device_id: u64,
     device_address: u64,
-    allocate: unsafe fn(u64) -> Option<RootProviderPoolAllocation>,
-) -> Result<u64, NtStatus> {
-    let index = index_for(id).ok_or(NtStatus::INVALID_HANDLE)?;
+    allocate: unsafe fn(u64) -> Result<RootProviderPoolAllocation, RootPoolError>,
+) -> Result<u64, VideoPoolError> {
+    let index = index_for(id).ok_or(VideoPoolError::Status(NtStatus::INVALID_HANDLE))?;
     let row = snapshot(index);
     if row.handle == 0
         || row.file == 0
-        || row.address != 0
         || row.retiring
         || row.in_flight
         || device_id == 0
         || device_address == 0
     {
-        return Err(NtStatus::INVALID_PARAMETER);
+        return Err(VideoPoolError::Status(NtStatus::INVALID_PARAMETER));
+    }
+    if rows()[index].as_ref().unwrap().uncertain {
+        return Err(VideoPoolError::Indeterminate);
+    }
+    if row.address != 0 {
+        let owned = rows()[index].as_ref().unwrap();
+        return if owned.allocation.is_some_and(|allocation| allocation.address() == row.address)
+            && owned.projection.as_ref().is_some_and(|projection| {
+                projection.identity().address() == row.address
+                && projection.identity().file_id() == FileId(row.file)
+                && projection.device_registration().device_id() == nt_io_manager::DeviceId(device_id)
+                && projection.device_registration().address() == device_address
+                && owned.identity == Some(projection.identity())
+            }) {
+            Ok(row.address)
+        } else {
+            Err(VideoPoolError::Status(NtStatus::INVALID_PARAMETER))
+        };
     }
     rows_mut()[index].as_mut().unwrap().in_flight = true;
     let result = prepare_inner(index, device_id, allocate);
     let row = rows_mut()[index].as_mut().unwrap();
     row.in_flight = false;
+    if result == Err(VideoPoolError::Indeterminate) {
+        row.uncertain = true;
+        return result;
+    }
     if row.retiring {
-        return Err(NtStatus::DELETE_PENDING);
+        return Err(VideoPoolError::Status(NtStatus::DELETE_PENDING));
     }
     result
 }
@@ -150,46 +174,53 @@ pub(super) unsafe fn prepare(
 unsafe fn prepare_inner(
     index: usize,
     device_id: u64,
-    allocate: unsafe fn(u64) -> Option<RootProviderPoolAllocation>,
-) -> Result<u64, NtStatus> {
+    allocate: unsafe fn(u64) -> Result<RootProviderPoolAllocation, RootPoolError>,
+) -> Result<u64, VideoPoolError> {
     let file = snapshot(index).file;
-    let allocation = allocate(WDM_X64_FILE_OBJECT_SIZE as u64)
-        .ok_or(NtStatus::INSUFFICIENT_RESOURCES)?;
+    let allocation = allocate(WDM_X64_FILE_OBJECT_SIZE as u64).map_err(VideoPoolError::from)?;
     let address = allocation.address();
     // Allocation ownership must survive initialization errors and reentrant route retirement.
     rows_mut()[index].as_mut().unwrap().address = address;
     rows_mut()[index].as_mut().unwrap().allocation = Some(allocation);
     if snapshot(index).retiring {
-        return Err(NtStatus::DELETE_PENDING);
+        return Err(VideoPoolError::Status(NtStatus::DELETE_PENDING));
     }
     let identity = crate::driver_launch::win32k_device_consumer::bind_file_projection(
         address,
         FileId(file),
         nt_io_manager::DeviceId(device_id),
     )
-    .map_err(NtStatus)?;
+    .map_err(|status| VideoPoolError::Status(NtStatus(status)))?;
     rows_mut()[index].as_mut().unwrap().identity = Some(identity);
     crate::driver_launch::win32k_device_consumer::write_file_projection(
         identity,
         nt_io_manager::DeviceId(device_id),
     )
-    .map_err(NtStatus)?;
+    .map_err(|status| VideoPoolError::Status(NtStatus(status)))?;
     let projection = crate::driver_launch::win32k_device_consumer::create_file_projection(
         identity,
         nt_io_manager::DeviceId(device_id),
     )
-    .map_err(NtStatus)?;
+    .map_err(|status| VideoPoolError::Status(NtStatus(status)))?;
     rows_mut()[index].as_mut().unwrap().projection = Some(projection);
     Ok(address)
 }
 
 pub(super) unsafe fn pointer_reference_count(id: u64) -> Option<usize> {
     let index = index_for(id)?;
-    rows()[index]
-        .as_ref()?
-        .projection
-        .as_ref()
-        .map(ConsumerFileProjection::pointer_reference_count)
+    let row = rows()[index].as_ref()?;
+    row.projection.as_ref().map(ConsumerFileProjection::pointer_reference_count)
+        .or_else(|| row.retiring.then_some(0))
+}
+
+/// A retired row may disappear in a maintenance turn before its route is cleared.
+pub(super) unsafe fn retirement_quiesced(id: u64) -> bool {
+    let Some(index) = index_for(id) else {
+        return id != 0 && id <= *addr_of!(LAST_ISSUED);
+    };
+    let row = rows()[index].as_ref().unwrap();
+    row.projection.as_ref().is_some_and(|projection| projection.pointer_reference_count() == 0)
+        || (row.retiring && row.projection.is_none())
 }
 
 pub(super) unsafe fn try_related_device_address(
@@ -260,11 +291,15 @@ pub(super) unsafe fn retire(id: u64) -> bool {
     retire_one(index)
 }
 
+pub(super) unsafe fn retirement_uncertain(id: u64) -> bool {
+    index_for(id).is_some_and(|index| rows()[index].as_ref().unwrap().uncertain)
+}
+
 unsafe fn retire_one(index: usize) -> bool {
     let Some(row) = rows().get(index).and_then(Option::as_ref) else {
         return false;
     };
-    if !row.retiring || row.in_flight {
+    if !row.retiring || row.in_flight || row.uncertain {
         return false;
     }
     rows_mut()[index].as_mut().unwrap().in_flight = true;
@@ -310,9 +345,17 @@ unsafe fn retire_inner(index: usize) -> bool {
         rows_mut()[index].as_mut().unwrap().identity = None;
     }
     if let Some(allocation) = rows()[index].as_ref().unwrap().allocation {
-        if allocation.address() != snapshot(index).address
-            || !crate::win32k_subsystem::retire_root_provider_pool_allocation(allocation) {
+        if allocation.address() != snapshot(index).address {
+            rows_mut()[index].as_mut().unwrap().uncertain = true;
             return false;
+        }
+        match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation) {
+            Ok(()) => {}
+            Err(RootPoolError::BusyNoEffect) => return false,
+            Err(_) => {
+                rows_mut()[index].as_mut().unwrap().uncertain = true;
+                return false;
+            }
         }
         rows_mut()[index].as_mut().unwrap().address = 0;
         rows_mut()[index].as_mut().unwrap().allocation = None;
@@ -325,7 +368,7 @@ pub(super) unsafe fn pending_count() -> u64 {
 }
 
 pub(super) unsafe fn has_pending() -> bool {
-    rows().iter().flatten().any(|row| row.retiring)
+    rows().iter().flatten().any(|row| row.retiring && !row.uncertain)
 }
 
 pub(super) unsafe fn has_owners() -> bool {
