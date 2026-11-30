@@ -59,7 +59,7 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     instance: usize,
     route: nt_component_suspension::peer_registry::PeerRoute,
     selected_worker: bool,
-    parked_primary_worker: bool,
+    divertible_primary_worker: bool,
     count: u64,
 ) {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -68,7 +68,7 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     let active_dispatch = runtime::dispatch(route).ok();
     let retained_file = hosted_backend_pumps::retained_file_route_snapshot(route);
     let lane = route.identity().lane;
-    print_str(b"[scsi-ingress-busy] instance/irp/count/route/lane/worker/parked-worker/primary/primary-parked=");
+    print_str(b"[scsi-ingress-busy] instance/irp/count/route/lane/worker/divertible-worker/primary/primary-parked=");
     print_u64(instance as u64);
     print_str(b"/0x");
     print_hex64(request.irp_id);
@@ -83,7 +83,7 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     print_str(b"/");
     print_u64(u64::from(selected_worker));
     print_str(b"/");
-    print_u64(u64::from(parked_primary_worker));
+    print_u64(u64::from(divertible_primary_worker));
     print_str(b"/");
     print_u64(primary.map_or(0, |route| route.badge()));
     print_str(b"/");
@@ -157,6 +157,17 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
         print_u64(u64::from(kept.ordinary_worker));
     } else {
         print_str(b"none");
+    }
+    if let Some(primary) = primary {
+        let parent = runtime::nested::retained_child_work_census(primary);
+        print_str(b" primary-parent=dispatch/reply/route-rows/exact-rows/phase/parent-reply/flags=");
+        print_u64(parent.current_dispatch.map_or(0, |dispatch| dispatch.epoch()));
+        print_str(b"/0x"); print_hex64(parent.current_reply.unwrap_or(0));
+        print_str(b"/"); print_u64(parent.route_parent_count as u64);
+        print_str(b"/"); print_u64(parent.exact_parent_count as u64);
+        print_str(b"/"); print_u64(parent.parent_phase);
+        print_str(b"/0x"); print_hex64(parent.parent_reply);
+        print_str(b"/0x"); print_hex64(parent.flags);
     }
     print_str(b"\n");
 }
