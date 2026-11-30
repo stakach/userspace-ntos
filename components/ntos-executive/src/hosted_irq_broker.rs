@@ -56,6 +56,18 @@ struct HostedIrqRootSession {
     class_acks: Vec<ClassCallbackAck>,
 }
 
+/// One begun arena service and its exact parent dispatch. The synchronous broker consumes this
+/// value immediately today; keeping the route and Reply with the tokens makes the service step
+/// movable without deriving authority from a later badge or a recycled arena slot.
+#[derive(Clone, Copy)]
+struct HostedIrqServiceStep {
+    lane_index: usize,
+    cursor: nt_hosted_runtime::HostedIrqServiceCursor,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    reply: u64,
+    command: nt_hosted_runtime::HostedIrqServiceCommand,
+}
+
 struct ClassCallbackAck {
     cookie: u64,
     lane: nt_hosted_runtime::HostedIrqLaneIdentity,
@@ -2160,16 +2172,16 @@ impl HostedIrqRootSession {
         parent: nt_hosted_runtime::HostedIrqArenaToken,
         service: nt_hosted_runtime::HostedIrqArenaToken,
     ) -> Result<crate::spawn_hosts::HostedIrqExchangeMessage, nt_status::NtStatus> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalSourceKind};
         let lane = self.lane(lane_index)?;
         let transaction = self
             .lanes
             .get(lane_index)
             .map(|state| state.transaction)
             .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
-        if service.direction != nt_hosted_runtime::HostedIrqLaneDirection::Service
-            || service.transaction != transaction.transaction
-            || service.depth != parent.depth
-        {
+        let Some(cursor) = nt_hosted_runtime::HostedIrqServiceCursor::new(
+            lane.identity, transaction, parent, service,
+        ) else {
             self.record_fault(
                 lane_index,
                 service,
@@ -2179,6 +2191,17 @@ impl HostedIrqRootSession {
                 0,
                 parent.transport_words(),
             );
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        };
+        let route = lane.channel.ingress_route.ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        let reply = lane.channel.reply_cap;
+        let source = runtime::physical_source(route)
+            .map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        if route.badge() != lane.badge || route.endpoint() != lane.channel.fault_ep
+            || reply == 0 || runtime::current_reply(route).ok() != Some(reply)
+            || source.kind != PhysicalSourceKind::Interrupt(cursor.lane())
+            || source.tcb != lane.channel.tcb || source.pml4 != lane.channel.pml4
+        {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
         let arena = lane.arena();
@@ -2192,24 +2215,81 @@ impl HostedIrqRootSession {
             .try_reserve(1)
             .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
         self.lanes[lane_index].parked_services.push(service);
-        let result = self.execute_service(lane_index, service, command);
-        let parked = self.lanes[lane_index].parked_services.pop();
+        self.continue_service_step(HostedIrqServiceStep {
+            lane_index, cursor, route, reply, command,
+        })
+    }
+
+    unsafe fn continue_service_step(
+        &mut self,
+        step: HostedIrqServiceStep,
+    ) -> Result<crate::spawn_hosts::HostedIrqExchangeMessage, nt_status::NtStatus> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalDomain, PhysicalSourceKind};
+        let lane = self.lane(step.lane_index)?;
+        let service = step.cursor.service();
+        let command = step.command;
+        let identity = step.cursor.lane();
+        let domain = HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId(identity.domain_id),
+            cookie: identity.domain_cookie,
+        };
+        let current = lane_view_for_domain(lane.projection_instance, domain,
+            identity.lane_generation).ok();
+        let owned = self.lanes.get(step.lane_index).is_some_and(|state| {
+                state.transaction == step.cursor.transaction()
+                    && state.parked_services.last() == Some(&service)
+            })
+            && current.is_some_and(|live| {
+                live.identity == identity && live.arena_va == lane.arena_va
+                    && live.channel.tcb == lane.channel.tcb
+                    && live.channel.pml4 == lane.channel.pml4
+                    && live.channel.ingress_route == Some(step.route)
+                    && live.channel.reply_cap == step.reply
+                    && live.badge == lane.badge
+            })
+            && lane.identity == identity
+            && lane.channel.ingress_route == Some(step.route)
+            && lane.channel.reply_cap == step.reply
+            && step.route.badge() == lane.badge
+            && step.route.endpoint() == lane.channel.fault_ep
+            && runtime::current_reply(step.route).ok() == Some(step.reply)
+            && runtime::physical_source(step.route).is_ok_and(|source| {
+                source.kind == PhysicalSourceKind::Interrupt(identity)
+                    && source.domain == PhysicalDomain::Hosted(domain)
+                    && source.tcb == lane.channel.tcb
+                    && source.pml4 == lane.channel.pml4
+            });
+        if !owned {
+            if current.is_some_and(|live| live.arena_va == lane.arena_va) {
+                self.record_fault(step.lane_index, service,
+                    nt_hosted_runtime::HostedIrqFaultKind::Protocol,
+                    0x5352_4f57, 0, 0, step.cursor.parent().transport_words());
+            } else if let Some(row) = hosted_irq_lanes_mut().iter_mut()
+                .find(|row| row.identity == identity)
+            {
+                row.state = HostedIrqLaneState::Quarantined;
+            }
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        let arena = lane.arena();
+        let result = self.execute_service(step.lane_index, service, command);
+        let parked = self.lanes[step.lane_index].parked_services.pop();
         if parked != Some(service) {
             self.record_fault(
-                lane_index,
+                step.lane_index,
                 service,
                 nt_hosted_runtime::HostedIrqFaultKind::Protocol,
                 0x5352_4c46,
                 0,
                 0,
-                parent.transport_words(),
+                step.cursor.parent().transport_words(),
             );
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
         if result.faulted {
             trace_hosted_irq_service_failure(lane, command, result.status);
             self.record_fault(
-                lane_index,
+                step.lane_index,
                 service,
                 nt_hosted_runtime::HostedIrqFaultKind::ServiceFault,
                 result.status as u32 as u64,
@@ -2236,7 +2316,7 @@ impl HostedIrqRootSession {
             }
             return Err(arena_status(error));
         }
-        let exchange = self.exchange(lane_index, service);
+        let exchange = self.exchange(step.lane_index, service);
         if command.kind == nt_hosted_runtime::HostedIrqServiceKind::DeferredDereference {
             // Only the worker's acknowledgement of this exact service releases a deferred final
             // dereference to its PASSIVE_LEVEL drain; an uncertain exchange parks it for good.

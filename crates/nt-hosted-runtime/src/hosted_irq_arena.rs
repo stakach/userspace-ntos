@@ -426,6 +426,49 @@ impl HostedIrqArenaToken {
     }
 }
 
+/// The exact service call within one running dispatch. This is a movable value so the executive
+/// can keep a service's parent and transaction together across its own scheduling steps; the
+/// physical route and Reply remain the executive's separate authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostedIrqServiceCursor {
+    lane: HostedIrqLaneIdentity,
+    transaction: HostedIrqTransaction,
+    parent: HostedIrqArenaToken,
+    service: HostedIrqArenaToken,
+}
+
+impl HostedIrqServiceCursor {
+    pub fn new(
+        lane: HostedIrqLaneIdentity,
+        transaction: HostedIrqTransaction,
+        parent: HostedIrqArenaToken,
+        service: HostedIrqArenaToken,
+    ) -> Option<Self> {
+        (HostedIrqLaneIdentity::new(lane.domain_id, lane.domain_cookie, lane.lane_generation)
+            == Some(lane)
+            && transaction.lane_generation == lane.lane_generation
+            && transaction.transaction != 0
+            && transaction.transaction != TRANSACTION_PUBLISHING
+            && parent.valid() && service.valid()
+            && parent.direction == HostedIrqLaneDirection::Dispatch
+            && service.direction == HostedIrqLaneDirection::Service
+            && parent.lane_generation == lane.lane_generation
+            && service.lane_generation == lane.lane_generation
+            && parent.transaction == transaction.transaction
+            && service.transaction == transaction.transaction
+            && parent.depth == service.depth)
+            .then_some(Self { lane, transaction, parent, service })
+    }
+
+    pub const fn lane(self) -> HostedIrqLaneIdentity { self.lane }
+
+    pub const fn transaction(self) -> HostedIrqTransaction { self.transaction }
+
+    pub const fn parent(self) -> HostedIrqArenaToken { self.parent }
+
+    pub const fn service(self) -> HostedIrqArenaToken { self.service }
+}
+
 /// One valid message received from a hosted interrupt lane's private endpoint.
 ///
 /// READY is deliberately distinct from an arena token: it has no transaction or sequence and is
@@ -2566,6 +2609,44 @@ mod tests {
 
     fn identity() -> HostedIrqLaneIdentity {
         HostedIrqLaneIdentity::new(7, 9, 11).unwrap()
+    }
+
+    #[test]
+    fn service_cursor_keeps_exact_parent_lane_and_transaction() {
+        let lane = identity();
+        let transaction = HostedIrqTransaction {
+            lane_generation: lane.lane_generation,
+            transaction: 37,
+            class: HostedIrqTransactionClass::Interrupt,
+        };
+        let parent = HostedIrqArenaToken {
+            lane_generation: lane.lane_generation,
+            transaction: transaction.transaction,
+            sequence: 41,
+            depth: 2,
+            direction: HostedIrqLaneDirection::Dispatch,
+        };
+        let service = HostedIrqArenaToken {
+            sequence: 43,
+            direction: HostedIrqLaneDirection::Service,
+            ..parent
+        };
+        let cursor = HostedIrqServiceCursor::new(lane, transaction, parent, service).unwrap();
+        assert_eq!((cursor.parent, cursor.service), (parent, service));
+        assert_eq!(HostedIrqServiceCursor::new(lane, transaction, parent,
+            HostedIrqArenaToken { depth: 3, ..service }), None);
+        assert_eq!(HostedIrqServiceCursor::new(lane, transaction, parent,
+            HostedIrqArenaToken { transaction: 38, ..service }), None);
+        assert_eq!(HostedIrqServiceCursor::new(lane, transaction, parent,
+            HostedIrqArenaToken { lane_generation: 12, ..service }), None);
+        assert_eq!(HostedIrqServiceCursor::new(lane, transaction, parent,
+            HostedIrqArenaToken { direction: HostedIrqLaneDirection::Dispatch, ..service }), None);
+        assert_eq!(HostedIrqServiceCursor::new(lane, transaction,
+            HostedIrqArenaToken { direction: HostedIrqLaneDirection::Service, ..parent },
+            service), None);
+        assert_eq!(HostedIrqServiceCursor::new(
+            HostedIrqLaneIdentity { lane_generation: 12, ..lane }, transaction, parent, service,
+        ), None);
     }
 
     fn grant() -> HostedIrqGrantIdentity {
