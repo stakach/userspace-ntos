@@ -344,6 +344,7 @@ pub(super) unsafe fn mark_wait_parked(
         && !driver_launch::win32k_async_read_capture_outstanding()
         && !driver_launch::win32k_file_query_capture_outstanding()
         && !driver_launch::source_pnp_capture_outstanding()
+        && !driver_launch::source_ioctl_capture_outstanding()
         && !crate::service_sec_image::win32k_process_query_has_outstanding()
         && !source_irp_probe_outstanding
         && !crate::native_directory_open_work::occupied()

@@ -595,6 +595,7 @@ pub(super) extern "win64" fn iof_call_driver(device: u64, irp: u64) -> i32 {
             }
             return STATUS_INVALID_PARAMETER_I32;
         }
+        let packet_generation = packet_pin.native_identity().allocation_generation;
         if let Err(mut origin) = insert_origin(Origin {
             identity,
             source: admission,
@@ -619,12 +620,13 @@ pub(super) extern "win64" fn iof_call_driver(device: u64, irp: u64) -> i32 {
             }
             print_str(b"\n");
         }
-        let (words, raw, _, _, _) = crate::driver_launch::call_on4_raw(
-            (W32_SOURCE_IOCTL_LABEL << 12) | 4,
+        let (words, raw, _, _, _) = crate::driver_launch::call_on5_raw(
+            (W32_SOURCE_IOCTL_LABEL << 12) | 5,
             packet,
             total as u64,
             stack_pointer,
             0,
+            packet_generation,
         );
         let (request_address, packet_pin) = take_request_packet(nonce).unwrap_or_else(|| {
             crate::provider_bugcheck::report(0xc4, [W32_SOURCE_IOCTL_LABEL, nonce, packet, 91])

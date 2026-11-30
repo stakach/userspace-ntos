@@ -600,7 +600,8 @@ pub(crate) unsafe fn retire_quiescent_projections() -> Result<(), i32> {
     let consumer = consumer_mut()?;
     consumer.retiring = true;
     if !crate::win32k_glue::win32k_physical_lanes_quiescent()
-        || crate::driver_launch::source_pnp_capture_outstanding() {
+        || crate::driver_launch::source_pnp_capture_outstanding()
+        || crate::driver_launch::source_ioctl_capture_outstanding() {
         return Err(STATUS_DEVICE_NOT_READY);
     }
     super::win32k_device_properties::retire_quiescent_transfers(consumer.domain)?;

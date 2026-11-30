@@ -137,26 +137,50 @@ impl RootSource {
     }
 }
 
-unsafe fn capture_source(request: &wire::SourceIrpIoctlRequest<'_>) -> Result<RootSource, i32> {
-    use nt_io_abi::{ioctl, major};
-    let (header_lease, header) = crate::win32k_subsystem::capture_provider_pool_packet(
-        request.source_irp_va, WDM_X64_IRP_SIZE,
-    ).map_err(|status| status as i32)?;
+enum CaptureFault { BusyNoEffect, Definite(i32), Indeterminate }
+
+impl From<crate::win32k_subsystem::RootPoolError> for CaptureFault {
+    fn from(error: crate::win32k_subsystem::RootPoolError) -> Self {
+        match error {
+            crate::win32k_subsystem::RootPoolError::BusyNoEffect => Self::BusyNoEffect,
+            crate::win32k_subsystem::RootPoolError::InvalidIdentity => Self::Definite(STATUS_INVALID_PARAMETER),
+            crate::win32k_subsystem::RootPoolError::InsufficientResources => Self::Definite(STATUS_INSUFFICIENT_RESOURCES),
+            crate::win32k_subsystem::RootPoolError::Indeterminate => Self::Indeterminate,
+        }
+    }
+}
+
+unsafe fn capture_source_header(request: &wire::SourceIrpIoctlRequest<'_>)
+    -> Result<(crate::win32k_subsystem::ProviderPoolPacketLease, usize, u8), CaptureFault>
+{
+    let (header_lease, header) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+        request.source_irp_va, WDM_X64_IRP_SIZE, request.native_allocation_generation,
+    ).map_err(CaptureFault::from)?;
     let stack_count = header[0x42];
     let packet_size = u16::from_le_bytes([header[2], header[3]]) as usize;
     let expected_size = WDM_X64_IRP_SIZE
         .checked_add(stack_count as usize * WDM_X64_IO_STACK_LOCATION_SIZE)
-        .ok_or(STATUS_INVALID_PARAMETER)?;
-    if stack_count == 0 || stack_count == u8::MAX || packet_size != expected_size
-        || header_lease.native_identity().allocation_generation
-            != request.native_allocation_generation
-    { return Err(STATUS_INVALID_PARAMETER); }
-    let (irp, bytes) = crate::win32k_subsystem::capture_provider_pool_packet(
-        request.source_irp_va, packet_size,
-    ).map_err(|status| status as i32)?;
-    if irp.native_identity() != header_lease.native_identity() {
-        return Err(STATUS_INVALID_PARAMETER);
+        .ok_or(CaptureFault::Definite(STATUS_INVALID_PARAMETER))?;
+    if stack_count == 0 || stack_count == u8::MAX || packet_size != expected_size {
+        return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER));
     }
+    Ok((header_lease, packet_size, stack_count))
+}
+
+unsafe fn capture_source_full(
+    request: &wire::SourceIrpIoctlRequest<'_>,
+    header_lease: crate::win32k_subsystem::ProviderPoolPacketLease,
+    packet_size: usize,
+    stack_count: u8,
+) -> Result<(crate::win32k_subsystem::ProviderPoolPacketLease, bool, u32), CaptureFault> {
+    use nt_io_abi::{ioctl, major};
+    let (irp, bytes) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+        request.source_irp_va, packet_size, request.native_allocation_generation,
+    ).map_err(CaptureFault::from)?;
+    if irp.native_identity() != header_lease.native_identity() || irp.capacity() < packet_size as u64 {
+        return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER));
+    }
+    let validated = (|| -> Result<(bool, u32), i32> {
     let cursor = validate_kernel_irp_dispatch_cursor(
         request.source_irp_va, packet_size as u64, stack_count,
         KernelIrpDispatchHeader {
@@ -210,37 +234,43 @@ unsafe fn capture_source(request: &wire::SourceIrpIoctlRequest<'_>) -> Result<Ro
             _ => true,
         }
     { return Err(STATUS_INVALID_PARAMETER); }
-    let system_buffer = if system_len == 0 { None } else {
-        let (lease, data) = crate::win32k_subsystem::capture_provider_pool_packet(
-            system_va, system_len as usize,
-        ).map_err(|status| status as i32)?;
-        if lease.native_identity().allocation_generation != request.system_buffer_generation
-            || &data[..request.input.len()] != request.input
-        { return Err(STATUS_INVALID_PARAMETER); }
-        Some(lease)
-    };
-    let mdl = if mdl_va == 0 { None } else {
-        let (lease, data) = crate::win32k_subsystem::capture_provider_pool_packet(
-            mdl_va, nt_mdl::MDL_SIZE,
-        ).map_err(|status| status as i32)?;
+    Ok((stack.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL, system_len))
+    })().map_err(CaptureFault::Definite)?;
+    Ok((irp, validated.0, validated.1))
+}
+
+unsafe fn capture_system_buffer(request: &wire::SourceIrpIoctlRequest<'_>, system_len: u32)
+    -> Result<Option<crate::win32k_subsystem::ProviderPoolPacketLease>, CaptureFault>
+{
+    if system_len == 0 { return Ok(None); }
+    let (lease, data) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+        request.system_buffer_va, system_len as usize, request.system_buffer_generation,
+    ).map_err(CaptureFault::from)?;
+    if &data[..request.input.len()] != request.input {
+        return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER));
+    }
+    Ok(Some(lease))
+}
+
+unsafe fn capture_mdl(request: &wire::SourceIrpIoctlRequest<'_>)
+    -> Result<Option<crate::win32k_subsystem::ProviderPoolPacketLease>, CaptureFault>
+{
+    if request.mdl_va == 0 { return Ok(None); }
+    let (lease, data) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+        request.mdl_va, nt_mdl::MDL_SIZE, request.mdl_generation,
+    ).map_err(CaptureFault::from)?;
         let i16_at = |offset: usize| i16::from_le_bytes(data[offset..offset + 2].try_into().unwrap());
         let u32_at = |offset: usize| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
         let u64_at = |offset: usize| u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-        if lease.native_identity().allocation_generation != request.mdl_generation
-            || i16_at(nt_mdl::MDL_OFF_SIZE as usize) != nt_mdl::MDL_SIZE as i16
+        if i16_at(nt_mdl::MDL_OFF_SIZE as usize) != nt_mdl::MDL_SIZE as i16
             || i16_at(nt_mdl::MDL_OFF_FLAGS as usize)
                 != (nt_mdl::MDL_MAPPED_TO_SYSTEM_VA | nt_mdl::MDL_PAGES_LOCKED)
             || u64_at(nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA as usize) != request.output_va
             || u64_at(nt_mdl::MDL_OFF_START_VA as usize) != request.output_va & !0xfff
             || u32_at(nt_mdl::MDL_OFF_BYTE_COUNT as usize) != request.output_capacity
             || u32_at(nt_mdl::MDL_OFF_BYTE_OFFSET as usize) != (request.output_va & 0xfff) as u32
-        { return Err(STATUS_INVALID_PARAMETER); }
-        Some(lease)
-    };
-    Ok(RootSource {
-        internal: stack.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL,
-        irp, system_buffer, mdl,
-    })
+        { return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER)); }
+    Ok(Some(lease))
 }
 
 pub(super) enum Target {
@@ -342,6 +372,38 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static TERMINAL_OWNER_TRACES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+enum CapturePhase { Request, IrpHeader, IrpFull, SystemBuffer, Mdl, Admit, ReadyReply, ReplyEntered }
+enum CaptureStep { Progress, Wait, Transferred, Finished }
+
+struct CaptureWork {
+    route: Route,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    source: runtime::PhysicalSource,
+    channel: crate::spawn_hosts::PumpChannel,
+    packet_address: u64,
+    packet_length: usize,
+    packet_generation: u64,
+    provider_stack_pointer: u64,
+    packet: Option<(crate::win32k_subsystem::ProviderPoolPacketLease, Vec<u8>)>,
+    header: Option<(crate::win32k_subsystem::ProviderPoolPacketLease, usize, u8)>,
+    irp: Option<crate::win32k_subsystem::ProviderPoolPacketLease>,
+    internal: bool,
+    system_len: u32,
+    system_buffer: Option<crate::win32k_subsystem::ProviderPoolPacketLease>,
+    mdl: Option<crate::win32k_subsystem::ProviderPoolPacketLease>,
+    phase: CapturePhase,
+    status: i32,
+    uncertain: bool,
+}
+
+static mut CAPTURES: Vec<CaptureWork> = Vec::new();
+static CAPTURE_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CAPTURE_RETRY: AtomicU64 = AtomicU64::new(0);
+const CAPTURE_RETRY_100NS: u64 = 1_000_000;
 
 struct MonitorArrayRow {
     token: u64,
@@ -457,7 +519,9 @@ pub(crate) unsafe fn submit(
     packet_address: u64,
     packet_length: u64,
     provider_stack_pointer: u64,
-    handler: *mut ExecNtHandler,
+    packet_generation: u64,
+    source: runtime::PhysicalSource,
+    _handler: *mut ExecNtHandler,
 ) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
     let route = match runtime::channel_route(channel) {
@@ -468,23 +532,59 @@ pub(crate) unsafe fn submit(
         Ok(dispatch) => dispatch,
         _ => return Some(STATUS_INVALID_HANDLE),
     };
-    if crate::win32k_glue::win32k_stack_alias_for_route(route, provider_stack_pointer, 1)
-        .is_none()
-    {
+    if crate::win32k_glue::win32k_stack_alias_for_route(route, provider_stack_pointer, 1).is_none() {
         return Some(STATUS_ACCESS_DENIED);
     }
     let reply = match runtime::current_reply(route) {
-        Ok(reply) => reply,
+        Ok(reply) if reply == reply_cap => reply,
         _ => return Some(STATUS_INVALID_HANDLE),
     };
     let Ok(length) = usize::try_from(packet_length) else {
         return Some(STATUS_INVALID_BUFFER_SIZE as i32);
     };
-    let (packet_lease, packet) =
-        match crate::win32k_subsystem::capture_provider_pool_packet(packet_address, length) {
-            Ok(captured) => captured,
-            Err(status) => return Some(status as i32),
-        };
+    if packet_address == 0 || packet_generation == 0
+        || !(wire::HEADER_BYTES..=wire::MAX_PACKET_BYTES).contains(&length)
+    { return Some(STATUS_INVALID_BUFFER_SIZE as i32); }
+    let token = match next_source_reply_token() {
+        Some(token) => token,
+        None => return Some(STATUS_INSUFFICIENT_RESOURCES),
+    };
+    let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
+    if rows.try_reserve(1).is_err() { return Some(STATUS_INSUFFICIENT_RESOURCES); }
+    rows.push(CaptureWork {
+        route, dispatch, reply, token, source, channel: *channel,
+        packet_address, packet_length: length, packet_generation,
+        provider_stack_pointer, packet: None, header: None, irp: None,
+        internal: false, system_len: 0, system_buffer: None, mdl: None,
+        phase: CapturePhase::Request, status: 0, uncertain: false,
+    });
+    if runtime::park_retained_service(route, token).is_err() {
+        rows.pop().expect("unparked source IOCTL capture owner");
+        return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    CAPTURE_RETRY.store(crate::monotonic_time_100ns(), Ordering::Release);
+    None
+}
+
+unsafe fn finish_capture(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    route: Route,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    provider_stack_pointer: u64,
+    handler: *mut ExecNtHandler,
+    packet_lease: crate::win32k_subsystem::ProviderPoolPacketLease,
+    packet: Vec<u8>,
+    source: RootSource,
+) -> Option<i32> {
+    let _durable = crate::allocator::enter_durable();
+    if crate::win32k_glue::win32k_stack_alias_for_route(route, provider_stack_pointer, 1)
+        .is_none()
+    {
+        return Some(STATUS_ACCESS_DENIED);
+    }
     let request = match wire::decode_request(&packet) {
         Ok(request) => request,
         Err(error) => return Some(wire_status(error)),
@@ -516,14 +616,6 @@ pub(crate) unsafe fn submit(
     let mut event = match capture_event(handler, request.event) {
         Ok(event) => event,
         Err(status) => {
-            target.release(io_manager_mut()).expect("unentered source IOCTL target");
-            return Some(status);
-        }
-    };
-    let source = match capture_source(&request) {
-        Ok(source) => source,
-        Err(status) => {
-            if let Some(event) = event.take() { release_event(handler, event); }
             target.release(io_manager_mut()).expect("unentered source IOCTL target");
             return Some(status);
         }
@@ -561,14 +653,6 @@ pub(crate) unsafe fn submit(
     if !request.output_initial.is_empty() {
         output.copy_from_slice(request.output_initial);
     }
-    let token = match next_source_reply_token() {
-        Some(token) => token,
-        _ => {
-            if let Some(event) = event.take() { release_event(handler, event); }
-            target.release(io_manager_mut()).expect("unentered source IOCTL target");
-            return Some(STATUS_INSUFFICIENT_RESOURCES);
-        }
-    };
     let source_address = request.source_irp_va;
     let source_ticket = request.source_ticket_serial;
     let source_generation = request.native_allocation_generation;
@@ -602,26 +686,171 @@ pub(crate) unsafe fn submit(
         cancel_requested: false, cancellation_terminal: false,
         resources_claimed: false, resources_committed: false, indeterminate: false,
     };
-    let index = if let Some(index) = slot {
+    if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        index
     } else {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
         rows.push(Some(work));
-        rows.len() - 1
-    };
-    if runtime::park_retained_service(route, token).is_err() {
-        super::hosted_kernel_win32k_source_admission::retire(
-            route, source_address, source_ticket, source_generation,
-        );
-        let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index]
-            .take()
-            .expect("unparked source IOCTL");
-        if let Some(event) = work.event.take() { release_event(handler, event); }
-        work.target.release(io_manager_mut()).expect("unparked source IOCTL target");
-        return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     None
+}
+
+impl CaptureWork {
+    unsafe fn eligible_with_handler(&self, handler_available: bool) -> bool {
+        !self.uncertain && (!matches!(self.phase, CapturePhase::Admit)
+            || handler_available
+            || runtime::retained_service_cancelled(
+                self.route, self.dispatch, self.reply, self.token,
+            ))
+    }
+
+    unsafe fn source_current(&self) -> bool {
+        let provider_current = match self.source.domain {
+            runtime::PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(self.route).ok() == Some(self.source)
+            && runtime::dispatch(self.route).ok() == Some(self.dispatch)
+            && runtime::parked_service_wait_identity(self.route, self.dispatch)
+                .ok().flatten() == Some((self.reply, self.token))
+    }
+
+    fn fail(&mut self, status: i32) -> CaptureStep {
+        self.status = status;
+        self.phase = CapturePhase::ReadyReply;
+        CaptureStep::Progress
+    }
+
+    fn capture_fault(&mut self, fault: CaptureFault) -> CaptureStep {
+        match fault {
+            CaptureFault::BusyNoEffect => CaptureStep::Wait,
+            CaptureFault::Definite(status) => self.fail(status),
+            CaptureFault::Indeterminate => { self.uncertain = true; CaptureStep::Wait }
+        }
+    }
+
+    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> CaptureStep {
+        if self.uncertain { return CaptureStep::Wait; }
+        if matches!(self.phase, CapturePhase::ReplyEntered) {
+            let acknowledged = match runtime::reconcile_retained_service_reply(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+                Ok(acknowledged) => acknowledged,
+                Err(_) => { self.uncertain = true; return CaptureStep::Wait; }
+            };
+            if !acknowledged { return CaptureStep::Wait; }
+            if runtime::retire_stopped_acknowledged_retained_service(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return CaptureStep::Wait; }
+            return CaptureStep::Finished;
+        }
+        if runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token) {
+            if !runtime::retained_service_owner_stopped(
+                self.route, self.dispatch, self.reply, self.token,
+            ) { return CaptureStep::Wait; }
+            if runtime::acknowledge_retained_service_cancellation(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return CaptureStep::Wait; }
+            return CaptureStep::Finished;
+        }
+        if !self.source_current() { self.uncertain = true; return CaptureStep::Wait; }
+        match self.phase {
+            CapturePhase::Request => match crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                self.packet_address, self.packet_length, self.packet_generation,
+            ) {
+                Ok((lease, packet)) => {
+                    if let Err(error) = wire::decode_request(&packet) {
+                        return self.fail(wire_status(error));
+                    }
+                    self.packet = Some((lease, packet));
+                    self.phase = CapturePhase::IrpHeader;
+                    CaptureStep::Progress
+                }
+                Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => CaptureStep::Wait,
+                Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+                    self.fail(STATUS_INVALID_PARAMETER),
+                Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) =>
+                    self.fail(STATUS_INSUFFICIENT_RESOURCES),
+                Err(crate::win32k_subsystem::RootPoolError::Indeterminate) => {
+                    self.uncertain = true; CaptureStep::Wait
+                }
+            },
+            CapturePhase::IrpHeader => {
+                let request = wire::decode_request(&self.packet.as_ref().expect("captured IOCTL packet").1)
+                    .expect("validated source IOCTL request");
+                match capture_source_header(&request) {
+                    Ok(header) => { self.header = Some(header); self.phase = CapturePhase::IrpFull; CaptureStep::Progress }
+                    Err(error) => self.capture_fault(error),
+                }
+            }
+            CapturePhase::IrpFull => {
+                let request = wire::decode_request(&self.packet.as_ref().expect("captured IOCTL packet").1)
+                    .expect("validated source IOCTL request");
+                let (header, packet_size, stack_count) = self.header.expect("captured IOCTL header");
+                match capture_source_full(&request, header, packet_size, stack_count) {
+                    Ok((irp, internal, system_len)) => {
+                        self.irp = Some(irp);
+                        self.internal = internal;
+                        self.system_len = system_len;
+                        self.phase = CapturePhase::SystemBuffer;
+                        CaptureStep::Progress
+                    }
+                    Err(error) => self.capture_fault(error),
+                }
+            }
+            CapturePhase::SystemBuffer => {
+                let request = wire::decode_request(&self.packet.as_ref().expect("captured IOCTL packet").1)
+                    .expect("validated source IOCTL request");
+                match capture_system_buffer(&request, self.system_len) {
+                    Ok(system_buffer) => {
+                        self.system_buffer = system_buffer;
+                        self.phase = CapturePhase::Mdl;
+                        CaptureStep::Progress
+                    }
+                    Err(error) => self.capture_fault(error),
+                }
+            }
+            CapturePhase::Mdl => {
+                let request = wire::decode_request(&self.packet.as_ref().expect("captured IOCTL packet").1)
+                    .expect("validated source IOCTL request");
+                match capture_mdl(&request) {
+                    Ok(mdl) => { self.mdl = mdl; self.phase = CapturePhase::Admit; CaptureStep::Progress }
+                    Err(error) => self.capture_fault(error),
+                }
+            }
+            CapturePhase::Admit => {
+                if handler.is_null() { return CaptureStep::Wait; }
+                let (packet_lease, packet) = self.packet.take().expect("captured IOCTL packet");
+                let source = RootSource {
+                    internal: self.internal, irp: self.irp.expect("captured IOCTL IRP"),
+                    system_buffer: self.system_buffer, mdl: self.mdl,
+                };
+                match finish_capture(
+                    &self.channel, self.reply, self.route, self.dispatch, self.reply, self.token,
+                    self.provider_stack_pointer, handler, packet_lease, packet, source,
+                ) {
+                    None => CaptureStep::Transferred,
+                    Some(status) => self.fail(status),
+                }
+            }
+            CapturePhase::ReadyReply => {
+                self.phase = CapturePhase::ReplyEntered;
+                if runtime::wake_service(
+                    self.route, self.dispatch, self.reply, self.token, self.status,
+                ).is_err() && matches!(runtime::retained_service_reply_not_entered(
+                    self.route, self.dispatch, self.reply, self.token,
+                ), Ok(true)) {
+                    self.phase = CapturePhase::ReadyReply;
+                    return CaptureStep::Wait;
+                }
+                CaptureStep::Progress
+            }
+            CapturePhase::ReplyEntered => unreachable!(),
+        }
+    }
 }
 
 pub(super) unsafe fn target_dispatch_ready(device_id: nt_io_manager::DeviceId) -> bool {
@@ -1649,17 +1878,74 @@ unsafe fn retire_released_monitor_arrays() -> bool {
     false
 }
 
+fn capture_next_deadline_for(handler_available: bool) -> Option<u64> {
+    (CAPTURE_ACTIVE.load(Ordering::Acquire) || unsafe {
+        (&*core::ptr::addr_of!(CAPTURES)).iter()
+            .any(|work| work.eligible_with_handler(handler_available))
+    }).then(|| CAPTURE_RETRY.load(Ordering::Acquire))
+}
+
+pub(super) fn capture_next_deadline() -> Option<u64> {
+    capture_next_deadline_for(crate::service_sec_image::section_create_handler_available())
+}
+
+pub(super) fn capture_wake_due(now: u64) -> u64 {
+    u64::from(capture_next_deadline().is_some_and(|deadline| deadline <= now))
+}
+
+pub(super) fn capture_outstanding() -> bool {
+    CAPTURE_ACTIVE.load(Ordering::Acquire)
+        || unsafe { !(&*core::ptr::addr_of!(CAPTURES)).is_empty() }
+}
+
+unsafe fn capture_ready(handler_available: bool) -> bool {
+    capture_next_deadline_for(handler_available)
+        .is_some_and(|deadline| deadline <= crate::monotonic_time_100ns())
+}
+
+unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
+    let handler_available = !handler.is_null();
+    if !capture_ready(handler_available) || CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let _durable = crate::allocator::enter_durable();
+    let mut work = {
+        let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
+        let Some(index) = rows.iter().position(|work|
+            work.eligible_with_handler(handler_available)) else {
+            CAPTURE_ACTIVE.store(false, Ordering::Release);
+            return false;
+        };
+        rows.remove(index)
+    };
+    let mut progressed = false;
+    let mut finished = false;
+    for _ in 0..8 {
+        match work.advance(handler) {
+            CaptureStep::Progress => progressed = true,
+            CaptureStep::Wait => break,
+            CaptureStep::Transferred | CaptureStep::Finished => {
+                progressed = true; finished = true; break;
+            }
+        }
+    }
+    if !finished { (&mut *core::ptr::addr_of_mut!(CAPTURES)).push(work); }
+    CAPTURE_RETRY.store(crate::monotonic_time_100ns().saturating_add(CAPTURE_RETRY_100NS), Ordering::Release);
+    CAPTURE_ACTIVE.store(false, Ordering::Release);
+    progressed
+}
+
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
-    retire_released_monitor_arrays() | redrive_one(handler, false)
+    redrive_capture(handler) | retire_released_monitor_arrays() | redrive_one(handler, false)
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
-    (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
+    capture_ready(false) || (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
             && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
     })
 }
 
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    redrive_one(handler, true)
+    redrive_capture(handler) || redrive_one(handler, true)
 }
