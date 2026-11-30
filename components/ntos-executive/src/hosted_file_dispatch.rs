@@ -65,6 +65,8 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let primary = hosted_ingress_sources::primary_route(instance);
     let readiness = runtime::admission_readiness(route).ok();
+    let active_dispatch = runtime::dispatch(route).ok();
+    let retained_file = hosted_backend_pumps::retained_file_route_snapshot(route);
     let lane = route.identity().lane;
     print_str(b"[scsi-ingress-busy] instance/irp/count/route/lane/worker/parked-worker/primary/primary-parked=");
     print_u64(instance as u64);
@@ -86,13 +88,24 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     print_u64(primary.map_or(0, |route| route.badge()));
     print_str(b"/");
     print_u64(u64::from(primary.is_some_and(|route| runtime::primary_dispatch_parked(route))));
-    print_str(b" receive/held/idle/pool/receiver-excludes/current/held-reply/pool-excludes=");
+    print_str(b" receive/held/idle/phase/epoch/pool/receiver-excludes/current/held-reply/pool-excludes=");
     if let Some(readiness) = readiness {
         print_u64(u64::from(readiness.receive_busy));
         print_str(b"/");
         print_u64(u64::from(readiness.held_call));
         print_str(b"/");
         print_u64(u64::from(readiness.lane_idle));
+        print_str(b"/");
+        print_u64(match readiness.lane_phase {
+            Some(nt_component_suspension::LanePhase::Running) => 1,
+            Some(nt_component_suspension::LanePhase::Suspended) => 2,
+            Some(nt_component_suspension::LanePhase::NestedExecution(_)) => 3,
+            Some(nt_component_suspension::LanePhase::Idle) => 4,
+            Some(_) => 5,
+            None => 0,
+        });
+        print_str(b"/");
+        print_u64(active_dispatch.map_or(0, |dispatch| dispatch.epoch()));
         print_str(b"/");
         print_u64(readiness.pool_len as u64);
         print_str(b":");
@@ -122,6 +135,28 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
         }
     } else {
         print_str(b"unknown");
+    }
+    print_str(b" kept-file=count/irp/epoch/major/instance/dispatch-instance/tcb/bank/worker=");
+    if let Some(kept) = retained_file {
+        print_u64(kept.count);
+        print_str(b"/0x");
+        print_hex64(kept.irp_id);
+        print_str(b"/");
+        print_u64(kept.dispatch_epoch);
+        print_str(b"/");
+        print_u64(kept.major);
+        print_str(b"/");
+        print_u64(kept.instance as u64);
+        print_str(b"/");
+        print_u64(kept.dispatch_instance as u64);
+        print_str(b"/");
+        print_u64(kept.executor_tcb);
+        print_str(b"/0x");
+        print_hex64(kept.shared_va);
+        print_str(b"/");
+        print_u64(u64::from(kept.ordinary_worker));
+    } else {
+        print_str(b"none");
     }
     print_str(b"\n");
 }

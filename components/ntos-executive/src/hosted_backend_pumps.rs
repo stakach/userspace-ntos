@@ -67,6 +67,48 @@ fn kept() -> &'static mut KeptBackendPumps<KeptBackend, Returned> {
     unsafe { &mut *core::ptr::addr_of_mut!(KEPT) }
 }
 
+/// Diagnostic only: a kept File/PnP pump that still owns this exact physical ingress route.
+pub(super) struct RetainedFileRouteSnapshot {
+    pub count: u64,
+    pub irp_id: u64,
+    pub dispatch_epoch: u64,
+    pub major: u64,
+    pub instance: usize,
+    pub dispatch_instance: usize,
+    pub executor_tcb: u64,
+    pub shared_va: u64,
+    pub ordinary_worker: bool,
+}
+
+pub(super) fn retained_file_route_snapshot(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Option<RetainedFileRouteSnapshot> {
+    let mut sample = None;
+    let mut count = 0u64;
+    kept().inspect_kept(|_, row| {
+        let Continuation::File(continuation) = &row.continuation else { return; };
+        if continuation.ingress_route != route { return; }
+        count = count.saturating_add(1);
+        if sample.is_none() {
+            sample = Some(RetainedFileRouteSnapshot {
+                count: 0,
+                irp_id: continuation.canonical_irp_id,
+                dispatch_epoch: continuation.epoch(),
+                major: continuation.major,
+                instance: continuation.inst,
+                dispatch_instance: continuation.dispatch_index,
+                executor_tcb: continuation.executor_tcb,
+                shared_va: continuation.shared_va,
+                ordinary_worker: continuation.ordinary_worker,
+            });
+        }
+    });
+    sample.map(|mut sample| {
+        sample.count = count;
+        sample
+    })
+}
+
 /// Read-only census of exact retained STARTs before any root turn can return early.
 pub(super) fn start_child_probe(epoch: u64) -> (u64, u64, u64, u64) {
     let (mut retained, mut ready, mut refused, mut retryable) = (0, 0, 0, 0);
