@@ -3,7 +3,9 @@
 
 use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalSource};
 use crate::*;
-use nt_hosted_runtime::CompletionStep;
+use nt_hosted_runtime::{
+    CompletionStep, SectionMapIdentity, SectionMapPhase, SectionMapPhaseSampler, SectionMapSample,
+};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
@@ -23,6 +25,7 @@ const RETRY_DELAY: u64 = 1_000_000;
 const INVALID: u32 = nt_process::STATUS_INVALID_HANDLE;
 const NO_MEMORY: u32 = nt_process::STATUS_INSUFFICIENT_RESOURCES;
 const CANCELLED: u32 = 0xc000_0120;
+const MAP_SAMPLE_LIMIT: u64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -75,6 +78,8 @@ struct Work {
     retry_at: u64,
     phase: Phase,
     cancel_requested: bool,
+    phase_sample: Option<SectionMapPhaseSampler>,
+    phase_sample_ordinal: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +93,65 @@ static mut READS: PendingSectionPageReads<(), u64> = PendingSectionPageReads::ne
 static EXECUTING: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static READ_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static PHASE_SAMPLE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn begin_map_sample(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, token: u64, address: u64,
+) -> (u64, Option<SectionMapPhaseSampler>) {
+    if address == 0 { return (0, None); }
+    let Some(now) = crate::diagnostic_time_100ns() else { return (0, None) };
+    let ordinal = PHASE_SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if ordinal > MAP_SAMPLE_LIMIT { return (ordinal, None); }
+    let sample = SectionMapPhaseSampler::begin(SectionMapIdentity {
+        token, route: route.badge(), dispatch: dispatch.epoch(), reply, section: address,
+    }, now);
+    (ordinal, sample)
+}
+
+fn print_phase_sample(ordinal: u64, pages: usize, status: u32, sample: SectionMapSample) {
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<1024>::new();
+    let _ = writeln!(record,
+        "[section-map-phase] ordinal={} token={} route={} dispatch={} reply={} section={} pages={} status={:08x} total-100ns={} capture={} page={} read-wait={} query-wait={} prepare={} tables={} query={} frame-publish={} view-publish={} frame-map={} reply-time={} reply-ack={} unattributed={}",
+        ordinal, sample.identity.token, sample.identity.route, sample.identity.dispatch,
+        sample.identity.reply, sample.identity.section, pages, status, sample.total_100ns,
+        sample.capture_100ns, sample.page_visit_100ns, sample.pending_read_wait_100ns,
+        sample.pending_query_wait_100ns,
+        sample.prepare_100ns, sample.tables_100ns, sample.query_100ns,
+        sample.frame_publication_100ns, sample.view_publication_100ns,
+        sample.prepared_frame_map_100ns,
+        sample.reply_100ns, sample.reply_ack_wait_100ns, sample.unattributed_100ns);
+    sel4_rt::print_record(if record.overflowed() {
+        b"[section-map-phase] record-truncated\n"
+    } else { record.bytes() });
+}
+
+impl Work {
+    fn phase_identity(&self) -> SectionMapIdentity {
+        SectionMapIdentity {
+            token: self.token, route: self.route.badge(), dispatch: self.dispatch.epoch(),
+            reply: self.reply, section: self.address,
+        }
+    }
+
+    fn sample_enter(&mut self, phase: SectionMapPhase) {
+        let identity = self.phase_identity();
+        if let (Some(sample), Some(now)) = (self.phase_sample.as_mut(), crate::diagnostic_time_100ns()) {
+            let _ = sample.enter(identity, phase, now);
+        }
+    }
+
+    fn sample_acknowledged_reply(&mut self) {
+        let identity = self.phase_identity();
+        let Some(mut sampler) = self.phase_sample.take() else { return; };
+        let Some(now) = crate::diagnostic_time_100ns() else { return; };
+        if sampler.acknowledge(identity, now) {
+            if let Some(sample) = sampler.sample() {
+                print_phase_sample(self.phase_sample_ordinal, self.page, self.result.0, sample);
+            }
+        }
+    }
+}
 
 /// Observation only. Keep the first windows and sparse later samples so a long
 /// font map can be timed without turning every page into serial output.
@@ -179,6 +243,8 @@ pub(crate) unsafe fn submit(
         retry_at: 0,
         phase: Phase::Prepare,
         cancel_requested: false,
+        phase_sample: None,
+        phase_sample_ordinal: 0,
     };
     let slot = if let Some(index) = index {
         rows[index] = Some(work);
@@ -192,6 +258,11 @@ pub(crate) unsafe fn submit(
         NEXT.store(monotonic_time_100ns(), Ordering::Release);
         return SubmitResult::Ready((NO_MEMORY as i32, 0, 0, 0));
     }
+    let (ordinal, sample) = begin_map_sample(route, dispatch, reply, token, address);
+    let retained = rows[slot].as_mut().expect("parked Section MAP work");
+    retained.phase_sample_ordinal = ordinal;
+    retained.phase_sample = sample;
+    retained.sample_enter(SectionMapPhase::Unattributed);
     NEXT.store(monotonic_time_100ns(), Ordering::Release);
     SubmitResult::Deferred
 }
@@ -231,7 +302,26 @@ unsafe fn valid(handler: &ExecNtHandler, work: &Work) -> bool {
     }
 }
 
+fn map_sample_phase(phase: Phase) -> SectionMapPhase {
+    match phase {
+        Phase::Prepare => SectionMapPhase::Prepare,
+        Phase::Tables => SectionMapPhase::Tables,
+        Phase::Query | Phase::QueryCopying(_, _) | Phase::QueryAck(_) =>
+            SectionMapPhase::Query,
+        Phase::QueryPending(_) => SectionMapPhase::PendingQueryWait,
+        Phase::Frame | Phase::ReadCopying(_, _) | Phase::ReadAck(_) =>
+            SectionMapPhase::PageVisit,
+        Phase::ReadPending(_) => SectionMapPhase::PendingReadWait,
+        Phase::PublishFrame => SectionMapPhase::FramePublication,
+        Phase::ReadyReply => SectionMapPhase::ViewPublication,
+        Phase::ReplyEntered => SectionMapPhase::ReplyAckWait,
+        Phase::Abort | Phase::Release | Phase::ReleaseOnly | Phase::Done | Phase::Indeterminate =>
+            SectionMapPhase::Unattributed,
+    }
+}
+
 unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
+    work.sample_enter(map_sample_phase(work.phase));
     let cancelled =
         runtime::retained_service_cancelled(work.route, work.dispatch, work.reply, work.token)
             || !valid(handler, work);
@@ -468,6 +558,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
             }
             if let Some(frame) = (&*sections).page_frame(prepared.section.index(), work.page as u64)
             {
+                work.sample_enter(SectionMapPhase::PreparedFrameMap);
                 if let Err(status) = crate::provider_mm_section_objects::map_prepared_frame(
                     handler as *mut _,
                     prepared,
@@ -568,6 +659,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     }
                 }
             } else {
+                work.sample_enter(SectionMapPhase::FramePublication);
                 match crate::service_sec_image::service_generic_section_frame(
                     sections,
                     prepared.section.index(),
@@ -578,6 +670,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     false,
                 ) {
                     Ok(frame) => {
+                        work.sample_enter(SectionMapPhase::PreparedFrameMap);
                         if let Err(status) = crate::provider_mm_section_objects::map_prepared_frame(
                             handler as *mut _,
                             prepared,
@@ -755,14 +848,19 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     page_bytes,
                     EXECUTIVE_WIN32K_SCRATCH_BASE,
                 );
-            match frame.and_then(|frame| {
-                crate::provider_mm_section_objects::map_prepared_frame(
-                    handler as *mut _,
-                    prepared,
-                    work.page,
-                    frame,
-                )
-            }) {
+            let mapped = match frame {
+                Ok(frame) => {
+                    work.sample_enter(SectionMapPhase::PreparedFrameMap);
+                    crate::provider_mm_section_objects::map_prepared_frame(
+                        handler as *mut _,
+                        prepared,
+                        work.page,
+                        frame,
+                    )
+                }
+                Err(status) => Err(status),
+            };
+            match mapped {
                 Ok(()) => {
                     work.page += 1;
                     if plan.page_bytes(work.page as u64, work.bytes.as_ref().unwrap()).is_some() {
@@ -841,6 +939,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     }
                 }
             }
+            work.sample_enter(SectionMapPhase::Reply);
             work.phase = Phase::ReplyEntered;
             if runtime::wake_section_map_service(
                 work.route,
@@ -875,6 +974,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                 ),
                 Ok(true)
             ) {
+                work.sample_acknowledged_reply();
                 runtime::retire_stopped_acknowledged_retained_service(
                     work.route,
                     work.dispatch,
@@ -998,6 +1098,13 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
             ) {
                 break;
             }
+        }
+        match work.phase {
+            Phase::ReadPending(_) => work.sample_enter(SectionMapPhase::PendingReadWait),
+            Phase::QueryPending(_) => work.sample_enter(SectionMapPhase::PendingQueryWait),
+            Phase::ReplyEntered => work.sample_enter(SectionMapPhase::ReplyAckWait),
+            Phase::Done => {}
+            _ => work.sample_enter(SectionMapPhase::Unattributed),
         }
         if !matches!(work.phase, Phase::Done) {
             (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);

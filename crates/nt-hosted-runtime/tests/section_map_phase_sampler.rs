@@ -156,3 +156,26 @@ fn redrive_scheduling_gap_is_unattributed_and_never_inflates_service() {
     assert!(result.prepare_100ns + result.tables_100ns + result.reply_100ns
         + result.pending_read_wait_100ns + result.reply_ack_wait_100ns < result.total_100ns);
 }
+
+#[test]
+fn query_wait_and_view_publication_have_exclusive_intervals() {
+    let mut sampler = SectionMapPhaseSampler::begin(OWNER, 0).unwrap();
+    assert!(sampler.enter(OWNER, SectionMapPhase::Unattributed, 1));
+    assert!(sampler.enter(OWNER, SectionMapPhase::Prepare, 10));
+    assert!(sampler.enter(OWNER, SectionMapPhase::Query, 20));
+    assert!(sampler.enter(OWNER, SectionMapPhase::PendingQueryWait, 30));
+    assert!(sampler.enter(OWNER, SectionMapPhase::Query, 50));
+    assert!(sampler.enter(OWNER, SectionMapPhase::ViewPublication, 60));
+    assert!(sampler.enter(OWNER, SectionMapPhase::Reply, 70));
+    assert!(sampler.enter(OWNER, SectionMapPhase::ReplyAckWait, 80));
+    assert!(sampler.acknowledge(OWNER, 90));
+    let result = sample(&sampler);
+    assert_eq!(result.capture_100ns, 1);
+    assert_eq!(result.unattributed_100ns, 9);
+    assert_eq!(result.query_100ns, 20);
+    assert_eq!(result.pending_query_wait_100ns, 20);
+    assert_eq!(result.view_publication_100ns, 10);
+    assert_eq!(result.reply_100ns, 10);
+    assert_eq!(result.reply_ack_wait_100ns, 10);
+    assert_eq!(result.total_100ns, 90);
+}
