@@ -297,6 +297,10 @@ pub(crate) unsafe fn complete_terminal(packet: u64, bytes: u64) -> i32 {
         output_initial: &source.output_initial,
         output_capacity: source.output_capacity,
         event: source.event,
+        system_buffer_va: source.system_buffer_identity().map_or(0, |identity| identity.0),
+        system_buffer_generation: source.system_buffer_identity().map_or(0, |identity| identity.1),
+        mdl_va: source.mdl_identity().map_or(0, |identity| identity.0),
+        mdl_generation: source.mdl_identity().map_or(0, |identity| identity.1),
     };
     let matched = wire::terminal_matches_request(request, handoff)
         && match origin.phase {
@@ -378,6 +382,10 @@ pub(super) extern "win64" fn iof_call_driver(device: u64, irp: u64) -> i32 {
             output_initial: &source.output_initial,
             output_capacity: source.output_capacity,
             event: source.event,
+            system_buffer_va: source.system_buffer_identity().map_or(0, |identity| identity.0),
+            system_buffer_generation: source.system_buffer_identity().map_or(0, |identity| identity.1),
+            mdl_va: source.mdl_identity().map_or(0, |identity| identity.0),
+            mdl_generation: source.mdl_identity().map_or(0, |identity| identity.1),
         };
         let total = match wire::packet_len(request) {
             Ok(total) if total <= wire::MAX_PACKET_BYTES => total,
@@ -420,6 +428,7 @@ pub(super) extern "win64" fn iof_call_driver(device: u64, irp: u64) -> i32 {
         let pending_source_va = request.source_irp_va;
         let pending_source_ticket = request.source_ticket_serial;
         let pending_source_generation = request.native_allocation_generation;
+        let packet_generation = packet_pin.native_identity().allocation_generation;
         if let Err(mut origin) = insert_origin(Origin {
             nonce, source: Some(source), phase: OriginPhase::Calling, prepared: None, prepared_packet: Vec::new(), request_packet: Some((packet, packet_pin)),
         }) {
@@ -433,7 +442,7 @@ pub(super) extern "win64" fn iof_call_driver(device: u64, irp: u64) -> i32 {
             packet,
             total as u64,
             stack_pointer,
-            0,
+            packet_generation,
         );
         let (request_address, mut packet_pin) = take_request_packet(nonce).unwrap_or_else(|| {
             crate::provider_bugcheck::report(0xc4, [W32_SOURCE_FSD_LABEL, nonce, packet, 91])

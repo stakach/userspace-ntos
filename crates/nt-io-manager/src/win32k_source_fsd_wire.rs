@@ -3,7 +3,7 @@
 use crate::win32k_source_irp_ioctl_wire::EventIdentity;
 use nt_io_abi::major;
 
-pub const HEADER_BYTES: usize = 128;
+pub const HEADER_BYTES: usize = 160;
 pub const TERMINAL_HEADER_BYTES: usize = 80;
 pub const MAX_BUFFER_BYTES: u32 = 64 * 1024;
 pub const MAX_PACKET_BYTES: usize = HEADER_BYTES + MAX_BUFFER_BYTES as usize;
@@ -12,7 +12,7 @@ pub const BUFFERED: u32 = 0;
 pub const DIRECT: u32 = 1;
 pub const NEITHER: u32 = 2;
 const KIND: u32 = 3;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const TOKEN_OFF: usize = 96;
 const INFORMATION_OFF: usize = 104;
 const STATUS_OFF: usize = 112;
@@ -36,6 +36,10 @@ pub struct SourceFsdRequest<'a> {
     pub output_initial: &'a [u8],
     pub output_capacity: u32,
     pub event: Option<EventIdentity>,
+    pub system_buffer_va: u64,
+    pub system_buffer_generation: u64,
+    pub mdl_va: u64,
+    pub mdl_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,6 +236,21 @@ fn payload_len(request: SourceFsdRequest<'_>) -> Result<usize, WireError> {
     }
     let read = request.major == major::IRP_MJ_READ;
     let write = request.major == major::IRP_MJ_WRITE;
+    let transfer_len = if read { request.output_capacity as usize } else { request.input.len() };
+    let auxiliary_valid = if transfer_len == 0 {
+        request.system_buffer_va == 0 && request.system_buffer_generation == 0
+            && request.mdl_va == 0 && request.mdl_generation == 0
+    } else {
+        match request.transfer_mode {
+            BUFFERED => request.system_buffer_va != 0 && request.system_buffer_generation != 0
+                && request.mdl_va == 0 && request.mdl_generation == 0,
+            DIRECT => request.mdl_va != 0 && request.mdl_generation != 0
+                && request.system_buffer_va == 0 && request.system_buffer_generation == 0,
+            NEITHER => request.system_buffer_va == 0 && request.system_buffer_generation == 0
+                && request.mdl_va == 0 && request.mdl_generation == 0,
+            _ => false,
+        }
+    };
     if request.nonce == 0
         || request.source_irp_va == 0
         || request.source_ticket_serial == 0
@@ -239,6 +258,7 @@ fn payload_len(request: SourceFsdRequest<'_>) -> Result<usize, WireError> {
         || request.device_object_va == 0
         || !matches!(request.transfer_mode, BUFFERED | DIRECT | NEITHER)
         || (!read && !write)
+        || !auxiliary_valid
         || (read
             && (!request.input.is_empty()
                 || request.output_initial.len()
@@ -305,6 +325,10 @@ pub fn encode_request(request: SourceFsdRequest<'_>, packet: &mut [u8]) -> Resul
         put_u64(packet, 80, event.object_slot_plus_one);
         put_u64(packet, 88, event.object_generation);
     }
+    put_u64(packet, 128, request.system_buffer_va);
+    put_u64(packet, 136, request.system_buffer_generation);
+    put_u64(packet, 144, request.mdl_va);
+    put_u64(packet, 152, request.mdl_generation);
     packet[HEADER_BYTES..HEADER_BYTES + request.input.len()].copy_from_slice(request.input);
     let start = HEADER_BYTES + request.input.len();
     packet[start..start + request.output_initial.len()].copy_from_slice(request.output_initial);
@@ -357,6 +381,10 @@ fn header(packet: &[u8]) -> Result<SourceFsdRequest<'_>, WireError> {
         output_initial: &packet[HEADER_BYTES + input_len..HEADER_BYTES + request_bytes],
         output_capacity: capacity,
         event,
+        system_buffer_va: u64_at(packet, 128),
+        system_buffer_generation: u64_at(packet, 136),
+        mdl_va: u64_at(packet, 144),
+        mdl_generation: u64_at(packet, 152),
     };
     payload_len(request)?;
     Ok(request)
@@ -461,6 +489,11 @@ mod tests {
         initial: &'a [u8],
         capacity: u32,
     ) -> SourceFsdRequest<'a> {
+        let has_transfer = if major == nt_io_abi::major::IRP_MJ_READ {
+            capacity != 0
+        } else {
+            !input.is_empty()
+        };
         SourceFsdRequest {
             nonce: 1,
             source_irp_va: 0x1000,
@@ -474,6 +507,10 @@ mod tests {
             output_initial: initial,
             output_capacity: capacity,
             event: None,
+            system_buffer_va: if has_transfer && mode == BUFFERED { 0x3000 } else { 0 },
+            system_buffer_generation: if has_transfer && mode == BUFFERED { 4 } else { 0 },
+            mdl_va: if has_transfer && mode == DIRECT { 0x4000 } else { 0 },
+            mdl_generation: if has_transfer && mode == DIRECT { 5 } else { 0 },
         }
     }
 

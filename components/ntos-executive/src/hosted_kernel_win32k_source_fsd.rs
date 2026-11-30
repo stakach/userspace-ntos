@@ -31,149 +31,182 @@ struct SourcePhysical {
 }
 
 impl SourcePhysical {
-    unsafe fn validate(&self) -> bool {
-        crate::win32k_subsystem::provider_pool_packet_lease_live(self.lease)
-            && self.system_lease.is_none_or(|lease| {
-                crate::win32k_subsystem::provider_pool_packet_lease_live(lease)
-            })
-            && self.mdl_lease.is_none_or(|lease| {
-                crate::win32k_subsystem::provider_pool_packet_lease_live(lease)
-            })
+    unsafe fn validate(&self) -> Result<bool, crate::win32k_subsystem::RootPoolError> {
+        if !crate::win32k_subsystem::try_provider_pool_packet_lease_live(self.lease)? {
+            return Ok(false);
+        }
+        for lease in [self.system_lease, self.mdl_lease].into_iter().flatten() {
+            if !crate::win32k_subsystem::try_provider_pool_packet_lease_live(lease)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
-unsafe fn capture_source(request: wire::SourceFsdRequest<'_>) -> Result<SourcePhysical, i32> {
-    let (header_lease, header) = crate::win32k_subsystem::capture_provider_pool_packet(
-        request.source_irp_va, WDM_X64_IRP_SIZE,
-    ).map_err(|status| status as i32)?;
-    let packet_size = u16::from_le_bytes([header[2], header[3]]) as usize;
-    let stack_count = header[0x42];
-    let expected_size = WDM_X64_IRP_SIZE
-        .checked_add(stack_count as usize * WDM_X64_IO_STACK_LOCATION_SIZE)
-        .ok_or(STATUS_INVALID_PARAMETER)?;
-    if stack_count == 0 || stack_count == u8::MAX || packet_size != expected_size
-        || header_lease.native_identity().allocation_generation
-            != request.native_allocation_generation
-    {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let (lease, packet) = crate::win32k_subsystem::capture_provider_pool_packet(
-        request.source_irp_va, packet_size,
-    ).map_err(|status| status as i32)?;
-    if lease.native_identity() != header_lease.native_identity() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let cursor = validate_kernel_irp_dispatch_cursor(
-        request.source_irp_va, packet_size as u64, stack_count,
-        KernelIrpDispatchHeader {
-            irp_type: u16::from_le_bytes([packet[0], packet[1]]),
-            packet_size: packet_size as u16,
-            stack_count,
-            current_location: packet[0x43],
-            current_stack_location: u64::from_le_bytes(packet[0xb8..0xc0].try_into().unwrap()),
-        },
-    ).map_err(|_| STATUS_INVALID_PARAMETER)?;
-    let stack = nt_io_manager::decode_wdm_kernel_built_io_stack(
-        &packet[cursor.next_stack_offset
-            ..cursor.next_stack_offset + WDM_X64_IO_STACK_LOCATION_SIZE],
-    ).map_err(|_| STATUS_INVALID_PARAMETER)?;
-    let (length, key, byte_offset) = match stack.parameters {
-        WdmIoStackParameters::Read { length, key, byte_offset }
-            if stack.major == major::IRP_MJ_READ => (length, key, byte_offset),
-        WdmIoStackParameters::Write { length, key, byte_offset }
-            if stack.major == major::IRP_MJ_WRITE => (length, key, byte_offset),
-        _ => return Err(STATUS_INVALID_PARAMETER),
-    };
-    let read = stack.major == major::IRP_MJ_READ;
-    if stack.major != request.major
-        || stack.device_object != request.device_object_va
-        || stack.file_object != 0 || key != 0 || byte_offset != request.byte_offset
-        || length != if read { request.output_capacity } else { request.input.len() as u32 }
-    {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let system_buffer = u64::from_le_bytes(packet[0x18..0x20].try_into().unwrap());
-    let mdl_address = u64::from_le_bytes(packet[0x08..0x10].try_into().unwrap());
-    let flags = u32::from_le_bytes(packet[0x10..0x14].try_into().unwrap());
-    let user_buffer = u64::from_le_bytes(packet[0x70..0x78].try_into().unwrap());
-    let iosb_va = u64::from_le_bytes(packet[0x48..0x50].try_into().unwrap());
-    let event_va = u64::from_le_bytes(packet[0x50..0x58].try_into().unwrap());
-    if iosb_va == 0 || (event_va == 0) != request.event.is_none() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let transfer_len = length as u64;
-    let mut system_lease = None;
-    let mut mdl_lease = None;
-    let output_va = match request.transfer_mode {
-        wire::BUFFERED => {
-            let expected_flags = nt_io_manager::kernel_irp_builder::IRP_BUFFERED_IO
-                | nt_io_manager::kernel_irp_builder::IRP_DEALLOCATE_BUFFER
-                | if read { nt_io_manager::kernel_irp_builder::IRP_INPUT_OPERATION } else { 0 };
-            if flags != expected_flags || mdl_address != 0
-                || (transfer_len == 0) != (system_buffer == 0)
-            { return Err(STATUS_INVALID_PARAMETER); }
-            if transfer_len != 0 {
-                let (lease, bytes) = crate::win32k_subsystem::capture_provider_pool_packet(
-                    system_buffer, length as usize,
-                ).map_err(|status| status as i32)?;
-                if !read && bytes.as_slice() != request.input {
-                    return Err(STATUS_INVALID_PARAMETER);
-                }
-                system_lease = Some(lease);
-            }
-            if read { user_buffer } else { 0 }
+enum CaptureFault { BusyNoEffect, Definite(i32), Indeterminate }
+
+impl From<crate::win32k_subsystem::RootPoolError> for CaptureFault {
+    fn from(error: crate::win32k_subsystem::RootPoolError) -> Self {
+        match error {
+            crate::win32k_subsystem::RootPoolError::BusyNoEffect => Self::BusyNoEffect,
+            crate::win32k_subsystem::RootPoolError::InvalidIdentity => Self::Definite(STATUS_INVALID_PARAMETER),
+            crate::win32k_subsystem::RootPoolError::InsufficientResources => Self::Definite(STATUS_INSUFFICIENT_RESOURCES),
+            crate::win32k_subsystem::RootPoolError::Indeterminate => Self::Indeterminate,
         }
-        wire::DIRECT => {
-            if flags != 0 || system_buffer != 0 || user_buffer != 0
-                || (transfer_len == 0) != (mdl_address == 0)
-            { return Err(STATUS_INVALID_PARAMETER); }
-            if transfer_len == 0 { 0 } else {
-                let (lease, mdl) = crate::win32k_subsystem::capture_provider_pool_packet(
-                    mdl_address, nt_mdl::MDL_SIZE,
-                ).map_err(|status| status as i32)?;
-                let mapped = u64::from_le_bytes(mdl[nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA as usize
-                    ..nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA as usize + 8].try_into().unwrap());
-                if mapped == 0
-                    || i16::from_le_bytes(mdl[nt_mdl::MDL_OFF_SIZE as usize
-                        ..nt_mdl::MDL_OFF_SIZE as usize + 2].try_into().unwrap())
-                        != nt_mdl::MDL_SIZE as i16
-                    || i16::from_le_bytes(mdl[nt_mdl::MDL_OFF_FLAGS as usize
-                        ..nt_mdl::MDL_OFF_FLAGS as usize + 2].try_into().unwrap())
-                        != (nt_mdl::MDL_MAPPED_TO_SYSTEM_VA | nt_mdl::MDL_PAGES_LOCKED)
-                    || u64::from_le_bytes(mdl[nt_mdl::MDL_OFF_START_VA as usize
-                        ..nt_mdl::MDL_OFF_START_VA as usize + 8].try_into().unwrap())
-                        != mapped & !0xfff
-                    || u32::from_le_bytes(mdl[nt_mdl::MDL_OFF_BYTE_COUNT as usize
-                        ..nt_mdl::MDL_OFF_BYTE_COUNT as usize + 4].try_into().unwrap()) != length
-                    || u32::from_le_bytes(mdl[nt_mdl::MDL_OFF_BYTE_OFFSET as usize
-                        ..nt_mdl::MDL_OFF_BYTE_OFFSET as usize + 4].try_into().unwrap())
-                        != (mapped & 0xfff) as u32
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FsdAux {
+    system_va: u64,
+    mdl_va: u64,
+    transfer_len: usize,
+    output_va: u64,
+    iosb_va: u64,
+}
+
+enum SourceCapture {
+    Header(crate::win32k_subsystem::ProviderPoolPacketLease, usize, u8),
+    Full(crate::win32k_subsystem::ProviderPoolPacketLease, FsdAux),
+    System(crate::win32k_subsystem::ProviderPoolPacketLease),
+    Mdl(crate::win32k_subsystem::ProviderPoolPacketLease, u64),
+}
+
+enum SourceStage {
+    Header,
+    Full(crate::win32k_subsystem::ProviderPoolPacketLease, usize, u8),
+    System(FsdAux),
+    Mdl(FsdAux),
+}
+
+/// Each stage takes the physical pool lock at most once. Successful earlier captures
+/// remain owned by CaptureWork when a later allocation is BusyNoEffect.
+unsafe fn capture_source(
+    request: wire::SourceFsdRequest<'_>, stage: SourceStage,
+) -> Result<SourceCapture, CaptureFault> {
+    match stage {
+        SourceStage::Header => {
+            let (header_lease, header) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                request.source_irp_va, WDM_X64_IRP_SIZE, request.native_allocation_generation,
+            ).map_err(CaptureFault::from)?;
+            let packet_size = u16::from_le_bytes([header[2], header[3]]) as usize;
+            let stack_count = header[0x42];
+            let expected_size = WDM_X64_IRP_SIZE
+                .checked_add(stack_count as usize * WDM_X64_IO_STACK_LOCATION_SIZE)
+                .ok_or(CaptureFault::Definite(STATUS_INVALID_PARAMETER))?;
+            if stack_count == 0 || stack_count == u8::MAX || packet_size != expected_size {
+                return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER));
+            }
+            Ok(SourceCapture::Header(header_lease, packet_size, stack_count))
+        }
+        SourceStage::Full(header_lease, packet_size, stack_count) => {
+            let (lease, packet) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                request.source_irp_va, packet_size, request.native_allocation_generation,
+            ).map_err(CaptureFault::from)?;
+            if lease.native_identity() != header_lease.native_identity()
+                || lease.capacity() < packet_size as u64 {
+                return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER));
+            }
+            let validated = (|| -> Result<FsdAux, i32> {
+                let cursor = validate_kernel_irp_dispatch_cursor(
+                    request.source_irp_va, packet_size as u64, stack_count,
+                    KernelIrpDispatchHeader {
+                        irp_type: u16::from_le_bytes([packet[0], packet[1]]),
+                        packet_size: packet_size as u16,
+                        stack_count,
+                        current_location: packet[0x43],
+                        current_stack_location: u64::from_le_bytes(packet[0xb8..0xc0].try_into().unwrap()),
+                    },
+                ).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let stack = nt_io_manager::decode_wdm_kernel_built_io_stack(
+                    &packet[cursor.next_stack_offset
+                        ..cursor.next_stack_offset + WDM_X64_IO_STACK_LOCATION_SIZE],
+                ).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let (length, key, byte_offset) = match stack.parameters {
+                    WdmIoStackParameters::Read { length, key, byte_offset }
+                        if stack.major == major::IRP_MJ_READ => (length, key, byte_offset),
+                    WdmIoStackParameters::Write { length, key, byte_offset }
+                        if stack.major == major::IRP_MJ_WRITE => (length, key, byte_offset),
+                    _ => return Err(STATUS_INVALID_PARAMETER),
+                };
+                let read = stack.major == major::IRP_MJ_READ;
+                if stack.major != request.major || stack.device_object != request.device_object_va
+                    || stack.file_object != 0 || key != 0 || byte_offset != request.byte_offset
+                    || length != if read { request.output_capacity } else { request.input.len() as u32 }
                 { return Err(STATUS_INVALID_PARAMETER); }
-                mdl_lease = Some(lease);
-                if read { mapped } else { 0 }
+                let system_va = u64::from_le_bytes(packet[0x18..0x20].try_into().unwrap());
+                let mdl_va = u64::from_le_bytes(packet[0x08..0x10].try_into().unwrap());
+                let flags = u32::from_le_bytes(packet[0x10..0x14].try_into().unwrap());
+                let user_buffer = u64::from_le_bytes(packet[0x70..0x78].try_into().unwrap());
+                let iosb_va = u64::from_le_bytes(packet[0x48..0x50].try_into().unwrap());
+                let event_va = u64::from_le_bytes(packet[0x50..0x58].try_into().unwrap());
+                if iosb_va == 0 || (event_va == 0) != request.event.is_none()
+                    || system_va != request.system_buffer_va || mdl_va != request.mdl_va
+                { return Err(STATUS_INVALID_PARAMETER); }
+                let transfer_len = length as usize;
+                let output_va = match request.transfer_mode {
+                    wire::BUFFERED => {
+                        let expected_flags = nt_io_manager::kernel_irp_builder::IRP_BUFFERED_IO
+                            | nt_io_manager::kernel_irp_builder::IRP_DEALLOCATE_BUFFER
+                            | if read { nt_io_manager::kernel_irp_builder::IRP_INPUT_OPERATION } else { 0 };
+                        if flags != expected_flags || mdl_va != 0
+                            || (transfer_len == 0) != (system_va == 0) {
+                            return Err(STATUS_INVALID_PARAMETER);
+                        }
+                        if read { user_buffer } else { 0 }
+                    }
+                    wire::DIRECT => {
+                        if flags != 0 || system_va != 0 || user_buffer != 0
+                            || (transfer_len == 0) != (mdl_va == 0) {
+                            return Err(STATUS_INVALID_PARAMETER);
+                        }
+                        0
+                    }
+                    wire::NEITHER => {
+                        if flags != 0 || system_va != 0 || mdl_va != 0
+                            || (transfer_len == 0) != (user_buffer == 0) {
+                            return Err(STATUS_INVALID_PARAMETER);
+                        }
+                        if read { user_buffer } else { 0 }
+                    }
+                    _ => return Err(STATUS_INVALID_PARAMETER),
+                };
+                Ok(FsdAux { system_va, mdl_va, transfer_len, output_va, iosb_va })
+            })().map_err(CaptureFault::Definite)?;
+            Ok(SourceCapture::Full(lease, validated))
+        }
+        SourceStage::System(aux) => {
+            let (lease, bytes) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                aux.system_va, aux.transfer_len, request.system_buffer_generation,
+            ).map_err(CaptureFault::from)?;
+            if request.major == major::IRP_MJ_WRITE && bytes.as_slice() != request.input {
+                return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER));
             }
+            Ok(SourceCapture::System(lease))
         }
-        wire::NEITHER => {
-            if flags != 0 || system_buffer != 0 || mdl_address != 0
-                || (transfer_len == 0) != (user_buffer == 0)
-            { return Err(STATUS_INVALID_PARAMETER); }
-            if read { user_buffer } else { 0 }
+        SourceStage::Mdl(aux) => {
+            let (lease, mdl) = crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                aux.mdl_va, nt_mdl::MDL_SIZE, request.mdl_generation,
+            ).map_err(CaptureFault::from)?;
+            let mapped = u64::from_le_bytes(mdl[nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA as usize
+                ..nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA as usize + 8].try_into().unwrap());
+            if mapped == 0
+                || i16::from_le_bytes(mdl[nt_mdl::MDL_OFF_SIZE as usize
+                    ..nt_mdl::MDL_OFF_SIZE as usize + 2].try_into().unwrap()) != nt_mdl::MDL_SIZE as i16
+                || i16::from_le_bytes(mdl[nt_mdl::MDL_OFF_FLAGS as usize
+                    ..nt_mdl::MDL_OFF_FLAGS as usize + 2].try_into().unwrap())
+                    != (nt_mdl::MDL_MAPPED_TO_SYSTEM_VA | nt_mdl::MDL_PAGES_LOCKED)
+                || u64::from_le_bytes(mdl[nt_mdl::MDL_OFF_START_VA as usize
+                    ..nt_mdl::MDL_OFF_START_VA as usize + 8].try_into().unwrap()) != mapped & !0xfff
+                || u32::from_le_bytes(mdl[nt_mdl::MDL_OFF_BYTE_COUNT as usize
+                    ..nt_mdl::MDL_OFF_BYTE_COUNT as usize + 4].try_into().unwrap()) != aux.transfer_len as u32
+                || u32::from_le_bytes(mdl[nt_mdl::MDL_OFF_BYTE_OFFSET as usize
+                    ..nt_mdl::MDL_OFF_BYTE_OFFSET as usize + 4].try_into().unwrap()) != (mapped & 0xfff) as u32
+            { return Err(CaptureFault::Definite(STATUS_INVALID_PARAMETER)); }
+            Ok(SourceCapture::Mdl(lease, if request.major == major::IRP_MJ_READ { mapped } else { 0 }))
         }
-        _ => return Err(STATUS_INVALID_PARAMETER),
-    };
-    let mut input = Vec::new();
-    let mut output_initial = Vec::new();
-    input.try_reserve_exact(request.input.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    output_initial.try_reserve_exact(request.output_initial.len())
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    input.extend_from_slice(request.input);
-    output_initial.extend_from_slice(request.output_initial);
-    Ok(SourcePhysical {
-        lease, system_lease, mdl_lease,
-        major: request.major, transfer_mode: request.transfer_mode,
-        byte_offset: request.byte_offset, input, output_initial,
-        output_capacity: request.output_capacity, output_va, iosb_va,
-    })
+    }
 }
 
 struct Work {
@@ -218,13 +251,46 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+enum CapturePhase { Request, IrpHeader, IrpFull, Auxiliary, Admit, ReadyReply, ReplyEntered }
+enum CaptureStep { Progress, Wait, Transferred, Finished }
+
+struct CaptureWork {
+    route: Route,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    source: runtime::PhysicalSource,
+    channel: crate::spawn_hosts::PumpChannel,
+    packet_address: u64,
+    packet_length: usize,
+    packet_generation: u64,
+    stack_pointer: u64,
+    packet: Option<(crate::win32k_subsystem::ProviderPoolPacketLease, Vec<u8>)>,
+    header: Option<(crate::win32k_subsystem::ProviderPoolPacketLease, usize, u8)>,
+    irp: Option<crate::win32k_subsystem::ProviderPoolPacketLease>,
+    auxiliary: Option<FsdAux>,
+    system_lease: Option<crate::win32k_subsystem::ProviderPoolPacketLease>,
+    mdl_lease: Option<crate::win32k_subsystem::ProviderPoolPacketLease>,
+    phase: CapturePhase,
+    status: i32,
+    uncertain: bool,
+}
+
+static mut CAPTURES: Vec<CaptureWork> = Vec::new();
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_RETRY: AtomicU64 = AtomicU64::new(0);
+const CAPTURE_RETRY_100NS: u64 = 1_000_000;
+
 pub(crate) unsafe fn submit(
     channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
     packet_address: u64,
     packet_length: u64,
     stack_pointer: u64,
-    handler: *mut ExecNtHandler,
+    packet_generation: u64,
+    source: runtime::PhysicalSource,
+    _handler: *mut ExecNtHandler,
 ) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
     let route = match runtime::channel_route(channel) {
@@ -239,21 +305,53 @@ pub(crate) unsafe fn submit(
         return Some(STATUS_ACCESS_DENIED);
     }
     let reply = match runtime::current_reply(route) {
-        Ok(reply) => reply,
+        Ok(reply) if reply == reply_cap => reply,
         _ => return Some(STATUS_INVALID_HANDLE),
     };
     let Ok(length) = usize::try_from(packet_length) else {
         return Some(STATUS_INVALID_BUFFER_SIZE as i32);
     };
-    if !(wire::HEADER_BYTES..=wire::MAX_PACKET_BYTES).contains(&length) {
-        return Some(STATUS_INVALID_BUFFER_SIZE as i32);
-    }
-    let (packet_lease, packet) = match crate::win32k_subsystem::capture_provider_pool_packet(
-        packet_address, length,
-    ) {
-        Ok(captured) => captured,
-        Err(status) => return Some(status as i32),
+    if packet_address == 0 || packet_generation == 0
+        || !(wire::HEADER_BYTES..=wire::MAX_PACKET_BYTES).contains(&length)
+    { return Some(STATUS_INVALID_BUFFER_SIZE as i32); }
+    let token = match next_source_reply_token() {
+        Some(token) => token,
+        None => return Some(STATUS_INSUFFICIENT_RESOURCES),
     };
+    let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
+    if rows.try_reserve(1).is_err() { return Some(STATUS_INSUFFICIENT_RESOURCES); }
+    rows.push(CaptureWork {
+        route, dispatch, reply, token, source, channel: *channel,
+        packet_address, packet_length: length, packet_generation, stack_pointer,
+        packet: None, header: None, irp: None, auxiliary: None,
+        system_lease: None, mdl_lease: None,
+        phase: CapturePhase::Request, status: 0, uncertain: false,
+    });
+    if runtime::park_retained_service(route, token).is_err() {
+        rows.pop().expect("unparked FSD capture owner");
+        return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    CAPTURE_RETRY.store(crate::monotonic_time_100ns(), Ordering::Release);
+    None
+}
+
+unsafe fn finish_capture(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    route: Route,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    stack_pointer: u64,
+    handler: *mut ExecNtHandler,
+    packet_lease: crate::win32k_subsystem::ProviderPoolPacketLease,
+    packet: Vec<u8>,
+    source: SourcePhysical,
+) -> Option<i32> {
+    let _durable = crate::allocator::enter_durable();
+    if crate::win32k_glue::win32k_stack_alias_for_route(route, stack_pointer, 1).is_none() {
+        return Some(STATUS_ACCESS_DENIED);
+    }
     let request = match wire::decode_request(&packet) {
         Ok(request) => request,
         Err(_) => return Some(STATUS_INVALID_PARAMETER),
@@ -294,16 +392,7 @@ pub(crate) unsafe fn submit(
             return Some(status);
         }
     };
-    let source = match capture_source(request) {
-        Ok(source) => source,
-        Err(status) => {
-            if let Some(event) = event.take() { release_event(handler, event); }
-            target.release(io_manager_mut()).expect("unentered FSD source target");
-            return Some(status);
-        }
-    };
-    let matches = source.validate()
-        && source.major == request.major
+    let matches = source.major == request.major
         && source.transfer_mode == request.transfer_mode
         && source.transfer_mode == canonical_mode
         && source.byte_offset == request.byte_offset
@@ -337,14 +426,6 @@ pub(crate) unsafe fn submit(
     if !source.output_initial.is_empty() {
         output.copy_from_slice(&source.output_initial);
     }
-    let token = match next_source_reply_token() {
-        Some(token) => token,
-        _ => {
-            if let Some(event) = event.take() { release_event(handler, event); }
-            target.release(io_manager_mut()).expect("unentered FSD source target");
-            return Some(STATUS_INSUFFICIENT_RESOURCES);
-        }
-    };
     let source_address = request.source_irp_va;
     let source_ticket = request.source_ticket_serial;
     let source_generation = request.native_allocation_generation;
@@ -367,24 +448,191 @@ pub(crate) unsafe fn submit(
         nonce, terminal_packet: None, terminal_acknowledged: false, origin_committed: false, discarding: false,
         indeterminate: false,
     };
-    let index = if let Some(index) = slot {
+    if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        index
     } else {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
         rows.push(Some(work));
-        rows.len() - 1
-    };
-    if runtime::park_retained_service(route, token).is_err() {
-        super::hosted_kernel_win32k_source_admission::retire(
-            route, source_address, source_ticket, source_generation,
-        );
-        let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index].take().unwrap();
-        if let Some(event) = work.event.take() { release_event(handler, event); }
-        work.target.release(io_manager_mut()).expect("unparked FSD source target");
-        return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     None
+}
+
+impl CaptureWork {
+    unsafe fn source_current(&self) -> bool {
+        let provider_current = match self.source.domain {
+            runtime::PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(self.route).ok() == Some(self.source)
+            && runtime::dispatch(self.route).ok() == Some(self.dispatch)
+            && runtime::parked_service_wait_identity(self.route, self.dispatch)
+                .ok().flatten() == Some((self.reply, self.token))
+    }
+
+    fn fail(&mut self, status: i32) -> CaptureStep {
+        self.status = status;
+        self.phase = CapturePhase::ReadyReply;
+        CaptureStep::Progress
+    }
+
+    fn capture_fault(&mut self, error: CaptureFault) -> CaptureStep {
+        match error {
+            CaptureFault::BusyNoEffect => CaptureStep::Wait,
+            CaptureFault::Definite(status) => self.fail(status),
+            CaptureFault::Indeterminate => { self.uncertain = true; CaptureStep::Wait }
+        }
+    }
+
+    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> CaptureStep {
+        if self.uncertain { return CaptureStep::Wait; }
+        if matches!(self.phase, CapturePhase::ReplyEntered) {
+            let acknowledged = match runtime::reconcile_retained_service_reply(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+                Ok(acknowledged) => acknowledged,
+                Err(_) => { self.uncertain = true; return CaptureStep::Wait; }
+            };
+            if !acknowledged { return CaptureStep::Wait; }
+            if runtime::retire_stopped_acknowledged_retained_service(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return CaptureStep::Wait; }
+            return CaptureStep::Finished;
+        }
+        if runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token) {
+            if !runtime::retained_service_owner_stopped(
+                self.route, self.dispatch, self.reply, self.token,
+            ) { return CaptureStep::Wait; }
+            if runtime::acknowledge_retained_service_cancellation(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return CaptureStep::Wait; }
+            return CaptureStep::Finished;
+        }
+        if !self.source_current() { self.uncertain = true; return CaptureStep::Wait; }
+        match self.phase {
+            CapturePhase::Request => match crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                self.packet_address, self.packet_length, self.packet_generation,
+            ) {
+                Ok((lease, packet)) => {
+                    if wire::decode_request(&packet).is_err() {
+                        return self.fail(STATUS_INVALID_PARAMETER);
+                    }
+                    self.packet = Some((lease, packet));
+                    self.phase = CapturePhase::IrpHeader;
+                    CaptureStep::Progress
+                }
+                Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => CaptureStep::Wait,
+                Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+                    self.fail(STATUS_INVALID_PARAMETER),
+                Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) =>
+                    self.fail(STATUS_INSUFFICIENT_RESOURCES),
+                Err(crate::win32k_subsystem::RootPoolError::Indeterminate) => {
+                    self.uncertain = true; CaptureStep::Wait
+                }
+            },
+            CapturePhase::IrpHeader => {
+                let request = wire::decode_request(&self.packet.as_ref().expect("captured FSD request").1)
+                    .expect("validated FSD request");
+                match capture_source(request, SourceStage::Header) {
+                    Ok(SourceCapture::Header(lease, size, count)) => {
+                        self.header = Some((lease, size, count));
+                        self.phase = CapturePhase::IrpFull;
+                        CaptureStep::Progress
+                    }
+                    Ok(_) => unreachable!(),
+                    Err(error) => self.capture_fault(error),
+                }
+            }
+            CapturePhase::IrpFull => {
+                let request = wire::decode_request(&self.packet.as_ref().expect("captured FSD request").1)
+                    .expect("validated FSD request");
+                let (header, size, count) = self.header.expect("captured FSD IRP header");
+                match capture_source(request, SourceStage::Full(header, size, count)) {
+                    Ok(SourceCapture::Full(lease, auxiliary)) => {
+                        self.irp = Some(lease);
+                        self.auxiliary = Some(auxiliary);
+                        self.phase = CapturePhase::Auxiliary;
+                        CaptureStep::Progress
+                    }
+                    Ok(_) => unreachable!(),
+                    Err(error) => self.capture_fault(error),
+                }
+            }
+            CapturePhase::Auxiliary => {
+                let request = wire::decode_request(&self.packet.as_ref().expect("captured FSD request").1)
+                    .expect("validated FSD request");
+                let auxiliary = self.auxiliary.expect("validated FSD IRP");
+                if auxiliary.transfer_len == 0 || request.transfer_mode == wire::NEITHER {
+                    self.phase = CapturePhase::Admit;
+                    return CaptureStep::Progress;
+                }
+                let stage = if request.transfer_mode == wire::BUFFERED {
+                    SourceStage::System(auxiliary)
+                } else {
+                    SourceStage::Mdl(auxiliary)
+                };
+                match capture_source(request, stage) {
+                    Ok(SourceCapture::System(lease)) => {
+                        self.system_lease = Some(lease);
+                        self.phase = CapturePhase::Admit;
+                        CaptureStep::Progress
+                    }
+                    Ok(SourceCapture::Mdl(lease, output_va)) => {
+                        self.mdl_lease = Some(lease);
+                        self.auxiliary.as_mut().unwrap().output_va = output_va;
+                        self.phase = CapturePhase::Admit;
+                        CaptureStep::Progress
+                    }
+                    Ok(_) => unreachable!(),
+                    Err(error) => self.capture_fault(error),
+                }
+            }
+            CapturePhase::Admit => {
+                if handler.is_null() { return CaptureStep::Wait; }
+                let (packet_lease, packet) = self.packet.take().expect("captured FSD request");
+                let request = wire::decode_request(&packet).expect("validated FSD request");
+                let mut input = Vec::new();
+                let mut output_initial = Vec::new();
+                if input.try_reserve_exact(request.input.len()).is_err()
+                    || output_initial.try_reserve_exact(request.output_initial.len()).is_err() {
+                    return self.fail(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                input.extend_from_slice(request.input);
+                output_initial.extend_from_slice(request.output_initial);
+                let auxiliary = self.auxiliary.expect("captured FSD IRP");
+                let source = SourcePhysical {
+                    lease: self.irp.expect("captured FSD IRP"),
+                    system_lease: self.system_lease, mdl_lease: self.mdl_lease,
+                    major: request.major, transfer_mode: request.transfer_mode,
+                    byte_offset: request.byte_offset, input, output_initial,
+                    output_capacity: request.output_capacity,
+                    output_va: auxiliary.output_va, iosb_va: auxiliary.iosb_va,
+                };
+                match finish_capture(
+                    &self.channel, self.reply, self.route, self.dispatch, self.reply, self.token,
+                    self.stack_pointer, handler, packet_lease, packet, source,
+                ) {
+                    None => CaptureStep::Transferred,
+                    Some(status) => self.fail(status),
+                }
+            }
+            CapturePhase::ReadyReply => {
+                self.phase = CapturePhase::ReplyEntered;
+                if runtime::wake_service(
+                    self.route, self.dispatch, self.reply, self.token, self.status,
+                ).is_err() && matches!(runtime::retained_service_reply_not_entered(
+                    self.route, self.dispatch, self.reply, self.token,
+                ), Ok(true)) {
+                    self.phase = CapturePhase::ReadyReply;
+                    return CaptureStep::Wait;
+                }
+                CaptureStep::Progress
+            }
+            CapturePhase::ReplyEntered => unreachable!(),
+        }
+    }
 }
 
 /// Authenticated broker receipt, not inference from native Reply acknowledgement.
@@ -481,7 +729,17 @@ impl Work {
 
     unsafe fn enter(&mut self) -> bool {
         if self.entered { return true; }
-        if !self.source.validate() || self.target.validate(io_manager_mut()).is_err() {
+        match self.source.validate() {
+            Ok(true) => {}
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return false,
+            Ok(false) | Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity)
+            | Err(crate::win32k_subsystem::RootPoolError::Indeterminate)
+            | Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) => {
+                self.indeterminate = true;
+                return false;
+            }
+        }
+        if self.target.validate(io_manager_mut()).is_err() {
             return false;
         }
         self.entered = true;
@@ -537,10 +795,20 @@ impl Work {
         let (status, information) = self.terminal.expect("FSD terminal");
         let length = self.output_len();
         if self.terminal_packet.is_none() {
+            match self.source.validate() {
+                Ok(true) => {}
+                Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return false,
+                Ok(false) | Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity)
+                | Err(crate::win32k_subsystem::RootPoolError::Indeterminate)
+                | Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) => {
+                    self.indeterminate = true;
+                    return false;
+                }
+            }
             let valid_information = if self.source.major == major::IRP_MJ_READ {
                 information <= u64::from(self.source.output_capacity)
             } else { information <= self.source.input.len() as u64 };
-            if !valid_information || !self.source.validate()
+            if !valid_information
                 || (!self.discarding && (self.output_target.address_if_live(self.route).is_none()
                     || self.iosb_target.address_if_live(self.route).is_none()))
             { return false; }
@@ -835,17 +1103,81 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     progressed
 }
 
+unsafe fn capture_row_eligible(work: &CaptureWork, handler_available: bool) -> bool {
+    !work.uncertain && (!matches!(work.phase, CapturePhase::Admit)
+        || handler_available
+        || runtime::retained_service_cancelled(
+            work.route, work.dispatch, work.reply, work.token,
+        ))
+}
+
+fn capture_next_deadline_for(handler_available: bool) -> Option<u64> {
+    (CAPTURE_ACTIVE.load(Ordering::Acquire) || unsafe {
+        (&*core::ptr::addr_of!(CAPTURES)).iter()
+            .any(|work| capture_row_eligible(work, handler_available))
+    }).then(|| CAPTURE_RETRY.load(Ordering::Acquire))
+}
+
+pub(super) fn capture_next_deadline() -> Option<u64> {
+    capture_next_deadline_for(crate::service_sec_image::section_create_handler_available())
+}
+
+pub(super) fn capture_wake_due(now: u64) -> u64 {
+    u64::from(capture_next_deadline().is_some_and(|deadline| deadline <= now))
+}
+
+pub(super) fn capture_outstanding() -> bool {
+    CAPTURE_ACTIVE.load(Ordering::Acquire)
+        || unsafe { !(&*core::ptr::addr_of!(CAPTURES)).is_empty() }
+}
+
+unsafe fn capture_ready(handler_available: bool) -> bool {
+    capture_next_deadline_for(handler_available)
+        .is_some_and(|deadline| deadline <= crate::monotonic_time_100ns())
+}
+
+unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
+    if !capture_ready(!handler.is_null()) || CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let _durable = crate::allocator::enter_durable();
+    let mut work = {
+        let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
+        let Some(index) = rows.iter().position(|work|
+            capture_row_eligible(work, !handler.is_null())) else {
+            CAPTURE_ACTIVE.store(false, Ordering::Release);
+            return false;
+        };
+        rows.remove(index)
+    };
+    let mut progressed = false;
+    let mut finished = false;
+    for _ in 0..7 {
+        match work.advance(handler) {
+            CaptureStep::Progress => progressed = true,
+            CaptureStep::Wait => break,
+            CaptureStep::Transferred | CaptureStep::Finished => {
+                progressed = true; finished = true; break;
+            }
+        }
+    }
+    if !finished { (&mut *core::ptr::addr_of_mut!(CAPTURES)).push(work); }
+    CAPTURE_RETRY.store(crate::monotonic_time_100ns().saturating_add(CAPTURE_RETRY_100NS), Ordering::Release);
+    CAPTURE_ACTIVE.store(false, Ordering::Release);
+    progressed
+}
+
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
-    redrive_one(handler, false)
+    redrive_capture(handler) || redrive_one(handler, false)
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
-    (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
+    capture_ready(false) || (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
             && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
     })
 }
 
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    redrive_one(handler, true)
+    redrive_capture(handler) || redrive_one(handler, true)
 }

@@ -154,6 +154,8 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
             DELAY_TIMER_SOURCE_SOURCE_PNP_CAPTURE),
         (driver_launch::source_ioctl_capture_next_deadline(),
             DELAY_TIMER_SOURCE_SOURCE_IOCTL_CAPTURE),
+        (driver_launch::source_fsd_capture_next_deadline(),
+            DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE),
         (driver_launch::win32k_buffered_ioctl_capture_next_deadline(), DELAY_TIMER_SOURCE_WIN32K_IOCTL_CAPTURE),
         (driver_launch::win32k_async_read_capture_next_deadline(), DELAY_TIMER_SOURCE_WIN32K_READ_CAPTURE),
         (driver_launch::win32k_file_query_capture_next_deadline(), DELAY_TIMER_SOURCE_WIN32K_QUERY_CAPTURE),

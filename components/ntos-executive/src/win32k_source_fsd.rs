@@ -45,6 +45,14 @@ impl SourceFsdDispatchLease {
         self.event_lease.map(|_| self.event_va)
     }
 
+    pub(crate) fn system_buffer_identity(&self) -> Option<(u64, u64)> {
+        self.auxiliary.system_buffer.map(|(va, identity)| (va, identity.allocation_generation))
+    }
+
+    pub(crate) fn mdl_identity(&self) -> Option<(u64, u64)> {
+        self.auxiliary.mdl.map(|(va, identity)| (va, identity.allocation_generation))
+    }
+
     pub(crate) unsafe fn validate(&self) -> bool {
         let Some(source) = self.source.as_ref() else { return false };
         if !source_irp::dispatch_lease_live(source)
