@@ -71,6 +71,7 @@ impl Wait {
 #[derive(Clone, Copy)]
 enum ServiceCompletion {
     Status(i32),
+    SubjectAssign(i32),
     HostedForward {
         disposition: nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply,
         token: u64,
@@ -100,6 +101,7 @@ impl ServiceCompletion {
     fn words(self) -> (u64, [u64; 4]) {
         match self {
             Self::Status(status) => (1, [status as u32 as u64, 0, 0, 0]),
+            Self::SubjectAssign(status) => (4, [status as u32 as u64, 0, 0, 0]),
             Self::HostedForward { disposition, token } => {
                 let (status, kind) = disposition.words().expect("exact hosted forward disposition");
                 (3, [status as u32 as u64, kind, token, 0])
@@ -154,6 +156,7 @@ fn trace_nested_pnp_service_wait(stage: &[u8], wait: &Wait) {
     };
     let completion = match wait.completion {
         None => 0, Some(ServiceCompletion::Status(_)) => 1,
+        Some(ServiceCompletion::SubjectAssign(_)) => 11,
         Some(ServiceCompletion::HostedForward { .. }) => 2,
         Some(ServiceCompletion::QueryPath { .. }) => 3,
         Some(ServiceCompletion::FileCreate(_)) => 4,
@@ -347,6 +350,22 @@ pub(crate) unsafe fn wake_service(
         reply,
         token,
         ServiceCompletion::Status(status),
+    )
+}
+
+pub(crate) unsafe fn wake_win32k_subject_assign_service(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    status: i32,
+) -> Result<(), Error> {
+    wake_with_completion(
+        route,
+        dispatch,
+        reply,
+        token,
+        ServiceCompletion::SubjectAssign(status),
     )
 }
 

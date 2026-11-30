@@ -39,6 +39,7 @@ pub(crate) use services::{
     wake_directory_service, wake_section_create_service, wake_section_map_service,
     wake_win32k_section_map_service,
     wake_gdi_image_service, wake_service,
+    wake_win32k_subject_assign_service,
 };
 
 #[path = "component_ingress_retirement.rs"]

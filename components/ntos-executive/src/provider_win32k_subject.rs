@@ -218,7 +218,7 @@ impl AssignWork {
             }
             AssignPhase::ReadyReply => {
                 self.phase = AssignPhase::ReplyEntered;
-                if runtime::wake_service(
+                if runtime::wake_win32k_subject_assign_service(
                     self.route, self.dispatch, self.reply, self.token, self.status,
                 ).is_err() && matches!(runtime::retained_service_reply_not_entered(
                     self.route, self.dispatch, self.reply, self.token,
