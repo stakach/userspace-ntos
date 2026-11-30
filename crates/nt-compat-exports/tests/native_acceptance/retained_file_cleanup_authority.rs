@@ -71,7 +71,11 @@ fn retained_file_operations_are_selected_before_fresh_logical_caller_admission()
         "authenticate_win32k_service_request",
     );
 
-    // DEVICE_NAME reads a handle-authorized name, not a retained File pointer.
+    // DEVICE_NAME reads a handle-authorized name through a retained physical Reply.
+    // It is selected after caller and physical provider authentication, before the
+    // ordinary handle-reference match below.
+    before(&service_calls, "authenticate_win32k_service_request", "submit_device_name");
+    before(&service_calls, "physical_win32k_provider", "submit_device_name");
     struct FreshArms(Vec<String>);
     impl<'ast> Visit<'ast> for FreshArms {
         fn visit_arm(&mut self, arm: &'ast syn::Arm) {
@@ -89,14 +93,8 @@ fn retained_file_operations_are_selected_before_fresh_logical_caller_admission()
     }
     let mut fresh = FreshArms(Vec::new());
     fresh.visit_item_fn(&service);
-    assert_eq!(
-        fresh.0,
-        [
-            "W32_FILE_OBJECT_REFERENCE_HANDLE",
-            "W32_FILE_OBJECT_DEVICE_NAME"
-        ],
-        "fresh operations remain in the caller-authorized service"
-    );
+    assert_eq!(fresh.0, ["W32_FILE_OBJECT_REFERENCE_HANDLE"],
+        "handle reference remains in the caller-authorized ordinary path");
     let fresh_auth = function(
         &source("service_sec_image.rs"),
         "authenticate_win32k_service_request",
