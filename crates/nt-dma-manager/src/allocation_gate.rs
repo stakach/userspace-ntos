@@ -114,11 +114,20 @@ impl AllocationGate {
     }
 }
 
-impl AllocationWaiter<'_> {
+impl<'a> AllocationWaiter<'a> {
     pub fn release_observed(&self) -> bool {
         self.released_at_registration
             || self.gate.release_epoch() != self.observed_epoch
             || self.gate.owner.load(Ordering::Acquire) == 0
+    }
+
+    /// Retry only a local gate admission. A release notification is advisory: another
+    /// owner may have acquired the gate before this waiter runs again.
+    pub fn try_acquire(
+        &self,
+        owner: AllocationOwnerStamp,
+    ) -> Result<AllocationGuard<'a>, AllocationGateError> {
+        self.gate.try_acquire(owner)
     }
 }
 
