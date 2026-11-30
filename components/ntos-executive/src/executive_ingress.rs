@@ -38,6 +38,10 @@ unsafe fn materialize(message: ReceivedMessage) -> (u64, u64, u64, u64, u64, u64
     crate::ipc_message::restore_received(&message);
     let [r0, r1, r2, r3] = message.registers();
     crate::hot_service_latency_census::ingress(message.badge());
+    runtime::trace_query_value_call(
+        b"ingress", message.badge(), REPLY_MAIN_SLOT.load(Ordering::Relaxed), r0,
+        message.info() >> 12,
+    );
     (message.badge(), message.info(), r0, r1, r2, r3)
 }
 

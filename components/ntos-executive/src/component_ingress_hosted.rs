@@ -1,6 +1,7 @@
 //! Hosted-user Calls retain independent thread identity beside component dispatch ownership.
 
 use super::*;
+use crate::serial_records::print_u64;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_component_suspension::{ExternalAdmissionKey, ExternalIngress, ReplyBindingObservation};
 use nt_user_host::root_handoff_readmission::{
@@ -116,6 +117,53 @@ struct HostedCall {
 }
 static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
+static QUERY_VALUE_CALL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic-only observation of the original hosted Call at a native syscall boundary.
+/// This never supplies Reply authority: the row and its admission key stay with CALLS.
+fn trace_query_value_row(stage: &[u8], row: &HostedCall, detail: u64) {
+    let Some(call) = row.call.as_ref() else { return };
+    if (call.message().info() >> 12) != nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
+        || call.message().registers()[0] != crate::SSN_NT_QUERY_VALUE_KEY
+    { return }
+    let count = QUERY_VALUE_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 64 && !count.is_power_of_two() { return }
+    print_str(b"[query-value-call] stage/count/pi/pid/tid/badge/tcb/seq/reply/delivered/ack/completion/receive/root/deferred/detail=");
+    print_str(stage);
+    for value in [
+        count, row.binding.pi as u64, u64::from(row.binding.process.pid),
+        row.binding.tid, row.binding.badge, row.binding.tcb,
+        call.admission_sequence(), call.reply(), u64::from(row.delivered),
+        u64::from(call.is_acknowledged()), u64::from(row.completion.is_some()),
+        u64::from(row.receive_settlement.is_some()),
+        u64::from(row.root_ingress.is_some()),
+        u64::from(row.deferred_processor.is_some()), detail,
+    ] {
+        print_str(b"/");
+        print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+pub(crate) unsafe fn trace_query_value_call(stage: &[u8], badge: u64, reply: u64, ssn: u64, detail: u64) {
+    if ssn != crate::SSN_NT_QUERY_VALUE_KEY { return }
+    if let Some(row) = (&*core::ptr::addr_of!(CALLS)).iter().flatten().find(|row| {
+        row.binding.badge == badge
+            && row.call.as_ref().is_some_and(|call| call.reply() == reply)
+    }) {
+        trace_query_value_row(stage, row, detail);
+    } else {
+        let count = QUERY_VALUE_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 64 || count.is_power_of_two() {
+            print_str(b"[query-value-call] stage/count/badge/reply/detail=missing/");
+            print_u64(count);
+            print_str(b"/"); print_u64(badge);
+            print_str(b"/"); print_u64(reply);
+            print_str(b"/"); print_u64(detail);
+            print_str(b"\n");
+        }
+    }
+}
 
 /// Temporary read-only follow-up of a missing IFEO key on the authenticated caller.
 #[derive(Clone, Copy)]
@@ -1751,6 +1799,7 @@ unsafe fn reply_hosted_inner(
         })
         .ok_or(Error::Reply)?;
     let row = records[index].as_mut().expect("retained hosted Call");
+    trace_query_value_row(b"reply-enter", row, words[0]);
     match deferred {
         Some((ticket, job, route)) => {
             if !matches!(row.deferred_processor.as_ref(),
@@ -1815,7 +1864,9 @@ unsafe fn reply_hosted_inner(
         if observation != IngressReplyObservation::Acknowledged {
             return Err(Error::Reply);
         }
+        trace_query_value_row(b"reply-ack", row, words[0]);
     }
+    trace_query_value_row(b"settle-enter", row, words[0]);
     finish_acknowledged(row)
 }
 

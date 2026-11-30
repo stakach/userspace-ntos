@@ -35,6 +35,12 @@ pub(super) unsafe fn syscall_tail(
         is_tp_worker, is_scm_worker, is_lsa_worker, is_lsa_auth_server, is_wl_worker, pi, ..
     } = *ev;
     let Syscall { native_call_transport, resume_ip, sp, flags, lsa_logon_trace_seq, .. } = *call;
+    if native_call_transport {
+        crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
+            b"tail-enter", lp.msg.badge,
+            local().reply_main_slot.load(Ordering::Relaxed), lp.msg.m0, sc.result,
+        );
+    }
     if hosted_spawn_uncertainty::take_transferred() {
         mark_wait_parked(
             &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -289,6 +295,11 @@ pub(super) unsafe fn syscall_tail(
     }
     let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
     if sc.component_suspension_park_request {
+        if native_call_transport {
+            crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
+                b"tail-park-request", lp.msg.badge, reply_main, lp.msg.m0, sc.result,
+            );
+        }
         procs[pi].faults = lp.exit.faults;
         procs[pi].first = lp.exit.first;
         procs[pi].ntfaults = lp.exit.ntfaults;
@@ -1353,6 +1364,11 @@ pub(super) unsafe fn syscall_tail(
     // restart without IPC register fanout. NtContinue already bypassed this tail.
     let len = 1;
     let r0 = sc.result;
+    if native_call_transport {
+        crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
+            b"reply-ready", lp.msg.badge, reply_main, lp.msg.m0, r0,
+        );
+    }
     if let Some(staged) = sc.pended_create.take() {
         // The staged CREATE never reached the published-File handoff: this reply is the
         // caller's status.
@@ -1424,10 +1440,16 @@ pub(super) unsafe fn syscall_tail(
             )?, delivered)
         } else {
             let reply_badge = lp.msg.badge;
+            let reply_ssn = lp.msg.m0;
             let received =
                 reply_receive(
                     &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || {
                         // The pre-reply receive preparation has run; the Reply is sent next.
+                        if native_call_transport {
+                            crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
+                                b"reply-send", reply_badge, reply_main, reply_ssn, r0,
+                            );
+                        }
                         crate::hot_service_latency_census::replying(reply_badge);
                         (reply_main, len, r0, 0, 0, 0)
                     },

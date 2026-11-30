@@ -78,6 +78,7 @@ pub(crate) use hosted::{
 };
 pub(crate) use hosted::PendingSnapshot;
 pub(crate) use hosted::delivery_gate_snapshot;
+pub(crate) use hosted::trace_query_value_call;
 pub(crate) use hosted::{
     ProcessorDeferredTicket, park_processor_query, next_deferred_processor_query,
     next_deferred_processor_query_after,

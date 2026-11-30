@@ -611,9 +611,17 @@ pub(super) unsafe fn syscall_nt_route(
         let dispatch_serial = crate::serial_records::root_serial_bytes();
         crate::hot_service_latency_census::dispatch_started(
             lp.msg.badge, table_entry.map(|entry| entry.service));
+        crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
+            b"dispatch-enter", lp.msg.badge,
+            local().reply_main_slot.load(Ordering::Relaxed), lp.msg.m0, n as u64,
+        );
         let dispatch_started = crate::disk_census_ticks();
         let res =
             nt_dispatcher.dispatch(lp.msg.m0 as u32, &argv[..n], &origin, &mut nt_handler);
+        crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
+            b"dispatch-return", lp.msg.badge,
+            local().reply_main_slot.load(Ordering::Relaxed), lp.msg.m0, res.status as u64,
+        );
         sc.current_apc_handoff = nt_handler.current_apc_handoff.take();
         let elapsed_ticks = crate::disk_census_ticks().wrapping_sub(dispatch_started);
         crate::hot_service_latency_census::dispatch_finished();
