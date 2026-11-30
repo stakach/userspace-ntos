@@ -102,12 +102,16 @@ enum PacketSource { Fsd { instance: DriverInstance, domain: Transport, channel: 
 #[derive(Clone,Copy)] enum Operation { Read, Directory { unused: u64 } }
 struct ReadWork { source: PacketSource, packet: u64, packet_length: u64, file: File,
     output: Vec<u8>, operation: Operation, delivery_required: bool, reply_entered: bool,
+    terminal_prepared: bool, retry_100ns: u64, uncertain: bool,
     route: u64, dispatch: u64, reply: u64, token: u64 }
+const CAPTURE_RETRY_100NS: u64 = 1_000_000;
+fn monotonic_time_100ns() -> u64 { 100 }
 const STATUS_OFF: u64 = 4; const INFORMATION_OFF: u64 = 8; const COMPLETED_OFF: u64 = 0;
 const HEADER_BYTES: usize = 32;
 const CONTROL_STATUS_OFF: u64 = 16; const CONTROL_COPIED_OFF: u64 = 20;
 const CONTROL_INFORMATION_OFF: u64 = 24; const CONTROL_COMPLETED_OFF: u64 = 12;
 mod wire { pub fn publish_completion(packet: &mut [u8], output: &[u8], status: u32, info: u64) -> Result<(), ()> {
+    crate::ENCODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if packet.len() < 40 || output.len() > packet.len()-40 { return Err(()); }
     packet[24..28].copy_from_slice(&1u32.to_ne_bytes());
     packet[28..32].copy_from_slice(&status.to_ne_bytes());
@@ -116,12 +120,25 @@ mod wire { pub fn publish_completion(packet: &mut [u8], output: &[u8], status: u
 } }
 mod directory_wire { pub use crate::wire::publish_completion; }
 mod provider_bugcheck { pub fn report(_: u32, _: [u64;4]) -> ! { panic!("bad wire publication") } }
-mod win32k_subsystem { pub fn publish_provider_pool_packet(_: u64, _: &mut Vec<u8>) -> bool { true } }
+mod win32k_subsystem {
+    use super::*;
+    #[derive(Debug)] pub enum RootPoolError { BusyNoEffect, InvalidIdentity }
+    pub fn try_publish_root_provider_pool_packet(_: u64, _: &[u8]) -> Result<(), RootPoolError> {
+        PUBLISH_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        if POOL_BUSY.load(Ordering::Relaxed) { return Err(RootPoolError::BusyNoEffect); }
+        PUBLISHED.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
 mod service_sec_image { pub fn provider_wait_select_ready(_: &mut Vec<()>) {} }
 static PRIMARY_BANK: AtomicU64=AtomicU64::new(0); static WORKER_BANK: AtomicU64=AtomicU64::new(0);
 static LIVE_GENERATION: AtomicU64=AtomicU64::new(1); static LIVE_ROUTE: AtomicU64=AtomicU64::new(81);
 static LIVE_DISPATCH: AtomicU64=AtomicU64::new(82); static LIVE_REPLY: AtomicU64=AtomicU64::new(83);
 static WAKE: AtomicBool=AtomicBool::new(false);
+static POOL_BUSY: AtomicBool=AtomicBool::new(false);
+static PUBLISHED: AtomicBool=AtomicBool::new(false);
+static PUBLISH_ATTEMPTS: AtomicU64=AtomicU64::new(0);
+static ENCODE_COUNT: AtomicU64=AtomicU64::new(0);
 fn live() -> DriverInstance { DriverInstance { domain: Domain { id: 7, generation: LIVE_GENERATION.load(Ordering::Relaxed) },
     fault_ep: 43, pml4: 53, exec_shared_va: PRIMARY_BANK.load(Ordering::Relaxed), exec_pool_va: 63, tcb: 73, driver_id: 11 } }
 fn instance_by_shared_va(shared: u64) -> Option<(usize, DriverInstance)> {
@@ -208,7 +225,8 @@ fn make_transport(channel: PumpChannel) -> Transport {
     let mut read=ReadWork { source: PacketSource::Fsd { instance: live(), domain: make_transport(channel), channel },
         packet: read_packet.as_mut_ptr() as u64, packet_length: read_packet.len() as u64,
         file: File { id: 17 }, output: vec![1,2], operation: Operation::Read,
-        delivery_required: false, reply_entered: false, route: 81, dispatch: 82, reply: 83, token: 84 };
+        delivery_required: false, reply_entered: false, terminal_prepared: false,
+        retry_100ns: 0, uncertain: false, route: 81, dispatch: 82, reply: 83, token: 84 };
     let mut handler=Handler { file_completion: Completion { signaled: false } };
     WAKE.store(false, Ordering::Relaxed);
     unsafe { assert!(!read.terminal(&mut handler,0,2)); }
@@ -235,12 +253,42 @@ fn make_transport(channel: PumpChannel) -> Transport {
     let mut read=ReadWork { source: PacketSource::Fsd { instance: live(), domain: make_transport(channel), channel },
         packet: read_packet.as_mut_ptr() as u64, packet_length: read_packet.len() as u64,
         file: File { id: 17 }, output: vec![1,2], operation: Operation::Read,
-        delivery_required: false, reply_entered: false, route: 81, dispatch: 82, reply: 83, token: 84 };
+        delivery_required: false, reply_entered: false, terminal_prepared: false,
+        retry_100ns: 0, uncertain: false, route: 81, dispatch: 82, reply: 83, token: 84 };
     let mut handler=Handler { file_completion: Completion { signaled: false } };
     WAKE.store(false, Ordering::Relaxed);
     unsafe { assert!(!read.terminal(&mut handler,0,2)); }
     assert_eq!(u32::from_ne_bytes(read_packet[24..28].try_into().unwrap()), 0);
     assert!(!handler.file_completion.signaled && !read.reply_entered && !WAKE.load(Ordering::Relaxed));
+}
+#[test] fn win32k_terminal_busy_retains_prepared_bytes_without_reply_or_reencoding() {
+    let mut read = ReadWork {
+        source: PacketSource::Win32k { lease: 55, packet: vec![0; 64] },
+        packet: 0x1000, packet_length: 64, file: File { id: 17 },
+        output: vec![3,4], operation: Operation::Read,
+        delivery_required: false, reply_entered: false, terminal_prepared: false,
+        retry_100ns: 0, uncertain: false, route: 81, dispatch: 82, reply: 83, token: 84,
+    };
+    let mut handler = Handler { file_completion: Completion { signaled: false } };
+    WAKE.store(false, Ordering::Relaxed);
+    PUBLISHED.store(false, Ordering::Relaxed);
+    PUBLISH_ATTEMPTS.store(0, Ordering::Relaxed);
+    ENCODE_COUNT.store(0, Ordering::Relaxed);
+    POOL_BUSY.store(true, Ordering::Relaxed);
+    unsafe { assert!(!read.terminal(&mut handler, 0, 2)); }
+    assert!(read.delivery_required && read.terminal_prepared);
+    assert_eq!(read.retry_100ns, monotonic_time_100ns() + CAPTURE_RETRY_100NS);
+    assert!(!read.reply_entered && !read.uncertain);
+    assert!(!WAKE.load(Ordering::Relaxed) && !PUBLISHED.load(Ordering::Relaxed));
+    assert_eq!(PUBLISH_ATTEMPTS.load(Ordering::Relaxed), 1);
+    assert_eq!(ENCODE_COUNT.load(Ordering::Relaxed), 1);
+    POOL_BUSY.store(false, Ordering::Relaxed);
+    unsafe { assert!(!read.terminal(&mut handler, 0, 2)); }
+    assert!(read.reply_entered && WAKE.load(Ordering::Relaxed));
+    assert!(PUBLISHED.load(Ordering::Relaxed));
+    assert_eq!(PUBLISH_ATTEMPTS.load(Ordering::Relaxed), 2);
+    assert_eq!(ENCODE_COUNT.load(Ordering::Relaxed), 1,
+        "prepared terminal bytes must not be regenerated after Busy");
 }
 #[test] fn worker_terminal_writes_and_wakes() {
     PRIMARY_BANK.store(100, Ordering::Relaxed); WORKER_BANK.store(200, Ordering::Relaxed);
