@@ -8783,7 +8783,9 @@ static mut NESTED_ROW_ATTEMPTS: Option<nt_component_suspension::NestedChildRedri
 
 /// One nested runner's pass over its retained rows, recording each row attempt's own outcome
 /// for the runner now running (#427).
-pub(crate) unsafe fn nested_ready_pass(attempts: usize, redrive_one: impl FnMut() -> bool) -> bool {
+pub(crate) unsafe fn nested_ready_pass<R: Into<nt_component_suspension::NestedRowAttempt>>(
+    attempts: usize, redrive_one: impl FnMut() -> R,
+) -> bool {
     let (progressed, rows) = nt_component_suspension::nested_rows_pass(
         attempts, crate::driver_launch::hosted_admission_counts, redrive_one);
     let recorded = &mut *core::ptr::addr_of_mut!(NESTED_ROW_ATTEMPTS);

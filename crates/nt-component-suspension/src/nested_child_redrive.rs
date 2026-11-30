@@ -72,22 +72,40 @@ pub struct AdmissionCounts {
     pub admitted: u64,
 }
 
+/// Whether a runner actually advanced a retained row on this turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedRowAttempt {
+    /// No row entered its advance step, so this turn made no provider effect.
+    NotAttempted,
+    /// A row entered its advance step; a false result still needs admission evidence.
+    Attempted { progressed: bool },
+}
+
+/// Existing boolean runners always represent an attempted row. In particular, a false result
+/// cannot establish that no row was selected.
+impl From<bool> for NestedRowAttempt {
+    fn from(progressed: bool) -> Self { Self::Attempted { progressed } }
+}
+
 /// One runner's pass over up to `attempts` retained rows, classifying each row attempt by its
 /// own admission (#427). A row attempt advances one row by one stage, so it makes at most one
 /// dispatch. A refused dispatch is decided before anything enters, so nothing nests inside it:
 /// the attempt was refused only if a refusal was counted and no admitted dispatch returned.
 /// A refusal on one row never excuses another row, and a refusal nested inside an admitted
-/// dispatch is not that row's own. Stops at the first progressed row. `None` means no row was
-/// attempted.
-pub fn nested_rows_pass(
+/// dispatch is not that row's own. Stops at the first progressed row or when no further row was
+/// attempted. `None` means no row was attempted.
+pub fn nested_rows_pass<R: Into<NestedRowAttempt>>(
     attempts: usize,
     counts: impl Fn() -> AdmissionCounts,
-    mut redrive_one: impl FnMut() -> bool,
+    mut redrive_one: impl FnMut() -> R,
 ) -> (bool, Option<NestedChildRedrive>) {
     let mut pass = None;
     for _ in 0..attempts {
         let before = counts();
-        let progressed = redrive_one();
+        let progressed = match redrive_one().into() {
+            NestedRowAttempt::NotAttempted => break,
+            NestedRowAttempt::Attempted { progressed } => progressed,
+        };
         let after = counts();
         let refused = after.refusals != before.refusals && after.admitted == before.admitted;
         pass = fold_nested_child_redrive(pass, nested_child_redrive(progressed, refused));

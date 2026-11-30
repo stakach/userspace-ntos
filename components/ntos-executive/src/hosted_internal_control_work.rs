@@ -566,7 +566,10 @@ impl Work {
     }
 }
 
-unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {
+unsafe fn redrive_one(
+    handler: *mut ExecNtHandler, nested_ready_only: bool,
+) -> nt_component_suspension::NestedRowAttempt {
+    use nt_component_suspension::NestedRowAttempt;
     let _durable = crate::allocator::enter_durable();
     let observe = nested_ready_only
         && crate::driver_launch::hosted_connect_pending_reply_published();
@@ -580,7 +583,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
                 false, false, false, false, admission_before,
                 crate::driver_launch::hosted_admission_counts());
         }
-        return false;
+        return NestedRowAttempt::NotAttempted;
     }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
     let Some((index, mut work)) = (0..count).find_map(|step| {
@@ -599,7 +602,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
                 false, false, false, false, admission_before,
                 crate::driver_launch::hosted_admission_counts());
         }
-        return false;
+        return NestedRowAttempt::NotAttempted;
     };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
         if observe {
@@ -610,7 +613,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
                 crate::driver_launch::hosted_admission_counts());
         }
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        return false;
+        return NestedRowAttempt::NotAttempted;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
         index, work.source_instance, work.source.source_identity(),
@@ -649,7 +652,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     }
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
-    done || before != after
+    NestedRowAttempt::Attempted { progressed: done || before != after }
 }
 
 pub(super) unsafe fn redrive(handler: *mut ExecNtHandler) {

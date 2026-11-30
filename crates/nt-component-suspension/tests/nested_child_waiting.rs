@@ -55,7 +55,10 @@ mod a_pass_of_several_runners {
 
 mod one_runner_over_several_rows {
     use core::cell::Cell;
-    use nt_component_suspension::{nested_rows_pass, AdmissionCounts, NestedChildRedrive, NestedChildRedrive::*};
+    use nt_component_suspension::{
+        nested_rows_pass, AdmissionCounts, NestedChildDecision, NestedChildRedrive,
+        NestedChildRedrive::*, NestedRowAttempt,
+    };
 
     /// One row attempt: whether it progressed, how many dispatches were refused admission and
     /// how many admitted dispatches returned or yielded during it (nested ones included).
@@ -78,6 +81,44 @@ mod one_runner_over_several_rows {
             });
             row.progressed
         })
+    }
+
+    fn run_with_unselected_turn(
+        row: Option<Row>, attempts: usize,
+    ) -> (bool, Option<NestedChildRedrive>) {
+        let counts = Cell::new(AdmissionCounts::default());
+        let turns = Cell::new(0usize);
+        let result = nested_rows_pass(attempts, || counts.get(), || {
+            turns.set(turns.get() + 1);
+            if turns.get() != 1 { return NestedRowAttempt::NotAttempted; }
+            let Some(row) = row else { return NestedRowAttempt::NotAttempted; };
+            counts.set(AdmissionCounts {
+                refusals: row.refused,
+                admitted: row.admitted,
+            });
+            NestedRowAttempt::Attempted { progressed: row.progressed }
+        });
+        result
+    }
+
+    #[test]
+    fn an_unselected_turn_does_not_quarantine_an_earlier_refused_row() {
+        // KVM 46422880321: the selected internal-control row was refused before entry, then
+        // the next selector turn found no eligible row. Only the selected row has an effect.
+        let (progressed, outcome) = run_with_unselected_turn(Some(REFUSED), 3);
+        assert_eq!((progressed, outcome), (false, Some(Waiting)));
+        assert_eq!(outcome.unwrap().decision(), NestedChildDecision::RestoreParent);
+    }
+
+    #[test]
+    fn an_unselected_turn_does_not_hide_an_uncertain_selected_row() {
+        assert_eq!(run_with_unselected_turn(Some(UNCERTAIN), 3),
+            (false, Some(Uncertain)));
+    }
+
+    #[test]
+    fn no_selected_row_records_no_row_outcome() {
+        assert_eq!(run_with_unselected_turn(None, 3), (false, None));
     }
 
     #[test]
