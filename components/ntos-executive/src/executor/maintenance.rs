@@ -233,6 +233,9 @@ pub(super) unsafe fn maintain(
     }
     let mut start_child_steps = 0;
     'queued_callback_settlement: loop {
+        if lp.ingress.root_add_device_turn.is_none() {
+            lp.ingress.root_start_prerequisite = None;
+        }
         // Every receive below arms the turn's retry shot unless this pass finds its child
         // awaiting a lane going idle (#420).
         set_root_add_device_awaiting_lane(false);
@@ -335,18 +338,51 @@ pub(super) unsafe fn maintain(
             queued_callback_exclusive, queued_callback_unsettled,
             generic_file_unsettled, hook_source_unsettled,
         );
+        // A certified no-entry AddDevice child may have transferred its receipt
+        // to one retained START. Its later child yields remain eligible under this
+        // exact parked turn; the ordinary newest-START selector stays fenced.
+        let exact_start_child = lp.ingress.root_start_prerequisite.as_ref().and_then(|chain| {
+            let turn = lp.ingress.root_add_device_turn.as_ref()?;
+            let exact = ParkedRootAddDevicePermit::retained(turn, &*nt_handler).is_some();
+            let epoch = crate::driver_launch::hosted_admission_epoch();
+            let (ticket, route) = chain.selected_start();
+            let candidate = crate::driver_launch::exact_start_child_candidate(ticket, route, epoch);
+            let starts: &[nt_driver_start::StartChildCandidate] = candidate.as_ref()
+                .map(core::slice::from_ref).unwrap_or(&[]);
+            match chain.select_next_child(turn, turn.owner(), exact, epoch, starts) {
+                nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } =>
+                    Some((ticket, route)),
+                nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle => None,
+            }
+        });
         if start_child_steps < 64
-            && local_add_device.is_none()
-            && !add_device_exclusive
             && !queued_callback_exclusive
             && !queued_callback_unsettled
             && !generic_file_unsettled
             && !hook_source_unsettled
         {
-            let ran_start_child = {
+            let (ran_start_child, exact_start_returned) = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
-                crate::driver_launch::run_one_pending_start_child_step()
+                if let Some((ticket, route)) = exact_start_child {
+                    let turn = lp.ingress.root_add_device_turn.as_ref()
+                        .expect("retained START has a parked AddDevice turn");
+                    let progress = crate::driver_launch::run_one_exact_start_prerequisite_child_step(
+                        ticket, route,
+                        || ParkedRootAddDevicePermit::retained(turn, &*nt_handler).is_some(),
+                    );
+                    (
+                        progress != crate::driver_launch::ExactStartPrerequisiteProgress::Blocked,
+                        progress == crate::driver_launch::ExactStartPrerequisiteProgress::Returned,
+                    )
+                } else if local_add_device.is_none() && !add_device_exclusive {
+                    (crate::driver_launch::run_one_pending_start_child_step(), false)
+                } else {
+                    (false, false)
+                }
             };
+            if exact_start_returned {
+                lp.ingress.root_start_prerequisite = None;
+            }
             if ran_start_child {
                 start_child_steps += 1;
                 match settle_queued_callbacks() {
@@ -417,6 +453,17 @@ pub(super) unsafe fn maintain(
         // A finite root pass cannot admit another AddDevice while ready START children
         // may remain. Continue ordinary maintenance and take a fresh root retry shot.
         if start_child_steps == 64 {
+            if lp.ingress.root_add_device_turn.is_some() {
+                // Ready local work still exists, so a lane-idle-only wait would
+                // never wake this turn. Arm one finite retry shot for the next pass.
+                set_root_add_device_awaiting_lane(false);
+                if !prepare_parked_add_device_receive(&mut lp.ingress.root_add_device_turn) {
+                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    lp.exit.stop_ssn = 0;
+                    lp.exit.record(b"start-prerequisite-budget-retry");
+                    return ControlFlow::Break(Turn::Exit);
+                }
+            }
             break 'queued_callback_settlement;
         }
         // The prior START child deposit can make its kept parent retryable. Resume that
@@ -461,7 +508,7 @@ pub(super) unsafe fn maintain(
                 }
                 lp.ingress.root_add_device_turn = Some(turn);
                 match release_root_add_device_turn(&mut lp.ingress.root_add_device_turn, owner) {
-                    Ok(()) => {}
+                    Ok(()) => { lp.ingress.root_start_prerequisite = None; }
                     Err(reason) => {
                         lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                         lp.exit.stop_ssn = 0;
@@ -484,6 +531,7 @@ pub(super) unsafe fn maintain(
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             redrive_flat_root_add_device_selected(&mut nt_handler, ready);
             if root_add_device_still_parked(&nt_handler, ready) {
+                lp.ingress.root_start_prerequisite = None;
                 lp.ingress.root_add_device_turn = Some(nt_driver_start::AddDeviceRootTurn::new(ready));
                 ROOT_ADD_DEVICE_EXCLUSIVE.store(true, Ordering::Release);
                 continue;
@@ -491,6 +539,7 @@ pub(super) unsafe fn maintain(
             break;
         };
         if lp.ingress.root_add_device_turn.is_none() {
+            lp.ingress.root_start_prerequisite = None;
             lp.ingress.root_add_device_turn = Some(nt_driver_start::AddDeviceRootTurn::new(reservation));
             ROOT_ADD_DEVICE_EXCLUSIVE.store(true, Ordering::Release);
         }
@@ -504,6 +553,7 @@ pub(super) unsafe fn maintain(
             let turn = lp.ingress.root_add_device_turn.as_ref().expect("parked AddDevice turn");
             if resume_add_device_start_prerequisite(
                 turn, nt_handler as *const _, reservation, step, witness,
+                &mut lp.ingress.root_start_prerequisite,
             ) {
                 // Only the matching START ticket was resumed. The AddDevice batch still
                 // waits on its original lane epoch; take a new root selection shot.
@@ -602,6 +652,7 @@ pub(super) unsafe fn maintain(
                 lp.exit.record(reason);
                 return ControlFlow::Break(Turn::Exit);
             }
+            lp.ingress.root_start_prerequisite = None;
             break;
         }
         if !awaiting_connect_child && !ran_child
@@ -614,7 +665,10 @@ pub(super) unsafe fn maintain(
             match fail_parked_root_add_device(
                 &mut nt_handler, &mut lp.ingress.root_add_device_turn, reservation,
             ) {
-                Ok(true) => break,
+                Ok(true) => {
+                    lp.ingress.root_start_prerequisite = None;
+                    break;
+                }
                 Ok(false) => {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;

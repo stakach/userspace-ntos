@@ -115,6 +115,9 @@ pub(super) struct Ingress {
     pub(super) delay_queue: *mut nt_delay_execution::Queue,
     pub(super) receive_boundary: Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>,
     pub(super) root_add_device_turn: Option<RootAddDeviceTurn>,
+    /// Exact START selected by one certified AddDevice no-entry refusal. This is
+    /// selection metadata; the kept START row still owns its physical Reply.
+    pub(super) root_start_prerequisite: Option<RootStartPrerequisite>,
     pub(super) add_device_selection_evidence: nt_driver_start::AddDeviceSelectionEvidence<RootAddDeviceOwner>,
     pub(super) root_queued_callback_turn: Vec<RootQueuedCallbackTurn>,
     #[cfg(not(feature = "mup-provider-kernel-only"))]

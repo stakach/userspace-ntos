@@ -12371,6 +12371,7 @@ pub(crate) unsafe fn service_sec_image(
     // STATIC because the win32k dispatch arm's nested pump ticks it too (see `w32_census_enter`).
     CENSUS_LAST_DUMP.store(last_progress_t, Ordering::Relaxed);
     let root_add_device_turn: Option<RootAddDeviceTurn> = None;
+    let root_start_prerequisite: Option<RootStartPrerequisite> = None;
     let add_device_selection_evidence = nt_driver_start::AddDeviceSelectionEvidence::new(64);
     let root_queued_callback_turn: Vec<RootQueuedCallbackTurn> = Vec::new();
     let memory_context = ExecLoopCtx {
@@ -12410,6 +12411,7 @@ pub(crate) unsafe fn service_sec_image(
             delay_queue,
             receive_boundary: None,
             root_add_device_turn,
+            root_start_prerequisite,
             add_device_selection_evidence,
             root_queued_callback_turn,
             #[cfg(not(feature = "mup-provider-kernel-only"))]
@@ -14736,6 +14738,7 @@ enum RootAddDeviceOwner {
 /// The turn retains no ingress: a Call received while it is parked runs or is deferred to its
 /// own ingress row like any other (#420).
 type RootAddDeviceTurn = nt_driver_start::AddDeviceRootTurn<RootAddDeviceOwner, core::convert::Infallible>;
+type RootStartPrerequisite = nt_driver_start::RetainedStartPrerequisite<RootAddDeviceOwner>;
 type RootQueuedCallbackTurn = nt_component_suspension::RootChildTurn<
     crate::driver_launch::QueuedCallbackSelector,
     Vec<crate::spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress>,
@@ -15622,7 +15625,11 @@ unsafe fn resume_add_device_start_prerequisite(
     owner: RootAddDeviceOwner,
     step: NestedChildStep,
     witness: nt_driver_start::RefusedFileChild,
+    retained: &mut Option<RootStartPrerequisite>,
 ) -> bool {
+    // One parked AddDevice turn retains at most one START chain. A fresh refusal
+    // cannot replace an unfinished chain or borrow its no-effect observation.
+    if retained.is_some() { return false; }
     let nt_driver_start::RefusedFileChild::NoEntry { route, epoch, .. } = witness else {
         return false;
     };
@@ -15644,9 +15651,17 @@ unsafe fn resume_add_device_start_prerequisite(
     ]);
     let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } = selected
     else { return false; };
-    let resumed = crate::driver_launch::resume_refused_start_prerequisite(
+    let progress = crate::driver_launch::resume_refused_start_prerequisite(
         ticket, route, epoch, step, exact,
     );
+    if progress == crate::driver_launch::ExactStartPrerequisiteProgress::Retained {
+        *retained = RootStartPrerequisite::after_transfer(
+            turn, owner, exact(), epoch, witness, selected,
+        );
+    }
+    // A real return is already held for the START caller's exact ticket. No
+    // retained chain remains to prevent a later refusal selecting another route.
+    let resumed = progress != crate::driver_launch::ExactStartPrerequisiteProgress::Blocked;
     trace_add_device_prerequisite(4, epoch, [ticket, u64::from(resumed), 0, 0, 0, 0]);
     resumed
 }

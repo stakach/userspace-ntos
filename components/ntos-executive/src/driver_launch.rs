@@ -235,6 +235,56 @@ pub(crate) unsafe fn run_one_pending_start_child_step() -> bool {
     true
 }
 
+/// Outcome of one exact START prerequisite step while AddDevice owns the root turn.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ExactStartPrerequisiteProgress {
+    /// No child receipt was transferred; the retained owner waits for a real wake.
+    Blocked,
+    /// A receipt was deposited, but the exact START still owns a kept pump.
+    Retained,
+    /// The exact START returned and its caller now owns a collectible result.
+    Returned,
+}
+
+/// Run one newly yielded File child of the retained START prerequisite. The parked
+/// AddDevice permit and the START's physical route are checked at every selection;
+/// an ordinary START cannot take this exclusive root turn.
+pub(crate) unsafe fn run_one_exact_start_prerequisite_child_step(
+    ticket: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    mut add_device_exact: impl FnMut() -> bool,
+) -> ExactStartPrerequisiteProgress {
+    use ExactStartPrerequisiteProgress::*;
+    let epoch = hosted_admission_epoch();
+    if !add_device_exact() || !hosted_backend_pumps::exact_start_resume_allowed() {
+        return Blocked;
+    }
+    let Some(claim) = hosted_backend_pumps::claim_exact_start_child(ticket, route, epoch) else {
+        return Blocked;
+    };
+    if !add_device_exact() {
+        hosted_backend_pumps::release_start_child(claim, None);
+        return Blocked;
+    }
+    let before = hosted_admission_counts();
+    let step = crate::service_sec_image::drive_one_nested_file_child_step();
+    if !step.ran_child() && hosted_admission_counts().refusals != before.refusals {
+        hosted_backend_pumps::release_start_child(claim, Some(epoch));
+        return Blocked;
+    }
+    // The claimed parent owns the one-use observation even if the AddDevice permit
+    // changed during child work. Return it to that exact kept row before any redrive.
+    let Ok(id) = hosted_backend_pumps::deposit_start_child(claim, step) else {
+        unreachable!("claimed exact START child changed while its owner was removed");
+    };
+    if add_device_exact() {
+        if hosted_backend_pumps::redrive_exact_start(id, route) {
+            return Returned;
+        }
+    }
+    Retained
+}
+
 /// The AddDevice runner already made a certified no-entry pass. Transfer that
 /// one-use observation to its exact retained START prerequisite; do not rerun the
 /// generic nested selector or any unrelated kept backend parent.
@@ -244,23 +294,26 @@ pub(crate) unsafe fn resume_refused_start_prerequisite(
     epoch: u64,
     step: crate::service_sec_image::NestedChildStep,
     mut add_device_exact: impl FnMut() -> bool,
-) -> bool {
+) -> ExactStartPrerequisiteProgress {
+    use ExactStartPrerequisiteProgress::*;
     if step.ran_child() || !add_device_exact()
         || !hosted_backend_pumps::exact_start_resume_allowed()
-    { return false; }
+    { return Blocked; }
     let Some(claim) = hosted_backend_pumps::claim_exact_start_child(ticket, route, epoch) else {
-        return false;
+        return Blocked;
     };
     if !add_device_exact() {
         hosted_backend_pumps::release_start_child(claim, None);
-        return false;
+        return Blocked;
     }
     let Ok(id) = hosted_backend_pumps::deposit_start_child(claim, step) else {
-        return false;
+        return Blocked;
     };
-    if !add_device_exact() { return false; }
-    let _ = hosted_backend_pumps::redrive_exact_start(id);
-    true
+    if add_device_exact() && hosted_backend_pumps::redrive_exact_start(id, route) {
+        Returned
+    } else {
+        Retained
+    }
 }
 
 pub(crate) fn matching_start_child_candidates(
@@ -268,6 +321,14 @@ pub(crate) fn matching_start_child_candidates(
     epoch: u64,
 ) -> [nt_driver_start::StartChildCandidate; 2] {
     hosted_backend_pumps::matching_start_child_candidates(route, epoch)
+}
+
+pub(crate) fn exact_start_child_candidate(
+    ticket: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+) -> Option<nt_driver_start::StartChildCandidate> {
+    hosted_backend_pumps::exact_start_child_candidate(ticket, route, epoch)
 }
 
 /// A deposited child makes its exact retained START parent eligible for one root resume.

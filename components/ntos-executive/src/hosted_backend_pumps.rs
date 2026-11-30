@@ -332,7 +332,14 @@ fn start_matches_route(
     route: nt_component_suspension::peer_registry::PeerRoute,
     epoch: u64,
 ) -> bool {
-    if !claimable_start_child(row, epoch) { return false; }
+    claimable_start_child(row, epoch) && start_same_physical_route(row, route)
+}
+
+fn start_same_physical_route(
+    row: &KeptBackend,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> bool {
+    if row.start_irp_id.is_none() { return false; }
     let Continuation::File(continuation) = &row.continuation else { return false; };
     continuation.ingress_route == route
         && instance(continuation.inst).is_some_and(|current| {
@@ -340,6 +347,28 @@ fn start_matches_route(
                 && current.tcb == route.identity().executor
         })
         && hosted_ingress_sources::primary_route(continuation.inst) == Some(route)
+}
+
+/// Read-only exact prerequisite probe. A numeric ticket is only a selector: the
+/// claim below repeats every route, instance, executor and readiness check before
+/// removing the physical owner from the kept table.
+pub(super) fn exact_start_child_candidate(
+    id: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+) -> Option<nt_driver_start::StartChildCandidate> {
+    let mut candidate = None;
+    kept().inspect_kept(|current, row| {
+        if current == id && start_matches_route(row, route, epoch) {
+            candidate = Some(nt_driver_start::StartChildCandidate {
+                ticket: id,
+                route,
+                child_ready: true,
+                refused_at_epoch: row.refused_child_epoch,
+            });
+        }
+    });
+    candidate
 }
 
 /// Remove only the chosen START. A reused ticket or changed physical route never
@@ -443,8 +472,13 @@ pub(super) unsafe fn redrive() -> usize {
     let younger_owner = crate::driver_launch::unsettled_queued_callback()
         || crate::service_sec_image::root_queued_callback_exclusive_pending()
         || crate::driver_launch::generic_file_pump_unsettled_after(0);
+    // The parked AddDevice turn may have one recorded START prerequisite. Generic
+    // root restores cannot return that START behind the retained chain or enter
+    // an unrelated START; only the route-checked exact redrive below may do so.
+    let start_fenced = younger_owner
+        || crate::service_sec_image::root_add_device_exclusive_pending();
     let ready = |kept: &KeptBackend| kept.continuation.retryable()
-        && (kept.start_irp_id.is_none() || !younger_owner);
+        && (kept.start_irp_id.is_none() || !start_fenced);
     let count = kept().resumable(ready).count();
     if count == 0 || ids.try_reserve(count).is_err() { return 0; }
     ids.extend(kept().resumable(ready));
@@ -464,14 +498,19 @@ pub(super) unsafe fn redrive() -> usize {
 
 /// Resume one deposited START certificate while its matching AddDevice turn remains
 /// parked. The ordinary redrive's younger-owner and scoped-SCSI fences still apply.
-pub(super) unsafe fn redrive_exact_start(id: u64) -> bool {
+pub(super) unsafe fn redrive_exact_start(
+    id: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> bool {
     if !exact_start_resume_allowed() {
         trace_exact_start_redrive(1, id, false);
         return false;
     }
     let mut eligible = false;
     kept().inspect_kept(|current, row| {
-        if current == id { eligible = row.start_irp_id.is_some() && row.continuation.retryable(); }
+        if current == id {
+            eligible = start_same_physical_route(row, route) && row.continuation.retryable();
+        }
     });
     if !eligible {
         trace_exact_start_redrive(2, id, false);
@@ -481,6 +520,13 @@ pub(super) unsafe fn redrive_exact_start(id: u64) -> bool {
         trace_exact_start_redrive(3, id, false);
         return false;
     };
+    if !start_same_physical_route(&parent, route) || !parent.continuation.retryable() {
+        if kept().unfinished(id, parent).is_err() {
+            unreachable!("exact START owner lost its kept backend row");
+        }
+        trace_exact_start_redrive(2, id, false);
+        return false;
+    }
     trace(b"start-prerequisite-resume", id);
     let returned = resume_claimed_backend(id, parent);
     if returned {

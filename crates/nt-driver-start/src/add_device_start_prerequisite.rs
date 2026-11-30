@@ -54,6 +54,11 @@ pub struct RetainedStartPrerequisite<O> {
 }
 
 impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
+    /// Metadata for a read-only candidate probe; the native kept row still grants authority.
+    pub fn selected_start(&self) -> (u64, PeerRoute) {
+        (self.ticket, self.route)
+    }
+
     /// Keep one certain, exact refusal's selected START after its child observation
     /// was transferred. A stale or uncertain witness cannot seed a continuation.
     pub fn after_transfer<I>(
