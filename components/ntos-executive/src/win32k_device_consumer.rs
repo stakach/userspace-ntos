@@ -300,7 +300,7 @@ pub(crate) unsafe fn try_ensure_projection(
     Ok(address)
 }
 
-/// Compatibility entry for remaining File-object, source-probe, and monitor IOCTL callers.
+/// Compatibility entry for remaining File-object callers.
 /// Migrate those callers to retained Busy ownership before removing this blocking wrapper.
 pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Result<u64, i32> {
     loop {
@@ -316,14 +316,16 @@ pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Resul
 }
 
 #[cfg(feature = "source-irp-integration")]
-pub(crate) unsafe fn retain_probe_projection(
+pub(crate) unsafe fn try_retain_probe_projection(
     device: nt_io_manager::DeviceId,
-) -> Result<nt_io_manager::HostedDevicePointerRegistration, i32> {
-    let address = ensure_projection(device)?;
-    let registration = live_consumer()?.projections.iter()
+) -> Result<nt_io_manager::HostedDevicePointerRegistration, ProjectionError> {
+    let address = try_ensure_projection(device)?;
+    let registration = live_consumer().map_err(ProjectionError::Status)?.projections.iter()
         .find(|row| row.device == device && row.address == address && row.bound)
-        .and_then(|row| row.registration).ok_or(STATUS_DEVICE_NOT_READY)?;
-    io_manager_mut().reference_hosted_device_pointer(registration).map_err(|status| status.raw())?;
+        .and_then(|row| row.registration)
+        .ok_or(ProjectionError::Status(STATUS_DEVICE_NOT_READY))?;
+    io_manager_mut().reference_hosted_device_pointer(registration)
+        .map_err(|status| ProjectionError::Status(status.raw()))?;
     Ok(registration)
 }
 

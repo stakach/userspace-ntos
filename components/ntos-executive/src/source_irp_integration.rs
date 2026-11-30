@@ -83,6 +83,8 @@ enum Phase {
     Start,
     /// The mounted Device owns installed names; exact File I/O is retained by the closure.
     MountedImage(MountedImageClosure),
+    /// The checked module and entry are owned; only PDO projection may retry on pool Busy.
+    Projection { entry: u64 },
     Dispatch { entry: u64, mode: usize },
     Retire,
     Release,
@@ -243,6 +245,7 @@ unsafe fn step(handler: *mut ExecNtHandler) -> Step {
             Err(status) => Step::Finished(Err(status)),
         },
         Phase::MountedImage(closure) => mounted_image(closure),
+        Phase::Projection { entry } => project(entry),
         Phase::Dispatch { entry, mode } => dispatch(entry, mode),
         Phase::Retire => retire(handler),
         Phase::Release => Step::Finished(release()),
@@ -332,26 +335,67 @@ unsafe fn mounted_image(mut closure: MountedImageClosure) -> Step {
     }
 }
 
-/// The checked image is mapped: retain its load, resolve the entry and pin the exact target.
+/// The checked image is mapped: retain its load and resolve its entry exactly once.
 unsafe fn loaded(base: u64, size: u32) -> Result<Step, i32> {
     let handle = image_loader::module_handle(base, size).ok_or(0xc000_0008u32 as i32)?;
     image_loader::acquire_load(handle)?;
     owner().module = Some(handle);
     let entry = image_loader::probe_export(handle, &owner().export, 1, true)
         .ok_or(0xc000_0139u32 as i32)?;
-    let registration = crate::driver_launch::win32k_device_consumer::retain_probe_projection(
+    owner().phase = Phase::Projection { entry };
+    Ok(Step::Progress)
+}
+
+/// A pre-effect pool Busy keeps the same checked module and entry. Every retry validates the
+/// physical lane whose VSpace received the load before taking another projection reference.
+unsafe fn project(entry: u64) -> Step {
+    let Some((route, source)) = owner().lane else {
+        owner().phase = Phase::Projection { entry };
+        owner().indeterminate = true;
+        return Step::Wait;
+    };
+    if runtime::physical_source(route).ok() != Some(source) {
+        owner().phase = Phase::Projection { entry };
+        owner().indeterminate = true;
+        return Step::Wait;
+    }
+    let registration = match crate::driver_launch::win32k_device_consumer::try_retain_probe_projection(
         owner().device,
-    )?;
+    ) {
+        Ok(registration) => registration,
+        Err(crate::driver_launch::win32k_device_consumer::ProjectionError::BusyNoEffect) => {
+            owner().phase = Phase::Projection { entry };
+            return Step::Wait;
+        }
+        Err(crate::driver_launch::win32k_device_consumer::ProjectionError::Indeterminate)
+        | Err(crate::driver_launch::win32k_device_consumer::ProjectionError::Status(_)) => {
+            // An allocation or registration may have entered; keep the module and stop replay.
+            owner().phase = Phase::Projection { entry };
+            owner().indeterminate = true;
+            return Step::Wait;
+        }
+    };
     owner().registration = Some(registration);
     // Keep one reference in the projection ledger (fences projection retirement), plus an
     // independently owned canonical receipt (fences target destruction on uncertain dispatch).
     let io = crate::driver_launch::io_manager_mut();
-    io.reference_hosted_device_pointer(registration).map_err(|status| status.raw())?;
-    let reference = io.take_hosted_device_pointer_reference(registration).map_err(|status| status.raw())?;
+    if io.reference_hosted_device_pointer(registration).is_err() {
+        owner().phase = Phase::Projection { entry };
+        owner().indeterminate = true;
+        return Step::Wait;
+    }
+    let reference = match io.take_hosted_device_pointer_reference(registration) {
+        Ok(reference) => reference,
+        Err(_) => {
+            owner().phase = Phase::Projection { entry };
+            owner().indeterminate = true;
+            return Step::Wait;
+        }
+    };
     owner().reference = Some(reference);
     owner().baseline = Some(crate::driver_launch::source_observability::probe_snapshot());
     owner().phase = Phase::Dispatch { entry, mode: 0 };
-    Ok(Step::Progress)
+    Step::Progress
 }
 
 unsafe fn dispatch(entry: u64, mode: usize) -> Step {
