@@ -763,9 +763,14 @@ impl Work {
         if !self.source_pdo.as_ref().is_some_and(|reference| {
             reference.is_held() && reference.device_id() == canonical_pdo
         }) { return false; }
-        let projected_pdo = match crate::win32k_device_consumer::ensure_projection(canonical_pdo) {
+        let projected_pdo = match crate::win32k_device_consumer::try_ensure_projection(canonical_pdo) {
             Ok(address) => address,
-            Err(_) => return false,
+            Err(crate::win32k_device_consumer::ProjectionError::BusyNoEffect) => return false,
+            Err(crate::win32k_device_consumer::ProjectionError::Indeterminate) => {
+                self.indeterminate = true;
+                return false;
+            }
+            Err(crate::win32k_device_consumer::ProjectionError::Status(_)) => return false,
         };
         self.projected_pdo = Some(projected_pdo);
         let source_allocation = self.source_allocation.as_ref()

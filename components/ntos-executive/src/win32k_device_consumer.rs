@@ -201,23 +201,35 @@ pub(crate) unsafe fn bind_projection(
     Ok(())
 }
 
+/// A projection can only be retried when the pool lock was unavailable before allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProjectionError {
+    BusyNoEffect,
+    Indeterminate,
+    Status(i32),
+}
+
 /// Project any canonical opening or attachment-top Device into win32k's VSpace. One durable
 /// registration is shared by all File projections for that Device, including after handle close.
-pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Result<u64, i32> {
+/// Pool acquisition is one attempt. Busy occurs before a new Projection row or native body
+/// exists, so a retained caller may retry with its original owner and Reply intact.
+pub(crate) unsafe fn try_ensure_projection(
+    device: nt_io_manager::DeviceId,
+) -> Result<u64, ProjectionError> {
     let _durable = crate::allocator::enter_durable();
-    let consumer = live_consumer()?;
+    let consumer = live_consumer().map_err(ProjectionError::Status)?;
     if let Some(row) = consumer.projections.iter().find(|row| row.device == device) {
         if row.bound && row.registration.is_some() {
             return Ok(row.address);
         }
         if row.owned_allocation.is_none() {
-            return Err(STATUS_DEVICE_NOT_READY);
+            return Err(ProjectionError::Status(STATUS_DEVICE_NOT_READY));
         }
     }
     let io = io_manager_mut();
-    let record = io.device(device).ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+    let record = io.device(device).ok_or(ProjectionError::Status(STATUS_INVALID_DEVICE_REQUEST))?;
     if record.delete_pending || record.stack_size == 0 || io.driver(record.driver_id).is_none() {
-        return Err(STATUS_INVALID_DEVICE_REQUEST);
+        return Err(ProjectionError::Status(STATUS_INVALID_DEVICE_REQUEST));
     }
     let (device_type, flags, characteristics, stack_size) = (
         record.device_type.0,
@@ -229,19 +241,26 @@ pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Resul
     let driver_size = nt_io_manager::WDM_X64_DRIVER_OBJECT_SIZE as u64;
     let extension_size = nt_io_manager::WDM_X64_DRIVER_EXTENSION_SIZE as u64;
     let device_size = nt_io_manager::WdmDeviceObjectAllocationLayout::plan(0)
-        .map_err(|_| STATUS_INVALID_PARAMETER)?.allocation_size() as u64;
+        .map_err(|_| ProjectionError::Status(STATUS_INVALID_PARAMETER))?.allocation_size() as u64;
     let size = driver_size + extension_size + device_size;
     let (base, address) = if let Some(row) = consumer.projections.iter().find(|row| row.device == device) {
-        let allocation = row.owned_allocation.ok_or(STATUS_DEVICE_NOT_READY)?;
+        let allocation = row.owned_allocation.ok_or(ProjectionError::Status(STATUS_DEVICE_NOT_READY))?;
         let (base, recorded_size) = (allocation.address(), allocation.length());
         if recorded_size != size || row.address != base + driver_size + extension_size {
-            return Err(STATUS_INVALID_DEVICE_REQUEST);
+            return Err(ProjectionError::Status(STATUS_INVALID_DEVICE_REQUEST));
         }
         (base, row.address)
     } else {
-        consumer.projections.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        let allocation = crate::win32k_subsystem::allocate_root_provider_pool_allocation(size)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        consumer.projections.try_reserve(1)
+            .map_err(|_| ProjectionError::Status(STATUS_INSUFFICIENT_RESOURCES))?;
+        let allocation = crate::win32k_subsystem::try_allocate_root_provider_pool_allocation(size)
+            .map_err(|error| match error {
+                crate::win32k_subsystem::RootPoolError::BusyNoEffect => ProjectionError::BusyNoEffect,
+                crate::win32k_subsystem::RootPoolError::Indeterminate => ProjectionError::Indeterminate,
+                crate::win32k_subsystem::RootPoolError::InvalidIdentity
+                    | crate::win32k_subsystem::RootPoolError::InsufficientResources =>
+                    ProjectionError::Status(STATUS_INSUFFICIENT_RESOURCES),
+            })?;
         let base = allocation.address();
         let address = base + driver_size + extension_size;
         // Retain the exact pool allocation even if native body initialization fails.
@@ -263,7 +282,7 @@ pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Resul
             driver_extension: base + driver_size,
             ..Default::default()
         },
-    ).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    ).map_err(|_| ProjectionError::Status(STATUS_INVALID_PARAMETER))?;
     core::ptr::write_bytes((base + driver_size) as *mut u8, 0, extension_size as usize);
     nt_io_manager::write_wdm_device_object(
         core::slice::from_raw_parts_mut(address as *mut u8, device_size as usize),
@@ -276,9 +295,24 @@ pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Resul
             stack_size,
             ..Default::default()
         },
-    ).map_err(|_| STATUS_INVALID_PARAMETER)?;
-    bind_projection(address, device)?;
+    ).map_err(|_| ProjectionError::Status(STATUS_INVALID_PARAMETER))?;
+    bind_projection(address, device).map_err(ProjectionError::Status)?;
     Ok(address)
+}
+
+/// Compatibility entry for remaining File-object, source-probe, and monitor IOCTL callers.
+/// Migrate those callers to retained Busy ownership before removing this blocking wrapper.
+pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Result<u64, i32> {
+    loop {
+        match try_ensure_projection(device) {
+            Ok(address) => return Ok(address),
+            Err(ProjectionError::BusyNoEffect) => crate::yield_now(),
+            Err(ProjectionError::Status(status)) => return Err(status),
+            Err(ProjectionError::Indeterminate) => {
+                crate::provider_bugcheck::report(0xc4, [device.raw(), 0, 0, 122]);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "source-irp-integration")]
