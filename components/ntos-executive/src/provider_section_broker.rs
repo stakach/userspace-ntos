@@ -34,6 +34,13 @@ const RETRY_DELAY: u64 = 1_000_000;
 pub(crate) enum SubmitResult {
     Ready((i32, u64, u64, u64)),
     Deferred,
+    EffectUncertain,
+}
+
+enum CreateFailure { Definite(u32), EffectUncertain }
+
+impl From<u32> for CreateFailure {
+    fn from(status: u32) -> Self { Self::Definite(status) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,7 +58,7 @@ enum Publication {
 
 impl Publication {
     unsafe fn prepare(handler: &mut ExecNtHandler, reserved: ReservedGenericDataSection,
-        physical: Option<PhysicalSource>) -> Result<Self, u32> {
+        physical: Option<PhysicalSource>) -> Result<Self, crate::provider_mm_section_objects::PrepareFailure> {
         match physical {
             None => Ok(Self::Handle(reserved)),
             Some(physical) => crate::provider_mm_section_objects::prepare(handler, reserved, physical)
@@ -146,19 +153,96 @@ static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static EXECUTING: AtomicBool = AtomicBool::new(false);
 
+struct CaptureWork {
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    caller: NativeHandleCaller,
+    reply: u64,
+    token: u64,
+    source: PhysicalSource,
+    packet: u64,
+    length: u64,
+    generation: u64,
+    op: u64,
+    bootstrap: bool,
+    phase: CapturePhase,
+    retry_100ns: u64,
+    uncertain: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CapturePhase {
+    Capture,
+    ReadyReply { status: i32, handle: u64 },
+    ReplyEntered,
+}
+
+static mut CAPTURES: Vec<Option<CaptureWork>> = Vec::new();
+static mut CAPTURE_EXECUTING: Vec<usize> = Vec::new();
+static CAPTURE_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+/// Admission owns the original physical Call before the root reads a component pool byte.
+pub(crate) unsafe fn submit_capture(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, caller: NativeHandleCaller,
+    reply: u64, source: PhysicalSource, op: u64, packet: u64, length: u64,
+    reserved: u64, generation: u64, bootstrap: bool,
+) -> SubmitResult {
+    use nt_io_manager::win32k_mm_section_wire as mm_wire;
+    let expected = if op == OP_CREATE { wire::PACKET_BYTES } else { mm_wire::PACKET_BYTES };
+    if reserved != 0 || packet == 0 || length != expected as u64 || generation == 0 {
+        return SubmitResult::Ready((STATUS_INVALID_PARAMETER as i32, 0, 0, 0));
+    }
+    if bootstrap && op != OP_CREATE_OBJECT {
+        return SubmitResult::Ready((STATUS_NOT_SUPPORTED as i32, 0, 0, 0));
+    }
+    let _durable = crate::allocator::enter_durable();
+    let token = match runtime::next_service_wait_token() {
+        Ok(token) if token != 0 => token,
+        _ => return SubmitResult::Ready((STATUS_INSUFFICIENT_RESOURCES as i32, 0, 0, 0)),
+    };
+    let slot = (&*core::ptr::addr_of!(CAPTURES)).iter().enumerate().find_map(|(index, row)|
+        (row.is_none() && !(&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index))
+            .then_some(index));
+    if slot.is_none() && (&mut *core::ptr::addr_of_mut!(CAPTURES)).try_reserve(1).is_err() {
+        return SubmitResult::Ready((STATUS_INSUFFICIENT_RESOURCES as i32, 0, 0, 0));
+    }
+    let work = CaptureWork {
+        route, dispatch, caller, reply, token, source, packet, length, generation, op,
+        bootstrap, phase: CapturePhase::Capture,
+        retry_100ns: crate::monotonic_time_100ns(), uncertain: false,
+    };
+    let index = if let Some(index) = slot {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work);
+        index
+    } else {
+        let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
+        rows.push(Some(work));
+        rows.len() - 1
+    };
+    if runtime::park_retained_service(route, token).is_err() {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take();
+        return SubmitResult::Ready((STATUS_INSUFFICIENT_RESOURCES as i32, 0, 0, 0));
+    }
+    SubmitResult::Deferred
+}
+
 unsafe fn position(owner: Owner, handle: u64) -> Option<usize> {
     (&*core::ptr::addr_of!(PENDING))
         .iter()
         .position(|entry| entry.owner == owner && entry.handle == handle)
 }
 
-unsafe fn decode_request(packet: u64, length: u64) -> Result<SectionCreateRequest, u32> {
-    if length != wire::PACKET_BYTES as u64 {
+unsafe fn position_owner(owner: Owner) -> Option<usize> {
+    (&*core::ptr::addr_of!(PENDING))
+        .iter()
+        .position(|entry| entry.owner == owner)
+}
+
+fn decode_request(bytes: &[u8]) -> Result<SectionCreateRequest, u32> {
+    if bytes.len() != wire::PACKET_BYTES {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let (_, bytes) =
-        crate::win32k_subsystem::capture_provider_pool_packet(packet, wire::PACKET_BYTES)?;
-    let request = wire::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let request = wire::decode(bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
     if request.allocation_attributes & SEC_IMAGE != 0 {
         return Err(STATUS_NOT_SUPPORTED);
     }
@@ -172,10 +256,9 @@ unsafe fn create(
     caller: NativeHandleCaller,
     request: SectionCreateRequest,
     physical: Option<PhysicalSource>,
-) -> Result<(u64, u64), u32> {
+    token: u64,
+) -> Result<(u64, u64), CreateFailure> {
     let owner_pi = handler.native_section_owner_pi(caller)?;
-    let token = spawn_hosts::shared_ingress::owner::runtime::next_service_wait_token()
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let owner = Owner {
         route,
         dispatch,
@@ -186,7 +269,7 @@ unsafe fn create(
         let pending = &mut *core::ptr::addr_of_mut!(PENDING);
         pending
             .try_reserve(1)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            .map_err(|_| CreateFailure::Definite(STATUS_INSUFFICIENT_RESOURCES))?;
         pending.push(Pending {
             owner,
             handle: 0,
@@ -209,17 +292,24 @@ unsafe fn create(
         Ok(reserved) => {
             let reserved = match Publication::prepare(handler, reserved, physical) {
                 Ok(reserved) => reserved,
-                Err(status) => {
+                Err(crate::provider_mm_section_objects::PrepareFailure::EffectUncertain { address }) => {
+                    let index = position(owner, 0).expect("uncertain Section prepare owner");
+                    let entry = &mut (&mut *core::ptr::addr_of_mut!(PENDING))[index];
+                    entry.handle = address;
+                    entry.phase = Phase::EffectUncertain;
+                    return Err(CreateFailure::EffectUncertain);
+                }
+                Err(crate::provider_mm_section_objects::PrepareFailure::Definite(status)) => {
                     if let Some(index) = position(owner, 0) {
                         (&mut *core::ptr::addr_of_mut!(PENDING)).swap_remove(index);
                     }
-                    return Err(status);
+                    return Err(CreateFailure::Definite(status));
                 }
             };
             let handle = reserved.value();
             let Some(index) = position(owner, 0) else {
                 reserved.abort(handler);
-                return Err(STATUS_INVALID_HANDLE);
+                return Err(STATUS_INVALID_HANDLE.into());
             };
             let mut reserved = Some(reserved);
             let active = {
@@ -236,7 +326,7 @@ unsafe fn create(
             if !active {
                 let reserved = reserved.unwrap();
                 reserved.abort(handler);
-                return Err(STATUS_INVALID_HANDLE);
+                return Err(STATUS_INVALID_HANDLE.into());
             }
             Ok((token, handle))
         }
@@ -244,14 +334,13 @@ unsafe fn create(
             if let Some(index) = position(owner, 0) {
                 (&mut *core::ptr::addr_of_mut!(PENDING)).swap_remove(index);
             }
-            Err(status)
+            Err(status.into())
         }
     }
 }
 
 pub(crate) unsafe fn submit(
     handler: &mut ExecNtHandler,
-    channel: &spawn_hosts::PumpChannel,
     route: PeerRoute,
     dispatch: LaneDispatchIdentity,
     caller: NativeHandleCaller,
@@ -259,19 +348,24 @@ pub(crate) unsafe fn submit(
     first: u64,
     second: u64,
     third: u64,
+    bytes: Option<&[u8]>,
+    token: u64,
+    reply: u64,
 ) -> SubmitResult {
     if !matches!(op, OP_CREATE | OP_CREATE_OBJECT) || third != 0 {
         return SubmitResult::Ready(dispatch_op(
             handler, route, dispatch, caller, op, first, second, third,
         ));
     }
+    let Some(bytes) = bytes else {
+        return SubmitResult::Ready((STATUS_INVALID_HANDLE as i32, 0, 0, 0));
+    };
     let decoded = if op == OP_CREATE_OBJECT {
         (|| {
             use nt_io_manager::win32k_mm_section_wire as mm_wire;
-            if second != mm_wire::PACKET_BYTES as u64 { return Err(STATUS_INVALID_PARAMETER); }
+            if bytes.len() != mm_wire::PACKET_BYTES { return Err(STATUS_INVALID_PARAMETER); }
             let physical = runtime::physical_source(route).map_err(|_| STATUS_INVALID_HANDLE)?;
-            let (_, bytes) = crate::win32k_subsystem::capture_provider_pool_packet(first, mm_wire::PACKET_BYTES)?;
-            let request = mm_wire::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let request = mm_wire::decode(bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if request.base.allocation_attributes & SEC_IMAGE != 0 { return Err(STATUS_NOT_SUPPORTED); }
             let capture = match request.file_source() {
                 mm_wire::SectionFileSource::Object(address) =>
@@ -281,7 +375,7 @@ pub(crate) unsafe fn submit(
             Ok((request.base, Some(physical), capture))
         })()
     } else {
-        decode_request(first, second).map(|request| (request, None, None))
+        decode_request(bytes).map(|request| (request, None, None))
     };
     let (request, physical, object_capture) = match decoded {
         Ok(decoded) => decoded,
@@ -312,14 +406,18 @@ pub(crate) unsafe fn submit(
         capture
     } else {
         let Some(source) = source else {
-            return SubmitResult::Ready(result_words(create(
-                handler, route, dispatch, caller, request, physical,
-            )));
+            return match create(handler, route, dispatch, caller, request, physical, token) {
+                Ok(created) => SubmitResult::Ready(result_words(Ok(created))),
+                Err(CreateFailure::Definite(status)) => SubmitResult::Ready(result_words(Err(status))),
+                Err(CreateFailure::EffectUncertain) => SubmitResult::EffectUncertain,
+            };
         };
         let nt_process::HandleObject::RoutedFile { file_id, device_id } = source.object() else {
-            return SubmitResult::Ready(result_words(create(
-                handler, route, dispatch, caller, request, physical,
-            )));
+            return match create(handler, route, dispatch, caller, request, physical, token) {
+                Ok(created) => SubmitResult::Ready(result_words(Ok(created))),
+                Err(CreateFailure::Definite(status)) => SubmitResult::Ready(result_words(Err(status))),
+                Err(CreateFailure::EffectUncertain) => SubmitResult::EffectUncertain,
+            };
         };
         match driver_launch::hosted_file_capture::capture(file_id, device_id, source.granted_access()) {
             Ok(capture) => capture,
@@ -351,24 +449,13 @@ pub(crate) unsafe fn submit(
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         };
-        let reply = match spawn_hosts::shared_ingress::owner::runtime::current_reply(route) {
-            Ok(reply) if reply == channel.reply_cap => reply,
-            _ => {
+        if runtime::parked_service_wait_identity(route, dispatch).ok().flatten()
+            != Some((reply, token)) {
                 reference
                     .release(&mut handler.pm)
                     .expect("unsubmitted provider Section requestor");
                 return Err(STATUS_INVALID_HANDLE);
-            }
-        };
-        let token = match spawn_hosts::shared_ingress::owner::runtime::next_service_wait_token() {
-            Ok(token) => token,
-            Err(_) => {
-                reference
-                    .release(&mut handler.pm)
-                    .expect("unsubmitted provider Section requestor");
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-        };
+        }
         if (&mut *core::ptr::addr_of_mut!(PENDING))
             .try_reserve(1)
             .is_err()
@@ -404,19 +491,6 @@ pub(crate) unsafe fn submit(
                 cancel_requested: false,
             }),
         });
-        if spawn_hosts::shared_ingress::owner::runtime::park_retained_service(route, token).is_err()
-        {
-            let index = position(owner, 0).expect("unparked provider Section owner");
-            let mut entry = (&mut *core::ptr::addr_of_mut!(PENDING)).swap_remove(index);
-            let mut work = entry
-                .metadata
-                .take()
-                .expect("unparked provider Section work");
-            work.reference
-                .release(&mut handler.pm)
-                .expect("unparked provider Section requestor");
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
         NEXT_RETRY.store(crate::monotonic_time_100ns(), Ordering::Release);
         Ok(())
     })();
@@ -453,36 +527,33 @@ pub(crate) unsafe fn submit_bootstrap(
     first: u64,
     second: u64,
     third: u64,
+    bytes: Option<&[u8]>,
+    token: u64,
 ) -> SubmitResult {
     let _durable = crate::allocator::enter_durable();
     if !bootstrap_caller_admitted(caller)
         || crate::service_sec_image::bootstrap_section_table().is_err() {
         return SubmitResult::Ready((STATUS_INVALID_HANDLE as i32, 0, 0, 0));
     }
-    let result = match op {
-        OP_CREATE_OBJECT if third == 0 => {
+    if op == OP_CREATE_OBJECT && third == 0 {
             use nt_io_manager::win32k_mm_section_wire as mm_wire;
-            (|| -> Result<(u64, u64), u32> {
-                if second != mm_wire::PACKET_BYTES as u64 {
-                    return Err(STATUS_INVALID_PARAMETER);
+            let result = (|| -> Result<(u64, u64), CreateFailure> {
+                let Some(bytes) = bytes else { return Err(STATUS_INVALID_HANDLE.into()) };
+                if bytes.len() != mm_wire::PACKET_BYTES {
+                    return Err(STATUS_INVALID_PARAMETER.into());
                 }
-                let (_, bytes) = crate::win32k_subsystem::capture_provider_pool_packet(
-                    first, mm_wire::PACKET_BYTES,
-                )?;
-                let packet = mm_wire::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let packet = mm_wire::decode(bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
                 let request = packet.base;
                 if packet.file_source() != mm_wire::SectionFileSource::Anonymous
                     || request.object_attributes.is_some()
                     || request.allocation_attributes != nt_memory_manager::SECTION_ATTR_SEC_COMMIT
-                { return Err(STATUS_NOT_SUPPORTED); }
+                { return Err(STATUS_NOT_SUPPORTED.into()); }
                 nt_memory_manager::data_section::data_section_file_access(request.page_protection)?;
                 let size = request.maximum_size.filter(|size| *size != 0)
                     .ok_or(STATUS_INVALID_PARAMETER)?;
                 if size > i64::MAX as u64 {
-                    return Err(nt_memory_manager::STATUS_SECTION_TOO_BIG);
+                    return Err(nt_memory_manager::STATUS_SECTION_TOO_BIG.into());
                 }
-                let token = runtime::next_service_wait_token()
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 let owner = Owner { route, dispatch, caller, token };
                 {
                     let pending = &mut *core::ptr::addr_of_mut!(PENDING);
@@ -498,16 +569,23 @@ pub(crate) unsafe fn submit_bootstrap(
                     else {
                         let slot = position(owner, 0).expect("bootstrap create owner");
                         (&mut *core::ptr::addr_of_mut!(PENDING)).swap_remove(slot);
-                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        return Err(STATUS_INSUFFICIENT_RESOURCES.into());
                     };
                     sections.section_identity(index).expect("new kernel Section identity")
                 };
                 let address = match crate::provider_mm_section_objects::prepare_bootstrap(identity, physical) {
                     Ok(address) => address,
-                    Err(status) => {
+                    Err(crate::provider_mm_section_objects::PrepareFailure::EffectUncertain { address }) => {
+                        let slot = position(owner, 0).expect("uncertain bootstrap Section owner");
+                        let entry = &mut (&mut *core::ptr::addr_of_mut!(PENDING))[slot];
+                        entry.handle = address;
+                        entry.phase = Phase::EffectUncertain;
+                        return Err(CreateFailure::EffectUncertain);
+                    }
+                    Err(crate::provider_mm_section_objects::PrepareFailure::Definite(status)) => {
                         let slot = position(owner, 0).expect("bootstrap create owner");
                         (&mut *core::ptr::addr_of_mut!(PENDING)).swap_remove(slot);
-                        return Err(status);
+                        return Err(status.into());
                     }
                 };
                 let slot = position(owner, 0).expect("bootstrap create owner retained");
@@ -515,8 +593,14 @@ pub(crate) unsafe fn submit_bootstrap(
                 entry.handle = address;
                 entry.phase = Phase::Reserved(Publication::Object { address, physical });
                 Ok((token, address))
-            })()
-        }
+            })();
+            return match result {
+                Ok(created) => SubmitResult::Ready(result_words(Ok(created))),
+                Err(CreateFailure::Definite(status)) => SubmitResult::Ready(result_words(Err(status))),
+                Err(CreateFailure::EffectUncertain) => SubmitResult::EffectUncertain,
+            };
+    }
+    let result = match op {
         OP_PUBLISH | OP_ABORT | OP_ACK if third == 0 && first != 0 && second != 0 => {
             let owner = Owner { route, dispatch, caller, token: first };
             (|| -> Result<(u64, u64), u32> {
@@ -833,7 +917,16 @@ impl MetadataWork {
                 ) {
                     Ok(reserved) => match Publication::prepare(&mut *handler, reserved, self.physical) {
                         Ok(publication) => self.reserved = Some(publication),
-                        Err(status) => self.status = status,
+                        Err(crate::provider_mm_section_objects::PrepareFailure::EffectUncertain { address }) => {
+                            let index = position(owner, 0).expect("uncertain metadata Section owner");
+                            let entry = &mut (&mut *core::ptr::addr_of_mut!(PENDING))[index];
+                            entry.handle = address;
+                            entry.phase = Phase::EffectUncertain;
+                            self.phase = MetadataPhase::Indeterminate;
+                            return MetadataStep::Wait;
+                        }
+                        Err(crate::provider_mm_section_objects::PrepareFailure::Definite(status)) =>
+                            self.status = status,
                     },
                     Err(status) => self.status = status,
                 }
@@ -911,14 +1004,198 @@ impl MetadataWork {
     }
 }
 
+enum CaptureStep { Progress, Wait, Finished, Transferred }
+
+impl CaptureWork {
+    fn eligible_with_handler(&self, handler_available: bool) -> bool {
+        !self.uncertain && (handler_available || self.bootstrap)
+    }
+
+    unsafe fn source_current(&self) -> bool {
+        let provider_current = match self.source.domain {
+            runtime::PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(self.route).ok() == Some(self.source)
+            && runtime::dispatch(self.route).ok() == Some(self.dispatch)
+            && runtime::parked_service_wait_identity(self.route, self.dispatch)
+                .ok().flatten() == Some((self.reply, self.token))
+    }
+
+    unsafe fn rollback_unpublished(&self, handler: *mut ExecNtHandler, handle: u64) {
+        let owner = Owner { route: self.route, dispatch: self.dispatch,
+            caller: self.caller, token: self.token };
+        let Some(index) = position(owner, handle) else { return };
+        if !matches!((&*core::ptr::addr_of!(PENDING))[index].phase, Phase::Reserved(_)) { return }
+        let entry = (&mut *core::ptr::addr_of_mut!(PENDING)).swap_remove(index);
+        if let Phase::Reserved(publication) = entry.phase {
+            if handler.is_null() {
+                if let Publication::Object { address, physical } = publication {
+                    if crate::provider_mm_section_objects::abort(core::ptr::null_mut(), address, physical).is_err() {
+                        crate::provider_bugcheck::report(0xc4, [address, 0, 0, 93]);
+                    }
+                }
+            } else { publication.abort(&mut *handler); }
+        }
+    }
+
+    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, now: u64) -> CaptureStep {
+        if self.uncertain || now < self.retry_100ns { return CaptureStep::Wait; }
+        if matches!(self.phase, CapturePhase::ReplyEntered) {
+            let acknowledged = match runtime::reconcile_retained_service_reply(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+                Ok(acknowledged) => acknowledged,
+                Err(_) => { self.uncertain = true; return CaptureStep::Wait; }
+            };
+            if !acknowledged {
+                self.retry_100ns = now.saturating_add(RETRY_DELAY);
+                return CaptureStep::Wait;
+            }
+            if runtime::retire_stopped_acknowledged_retained_service(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() {
+                self.uncertain = true;
+                return CaptureStep::Wait;
+            }
+            return CaptureStep::Finished;
+        }
+        if runtime::retained_service_cancelled(
+            self.route, self.dispatch, self.reply, self.token,
+        ) {
+            if let CapturePhase::ReadyReply { status: 0, handle } = self.phase {
+                self.rollback_unpublished(handler, handle);
+            }
+            if runtime::acknowledge_retained_service_cancellation(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return CaptureStep::Wait; }
+            return CaptureStep::Finished;
+        }
+        if !self.source_current() { self.uncertain = true; return CaptureStep::Wait; }
+        match self.phase {
+            CapturePhase::Capture => {
+                self.phase = match crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                    self.packet, self.length as usize, self.generation,
+                ) {
+                    Ok((_, bytes)) => {
+                        if !self.source_current() { self.uncertain = true; return CaptureStep::Wait; }
+                        let result = if self.bootstrap {
+                            submit_bootstrap(self.route, self.dispatch, self.caller, self.source,
+                                self.op, self.packet, self.length, 0, Some(&bytes), self.token)
+                        } else {
+                            if handler.is_null() { self.uncertain = true; return CaptureStep::Wait; }
+                            submit(&mut *handler, self.route, self.dispatch, self.caller,
+                                self.op, self.packet, self.length, 0, Some(&bytes), self.token, self.reply)
+                        };
+                        match result {
+                            SubmitResult::Deferred => return CaptureStep::Transferred,
+                            SubmitResult::EffectUncertain => {
+                                self.uncertain = true;
+                                return CaptureStep::Wait;
+                            }
+                            SubmitResult::Ready((status, _, handle, _)) =>
+                                CapturePhase::ReadyReply { status, handle },
+                        }
+                    }
+                    Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+                        self.retry_100ns = now.saturating_add(RETRY_DELAY);
+                        return CaptureStep::Wait;
+                    }
+                    Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+                        CapturePhase::ReadyReply { status: STATUS_INVALID_HANDLE as i32, handle: 0 },
+                    Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) =>
+                        CapturePhase::ReadyReply { status: STATUS_INSUFFICIENT_RESOURCES as i32, handle: 0 },
+                    Err(crate::win32k_subsystem::RootPoolError::Indeterminate) => {
+                        self.uncertain = true; return CaptureStep::Wait;
+                    }
+                };
+                CaptureStep::Progress
+            }
+            CapturePhase::ReadyReply { status, handle } => {
+                self.phase = CapturePhase::ReplyEntered;
+                self.retry_100ns = now.saturating_add(RETRY_DELAY);
+                if runtime::wake_section_create_service(
+                    self.route, self.dispatch, self.reply, self.token, status, handle,
+                ).is_err() && matches!(runtime::retained_service_reply_not_entered(
+                    self.route, self.dispatch, self.reply, self.token,
+                ), Ok(true)) {
+                    self.phase = CapturePhase::ReadyReply { status, handle };
+                    return CaptureStep::Wait;
+                }
+                CaptureStep::Progress
+            }
+            CapturePhase::ReplyEntered => unreachable!(),
+        }
+    }
+}
+
+unsafe fn capture_next_deadline(handler_available: bool) -> Option<u64> {
+    (&*core::ptr::addr_of!(CAPTURES)).iter().flatten()
+        .filter(|work| work.eligible_with_handler(handler_available))
+        .map(|work| work.retry_100ns).min()
+}
+
+pub(crate) unsafe fn bootstrap_capture_ready() -> bool {
+    let now = crate::monotonic_time_100ns();
+    (&*core::ptr::addr_of!(CAPTURES)).iter().flatten().any(|work|
+        work.bootstrap && work.eligible_with_handler(false) && work.retry_100ns <= now)
+}
+
+unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
+    let _durable = crate::allocator::enter_durable();
+    let count = (&*core::ptr::addr_of!(CAPTURES)).len();
+    if count == 0 { return false; }
+    let start = CAPTURE_CURSOR.load(Ordering::Relaxed) as usize % count;
+    let now = crate::monotonic_time_100ns();
+    let handler_available = !handler.is_null();
+    let Some((index, mut work)) = (0..count).find_map(|step| {
+        let index = (start + step) % count;
+        if (&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index) { return None }
+        if !(&*core::ptr::addr_of!(CAPTURES))[index].as_ref()
+            .is_some_and(|work| work.eligible_with_handler(handler_available)
+                && work.retry_100ns <= now) { return None }
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take().map(|work| (index, work))
+    }) else { return false };
+    if (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).try_reserve(1).is_err() {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work);
+        return false;
+    }
+    (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).push(index);
+    CAPTURE_CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    let mut progressed = false;
+    let mut finished = false;
+    for _ in 0..3 {
+        match work.advance(handler, now) {
+            CaptureStep::Progress => progressed = true,
+            CaptureStep::Wait => break,
+            CaptureStep::Finished | CaptureStep::Transferred => {
+                progressed = true; finished = true; break;
+            }
+        }
+    }
+    if !finished { (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work); }
+    assert_eq!((&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).pop(), Some(index));
+    progressed
+}
+
 pub(crate) fn next_deadline() -> Option<u64> {
-    (EXECUTING.load(Ordering::Acquire)
+    let handler_available = crate::service_sec_image::section_create_handler_available();
+    let metadata = (handler_available && (EXECUTING.load(Ordering::Acquire)
         || unsafe {
             (&*core::ptr::addr_of!(PENDING))
                 .iter()
-                .any(|entry| entry.metadata.is_some())
-        })
-    .then(|| crate::completion_retry::row_deadline(NEXT_RETRY.load(Ordering::Acquire)))
+                .any(|entry| entry.metadata.as_ref().is_some_and(|work|
+                    !matches!(work.phase, MetadataPhase::Indeterminate)))
+        }))
+    .then(|| crate::completion_retry::row_deadline(NEXT_RETRY.load(Ordering::Acquire)));
+    match (metadata, unsafe { capture_next_deadline(handler_available) }) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
@@ -926,12 +1203,15 @@ pub(crate) fn wake_due(now: u64) -> u64 {
 }
 
 pub(crate) unsafe fn nested_work_ready() -> bool {
-    !EXECUTING.load(Ordering::Acquire)
+    let handler_available = crate::service_sec_image::section_create_handler_available();
+    capture_next_deadline(handler_available)
+        .is_some_and(|deadline| crate::monotonic_time_100ns() >= deadline)
+        || (handler_available && !EXECUTING.load(Ordering::Acquire)
         && (&*core::ptr::addr_of!(PENDING)).iter().any(|entry| {
             entry.metadata.as_ref().is_some_and(|work| work.ready_for_nested_step(
                 entry.owner, matches!(entry.phase, Phase::CancelledCreating),
             ))
-        })
+        }))
 }
 
 pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
@@ -943,9 +1223,11 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
 }
 
 unsafe fn redrive_one(handler: *mut ExecNtHandler, nested: bool) -> bool {
-    if handler.is_null() || (!nested && next_deadline().is_none_or(|deadline| crate::monotonic_time_100ns() < deadline)) {
+    if !nested && next_deadline().is_none_or(|deadline| crate::monotonic_time_100ns() < deadline) {
         return false;
     }
+    if redrive_capture(handler) { return true; }
+    if handler.is_null() { return false; }
     if EXECUTING.swap(true, Ordering::AcqRel) {
         return false;
     }
@@ -969,7 +1251,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested: bool) -> bool {
         CURSOR.store(selected_index as u64 + 1, Ordering::Relaxed);
         let mut step = MetadataStep::Progress;
         for _ in 0..8 {
-            let cancelled = position(owner, 0).is_some_and(|index| {
+            let cancelled = position_owner(owner).is_some_and(|index| {
                 matches!(
                     (&*core::ptr::addr_of!(PENDING))[index].phase,
                     Phase::CancelledCreating,
@@ -982,7 +1264,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested: bool) -> bool {
                 break;
             }
         }
-        let Some(index) = position(owner, 0) else {
+        let Some(index) = position_owner(owner) else {
             panic!("provider Section metadata lost its broker owner");
         };
         match step {
@@ -1105,8 +1387,6 @@ unsafe fn dispatch_op(
     third: u64,
 ) -> (i32, u64, u64, u64) {
     let result = match op {
-        OP_CREATE if third == 0 => decode_request(first, second)
-            .and_then(|request| create(handler, route, dispatch, caller, request, None)),
         OP_PUBLISH | OP_ABORT | OP_ACK if third == 0 && first != 0 && second != 0 => {
             let owner = Owner {
                 route,

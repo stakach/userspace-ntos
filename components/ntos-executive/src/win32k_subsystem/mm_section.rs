@@ -64,7 +64,24 @@ pub(super) unsafe fn create(
     wire::encode(MmSectionCreateRequest { base, file_object },
         core::slice::from_raw_parts_mut(packet as *mut u8, wire::PACKET_BYTES))
         .expect("fixed kernel Section packet length");
-    let (status, token, object) = call(CREATE, packet, wire::PACKET_BYTES as u64);
+    let generation = provider_pool_allocation_identity(packet)
+        .expect("kernel Section CREATE packet identity").allocation_generation;
+    let pin = pin_component_provider_pool_packet_exact(packet, wire::PACKET_BYTES, generation)
+        .expect("kernel Section CREATE exact packet pin");
+    let (words, raw, token, object, spare) = crate::driver_launch::call_on5_raw(
+        (W32_SECTION_CREATE_LABEL << 12) | 5,
+        CREATE, packet, wire::PACKET_BYTES as u64, 0, generation,
+    );
+    let canonical = raw == raw as u32 as u64 || raw == raw as u32 as i32 as i64 as u64;
+    if words != 4 || !canonical || spare != 0
+        || ((raw as u32 as i32) < 0 && (token != 0 || object != 0))
+    {
+        crate::provider_bugcheck::report(0xc4, [W32_SECTION_CREATE_LABEL, CREATE, words, raw]);
+    }
+    if !release_component_provider_pool_packet_exact(pin) {
+        crate::provider_bugcheck::report(0xc4, [W32_SECTION_CREATE_LABEL, CREATE, packet, generation]);
+    }
+    let status = raw as u32 as i32;
     if let Some(started) = started {
         trace_timing(b"create", ordinal, file_object, object, 0, status,
             started, crate::driver_launch::read_ordered_tsc());

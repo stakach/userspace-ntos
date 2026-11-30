@@ -552,6 +552,10 @@ static SERVICE_GENERIC_SECTIONS_INITIALIZED: AtomicBool = AtomicBool::new(false)
 static BOOTSTRAP_SECTION_OWNER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static mut SERVICE_DELAY_QUEUE_WORK: Option<nt_delay_execution::Queue> = None;
 static SERVICE_DELAY_DRAIN_HANDLER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn section_create_handler_available() -> bool {
+    SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) != 0
+}
 static SERVICE_DELAY_DRAIN_QUEUE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -7326,6 +7330,7 @@ pub(crate) unsafe fn service_win32k_section_create_request(
     first: u64,
     second: u64,
     third: u64,
+    generation: u64,
 ) -> crate::provider_section_broker::SubmitResult {
     use crate::provider_section_broker::SubmitResult;
     use nt_io_manager::win32k_mm_section_wire as mm_wire;
@@ -7334,12 +7339,15 @@ pub(crate) unsafe fn service_win32k_section_create_request(
             channel, reply_cap, badge, mi, op, first, second, third,
         );
     }
+    let expected_words = if matches!(op,
+        crate::provider_section_broker::OP_CREATE | crate::provider_section_broker::OP_CREATE_OBJECT)
+        { 5 } else { 4 };
     let (route, dispatch, caller) = match authenticate_win32k_service_request(
         channel,
         reply_cap,
         badge,
         mi,
-        (crate::win32k_subsystem::W32_SECTION_CREATE_LABEL << 12) | 4,
+        (crate::win32k_subsystem::W32_SECTION_CREATE_LABEL << 12) | expected_words,
     ) {
         Ok(owner) => owner,
         Err(status) => {
@@ -7351,6 +7359,26 @@ pub(crate) unsafe fn service_win32k_section_create_request(
             return SubmitResult::Ready((status as i32, 0, 0, 0));
         }
     };
+    if matches!(op, crate::provider_section_broker::OP_CREATE |
+        crate::provider_section_broker::OP_CREATE_OBJECT) {
+        let bootstrap = match registry_live_handler() {
+            Ok(handler) if registered_section_table_for_handler(handler).is_ok() => false,
+            Ok(_) => return SubmitResult::Ready((0xC000_00A3u32 as i32, 0, 0, 0)),
+            Err(_) if bootstrap_section_table().is_ok()
+                && crate::provider_section_broker::bootstrap_caller_admitted(caller) => true,
+            Err(_) => return SubmitResult::Ready((0xC000_00A3u32 as i32, 0, 0, 0)),
+        };
+        let source = match crate::provider_service_ingress::physical_win32k_provider(
+            channel, route, dispatch,
+        ) {
+            Ok(source) => source,
+            Err(status) => return SubmitResult::Ready((status as i32, 0, 0, 0)),
+        };
+        return crate::provider_section_broker::submit_capture(
+            route, dispatch, caller, reply_cap, source, op, first, second, third,
+            generation, bootstrap,
+        );
+    }
     let handler = match registry_live_handler() {
         Ok(handler) if registered_section_table_for_handler(handler).is_ok() => handler,
         Ok(_) => return SubmitResult::Ready((0xC000_00A3u32 as i32, 0, 0, 0)),
@@ -7383,7 +7411,7 @@ pub(crate) unsafe fn service_win32k_section_create_request(
                 });
             }
             return crate::provider_section_broker::submit_bootstrap(
-                route, dispatch, caller, physical, op, first, second, third,
+                route, dispatch, caller, physical, op, first, second, third, None, 0,
             );
         }
     };
@@ -7421,7 +7449,7 @@ pub(crate) unsafe fn service_win32k_section_create_request(
         });
     }
     crate::provider_section_broker::submit(
-        handler, channel, route, dispatch, caller, op, first, second, third,
+        handler, route, dispatch, caller, op, first, second, third, None, 0, reply_cap,
     )
 }
 
@@ -8475,7 +8503,7 @@ pub(crate) unsafe fn nested_hosted_file_work_ready() -> bool {
         || crate::driver_launch::nested_hosted_connect_forward_ready()
         || crate::driver_launch::nested_hosted_hook_forward_ready();
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
-        return input;
+        return input || crate::provider_section_broker::bootstrap_capture_ready();
     }
     input
         || crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_parent_ready()
@@ -8507,7 +8535,9 @@ unsafe fn nested_child_ready_bits() -> u64 {
     let input = bit!(0, crate::driver_launch::nested_hosted_start_fdo_ready())
         | bit!(1, crate::driver_launch::nested_hosted_connect_forward_ready())
         | bit!(2, crate::driver_launch::nested_hosted_hook_forward_ready());
-    if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 { return input; }
+    if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
+        return input | bit!(18, crate::provider_section_broker::bootstrap_capture_ready());
+    }
     input | bit!(3, crate::driver_launch::nested_hosted_driver_create_ready())
         | bit!(4, crate::driver_launch::nested_hosted_query_path_ready())
         | bit!(5, crate::driver_launch::nested_hosted_internal_control_ready())
@@ -8611,7 +8641,9 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     if handler.is_null() {
         // Unready runners are not tried; only progress counts here.
-        let progressed = redrive_nested_hosted_input_work();
+        let progressed = redrive_nested_hosted_input_work()
+            || (crate::provider_section_broker::bootstrap_capture_ready()
+                && crate::provider_section_broker::redrive_nested_ready(core::ptr::null_mut()));
         return (progressed.then_some(nt_component_suspension::NestedChildRedrive::Progressed),
             progressed);
     }

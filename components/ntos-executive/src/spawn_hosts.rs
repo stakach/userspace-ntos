@@ -4458,7 +4458,7 @@ unsafe fn component_pump_loop(
         {
             let result = unsafe {
                 crate::service_sec_image::service_win32k_section_create_request(
-                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3,
+                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4,
                 )
             };
             match result {
@@ -4467,7 +4467,8 @@ unsafe fn component_pump_loop(
                         ch, *reply_cap, msg, 4, status as u32 as u64, out1, out2, out3
                     );
                 }
-                crate::provider_section_broker::SubmitResult::Deferred => {
+                crate::provider_section_broker::SubmitResult::Deferred
+                | crate::provider_section_broker::SubmitResult::EffectUncertain => {
                     if shared_pump::service_wait_yields(ch) {
                         outcome.provider_wait_suspended = true;
                         break;

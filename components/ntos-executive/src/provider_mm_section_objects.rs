@@ -18,6 +18,17 @@ const VIEW_START: u64 = nt_executive_layout::component::SECTION_VIEWS.base;
 const VIEW_END: u64 = nt_executive_layout::component::SECTION_VIEWS.end();
 const TABLE_SIZE: u64 = 0x20_0000;
 const DESCRIPTOR_SIZE: u64 = 8;
+
+/// A failed physical capability operation has an owned object but no proof that the
+/// operation had no effect. The caller must retain its original Section Call and Reply.
+pub(crate) enum PrepareFailure {
+    Definite(u32),
+    EffectUncertain { address: u64 },
+}
+
+impl From<u32> for PrepareFailure {
+    fn from(status: u32) -> Self { Self::Definite(status) }
+}
 const _: () = assert!(VIEW_START & (TABLE_SIZE - 1) == 0);
 const _: () = assert!(VIEW_START < VIEW_END);
 
@@ -114,31 +125,31 @@ pub(crate) unsafe fn prepare(
     handler: &mut ExecNtHandler,
     mut reserved: ReservedGenericDataSection,
     physical: runtime::PhysicalSource,
-) -> Result<u64, u32> {
+) -> Result<u64, PrepareFailure> {
     let _durable = crate::allocator::enter_durable();
     if provider_identity(physical).is_err() || physical.pml4 == 0 {
         reserved.abort(handler);
-        return Err(NOT_SUPPORTED);
+        return Err(NOT_SUPPORTED.into());
     }
     if (&mut *core::ptr::addr_of_mut!(OBJECTS)).try_reserve(1).is_err() {
         reserved.abort(handler);
-        return Err(NO_MEMORY);
+        return Err(NO_MEMORY.into());
     }
     let mut references = Vec::new();
     if references.try_reserve(1).is_err() {
         reserved.abort(handler);
-        return Err(NO_MEMORY);
+        return Err(NO_MEMORY.into());
     }
     let allocation = match crate::win32k_subsystem::try_allocate_root_provider_pool_allocation(DESCRIPTOR_SIZE) {
         Ok(allocation) => allocation,
         Err(error) => {
             reserved.abort(handler);
-            return Err(match error {
+            return Err((match error {
                 crate::win32k_subsystem::RootPoolError::BusyNoEffect => BUSY,
                 crate::win32k_subsystem::RootPoolError::InvalidIdentity => INVALID,
                 crate::win32k_subsystem::RootPoolError::InsufficientResources => NO_MEMORY,
                 crate::win32k_subsystem::RootPoolError::Indeterminate => FAILED,
-            });
+            }).into());
         }
     };
     let address = allocation.address();
@@ -155,18 +166,21 @@ pub(crate) unsafe fn prepare(
         Err(status) => {
             (*row).retiring = true;
             let _ = retire_object(row);
-            return Err(status);
+            return Err(status.into());
         }
     };
     (*row).references.push(reference);
     let Some(slot) = try_alloc_slot() else {
-        let _ = abort(handler as *mut _, address, physical);
-        return Err(NO_MEMORY);
+        if abort(handler as *mut _, address, physical).is_err() {
+            (*row).uncertain = true;
+            return Err(PrepareFailure::EffectUncertain { address });
+        }
+        return Err(NO_MEMORY.into());
     };
     (*row).vspace.slot = slot;
     (*row).uncertain = true;
     let error = copy_cap_into_r(physical.pml4, slot);
-    if error != 0 { return Err(FAILED); }
+    if error != 0 { return Err(PrepareFailure::EffectUncertain { address }); }
     (*row).vspace.created = true;
     (*row).uncertain = false;
     Ok(address)
@@ -178,36 +192,36 @@ pub(crate) unsafe fn prepare(
 pub(crate) unsafe fn prepare_bootstrap(
     identity: nt_memory_manager::SectionIdentity,
     physical: runtime::PhysicalSource,
-) -> Result<u64, u32> {
+) -> Result<u64, PrepareFailure> {
     let _durable = crate::allocator::enter_durable();
     let sections = table(core::ptr::null_mut())?;
     if provider_identity(physical).is_err() || physical.pml4 == 0 {
         (&mut *sections).clear_section(identity.index());
-        return Err(NOT_SUPPORTED);
+        return Err(NOT_SUPPORTED.into());
     }
     let Some(reference) = (&mut *sections).retain_section(identity) else {
         (&mut *sections).clear_section(identity.index());
-        return Err(NO_MEMORY);
+        return Err(NO_MEMORY.into());
     };
     if (&mut *core::ptr::addr_of_mut!(OBJECTS)).try_reserve(1).is_err() {
         assert!((&mut *sections).release_section_reference(reference));
-        return Err(NO_MEMORY);
+        return Err(NO_MEMORY.into());
     }
     let mut references = Vec::new();
     if references.try_reserve(1).is_err() {
         assert!((&mut *sections).release_section_reference(reference));
-        return Err(NO_MEMORY);
+        return Err(NO_MEMORY.into());
     }
     let allocation = match crate::win32k_subsystem::try_allocate_root_provider_pool_allocation(DESCRIPTOR_SIZE) {
         Ok(allocation) => allocation,
         Err(error) => {
             assert!((&mut *sections).release_section_reference(reference));
-            return Err(match error {
+            return Err((match error {
                 crate::win32k_subsystem::RootPoolError::BusyNoEffect => BUSY,
                 crate::win32k_subsystem::RootPoolError::InvalidIdentity => INVALID,
                 crate::win32k_subsystem::RootPoolError::InsufficientResources => NO_MEMORY,
                 crate::win32k_subsystem::RootPoolError::Indeterminate => FAILED,
-            });
+            }).into());
         }
     };
     let address = allocation.address();
@@ -221,12 +235,17 @@ pub(crate) unsafe fn prepare_bootstrap(
         &mut **rows.last_mut().unwrap() as *mut Object
     };
     let Some(slot) = try_alloc_slot() else {
-        let _ = abort(core::ptr::null_mut(), address, physical);
-        return Err(NO_MEMORY);
+        if abort(core::ptr::null_mut(), address, physical).is_err() {
+            (*row).uncertain = true;
+            return Err(PrepareFailure::EffectUncertain { address });
+        }
+        return Err(NO_MEMORY.into());
     };
     (*row).vspace.slot = slot;
     (*row).uncertain = true;
-    if copy_cap_into_r(physical.pml4, slot) != 0 { return Err(FAILED); }
+    if copy_cap_into_r(physical.pml4, slot) != 0 {
+        return Err(PrepareFailure::EffectUncertain { address });
+    }
     (*row).vspace.created = true;
     (*row).uncertain = false;
     Ok(address)
