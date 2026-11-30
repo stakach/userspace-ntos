@@ -27,6 +27,10 @@ mod installer_progress_deferral;
 mod setup_read_progress_deferral;
 mod setup_read_stage_sample;
 mod hosted_file_phase_diagnostic;
+mod section_map_phase_sampler;
+pub use section_map_phase_sampler::{
+    SectionMapIdentity, SectionMapPhase, SectionMapPhaseSampler, SectionMapSample,
+};
 mod hosted_file_rpc_phase;
 mod hosted_install_pipe_diagnostic;
 mod installer_syscall_span;
