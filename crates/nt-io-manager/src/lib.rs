@@ -100,6 +100,7 @@ pub mod kernel_irp_builder;
 pub mod io_create_file;
 pub mod io_create_file_capture;
 pub mod io_create_file_reply;
+pub mod gdi_image_reply;
 pub mod provider_create_delivery;
 pub mod consumer_file_projection;
 pub mod consumer_device_projection;

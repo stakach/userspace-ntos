@@ -147,14 +147,9 @@ unsafe fn set_information_inner(class: u64, buffer: u64, length: u64,
         print_str(b"/"); print_hex_u64(value);
     }
     print_str(b"\n");
-    if words != 2
-        || spare != 0
-        || reserved != 0
-        || (raw as i32 == 0 && (class != 26 || handle == 0))
-        || (raw as i32 != 0 && handle != 0)
-    {
-        fatal(buffer, 3);
-    }
+    let reply = nt_io_manager::gdi_image_reply::decode(words, [raw, handle, spare, reserved])
+        .unwrap_or_else(|_| fatal(buffer, 3));
+    if reply.status == 0 && class != 26 { fatal(buffer, 3); }
     {
         let _metadata = ProviderMetadataGuard::acquire();
         (*(row_address as *mut Outstanding)).admitted_handle = handle;
@@ -226,5 +221,5 @@ unsafe fn set_information_inner(class: u64, buffer: u64, length: u64,
         REQUESTS.store(row_address, Ordering::Release);
         fatal(buffer, 8);
     }
-    raw as i32
+    reply.status as i32
 }
