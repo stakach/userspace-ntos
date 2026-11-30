@@ -59,6 +59,47 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<(usize, DriverInstance, SourceIrpForwardIdentity)> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 
+/// Read-only census of a nested attempt with no tracked progress. Stage 0 has no Work row,
+/// 1 has no eligible row, 2 could not reserve an executing slot, and 3 selected a row.
+fn trace_nested_internal_control_no_progress(
+    stage: u64, index: u64, source: u64, token: u64,
+    kept_before: bool, kept_after: bool, entered_before: bool, entered_after: bool,
+    before: nt_component_suspension::AdmissionCounts,
+    after: nt_component_suspension::AdmissionCounts,
+) {
+    static SELECTED_COUNT: AtomicU64 = AtomicU64::new(0);
+    static UNSELECTED_COUNT: AtomicU64 = AtomicU64::new(0);
+    if stage <= 1 && unsafe { !crate::driver_launch::nested_hosted_internal_control_ready() } {
+        return;
+    }
+    let (counter, limit) = if stage >= 2 {
+        (&SELECTED_COUNT, 64)
+    } else {
+        (&UNSELECTED_COUNT, 256)
+    };
+    let seen = counter.fetch_add(1, Ordering::Relaxed);
+    if seen >= limit {
+        if seen == limit {
+            print_str(b"[nested-internal-control] selected/unselected trace cap reached=");
+            print_u64(u64::from(stage >= 2)); print_str(b"\n");
+        }
+        return;
+    }
+    print_str(b"[nested-internal-control] stage/index/source/token/kept-before/kept-after/entered-before/entered-after/refused-before/refused-after/admitted-before/admitted-after=");
+    print_u64(stage); print_str(b"/"); print_u64(index);
+    print_str(b"/"); print_hex_u64(source);
+    print_str(b"/"); print_u64(token);
+    print_str(b"/"); print_u64(u64::from(kept_before));
+    print_str(b"/"); print_u64(u64::from(kept_after));
+    print_str(b"/"); print_u64(u64::from(entered_before));
+    print_str(b"/"); print_u64(u64::from(entered_after));
+    print_str(b"/"); print_u64(before.refusals);
+    print_str(b"/"); print_u64(after.refusals);
+    print_str(b"/"); print_u64(before.admitted);
+    print_str(b"/"); print_u64(after.admitted);
+    print_str(b"\n");
+}
+
 fn capture_status(error: hosted_internal_control_capture::CaptureError) -> i32 {
     use hosted_internal_control_capture::CaptureError;
     match error {
@@ -527,8 +568,20 @@ impl Work {
 
 unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {
     let _durable = crate::allocator::enter_durable();
+    let observe = nested_ready_only
+        && crate::driver_launch::hosted_connect_pending_reply_published();
+    let admission_before = if observe {
+        crate::driver_launch::hosted_admission_counts()
+    } else { nt_component_suspension::AdmissionCounts::default() };
     let count = (&*core::ptr::addr_of!(WORK)).len();
-    if count == 0 { return false; }
+    if count == 0 {
+        if observe {
+            trace_nested_internal_control_no_progress(0, 0, 0, 0,
+                false, false, false, false, admission_before,
+                crate::driver_launch::hosted_admission_counts());
+        }
+        return false;
+    }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
     let Some((index, mut work)) = (0..count).find_map(|step| {
         let index = (start + step) % count;
@@ -540,8 +593,22 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             return None;
         }
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
-    }) else { return false; };
+    }) else {
+        if observe {
+            trace_nested_internal_control_no_progress(1, 0, 0, 0,
+                false, false, false, false, admission_before,
+                crate::driver_launch::hosted_admission_counts());
+        }
+        return false;
+    };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
+        if observe {
+            trace_nested_internal_control_no_progress(2, index as u64,
+                work.source.source_irp_address(), work.token,
+                work.kept_pump.is_some(), work.kept_pump.is_some(),
+                work.entered_provider, work.entered_provider, admission_before,
+                crate::driver_launch::hosted_admission_counts());
+        }
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
         return false;
     }
@@ -549,6 +616,10 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         index, work.source_instance, work.source.source_identity(),
     ));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    let kept_before = work.kept_pump.is_some();
+    let entered_before = work.entered_provider;
+    let source_address = work.source.source_irp_address();
+    let token = work.token;
     let before = (
         work.progress,
         work.canonical_irp.is_some(),
@@ -570,6 +641,12 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         work.ack.as_ref().map(|ack| ack.reply_entered),
         work.cancel_requested,
     );
+    if observe && !done && before == after {
+        trace_nested_internal_control_no_progress(3, index as u64, source_address, token,
+            kept_before, work.kept_pump.is_some(),
+            entered_before, work.entered_provider, admission_before,
+            crate::driver_launch::hosted_admission_counts());
+    }
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
     done || before != after
