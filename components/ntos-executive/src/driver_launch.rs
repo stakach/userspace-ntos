@@ -337,6 +337,10 @@ pub(crate) mod win32k_device_pointers;
 pub(crate) mod hosted_add_device_rollback;
 #[path = "hosted_file_dispatch.rs"]
 mod hosted_file_dispatch;
+
+pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
+    hosted_file_dispatch::trace_primary_wait_before_root_idle();
+}
 #[path = "hosted_work_queue_owner.rs"]
 mod hosted_work_queue_owner;
 pub(crate) use hosted_work_queue_owner::{

@@ -327,6 +327,7 @@ pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
             }
         }
         runtime::trace_ifeo_root_receive();
+        crate::driver_launch::trace_primary_wait_before_root_idle();
         let arrival = match runtime::receive(IngressExecutionOwner::Idle, ROOT_THREAD_CAP, true) {
             Ok(arrival) => arrival,
             Err(error) => {

@@ -39,6 +39,56 @@ const SCSI_ADMISSION_BUSY_NAMES: [&[u8]; 6] = [
 static SCSI_ADMISSION_BUSY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static SCSI_ADMISSION_BUSY_INSTANCE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static SCSI_ADMISSION_BUSY_IRP: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static ROOT_IDLE_PRIMARY_WAIT_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// Observe an exact retained primary provider immediately before root blocks in its idle
+/// receive while AddDevice owns the root. Earlier ingress samples cannot describe this state.
+pub(super) unsafe fn trace_primary_wait_before_root_idle() {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+
+    if !crate::service_sec_image::root_add_device_exclusive_pending() {
+        return;
+    }
+    let Some(instances) = (&*core::ptr::addr_of!(DRIVER_INSTANCES)).as_ref() else {
+        return;
+    };
+    for instance in 0..instances.len() {
+        let Some(route) = hosted_ingress_sources::primary_route(instance) else { continue; };
+        let Some(kept) = hosted_backend_pumps::retained_file_route_snapshot(route) else {
+            continue;
+        };
+        if kept.count != 1 || kept.instance != instance || kept.dispatch_instance != instance
+            || kept.major != 27 || kept.pump_kind != 1 || !kept.awaiting_own_wake
+            || kept.ordinary_worker || kept.executor_tcb != route.identity().executor
+        {
+            continue;
+        }
+        let parent = runtime::nested::retained_child_work_census(route);
+        let wait = runtime::service_wait_census(route, parent.current_dispatch, parent.current_reply);
+        let (Some(reply), Ok(current)) = (parent.current_reply, runtime::current_reply(route))
+        else { continue; };
+        if reply == 0 || reply != current || wait.exact_rows != 1 || wait.phase != 4
+            || wait.next_call != 0 || wait.can_resume != 1 || wait.running_lane != 0
+        {
+            continue;
+        }
+        let sample = ROOT_IDLE_PRIMARY_WAIT_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+        if sample > 16 && !sample.is_power_of_two() {
+            return;
+        }
+        print_str(b"[root-idle-primary-wait] sample/instance/irp/seq/route/reply/token=");
+        print_u64(sample);
+        print_str(b"/"); print_u64(instance as u64);
+        print_str(b"/"); print_hex64(kept.irp_id);
+        print_str(b"/"); print_u64(kept.dispatch_seq);
+        print_str(b"/"); print_u64(route.badge());
+        print_str(b"/"); print_hex64(reply);
+        print_str(b"/"); print_u64(wait.token);
+        print_str(b"\n");
+        crate::win32k_glue::trace_hosted_tcb_debug_state(b"root-idle-primary-wait", kept.executor_tcb, reply);
+        return;
+    }
+}
 
 pub(super) fn record_scsi_admission_busy(
     request: Option<&IrpDispatchRequest>,
