@@ -79227,9 +79227,10 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
                 Ok(true)
             );
-            // Only the primary's own parked dispatch counts, never another waiter on its route.
+            // Only the primary's own suspended service wait counts, never another
+            // waiter that happens to share its route.
             let waiting = !primary_admits
-                && crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_parked(route);
+                && crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_service_wait_divertible(route);
             let retained_child_work = !primary_admits && !waiting
                 && crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_divertible(route);
             let prepared = if waiting || retained_child_work {
@@ -79238,7 +79239,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             let worker_admits = matches!(prepared, Some(Ok(())));
             // Preparation can yield to the scheduler. Re-read the durable parent after it.
             let waiting_now = worker_admits && !primary_admits
-                && crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_parked(route);
+                && crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_service_wait_divertible(route);
             let retained_child_work_now = worker_admits && !primary_admits && !waiting_now
                 && crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_divertible(route);
             let primary = if primary_admits {

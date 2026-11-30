@@ -28,7 +28,8 @@ pub(crate) use services::{
     cancel_parked_service, finish_autonomous,
     next_service_wait_token, park_retained_service, park_service, reconcile_retained_service_reply,
     resume_acknowledged_retained_services, resume_service, retained_service_resume_ready, retained_service_cancelled,
-    parked_service_wait_identity, primary_dispatch_parked, service_wait_census,
+    parked_service_wait_identity, primary_dispatch_acknowledged_wait,
+    primary_dispatch_parked, service_wait_census,
     service_wait_resume_ready_exact,
     service_wait_resume_completed_exact,
     resume_service_component_wait,
@@ -945,10 +946,17 @@ pub(crate) unsafe fn ready_for_admission(route: PeerRoute) -> Result<bool, Error
     Ok(replacements.ready_for_admission(receiver, route, lanes()))
 }
 
-/// A primary held in an exact service wait or retained child-work parent may let an
-/// independent worker run. This is only a scheduling hint; worker admission is separate.
+/// A primary's own parked or acknowledged service wait permits an independent
+/// worker. The source wait and the worker still keep separate physical owners.
+pub(crate) unsafe fn primary_dispatch_service_wait_divertible(route: PeerRoute) -> bool {
+    primary_dispatch_parked(route) || primary_dispatch_acknowledged_wait(route)
+}
+
+/// A retained child-work parent is another reason to consider a worker. This
+/// remains a scheduling hint; the worker performs its own admission checks.
 pub(crate) unsafe fn primary_dispatch_divertible(route: PeerRoute) -> bool {
-    primary_dispatch_parked(route) || nested::retained_child_work_divertible(route)
+    primary_dispatch_service_wait_divertible(route)
+        || nested::retained_child_work_divertible(route)
 }
 
 /// Read-only admission state for diagnostics. The route must still resolve through its retained

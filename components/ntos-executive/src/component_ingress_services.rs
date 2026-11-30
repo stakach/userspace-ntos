@@ -978,6 +978,42 @@ pub(crate) unsafe fn primary_dispatch_parked(route: PeerRoute) -> bool {
     nt_component_suspension::primary_dispatch_parked(lanes(), route.identity().lane, parked)
 }
 
+/// An acknowledged retained service still suspends its exact primary dispatch
+/// until its next Call is consumed. A different worker may run an independent
+/// IRP while this Reply, external token and request bank remain with the primary.
+/// This is only a scheduling hint; the worker must pass its own admission checks.
+pub(crate) unsafe fn primary_dispatch_acknowledged_wait(route: PeerRoute) -> bool {
+    use nt_component_suspension::RetainedReplyKind;
+
+    let Ok(source) = physical_source(route) else { return false; };
+    if source.kind != PhysicalSourceKind::Primary
+        || !matches!(source.domain, PhysicalDomain::Hosted(_))
+    { return false; }
+    let Ok(current) = dispatch(route) else { return false; };
+    let Ok(reply) = current_reply(route) else { return false; };
+    let lane = route.identity().lane;
+    if !nt_component_suspension::primary_dispatch_suspended_with_wait(
+        lanes(), lane, Some(current),
+    ) { return false; }
+    let Some(receiver) = owner().receiver.as_ref() else { return false; };
+    if !receiver.retained_reply_owner(reply).is_some_and(|held| {
+        held.kind == RetainedReplyKind::Stored
+            && held.route == Some(route) && held.admitted
+    }) { return false; }
+    let mut exact = (&*core::ptr::addr_of!(WAITS)).iter().filter(|wait| {
+        wait.route == route && wait.dispatch == current && wait.reply == reply
+            && wait.kind == WaitKind::RetainedSemantic
+            && wait.phase == WaitPhase::Acknowledged
+            && wait.completion.is_some()
+    });
+    let Some(wait) = exact.next() else { return false; };
+    if exact.next().is_some()
+        || lanes().external_top(lane) != Ok(Some(wait.token))
+        || lanes().can_resume_external(lane, reply, wait.token) != Ok(true)
+    { return false; }
+    matches!(next_message(route), Ok(Some(_)))
+}
+
 /// Readiness for the exact saved wait, before entering any resume effect.
 pub(crate) unsafe fn service_wait_resume_ready_exact(
     route: PeerRoute,
