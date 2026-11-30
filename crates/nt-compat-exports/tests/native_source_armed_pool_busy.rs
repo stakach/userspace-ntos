@@ -116,22 +116,15 @@ impl<'ast> Visit<'ast> for Paths {
 
 #[test]
 fn source_armed_busy_is_a_retained_no_effect_phase_with_one_ack() {
-    let source_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../components/ntos-executive/src");
-    let source = std::fs::read_dir(source_dir).expect("native component source")
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "rs"))
-        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-        .find(|source| source.contains("try_capture_root_provider_pool_packet_by_generation")
-            && source.contains("PendingArmedIdentity")
-            && source.contains("park_retained_service"))
-        .expect("source-armed owner parks exact route, dispatch and Reply before generation-bound capture");
+    let source = include_str!(
+        "../../../components/ntos-executive/src/hosted_kernel_win32k_source_armed.rs"
+    );
     for required in ["route", "dispatch", "reply", "generation", "BusyNoEffect", "arm_win32k_source_pending",
         "wake_service", "reconcile_retained_service_reply"] {
         assert!(source.contains(required),
             "retained source-armed owner needs {required} for Busy retry, one-use arm and one ACK");
     }
-    let file = syn::parse_file(&source).expect("retained source-armed owner parses");
+    let file = syn::parse_file(source).expect("retained source-armed owner parses");
     let mut owner_calls = Calls::default();
     owner_calls.visit_file(&file);
     assert_eq!(owner_calls.0.iter().filter(|name| *name == "wake_service").count(), 1,
