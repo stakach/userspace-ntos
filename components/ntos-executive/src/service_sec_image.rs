@@ -7912,16 +7912,26 @@ pub(crate) unsafe fn service_win32k_source_pnp_request(
     length: u64,
     stack_pointer: u64,
     reserved: u64,
+    packet_generation: u64,
 ) -> Option<i32> {
     if reserved != 0 { return Some(nt_process::STATUS_INVALID_PARAMETER as i32); }
-    if let Err(status) = authenticate_win32k_service_request(
+    let (route, dispatch, _) = match authenticate_win32k_service_request(
         channel, reply_cap, badge, mi,
-        (crate::win32k_subsystem::W32_SOURCE_PNP_LABEL << 12) | 4,
-    ) { return Some(status as i32); }
+        (crate::win32k_subsystem::W32_SOURCE_PNP_LABEL << 12) | 5,
+    ) {
+        Ok(owner) => owner,
+        Err(status) => return Some(status as i32),
+    };
+    let source = match crate::provider_service_ingress::physical_win32k_provider(
+        channel, route, dispatch,
+    ) {
+        Ok(source) => source,
+        Err(status) => return Some(status as i32),
+    };
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     if handler.is_null() { return Some(0xC000_00A3u32 as i32); }
     crate::driver_launch::service_win32k_source_pnp(
-        channel, reply_cap, packet, length, stack_pointer, handler,
+        channel, reply_cap, packet, length, stack_pointer, packet_generation, source, handler,
     )
 }
 

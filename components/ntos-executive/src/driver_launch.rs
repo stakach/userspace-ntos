@@ -71711,11 +71711,25 @@ pub(crate) unsafe fn service_win32k_source_pnp(
     packet: u64,
     packet_length: u64,
     stack_pointer: u64,
+    packet_generation: u64,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
     handler: *mut ExecNtHandler,
 ) -> Option<i32> {
     hosted_kernel_win32k_source_pnp::submit(
-        ch, reply_cap, packet, packet_length, stack_pointer, handler,
+        ch, reply_cap, packet, packet_length, stack_pointer, packet_generation, source, handler,
     )
+}
+
+pub(crate) fn source_pnp_capture_wake_due(now: u64) -> u64 {
+    hosted_kernel_win32k_source_pnp::capture_wake_due(now)
+}
+
+pub(crate) fn source_pnp_capture_next_deadline() -> Option<u64> {
+    hosted_kernel_win32k_source_pnp::capture_next_deadline()
+}
+
+pub(crate) fn source_pnp_capture_outstanding() -> bool {
+    hosted_kernel_win32k_source_pnp::capture_outstanding()
 }
 
 pub(crate) unsafe fn service_win32k_source_fsd(

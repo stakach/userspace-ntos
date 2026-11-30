@@ -4279,7 +4279,7 @@ unsafe fn component_pump_loop(
         {
             let result = if shared_pump::authenticated_badge(ch, msg.badge) {
                 crate::service_sec_image::service_win32k_source_pnp_request(
-                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3,
+                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4,
                 )
             } else {
                 Some(nt_process::STATUS_INVALID_PARAMETER as i32)

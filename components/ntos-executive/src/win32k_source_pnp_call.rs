@@ -443,6 +443,7 @@ pub(super) extern "win64" fn iof_call_driver(device: u64, irp: u64) -> i32 {
             release_unentered(&mut origin);
             return STATUS_INVALID_PARAMETER_I32;
         }
+        let packet_generation = packet_pin.native_identity().allocation_generation;
         origin.request_packet = Some((packet, packet_pin));
         if let Err(mut origin) = insert_origin(origin) {
             if trace { print_str(b"[source-pnp-origin] origin registration failed\n"); }
@@ -462,12 +463,13 @@ pub(super) extern "win64" fn iof_call_driver(device: u64, irp: u64) -> i32 {
             print_hex_u64(packet);
             print_str(b"\n");
         }
-        let (words, raw, _, _, _) = crate::driver_launch::call_on4_raw(
-            (W32_SOURCE_PNP_LABEL << 12) | 4,
+        let (words, raw, _, _, _) = crate::driver_launch::call_on5_raw(
+            (W32_SOURCE_PNP_LABEL << 12) | 5,
             packet,
             wire::PACKET_BYTES as u64,
             stack_pointer,
             0,
+            packet_generation,
         );
         if trace {
             print_str(b"[source-pnp-origin] reply words=0x");
