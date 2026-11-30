@@ -8590,6 +8590,7 @@ unsafe fn nested_child_ready_bits() -> u64 {
         | bit!(19, crate::provider_section_map_broker::nested_work_ready())
         | bit!(21, provider_file_objects::device_name_nested_ready())
         | bit!(20, crate::provider_directory_broker::nested_work_ready())
+        | bit!(22, crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_parent_ready())
 }
 
 unsafe fn trace_nested_child_selection(stage: u64, detail: u64) {
@@ -8649,7 +8650,15 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     if !ready {
         return NestedChildStep { outcome: NestedChildStepOutcome::NoReady };
     }
+    let observe = crate::driver_launch::hosted_connect_pending_reply_published();
+    let before_ready = if observe { nested_child_ready_bits() } else { 0 };
+    let before_admission = if observe {
+        crate::driver_launch::hosted_admission_counts()
+    } else { nt_component_suspension::AdmissionCounts::default() };
+    // A nested pass can itself enter another child pass. Preserve that pass's diagnostic slot.
+    let outer_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(0, Ordering::AcqRel);
     let (pass, progressed) = redrive_nested_hosted_file_work();
+    let uncertain_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(outer_site, Ordering::AcqRel);
     trace_nested_child_selection(1, u64::from(progressed));
     trace_nested_child_readiness(2);
     // A pass whose every tried row was refused admission entered nothing: it waits for a lane
@@ -8659,7 +8668,41 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
         nt_component_suspension::NestedChildRedrive::Waiting => NestedChildStepOutcome::NoReady,
         nt_component_suspension::NestedChildRedrive::Uncertain => NestedChildStepOutcome::Indeterminate,
     };
+    if observe && matches!(outcome, NestedChildStepOutcome::Indeterminate) {
+        trace_uncertain_nested_child_pass(
+            uncertain_site, before_ready, nested_child_ready_bits(),
+            before_admission,
+            crate::driver_launch::hosted_admission_counts(), pass);
+    }
     NestedChildStep { outcome }
+}
+
+static NESTED_UNCERTAIN_RUNNER_SITE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn trace_uncertain_nested_child_pass(
+    site: u64, before_ready: u64, after_ready: u64,
+    before: nt_component_suspension::AdmissionCounts,
+    after: nt_component_suspension::AdmissionCounts,
+    pass: Option<nt_component_suspension::NestedChildRedrive>,
+) {
+    static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    let pass_code = match pass {
+        None => 0,
+        Some(nt_component_suspension::NestedChildRedrive::Waiting) => 1,
+        Some(nt_component_suspension::NestedChildRedrive::Uncertain) => 2,
+        Some(nt_component_suspension::NestedChildRedrive::Progressed) => 3,
+    };
+    print_str(b"[nested-child-uncertain] site/pass/ready-before/ready-after/refused-before/refused-after/admitted-before/admitted-after=");
+    print_u64(site); print_str(b"/"); print_u64(pass_code);
+    print_str(b"/"); print_hex_u64(before_ready);
+    print_str(b"/"); print_hex_u64(after_ready);
+    print_str(b"/"); print_u64(before.refusals);
+    print_str(b"/"); print_u64(after.refusals);
+    print_str(b"/"); print_u64(before.admitted);
+    print_str(b"/"); print_u64(after.admitted);
+    print_str(b"\n");
 }
 
 /// Run one locally ready retained child while the exact parent invocation is parked. A caller
@@ -8750,6 +8793,7 @@ pub(crate) unsafe fn nested_ready_pass(attempts: usize, redrive_one: impl FnMut(
 
 /// Try one ready nested runner and fold the row attempts it recorded into `pass` (#427). A
 /// runner without row passes contributes only its own progress, or uncertainty.
+#[track_caller]
 fn nested_runner(
     pass: &mut Option<nt_component_suspension::NestedChildRedrive>,
     ready: bool,
@@ -8764,6 +8808,11 @@ fn nested_runner(
     };
     let runner = recorded
         .unwrap_or_else(|| nt_component_suspension::nested_child_redrive(progressed, false));
+    if runner == nt_component_suspension::NestedChildRedrive::Uncertain {
+        let _ = NESTED_UNCERTAIN_RUNNER_SITE.compare_exchange(
+            0, u64::from(core::panic::Location::caller().line()),
+            Ordering::AcqRel, Ordering::Acquire);
+    }
     *pass = nt_component_suspension::fold_nested_child_redrive(*pass, runner);
     progressed
 }
