@@ -10,6 +10,7 @@ extern crate alloc;
 
 mod hosted_irq_arena;
 mod hosted_irq_bank;
+mod hosted_irq_service_reply;
 mod interrupt_grant_selection;
 pub use interrupt_grant_selection::{
     select_interrupt_grant, InterruptGrant, InterruptGrantRequest, InterruptGrantScope,
@@ -198,6 +199,7 @@ pub use hosted_irq_arena::{
     HOSTED_IRQ_ARENA_RESULT_CAP, HOSTED_IRQ_ARENA_VERSION,
 };
 pub use hosted_irq_bank::HostedIrqPrivateBankLayout;
+pub use hosted_irq_service_reply::advance_authenticated_irq_session_reply;
 pub use hosted_irq_cr8_source::{HostedIrqCr8Source, select_hosted_irq_cr8_source};
 pub use hosted_irq_call_stack::{
     validate_hosted_irq_call_pop, validate_hosted_irq_call_push, HostedIrqCallFrame,

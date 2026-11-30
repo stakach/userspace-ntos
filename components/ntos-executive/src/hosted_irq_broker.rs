@@ -1249,7 +1249,7 @@ impl HostedIrqRootSession {
     }
 
     unsafe fn exchange(
-        &self,
+        &mut self,
         lane_index: usize,
         reply: nt_hosted_runtime::HostedIrqArenaToken,
     ) -> Result<crate::spawn_hosts::HostedIrqExchangeMessage, nt_status::NtStatus> {
@@ -1262,7 +1262,14 @@ impl HostedIrqRootSession {
             },
             retained.identity.lane_generation,
         )?;
-        if lane.channel.tcb != retained.channel.tcb || lane.arena_va != retained.arena_va {
+        if lane.identity != retained.identity
+            || lane.channel.ingress_route != retained.channel.ingress_route
+            || lane.channel.tcb != retained.channel.tcb
+            || lane.channel.pml4 != retained.channel.pml4
+            || lane.channel.reply_cap != retained.channel.reply_cap
+            || lane.arena_va != retained.arena_va
+            || lane.badge != retained.badge
+        {
             return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
         }
         // A refused park sent nothing to the lane; the caller keeps the line for a redrive.
@@ -1281,15 +1288,33 @@ impl HostedIrqRootSession {
         if result.parent == crate::spawn_hosts::IrqExchangeParent::RootQueued {
             print_str(b"[hosted-irq-exchange] parent-restore-refused root-queued\n");
         }
-        let current_reply = lane_view_for_domain(
+        let current_lane = lane_view_for_domain(
             lane.projection_instance,
             HostedDomainIdentity {
                 domain_id: nt_io_manager::HostedDomainId(lane.identity.domain_id),
                 cookie: lane.identity.domain_cookie,
             },
             lane.identity.lane_generation,
-        ).map(|current| current.channel.reply_cap);
-        if current_reply != Ok(result.reply_cap)
+        );
+        let advanced_reply = match current_lane.as_ref() {
+            Ok(current)
+                if current.channel.ingress_route == lane.channel.ingress_route
+                    && current.channel.tcb == lane.channel.tcb
+                    && current.channel.pml4 == lane.channel.pml4
+                    && current.arena_va == lane.arena_va
+                    && current.badge == lane.badge =>
+            {
+                nt_hosted_runtime::advance_authenticated_irq_session_reply(
+                    retained.identity,
+                    current.identity,
+                    retained.channel.reply_cap,
+                    result.reply_cap,
+                    Some(current.channel.reply_cap),
+                )
+            }
+            _ => None,
+        };
+        if advanced_reply.is_none()
             || result.message == crate::spawn_hosts::HostedIrqExchangeMessage::Wall
         {
             print_str(b"[hosted-irq-arena-fault] domain=");
@@ -1349,6 +1374,10 @@ impl HostedIrqRootSession {
             );
             return Err(nt_status::NtStatus::UNSUCCESSFUL);
         }
+        let Some(advanced_reply) = advanced_reply else {
+            return Err(nt_status::NtStatus::UNSUCCESSFUL);
+        };
+        self.lanes[lane_index].lane.channel.reply_cap = advanced_reply;
         Ok(result.message)
     }
 

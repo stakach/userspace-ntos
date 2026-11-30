@@ -70,6 +70,84 @@ fn ack(retained: &mut RetainedIngress<u64>) {
 }
 
 #[test]
+fn irq_session_advances_only_after_an_authenticated_exchange_reply() {
+    let (mut lanes, peers, route, mut retained) = setup();
+    let lane = route.identity().lane;
+    let saved_reply = lanes.binding(lane).unwrap().reply_object;
+    let identity = nt_hosted_runtime::HostedIrqLaneIdentity::new(1, 2, lane.generation).unwrap();
+
+    // The incoming Call is independently proven bound to this executor. Admission rotates the
+    // canonical lane Reply while a root IRQ session can still hold its earlier channel snapshot.
+    let dispatch = lanes
+        .begin_retained_dispatch(&peers, &mut retained, 1, 2, proof)
+        .unwrap();
+    let canonical_reply = lanes.binding(dispatch.lane).unwrap().reply_object;
+    assert_eq!((saved_reply, canonical_reply), (30, 40));
+
+    let other_generation = nt_hosted_runtime::HostedIrqLaneIdentity::new(
+        identity.domain_id,
+        identity.domain_cookie,
+        identity.lane_generation + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        nt_hosted_runtime::advance_authenticated_irq_session_reply(
+            identity,
+            other_generation,
+            saved_reply,
+            canonical_reply,
+            Some(canonical_reply),
+        ),
+        None,
+        "a different physical lane generation cannot borrow the new Reply",
+    );
+    assert_eq!(
+        nt_hosted_runtime::advance_authenticated_irq_session_reply(
+            identity,
+            identity,
+            saved_reply,
+            canonical_reply,
+            None,
+        ),
+        None,
+        "a saved numeric Reply without a current canonical binding is stale",
+    );
+    assert_eq!(
+        nt_hosted_runtime::advance_authenticated_irq_session_reply(
+            identity,
+            identity,
+            saved_reply,
+            saved_reply,
+            Some(canonical_reply),
+        ),
+        None,
+        "a completed exchange for the old Reply cannot authorize the new canonical Reply",
+    );
+    assert_eq!(
+        nt_hosted_runtime::advance_authenticated_irq_session_reply(
+            identity,
+            identity,
+            saved_reply,
+            canonical_reply,
+            Some(saved_reply),
+        ),
+        None,
+        "an exchange result alone cannot authorize a stale canonical Reply binding",
+    );
+    assert_eq!(
+        nt_hosted_runtime::advance_authenticated_irq_session_reply(
+            identity,
+            identity,
+            saved_reply,
+            canonical_reply,
+            Some(canonical_reply),
+        ),
+        Some(canonical_reply),
+        "an exact completed exchange must advance the retained IRQ session before its next service",
+    );
+}
+
+#[test]
 fn adoption_rotates_reply_with_fresh_epoch_and_retains_canonical_exclusion_after_ack() {
     let (mut lanes, mut peers, route, mut retained) = setup();
     let mut queries = alloc::vec::Vec::new();
