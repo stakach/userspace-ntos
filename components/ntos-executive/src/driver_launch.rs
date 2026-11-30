@@ -77795,6 +77795,82 @@ fn trace_start_refusal(
     print_str(b"\n");
 }
 
+unsafe fn trace_missing_hosted_pnp_provider(driver_id: DriverId) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    let candidate = instance_by_driver_id(driver_id.raw());
+    let index = candidate.as_ref().map(|(index, _)| *index);
+    let dependent = index.and_then(instance);
+    let domain = dependent.and_then(instance_domain_identity);
+    let route = index.and_then(|index| hosted_provider_dispatch_routes().and_then(|routes| {
+        routes.iter().copied().find(|route| route.used && route.dependent_instance == index)
+    }));
+    let dependency_live = route.is_some_and(|route| {
+        hosted_provider_domain_dependency_for_pair(route.provider_instance, route.dependent_instance)
+            .is_some()
+    });
+    print_str(b"[start-provider-census] driver/instance/ready/domain-current/route/route-ready/route-live/dependency-live/route-retiring/cookie=");
+    for value in [driver_id.raw(), index.map_or(u64::MAX, |index| index as u64),
+        dependent.is_some_and(|dependent| dependent.ready) as u64,
+        domain.is_some_and(|domain| io_manager_mut().hosted_domain_identity(domain.domain_id) == Some(domain)) as u64,
+        route.is_some() as u64,
+        route.is_some_and(HostedProviderDispatchRoute::add_device_ready) as u64,
+        route.is_some_and(hosted_provider_dispatch_route_is_live) as u64,
+        dependency_live as u64,
+        route.is_some_and(|route| route.retiring) as u64,
+        route.map_or(0, |route| route.provider_publication_cookie)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+/// The provider has not been entered. Retire both exact owners before reporting a retryable
+/// failure to the configured-device caller; a failed release retains the remaining owner and
+/// fences unrelated PnP work rather than pretending that cleanup completed.
+unsafe fn abort_hosted_start_before_entry(
+    irp_id: IrpId,
+    prepared: nt_io_manager::PreparedExternalPnpIrp,
+    refusal_status: nt_status::NtStatus,
+) -> Result<HostedPnpStartOutcome, HostedPnpStartFailure> {
+    let token = hosted_pnp_transactions_mut()
+        .iter()
+        .find(|transaction| transaction.irp_id == irp_id)
+        .and_then(|transaction| transaction.token.as_ref());
+    let abort = match token {
+        Some(token) => hosted_pnp_manager_mut()
+            .abort_pnp_dispatch(token, irp_id.raw())
+            .map_err(hosted_pnp_status),
+        None => Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST),
+    };
+    if let Err(status) = abort {
+        retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
+            .expect("unaborted START lost its prepared owner");
+        set_hosted_pnp_indeterminate(irp_id, status)
+            .expect("unaborted START lost its transaction barrier");
+        return Ok(HostedPnpStartOutcome::Indeterminate {
+            irp_id: irp_id.raw(), transport_status: status,
+        });
+    }
+    if let Err(rejection) = io_manager_mut().discard_prepared_external_pnp(prepared) {
+        let status = rejection.status();
+        retain_hosted_detached_pnp_owner(
+            irp_id, HostedDetachedPnpOwner::Prepared(rejection.into_prepared()),
+        ).expect("undiscarded START lost its prepared owner");
+        set_hosted_pnp_indeterminate(irp_id, status)
+            .expect("undiscarded START lost its transaction barrier");
+        return Ok(HostedPnpStartOutcome::Indeterminate {
+            irp_id: irp_id.raw(), transport_status: status,
+        });
+    }
+    if !remove_hosted_pnp_transaction(irp_id) {
+        return Err(HostedPnpStartFailure {
+            status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
+            rollback_safe: true,
+        });
+    }
+    Err(HostedPnpStartFailure { status: refusal_status, rollback_safe: true })
+}
+
 unsafe fn dispatch_prepared_hosted_pnp_start(
     irp_id: IrpId,
     prepared: nt_io_manager::PreparedExternalPnpIrp,
@@ -77807,13 +77883,10 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
     let provider = instance_by_driver_id(completion_driver_id.raw())
         .and_then(|(index, _)| hosted_pnp_physical_provider(index, completion_driver_id));
     let Some(provider) = provider else {
-        retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
-            .expect("unentered START lost its prepared owner");
         let status = nt_status::NtStatus::DEVICE_NOT_CONNECTED;
         trace_start_refusal(b"provider", irp_id, completion_driver_id, None, status);
-        set_hosted_pnp_indeterminate(irp_id, status)
-            .expect("unentered START lost its transaction");
-        return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
+        trace_missing_hosted_pnp_provider(completion_driver_id);
+        return abort_hosted_start_before_entry(irp_id, prepared, status);
     };
     let lease = if provider.publication_cookie != 0 {
         acquire_hosted_provider_dependency_dispatch_lease(
@@ -77824,13 +77897,9 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
         None
     };
     if provider.publication_cookie != 0 && lease.is_none() {
-        retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
-            .expect("unentered START lost its prepared owner");
         let status = nt_status::NtStatus::DEVICE_NOT_CONNECTED;
         trace_start_refusal(b"lease", irp_id, completion_driver_id, Some(provider), status);
-        set_hosted_pnp_indeterminate(irp_id, status)
-            .expect("unentered START lost its transaction");
-        return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
+        return abort_hosted_start_before_entry(irp_id, prepared, status);
     }
     {
         let transaction = hosted_pnp_transactions_mut().iter_mut()
@@ -77847,12 +77916,7 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
         Err(rejection) => {
             let status = rejection.status();
             trace_start_refusal(b"begin", irp_id, completion_driver_id, Some(provider), status);
-            retain_hosted_detached_pnp_owner(
-                irp_id, HostedDetachedPnpOwner::Prepared(rejection.into_prepared()),
-            ).expect("rejected detached START lost its prepared owner");
-            set_hosted_pnp_indeterminate(irp_id, status)
-                .expect("rejected detached START lost its transaction");
-            return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
+            return abort_hosted_start_before_entry(irp_id, rejection.into_prepared(), status);
         }
     };
     // The invocation and its resource payload are now outside the I/O Manager. The backend
