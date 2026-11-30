@@ -179,6 +179,39 @@ static NATIVE_SERVICE_CLAIM_HIT_AFTER_SETTLE: AtomicU64 = AtomicU64::new(0);
 static NATIVE_SERVICE_CLAIM_MISS_FRESH: AtomicU64 = AtomicU64::new(0);
 static NATIVE_SERVICE_CLAIM_MISS_AFTER_SETTLE: AtomicU64 = AtomicU64::new(0);
 
+const NATIVE_SECTOR_KIND_NAMES: [&[u8]; 4] = [b"create", b"overlay", b"read", b"directory"];
+const NATIVE_CLAIM_KIND_COUNT: usize =
+    NATIVE_SECTOR_KIND_NAMES.len() + crate::writable_fs::native_snapshot_io::OWNER_KINDS.len();
+const NATIVE_RELEASE_REASON_NAMES: [&[u8]; 6] = [
+    b"route", b"packet-capacity", b"output-allocation", b"input-allocation",
+    b"scoped-authority", b"provider-busy",
+];
+#[repr(usize)]
+enum NativeReleaseReason {
+    Route,
+    PacketCapacity,
+    OutputAllocation,
+    InputAllocation,
+    ScopedAuthority,
+    ProviderBusy,
+}
+static NATIVE_CLAIM_SELECTED: [AtomicU64; NATIVE_CLAIM_KIND_COUNT] =
+    [const { AtomicU64::new(0) }; NATIVE_CLAIM_KIND_COUNT];
+static NATIVE_RELEASE_UNENTERED:
+    [AtomicU64; NATIVE_RELEASE_REASON_NAMES.len() * NATIVE_CLAIM_KIND_COUNT] =
+    [const { AtomicU64::new(0) }; NATIVE_RELEASE_REASON_NAMES.len() * NATIVE_CLAIM_KIND_COUNT];
+// The enum value and NTSTATUS supplement the bounded per-owner refusal counts.
+static NATIVE_LAST_ROUTE_ERROR: AtomicU64 = AtomicU64::new(0);
+static NATIVE_LAST_PROVIDER_STATUS: AtomicU64 = AtomicU64::new(0);
+
+fn native_claim_kind_name(index: usize) -> &'static [u8] {
+    if index < NATIVE_SECTOR_KIND_NAMES.len() {
+        NATIVE_SECTOR_KIND_NAMES[index]
+    } else {
+        crate::writable_fs::native_snapshot_io::OWNER_KINDS[index - NATIVE_SECTOR_KIND_NAMES.len()]
+    }
+}
+
 fn record_inter_command_gap(claim_started_ticks: u64) {
     let last_settled = NATIVE_LAST_SETTLED_TICKS.swap(0, Ordering::Relaxed);
     if last_settled != 0 {
@@ -303,6 +336,34 @@ pub(super) fn print_census() {
         print_u64(count.load(Ordering::Relaxed));
     }
     print_str(b"\n");
+    for kind in 0..NATIVE_CLAIM_KIND_COUNT {
+        let selected = NATIVE_CLAIM_SELECTED[kind].load(Ordering::Relaxed);
+        if selected == 0 { continue; }
+        print_str(b"[census] native-block-claim kind=");
+        print_str(native_claim_kind_name(kind));
+        print_str(b" selected=");
+        print_u64(selected);
+        print_str(b"\n");
+    }
+    for (reason, label) in NATIVE_RELEASE_REASON_NAMES.iter().enumerate() {
+        for kind in 0..NATIVE_CLAIM_KIND_COUNT {
+            let count = NATIVE_RELEASE_UNENTERED[reason * NATIVE_CLAIM_KIND_COUNT + kind]
+                .load(Ordering::Relaxed);
+            if count == 0 { continue; }
+            print_str(b"[census] native-block-release-unentered reason=");
+            print_str(label);
+            print_str(b" kind=");
+            print_str(native_claim_kind_name(kind));
+            print_str(b" count=");
+            print_u64(count);
+            print_str(b"\n");
+        }
+    }
+    print_str(b"[census] native-block-release-detail route-error-ordinal/provider-status=");
+    print_u64(NATIVE_LAST_ROUTE_ERROR.load(Ordering::Relaxed));
+    print_str(b"/0x");
+    print_hex64(NATIVE_LAST_PROVIDER_STATUS.load(Ordering::Relaxed));
+    print_str(b"\n");
     let pending_irp = NATIVE_PENDING_IRP.load(Ordering::Acquire);
     if pending_irp != 0 {
         print_str(b"[census] native-block pending irp=");
@@ -423,6 +484,16 @@ fn record_entered_installed_read(claim: &WorkClaim) {
 }
 
 impl WorkClaim {
+    fn census_kind(&self) -> usize {
+        match self {
+            Self::Sector(SectorClaim::Create(_)) => 0,
+            Self::Sector(SectorClaim::Overlay(_)) => 1,
+            Self::Sector(SectorClaim::Read(_)) => 2,
+            Self::Sector(SectorClaim::Directory(_)) => 3,
+            Self::Snapshot(claim) => 4 + claim.owner_index(),
+        }
+    }
+
     fn mount(&self) -> u64 {
         match self {
             Self::Sector(claim) => claim.mount(),
@@ -532,6 +603,11 @@ impl WorkClaim {
             Self::Sector(_) => None,
         }
     }
+}
+
+fn observe_unentered_release(reason: NativeReleaseReason, claim: &WorkClaim) {
+    let index = reason as usize * NATIVE_CLAIM_KIND_COUNT + claim.census_kind();
+    NATIVE_RELEASE_UNENTERED[index].fetch_add(1, Ordering::Relaxed);
 }
 
 fn metadata_sector(claim: &WorkClaim) -> Option<(u32, &'static MetadataShadowCensus)> {
@@ -815,7 +891,8 @@ unsafe fn next_claim() -> Option<WorkClaim> {
     } else {
         next_sector_claim().or_else(snapshot)
     };
-    if claim.is_some() {
+    if let Some(claim) = claim.as_ref() {
+        NATIVE_CLAIM_SELECTED[claim.census_kind()].fetch_add(1, Ordering::Relaxed);
         *core::ptr::addr_of_mut!(SNAPSHOT_FIRST) = !*core::ptr::addr_of!(SNAPSHOT_FIRST);
     }
     claim
@@ -1219,11 +1296,16 @@ unsafe fn dispatch_claim(
             }
         }
     }
-    let Ok(ticket) = crate::fs_loader::enter_exec_native_block(
+    let ticket = match crate::fs_loader::enter_exec_native_block(
         route.mount, claim.source(), operation,
-    ) else {
-        claim.release_unentered();
-        return CacheClaimStep::Stop(0);
+    ) {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            NATIVE_LAST_ROUTE_ERROR.store(error as u64 + 1, Ordering::Relaxed);
+            observe_unentered_release(NativeReleaseReason::Route, &claim);
+            claim.release_unentered();
+            return CacheClaimStep::Stop(0);
+        }
     };
     let command = match operation {
         nt_fs::BlockOperation::Read { lba, sectors } => ScsiBlockCommand::read(lba, sectors),
@@ -1239,6 +1321,7 @@ unsafe fn dispatch_claim(
     let Some(capacity) = packet_capacity(&command) else {
         crate::fs_loader::cancel_unentered_exec_native_block(ticket)
             .expect("unentered native packet ticket lost");
+        observe_unentered_release(NativeReleaseReason::PacketCapacity, &claim);
         claim.release_unentered();
         return CacheClaimStep::Stop(0);
     };
@@ -1246,6 +1329,7 @@ unsafe fn dispatch_claim(
     if output.try_reserve_exact(capacity).is_err() {
         crate::fs_loader::cancel_unentered_exec_native_block(ticket)
             .expect("unentered native packet ticket lost");
+        observe_unentered_release(NativeReleaseReason::OutputAllocation, &claim);
         claim.release_unentered();
         return CacheClaimStep::Stop(0);
     }
@@ -1277,6 +1361,7 @@ unsafe fn dispatch_claim(
         if read_input.try_reserve_exact(command.data_len() as usize).is_err() {
             crate::fs_loader::cancel_unentered_exec_native_block(ticket)
                 .expect("unentered native input ticket lost");
+            observe_unentered_release(NativeReleaseReason::InputAllocation, &claim);
             claim.release_unentered();
             return CacheClaimStep::Stop(0);
         }
@@ -1303,6 +1388,7 @@ unsafe fn dispatch_claim(
             Err(_) => {
                 crate::fs_loader::cancel_unentered_exec_native_block(ticket)
                     .expect("unentered WAL authority ticket lost");
+                observe_unentered_release(NativeReleaseReason::ScopedAuthority, &claim);
                 claim.release_unentered();
                 return CacheClaimStep::Stop(0);
             }
@@ -1362,6 +1448,8 @@ unsafe fn dispatch_claim(
                 .expect("refused native block ticket lost");
             if status == nt_status::NtStatus::DEVICE_BUSY
                 || status == nt_status::NtStatus::INSUFFICIENT_RESOURCES {
+                NATIVE_LAST_PROVIDER_STATUS.store(status.raw() as u32 as u64, Ordering::Relaxed);
+                observe_unentered_release(NativeReleaseReason::ProviderBusy, &claim);
                 claim.release_unentered();
                 CacheClaimStep::Stop(0)
             } else {
