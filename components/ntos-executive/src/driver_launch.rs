@@ -77771,6 +77771,30 @@ fn trace_pre_dispatch_start_busy(stage: &[u8], device_id: u64, status: nt_status
     print_str(b"\n");
 }
 
+fn trace_start_refusal(
+    stage: &[u8],
+    irp_id: IrpId,
+    driver_id: DriverId,
+    provider: Option<HostedPnpPhysicalProvider>,
+    status: nt_status::NtStatus,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    print_str(b"[start-refusal] stage=");
+    print_str(stage);
+    print_str(b" irp/driver/dependent/storage/cookie/status=");
+    for value in [irp_id.raw(), driver_id.raw(),
+        provider.map_or(0, |provider| provider.dependent_instance as u64),
+        provider.map_or(0, |provider| provider.storage_instance as u64),
+        provider.map_or(0, |provider| provider.publication_cookie),
+        status.raw() as u32 as u64] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn dispatch_prepared_hosted_pnp_start(
     irp_id: IrpId,
     prepared: nt_io_manager::PreparedExternalPnpIrp,
@@ -77786,6 +77810,7 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
         retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
             .expect("unentered START lost its prepared owner");
         let status = nt_status::NtStatus::DEVICE_NOT_CONNECTED;
+        trace_start_refusal(b"provider", irp_id, completion_driver_id, None, status);
         set_hosted_pnp_indeterminate(irp_id, status)
             .expect("unentered START lost its transaction");
         return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
@@ -77802,6 +77827,7 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
         retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
             .expect("unentered START lost its prepared owner");
         let status = nt_status::NtStatus::DEVICE_NOT_CONNECTED;
+        trace_start_refusal(b"lease", irp_id, completion_driver_id, Some(provider), status);
         set_hosted_pnp_indeterminate(irp_id, status)
             .expect("unentered START lost its transaction");
         return Ok(HostedPnpStartOutcome::Indeterminate { irp_id: irp_id.raw(), transport_status: status });
@@ -77820,6 +77846,7 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
         Ok(invocation) => invocation,
         Err(rejection) => {
             let status = rejection.status();
+            trace_start_refusal(b"begin", irp_id, completion_driver_id, Some(provider), status);
             retain_hosted_detached_pnp_owner(
                 irp_id, HostedDetachedPnpOwner::Prepared(rejection.into_prepared()),
             ).expect("rejected detached START lost its prepared owner");
@@ -77832,6 +77859,8 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
     // may reenter it while the exact START transaction owns this dispatch.
     let returned = invocation.invoke(|context, projection| {
         let Some((index, instance)) = instance_by_driver_id(projection.driver_id.raw()) else {
+            trace_start_refusal(b"invoke-driver", irp_id, completion_driver_id,
+                Some(provider), nt_status::NtStatus::DEVICE_NOT_CONNECTED);
             return PnpBackendDispatch::NotDispatched {
                 status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
             };
@@ -77840,20 +77869,30 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
             || instance_domain_identity(instance) != Some(provider.dependent_domain)
             || hosted_pnp_physical_provider(index, projection.driver_id) != Some(provider)
         {
+            trace_start_refusal(b"invoke-route", irp_id, completion_driver_id,
+                Some(provider), nt_status::NtStatus::DEVICE_NOT_CONNECTED);
             return PnpBackendDispatch::NotDispatched {
                 status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
             };
         }
         // START's child-work-capable backend admission is the next handoff at this boundary.
-        HostedDriverBackend { instance: index }.dispatch_pnp_irp(context, projection)
+        let result = HostedDriverBackend { instance: index }.dispatch_pnp_irp(context, projection);
+        if let PnpBackendDispatch::NotDispatched { status } = &result {
+            trace_start_refusal(b"backend", irp_id, completion_driver_id,
+                Some(provider), *status);
+        }
+        result
     });
     let outcome = match io_manager_mut().finish_external_pnp(returned) {
         Ok(nt_io_manager::ExternalPnpFinishResult::Terminal(outcome)) => outcome,
         Ok(nt_io_manager::ExternalPnpFinishResult::Retained(retained)) => {
             let (pending, transport_status) = match retained.outcome() {
                 ExternalPnpDispatchResult::Pending { .. } => (true, nt_status::NtStatus::PENDING),
-                ExternalPnpDispatchResult::Indeterminate { transport_status, .. } =>
-                    (false, *transport_status),
+                ExternalPnpDispatchResult::Indeterminate { transport_status, .. } => {
+                    trace_start_refusal(b"retained", irp_id, completion_driver_id,
+                        Some(provider), *transport_status);
+                    (false, *transport_status)
+                }
                 _ => unreachable!("terminal START cannot retain its payload"),
             };
             retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Retained(retained))
@@ -77879,6 +77918,7 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
         }
         Err(rejection) => {
             let status = rejection.status();
+            trace_start_refusal(b"finish", irp_id, completion_driver_id, Some(provider), status);
             retain_hosted_detached_pnp_owner(
                 irp_id, HostedDetachedPnpOwner::DispatchReturned(rejection.into_owner()),
             ).expect("rejected detached START result lost its payload owner");
@@ -77958,6 +77998,8 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
             irp_id,
             transport_status,
         } => {
+            trace_start_refusal(b"result", irp_id, completion_driver_id,
+                Some(provider), transport_status);
             set_hosted_pnp_indeterminate(irp_id, transport_status)
                 .expect("indeterminate hosted PnP START lost its transaction");
             Ok(HostedPnpStartOutcome::Indeterminate {
