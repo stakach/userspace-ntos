@@ -6,6 +6,9 @@
 //! every handler and repeat the full chain while any handler claims a pass.
 
 use alloc::vec::Vec;
+use core::borrow::Borrow;
+
+use crate::interrupt_rundown::{InterruptConnectionLease, InterruptLineDelivery};
 
 /// Compatibility DIRQL used by callers that do not yet supply a platform IRQL.
 pub const SYNTHETIC_DIRQL: u8 = 5;
@@ -324,6 +327,131 @@ impl InterruptScan {
             }
         } else {
             InterruptScanProgress::Continue
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetainedInterruptScanError {
+    InvalidOwner,
+    NoIsrInFlight,
+    ServiceAlreadyParked,
+    WrongService,
+}
+
+enum RetainedScanState<K> {
+    Ready,
+    Running,
+    Parked(K),
+    Complete,
+}
+
+/// Owns one shared-line scan and its rundown leases across a parked ISR service.
+///
+/// The caller authenticates the physical route and Reply before resuming with its exact service
+/// key. This owner keeps the scan position and leases together; only a completed scan can yield
+/// the line delivery and connection leases for hardware acknowledgement and rundown.
+#[must_use = "retain the exact line delivery and leases until scan completion"]
+pub struct RetainedInterruptScanOwner<K, L = InterruptConnectionLease> {
+    delivery: InterruptLineDelivery,
+    leases: Vec<L>,
+    scan: InterruptScan,
+    state: RetainedScanState<K>,
+}
+
+impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L> {
+    pub fn new(
+        delivery: InterruptLineDelivery,
+        leases: Vec<L>,
+        scan: InterruptScan,
+    ) -> Result<Self, RetainedInterruptScanError> {
+        if delivery.sequence == 0
+            || delivery.identity.generation == 0
+            || scan.cursor != 0
+            || scan.awaiting_result
+            || scan.complete
+            || scan.passes != 1
+            || leases.len() != scan.entries.len()
+            || leases.iter().zip(&scan.entries).any(|(lease, entry)| {
+                let lease = lease.borrow();
+                lease.sequence == 0
+                    || lease.identity.owner_domain == 0
+                    || lease.identity.owner_cookie == 0
+                    || lease.identity.grant_generation == 0
+                    || lease.identity.connection_id != entry.interrupt
+            })
+        {
+            return Err(RetainedInterruptScanError::InvalidOwner);
+        }
+        Ok(Self {
+            delivery,
+            leases,
+            scan,
+            state: RetainedScanState::Ready,
+        })
+    }
+
+    pub fn next_isr(&mut self) -> Option<ReadyIsr> {
+        if !matches!(&self.state, RetainedScanState::Ready) {
+            return None;
+        }
+        let ready = self.scan.next_isr()?;
+        self.state = RetainedScanState::Running;
+        Some(ready)
+    }
+
+    pub fn park_current(&mut self, key: K) -> Result<(), RetainedInterruptScanError> {
+        match &self.state {
+            RetainedScanState::Running => {
+                self.state = RetainedScanState::Parked(key);
+                Ok(())
+            }
+            RetainedScanState::Parked(_) => Err(RetainedInterruptScanError::ServiceAlreadyParked),
+            _ => Err(RetainedInterruptScanError::NoIsrInFlight),
+        }
+    }
+
+    pub fn resume_current(
+        &mut self,
+        key: K,
+        claimed: bool,
+    ) -> Result<InterruptScanProgress, RetainedInterruptScanError> {
+        match &self.state {
+            RetainedScanState::Parked(held) if held == &key => self.complete_result(claimed),
+            RetainedScanState::Parked(_) => Err(RetainedInterruptScanError::WrongService),
+            _ => Err(RetainedInterruptScanError::NoIsrInFlight),
+        }
+    }
+
+    pub fn complete_current(
+        &mut self,
+        claimed: bool,
+    ) -> Result<InterruptScanProgress, RetainedInterruptScanError> {
+        if !matches!(&self.state, RetainedScanState::Running) {
+            return Err(RetainedInterruptScanError::NoIsrInFlight);
+        }
+        self.complete_result(claimed)
+    }
+
+    fn complete_result(
+        &mut self,
+        claimed: bool,
+    ) -> Result<InterruptScanProgress, RetainedInterruptScanError> {
+        let progress = self.scan.complete_isr(claimed);
+        self.state = if matches!(progress, InterruptScanProgress::Complete { .. }) {
+            RetainedScanState::Complete
+        } else {
+            RetainedScanState::Ready
+        };
+        Ok(progress)
+    }
+
+    /// Consume the completed owner; an unfinished owner is returned intact to its caller.
+    pub fn finish(self) -> Result<(InterruptLineDelivery, Vec<L>), Self> {
+        if matches!(&self.state, RetainedScanState::Complete) {
+            Ok((self.delivery, self.leases))
+        } else {
+            Err(self)
         }
     }
 }
