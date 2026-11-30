@@ -6,7 +6,7 @@
 use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_io_manager::{
-    detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest},
+    detached_file_irp::ExternalFileIrpRequest,
     hosted_forward_progress::HostedForwardDispatchReply,
     scsi_srb_transport::{bounded_scsi_information, ScsiParameters},
     scsi_srb_wire::decode_scsi_completion,
@@ -14,6 +14,10 @@ use nt_io_manager::{
 };
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
 use super::hosted_source_stack_lease::ScsiStackSource;
+use nt_component_suspension::{
+    NoEntryAdmissionOutcome, NoEntryAdmissionSource, NoEntryAdmissionWait,
+    peer_registry::PeerRoute,
+};
 
 const INVALID_HANDLE: i32 = nt_status::NtStatus::INVALID_HANDLE.raw();
 const INVALID_PARAMETER: i32 = nt_status::NtStatus::INVALID_PARAMETER.raw();
@@ -35,6 +39,8 @@ struct Work {
     token: u64,
     provider_irp: Option<IrpId>,
     canonical_irp: Option<IrpId>,
+    /// A certain refusal of this source's own File IRP at this physical provider route.
+    no_entry_wait: Option<(PeerRoute, NoEntryAdmissionWait)>,
     entered_provider: bool,
     provider_terminal: bool,
     provider_acknowledged: bool,
@@ -364,6 +370,7 @@ pub(super) unsafe fn submit(
         token,
         provider_irp: None,
         canonical_irp: None,
+        no_entry_wait: None,
         entered_provider: false,
         provider_terminal: false,
         provider_acknowledged: false,
@@ -400,6 +407,58 @@ pub(super) unsafe fn submit(
 }
 
 impl Work {
+    fn observe_no_entry_refusal(&mut self, receipt: hosted_file_owners::ScsiNoEntryRefusal) {
+        self.no_entry_wait = None;
+        let route = receipt.route();
+        if self.source.validate_retained().is_err()
+            || !receipt.matches_provider(self.provider_instance)
+        {
+            return;
+        }
+        let Some(epoch) = hosted_file_owners::current_admission_epoch_for_provider(
+            self.provider_instance, route,
+        ) else {
+            return;
+        };
+        if epoch != receipt.admission_epoch() {
+            return;
+        }
+        let source = NoEntryAdmissionSource {
+            source_irp: self.source.source_irp_address(),
+            source_use_epoch: self.source.scsi_identity().use_ticket().epoch().get(),
+            route,
+        };
+        let mut wait = NoEntryAdmissionWait::new(source);
+        if wait.observe(&[NoEntryAdmissionOutcome::DiscardedNoEntry {
+            source, file_irp: receipt.irp_id().raw(), route, epoch,
+        }], epoch) {
+            self.no_entry_wait = Some((route, wait));
+        }
+    }
+
+    /// This is a local scheduling hint. A missing/replaced route gives no authority to
+    /// suppress the row; the next dispatch still validates its exact provider.
+    unsafe fn ready_after_no_entry_wait(&self) -> bool {
+        let Some((route, wait)) = self.no_entry_wait else { return true; };
+        if runtime::retained_service_cancelled(
+            self.route, self.dispatch, self.reply, self.token,
+        ) || self.source.validate_retained().is_err() {
+            return true;
+        }
+        let Some(epoch) = hosted_file_owners::current_admission_epoch_for_provider(
+            self.provider_instance, route,
+        ) else {
+            return true;
+        };
+        wait.ready_for_nested_step(epoch)
+    }
+
+    unsafe fn ready_for_any_step(&self) -> bool {
+        self.entered_provider || self.terminal_status.is_some()
+            || self.ack.is_some() || self.reply_entered || self.kept_pump.is_some()
+            || self.ready_after_no_entry_wait()
+    }
+
     fn trace_terminal(&self) {
         if let Some(status) = self.terminal_status {
             trace_scsi_progress(
@@ -495,13 +554,16 @@ impl Work {
                     request_flags: nt_io_manager::irp_request_flags::IrpRequestFlags::NONE,
                     initial_information: 0,
                 };
-                let result = hosted_file_owners::dispatch(
-                    self.caller,
-                    request,
-                    &input,
-                    &output,
-                    ExternalFileIrpDispatchPolicy::ScsiAtDevice,
-                );
+                self.no_entry_wait = None;
+                let result = match hosted_file_owners::dispatch_scsi_no_entry(
+                    self.caller, request, &input, &output,
+                ) {
+                    Err(hosted_file_owners::ScsiDispatchRefusal::NoEntry(receipt)) => {
+                        self.observe_no_entry_refusal(receipt);
+                        return;
+                    }
+                    other => other.map_err(hosted_file_owners::ScsiDispatchRefusal::status),
+                };
                 match hosted_file_owners::keep_or_ready(&mut self.kept_pump, result) {
                     Some(result) => result,
                     None => return,
@@ -716,9 +778,10 @@ impl Work {
         if self.reply_entered {
             return self.inline_held && self.source_completed;
         }
-        if self.terminal_status.is_some() || !self.entered_provider {
+        if self.terminal_status.is_some() {
             return true;
         }
+        if !self.entered_provider { return self.ready_after_no_entry_wait(); }
         if !self.cancel_requested
             && runtime::retained_service_cancelled(
                 self.route,
@@ -898,7 +961,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, scope: ReadyScope) -> bool {
         }
         let ready = (&*core::ptr::addr_of!(WORK))[index].as_ref().is_some_and(|work| {
             match scope {
-                ReadyScope::Any => true,
+                ReadyScope::Any => work.ready_for_any_step(),
                 ReadyScope::Nested => work.ready_for_nested_step(),
                 ReadyScope::IrqOwned => work.ready_for_irq_step(),
             }

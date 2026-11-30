@@ -260,6 +260,61 @@ struct NoEntryWitness {
     route: nt_component_suspension::peer_registry::PeerRoute,
 }
 
+/// A particular File dispatch returned with no provider entry and its prepared IRP retired.
+/// This value is produced by that dispatch's return path, not inferred from the aggregate
+/// refusal counter or from another File row's last-discard observation.
+#[derive(Clone, Copy)]
+pub(super) struct ScsiNoEntryRefusal {
+    witness: NoEntryWitness,
+    admission_epoch: u64,
+}
+
+impl ScsiNoEntryRefusal {
+    pub(super) fn irp_id(self) -> IrpId { self.witness.irp_id }
+    pub(super) fn route(self) -> nt_component_suspension::peer_registry::PeerRoute {
+        self.witness.route
+    }
+    pub(super) fn admission_epoch(self) -> u64 { self.admission_epoch }
+
+    /// The foreign SCSI source can wait only on its captured physical provider, never a
+    /// replacement driver instance that happens to reuse a numeric driver or instance slot.
+    pub(super) fn matches_provider(self, provider: DriverInstance) -> bool {
+        self.witness.irp_id.raw() != 0
+            && Authority::capture(self.witness.instance).is_some_and(|authority| {
+                authority.domain == self.witness.domain
+                    && authority_matches_provider(authority, provider)
+                    && hosted_ingress_sources::primary_route(authority.instance)
+                        == Some(self.witness.route)
+            })
+    }
+}
+
+fn authority_matches_provider(authority: Authority, provider: DriverInstance) -> bool {
+    authority.driver_id == provider.driver_id
+        && instance_domain_identity(provider) == Some(authority.domain)
+        && authority.tcb == provider.tcb
+        && authority.pml4 == provider.pml4
+        && authority.fault_ep == provider.fault_ep
+        && authority.shared_va == provider.exec_shared_va
+}
+
+/// A live provider's own admission epoch. The route and full physical lifetime are checked
+/// before asking for its worker and lane-idle epoch; a foreign lane cannot wake this row.
+pub(super) fn current_admission_epoch_for_provider(
+    provider: DriverInstance,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Option<u64> {
+    let (index, _) = instance_by_driver_id(provider.driver_id)?;
+    let authority = Authority::capture(index)?;
+    if !authority_matches_provider(authority, provider)
+        || hosted_ingress_sources::primary_route(index) != Some(route)
+    { return None; }
+    match AdmissionReceipt::epoch_for(Some(authority)) {
+        AdmissionEpoch::Ready(epoch) => Some(epoch),
+        AdmissionEpoch::Retired | AdmissionEpoch::MissingDomain => None,
+    }
+}
+
 static DISCARDED_NO_ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // File settlement and root child selection run on the serialized executive turn, as do ROWS.
 static mut LAST_DISCARDED_NO_ENTRY: Option<(u64, NoEntryWitness)> = None;
@@ -313,6 +368,16 @@ fn publish_discarded_no_entry_refusal(witness: Option<NoEntryWitness>) {
     let sequence = DISCARDED_NO_ENTRY_SEQUENCE.load(Ordering::Relaxed).wrapping_add(1);
     unsafe { *core::ptr::addr_of_mut!(LAST_DISCARDED_NO_ENTRY) = Some((sequence, witness)); }
     DISCARDED_NO_ENTRY_SEQUENCE.store(sequence, Ordering::Release);
+}
+
+fn certify_scsi_no_entry_refusal(witness: NoEntryWitness) -> Option<ScsiNoEntryRefusal> {
+    let authority = Authority::capture(witness.instance)?;
+    if witness.irp_id.raw() == 0 || authority.domain != witness.domain
+        || hosted_ingress_sources::primary_route(witness.instance) != Some(witness.route)
+    { return None; }
+    let AdmissionEpoch::Ready(admission_epoch) = AdmissionReceipt::epoch_for(Some(authority))
+    else { return None; };
+    Some(ScsiNoEntryRefusal { witness, admission_epoch })
 }
 
 pub(super) fn admission_refusals() -> u64 {
@@ -1276,7 +1341,7 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
             };
             return match settle_returned_dispatch(id, irp_id, returned) {
                 Ok(result) => PortConnectPumpDrive::Returned(result),
-                Err(status) => PortConnectPumpDrive::Rejected(status),
+                Err(refusal) => PortConnectPumpDrive::Rejected(refusal.status()),
             };
         }
         Ok(hosted_file_dispatch::InvokeResult::ChildWorkYield {
@@ -1791,6 +1856,23 @@ pub(super) enum PlainDispatch {
     },
 }
 
+/// A specific File dispatch's return, preserving the proof only for its SCSI owner. Other
+/// callers still receive the ordinary NT status and cannot borrow this receipt.
+#[derive(Clone, Copy)]
+pub(super) enum ScsiDispatchRefusal {
+    Status(nt_status::NtStatus),
+    NoEntry(ScsiNoEntryRefusal),
+}
+
+impl ScsiDispatchRefusal {
+    pub(super) fn status(self) -> nt_status::NtStatus {
+        match self {
+            Self::Status(status) => status,
+            Self::NoEntry(_) => nt_status::NtStatus::DEVICE_BUSY,
+        }
+    }
+}
+
 /// What an ordinary caller's later collection found.
 pub(super) enum PumpCollect {
     /// The pump is still unfinished; collect again on a later turn.
@@ -1801,6 +1883,7 @@ pub(super) enum PumpCollect {
 
 enum DispatchFailure<Yield> {
     Status(nt_status::NtStatus),
+    NoEntry(ScsiNoEntryRefusal),
     Yield(Yield),
 }
 
@@ -2023,6 +2106,8 @@ pub(super) fn dispatch_mutable_method_neither_suspend_aware(
     match result {
         Ok(returned) => Ok(HookDispatchResult::Returned(returned)),
         Err(DispatchFailure::Status(status)) => Err(HookDispatchFailure::Status(status)),
+        Err(DispatchFailure::NoEntry(_)) =>
+            Err(HookDispatchFailure::Status(nt_status::NtStatus::DEVICE_BUSY)),
         Err(DispatchFailure::Yield(PortConnectYield::Keyed {
             invocation, key, continuation,
         })) => {
@@ -2062,12 +2147,37 @@ pub(super) fn dispatch(
     initial_output: &[u8],
     policy: ExternalFileIrpDispatchPolicy,
 ) -> Result<PlainDispatch, nt_status::NtStatus> {
+    dispatch_retaining(caller, request, input, initial_output, policy)
+        .map_err(ScsiDispatchRefusal::status)
+}
+
+/// Preserve the post-discard no-entry receipt in the *calling* SCSI row. A kept pump is
+/// collected through its existing exact selector; until that return is typed it yields only
+/// an ordinary status and cannot arm a no-entry wait.
+pub(super) fn dispatch_scsi_no_entry(
+    caller: nt_process::native_handle::NativeHandleCaller,
+    request: ExternalFileIrpRequest,
+    input: &[u8],
+    initial_output: &[u8],
+) -> Result<PlainDispatch, ScsiDispatchRefusal> {
+    dispatch_retaining(caller, request, input, initial_output,
+        ExternalFileIrpDispatchPolicy::ScsiAtDevice)
+}
+
+fn dispatch_retaining(
+    caller: nt_process::native_handle::NativeHandleCaller,
+    request: ExternalFileIrpRequest,
+    input: &[u8],
+    initial_output: &[u8],
+    policy: ExternalFileIrpDispatchPolicy,
+) -> Result<PlainDispatch, ScsiDispatchRefusal> {
     let result = dispatch_with_port_connect(
         caller, request, input, initial_output, policy, None, Admission::Refuse, invoke_retaining,
     );
     match result {
         Ok(result) => Ok(PlainDispatch::Ready(result)),
-        Err(DispatchFailure::Status(status)) => Err(status),
+        Err(DispatchFailure::Status(status)) => Err(ScsiDispatchRefusal::Status(status)),
+        Err(DispatchFailure::NoEntry(receipt)) => Err(ScsiDispatchRefusal::NoEntry(receipt)),
         Err(DispatchFailure::Yield(PortConnectYield::Keyed {
             invocation, key, continuation,
         })) => {
@@ -2199,6 +2309,7 @@ fn dispatch_deferring_with(
     ) {
         Ok(result) => Ok(result),
         Err(DispatchFailure::Status(status)) => Err(status),
+        Err(DispatchFailure::NoEntry(_)) => Err(nt_status::NtStatus::DEVICE_BUSY),
         Err(DispatchFailure::Yield(PortConnectYield::Keyed { invocation, key, continuation })) => {
             let irp_id = invocation.irp_id();
             // The caller's scope is still active here; its guard ends with the caller's frame.
@@ -2451,6 +2562,8 @@ pub(super) fn dispatch_port_connect(
     match result {
         Ok(returned) => Ok(PortConnectDispatchResult::Returned(returned)),
         Err(DispatchFailure::Status(status)) => Err(PortConnectDispatchFailure::Status(status)),
+        Err(DispatchFailure::NoEntry(_)) =>
+            Err(PortConnectDispatchFailure::Status(nt_status::NtStatus::DEVICE_BUSY)),
         Err(DispatchFailure::Yield(PortConnectYield::Keyed {
             invocation, key, continuation,
         })) => {
@@ -2967,14 +3080,17 @@ fn dispatch_with_port_connect<Yield>(
     if let Some(device) = port_connect_device {
         trace_port_connect_dispatch(3, irp_id, device);
     }
-    settle_returned_dispatch(id, irp_id, returned).map_err(DispatchFailure::Status)
+    settle_returned_dispatch(id, irp_id, returned).map_err(|refusal| match refusal {
+        ScsiDispatchRefusal::Status(status) => DispatchFailure::Status(status),
+        ScsiDispatchRefusal::NoEntry(receipt) => DispatchFailure::NoEntry(receipt),
+    })
 }
 
 fn settle_returned_dispatch(
     id: u64,
     irp_id: IrpId,
     returned: ExternalFileIrpReturn,
-) -> Result<DispatchResult, nt_status::NtStatus> {
+) -> Result<DispatchResult, ScsiDispatchRefusal> {
     trace_file_return_probe(70, irp_id);
     let result = match io_manager_mut().finish_external_file_irp(returned) {
         Ok(result) => {
@@ -3008,8 +3124,12 @@ fn settle_returned_dispatch(
             if discard(id, prepared).is_err() {
                 return Ok(DispatchResult::Outstanding { irp_id });
             }
+            let direct_receipt = witness.and_then(certify_scsi_no_entry_refusal);
             publish_discarded_no_entry_refusal(witness);
-            Err(nt_status::NtStatus::DEVICE_BUSY)
+            Err(direct_receipt.map_or(
+                ScsiDispatchRefusal::Status(nt_status::NtStatus::DEVICE_BUSY),
+                ScsiDispatchRefusal::NoEntry,
+            ))
         }
         ExternalFileIrpResult::NotEntered { status, prepared } => {
             trace_file_return_probe(73, irp_id);
@@ -3021,7 +3141,7 @@ fn settle_returned_dispatch(
             if discard(id, prepared).is_err() {
                 return Ok(DispatchResult::Outstanding { irp_id });
             }
-            Err(status)
+            Err(ScsiDispatchRefusal::Status(status))
         }
         ExternalFileIrpResult::Returned(terminal) => {
             trace_file_return_probe(74, irp_id);

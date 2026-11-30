@@ -47,6 +47,10 @@ mod message;
 mod service_wait;
 mod primary_wait;
 mod primary_child_work;
+mod no_entry_admission_wait;
+pub use no_entry_admission_wait::{
+    NoEntryAdmissionOutcome, NoEntryAdmissionSource, NoEntryAdmissionWait,
+};
 mod nested_child_redrive;
 pub use nested_child_redrive::{
     combine_nested_child_redrives, fold_nested_child_redrive, nested_child_redrive, nested_rows_pass,

@@ -24,7 +24,7 @@ fn not_admitted_arm() -> &'static str {
 fn no_entry_witness_is_published_only_after_successful_discard() {
     let source = format!(
         "{SUPPORT}\nfn settle_not_admitted(id: u64, irp_id: IrpId, prepared: Prepared) \
-         -> Result<DispatchResult, Status> {{\n    match (ExternalFileIrpResult::NotAdmitted {{ prepared }}) {{\n        {}\n        _ => unreachable!(),\n    }}\n}}\n{CASES}",
+         -> Result<DispatchResult, ScsiDispatchRefusal> {{\n    match (ExternalFileIrpResult::NotAdmitted {{ prepared }}) {{\n        {}\n        _ => unreachable!(),\n    }}\n}}\n{CASES}",
         not_admitted_arm(),
     );
     let directory = std::env::temp_dir().join(format!(
@@ -74,6 +74,8 @@ struct IrpId(u64);
 impl IrpId { fn raw(self) -> u64 { self.0 } }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Status;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScsiDispatchRefusal { Status(Status), NoEntry(NoEntryWitness) }
 mod nt_status {
     pub struct NtStatus;
     impl NtStatus { pub const DEVICE_BUSY: crate::Status = crate::Status; }
@@ -97,6 +99,8 @@ struct State {
     captured: usize,
     published: usize,
     published_before_discard: bool,
+    certified: usize,
+    certified_before_discard: bool,
 }
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static ADMISSION_REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -119,8 +123,14 @@ fn discard(_: u64, _: Prepared) -> Result<(), Status> {
 
 // The native arm must first capture an exact, live File/route identity while its row
 // still exists, then publish that witness only after discard consumes the owner.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NoEntryWitness { irp_id: IrpId }
+fn certify_scsi_no_entry_refusal(witness: NoEntryWitness) -> Option<NoEntryWitness> {
+    let mut state = state().lock().unwrap();
+    state.certified_before_discard |= state.discarded == 0;
+    state.certified += 1;
+    Some(witness)
+}
 fn capture_no_entry_refusal(_: u64, irp_id: IrpId) -> Option<NoEntryWitness> {
     state().lock().unwrap().captured += 1;
     Some(NoEntryWitness { irp_id })
@@ -138,12 +148,15 @@ const CASES: &str = r#"
 #[test]
 fn successful_discard_certifies_once_and_only_after_owner_retirement() {
     reset(false, false, false);
-    assert!(matches!(settle_not_admitted(46, IrpId(101), Prepared), Err(Status)));
+    assert!(matches!(settle_not_admitted(46, IrpId(101), Prepared),
+        Err(ScsiDispatchRefusal::NoEntry(NoEntryWitness { irp_id: IrpId(101) }))));
     let state = state().lock().unwrap();
     assert_eq!(state.discarded, 1);
     assert_eq!(state.captured, 1, "capture exact File route while its row still exists");
     assert_eq!(state.published, 1, "publish the certain no-entry witness once");
     assert!(!state.published_before_discard);
+    assert_eq!(state.certified, 1, "typed SCSI proof comes from this retired File row");
+    assert!(!state.certified_before_discard);
     assert_eq!(ADMISSION_REFUSALS.load(Ordering::Relaxed), 1);
 }
 
@@ -154,6 +167,7 @@ fn rejected_discard_cannot_certify_a_refusal() {
     let state = state().lock().unwrap();
     assert_eq!(state.discarded, 0);
     assert_eq!(state.published, 0, "a retained prepared IRP gives no no-entry witness");
+    assert_eq!(state.certified, 0);
 }
 
 #[test]
@@ -164,6 +178,7 @@ fn deferred_or_queued_owner_is_not_a_certified_caller_refusal() {
         let state = state().lock().unwrap();
         assert_eq!(state.captured, 0);
         assert_eq!(state.published, 0);
+        assert_eq!(state.certified, 0);
     }
 }
 "#;

@@ -37,7 +37,7 @@ fn route_and_hosted_domain_namespaces_remain_distinct() {
         between(
             FILE_OWNERS,
             "fn publish_discarded_no_entry_refusal(",
-            "pub(super) fn admission_refusals("
+            "fn certify_scsi_no_entry_refusal("
         ),
         between(
             BACKEND_PUMPS,
