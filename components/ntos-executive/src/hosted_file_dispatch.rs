@@ -136,13 +136,13 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     } else {
         print_str(b"unknown");
     }
-    print_str(b" kept-file=count/irp/epoch/major/instance/dispatch-instance/tcb/bank/worker=");
+    print_str(b" kept-file=count/irp/seq/major/instance/dispatch-instance/tcb/bank/worker=");
     if let Some(kept) = retained_file {
         print_u64(kept.count);
         print_str(b"/0x");
         print_hex64(kept.irp_id);
         print_str(b"/");
-        print_u64(kept.dispatch_epoch);
+        print_u64(kept.dispatch_seq);
         print_str(b"/");
         print_u64(kept.major);
         print_str(b"/");

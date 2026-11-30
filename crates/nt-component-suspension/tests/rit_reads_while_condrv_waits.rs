@@ -9,7 +9,7 @@
 use nt_component_suspension::{
     parked_dispatch_receive, IngressExecutionOwner, ParkedDispatch, ParkedDispatchReceive,
 };
-use nt_hosted_runtime::{select_ordinary_irp_lane, OrdinaryIrpLane};
+use nt_hosted_runtime::{select_ordinary_irp_lane, OrdinaryIrpLane, OrdinaryPrimaryDisposition};
 
 /// cmd's DEVICE_CONTROL on condrv's primary, parked in KeWaitForSingleObject for conhost.
 const CONDRV_PARKED: ParkedDispatch = ParkedDispatch {
@@ -52,12 +52,18 @@ impl Desktop {
             // kbdclass completes the read; the RIT consumes it and resubmits on kbdclass's
             // primary lane, which is not condrv's and is free.
             self.rit_reads_completed += 1;
-            assert_eq!(select_ordinary_irp_lane(true, false, false), OrdinaryIrpLane::Primary);
+            assert_eq!(
+                select_ordinary_irp_lane(OrdinaryPrimaryDisposition::Idle, false),
+                OrdinaryIrpLane::Primary,
+            );
             self.rit_reads_submitted += 1;
         }
         if cmd_sends_console_request {
             // condrv's primary is still parked and holds its waiter row, so a worker admits it.
-            self.condrv_lanes.push(select_ordinary_irp_lane(false, true, true));
+            self.condrv_lanes.push(select_ordinary_irp_lane(
+                OrdinaryPrimaryDisposition::ParkedServiceWait,
+                true,
+            ));
         }
     }
 }
@@ -86,6 +92,12 @@ fn only_the_root_level_condrv_dispatch_yields() {
 
 #[test]
 fn a_console_request_with_no_free_worker_waits_rather_than_entering_the_parked_primary() {
-    assert_eq!(select_ordinary_irp_lane(false, true, false), OrdinaryIrpLane::Busy);
-    assert_eq!(select_ordinary_irp_lane(false, false, true), OrdinaryIrpLane::Busy);
+    assert_eq!(
+        select_ordinary_irp_lane(OrdinaryPrimaryDisposition::ParkedServiceWait, false),
+        OrdinaryIrpLane::Busy,
+    );
+    assert_eq!(
+        select_ordinary_irp_lane(OrdinaryPrimaryDisposition::Busy, true),
+        OrdinaryIrpLane::Busy,
+    );
 }

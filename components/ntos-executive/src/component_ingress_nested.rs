@@ -182,6 +182,8 @@ struct Parent {
     /// The physical lane Reply observed before acquisition and sealed into the nested scope.
     reply: u64,
     phase: ParentPhase,
+    /// Set only by the exact child-work retention transition, never an ordinary restore.
+    child_work_retained: bool,
     physical: PhysicalExecutionHold,
     scope: Option<NestedExecutionScope>,
     child: Option<ParentChild>,
@@ -601,6 +603,7 @@ unsafe fn park_current_attempt(
         dispatch,
         reply,
         phase: ParentPhase::Acquiring,
+        child_work_retained: false,
         physical: PhysicalExecutionHold::new(route, dispatch),
         scope: None,
         child: None,
@@ -1137,7 +1140,52 @@ pub(crate) unsafe fn retain_child_work_parent(
         return Err(Error::Admission);
     }
     parent.phase = ParentPhase::RestorePending;
+    parent.child_work_retained = true;
     Ok(claim_refused(handle))
+}
+
+/// Scheduling hint from the durable physical parent, including while its backend pump is
+/// temporarily taken for a child step. Final worker admission still validates its own route,
+/// Reply, TCB and independent bank; this never authorizes reuse of the parent's Reply.
+pub(crate) unsafe fn retained_child_work_divertible(route: PeerRoute) -> bool {
+    use nt_component_suspension::{
+        PrimaryChildWorkObservation, RetainedChildWorkParent, RetainedReplyKind,
+    };
+    let Ok(source) = physical_source(route) else { return false };
+    if source.kind != PhysicalSourceKind::Primary
+        || !matches!(source.domain, PhysicalDomain::Hosted(_))
+    { return false; }
+    let Ok(dispatch) = dispatch(route) else { return false };
+    let Ok(reply) = current_reply(route) else { return false };
+    let Ok(lane_phase) = lanes().phase(route.identity().lane) else { return false };
+    let Some(receiver) = owner().receiver.as_ref() else { return false };
+    let stored_admitted_reply = receiver.retained_reply_owner(reply).is_some_and(|held| {
+        held.kind == RetainedReplyKind::Stored
+            && held.route == Some(route) && held.admitted
+    });
+    let mut parents = (&*core::ptr::addr_of!(PARENTS)).iter().flatten().filter(|parent| {
+        parent.route == route && parent.dispatch == dispatch
+    });
+    let Some(parent) = parents.next() else { return false };
+    if parents.next().is_some() { return false; }
+    let scope_matches = parent.scope.as_ref().is_some_and(|scope| {
+        scope.route() == route && scope.dispatch() == dispatch && !scope.is_consumed()
+    });
+    nt_component_suspension::primary_child_work_divertible(
+        PrimaryChildWorkObservation {
+            route, dispatch: Some(dispatch), reply,
+            lane_phase,
+            physical_primary: scope_matches && parent.root_admission.is_none(),
+            stored_admitted_reply,
+        },
+        Some(RetainedChildWorkParent {
+            route: parent.route, dispatch: parent.dispatch, reply: parent.reply,
+            retained_child_work: parent.child_work_retained
+                && parent.phase == ParentPhase::RestorePending,
+            physical_held: parent.physical.held(),
+            canonical_pending: parent.physical.canonical_pending(),
+        }),
+    )
 }
 
 /// A successful physical restore creates a one-use receive receipt. A no-effect refusal stays

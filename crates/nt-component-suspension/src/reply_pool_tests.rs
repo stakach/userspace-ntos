@@ -759,8 +759,13 @@ fn a_primary_parked_in_its_own_dispatch_diverts_any_major_to_the_worker() {
     other = LaneDispatchIdentity { epoch: other.epoch + 1, ..other };
     assert!(!crate::primary_dispatch_parked(&lanes, primary.identity().lane, Some(other)));
     let lane = nt_hosted_runtime::select_ordinary_irp_lane(
-        pool.ready_for_admission(&receiver, primary, &lanes),
-        crate::primary_dispatch_parked(&lanes, primary.identity().lane, parked),
+        if pool.ready_for_admission(&receiver, primary, &lanes) {
+            nt_hosted_runtime::OrdinaryPrimaryDisposition::Idle
+        } else if crate::primary_dispatch_parked(&lanes, primary.identity().lane, parked) {
+            nt_hosted_runtime::OrdinaryPrimaryDisposition::ParkedServiceWait
+        } else {
+            nt_hosted_runtime::OrdinaryPrimaryDisposition::Busy
+        },
         pool.ready_for_admission(&receiver, worker, &lanes),
     );
     assert_eq!(lane, nt_hosted_runtime::OrdinaryIrpLane::Worker);
@@ -835,8 +840,11 @@ fn a_worker_claimed_create_that_returned_leaves_the_worker_to_the_next_ordinary_
     }
     let primary_admits = pool.ready_for_admission(&receiver, primary, &lanes);
     let lane = nt_hosted_runtime::select_ordinary_irp_lane(
-        primary_admits,
-        !primary_admits,
+        if primary_admits {
+            nt_hosted_runtime::OrdinaryPrimaryDisposition::Idle
+        } else {
+            nt_hosted_runtime::OrdinaryPrimaryDisposition::ParkedServiceWait
+        },
         pool.ready_for_admission(&receiver, worker, &lanes) && claim.admits_new(),
     );
     assert_eq!(lane, nt_hosted_runtime::OrdinaryIrpLane::Worker,

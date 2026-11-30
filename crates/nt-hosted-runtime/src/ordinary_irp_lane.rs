@@ -18,20 +18,33 @@ pub enum OrdinaryIrpLane {
     Busy,
 }
 
-/// Choose the lane for an ordinary IRP. `primary_admits`: the primary lane is idle with a
-/// stored Call. `primary_waiting`: the primary's current dispatch is parked in a provider wait.
-/// `worker_admits`: the instance's dispatch-worker lane is prepared, idle and admissible.
+/// The primary lane's disposition for an ordinary IRP. The native adapter must establish this
+/// from the exact route and retained dispatch before asking the value-only selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OrdinaryPrimaryDisposition {
+    /// The primary lane admits a stored Call.
+    Idle,
+    /// The primary's current dispatch is parked in its own provider wait.
+    ParkedServiceWait,
+    /// The primary retains a dispatch that depends on child work.
+    RetainedChildWork,
+    /// No admissible primary disposition has been established.
+    Busy,
+}
+
+/// Choose the lane for an ordinary IRP. `worker_ready` means the instance's independent
+/// dispatch-worker lane is prepared, idle and admissible.
 pub const fn select_ordinary_irp_lane(
-    primary_admits: bool,
-    primary_waiting: bool,
-    worker_admits: bool,
+    primary: OrdinaryPrimaryDisposition,
+    worker_ready: bool,
 ) -> OrdinaryIrpLane {
-    if primary_admits {
-        OrdinaryIrpLane::Primary
-    } else if primary_waiting && worker_admits {
-        OrdinaryIrpLane::Worker
-    } else {
-        OrdinaryIrpLane::Busy
+    match primary {
+        OrdinaryPrimaryDisposition::Idle => OrdinaryIrpLane::Primary,
+        OrdinaryPrimaryDisposition::ParkedServiceWait
+        | OrdinaryPrimaryDisposition::RetainedChildWork if worker_ready => OrdinaryIrpLane::Worker,
+        OrdinaryPrimaryDisposition::ParkedServiceWait
+        | OrdinaryPrimaryDisposition::RetainedChildWork
+        | OrdinaryPrimaryDisposition::Busy => OrdinaryIrpLane::Busy,
     }
 }
 
@@ -355,22 +368,22 @@ pub const fn worker_lane_dispatches_major(major: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{select_ordinary_irp_lane as select, OrdinaryIrpLane as Lane};
+    use super::{select_ordinary_irp_lane as select, OrdinaryIrpLane as Lane,
+        OrdinaryPrimaryDisposition as Primary};
 
     #[test]
     fn a_waiting_primary_hands_the_next_irp_to_an_idle_worker() {
         // Run 44920424349: condrv's primary lane waited in cmd's console request while
         // conhost's GET_NEXT_REQUEST, which answers it, was refused with STATUS_DEVICE_BUSY.
-        assert_eq!(select(false, true, true), Lane::Worker);
+        assert_eq!(select(Primary::ParkedServiceWait, true), Lane::Worker);
     }
 
     #[test]
     fn an_idle_primary_is_used_and_a_running_or_unserved_one_is_busy() {
-        assert_eq!(select(true, false, true), Lane::Primary);
-        assert_eq!(select(true, true, true), Lane::Primary);
+        assert_eq!(select(Primary::Idle, true), Lane::Primary);
         // A running primary (not waiting) is not given a concurrent dispatch.
-        assert_eq!(select(false, false, true), Lane::Busy);
+        assert_eq!(select(Primary::Busy, true), Lane::Busy);
         // A waiting primary with no idle worker cannot admit it.
-        assert_eq!(select(false, true, false), Lane::Busy);
+        assert_eq!(select(Primary::ParkedServiceWait, false), Lane::Busy);
     }
 }

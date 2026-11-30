@@ -6,7 +6,8 @@
 //! waits in its File row and is retried only after a lane frees, oldest first per driver.
 
 use nt_hosted_runtime::{
-    queued_admission_candidates, select_ordinary_irp_lane, OrdinaryIrpLane, QueuedIrp,
+    queued_admission_candidates, select_ordinary_irp_lane, OrdinaryIrpLane,
+    OrdinaryPrimaryDisposition, QueuedIrp,
 };
 
 const CONDRV: u64 = 6;
@@ -20,7 +21,10 @@ fn queued(id: u64, driver: u64, refused_at: u64, current_epoch: Option<u64>) -> 
 #[test]
 fn a_third_concurrent_irp_waits_and_is_admitted_once_a_lane_frees() {
     // Primary parked in cmd's request, worker holding conhost's pending request.
-    assert_eq!(select_ordinary_irp_lane(false, true, false), OrdinaryIrpLane::Busy);
+    assert_eq!(
+        select_ordinary_irp_lane(OrdinaryPrimaryDisposition::ParkedServiceWait, false),
+        OrdinaryIrpLane::Busy,
+    );
     let queue = [queued(1, CONDRV, 40, Some(40))];
     assert!(queued_admission_candidates(&queue).is_empty(), "no lane freed: no retry spin");
     let queue = [queued(1, CONDRV, 40, Some(41))];

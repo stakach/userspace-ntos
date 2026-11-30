@@ -46,12 +46,16 @@ pub mod source_registry;
 mod message;
 mod service_wait;
 mod primary_wait;
+mod primary_child_work;
 mod nested_child_redrive;
 pub use nested_child_redrive::{
     combine_nested_child_redrives, fold_nested_child_redrive, nested_child_redrive, nested_rows_pass,
     AdmissionCounts, NestedChildDecision, NestedChildRedrive,
 };
 pub use primary_wait::primary_dispatch_parked;
+pub use primary_child_work::{
+    primary_child_work_divertible, PrimaryChildWorkObservation, RetainedChildWorkParent,
+};
 mod resume_refusal;
 pub use resume_refusal::RefusedClientDelivery;
 pub use service_wait::{ServiceWaitOccupancy, ServiceWaitTokenIssuer};

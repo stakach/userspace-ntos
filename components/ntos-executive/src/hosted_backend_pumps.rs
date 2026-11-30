@@ -71,7 +71,7 @@ fn kept() -> &'static mut KeptBackendPumps<KeptBackend, Returned> {
 pub(super) struct RetainedFileRouteSnapshot {
     pub count: u64,
     pub irp_id: u64,
-    pub dispatch_epoch: u64,
+    pub dispatch_seq: u64,
     pub major: u64,
     pub instance: usize,
     pub dispatch_instance: usize,
@@ -93,7 +93,7 @@ pub(super) fn retained_file_route_snapshot(
             sample = Some(RetainedFileRouteSnapshot {
                 count: 0,
                 irp_id: continuation.canonical_irp_id,
-                dispatch_epoch: continuation.epoch(),
+                dispatch_seq: continuation.epoch(),
                 major: continuation.major,
                 instance: continuation.inst,
                 dispatch_instance: continuation.dispatch_index,

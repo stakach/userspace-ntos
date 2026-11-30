@@ -67483,12 +67483,10 @@ unsafe fn allocate_hosted_driver_component_slot(instance: usize) -> Option<usize
     }
 }
 
-/// Whether `instance`'s dispatch on `route` is parked in a provider wait (a captured
-/// KeWaitForSingleObject/KeWaitForMultipleObjects inside the dispatch it is running).
 /// Bounded per-instance evidence of why an ordinary IRP can or cannot use its worker.
 /// A global budget hid later instances behind unrelated early boot dispatches (#481).
 fn trace_ordinary_irp_lane(instance: usize, major: u64, irp: u64, stage: u64,
-    primary_admits: bool, parked: bool, prepare: u64, selected: bool) {
+    primary_admits: bool, divertible: bool, prepare: u64, selected: bool) {
     static DECISIONS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
     static SELECTIONS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
     let counters = if stage == 1 { &DECISIONS } else { &SELECTIONS };
@@ -67498,13 +67496,13 @@ fn trace_ordinary_irp_lane(instance: usize, major: u64, irp: u64, stage: u64,
     let (phase, route, claim_idle, worker) = unsafe {
         hosted_class_irp_lane::ordinary_admission_snapshot(instance)
     };
-    // Stage 1 is the parked-primary decision; stage 2 is select_new's result.
+    // Stage 1 is the primary diversion decision; stage 2 is select_new's result.
     // Prepare is 0 when skipped, 1 on success, or the exact NTSTATUS on refusal.
-    print_str(b"[ordinary-irp-lane] n/instance/major/irp/stage/primary/parked/prepare/selected/phase/route/claim_idle/worker=");
+    print_str(b"[ordinary-irp-lane] n/instance/major/irp/stage/primary/divertible/prepare/selected/phase/route/claim_idle/worker=");
     print_u64(n); print_str(b"/"); print_u64(instance as u64); print_str(b"/");
     print_hex_u64(major); print_str(b"/"); print_hex_u64(irp); print_str(b"/");
     print_u64(stage); print_str(b"/"); print_u64(u64::from(primary_admits)); print_str(b"/");
-    print_u64(u64::from(parked)); print_str(b"/"); print_hex_u64(prepare); print_str(b"/");
+    print_u64(u64::from(divertible)); print_str(b"/"); print_hex_u64(prepare); print_str(b"/");
     print_u64(u64::from(selected)); print_str(b"/"); print_u64(phase); print_str(b"/");
     print_u64(route); print_str(b"/"); print_u64(claim_idle); print_str(b"/");
     print_u64(worker); print_str(b"\n");
@@ -79056,11 +79054,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 hosted_class_irp_lane::ordinary_ready(dispatch_index),
             )
         });
-    // #427: NT runs a driver's dispatches concurrently, one per calling thread. condrv's
-    // client request waits inside its dispatch until conhost's GET_NEXT_REQUEST, a second IRP
-    // to the same driver, answers it. While the primary lane is parked in such a wait, the next
-    // ordinary IRP is admitted on the instance's idle dispatch-worker lane.
-    let parked_primary_worker = dispatch_request.is_some()
+    // A primary held in its own service wait or retained child-work parent can let an
+    // independent worker run another IRP. The worker still needs its own physical admission.
+    let divertible_primary_worker = dispatch_request.is_some()
         && provider_route.is_none()
         && !(class_hook_request || class_hook_control || connect_control || nested_class_create)
         && hosted_ingress_sources::primary_route(dispatch_index).is_some_and(|route| {
@@ -79071,14 +79067,31 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             // Only the primary's own parked dispatch counts, never another waiter on its route.
             let waiting = !primary_admits
                 && crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_parked(route);
-            let prepared = if waiting {
+            let retained_child_work = !primary_admits && !waiting
+                && crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_divertible(route);
+            let prepared = if waiting || retained_child_work {
                 Some(hosted_class_irp_lane::prepare_available(dispatch_index))
             } else { None };
             let worker_admits = matches!(prepared, Some(Ok(())));
-            let lane = nt_hosted_runtime::select_ordinary_irp_lane(primary_admits, waiting, worker_admits);
-            if waiting {
+            // Preparation can yield to the scheduler. Re-read the durable parent after it.
+            let waiting_now = worker_admits && !primary_admits
+                && crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_parked(route);
+            let retained_child_work_now = worker_admits && !primary_admits && !waiting_now
+                && crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_divertible(route);
+            let primary = if primary_admits {
+                nt_hosted_runtime::OrdinaryPrimaryDisposition::Idle
+            } else if waiting_now {
+                nt_hosted_runtime::OrdinaryPrimaryDisposition::ParkedServiceWait
+            } else if retained_child_work_now {
+                nt_hosted_runtime::OrdinaryPrimaryDisposition::RetainedChildWork
+            } else {
+                nt_hosted_runtime::OrdinaryPrimaryDisposition::Busy
+            };
+            let lane = nt_hosted_runtime::select_ordinary_irp_lane(primary, worker_admits);
+            if waiting || retained_child_work {
                 trace_ordinary_irp_lane(dispatch_index, major, canonical_irp_id, 1,
-                    primary_admits, waiting, prepared.map_or(0, |result| match result {
+                    primary_admits, waiting_now || retained_child_work_now,
+                    prepared.map_or(0, |result| match result {
                         Ok(()) => 1,
                         Err(status) => status.raw() as u32 as u64,
                     }), lane == nt_hosted_runtime::OrdinaryIrpLane::Worker);
@@ -79106,13 +79119,21 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 == nt_hosted_runtime::ControlLane::Worker
         });
     let class_selection = if class_hook_request || class_hook_control || connect_control
-        || nested_class_create || parked_primary_worker || foreign_control {
+        || nested_class_create || divertible_primary_worker || foreign_control {
         if provider_route.is_some() {
             return Some(HostedIrpTransportResult::NotDispatched {
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         }
-        let selection = if class_hook_request || nested_class_create || parked_primary_worker {
+        let selection = if divertible_primary_worker {
+            // The selected worker must own another physical route and request bank. Recheck
+            // the parent immediately before selection; startup preparation may have yielded.
+            hosted_ingress_sources::primary_route(dispatch_index)
+                .filter(|route| crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_divertible(*route))
+                .and_then(|route| hosted_class_irp_lane::select_new(dispatch_index)
+                    .filter(|selection| selection.route != route
+                        && selection.shared != sh && selection.tcb != d.tcb))
+        } else if class_hook_request || nested_class_create {
             hosted_class_irp_lane::select_new(dispatch_index)
         } else if connect_control {
             hosted_class_irp_lane::select_completion_control(dispatch_index, canonical_irp_id)
@@ -79121,7 +79142,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         } else {
             hosted_class_irp_lane::select_control(dispatch_index, canonical_irp_id)
         };
-        if parked_primary_worker {
+        if divertible_primary_worker {
             trace_ordinary_irp_lane(dispatch_index, major, canonical_irp_id, 2,
                 false, true, 1, selection.is_some());
         }
@@ -79167,7 +79188,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             if count <= 2 || count.is_power_of_two() {
                 hosted_file_dispatch::trace_scsi_ingress_busy(
                     request, dispatch_index, ingress_route, class_selection.is_some(),
-                    parked_primary_worker, count,
+                    divertible_primary_worker, count,
                 );
             }
         }
@@ -79594,7 +79615,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         class_hook_request,
         class_hook_control,
         connect_ack_control,
-        ordinary_worker: parked_primary_worker,
+        ordinary_worker: divertible_primary_worker,
         measure_rpc,
         pump_started,
         trace_dispatch,

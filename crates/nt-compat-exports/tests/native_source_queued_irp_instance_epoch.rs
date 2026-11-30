@@ -86,7 +86,7 @@ mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub unsafe fn ready_for_admission(route: super::super::super::super::PeerRoute) -> Result<bool, ()> {
         Ok(super::super::super::super::READY[route.0])
     }
-    pub unsafe fn primary_dispatch_parked(_: super::super::super::super::PeerRoute) -> bool { false }
+    pub unsafe fn primary_dispatch_divertible(_: super::super::super::super::PeerRoute) -> bool { false }
 }}}}
 #[derive(Clone, Copy)] struct PeerRoute(usize);
 mod hosted_ingress_sources { pub fn primary_route(index: usize) -> Option<super::PeerRoute> {
@@ -115,7 +115,8 @@ fn only_the_queued_instances_lane_release_admits_a_retry() {
     let condrv_before = AdmissionReceipt::capture(Some(nt_io_manager::DriverId(6)));
     assert_eq!(condrv_before.owner.unwrap().instance, 6);
     assert_eq!(condrv_before.owner.unwrap().domain.cookie, 9);
-    assert_eq!(select_ordinary_irp_lane(false, true, false), OrdinaryIrpLane::Busy);
+    assert_eq!(select_ordinary_irp_lane(OrdinaryPrimaryDisposition::ParkedServiceWait, false),
+        OrdinaryIrpLane::Busy);
     let queued_create = [QueuedIrp { id: 7, driver: 6,
         refused_at: epoch(condrv_before), current_epoch: Some(epoch(condrv_before)),
         wake_without_epoch: false,

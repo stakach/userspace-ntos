@@ -133,7 +133,7 @@ impl AdmissionReceipt {
             crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route)
         }, Ok(true));
         primary_ready || (unsafe {
-            crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_parked(route)
+            crate::spawn_hosts::shared_ingress::owner::runtime::primary_dispatch_divertible(route)
                 && hosted_class_irp_lane::ordinary_ready(owner.instance)
         })
     }

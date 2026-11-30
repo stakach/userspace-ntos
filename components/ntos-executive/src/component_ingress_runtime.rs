@@ -942,6 +942,12 @@ pub(crate) unsafe fn ready_for_admission(route: PeerRoute) -> Result<bool, Error
     Ok(replacements.ready_for_admission(receiver, route, lanes()))
 }
 
+/// A primary held in an exact service wait or retained child-work parent may let an
+/// independent worker run. This is only a scheduling hint; worker admission is separate.
+pub(crate) unsafe fn primary_dispatch_divertible(route: PeerRoute) -> bool {
+    primary_dispatch_parked(route) || nested::retained_child_work_divertible(route)
+}
+
 /// Read-only admission state for diagnostics. The route must still resolve through its retained
 /// physical source; no badge or numeric lane handle alone authorizes a snapshot.
 pub(crate) struct AdmissionReadiness {
