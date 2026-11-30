@@ -79158,11 +79158,19 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     if !crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(ingress_route)
         .ok()?
     {
-        hosted_file_dispatch::record_scsi_admission_busy(
+        let refusal_count = hosted_file_dispatch::record_scsi_admission_busy(
             dispatch_request.as_ref(),
             hosted_file_dispatch::ScsiAdmissionBusyStage::IngressRoute,
             dispatch_index,
         );
+        if let (Some(request), Some(count)) = (dispatch_request.as_ref(), refusal_count) {
+            if count <= 2 || count.is_power_of_two() {
+                hosted_file_dispatch::trace_scsi_ingress_busy(
+                    request, dispatch_index, ingress_route, class_selection.is_some(),
+                    parked_primary_worker, count,
+                );
+            }
+        }
         return Some(HostedIrpTransportResult::NotDispatched {
             status: nt_status::NtStatus::DEVICE_BUSY,
         });

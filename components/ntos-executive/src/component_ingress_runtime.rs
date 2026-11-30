@@ -947,6 +947,7 @@ pub(crate) unsafe fn ready_for_admission(route: PeerRoute) -> Result<bool, Error
 pub(crate) struct AdmissionReadiness {
     pub receive_busy: bool,
     pub held_call: bool,
+    pub lane_idle: bool,
     pub pool_len: usize,
     pub pool_capacity: usize,
     pub receiver_excludes_reply: bool,
@@ -970,6 +971,8 @@ pub(crate) unsafe fn admission_readiness(route: PeerRoute) -> Result<AdmissionRe
     Ok(AdmissionReadiness {
         receive_busy: receiver.phase().is_some(),
         held_call: receiver.next_unadmitted(route).is_some(),
+        lane_idle: lanes().phase(route.identity().lane)
+            == Ok(nt_component_suspension::LanePhase::Idle),
         pool_len: replacements.len(),
         pool_capacity: replacements.capacity(),
         receiver_excludes_reply: receiver.excludes_reply(reply),

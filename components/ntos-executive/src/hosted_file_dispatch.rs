@@ -44,13 +44,86 @@ pub(super) fn record_scsi_admission_busy(
     request: Option<&IrpDispatchRequest>,
     stage: ScsiAdmissionBusyStage,
     instance: usize,
-) {
-    let Some(request) = request else { return; };
-    if request._reserved0 != nt_io_abi::IRP_DISPATCH_SCSI_SRB { return; }
+) -> Option<u64> {
+    let request = request?;
+    if request._reserved0 != nt_io_abi::IRP_DISPATCH_SCSI_SRB { return None; }
     let index = stage as usize;
     SCSI_ADMISSION_BUSY_INSTANCE[index].store(instance as u64, Ordering::Relaxed);
     SCSI_ADMISSION_BUSY_IRP[index].store(request.irp_id, Ordering::Relaxed);
-    SCSI_ADMISSION_BUSY[index].fetch_add(1, Ordering::Relaxed);
+    Some(SCSI_ADMISSION_BUSY[index].fetch_add(1, Ordering::Relaxed).saturating_add(1))
+}
+
+/// Bounded observation only. Readiness is a scheduling hint; this never authorizes admission.
+pub(super) unsafe fn trace_scsi_ingress_busy(
+    request: &IrpDispatchRequest,
+    instance: usize,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    selected_worker: bool,
+    parked_primary_worker: bool,
+    count: u64,
+) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let primary = hosted_ingress_sources::primary_route(instance);
+    let readiness = runtime::admission_readiness(route).ok();
+    let lane = route.identity().lane;
+    print_str(b"[scsi-ingress-busy] instance/irp/count/route/lane/worker/parked-worker/primary/primary-parked=");
+    print_u64(instance as u64);
+    print_str(b"/0x");
+    print_hex64(request.irp_id);
+    print_str(b"/");
+    print_u64(count);
+    print_str(b"/");
+    print_u64(route.badge());
+    print_str(b"/");
+    print_u64(lane.index as u64);
+    print_str(b":");
+    print_u64(lane.generation);
+    print_str(b"/");
+    print_u64(u64::from(selected_worker));
+    print_str(b"/");
+    print_u64(u64::from(parked_primary_worker));
+    print_str(b"/");
+    print_u64(primary.map_or(0, |route| route.badge()));
+    print_str(b"/");
+    print_u64(u64::from(primary.is_some_and(|route| runtime::primary_dispatch_parked(route))));
+    print_str(b" receive/held/idle/pool/receiver-excludes/current/held-reply/pool-excludes=");
+    if let Some(readiness) = readiness {
+        print_u64(u64::from(readiness.receive_busy));
+        print_str(b"/");
+        print_u64(u64::from(readiness.held_call));
+        print_str(b"/");
+        print_u64(u64::from(readiness.lane_idle));
+        print_str(b"/");
+        print_u64(readiness.pool_len as u64);
+        print_str(b":");
+        print_u64(readiness.pool_capacity as u64);
+        print_str(b"/");
+        print_u64(u64::from(readiness.receiver_excludes_reply));
+        print_str(b"/");
+        print_u64(u64::from(readiness.receiver_current_reply));
+        print_str(b"/");
+        print_u64(u64::from(readiness.held_call_reply));
+        print_str(b"/");
+        print_u64(u64::from(readiness.pool_excludes_reply));
+        print_str(b" owner-kind/route/admitted=");
+        if let Some(owner) = readiness.retained_reply_owner {
+            print_u64(match owner.kind {
+                nt_component_suspension::RetainedReplyKind::External => 1,
+                nt_component_suspension::RetainedReplyKind::Reserved => 2,
+                nt_component_suspension::RetainedReplyKind::Stored => 3,
+                nt_component_suspension::RetainedReplyKind::CheckedOut => 4,
+            });
+            print_str(b"/");
+            print_u64(owner.route.map_or(0, |route| route.badge()));
+            print_str(b"/");
+            print_u64(u64::from(owner.admitted));
+        } else {
+            print_str(b"none");
+        }
+    } else {
+        print_str(b"unknown");
+    }
+    print_str(b"\n");
 }
 
 fn record_scsi_execute_refusal(projection: &IrpProjection, stage: usize, status: nt_status::NtStatus) {
