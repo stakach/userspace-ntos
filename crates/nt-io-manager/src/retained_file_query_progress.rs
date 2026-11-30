@@ -12,7 +12,9 @@ pub enum RetainedFileQueryProgress {
         request_pending: bool,
         completion_ready: bool,
     },
-    Terminal,
+    Terminal {
+        publication_ready: bool,
+    },
     AwaitingReply {
         acknowledged: bool,
         delivery_pending: bool,
@@ -28,7 +30,7 @@ impl RetainedFileQueryProgress {
                 request_pending,
                 completion_ready,
             } => request_pending || completion_ready,
-            Self::Terminal => true,
+            Self::Terminal { publication_ready } => publication_ready,
             Self::AwaitingReply {
                 acknowledged,
                 delivery_pending,
@@ -59,7 +61,13 @@ mod tests {
             completion_ready: true
         }
         .ready_for_nested_step());
-        assert!(Progress::Terminal.ready_for_nested_step());
+        assert!(Progress::Terminal { publication_ready: true }.ready_for_nested_step());
+    }
+
+    #[test]
+    fn busy_terminal_publication_waits_for_its_retry_without_reply_progress() {
+        assert!(!Progress::Terminal { publication_ready: false }.ready_for_nested_step());
+        assert!(Progress::Terminal { publication_ready: true }.ready_for_nested_step());
     }
 
     #[test]

@@ -7653,16 +7653,20 @@ pub(crate) unsafe fn service_win32k_file_query_request(
     length: u64,
     handle: u64,
     spare: u64,
+    generation: u64,
 ) -> Option<i32> {
-    if let Err(status) = authenticate_win32k_service_request(
-        channel, reply_cap, badge, mi, (crate::win32k_subsystem::W32_FILE_QUERY_LABEL << 12) | 4,
-    ) {
-        return Some(status as i32);
-    }
+    let (route, dispatch, caller) = match authenticate_win32k_service_request(
+        channel, reply_cap, badge, mi, (crate::win32k_subsystem::W32_FILE_QUERY_LABEL << 12) | 5,
+    ) { Ok(owner) => owner, Err(status) => return Some(status as i32) };
+    let source = match crate::provider_service_ingress::physical_win32k_provider(
+        channel, route, dispatch,
+    ) { Ok(source) => source, Err(status) => return Some(status as i32) };
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
         return Some(0xC000_00A3u32 as i32);
     }
-    crate::driver_launch::service_win32k_file_query(channel, packet, length, handle, spare)
+    crate::driver_launch::service_win32k_file_query(
+        route, dispatch, caller, reply_cap, source, packet, length, handle, spare, generation,
+    )
 }
 
 pub(crate) unsafe fn service_win32k_file_read_request(

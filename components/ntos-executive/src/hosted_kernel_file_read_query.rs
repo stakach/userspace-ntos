@@ -17,6 +17,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
 
 const COMPLETED_OFF: u64 = 24;
+const CAPTURE_RETRY_100NS: u64 = 1_000_000;
 
 fn wire_status(error: FileReadQueryWireError) -> u32 {
     match error {
@@ -56,20 +57,50 @@ struct Work {
     actor: NativeThreadProcessReference,
     file: super::hosted_file_capture::Capture,
     source: PacketSource,
+    physical_source: Option<runtime::PhysicalSource>,
     packet: u64,
     packet_length: u64,
+    generation: u64,
     operation: Operation,
     output: Vec<u8>,
     entered: bool,
     pending_irp: Option<IrpId>,
     terminal: Option<(u32, u64)>,
     terminal_inline: bool,
+    terminal_prepared: bool,
+    retry_100ns: u64,
+    uncertain: bool,
     prior_file_signal: Option<bool>,
     cancel_requested: bool,
     reply_entered: bool,
     delivery_required: bool,
     delivery_acked: bool,
 }
+
+#[derive(Clone, Copy)]
+struct RetainedOrigin {
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    source: runtime::PhysicalSource,
+}
+
+struct CaptureWork {
+    owner: RetainedOrigin,
+    caller: NativeHandleCaller,
+    packet: u64,
+    length: usize,
+    generation: u64,
+    handle: u64,
+    expected_file: u64,
+    phase: CapturePhase,
+    retry_100ns: u64,
+    uncertain: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CapturePhase { Capture, ReadyReply(i32), ReplyEntered }
 
 enum PacketSource {
     Fsd {
@@ -86,6 +117,9 @@ enum PacketSource {
 static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
+static mut CAPTURES: Vec<Option<CaptureWork>> = Vec::new();
+static mut CAPTURE_EXECUTING: Vec<usize> = Vec::new();
+static CAPTURE_CURSOR: AtomicU64 = AtomicU64::new(0);
 
 fn capture_packet(
     instance: DriverInstance,
@@ -205,7 +239,7 @@ pub(crate) unsafe fn submit(
         channel: *channel,
     };
     submit_captured(
-        channel,
+        Some(channel),
         packet,
         packet_length,
         handle,
@@ -214,54 +248,63 @@ pub(crate) unsafe fn submit(
         operation,
         output,
         source,
+        None,
+        0,
     )
 }
 
 pub(crate) unsafe fn submit_win32k(
-    channel: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    caller: NativeHandleCaller,
+    reply: u64,
+    source: runtime::PhysicalSource,
     packet: u64,
     packet_length: u64,
     handle: u64,
     expected_file: u64,
+    generation: u64,
 ) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
-    let caller = match crate::provider_registry_caller::resolve(channel) {
-        Ok(caller) => caller,
-        Err(status) => return Some(status as i32),
-    };
     let Ok(length) = usize::try_from(packet_length) else {
         return Some(STATUS_INVALID_BUFFER_SIZE as i32);
     };
-    let (lease, bytes) = match crate::win32k_subsystem::capture_provider_pool_packet(packet, length)
-    {
-        Ok(captured) => captured,
-        Err(status) => return Some(status as i32),
+    if packet == 0 || generation == 0 || length < wire::HEADER_BYTES
+        || packet_length >= crate::win32k_subsystem::WIN32K_POOL_FRAMES * 0x1000
+    { return Some(STATUS_INVALID_PARAMETER) }
+    let token = match runtime::next_service_wait_token() {
+        Ok(token) if token != 0 => token,
+        _ => return Some(STATUS_INSUFFICIENT_RESOURCES),
     };
-    let (operation, output) = match parse_win32k_packet(&bytes) {
-        Ok(captured) => captured,
-        Err(status) => return Some(status as i32),
-    };
-    if !matches!(operation, Operation::Query(_) | Operation::Directory { .. }) {
-        return Some(STATUS_INVALID_PARAMETER);
+    let slot = (&*core::ptr::addr_of!(CAPTURES)).iter().enumerate().find_map(|(index, row)|
+        (row.is_none() && !(&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index))
+            .then_some(index));
+    if slot.is_none() && (&mut *core::ptr::addr_of_mut!(CAPTURES)).try_reserve(1).is_err() {
+        return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
-    submit_captured(
-        channel,
-        packet,
-        packet_length,
-        handle,
-        expected_file,
-        caller,
-        operation,
-        output,
-        PacketSource::Win32k {
-            lease,
-            packet: bytes,
-        },
-    )
+    let work = CaptureWork {
+        owner: RetainedOrigin { route, dispatch, reply, token, source }, caller,
+        packet, length, generation, handle, expected_file,
+        phase: CapturePhase::Capture, retry_100ns: crate::monotonic_time_100ns(),
+        uncertain: false,
+    };
+    let index = if let Some(index) = slot {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work);
+        index
+    } else {
+        let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
+        rows.push(Some(work));
+        rows.len() - 1
+    };
+    if runtime::park_retained_service(route, token).is_err() {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take();
+        return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    None
 }
 
 unsafe fn submit_captured(
-    channel: &crate::spawn_hosts::PumpChannel,
+    channel: Option<&crate::spawn_hosts::PumpChannel>,
     packet: u64,
     packet_length: u64,
     handle: u64,
@@ -270,18 +313,23 @@ unsafe fn submit_captured(
     operation: Operation,
     output: Vec<u8>,
     source: PacketSource,
+    retained: Option<RetainedOrigin>,
+    generation: u64,
 ) -> Option<i32> {
-    let route = match runtime::channel_route(channel) {
-        Ok(Some(route)) => route,
-        _ => return Some(STATUS_INVALID_HANDLE),
+    let route = match retained.map(|owner| owner.route).or_else(||
+        channel.and_then(|channel| runtime::channel_route(channel).ok().flatten())) {
+        Some(route) => route,
+        None => return Some(STATUS_INVALID_HANDLE),
     };
-    let dispatch = match runtime::dispatch(route) {
-        Ok(dispatch) => dispatch,
-        _ => return Some(STATUS_INVALID_HANDLE),
+    let dispatch = match retained.map(|owner| owner.dispatch).or_else(||
+        runtime::dispatch(route).ok()) {
+        Some(dispatch) => dispatch,
+        None => return Some(STATUS_INVALID_HANDLE),
     };
-    let reply = match runtime::current_reply(route) {
-        Ok(reply) => reply,
-        _ => return Some(STATUS_INVALID_HANDLE),
+    let reply = match retained.map(|owner| owner.reply).or_else(||
+        runtime::current_reply(route).ok()) {
+        Some(reply) => reply,
+        None => return Some(STATUS_INVALID_HANDLE),
     };
     let (file_id, device_id, granted, mut actor) =
         match crate::service_sec_image::with_provider_process_manager(|pm| {
@@ -332,7 +380,9 @@ unsafe fn submit_captured(
             .expect("unentered hosted File read/query actor");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let token =
+    let token = if let Some(owner) = retained {
+        owner.token
+    } else {
         match runtime::next_service_wait_token() {
             Ok(token) => token,
             Err(_) => {
@@ -340,7 +390,8 @@ unsafe fn submit_captured(
                     .expect("unentered hosted File read/query actor");
                 return Some(STATUS_INSUFFICIENT_RESOURCES);
             }
-        };
+        }
+    };
     let work = Work {
         route,
         dispatch,
@@ -351,8 +402,10 @@ unsafe fn submit_captured(
         actor,
         file,
         source,
+        physical_source: retained.map(|owner| owner.source),
         packet,
         packet_length,
+        generation,
         operation,
         output,
         entered: false,
@@ -360,6 +413,9 @@ unsafe fn submit_captured(
        
         terminal: None,
         terminal_inline: false,
+        terminal_prepared: false,
+        retry_100ns: 0,
+        uncertain: false,
         prior_file_signal: None,
         cancel_requested: false,
         reply_entered: false,
@@ -374,7 +430,7 @@ unsafe fn submit_captured(
         rows.push(Some(work));
         rows.len() - 1
     };
-    if runtime::park_retained_service(route, token).is_err() {
+    if retained.is_none() && runtime::park_retained_service(route, token).is_err() {
         let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index]
             .take()
             .expect("unparked hosted File read/query");
@@ -385,7 +441,195 @@ unsafe fn submit_captured(
     None
 }
 
+enum CaptureStep { Progress, Wait, Finished }
+
+impl CaptureWork {
+    unsafe fn source_current(&self) -> bool {
+        let owner = self.owner;
+        let provider_current = match owner.source.domain {
+            runtime::PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(owner.route).ok() == Some(owner.source)
+            && runtime::dispatch(owner.route).ok() == Some(owner.dispatch)
+            && runtime::parked_service_wait_identity(owner.route, owner.dispatch)
+                .ok().flatten() == Some((owner.reply, owner.token))
+    }
+
+    unsafe fn advance(&mut self, now: u64) -> CaptureStep {
+        if self.uncertain { return CaptureStep::Wait; }
+        let owner = self.owner;
+        if matches!(self.phase, CapturePhase::ReplyEntered) {
+            if now < self.retry_100ns { return CaptureStep::Wait; }
+            let acked = match runtime::reconcile_retained_service_reply(
+                owner.route, owner.dispatch, owner.reply, owner.token,
+            ) {
+                Ok(acked) => acked,
+                Err(_) => { self.uncertain = true; return CaptureStep::Wait; }
+            };
+            if !acked {
+                self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+                return CaptureStep::Wait;
+            }
+            if runtime::retire_stopped_acknowledged_retained_service(
+                owner.route, owner.dispatch, owner.reply, owner.token,
+            ).is_err() {
+                self.uncertain = true;
+                return CaptureStep::Wait;
+            }
+            return CaptureStep::Finished;
+        }
+        if runtime::retained_service_cancelled(
+            owner.route, owner.dispatch, owner.reply, owner.token,
+        ) {
+            if runtime::acknowledge_retained_service_cancellation(
+                owner.route, owner.dispatch, owner.reply, owner.token,
+            ).is_err() {
+                self.uncertain = true;
+                return CaptureStep::Wait;
+            }
+            return CaptureStep::Finished;
+        }
+        if now < self.retry_100ns { return CaptureStep::Wait; }
+        if !self.source_current() {
+            self.uncertain = true;
+            return CaptureStep::Wait;
+        }
+        match self.phase {
+            CapturePhase::Capture => {
+                self.phase = match crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                    self.packet, self.length, self.generation,
+                ) {
+                    Ok((lease, bytes)) => {
+                        let parsed = parse_win32k_packet(&bytes).and_then(|(operation, output)| {
+                            if matches!(operation, Operation::Query(_) | Operation::Directory { .. }) {
+                                Ok((operation, output))
+                            } else { Err(STATUS_INVALID_PARAMETER as u32) }
+                        });
+                        let result = match parsed {
+                            Ok((operation, output)) if self.source_current() => submit_captured(
+                                None, self.packet, self.length as u64, self.handle,
+                                self.expected_file, self.caller, operation, output,
+                                PacketSource::Win32k { lease, packet: bytes },
+                                Some(owner), self.generation,
+                            ),
+                            Ok(_) => {
+                                self.uncertain = true;
+                                return CaptureStep::Wait;
+                            }
+                            Err(status) => Some(status as i32),
+                        };
+                        match result {
+                            None => return CaptureStep::Finished,
+                            Some(status) => CapturePhase::ReadyReply(status),
+                        }
+                    }
+                    Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+                        self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+                        return CaptureStep::Wait;
+                    }
+                    Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+                        CapturePhase::ReadyReply(STATUS_INVALID_HANDLE),
+                    Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) =>
+                        CapturePhase::ReadyReply(STATUS_INSUFFICIENT_RESOURCES),
+                    Err(crate::win32k_subsystem::RootPoolError::Indeterminate) => {
+                        self.uncertain = true;
+                        return CaptureStep::Wait;
+                    }
+                };
+                CaptureStep::Progress
+            }
+            CapturePhase::ReadyReply(status) => {
+                self.phase = CapturePhase::ReplyEntered;
+                self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+                if runtime::wake_service(owner.route, owner.dispatch, owner.reply, owner.token, status)
+                    .is_err() && matches!(runtime::retained_service_reply_not_entered(
+                        owner.route, owner.dispatch, owner.reply, owner.token,
+                    ), Ok(true))
+                {
+                    self.phase = CapturePhase::ReadyReply(status);
+                    self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+                    return CaptureStep::Wait;
+                }
+                CaptureStep::Progress
+            }
+            CapturePhase::ReplyEntered => unreachable!(),
+        }
+    }
+}
+
+pub(crate) unsafe fn next_capture_deadline() -> Option<u64> {
+    let capture = (&*core::ptr::addr_of!(CAPTURES)).iter().filter_map(|row| row.as_ref())
+        .filter(|work| !work.uncertain)
+        .map(|work| work.retry_100ns).min();
+    let publication = (&*core::ptr::addr_of!(WORK)).iter().filter_map(|row| row.as_ref())
+        .filter(|work| work.physical_source.is_some() && work.terminal_prepared
+            && !work.reply_entered && !work.uncertain)
+        .map(|work| work.retry_100ns).min();
+    capture.into_iter().chain(publication).min()
+}
+
+pub(crate) unsafe fn capture_wake_due(now: u64) -> u64 {
+    u64::from(next_capture_deadline().is_some_and(|deadline| now >= deadline))
+}
+
+pub(crate) unsafe fn capture_outstanding() -> bool {
+    (&*core::ptr::addr_of!(CAPTURES)).iter().any(Option::is_some)
+        || !(&*core::ptr::addr_of!(CAPTURE_EXECUTING)).is_empty()
+        || (&*core::ptr::addr_of!(WORK)).iter().flatten()
+            .any(|work| work.physical_source.is_some())
+}
+
+unsafe fn redrive_capture() -> bool {
+    let _durable = crate::allocator::enter_durable();
+    let count = (&*core::ptr::addr_of!(CAPTURES)).len();
+    if count == 0 { return false; }
+    let start = CAPTURE_CURSOR.load(Ordering::Relaxed) as usize % count;
+    let Some((index, mut work)) = (0..count).find_map(|step| {
+        let index = (start + step) % count;
+        if (&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index) { return None; }
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take().map(|work| (index, work))
+    }) else { return false; };
+    if (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).try_reserve(1).is_err() {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work);
+        return false;
+    }
+    (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).push(index);
+    CAPTURE_CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    let now = crate::monotonic_time_100ns();
+    let mut finished = false;
+    let mut progressed = false;
+    for _ in 0..3 {
+        match work.advance(now) {
+            CaptureStep::Progress => progressed = true,
+            CaptureStep::Wait => break,
+            CaptureStep::Finished => { finished = true; progressed = true; break; }
+        }
+    }
+    if !finished { (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work); }
+    assert_eq!((&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).pop(), Some(index));
+    progressed
+}
+
 impl Work {
+    unsafe fn physical_source_current(&self) -> bool {
+        let Some(source) = self.physical_source else { return true };
+        let provider_current = match source.domain {
+            runtime::PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(self.route).ok() == Some(source)
+            && runtime::dispatch(self.route).ok() == Some(self.dispatch)
+            && runtime::parked_service_wait_identity(self.route, self.dispatch)
+                .ok().flatten() == Some((self.reply, self.token))
+    }
+
     unsafe fn provider_dispatch_ready(&self) -> bool {
         let Some((target_index, _, _)) =
             hosted_driver_device_route_by_device_id(self.file.device_id())
@@ -401,6 +645,7 @@ impl Work {
     }
 
     unsafe fn ready_for_nested_step(&self) -> bool {
+        if self.uncertain { return false; }
         use nt_io_manager::retained_file_query_progress::RetainedFileQueryProgress as Progress;
         let progress = if self.cancelled() {
             Progress::Cancellation {
@@ -418,7 +663,9 @@ impl Work {
         } else if !self.entered {
             Progress::AwaitingDispatch { provider_ready: self.provider_dispatch_ready() }
         } else if self.terminal.is_some() {
-            Progress::Terminal
+            Progress::Terminal {
+                publication_ready: crate::monotonic_time_100ns() >= self.retry_100ns,
+            }
         } else {
             Progress::AwaitingCompletion {
                 completion_ready: self.pending_irp
@@ -477,6 +724,14 @@ impl Work {
     }
 
     unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+        if self.uncertain { return false; }
+        if self.terminal_prepared && !self.reply_entered
+            && crate::monotonic_time_100ns() < self.retry_100ns
+        { return false; }
+        if !self.reply_entered && !self.physical_source_current() {
+            self.uncertain = true;
+            return false;
+        }
         if self.reply_entered {
             let acked = runtime::reconcile_retained_service_reply(
                 self.route,
@@ -674,26 +929,32 @@ impl Work {
             }
             PacketSource::Win32k { lease, packet } => {
                 self.delivery_required = true;
-                let published = if matches!(self.operation, Operation::Directory { .. }) {
-                    directory_wire::publish_completion(packet, &self.output, status, information)
-                        .is_ok()
-                } else {
-                    wire::publish_completion(packet, &self.output, status, information).is_ok()
-                };
-                if !published {
-                    crate::provider_bugcheck::report(
-                        0xc4,
-                        [
-                            self.packet,
-                            self.packet_length,
-                            self.file.file_id(),
-                            status as u64,
-                        ],
-                    );
+                if !self.terminal_prepared {
+                    let encoded = if matches!(self.operation, Operation::Directory { .. }) {
+                        directory_wire::publish_completion(packet, &self.output, status, information)
+                            .is_ok()
+                    } else {
+                        wire::publish_completion(packet, &self.output, status, information).is_ok()
+                    };
+                    if !encoded {
+                        crate::provider_bugcheck::report(
+                            0xc4,
+                            [self.packet, self.packet_length, self.file.file_id(), status as u64],
+                        );
+                    }
+                    self.terminal_prepared = true;
                 }
-                if !crate::win32k_subsystem::publish_provider_pool_packet(*lease, packet) {
-                    packet[24..40].fill(0);
-                    return false;
+                match crate::win32k_subsystem::try_publish_root_provider_pool_packet(*lease, packet) {
+                    Ok(()) => {}
+                    Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+                        self.retry_100ns = crate::monotonic_time_100ns()
+                            .saturating_add(CAPTURE_RETRY_100NS);
+                        return false;
+                    }
+                    Err(_) => {
+                        self.uncertain = true;
+                        return false;
+                    }
                 }
             }
         }
@@ -757,6 +1018,8 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         work.reply_entered,
         work.delivery_required,
         work.delivery_acked,
+        work.terminal_prepared,
+        work.uncertain,
     );
     let done = work.advance(handler);
     let progressed = done || before != (
@@ -767,6 +1030,8 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         work.reply_entered,
         work.delivery_required,
         work.delivery_acked,
+        work.terminal_prepared,
+        work.uncertain,
     );
     if !done {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -779,17 +1044,22 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
 }
 
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) {
+    let _ = redrive_capture();
     let _ = redrive_one(handler, false);
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
-    (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
+    next_capture_deadline().is_some_and(|deadline| crate::monotonic_time_100ns() >= deadline)
+        || (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
             && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
     })
 }
 
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
+    if next_capture_deadline().is_some_and(|deadline| crate::monotonic_time_100ns() >= deadline)
+        && redrive_capture()
+    { return true; }
     redrive_one(handler, true)
 }
 

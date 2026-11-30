@@ -67,13 +67,21 @@ pub(super) fn query_information_expected(
             }
             return STATUS_INVALID_PARAMETER_I32;
         }
-        let (words, raw, _, _, _) = crate::driver_launch::call_on4_raw(
-            (W32_FILE_QUERY_LABEL << 12) | 4,
+        let generation = provider_pool_allocation_identity(packet)
+            .expect("File query packet allocation identity").allocation_generation;
+        let pin = pin_component_provider_pool_packet_exact(packet, total, generation)
+            .expect("File query exact packet pin");
+        let (words, raw, _, _, _) = crate::driver_launch::call_on5_raw(
+            (W32_FILE_QUERY_LABEL << 12) | 5,
             packet,
             total as u64,
             handle,
             expected_file,
+            generation,
         );
+        if !release_component_provider_pool_packet_exact(pin) {
+            crate::provider_bugcheck::report(0xc4, [W32_FILE_QUERY_LABEL, packet, generation, 11]);
+        }
         if words != 1 {
             crate::provider_bugcheck::report(0xc4, [W32_FILE_QUERY_LABEL, packet, words, raw]);
         }
@@ -185,13 +193,21 @@ pub(super) extern "win64" fn query_directory(
             }
             return STATUS_INVALID_PARAMETER_I32;
         }
-        let (words, raw, _, _, _) = crate::driver_launch::call_on4_raw(
-            (W32_FILE_QUERY_LABEL << 12) | 4,
+        let generation = provider_pool_allocation_identity(packet)
+            .expect("directory query packet allocation identity").allocation_generation;
+        let pin = pin_component_provider_pool_packet_exact(packet, total, generation)
+            .expect("directory query exact packet pin");
+        let (words, raw, _, _, _) = crate::driver_launch::call_on5_raw(
+            (W32_FILE_QUERY_LABEL << 12) | 5,
             packet,
             total as u64,
             handle,
             0,
+            generation,
         );
+        if !release_component_provider_pool_packet_exact(pin) {
+            crate::provider_bugcheck::report(0xc4, [W32_FILE_QUERY_LABEL, packet, generation, 11]);
+        }
         if words != 1 || (raw != raw as u32 as u64 && raw != raw as u32 as i32 as i64 as u64) {
             crate::provider_bugcheck::report(0xc4, [W32_FILE_QUERY_LABEL, packet, words, raw]);
         }

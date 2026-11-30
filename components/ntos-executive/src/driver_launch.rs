@@ -71575,13 +71575,33 @@ pub(crate) unsafe fn service_hosted_driver_zw_read_query_file(
 }
 
 pub(crate) unsafe fn service_win32k_file_query(
-    ch: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    reply: u64,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
     packet: u64,
     packet_length: u64,
     handle: u64,
     expected_file: u64,
+    generation: u64,
 ) -> Option<i32> {
-    hosted_kernel_file_read_query::submit_win32k(ch, packet, packet_length, handle, expected_file)
+    hosted_kernel_file_read_query::submit_win32k(
+        route, dispatch, caller, reply, source, packet, packet_length, handle, expected_file,
+        generation,
+    )
+}
+
+pub(crate) unsafe fn win32k_file_query_capture_next_deadline() -> Option<u64> {
+    hosted_kernel_file_read_query::next_capture_deadline()
+}
+
+pub(crate) unsafe fn win32k_file_query_capture_wake_due(now: u64) -> u64 {
+    hosted_kernel_file_read_query::capture_wake_due(now)
+}
+
+pub(crate) unsafe fn win32k_file_query_capture_outstanding() -> bool {
+    hosted_kernel_file_read_query::capture_outstanding()
 }
 
 pub(crate) unsafe fn service_win32k_file_read(
