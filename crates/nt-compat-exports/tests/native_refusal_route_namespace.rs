@@ -42,7 +42,7 @@ fn route_and_hosted_domain_namespaces_remain_distinct() {
         between(
             BACKEND_PUMPS,
             "fn start_matches_route(",
-            "/// Remove only the chosen START."
+            "/// Read-only exact prerequisite probe."
         ),
     );
     let directory = std::env::temp_dir().join(format!(
