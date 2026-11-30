@@ -23,16 +23,41 @@ pub enum AllocationGateError {
 pub struct AllocationGate {
     // Zero is free; a held gate contains the complete owner in one atomic word.
     owner: AtomicU64,
+    // Registration and release use the same sequential order. A release before registration
+    // changes the epoch seen by the postcheck; a release after registration sees a waiter.
+    release_epoch: AtomicU64,
+    waiters: AtomicU64,
 }
 
 pub struct AllocationGuard<'a> {
     gate: &'a AllocationGate,
 }
 
+/// A release observation is a scheduling hint. It never owns a DMA record or authorizes retrying
+/// an entered PutSG effect; the native continuation retains and validates that authority.
+#[must_use = "retain the exact pending operation until its gate wait is resolved"]
+pub struct AllocationWaiter<'a> {
+    gate: &'a AllocationGate,
+    observed_epoch: u64,
+    released_at_registration: bool,
+}
+
+#[must_use = "a rejected gate admission owns a registered wait ticket"]
+pub enum AllocationWaitAdmission<'a> {
+    Acquired(AllocationGuard<'a>),
+    Busy {
+        holder: AllocationOwnerStamp,
+        waiter: AllocationWaiter<'a>,
+    },
+    InvalidOwner,
+}
+
 impl AllocationGate {
     pub const fn new() -> Self {
         Self {
             owner: AtomicU64::new(0),
+            release_epoch: AtomicU64::new(0),
+            waiters: AtomicU64::new(0),
         }
     }
 
@@ -47,6 +72,60 @@ impl AllocationGate {
             .map_err(|held| AllocationGateError::Busy {
                 holder: decode(held),
             })
+    }
+
+    /// Snapshot before admission, then register on Busy. This order closes the gap where the
+    /// worker releases the gate after Busy but before the IRQ continuation can register.
+    pub fn try_acquire_or_register(
+        &self,
+        owner: AllocationOwnerStamp,
+    ) -> AllocationWaitAdmission<'_> {
+        let observed_epoch = self.release_epoch();
+        match self.try_acquire(owner) {
+            Ok(guard) => AllocationWaitAdmission::Acquired(guard),
+            Err(AllocationGateError::Busy { holder }) => AllocationWaitAdmission::Busy {
+                holder,
+                waiter: self.register_after_busy(observed_epoch),
+            },
+            Err(AllocationGateError::InvalidOwner) => AllocationWaitAdmission::InvalidOwner,
+        }
+    }
+
+    fn release_epoch(&self) -> u64 {
+        self.release_epoch.load(Ordering::SeqCst)
+    }
+
+    fn register_after_busy(&self, observed_epoch: u64) -> AllocationWaiter<'_> {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let released_at_registration =
+            self.release_epoch() != observed_epoch || self.owner.load(Ordering::Acquire) == 0;
+        AllocationWaiter {
+            gate: self,
+            observed_epoch,
+            released_at_registration,
+        }
+    }
+
+    /// Advisory wake census only: it does not authorize a DMA record or provider effect. The
+    /// worker may use it to decide whether root needs a wake signal. If registration follows
+    /// release, the ticket's postcheck observes that release instead.
+    pub fn registered_waiters(&self) -> u64 {
+        self.waiters.load(Ordering::SeqCst)
+    }
+}
+
+impl AllocationWaiter<'_> {
+    pub fn release_observed(&self) -> bool {
+        self.released_at_registration
+            || self.gate.release_epoch() != self.observed_epoch
+            || self.gate.owner.load(Ordering::Acquire) == 0
+    }
+}
+
+impl Drop for AllocationWaiter<'_> {
+    fn drop(&mut self) {
+        let previous = self.gate.waiters.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(previous > 0, "DMA gate waiter count underflow");
     }
 }
 
@@ -73,6 +152,7 @@ fn decode(encoded: u64) -> AllocationOwnerStamp {
 impl Drop for AllocationGuard<'_> {
     fn drop(&mut self) {
         self.gate.owner.store(0, Ordering::Release);
+        self.gate.release_epoch.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -153,6 +233,11 @@ mod tests {
                 gate.try_acquire(stamp),
                 Err(AllocationGateError::InvalidOwner)
             ));
+            assert!(matches!(
+                gate.try_acquire_or_register(stamp),
+                AllocationWaitAdmission::InvalidOwner
+            ));
+            assert_eq!(gate.registered_waiters(), 0);
         }
         let holder = gate
             .try_acquire(holder_stamp)
@@ -163,6 +248,11 @@ mod tests {
                 gate.try_acquire(stamp),
                 Err(AllocationGateError::InvalidOwner)
             ));
+            assert!(matches!(
+                gate.try_acquire_or_register(stamp),
+                AllocationWaitAdmission::InvalidOwner
+            ));
+            assert_eq!(gate.registered_waiters(), 0);
             assert_eq!(
                 gate.try_acquire(holder_stamp).err(),
                 Some(AllocationGateError::Busy {
@@ -195,5 +285,159 @@ mod tests {
         );
         drop(holder);
         assert!(gate.try_acquire(contender).is_ok());
+    }
+
+    fn wait_on<'a>(gate: &'a AllocationGate, stamp: AllocationOwnerStamp) -> AllocationWaiter<'a> {
+        match gate.try_acquire_or_register(stamp) {
+            AllocationWaitAdmission::Busy { waiter, .. } => waiter,
+            _ => panic!("held gate must register a waiter"),
+        }
+    }
+
+    #[test]
+    fn registered_waiter_observes_release_without_claiming_the_record() {
+        let gate = AllocationGate::new();
+        let holder = gate
+            .try_acquire(AllocationOwnerStamp {
+                stack_page: 0x1001_1000,
+                source_line: 12620,
+            })
+            .unwrap();
+        let contender = AllocationOwnerStamp {
+            stack_page: 0x1001_2000,
+            source_line: 13444,
+        };
+        let waiter = wait_on(&gate, contender);
+        assert_eq!(gate.registered_waiters(), 1);
+        assert!(!waiter.release_observed());
+        drop(holder);
+        assert!(waiter.release_observed());
+        assert_eq!(gate.registered_waiters(), 1);
+        drop(waiter);
+        assert_eq!(gate.registered_waiters(), 0);
+        assert!(gate.try_acquire(contender).is_ok());
+    }
+
+    #[test]
+    fn release_between_busy_and_registration_is_found_by_the_postcheck() {
+        let gate = AllocationGate::new();
+        let first = gate
+            .try_acquire(AllocationOwnerStamp {
+                stack_page: 0x1001_1000,
+                source_line: 12620,
+            })
+            .unwrap();
+        let observed = gate.release_epoch();
+        assert!(matches!(
+            gate.try_acquire(AllocationOwnerStamp {
+                stack_page: 0x1001_2000,
+                source_line: 13444,
+            }),
+            Err(AllocationGateError::Busy { .. })
+        ));
+        drop(first);
+        let second = gate
+            .try_acquire(AllocationOwnerStamp {
+                stack_page: 0x1001_3000,
+                source_line: 13445,
+            })
+            .unwrap();
+        let waiter = gate.register_after_busy(observed);
+        assert!(
+            waiter.release_observed(),
+            "the old holder released even though another holder acquired before registration"
+        );
+        assert_eq!(gate.registered_waiters(), 1);
+        drop(waiter);
+        assert!(
+            matches!(
+                gate.try_acquire(AllocationOwnerStamp {
+                    stack_page: 0x1001_2000,
+                    source_line: 13444,
+                }),
+                Err(AllocationGateError::Busy { .. })
+            ),
+            "an observed release is only a retry hint, not allocation authority"
+        );
+        drop(second);
+    }
+
+    #[test]
+    fn one_release_is_observed_by_each_registered_waiter() {
+        let gate = AllocationGate::new();
+        let holder = gate
+            .try_acquire(AllocationOwnerStamp {
+                stack_page: 0x1001_1000,
+                source_line: 12620,
+            })
+            .unwrap();
+        let first = wait_on(
+            &gate,
+            AllocationOwnerStamp {
+                stack_page: 0x1001_2000,
+                source_line: 13444,
+            },
+        );
+        let second = wait_on(
+            &gate,
+            AllocationOwnerStamp {
+                stack_page: 0x1001_3000,
+                source_line: 13445,
+            },
+        );
+        assert_eq!(gate.registered_waiters(), 2);
+        drop(holder);
+        assert!(first.release_observed());
+        assert!(second.release_observed());
+        drop(first);
+        assert_eq!(gate.registered_waiters(), 1);
+        drop(second);
+        assert_eq!(gate.registered_waiters(), 0);
+    }
+
+    #[test]
+    fn stale_waiter_cannot_clear_or_authorize_a_later_holder() {
+        let gate = AllocationGate::new();
+        let first = gate
+            .try_acquire(AllocationOwnerStamp {
+                stack_page: 0x1001_1000,
+                source_line: 12620,
+            })
+            .unwrap();
+        let stale = wait_on(
+            &gate,
+            AllocationOwnerStamp {
+                stack_page: 0x1001_2000,
+                source_line: 13444,
+            },
+        );
+        drop(first);
+        let later_stamp = AllocationOwnerStamp {
+            stack_page: 0x1001_3000,
+            source_line: 13445,
+        };
+        let later = gate.try_acquire(later_stamp).unwrap();
+        assert!(stale.release_observed());
+        let fresh = wait_on(
+            &gate,
+            AllocationOwnerStamp {
+                stack_page: 0x1001_4000,
+                source_line: 13446,
+            },
+        );
+        assert!(
+            !fresh.release_observed(),
+            "a new wait must observe the later holder's own release epoch"
+        );
+        drop(stale);
+        assert_eq!(gate.registered_waiters(), 1);
+        assert_eq!(
+            gate.try_acquire(later_stamp).err(),
+            Some(AllocationGateError::Busy {
+                holder: later_stamp
+            })
+        );
+        drop(later);
+        assert!(fresh.release_observed());
     }
 }
