@@ -401,10 +401,14 @@ fn deposited_start_children_return_before_new_add_device_admission() {
     // The backend's existing one-use return path is the authority for this observation.
     // A source-only root call that invents success would not satisfy the contract.
     let backend = function_body(BACKEND, "pub(super) unsafe fn redrive(");
+    let exact = function_body(BACKEND, "pub(super) unsafe fn redrive_exact_start(");
+    let resume = function_body(BACKEND, "unsafe fn resume_claimed_backend(");
     assert!(backend.contains("kept.continuation.retryable()")
-        && backend.contains("continuation.resume(&mut output)")
-        && backend.contains("kept().returned(id, (result, output))"),
-        "redrive must select a recorded START continuation and publish only its real returned result");
+        && backend.contains("resume_claimed_backend(id, parent)")
+        && exact.contains("resume_claimed_backend(id, parent)")
+        && resume.contains("continuation.resume(&mut output)")
+        && resume.contains("kept().returned(id, (result, output))"),
+        "both redrives must use the recorded continuation and publish only its real returned result");
 }
 
 #[test]
