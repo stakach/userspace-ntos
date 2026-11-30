@@ -8,8 +8,9 @@ use alloc::vec::Vec;
 use nt_status::NtStatus;
 
 use crate::{
-    DeviceId, FileId, FileReference, FileState, HostedDevicePointerRegistration, HostedFileIdentity,
-    HostedFileUnbindOutcome, IoManager, WdmFileObjectInit, WDM_X64_FILE_OBJECT_SIZE,
+    DeviceId, FileId, FileReference, FileState, HostedDevicePointerRegistration,
+    HostedDomainIdentity, HostedFileIdentity, HostedFileUnbindOutcome, IoManager,
+    WdmFileObjectInit, WDM_X64_FILE_OBJECT_SIZE,
 };
 
 /// Fields that can be copied into a consumer-domain FILE_OBJECT. FsContext and the related
@@ -32,7 +33,8 @@ pub fn consumer_file_metadata<P>(
     }
     let units = file.file_name.as_units();
     let mut file_name = Vec::new();
-    file_name.try_reserve_exact(units.len())
+    file_name
+        .try_reserve_exact(units.len())
         .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
     file_name.extend_from_slice(units);
     Ok(ConsumerFileMetadata {
@@ -59,6 +61,15 @@ pub fn write_consumer_wdm_file_object<P>(
         return Err(NtStatus::INVALID_HANDLE);
     }
     let metadata = consumer_file_metadata(io, identity.file_id(), device.device_id())?;
+    write_consumer_file_body(identity, device, &metadata, bytes)
+}
+
+fn write_consumer_file_body(
+    identity: HostedFileIdentity,
+    device: HostedDevicePointerRegistration,
+    metadata: &ConsumerFileMetadata,
+    bytes: &mut [u8],
+) -> Result<(), NtStatus> {
     if bytes.len() < WDM_X64_FILE_OBJECT_SIZE {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
@@ -88,6 +99,135 @@ pub fn write_consumer_wdm_file_object<P>(
     Ok(())
 }
 
+fn consumer_binding_matches<P>(
+    io: &IoManager<P>,
+    identity: HostedFileIdentity,
+    device: HostedDevicePointerRegistration,
+) -> Result<bool, NtStatus> {
+    Ok(identity.file_id().raw() != 0
+        && identity.address() != 0
+        && identity.binding_generation() != 0
+        && identity.domain() == device.domain()
+        && io.hosted_file_identity_at(identity.domain(), identity.file_id(), identity.address())?
+            == Some(identity)
+        && io.hosted_device_pointer_registration(device.domain(), device.address()) == Some(device))
+}
+
+/// A reference acquired while the opening handle was live. It survives a root-side pool wait
+/// and a concurrent handle close without reacquiring from that closed handle. An unsuccessful
+/// adoption returns this exact owner for retry or checked release by its issuing manager.
+#[must_use = "adopt or explicitly release the prepared File reference"]
+pub struct PreparedConsumerFileReference {
+    file: FileId,
+    device: DeviceId,
+    domain: HostedDomainIdentity,
+    reference: FileReference,
+    metadata: ConsumerFileMetadata,
+}
+
+impl PreparedConsumerFileReference {
+    pub const fn file_id(&self) -> FileId {
+        self.file
+    }
+
+    pub const fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    pub const fn domain(&self) -> HostedDomainIdentity {
+        self.domain
+    }
+
+    /// Bind the consumer-local allocation after a pool wait, including when the opening handle
+    /// closed meanwhile. The held exact File reference keeps CLOSE from dispatching. No File
+    /// identity or Device pointer registration is needed when the receipt is prepared.
+    pub fn bind_file_identity<P>(
+        &self,
+        io: &mut IoManager<P>,
+        address: u64,
+    ) -> Result<HostedFileIdentity, NtStatus> {
+        io.validate_file_reference(&self.reference)?;
+        let file = io.file(self.file).ok_or(NtStatus::INVALID_HANDLE)?;
+        if file.device_id != self.device || file.close_dispatched || file.state == FileState::Closed
+        {
+            return Err(NtStatus::FILE_CLOSED);
+        }
+        io.bind_hosted_file_identity(self.domain, address, self.file)
+    }
+
+    /// A refusal leaves both the File owner and caller's output unchanged. Device pointer
+    /// ownership begins only after all fallible metadata and layout work has succeeded.
+    pub fn adopt<P>(
+        self,
+        io: &mut IoManager<P>,
+        identity: HostedFileIdentity,
+        device: HostedDevicePointerRegistration,
+        bytes: &mut [u8],
+    ) -> Result<ConsumerFileProjection, (NtStatus, Self)> {
+        let preflight = (|| {
+            io.validate_file_reference(&self.reference)?;
+            if identity.file_id() != self.file
+                || identity.domain() != self.domain
+                || device.device_id() != self.device
+                || device.domain() != self.domain
+                || !consumer_binding_matches(io, identity, device)?
+            {
+                return Err(NtStatus::INVALID_HANDLE);
+            }
+            let file = io.file(self.file).ok_or(NtStatus::INVALID_HANDLE)?;
+            if file.device_id != self.device
+                || file.close_dispatched
+                || !matches!(
+                    file.state,
+                    FileState::Open
+                        | FileState::CleanupPending
+                        | FileState::CleanupComplete
+                        | FileState::ClosePending
+                )
+            {
+                return Err(NtStatus::INVALID_HANDLE);
+            }
+            let mut body = [0u8; WDM_X64_FILE_OBJECT_SIZE];
+            write_consumer_file_body(identity, device, &self.metadata, &mut body)?;
+            let mut references = Vec::new();
+            references
+                .try_reserve(1)
+                .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+            if bytes.len() < WDM_X64_FILE_OBJECT_SIZE {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            Ok((
+                body,
+                references,
+                file.state == FileState::Open && !file.close_deferred,
+            ))
+        })();
+        let (body, mut references, handle_open) = match preflight {
+            Ok(prepared) => prepared,
+            Err(status) => return Err((status, self)),
+        };
+        if let Err(status) = io.reference_hosted_device_pointer(device) {
+            return Err((status, self));
+        }
+        bytes[..WDM_X64_FILE_OBJECT_SIZE].copy_from_slice(&body);
+        references.push(self.reference);
+        Ok(ConsumerFileProjection {
+            identity,
+            device,
+            handle_open,
+            references,
+            file_bound: true,
+            device_pointer_held: true,
+        })
+    }
+
+    /// Release an unadopted pre-wait owner; failed checked release returns it for retry.
+    pub fn release<P>(mut self, io: &mut IoManager<P>) -> Result<(), (NtStatus, Self)> {
+        io.release_file_reference(&mut self.reference)
+            .map_err(|status| (status, self))
+    }
+}
+
 #[derive(Debug)]
 #[must_use = "retain the projection until its handle and pointer references are released"]
 pub struct ConsumerFileProjection {
@@ -107,18 +247,10 @@ impl ConsumerFileProjection {
         identity: HostedFileIdentity,
         device: HostedDevicePointerRegistration,
     ) -> Result<Self, NtStatus> {
-        if identity.file_id().raw() == 0
-            || identity.address() == 0
-            || identity.binding_generation() == 0
-            || identity.domain() != device.domain()
-            || io.hosted_file_identity_at(
-                identity.domain(), identity.file_id(), identity.address(),
-            )? != Some(identity)
+        if !consumer_binding_matches(io, identity, device)?
             || io.file(identity.file_id()).is_none_or(|file| {
                 file.device_id != device.device_id() || file.state != FileState::Open
             })
-            || io.hosted_device_pointer_registration(device.domain(), device.address())
-                != Some(device)
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -130,6 +262,33 @@ impl ConsumerFileProjection {
             references: Vec::new(),
             file_bound: true,
             device_pointer_held: true,
+        })
+    }
+
+    /// Acquire the one canonical pointer reference before entering a potentially blocking
+    /// consumer allocation. The caller must already have authenticated the typed handle.
+    pub fn prepare_handle_reference<P>(
+        io: &mut IoManager<P>,
+        file: FileId,
+        device: DeviceId,
+        domain: HostedDomainIdentity,
+    ) -> Result<PreparedConsumerFileReference, NtStatus> {
+        // The domain must be registered to this manager, but File and Device projections may
+        // not exist until after the consumer pool wait.
+        io.owned_hosted_file_address(domain, file)?;
+        if io.file(file).is_none_or(|record| {
+            record.device_id != device || record.state != FileState::Open || record.close_deferred
+        }) {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let metadata = consumer_file_metadata(io, file, device)?;
+        let reference = io.retain_file_reference(file)?;
+        Ok(PreparedConsumerFileReference {
+            file,
+            device,
+            domain,
+            reference,
+            metadata,
         })
     }
 
@@ -178,7 +337,9 @@ impl ConsumerFileProjection {
         if !self.file_bound
             || !self.device_pointer_held
             || io.hosted_file_identity_at(
-                self.identity.domain(), self.identity.file_id(), self.identity.address(),
+                self.identity.domain(),
+                self.identity.file_id(),
+                self.identity.address(),
             )? != Some(self.identity)
             || io.hosted_device_pointer_registration(self.device.domain(), self.device.address())
                 != Some(self.device)
@@ -271,15 +432,20 @@ impl ConsumerFileProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::boxed::Box;
     use crate::{
         CreateOptions, DeviceCharacteristics, DeviceFlags, DeviceType, MockDriverBackend,
         MockObjectPort, ShareAccess,
     };
-    use nt_types::{AccessMask, NtPath};
+    use alloc::boxed::Box;
+    use nt_types::{AccessMask, ClientId, HandleValue, NtPath};
 
-    fn opened() -> (
-        IoManager<MockObjectPort>, HostedFileIdentity, HostedDevicePointerRegistration,
+    fn opened_canonical() -> (
+        IoManager<MockObjectPort>,
+        ClientId,
+        HandleValue,
+        FileId,
+        DeviceId,
+        crate::HostedDomainIdentity,
     ) {
         let mut io = IoManager::new(MockObjectPort::new());
         let client = io.register_client();
@@ -290,15 +456,16 @@ mod tests {
             )
             .unwrap();
         let path = NtPath::parse_str(r"\Device\ConsumerProjection").unwrap();
-        let device = io.create_device(
-            driver,
-            Some(&path),
-            DeviceType::UNKNOWN,
-            DeviceCharacteristics::empty(),
-            DeviceFlags::BUFFERED_IO,
-            0,
-        )
-        .unwrap();
+        let device = io
+            .create_device(
+                driver,
+                Some(&path),
+                DeviceType::UNKNOWN,
+                DeviceCharacteristics::empty(),
+                DeviceFlags::BUFFERED_IO,
+                0,
+            )
+            .unwrap();
         let handle = io
             .open(
                 client,
@@ -314,9 +481,204 @@ mod tests {
             .unwrap()
             .0;
         let domain = io.register_hosted_domain();
-        let registration = io.bind_hosted_device_pointer(domain, 0x6000, device).unwrap();
+        (io, client, handle, file, device, domain)
+    }
+
+    fn opened_with_handle() -> (
+        IoManager<MockObjectPort>,
+        ClientId,
+        HandleValue,
+        HostedFileIdentity,
+        HostedDevicePointerRegistration,
+    ) {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let registration = io
+            .bind_hosted_device_pointer(domain, 0x6000, device)
+            .unwrap();
         let identity = io.bind_hosted_file_identity(domain, 0x5000, file).unwrap();
-        (io, identity, registration)
+        (io, client, handle, identity, registration)
+    }
+
+    fn opened() -> (
+        IoManager<MockObjectPort>,
+        HostedFileIdentity,
+        HostedDevicePointerRegistration,
+    ) {
+        let (io, _, _, identity, device) = opened_with_handle();
+        (io, identity, device)
+    }
+
+    /// A root caller acquires exact File ownership before waiting for a consumer pool allocation.
+    /// The prepared receipt must carry that one pointer reference across handle close, then
+    /// publish it without making another reference from the closed handle.
+    #[test]
+    fn preacquired_file_reference_survives_close_before_consumer_projection() {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let before = consumer_file_metadata(&io, file, device).unwrap();
+        let prepared =
+            ConsumerFileProjection::prepare_handle_reference(&mut io, file, device, domain)
+                .expect("prepare must acquire the exact File before any pool wait");
+        assert_eq!(io.file_reference_count(file), 1);
+
+        io.close(client, handle).unwrap();
+        assert_eq!(io.file(file).unwrap().state, FileState::ClosePending);
+        assert_eq!(io.file_reference_count(file), 1);
+
+        let device = io
+            .bind_hosted_device_pointer(domain, 0x6000, device)
+            .unwrap();
+        let identity = prepared.bind_file_identity(&mut io, 0x5000).unwrap();
+
+        let mut bytes = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        let mut projection = prepared
+            .adopt(&mut io, identity, device, &mut bytes)
+            .unwrap_or_else(|(status, _)| panic!("prepared File adoption failed: {status:?}"));
+        assert_eq!(projection.pointer_reference_count(), 1);
+        assert_eq!(io.file_reference_count(file), 1);
+        assert!(!projection.is_ready_to_retire());
+        assert_eq!(
+            u64::from_le_bytes(bytes[0x08..0x10].try_into().unwrap()),
+            device.address()
+        );
+        let flags = u32::from_le_bytes(bytes[0x50..0x54].try_into().unwrap());
+        assert_eq!(flags & 0x1003e, before.mode.wdm_mode_flags().unwrap());
+
+        projection.dereference(&mut io, identity).unwrap();
+        projection.retire(&mut io).unwrap();
+        io.pump();
+        assert_eq!(io.file_reference_count(file), 0);
+    }
+
+    #[test]
+    fn prepared_reference_preserves_owner_on_wrong_manager() {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let mut bytes = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        let prepared =
+            ConsumerFileProjection::prepare_handle_reference(&mut io, file, device, domain)
+                .unwrap();
+        let registration = io
+            .bind_hosted_device_pointer(domain, 0x6000, device)
+            .unwrap();
+        let identity = prepared.bind_file_identity(&mut io, 0x5000).unwrap();
+        let mut other = IoManager::new(MockObjectPort::new());
+        let (status, prepared) =
+            match prepared.adopt(&mut other, identity, registration, &mut bytes) {
+                Err(failure) => failure,
+                Ok(_) => panic!("foreign I/O Manager adopted another manager's File"),
+            };
+        assert_eq!(status, NtStatus::INVALID_PARAMETER);
+        assert_eq!(io.file_reference_count(file), 1);
+        assert!(bytes.iter().all(|byte| *byte == 0xa5));
+
+        io.close(client, handle).unwrap();
+        let mut projection = prepared
+            .adopt(&mut io, identity, registration, &mut bytes)
+            .unwrap_or_else(|(status, _)| panic!("original manager refused owner: {status:?}"));
+        assert_eq!(io.file_reference_count(file), 1);
+        projection.dereference(&mut io, identity).unwrap();
+        projection.retire(&mut io).unwrap();
+        io.pump();
+        assert_eq!(io.file_reference_count(file), 0);
+    }
+
+    #[test]
+    fn preparation_rejects_foreign_domain_and_wrong_device_without_a_pin() {
+        let (mut io, _, _, identity, device) = opened_with_handle();
+        let mut other = IoManager::new(MockObjectPort::new());
+        let foreign_domain = other.register_hosted_domain();
+        assert_ne!(foreign_domain, identity.domain());
+        assert!(ConsumerFileProjection::prepare_handle_reference(
+            &mut io,
+            identity.file_id(),
+            device.device_id(),
+            foreign_domain,
+        )
+        .is_err());
+        assert_eq!(io.file_reference_count(identity.file_id()), 0);
+
+        let driver = io.device(device.device_id()).unwrap().driver_id;
+        let wrong_device = io
+            .create_device(
+                driver,
+                None,
+                DeviceType::UNKNOWN,
+                DeviceCharacteristics::empty(),
+                DeviceFlags::BUFFERED_IO,
+                0,
+            )
+            .unwrap();
+        assert!(ConsumerFileProjection::prepare_handle_reference(
+            &mut io,
+            identity.file_id(),
+            wrong_device,
+            identity.domain(),
+        )
+        .is_err());
+        assert_eq!(io.file_reference_count(identity.file_id()), 0);
+    }
+
+    #[test]
+    fn prepared_adoption_rejects_mismatched_and_stale_bindings_without_losing_owner() {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let prepared =
+            ConsumerFileProjection::prepare_handle_reference(&mut io, file, device, domain)
+                .unwrap();
+        io.close(client, handle).unwrap();
+        let identity = prepared.bind_file_identity(&mut io, 0x5000).unwrap();
+        let registration = io
+            .bind_hosted_device_pointer(domain, 0x6000, device)
+            .unwrap();
+        let foreign_domain = io.register_hosted_domain();
+        let foreign = io
+            .bind_hosted_device_pointer(foreign_domain, 0x7000, device)
+            .unwrap();
+        let driver = io.device(device).unwrap().driver_id;
+        let wrong_device = io
+            .create_device(
+                driver,
+                None,
+                DeviceType::UNKNOWN,
+                DeviceCharacteristics::empty(),
+                DeviceFlags::BUFFERED_IO,
+                0,
+            )
+            .unwrap();
+        let wrong = io
+            .bind_hosted_device_pointer(domain, 0x8000, wrong_device)
+            .unwrap();
+        let mut bytes = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        let (status, prepared) = prepared
+            .adopt(&mut io, identity, foreign, &mut bytes)
+            .err()
+            .unwrap();
+        assert_eq!(status, NtStatus::INVALID_HANDLE);
+        let (status, prepared) = prepared
+            .adopt(&mut io, identity, wrong, &mut bytes)
+            .err()
+            .unwrap();
+        assert_eq!(status, NtStatus::INVALID_HANDLE);
+        assert_eq!(
+            io.unbind_hosted_file_identity(identity),
+            Ok(HostedFileUnbindOutcome::Removed)
+        );
+        let replacement = prepared.bind_file_identity(&mut io, 0x5000).unwrap();
+        assert_ne!(identity, replacement);
+        let (status, prepared) = prepared
+            .adopt(&mut io, identity, registration, &mut bytes)
+            .err()
+            .unwrap();
+        assert_eq!(status, NtStatus::INVALID_HANDLE);
+        assert_eq!(io.file_reference_count(file), 1);
+        assert!(bytes.iter().all(|byte| *byte == 0xa5));
+
+        let mut projection = prepared
+            .adopt(&mut io, replacement, registration, &mut bytes)
+            .unwrap_or_else(|(status, _)| panic!("valid replacement refused: {status:?}"));
+        assert_eq!(projection.pointer_reference_count(), 1);
+        projection.dereference(&mut io, replacement).unwrap();
+        projection.retire(&mut io).unwrap();
+        io.pump();
+        assert_eq!(io.file_reference_count(file), 0);
     }
 
     #[test]
@@ -326,10 +688,16 @@ mod tests {
         let metadata = consumer_file_metadata(&io, identity.file_id(), device.device_id()).unwrap();
         assert!(!metadata.file_name.is_empty());
         assert_eq!(metadata.create_options, CreateOptions::empty().bits());
-        assert_eq!(io.file(identity.file_id()).unwrap().driver_context, Some(0xdead_beef));
+        assert_eq!(
+            io.file(identity.file_id()).unwrap().driver_context,
+            Some(0xdead_beef)
+        );
 
         let mut projection = ConsumerFileProjection::new(&mut io, identity, device).unwrap();
-        assert_eq!(projection.reference_by_handle(&mut io, identity), Ok(identity.address()));
+        assert_eq!(
+            projection.reference_by_handle(&mut io, identity),
+            Ok(identity.address())
+        );
         projection.handle_closed(identity).unwrap();
         assert!(!projection.is_ready_to_retire());
         projection.dereference(&mut io, identity).unwrap();
@@ -355,7 +723,10 @@ mod tests {
     #[test]
     fn stale_file_binding_cannot_modify_consumer_file_body() {
         let (mut io, stale, device) = opened();
-        assert_eq!(io.unbind_hosted_file_identity(stale), Ok(HostedFileUnbindOutcome::Removed));
+        assert_eq!(
+            io.unbind_hosted_file_identity(stale),
+            Ok(HostedFileUnbindOutcome::Removed)
+        );
         let current = io
             .bind_hosted_file_identity(stale.domain(), stale.address(), stale.file_id())
             .unwrap();
@@ -367,7 +738,10 @@ mod tests {
         );
         assert!(bytes.iter().all(|byte| *byte == 0xa5));
         write_consumer_wdm_file_object(&io, current, device, &mut bytes).unwrap();
-        assert_eq!(u64::from_le_bytes(bytes[0x08..0x10].try_into().unwrap()), device.address());
+        assert_eq!(
+            u64::from_le_bytes(bytes[0x08..0x10].try_into().unwrap()),
+            device.address()
+        );
     }
 
     #[test]
@@ -377,9 +751,9 @@ mod tests {
             io.unbind_hosted_file_identity(stale),
             Ok(HostedFileUnbindOutcome::Removed),
         );
-        let current = io.bind_hosted_file_identity(
-            stale.domain(), stale.address(), stale.file_id(),
-        ).unwrap();
+        let current = io
+            .bind_hosted_file_identity(stale.domain(), stale.address(), stale.file_id())
+            .unwrap();
         assert_ne!(stale, current);
         assert_eq!(
             ConsumerFileProjection::new(&mut io, stale, device).err(),
@@ -402,22 +776,37 @@ mod tests {
         let mut projection = ConsumerFileProjection::new(&mut io, identity, device).unwrap();
         assert_eq!(projection.related_device_address(&io), Ok(0x6000));
         assert_eq!(io.hosted_device_pointer_count(device), Ok(1));
-        assert_eq!(projection.reference_by_handle(&mut io, identity), Ok(0x5000));
+        assert_eq!(
+            projection.reference_by_handle(&mut io, identity),
+            Ok(0x5000)
+        );
         assert_eq!(io.file_reference_count(identity.file_id()), 1);
         projection.handle_closed(identity).unwrap();
         assert!(!projection.is_ready_to_retire());
-        assert_eq!(projection.reference_by_handle(&mut io, identity), Err(NtStatus::INVALID_HANDLE));
-        assert_eq!(projection.reference_by_pointer(&mut io, identity), Ok(0x5000));
+        assert_eq!(
+            projection.reference_by_handle(&mut io, identity),
+            Err(NtStatus::INVALID_HANDLE)
+        );
+        assert_eq!(
+            projection.reference_by_pointer(&mut io, identity),
+            Ok(0x5000)
+        );
         assert_eq!(io.file_reference_count(identity.file_id()), 2);
         projection.dereference(&mut io, identity).unwrap();
         assert!(!projection.is_ready_to_retire());
         projection.dereference(&mut io, identity).unwrap();
         assert!(projection.is_ready_to_retire());
         assert_eq!(io.file_reference_count(identity.file_id()), 0);
-        assert_eq!(projection.dereference(&mut io, identity), Err(NtStatus::INVALID_HANDLE));
+        assert_eq!(
+            projection.dereference(&mut io, identity),
+            Err(NtStatus::INVALID_HANDLE)
+        );
         projection.retire(&mut io).unwrap();
         assert_eq!(io.hosted_device_pointer_count(device), Ok(0));
-        assert_eq!(io.hosted_file_by_identity(identity.domain(), identity.address()), None);
+        assert_eq!(
+            io.hosted_file_by_identity(identity.domain(), identity.address()),
+            None
+        );
     }
 
     #[test]
@@ -435,20 +824,28 @@ mod tests {
                 0,
             )
             .unwrap();
-        let mut projection = ConsumerFileProjection::new(&mut io, identity, opening_device).unwrap();
+        let mut projection =
+            ConsumerFileProjection::new(&mut io, identity, opening_device).unwrap();
         assert_eq!(
             projection.related_top_device_address(&io, opening_device),
             Ok(opening_device.address()),
         );
         io.attach_device_to_stack(top, base).unwrap();
-        let top_pointer = io.bind_hosted_device_pointer(identity.domain(), 0x7000, top).unwrap();
+        let top_pointer = io
+            .bind_hosted_device_pointer(identity.domain(), 0x7000, top)
+            .unwrap();
         assert_eq!(
             projection.related_top_device_address(&io, opening_device),
             Err(NtStatus::INVALID_DEVICE_REQUEST),
         );
-        assert_eq!(projection.related_top_device_address(&io, top_pointer), Ok(0x7000));
+        assert_eq!(
+            projection.related_top_device_address(&io, top_pointer),
+            Ok(0x7000)
+        );
         let other_domain = io.register_hosted_domain();
-        let foreign = io.bind_hosted_device_pointer(other_domain, 0x8000, top).unwrap();
+        let foreign = io
+            .bind_hosted_device_pointer(other_domain, 0x8000, top)
+            .unwrap();
         assert_eq!(
             projection.related_top_device_address(&io, foreign),
             Err(NtStatus::INVALID_HANDLE),
@@ -483,12 +880,17 @@ mod tests {
         assert!(!file.is_ready_to_retire());
 
         io.attach_device_to_stack(top, base).unwrap();
-        let top_pointer = io.bind_hosted_device_pointer(identity.domain(), 0x7000, top).unwrap();
+        let top_pointer = io
+            .bind_hosted_device_pointer(identity.domain(), 0x7000, top)
+            .unwrap();
         assert_eq!(
             file.related_top_device_address(&io, opening_device),
             Err(NtStatus::INVALID_DEVICE_REQUEST),
         );
-        assert_eq!(file.related_top_device_address(&io, top_pointer), Ok(0x7000));
+        assert_eq!(
+            file.related_top_device_address(&io, top_pointer),
+            Ok(0x7000)
+        );
         file.dereference(&mut io, identity).unwrap();
         assert!(file.is_ready_to_retire());
         file.retire(&mut io).unwrap();
@@ -504,9 +906,18 @@ mod tests {
                 .unwrap()
         };
         assert_ne!(first, second);
-        assert_eq!(projection.reference_by_handle(&mut io, second), Err(NtStatus::INVALID_HANDLE));
-        assert_eq!(projection.handle_closed(second), Err(NtStatus::INVALID_HANDLE));
-        assert_eq!(projection.dereference(&mut io, second), Err(NtStatus::INVALID_HANDLE));
+        assert_eq!(
+            projection.reference_by_handle(&mut io, second),
+            Err(NtStatus::INVALID_HANDLE)
+        );
+        assert_eq!(
+            projection.handle_closed(second),
+            Err(NtStatus::INVALID_HANDLE)
+        );
+        assert_eq!(
+            projection.dereference(&mut io, second),
+            Err(NtStatus::INVALID_HANDLE)
+        );
         assert_eq!(projection.pointer_reference_count(), 0);
         assert!(!projection.is_ready_to_retire());
     }
@@ -519,11 +930,14 @@ mod tests {
         projection.handle_closed(identity).unwrap();
 
         let foreign_domain = io.register_hosted_domain();
-        let foreign = io.bind_hosted_file_identity(
-            foreign_domain, identity.address(), identity.file_id(),
-        ).unwrap();
+        let foreign = io
+            .bind_hosted_file_identity(foreign_domain, identity.address(), identity.file_id())
+            .unwrap();
         let references = io.file_reference_count(identity.file_id());
-        assert_eq!(projection.dereference(&mut io, foreign), Err(NtStatus::INVALID_HANDLE));
+        assert_eq!(
+            projection.dereference(&mut io, foreign),
+            Err(NtStatus::INVALID_HANDLE)
+        );
         assert_eq!(projection.pointer_reference_count(), 1);
         assert_eq!(io.file_reference_count(identity.file_id()), references);
         assert_eq!(io.hosted_device_pointer_count(device), Ok(1));
@@ -535,15 +949,24 @@ mod tests {
         assert_eq!(projection.pointer_reference_count(), 0);
         assert_eq!(io.file_reference_count(identity.file_id()), references - 1);
         assert_eq!(io.hosted_device_pointer_count(device), Ok(0));
-        assert_eq!(io.hosted_file_by_identity(identity.domain(), identity.address()), None);
-        assert_eq!(io.hosted_file_by_identity(foreign_domain, identity.address()), Some(identity.file_id()));
+        assert_eq!(
+            io.hosted_file_by_identity(identity.domain(), identity.address()),
+            None
+        );
+        assert_eq!(
+            io.hosted_file_by_identity(foreign_domain, identity.address()),
+            Some(identity.file_id())
+        );
     }
 
     #[test]
     fn device_projection_cannot_retire_while_file_projection_is_live() {
         let (mut io, identity, device) = opened();
         let mut projection = ConsumerFileProjection::new(&mut io, identity, device).unwrap();
-        assert_eq!(io.unregister_hosted_device_pointer(device), Err(NtStatus::DEVICE_BUSY));
+        assert_eq!(
+            io.unregister_hosted_device_pointer(device),
+            Err(NtStatus::DEVICE_BUSY)
+        );
         projection.handle_closed(identity).unwrap();
         projection.retire(&mut io).unwrap();
         io.unregister_hosted_device_pointer(device).unwrap();
@@ -565,7 +988,9 @@ mod tests {
     fn mismatched_device_binding_cannot_authorize_file_pointer() {
         let (mut io, identity, device) = opened();
         let other_domain = io.register_hosted_domain();
-        let foreign = io.bind_hosted_device_pointer(other_domain, 0x6000, device.device_id()).unwrap();
+        let foreign = io
+            .bind_hosted_device_pointer(other_domain, 0x6000, device.device_id())
+            .unwrap();
         assert_eq!(
             ConsumerFileProjection::new(&mut io, identity, foreign).err(),
             Some(NtStatus::INVALID_PARAMETER),

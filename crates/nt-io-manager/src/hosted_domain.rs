@@ -5,11 +5,16 @@
 //! stale identities. Raw addresses never act as global routing keys.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use nt_status::NtStatus;
 
 use crate::hosted_file::HostedFileBinding;
 use crate::{DeviceId, DriverId, HostedDomainId, IoManager};
+
+// The arena generation is local to an I/O Manager. The cookie also travels in authenticated
+// envelopes, so equal slot/generation values in distinct managers must never name one another.
+static NEXT_DOMAIN_COOKIE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HostedPointerBinding<I> {
@@ -133,16 +138,24 @@ fn unbind<I: Copy + Eq>(bindings: &mut Vec<HostedPointerBinding<I>>, address: u6
 }
 
 impl<P> IoManager<P> {
-    /// Allocate a fresh hosted address-domain identity. Its cookie is the same generation-protected
-    /// value carried independently in authenticated dispatch envelopes.
+    /// Allocate a fresh hosted address-domain identity. Its globally distinct cookie is carried
+    /// independently in authenticated dispatch envelopes and rejects equal slots in other managers.
     pub fn register_hosted_domain(&mut self) -> HostedDomainIdentity {
+        let cookie = NEXT_DOMAIN_COOKIE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                if next == 0 {
+                    None
+                } else {
+                    next.checked_add(1)
+                }
+            })
+            .expect("hosted domain cookie space exhausted");
         let id = self.hosted_domains.insert(HostedDomainRecord::new());
         let record = self
             .hosted_domains
             .get_mut(id)
             .expect("just inserted domain");
-        record.cookie = id.raw();
-        let cookie = record.cookie;
+        record.cookie = cookie;
         HostedDomainIdentity {
             domain_id: id,
             cookie,

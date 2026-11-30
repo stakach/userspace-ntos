@@ -341,7 +341,8 @@ fn completion_requires_whole_device_registration_and_all_source_identity_dimensi
         device.registration.address(),
         foreign.registration.address()
     );
-    assert_eq!(device.registration.domain(), foreign.registration.domain());
+    assert_eq!(device.registration.domain().domain_id, foreign.registration.domain().domain_id);
+    assert_ne!(device.registration.domain().cookie, foreign.registration.domain().cookie);
     assert_eq!(
         device.registration.device_id(),
         foreign.registration.device_id()

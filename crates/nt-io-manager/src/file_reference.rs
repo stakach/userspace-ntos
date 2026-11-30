@@ -119,6 +119,11 @@ impl<P> IoManager<P> {
             .ok_or(NtStatus::INVALID_PARAMETER)
     }
 
+    /// Validate a move-only owner without acquiring another File reference.
+    pub(crate) fn validate_file_reference(&self, owner: &FileReference) -> Result<(), NtStatus> {
+        self.file_reference_index(owner).map(|_| ())
+    }
+
     pub fn retain_file_reference_owned(
         &mut self,
         owner: &mut FileReference,

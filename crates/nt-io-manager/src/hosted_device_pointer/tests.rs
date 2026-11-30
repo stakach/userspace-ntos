@@ -270,7 +270,8 @@ fn matching_numeric_ids_from_other_manager_have_no_authority() {
     let (mut first, _, first_device, first_domain) = setup();
     let (mut second, _, second_device, second_domain) = setup();
     assert_eq!(first_device, second_device);
-    assert_eq!(first_domain, second_domain);
+    assert_eq!(first_domain.domain_id, second_domain.domain_id);
+    assert_ne!(first_domain.cookie, second_domain.cookie);
     let source = first
         .register_hosted_device_pointer(first_domain, 0x1000)
         .unwrap();

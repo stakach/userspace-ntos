@@ -187,7 +187,8 @@ fn foreign_managers_and_stale_domain_generations_cannot_consume_receipts_or_leas
     let mut second = Fixture::new();
     let receipt = first.bind(0x5000);
     let foreign = second.bind(0x5000);
-    assert_eq!(receipt.domain(), foreign.domain());
+    assert_eq!(receipt.domain().domain_id, foreign.domain().domain_id);
+    assert_ne!(receipt.domain().cookie, foreign.domain().cookie);
     assert_ne!(receipt, foreign);
     assert_eq!(
         second.io.unbind_hosted_file_identity(receipt),
