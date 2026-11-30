@@ -160,6 +160,9 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     }
     if let Some(primary) = primary {
         let parent = runtime::nested::retained_child_work_census(primary);
+        let wait = runtime::service_wait_census(
+            primary, parent.current_dispatch, parent.current_reply,
+        );
         print_str(b" primary-parent=dispatch/reply/route-rows/exact-rows/phase/parent-reply/flags=");
         print_u64(parent.current_dispatch.map_or(0, |dispatch| dispatch.epoch()));
         print_str(b"/0x"); print_hex64(parent.current_reply.unwrap_or(0));
@@ -168,6 +171,14 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
         print_str(b"/"); print_u64(parent.parent_phase);
         print_str(b"/0x"); print_hex64(parent.parent_reply);
         print_str(b"/0x"); print_hex64(parent.flags);
+        print_str(b" primary-wait=route-rows/exact-rows/phase/token/top/next-call/flags=");
+        print_u64(wait.route_rows as u64);
+        print_str(b"/"); print_u64(wait.exact_rows as u64);
+        print_str(b"/"); print_u64(wait.phase);
+        print_str(b"/"); print_u64(wait.token);
+        print_str(b"/"); print_u64(wait.external_top);
+        print_str(b"/"); print_u64(wait.next_call);
+        print_str(b"/0x"); print_hex64(wait.flags);
     }
     print_str(b"\n");
 }

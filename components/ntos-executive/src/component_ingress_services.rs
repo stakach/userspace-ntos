@@ -136,6 +136,57 @@ impl ServiceCompletion {
 }
 static mut WAITS: Vec<Wait> = Vec::new();
 
+/// Read-only evidence for a primary whose stored Reply is blocking ordinary File work.
+/// The first exact row is descriptive only; this snapshot never admits a worker.
+pub(crate) struct ServiceWaitCensus {
+    pub(crate) route_rows: usize,
+    pub(crate) exact_rows: usize,
+    pub(crate) phase: u64,
+    pub(crate) token: u64,
+    pub(crate) external_top: u64,
+    /// 0 absent, 1 retained, 2 observation unavailable.
+    pub(crate) next_call: u64,
+    pub(crate) flags: u64,
+}
+
+pub(crate) unsafe fn service_wait_census(
+    route: PeerRoute, dispatch: Option<LaneDispatchIdentity>, reply: Option<u64>,
+) -> ServiceWaitCensus {
+    let mut route_rows = 0;
+    let mut exact_rows = 0;
+    let mut first = None;
+    for wait in (&*core::ptr::addr_of!(WAITS)).iter() {
+        if wait.route != route { continue; }
+        route_rows += 1;
+        if Some(wait.dispatch) != dispatch || Some(wait.reply) != reply { continue; }
+        exact_rows += 1;
+        if first.is_none() { first = Some(wait); }
+    }
+    let external_top = lanes().external_top(route.identity().lane).ok().flatten().unwrap_or(0);
+    let next_call = next_message(route)
+        .map(|message| u64::from(message.is_some())).unwrap_or(2);
+    let mut phase = 0;
+    let mut token = 0;
+    let mut flags = 0;
+    if let Some(wait) = first {
+        phase = match wait.phase {
+            WaitPhase::Entering => 1, WaitPhase::Parked => 2,
+            WaitPhase::ReplyEntered => 3, WaitPhase::Acknowledged => 4,
+            WaitPhase::Resumed => 5, WaitPhase::CompletedAcknowledged => 6,
+            WaitPhase::StoppedAcknowledged => 7, WaitPhase::Cancelled => 8,
+            WaitPhase::Finished => 9,
+        };
+        token = wait.token;
+        if wait.kind == WaitKind::RetainedSemantic { flags |= 1; }
+        if wait.completion.is_some() { flags |= 2; }
+        if wait.autonomous { flags |= 4; }
+        if external_top == token { flags |= 8; }
+    }
+    ServiceWaitCensus {
+        route_rows, exact_rows, phase, token, external_top, next_call, flags,
+    }
+}
+
 static NESTED_PNP_SERVICE_WAIT_ROWS: AtomicU64 = AtomicU64::new(0);
 const NESTED_PNP_SERVICE_WAIT_LIMIT: u64 = 64;
 
