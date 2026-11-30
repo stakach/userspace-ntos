@@ -496,6 +496,37 @@ pub(super) unsafe fn wait_retained_settlement(
             msg, ingress, nt_handler, exit, root_event_consumed, retry,
         );
     }
+    if let Some(turn) = ingress.root_add_device_turn.as_ref() {
+        use crate::spawn_hosts::shared_ingress::owner::runtime::{
+            current_unexecuted_hosted_delivery, defer_hosted_delivery_for_add_device,
+            CurrentUnexecutedHostedDelivery as Delivery,
+        };
+        let reply = local().reply_main_slot.load(Ordering::Relaxed);
+        match current_unexecuted_hosted_delivery(reply, msg.badge) {
+            Delivery::Exact => {
+                let Some(permit) = ParkedRootAddDevicePermit::retained(turn, nt_handler) else {
+                    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    exit.stop_ssn = 0;
+                    exit.record(b"retained-add-device-parent");
+                    return QueuedCallbackPark::Turn(Turn::Exit);
+                };
+                if defer_hosted_delivery_for_add_device(reply, msg.badge, &permit).is_err() {
+                    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    exit.stop_ssn = 0;
+                    exit.record(b"retained-add-device-ingress-defer");
+                    return QueuedCallbackPark::Turn(Turn::Exit);
+                }
+                *root_event_consumed = true;
+            }
+            Delivery::ChangedReply | Delivery::Refused => {
+                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                exit.stop_ssn = 0;
+                exit.record(b"retained-add-device-ingress-owner");
+                return QueuedCallbackPark::Turn(Turn::Exit);
+            }
+            Delivery::None => {}
+        }
+    }
     if ingress.root_add_device_turn.is_some()
         && !prepare_parked_add_device_receive(&mut ingress.root_add_device_turn)
     {

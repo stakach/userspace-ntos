@@ -1139,15 +1139,63 @@ pub(crate) unsafe fn defer_hosted_delivery(reply: u64, badge: u64) -> Result<(),
 }
 
 enum ParkedRootParentProof<'a> {
+    AddDevice(&'a crate::service_sec_image::ParkedRootAddDevicePermit<'a>),
     QueuedCallback(&'a crate::service_sec_image::ParkedRootQueuedCallbackPermit),
 }
 
 impl ParkedRootParentProof<'_> {
     unsafe fn is_exact(&self) -> bool {
         match self {
+            Self::AddDevice(permit) => permit.is_exact(),
             Self::QueuedCallback(permit) => permit.is_exact(),
         }
     }
+}
+
+/// The root can be waiting on a retained AddDevice hook File owner while an unrelated
+/// hosted Call has already been delivered. Distinguish a stale Reply from no current Call
+/// before entering another receive, which would otherwise replace that physical delivery.
+pub(crate) enum CurrentUnexecutedHostedDelivery {
+    None,
+    Exact,
+    ChangedReply,
+    Refused,
+}
+
+pub(crate) unsafe fn current_unexecuted_hosted_delivery(
+    reply: u64,
+    badge: u64,
+) -> CurrentUnexecutedHostedDelivery {
+    let mut result = CurrentUnexecutedHostedDelivery::None;
+    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding.badge == badge && row.delivered && !row.released
+            && row.completion.is_none()
+    }) {
+        let Some(call) = row.call.as_ref() else {
+            return CurrentUnexecutedHostedDelivery::Refused;
+        };
+        if !call.can_park()
+            || crate::service_sec_image::hosted_ingress_binding(badge) != Some(row.binding)
+            || matches!(result, CurrentUnexecutedHostedDelivery::Exact)
+        {
+            return CurrentUnexecutedHostedDelivery::Refused;
+        }
+        if call.reply() != reply || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != reply {
+            return CurrentUnexecutedHostedDelivery::ChangedReply;
+        }
+        result = CurrentUnexecutedHostedDelivery::Exact;
+    }
+    result
+}
+
+/// This exceptional retained wait has an exact AddDevice reservation as its parent. The
+/// permit is checked again at commit; ordinary AddDevice Calls still use their normal gate.
+pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
+    reply: u64,
+    badge: u64,
+    permit: &crate::service_sec_image::ParkedRootAddDevicePermit<'_>,
+) -> Result<DeferredParkedIngress, Error> {
+    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::AddDevice(permit)))
 }
 
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted

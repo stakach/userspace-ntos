@@ -14601,6 +14601,29 @@ type RootQueuedCallbackTurn = nt_component_suspension::RootChildTurn<
     Vec<crate::spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress>,
 >;
 
+/// The root's retained AddDevice wait may return an unrelated unexecuted Call to its ingress
+/// row. This borrows the current turn and the pending table rather than copying a reservation
+/// into a second owner. Its exact generation and AddDevice wait stage are checked at commit.
+pub(crate) struct ParkedRootAddDevicePermit<'a> {
+    turn: &'a RootAddDeviceTurn,
+    handler: &'a ExecNtHandler,
+    owner: RootAddDeviceOwner,
+}
+
+impl<'a> ParkedRootAddDevicePermit<'a> {
+    pub(crate) fn retained(turn: &'a RootAddDeviceTurn, handler: &'a ExecNtHandler) -> Option<Self> {
+        let permit = Self { turn, handler, owner: turn.owner() };
+        permit.is_exact().then_some(permit)
+    }
+
+    pub(crate) fn is_exact(&self) -> bool {
+        ROOT_ADD_DEVICE_EXCLUSIVE.load(Ordering::Acquire)
+            && self.turn.owner() == self.owner
+            && root_add_device_owner_exact_present(self.handler, self.owner)
+            && root_add_device_still_parked(self.handler, self.owner)
+    }
+}
+
 /// This is a wake request only. The exact batch reservation remains the sole parent authority.
 /// `u64::MAX` denotes no armed retry; the PIT remains one-shot and idle without retained work.
 static ROOT_ADD_DEVICE_RETRY_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
