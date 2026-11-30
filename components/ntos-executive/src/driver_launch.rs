@@ -56639,7 +56639,6 @@ struct HostedPnpTransaction {
     pending_start_proof_violation_recorded: bool,
     mmio_usage_published: bool,
     interrupt_usage_published: bool,
-    interrupt_publication_diag_count: [u64; 3],
     dma_usage_published: bool,
     resource_snapshot_published: bool,
     power_state_published: bool,
@@ -58183,61 +58182,6 @@ unsafe fn trace_pnp_publication_repair(
     if phase == b"enter" && next == b"mmio" {
         trace_pnp_mmio_admission(irp_id, binding);
     }
-}
-
-#[derive(Clone, Copy)]
-enum InterruptPublicationRefusal {
-    PoolLockBusy,
-    ProjectionValidation,
-    InstalledLiveMismatch,
-}
-
-/// Attribute a retained START publication refusal to its exact IRP and device binding.
-/// Each cause has its own bounded sampler so a noisy pool holder cannot hide a later mismatch.
-unsafe fn trace_pnp_interrupt_publication_refusal(
-    cause: InterruptPublicationRefusal,
-    irp_id: IrpId,
-    binding: HostedDeviceBinding,
-    status: nt_status::NtStatus,
-    installed: Option<hosted_device_publication_decision::InstalledInterrupt>,
-    live: Option<hosted_device_publication_decision::LiveInterruptProjection>,
-) {
-    let (name, cause_index) = match cause {
-        InterruptPublicationRefusal::PoolLockBusy => (b"pool-lock-busy".as_slice(), 0),
-        InterruptPublicationRefusal::ProjectionValidation =>
-            (b"projection-validation".as_slice(), 1),
-        InterruptPublicationRefusal::InstalledLiveMismatch =>
-            (b"installed-live-mismatch".as_slice(), 2),
-    };
-    let Some(transaction) = (unsafe { hosted_pnp_transactions_mut() })
-        .iter_mut().find(|row| row.irp_id == irp_id && row.binding == binding)
-    else { return; };
-    let ordinal = transaction.interrupt_publication_diag_count[cause_index].saturating_add(1);
-    transaction.interrupt_publication_diag_count[cause_index] = ordinal;
-    if ordinal > 8 && !ordinal.is_power_of_two() { return; }
-    print_str(b"[hosted-pnp-interrupt-publication] cause="); print_str(name);
-    print_str(b" ordinal="); print_u64(ordinal);
-    print_str(b" irp/driver/device/pdo/projection-instance=");
-    for value in [irp_id.raw(), binding.driver_id, binding.device_id,
-        binding.pdo_device_id, binding.projection_instance as u64] {
-        print_str(b"/"); print_hex_u64(value);
-    }
-    print_str(b" status=0x"); print_hex(status.raw() as u32);
-    print_str(b" installed(present/object/id/grant)=");
-    for value in [u64::from(installed.is_some()), installed.map_or(0, |row| row.object),
-        installed.map_or(0, |row| row.interrupt_id),
-        installed.map_or(0, |row| row.grant_generation)] {
-        print_str(b"/"); print_hex_u64(value);
-    }
-    print_str(b" live(present/object/pool-gen/connection/id/grant)=");
-    for value in [u64::from(live.is_some()), live.map_or(0, |row| row.object),
-        live.map_or(0, |row| row.pool_generation),
-        u64::from(live.is_some_and(|row| row.connection.is_some())),
-        live.and_then(|row| row.connection).map_or(0, |row| row.0),
-        live.and_then(|row| row.connection).map_or(0, |row| row.1)] {
-        print_str(b"/"); print_hex_u64(value);
-    }
-    print_str(b"\n");
 }
 
 fn note_relation_gate(reason: u64, active_mask: u64, queued: usize, selected_pdo: u64) {
@@ -60211,22 +60155,10 @@ unsafe fn finish_hosted_start_publication(irp_id: IrpId) -> Result<(), nt_status
         let projection_inst = instance(binding.projection_instance)
             .filter(|inst| instance_domain_identity(*inst) == Some(binding.projection_domain))
             .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
-        let live_projection = match hosted_device_allocations::has_live_interrupt_projection_for_binding(
-            projection_inst, binding,
-        ) {
-            Ok(live) => live,
-            Err(status) => {
-                unsafe { trace_pnp_interrupt_publication_refusal(
-                    if status == nt_status::NtStatus::DEVICE_BUSY {
-                        InterruptPublicationRefusal::PoolLockBusy
-                    } else {
-                        InterruptPublicationRefusal::ProjectionValidation
-                    },
-                    irp_id, binding, status, None, None,
-                ) };
-                return Err(status);
-            }
-        }.map(|(object, pool_generation, connection)| {
+        let live_projection =
+            hosted_device_allocations::has_live_interrupt_projection_for_binding(
+                projection_inst, binding,
+            )?.map(|(object, pool_generation, connection)| {
                 hosted_device_publication_decision::LiveInterruptProjection {
                     object, pool_generation, connection,
                 }
@@ -60245,38 +60177,6 @@ unsafe fn finish_hosted_start_publication(irp_id: IrpId) -> Result<(), nt_status
         if hosted_device_publication_decision::start_publication(
             installed_interrupt, live_projection,
         ) == hosted_device_publication_decision::StartPublication::Unresolved {
-            // The refusal sampler below is bounded by this exact IRP. Preserve the
-            // distinction between an absent root connection and one filtered by rundown or
-            // projection validation without dumping the whole connection table.
-            if installed_interrupt.is_none() {
-                let ordinal = transaction.interrupt_publication_diag_count[2];
-                if ordinal < 8 || ordinal.saturating_add(1).is_power_of_two() {
-                    let retained = hosted_irq_connections().and_then(|connections| {
-                        connections.iter().copied().find(|connection| connection.binding == binding)
-                    });
-                    let disposition = retained.map_or(0, |connection| {
-                        match connection.rundown.disposition() {
-                            InterruptConnectionDisposition::Active => 1,
-                            InterruptConnectionDisposition::Retiring => 2,
-                            InterruptConnectionDisposition::Quarantined => 3,
-                            InterruptConnectionDisposition::Released => 4,
-                        }
-                    });
-                    print_str(b"[hosted-pnp-interrupt-root] irp/object/id/grant/disposition/projection-match=");
-                    for value in [irp_id.raw(), retained.map_or(0, |row| row.interrupt_object),
-                        retained.map_or(0, |row| row.route.tokens.interrupt_id),
-                        retained.map_or(0, |row| row.grant.grant_generation),
-                        disposition,
-                        retained.map_or(0, |row| u64::from(hosted_irq_projection_matches(row)))] {
-                        print_str(b"/"); print_hex_u64(value);
-                    }
-                    print_str(b"\n");
-                }
-            }
-            unsafe { trace_pnp_interrupt_publication_refusal(
-                InterruptPublicationRefusal::InstalledLiveMismatch, irp_id, binding,
-                nt_status::NtStatus::DEVICE_BUSY, installed_interrupt, live_projection,
-            ) };
             return Err(nt_status::NtStatus::DEVICE_BUSY);
         }
         hosted_pnp_transactions_mut()
@@ -62610,32 +62510,6 @@ enum HostedIrqConnectionDispatchOutcome {
     DeferredBusy,
 }
 
-/// Sample exact failing connection stages. A refusal usually quarantines its line, but keep a
-/// small per-interrupt slot budget so repeated failures cannot dominate serial output.
-fn trace_hosted_irq_dispatch_refusal(
-    stage: &[u8], connection: HostedIrqConnection, status: nt_status::NtStatus,
-    detail: [u64; 3],
-) {
-    static COUNTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
-    let slot = (connection.route.tokens.interrupt_id as usize) % COUNTS.len();
-    let count = COUNTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
-    if count > 8 && !count.is_power_of_two() { return; }
-    print_str(b"[hosted-irq-dispatch-refusal] stage="); print_str(stage);
-    print_str(b" n="); print_u64(count);
-    print_str(b" driver/device/pdo/instance/domain/cookie/object/id/grant=");
-    for value in [connection.binding.driver_id, connection.binding.device_id,
-        connection.binding.pdo_device_id, connection.binding.projection_instance as u64,
-        connection.binding.projection_domain.domain_id.raw(),
-        connection.binding.projection_domain.cookie, connection.interrupt_object,
-        connection.route.tokens.interrupt_id, connection.grant.grant_generation] {
-        print_str(b"/"); print_hex_u64(value);
-    }
-    print_str(b" status=0x"); print_hex(status.raw() as u32);
-    print_str(b" detail=");
-    for value in detail { print_str(b"/"); print_hex_u64(value); }
-    print_str(b"\n");
-}
-
 unsafe fn hosted_irq_private_projection(connection: HostedIrqConnection) -> Option<(u64, u64)> {
     let binding = connection.binding;
     let (_, inst) = instance_by_driver_id(binding.driver_id).filter(|(_, inst)| inst.ready)?;
@@ -62703,35 +62577,22 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
     // Trace a parked ordinary bank while the separate IRQ bank carries this dispatch.
     let _ = retained_hosted_irp_bank_conflicts(ordinary_shared);
     let (irq_shared, irq_cnode) = hosted_irq_private_projection(connection)
-        .ok_or_else(|| {
-            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-            trace_hosted_irq_dispatch_refusal(b"private-projection", connection, status, [0; 3]);
-            status
-        })?;
-    if let Err(status) = restore_hosted_device_resource_state(binding, irq_shared, irq_cnode, false) {
-        trace_hosted_irq_dispatch_refusal(b"resource-restore", connection, status,
-            [irq_shared, irq_cnode, 0]);
-        return Err(status);
-    }
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    restore_hosted_device_resource_state(binding, irq_shared, irq_cnode, false)?;
     let outcome = hosted_irq_broker::dispatch_interrupt(connection);
     match outcome {
         Err(status) => {
             refresh_hosted_device_resource_state(binding, irq_shared);
-            trace_hosted_irq_dispatch_refusal(b"broker", connection, status, [0; 3]);
             Err(status)
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Completed(result)) => {
             if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 1 {
                 refresh_hosted_device_resource_state(binding, irq_shared);
-                let status = if result.status == STATUS_SUCCESS {
+                return Err(if result.status == STATUS_SUCCESS {
                     nt_status::NtStatus::INVALID_DEVICE_REQUEST
                 } else {
                     nt_status::NtStatus(result.status)
-                };
-                trace_hosted_irq_dispatch_refusal(b"invalid-completion", connection, status,
-                    [u64::from(result.faulted), result.status as u32 as u64,
-                        result.value_count as u64]);
-                return Err(status);
+                });
             }
             let claimed = result.claimed();
             let deliveries =
@@ -77313,7 +77174,6 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
         pending_start_proof_violation_recorded: false,
         mmio_usage_published: false,
         interrupt_usage_published: false,
-        interrupt_publication_diag_count: [0; 3],
         dma_usage_published: false,
         resource_snapshot_published: false,
         power_state_published: false,
@@ -77628,7 +77488,6 @@ pub(crate) unsafe fn start_hosted_device_canonical(
         pending_start_proof_violation_recorded: false,
         mmio_usage_published: false,
         interrupt_usage_published: false,
-        interrupt_publication_diag_count: [0; 3],
         dma_usage_published: false,
         resource_snapshot_published: false,
         power_state_published: false,

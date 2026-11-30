@@ -2202,21 +2202,12 @@ impl HostedIrqRootSession {
         service: nt_hosted_runtime::HostedIrqArenaToken,
     ) -> Result<crate::spawn_hosts::HostedIrqExchangeMessage, nt_status::NtStatus> {
         use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalSourceKind};
-        let lane = self.lane(lane_index).map_err(|status| {
-            trace_irq_broker_step_failure(b"service-lane", None, parent, Some(service), status,
-                [lane_index as u64, 0, 0]);
-            status
-        })?;
+        let lane = self.lane(lane_index)?;
         let transaction = self
             .lanes
             .get(lane_index)
             .map(|state| state.transaction)
-            .ok_or_else(|| {
-                let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-                trace_irq_broker_step_failure(b"service-transaction", Some(lane), parent,
-                    Some(service), status, [lane_index as u64, 0, 0]);
-                status
-            })?;
+            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
         let Some(cursor) = nt_hosted_runtime::HostedIrqServiceCursor::new(
             lane.identity, transaction, parent, service,
         ) else {
@@ -2229,75 +2220,29 @@ impl HostedIrqRootSession {
                 0,
                 parent.transport_words(),
             );
-            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-            trace_irq_broker_step_failure(b"service-cursor", Some(lane), parent,
-                Some(service), status, [0; 3]);
-            return Err(status);
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         };
-        let route = lane.channel.ingress_route.ok_or_else(|| {
-            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-            trace_irq_broker_step_failure(b"service-route-missing", Some(lane), parent,
-                Some(service), status, [0; 3]);
-            status
-        })?;
+        let route = lane.channel.ingress_route.ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
         let reply = lane.channel.reply_cap;
-        let source = runtime::physical_source(route).map_err(|_| {
-            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-            trace_irq_broker_step_failure(b"service-source-lookup", Some(lane), parent,
-                Some(service), status, [route.badge(), route.endpoint(), reply]);
-            status
-        })?;
-        if route.badge() != lane.badge || route.endpoint() != lane.channel.fault_ep {
-            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-            trace_irq_broker_step_failure(b"service-route-authority", Some(lane), parent,
-                Some(service), status, [route.badge(), route.endpoint(), lane.channel.fault_ep]);
-            return Err(status);
-        }
-        let current_reply = if reply == 0 { None } else { runtime::current_reply(route).ok() };
-        if reply == 0 || current_reply != Some(reply) {
-            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-            trace_irq_broker_step_failure(b"service-current-reply", Some(lane), parent,
-                Some(service), status, [reply, current_reply.unwrap_or(0), 0]);
-            return Err(status);
-        }
-        if source.kind != PhysicalSourceKind::Interrupt(cursor.lane())
-            || source.tcb != lane.channel.tcb || source.pml4 != lane.channel.pml4 {
-            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-            // Detail bits 0/1/2 report kind, TCB and PML4 matches, respectively.
-            trace_irq_broker_step_failure(b"service-source-admission", Some(lane), parent,
-                Some(service), status, [
-                    u64::from(source.kind == PhysicalSourceKind::Interrupt(cursor.lane()))
-                        | (u64::from(source.tcb == lane.channel.tcb) << 1)
-                        | (u64::from(source.pml4 == lane.channel.pml4) << 2),
-                    source.tcb, source.pml4,
-                ]);
-            return Err(status);
+        let source = runtime::physical_source(route)
+            .map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        if route.badge() != lane.badge || route.endpoint() != lane.channel.fault_ep
+            || reply == 0 || runtime::current_reply(route).ok() != Some(reply)
+            || source.kind != PhysicalSourceKind::Interrupt(cursor.lane())
+            || source.tcb != lane.channel.tcb || source.pml4 != lane.channel.pml4
+        {
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
         let arena = lane.arena();
         let command = arena.service[service.depth as usize]
             .root_begin(&arena.control, lane.identity, service)
-            .map_err(|error| {
-                let status = arena_status(error);
-                trace_irq_broker_step_failure(b"service-root-begin", Some(lane), parent,
-                    Some(service), status, [0; 3]);
-                status
-            })?;
+            .map_err(arena_status)?;
         self.lanes
             .get_mut(lane_index)
-            .ok_or_else(|| {
-                let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
-                trace_irq_broker_step_failure(b"service-park-owner", Some(lane), parent,
-                    Some(service), status, [lane_index as u64, 0, 0]);
-                status
-            })?
+            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?
             .parked_services
             .try_reserve(1)
-            .map_err(|_| {
-                let status = nt_status::NtStatus::INSUFFICIENT_RESOURCES;
-                trace_irq_broker_step_failure(b"service-park-reserve", Some(lane), parent,
-                    Some(service), status, [0; 3]);
-                status
-            })?;
+            .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
         self.lanes[lane_index].parked_services.push(service);
         self.continue_service_step(HostedIrqServiceStep {
             lane_index, cursor, route, reply, command,
@@ -2434,16 +2379,8 @@ impl HostedIrqRootSession {
         lane_index: usize,
         dispatch: nt_hosted_runtime::HostedIrqArenaToken,
     ) -> Result<nt_hosted_runtime::HostedIrqArenaResult, nt_status::NtStatus> {
-        let lane = self.lane(lane_index).map_err(|status| {
-            trace_irq_broker_step_failure(b"dispatch-lane", None, dispatch, None, status,
-                [lane_index as u64, 0, 0]);
-            status
-        })?;
-        let mut message = self.exchange(lane_index, dispatch).map_err(|status| {
-            trace_irq_broker_step_failure(b"dispatch-initial-exchange", Some(lane), dispatch,
-                None, status, [0; 3]);
-            status
-        })?;
+        let lane = self.lane(lane_index)?;
+        let mut message = self.exchange(lane_index, dispatch)?;
         loop {
             let token = match message {
                 crate::spawn_hosts::HostedIrqExchangeMessage::Token(token) => token,
@@ -2458,11 +2395,6 @@ impl HostedIrqRootSession {
                         0,
                         [0; 4],
                     );
-                    trace_irq_broker_step_failure(b"dispatch-ready-or-wall", Some(lane),
-                        dispatch, None, nt_status::NtStatus::INVALID_DEVICE_REQUEST,
-                        [if message == crate::spawn_hosts::HostedIrqExchangeMessage::Ready {
-                            1
-                        } else { 2 }, 0, 0]);
                     return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
                 }
             };
@@ -2470,20 +2402,10 @@ impl HostedIrqRootSession {
                 let arena = lane.arena();
                 let result = arena.dispatch[dispatch.depth as usize]
                     .root_completion(lane.identity, dispatch)
-                    .map_err(|error| {
-                        let status = arena_status(error);
-                        trace_irq_broker_step_failure(b"dispatch-completion", Some(lane),
-                            dispatch, None, status, [0; 3]);
-                        status
-                    })?;
+                    .map_err(arena_status)?;
                 arena.dispatch[dispatch.depth as usize]
                     .root_acknowledge(&arena.control, lane.identity, dispatch)
-                    .map_err(|error| {
-                        let status = arena_status(error);
-                        trace_irq_broker_step_failure(b"dispatch-ack", Some(lane),
-                            dispatch, None, status, [0; 3]);
-                        status
-                    })?;
+                    .map_err(arena_status)?;
                 return Ok(result);
             }
             if token.direction != nt_hosted_runtime::HostedIrqLaneDirection::Service {
@@ -2496,16 +2418,9 @@ impl HostedIrqRootSession {
                     0,
                     dispatch.transport_words(),
                 );
-                trace_irq_broker_step_failure(b"dispatch-token-direction", Some(lane),
-                    dispatch, Some(token), nt_status::NtStatus::INVALID_DEVICE_REQUEST,
-                    [token.direction as u32 as u64, 0, 0]);
                 return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
             }
-            message = self.service_and_resume(lane_index, dispatch, token).map_err(|status| {
-                trace_irq_broker_step_failure(b"dispatch-service-resume", Some(lane), dispatch,
-                    Some(token), status, [0; 3]);
-                status
-            })?;
+            message = self.service_and_resume(lane_index, dispatch, token)?;
         }
     }
 
@@ -2588,60 +2503,15 @@ fn trace_irq_contention(
     print_str(b"\n");
 }
 
-/// Attribute only refused IRQ broker steps to their exact lane, Reply and arena tokens.
-/// Slots bound independent lanes so a noisy failure cannot hide another lane's first refusal.
-fn trace_irq_broker_step_failure(
-    stage: &[u8], lane: Option<HostedIrqLaneView>,
-    parent: nt_hosted_runtime::HostedIrqArenaToken,
-    service: Option<nt_hosted_runtime::HostedIrqArenaToken>,
-    status: nt_status::NtStatus, detail: [u64; 3],
-) {
-    static COUNTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
-    let slot = lane.map_or(0, |lane| lane.identity.domain_id as usize % COUNTS.len());
-    let count = COUNTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
-    if count > 16 && !count.is_power_of_two() { return; }
-    print_str(b"[hosted-irq-broker-step] stage="); print_str(stage);
-    print_str(b" n="); print_u64(count);
-    print_str(b" lane/domain/cookie/gen/tcb/reply=");
-    for value in [lane.map_or(0, |lane| lane.projection_instance as u64),
-        lane.map_or(0, |lane| lane.identity.domain_id),
-        lane.map_or(0, |lane| lane.identity.domain_cookie),
-        lane.map_or(0, |lane| lane.identity.lane_generation),
-        lane.map_or(0, |lane| lane.channel.tcb),
-        lane.map_or(0, |lane| lane.channel.reply_cap)] {
-        print_str(b"/"); print_hex_u64(value);
-    }
-    print_str(b" parent=");
-    for value in parent.transport_words() { print_str(b"/"); print_hex_u64(value); }
-    print_str(b" service=");
-    for value in service.map_or([0; 4], |token| token.transport_words()) {
-        print_str(b"/"); print_hex_u64(value);
-    }
-    print_str(b" status=0x"); print_hex(status.raw() as u32);
-    print_str(b" detail=");
-    for value in detail { print_str(b"/"); print_hex_u64(value); }
-    print_str(b"\n");
-}
-
 pub(super) unsafe fn dispatch_interrupt(
     connection: HostedIrqConnection,
 ) -> Result<HostedIrqRootDispatchOutcome, nt_status::NtStatus> {
-    validate_hosted_irq_actual_lock(connection).map_err(|status| {
-        trace_hosted_irq_dispatch_refusal(b"actual-lock-validation", connection, status, [0; 3]);
-        status
-    })?;
-    let lane = lane_view(connection).map_err(|status| {
-        trace_hosted_irq_dispatch_refusal(b"lane-view", connection, status, [0; 3]);
-        status
-    })?;
+    validate_hosted_irq_actual_lock(connection)?;
+    let lane = lane_view(connection)?;
     let mut lanes = Vec::new();
     lanes
         .try_reserve_exact(1)
-        .map_err(|_| {
-            let status = nt_status::NtStatus::INSUFFICIENT_RESOURCES;
-            trace_hosted_irq_dispatch_refusal(b"lane-reserve", connection, status, [0; 3]);
-            status
-        })?;
+        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
     let outer_lock = match hosted_irq_actual_locks_mut()
         .acquire(connection.actual_lock, connection.rundown.identity())
     {
@@ -2654,11 +2524,7 @@ pub(super) unsafe fn dispatch_interrupt(
             trace_irq_contention(b"actual-lock", connection, lane, holder, arena);
             return Ok(HostedIrqRootDispatchOutcome::DeferredBusy)
         }
-        Err(error) => {
-            let status = hosted_irq_actual_lock_status(error);
-            trace_hosted_irq_dispatch_refusal(b"actual-lock-acquire", connection, status, [0; 3]);
-            return Err(status);
-        }
+        Err(error) => return Err(hosted_irq_actual_lock_status(error)),
     };
     let arena = lane.arena();
     let transaction = match arena.control.root_begin_transaction(
@@ -2670,21 +2536,13 @@ pub(super) unsafe fn dispatch_interrupt(
             // The lease is this attempt's lock, not the competing arena owner.
             let holder = Some(outer_lock);
             let snapshot = arena.control.root_contention_snapshot(lane.identity).ok();
-            release_hosted_irq_actual_lock_lease(outer_lock).map_err(|status| {
-                trace_hosted_irq_dispatch_refusal(b"busy-lock-release", connection, status, [0; 3]);
-                status
-            })?;
+            release_hosted_irq_actual_lock_lease(outer_lock)?;
             trace_irq_contention(b"arena-transaction", connection, lane, holder, snapshot);
             return Ok(HostedIrqRootDispatchOutcome::DeferredBusy);
         }
         Err(error) => {
-            release_hosted_irq_actual_lock_lease(outer_lock).map_err(|status| {
-                trace_hosted_irq_dispatch_refusal(b"arena-lock-release", connection, status, [0; 3]);
-                status
-            })?;
-            let status = arena_status(error);
-            trace_hosted_irq_dispatch_refusal(b"arena-begin", connection, status, [0; 3]);
-            return Err(status);
+            release_hosted_irq_actual_lock_lease(outer_lock)?;
+            return Err(arena_status(error));
         }
     };
     let command = nt_hosted_runtime::HostedIrqDispatchCommand {
@@ -2709,13 +2567,8 @@ pub(super) unsafe fn dispatch_interrupt(
         Ok(token) => token,
         Err(error) => {
             let _ = arena.control.root_finish_transaction(lane.identity, transaction);
-            release_hosted_irq_actual_lock_lease(outer_lock).map_err(|status| {
-                trace_hosted_irq_dispatch_refusal(b"publish-lock-release", connection, status, [0; 3]);
-                status
-            })?;
-            let status = arena_status(error);
-            trace_hosted_irq_dispatch_refusal(b"publish", connection, status, [0; 3]);
-            return Err(status);
+            release_hosted_irq_actual_lock_lease(outer_lock)?;
+            return Err(arena_status(error));
         }
     };
     lanes.push(HostedIrqActiveLane {
@@ -2788,28 +2641,12 @@ pub(super) unsafe fn dispatch_interrupt(
         .outer_lock
         .take()
         .map_or(Ok(()), |lease| release_hosted_irq_actual_lock_lease(lease));
-    let result = result.map_err(|status| {
-        trace_hosted_irq_dispatch_refusal(b"drive-dispatch", connection, status, [0; 3]);
-        status
-    })?;
-    service_release.map_err(|status| {
-        trace_hosted_irq_dispatch_refusal(b"service-lock-release", connection, status, [0; 3]);
-        status
-    })?;
-    finish.map_err(|status| {
-        trace_hosted_irq_dispatch_refusal(b"arena-finish", connection, status, [0; 3]);
-        status
-    })?;
-    outer_release.map_err(|status| {
-        trace_hosted_irq_dispatch_refusal(b"outer-lock-release", connection, status, [0; 3]);
-        status
-    })?;
+    let result = result?;
+    service_release?;
+    finish?;
+    outer_release?;
     if leaked_service_lock || leaked_recursive_state || leaked_class_callback || dispatch_faulted {
-        let status = nt_status::NtStatus::UNSUCCESSFUL;
-        trace_hosted_irq_dispatch_refusal(b"completion-state", connection, status,
-            [u64::from(leaked_service_lock), u64::from(leaked_recursive_state),
-                u64::from(leaked_class_callback) | (u64::from(dispatch_faulted) << 1)]);
-        return Err(status);
+        return Err(nt_status::NtStatus::UNSUCCESSFUL);
     }
     Ok(HostedIrqRootDispatchOutcome::Completed(result))
 }
