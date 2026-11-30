@@ -12588,11 +12588,21 @@ unsafe fn first_free_dma_allocation_record(sh: u64) -> Option<u64> {
     None
 }
 
-/// A single bounded receipt at record exhaustion. The allocation guard is held by the caller,
-/// so every sampled row and the high-water count belong to one consistent ownership state.
-unsafe fn trace_dma_record_exhaustion(sh: u64, adapter_id: u64) {
+/// Capture one consistent receipt while holding the allocation guard. Serial output happens
+/// after the guard is dropped so a slow console cannot block another DMA caller.
+struct DmaRecordExhaustionSnapshot {
+    counts: [u64; 12],
+    lifecycle: [u64; 10],
+    samples: [[u64; 8]; 4],
+    sample_count: usize,
+}
+
+unsafe fn capture_dma_record_exhaustion(
+    sh: u64,
+    adapter_id: u64,
+) -> Option<DmaRecordExhaustionSnapshot> {
     if HOSTED_DMA_RECORD_EXHAUSTION_TRACED.fetch_add(1, Ordering::Relaxed) != 0 {
-        return;
+        return None;
     }
     let count = read_volatile((sh + SH_DMA_ALLOC_RECORD_COUNT) as *const u64);
     let capacity = dma_allocation_record_capacity(sh);
@@ -12605,7 +12615,7 @@ unsafe fn trace_dma_record_exhaustion(sh: u64, adapter_id: u64) {
     let mut same_adapter = 0u64;
     let mut same_reserved = 0u64;
     let mut same_logical_zero = 0u64;
-    let mut samples = [0u64; 4];
+    let mut samples = [[0u64; 8]; 4];
     let mut sample_count = 0usize;
     let mut index = 0u64;
     while index < count.min(capacity) {
@@ -12629,48 +12639,69 @@ unsafe fn trace_dma_record_exhaustion(sh: u64, adapter_id: u64) {
             same_logical_zero += u64::from(
                 dma_record_load(record, SH_DMA_ALLOC_RECORD_LOGICAL) == 0,
             );
+            let sample = [
+                index,
+                dma_record_load(record, SH_DMA_ALLOC_RECORD_KIND),
+                length,
+                dma_shared_record(record).pending_extent(),
+                dma_record_load(record, SH_DMA_ALLOC_RECORD_LOGICAL),
+                dma_record_load(record, SH_DMA_ALLOC_RECORD_MAP_REGISTER),
+                dma_record_load(record, SH_DMA_ALLOC_RECORD_SOURCE_VA),
+                dma_record_load(record, SH_DMA_ALLOC_RECORD_FLAGS),
+            ];
             if sample_count < 3 {
-                samples[sample_count] = index;
+                samples[sample_count] = sample;
                 sample_count += 1;
             }
-            samples[3] = index;
+            samples[3] = sample;
         }
         index += 1;
     }
+    let counters = [&HOSTED_DMA_MAP_PUBLISHED_COUNT, &HOSTED_DMA_PUT_SG_ENTER_COUNT,
+        &HOSTED_DMA_PUT_SG_QUERY_FAILED_COUNT, &HOSTED_DMA_PUT_SG_RESERVE_FAILED_COUNT,
+        &HOSTED_DMA_PUT_SG_RETIRED_COUNT, &HOSTED_DMA_PUT_SG_RETIRE_FAILED_COUNT,
+        &HOSTED_DMA_FREE_MAP_RETIRED_COUNT, &HOSTED_DMA_FREE_MAP_NO_EFFECT_COUNT,
+        &HOSTED_DMA_FREE_MAP_UNCERTAIN_COUNT, &HOSTED_DMA_RECORD_CLEARED_COUNT];
+    Some(DmaRecordExhaustionSnapshot {
+        counts: [adapter_id, count, capacity, free, reserved, published, common, map,
+            coherent, same_adapter, same_reserved, same_logical_zero],
+        lifecycle: counters.map(|counter| counter.load(Ordering::Relaxed)),
+        samples,
+        sample_count,
+    })
+}
+
+fn trace_dma_record_exhaustion(snapshot: DmaRecordExhaustionSnapshot) {
     print_str(b"[dma-record-exhaustion] adapter/count/cap/free/reserved/published/common/map/coherent/same/same-reserved/same-logical-zero=");
-    for value in [adapter_id, count, capacity, free, reserved, published, common, map,
-        coherent, same_adapter, same_reserved, same_logical_zero] {
+    for value in snapshot.counts {
         print_u64(value);
         print_str(b"/");
     }
     print_str(b"\n[dma-record-lifecycle] map-published/put-enter/query-failed/reserve-failed/retired/retire-failed/free-retired/free-no-effect/free-uncertain/records-cleared=");
-    for counter in [&HOSTED_DMA_MAP_PUBLISHED_COUNT, &HOSTED_DMA_PUT_SG_ENTER_COUNT,
-        &HOSTED_DMA_PUT_SG_QUERY_FAILED_COUNT, &HOSTED_DMA_PUT_SG_RESERVE_FAILED_COUNT,
-        &HOSTED_DMA_PUT_SG_RETIRED_COUNT, &HOSTED_DMA_PUT_SG_RETIRE_FAILED_COUNT,
-        &HOSTED_DMA_FREE_MAP_RETIRED_COUNT, &HOSTED_DMA_FREE_MAP_NO_EFFECT_COUNT,
-        &HOSTED_DMA_FREE_MAP_UNCERTAIN_COUNT, &HOSTED_DMA_RECORD_CLEARED_COUNT] {
-        print_u64(counter.load(Ordering::Relaxed));
+    for value in snapshot.lifecycle {
+        print_u64(value);
         print_str(b"/");
     }
     print_str(b"\n");
     let mut sample_index = 0usize;
     while sample_index < 4 {
-        if sample_index >= sample_count && sample_index != 3 { sample_index += 1; continue; }
-        if sample_index == 3 && same_adapter == 0 { break; }
-        let sample = samples[sample_index];
-        let Some(record) = dma_allocation_record(sh, sample) else { break };
+        if sample_index >= snapshot.sample_count && sample_index != 3 {
+            sample_index += 1;
+            continue;
+        }
+        if sample_index == 3 && snapshot.counts[9] == 0 { break; }
+        let sample = snapshot.samples[sample_index];
         print_str(b"[dma-record-sample] index/kind/length/extent/logical/token/source/flags=");
-        print_u64(sample);
-        for field in [SH_DMA_ALLOC_RECORD_KIND, SH_DMA_ALLOC_RECORD_LEN] {
+        print_u64(sample[0]);
+        for value in [sample[1], sample[2]] {
             print_str(b"/");
-            print_u64(dma_record_load(record, field));
+            print_u64(value);
         }
         print_str(b"/");
-        print_u64(dma_shared_record(record).pending_extent());
-        for field in [SH_DMA_ALLOC_RECORD_LOGICAL, SH_DMA_ALLOC_RECORD_MAP_REGISTER,
-            SH_DMA_ALLOC_RECORD_SOURCE_VA, SH_DMA_ALLOC_RECORD_FLAGS] {
+        print_u64(sample[3]);
+        for value in &sample[4..] {
             print_str(b"/");
-            print_hex64(dma_record_load(record, field));
+            print_hex64(*value);
         }
         print_str(b"\n");
         sample_index += 1;
@@ -13687,6 +13718,11 @@ extern "win64" fn s_dma_map_transfer(
             }
         }
     }
+    enum MapRecordReservation {
+        Reserved(u64),
+        Rejected,
+        Exhausted(Option<DmaRecordExhaustionSnapshot>),
+    }
     unsafe {
         let Some(metadata) = dma_adapter_metadata(adapter) else {
             trace_hosted_dma_sg(
@@ -13741,27 +13777,24 @@ extern "win64" fn s_dma_map_transfer(
             );
             return 0;
         };
-        let record = {
+        let reservation = 'reserve: {
             let _allocation_guard = HostedDmaAllocationGuard::acquire();
             let capacity = dma_allocation_record_capacity(FSD_SHARED_VADDR);
             let count = read_volatile((FSD_SHARED_VADDR + SH_DMA_ALLOC_RECORD_COUNT) as *const u64);
             if count > capacity {
-                write_unaligned(length, 0);
-                return 0;
+                break 'reserve MapRecordReservation::Rejected;
             }
             let mut index = 0;
             while index < count {
                 let Some(existing) = dma_allocation_record(FSD_SHARED_VADDR, index) else {
-                    write_unaligned(length, 0);
-                    return 0;
+                    break 'reserve MapRecordReservation::Rejected;
                 };
                 if dma_record_load(existing, SH_DMA_ALLOC_RECORD_MAP_REGISTER) == map_register_base
                     && dma_record_load(existing, SH_DMA_ALLOC_RECORD_LEN) == DMA_RECORD_RESERVED
                 {
                     // A matching token remains owned even if its previous root reply was lost.
                     // Root validates its physical identity and PDO generation on every effect.
-                    write_unaligned(length, 0);
-                    return 0;
+                    break 'reserve MapRecordReservation::Rejected;
                 }
                 index += 1;
             }
@@ -13779,19 +13812,30 @@ extern "win64" fn s_dma_map_transfer(
                 if used > count {
                     write_volatile((FSD_SHARED_VADDR + SH_DMA_ALLOC_RECORD_COUNT) as *mut u64, used);
                 }
-                Some(record)
+                MapRecordReservation::Reserved(record)
             } else {
-                trace_dma_record_exhaustion(FSD_SHARED_VADDR, metadata.adapter_id);
-                None
+                MapRecordReservation::Exhausted(capture_dma_record_exhaustion(
+                    FSD_SHARED_VADDR, metadata.adapter_id,
+                ))
             }
         };
-        let Some(record) = record else {
-            write_unaligned(length, 0);
-            trace_hosted_dma_sg(
-                b"map", b"no-record", STATUS_INSUFFICIENT_RESOURCES,
-                adapter, mdl, current_va, requested as u32, 0, map_register_base, 0,
-            );
-            return 0;
+        let record = match reservation {
+            MapRecordReservation::Reserved(record) => record,
+            MapRecordReservation::Rejected => {
+                write_unaligned(length, 0);
+                return 0;
+            }
+            MapRecordReservation::Exhausted(snapshot) => {
+                if let Some(snapshot) = snapshot {
+                    trace_dma_record_exhaustion(snapshot);
+                }
+                write_unaligned(length, 0);
+                trace_hosted_dma_sg(
+                    b"map", b"no-record", STATUS_INSUFFICIENT_RESOURCES,
+                    adapter, mdl, current_va, requested as u32, 0, map_register_base, 0,
+                );
+                return 0;
+            }
         };
         let mut ownership = PendingMapRecord { record, effect_started: false };
         let (probe_reply, probe_status, coherent_logical, coherent_reservation, _) = call_on5_raw(

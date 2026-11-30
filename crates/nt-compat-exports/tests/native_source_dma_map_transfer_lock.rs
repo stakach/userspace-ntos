@@ -3,6 +3,27 @@
 use std::process::Command;
 
 #[test]
+fn map_transfer_record_gate_has_no_guest_or_provider_effects() {
+    let source = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let map = source.split_once("extern \"win64\" fn s_dma_map_transfer(").unwrap().1;
+    let map = map.split_once("\nunsafe fn dma_find_map_record(").unwrap().0;
+    let guarded = map.split_once("let reservation = 'reserve: {").unwrap().1
+        .split_once("let record = match reservation {").unwrap().0;
+    assert!(guarded.contains("HostedDmaAllocationGuard::acquire()"));
+    assert!(guarded.contains("begin_dma_allocation_record(record)"));
+    assert!(guarded.contains("reserve_dma_allocation_pending_extent(record, mapped_len)"));
+    for effect in ["write_unaligned(", "trace_hosted_dma_sg(",
+        "trace_dma_record_exhaustion(", "print_str(", "call_on5_raw(", "return 0"] {
+        assert!(!guarded.contains(effect), "{effect} entered the DMA record gate");
+    }
+    let snapshot = source.split_once("unsafe fn capture_dma_record_exhaustion(").unwrap().1
+        .split_once("\nfn trace_dma_record_exhaustion(").unwrap().0;
+    for effect in ["write_unaligned(", "print_str(", "print_u64(", "call_on5_raw("] {
+        assert!(!snapshot.contains(effect), "{effect} entered the gated diagnostic snapshot");
+    }
+}
+
+#[test]
 fn map_transfer_releases_spin_guard_and_fences_uncertain_replay() {
     let source = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     let decoded_start = source
@@ -137,7 +158,11 @@ unsafe fn trace_hosted_dma_sg(
     _: &[u8], _: &[u8], _: i32, _: u64, _: u64, _: u64,
     _: u32, _: u64, _: u64, _: u64,
 ) {}
-unsafe fn trace_dma_record_exhaustion(_: u64, _: u64) {
+struct DmaRecordExhaustionSnapshot;
+unsafe fn capture_dma_record_exhaustion(_: u64, _: u64) -> Option<DmaRecordExhaustionSnapshot> {
+    panic!("this fixture has a free DMA record; exhaustion is unexpected");
+}
+fn trace_dma_record_exhaustion(_: DmaRecordExhaustionSnapshot) {
     panic!("this fixture has a free DMA record; exhaustion is unexpected");
 }
 unsafe fn call_on5_raw(
