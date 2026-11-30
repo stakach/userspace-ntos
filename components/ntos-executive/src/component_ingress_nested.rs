@@ -1144,6 +1144,117 @@ pub(crate) unsafe fn retain_child_work_parent(
     Ok(claim_refused(handle))
 }
 
+/// Read-only route census for a bounded child-work diagnostic. A set bit reports an observed
+/// fact, not authority to admit work. `parent_*` describes the first exact row only;
+/// `exact_parent_count == 1` is required before interpreting it as a unique parent.
+pub(crate) struct RetainedChildWorkCensus {
+    pub(crate) current_dispatch: Option<LaneDispatchIdentity>,
+    pub(crate) current_reply: Option<u64>,
+    pub(crate) route_parent_count: usize,
+    pub(crate) exact_parent_count: usize,
+    pub(crate) parent_reply: u64,
+    /// 0 means no exact row; otherwise 1..=8 follow `ParentPhase` declaration order.
+    pub(crate) parent_phase: u64,
+    pub(crate) flags: u64,
+}
+
+impl RetainedChildWorkCensus {
+    // These bits are independent observations. In particular, a Stored Reply or Suspended
+    // lane alone never certifies the exact physical parent.
+    pub(crate) const HOSTED_PRIMARY: u64 = 1 << 0;
+    pub(crate) const LANE_SUSPENDED: u64 = 1 << 1;
+    pub(crate) const REPLY_STORED_ADMITTED: u64 = 1 << 2;
+    pub(crate) const SCOPE_PRESENT: u64 = 1 << 3;
+    pub(crate) const SCOPE_ROUTE_DISPATCH_MATCH: u64 = 1 << 4;
+    pub(crate) const SCOPE_UNCONSUMED: u64 = 1 << 5;
+    pub(crate) const ROOT_ADMISSION_ABSENT: u64 = 1 << 6;
+    pub(crate) const PHYSICAL_HELD: u64 = 1 << 7;
+    pub(crate) const CANONICAL_PENDING: u64 = 1 << 8;
+    pub(crate) const CHILD_WORK_RETAINED: u64 = 1 << 9;
+    pub(crate) const RESTORE_PENDING: u64 = 1 << 10;
+    pub(crate) const PARENT_REPLY_MATCH: u64 = 1 << 11;
+}
+
+/// Snapshot the current route and its exact retained parent without changing eligibility or
+/// taking ownership. Call only from the serialized ingress owner, as for the gate below.
+pub(crate) unsafe fn retained_child_work_census(route: PeerRoute) -> RetainedChildWorkCensus {
+    use nt_component_suspension::RetainedReplyKind;
+
+    let current_dispatch = dispatch(route).ok();
+    let current_reply = current_reply(route).ok();
+    let mut flags = 0;
+    if physical_source(route).ok().is_some_and(|source| {
+        source.kind == PhysicalSourceKind::Primary
+            && matches!(source.domain, PhysicalDomain::Hosted(_))
+    }) {
+        flags |= RetainedChildWorkCensus::HOSTED_PRIMARY;
+    }
+    if lanes().phase(route.identity().lane).ok()
+        == Some(nt_component_suspension::LanePhase::Suspended)
+    {
+        flags |= RetainedChildWorkCensus::LANE_SUSPENDED;
+    }
+    if current_reply.is_some_and(|reply| {
+        owner().receiver.as_ref().is_some_and(|receiver| {
+            receiver.retained_reply_owner(reply).is_some_and(|held| {
+                held.kind == RetainedReplyKind::Stored
+                    && held.route == Some(route) && held.admitted
+            })
+        })
+    }) {
+        flags |= RetainedChildWorkCensus::REPLY_STORED_ADMITTED;
+    }
+
+    let mut route_parent_count = 0;
+    let mut exact_parent_count = 0;
+    let mut first_exact_parent = None;
+    for parent in (&*core::ptr::addr_of!(PARENTS)).iter().flatten() {
+        if parent.route != route { continue; }
+        route_parent_count += 1;
+        if Some(parent.dispatch) != current_dispatch { continue; }
+        exact_parent_count += 1;
+        if first_exact_parent.is_none() { first_exact_parent = Some(parent); }
+    }
+
+    let mut parent_reply = 0;
+    let mut parent_phase = 0;
+    if let Some(parent) = first_exact_parent {
+        parent_reply = parent.reply;
+        parent_phase = parent.phase as u64 + 1;
+        if let Some(scope) = parent.scope.as_ref() {
+            flags |= RetainedChildWorkCensus::SCOPE_PRESENT;
+            if scope.route() == route && Some(scope.dispatch()) == current_dispatch {
+                flags |= RetainedChildWorkCensus::SCOPE_ROUTE_DISPATCH_MATCH;
+            }
+            if !scope.is_consumed() {
+                flags |= RetainedChildWorkCensus::SCOPE_UNCONSUMED;
+            }
+        }
+        if parent.root_admission.is_none() {
+            flags |= RetainedChildWorkCensus::ROOT_ADMISSION_ABSENT;
+        }
+        if parent.physical.held() {
+            flags |= RetainedChildWorkCensus::PHYSICAL_HELD;
+        }
+        if parent.physical.canonical_pending() {
+            flags |= RetainedChildWorkCensus::CANONICAL_PENDING;
+        }
+        if parent.child_work_retained {
+            flags |= RetainedChildWorkCensus::CHILD_WORK_RETAINED;
+        }
+        if parent.phase == ParentPhase::RestorePending {
+            flags |= RetainedChildWorkCensus::RESTORE_PENDING;
+        }
+        if Some(parent.reply) == current_reply {
+            flags |= RetainedChildWorkCensus::PARENT_REPLY_MATCH;
+        }
+    }
+    RetainedChildWorkCensus {
+        current_dispatch, current_reply, route_parent_count, exact_parent_count,
+        parent_reply, parent_phase, flags,
+    }
+}
+
 /// Scheduling hint from the durable physical parent, including while its backend pump is
 /// temporarily taken for a child step. Final worker admission still validates its own route,
 /// Reply, TCB and independent bank; this never authorizes reuse of the parent's Reply.

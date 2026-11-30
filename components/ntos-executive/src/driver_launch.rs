@@ -67508,6 +67508,34 @@ fn trace_ordinary_irp_lane(instance: usize, major: u64, irp: u64, stage: u64,
     print_u64(worker); print_str(b"\n");
 }
 
+/// Bounded evidence when worker preparation returns ready but the exact primary owner changed
+/// before admission. The census is diagnostic only; it never relaxes the final gate.
+fn trace_ordinary_primary_transition(
+    instance: usize, route: nt_component_suspension::peer_registry::PeerRoute,
+    was_service_wait: bool, was_child_work: bool,
+) {
+    static TRANSITIONS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let Some(counter) = TRANSITIONS.get(instance) else { return };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let census = unsafe {
+        crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_census(route)
+    };
+    print_str(b"[ordinary-primary-transition] n/instance/route/pre-wait/pre-child/dispatch/reply/route-parents/exact-parents/parent-phase/parent-reply/flags=");
+    print_u64(n); print_str(b"/"); print_u64(instance as u64); print_str(b"/");
+    print_u64(route.badge()); print_str(b"/");
+    print_u64(u64::from(was_service_wait)); print_str(b"/");
+    print_u64(u64::from(was_child_work)); print_str(b"/");
+    print_u64(census.current_dispatch.map_or(0, |dispatch| dispatch.epoch()));
+    print_str(b"/0x"); print_hex_u64(census.current_reply.unwrap_or(0));
+    print_str(b"/"); print_u64(census.route_parent_count as u64);
+    print_str(b"/"); print_u64(census.exact_parent_count as u64);
+    print_str(b"/"); print_u64(census.parent_phase);
+    print_str(b"/0x"); print_hex_u64(census.parent_reply);
+    print_str(b"/0x"); print_hex_u64(census.flags);
+    print_str(b"\n");
+}
+
 unsafe fn hosted_driver_waiters_mut() -> &'static mut Vec<HostedDriverRawWaiter> {
     let slot = &mut *core::ptr::addr_of_mut!(HOSTED_DRIVER_WAITERS);
     if slot.is_none() {
@@ -79088,6 +79116,13 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 nt_hosted_runtime::OrdinaryPrimaryDisposition::Busy
             };
             let lane = nt_hosted_runtime::select_ordinary_irp_lane(primary, worker_admits);
+            if worker_admits && (waiting || retained_child_work)
+                && !(waiting_now || retained_child_work_now)
+            {
+                trace_ordinary_primary_transition(
+                    dispatch_index, route, waiting, retained_child_work,
+                );
+            }
             if waiting || retained_child_work {
                 trace_ordinary_irp_lane(dispatch_index, major, canonical_irp_id, 1,
                     primary_admits, waiting_now || retained_child_work_now,
