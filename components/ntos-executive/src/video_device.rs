@@ -874,18 +874,19 @@ unsafe fn publish_video_device_map(metadata: VideoRegistrationMetadata) -> bool 
 }
 
 /// Resolve the current attachment top through the File's exact consumer projection.
-pub(crate) unsafe fn video_related_device_object(
+pub(crate) unsafe fn try_video_related_device_object(
     domain: nt_io_manager::HostedDomainIdentity,
     file_object: u64,
-) -> Result<u64, NtStatus> {
+) -> Result<u64, crate::driver_launch::win32k_device_consumer::ProjectionError> {
+    use crate::driver_launch::win32k_device_consumer::ProjectionError;
     if !projected_video_route_ready() {
-        return Err(NtStatus::DEVICE_NOT_READY);
+        return Err(ProjectionError::Status(NtStatus::DEVICE_NOT_READY.raw()));
     }
     let state = video_state_snapshot();
     if file_object == 0 || file_object != state.route.file_projection {
-        return Err(NtStatus::INVALID_HANDLE);
+        return Err(ProjectionError::Status(NtStatus::INVALID_HANDLE.raw()));
     }
-    video_projection_owners::related_device_address(domain, state.route.owner_id, file_object)
+    video_projection_owners::try_related_device_address(domain, state.route.owner_id, file_object)
 }
 
 pub(crate) unsafe fn video_file_projection_contains(object: u64) -> bool {

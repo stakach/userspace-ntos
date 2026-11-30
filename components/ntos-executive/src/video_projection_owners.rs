@@ -192,23 +192,24 @@ pub(super) unsafe fn pointer_reference_count(id: u64) -> Option<usize> {
         .map(ConsumerFileProjection::pointer_reference_count)
 }
 
-pub(super) unsafe fn related_device_address(
+pub(super) unsafe fn try_related_device_address(
     domain: HostedDomainIdentity, id: u64, address: u64,
-) -> Result<u64, NtStatus> {
-    let index = index_for(id).ok_or(NtStatus::INVALID_HANDLE)?;
-    let row = rows()[index].as_ref().ok_or(NtStatus::INVALID_HANDLE)?;
+) -> Result<u64, crate::driver_launch::win32k_device_consumer::ProjectionError> {
+    use crate::driver_launch::win32k_device_consumer::ProjectionError;
+    let invalid = || ProjectionError::Status(NtStatus::INVALID_HANDLE.raw());
+    let index = index_for(id).ok_or_else(invalid)?;
+    let row = rows()[index].as_ref().ok_or_else(invalid)?;
     if row.retiring || row.address != address {
-        return Err(NtStatus::INVALID_HANDLE);
+        return Err(invalid());
     }
-    let projection = row.projection.as_ref().ok_or(NtStatus::INVALID_HANDLE)?;
+    let projection = row.projection.as_ref().ok_or_else(invalid)?;
     if projection.identity().domain() != domain {
-        return Err(NtStatus::INVALID_HANDLE);
+        return Err(invalid());
     }
     if projection.pointer_reference_count() == 0 {
-        return Err(NtStatus::INVALID_HANDLE);
+        return Err(invalid());
     }
-    crate::driver_launch::win32k_device_consumer::related_file_device_address(projection)
-        .map_err(NtStatus)
+    crate::driver_launch::win32k_device_consumer::try_related_file_device_address(projection)
 }
 
 pub(super) unsafe fn reference_by_pointer(

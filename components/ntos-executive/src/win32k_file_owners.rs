@@ -523,20 +523,24 @@ pub(crate) unsafe fn dereference_pointer(domain: HostedDomainIdentity, address: 
     Ok(count.saturating_add(1))
 }
 
-pub(crate) unsafe fn related_device_address(domain: HostedDomainIdentity, address: u64) -> Result<u64, i32> {
-    let id = id_for_address(address).ok_or(STATUS_INVALID_HANDLE)?;
-    let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
+pub(crate) unsafe fn try_related_device_address(
+    domain: HostedDomainIdentity,
+    address: u64,
+) -> Result<u64, win32k_device_consumer::ProjectionError> {
+    use win32k_device_consumer::ProjectionError;
+    let id = id_for_address(address).ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
+    let row = row(id).ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
     if row.phase == Phase::Building {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(ProjectionError::Status(STATUS_INVALID_HANDLE));
     }
-    let projection = row.projection.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
+    let projection = row.projection.as_ref().ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
     if projection.identity().domain() != domain {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(ProjectionError::Status(STATUS_INVALID_HANDLE));
     }
     if projection.pointer_reference_count() == 0 {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(ProjectionError::Status(STATUS_INVALID_HANDLE));
     }
-    win32k_device_consumer::related_file_device_address(projection)
+    win32k_device_consumer::try_related_file_device_address(projection)
 }
 
 /// Capture a kernel FileObject independently of its possibly closed original handle.

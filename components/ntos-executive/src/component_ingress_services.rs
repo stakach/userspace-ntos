@@ -74,6 +74,7 @@ enum ServiceCompletion {
     SubjectAssign(i32),
     FileObjectDeviceName { status: i32, required: u64, file_id: u64 },
     FileObjectReferenceHandle { status: i32, pointer: u64, granted: u64, attributes: u64 },
+    FileObjectRelatedDevice { status: i32, device: u64 },
     HostedForward {
         disposition: nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply,
         token: u64,
@@ -108,6 +109,8 @@ impl ServiceCompletion {
                 (4, [status as u32 as u64, required, file_id, 0]),
             Self::FileObjectReferenceHandle { status, pointer, granted, attributes } =>
                 (4, [status as u32 as u64, pointer, granted, attributes]),
+            Self::FileObjectRelatedDevice { status, device } =>
+                (4, [status as u32 as u64, device, 0, 0]),
             Self::HostedForward { disposition, token } => {
                 let (status, kind) = disposition.words().expect("exact hosted forward disposition");
                 (3, [status as u32 as u64, kind, token, 0])
@@ -227,6 +230,7 @@ fn trace_nested_pnp_service_wait(stage: &[u8], wait: &Wait) {
         Some(ServiceCompletion::SubjectAssign(_)) => 11,
         Some(ServiceCompletion::FileObjectDeviceName { .. }) => 12,
         Some(ServiceCompletion::FileObjectReferenceHandle { .. }) => 13,
+        Some(ServiceCompletion::FileObjectRelatedDevice { .. }) => 14,
         Some(ServiceCompletion::HostedForward { .. }) => 2,
         Some(ServiceCompletion::QueryPath { .. }) => 3,
         Some(ServiceCompletion::FileCreate(_)) => 4,
@@ -464,6 +468,18 @@ pub(crate) unsafe fn wake_file_object_reference_handle_service(
 ) -> Result<(), Error> {
     wake_with_completion(route, dispatch, reply, token,
         ServiceCompletion::FileObjectReferenceHandle { status, pointer, granted, attributes })
+}
+
+pub(crate) unsafe fn wake_file_object_related_device_service(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    status: i32,
+    device: u64,
+) -> Result<(), Error> {
+    wake_with_completion(route, dispatch, reply, token,
+        ServiceCompletion::FileObjectRelatedDevice { status, device })
 }
 
 pub(crate) unsafe fn wake_registry_service(

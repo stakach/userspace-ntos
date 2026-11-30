@@ -300,21 +300,6 @@ pub(crate) unsafe fn try_ensure_projection(
     Ok(address)
 }
 
-/// Compatibility entry for remaining File-object callers.
-/// Migrate those callers to retained Busy ownership before removing this blocking wrapper.
-pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Result<u64, i32> {
-    loop {
-        match try_ensure_projection(device) {
-            Ok(address) => return Ok(address),
-            Err(ProjectionError::BusyNoEffect) => crate::yield_now(),
-            Err(ProjectionError::Status(status)) => return Err(status),
-            Err(ProjectionError::Indeterminate) => {
-                crate::provider_bugcheck::report(0xc4, [device.raw(), 0, 0, 122]);
-            }
-        }
-    }
-}
-
 /// Return the exact enduring Device pointer receipt for a File builder after the one-attempt
 /// projection step. The File owner adopts its own reference separately.
 pub(crate) unsafe fn file_device_registration(
@@ -469,27 +454,27 @@ pub(crate) unsafe fn retire_file_owner(
     projection.retire(io_manager_mut()).map_err(|status| status.raw())
 }
 
-pub(crate) unsafe fn related_file_device_address(
+pub(crate) unsafe fn try_related_file_device_address(
     projection: &nt_io_manager::consumer_file_projection::ConsumerFileProjection,
-) -> Result<u64, i32> {
-    let consumer = live_consumer()?;
+) -> Result<u64, ProjectionError> {
+    let consumer = live_consumer().map_err(ProjectionError::Status)?;
     if projection.identity().domain() != consumer.domain {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(ProjectionError::Status(STATUS_ACCESS_DENIED));
     }
     let top = io_manager_mut()
         .related_device_for_file(projection.identity().file_id())
-        .map_err(|status| status.raw())?;
-    let _ = ensure_projection(top)?;
-    let consumer = live_consumer()?;
+        .map_err(|status| ProjectionError::Status(status.raw()))?;
+    let _ = try_ensure_projection(top)?;
+    let consumer = live_consumer().map_err(ProjectionError::Status)?;
     let registration = consumer
         .projections
         .iter()
         .find(|row| row.device == top && row.bound)
         .and_then(|row| row.registration)
-        .ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+        .ok_or(ProjectionError::Status(STATUS_INVALID_DEVICE_REQUEST))?;
     projection
         .related_top_device_address(io_manager_mut(), registration)
-        .map_err(|status| status.raw())
+        .map_err(|status| ProjectionError::Status(status.raw()))
 }
 
 /// Exact receipt retirement remains available after consumer admission has closed. Unbind does

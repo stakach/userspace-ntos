@@ -64,6 +64,197 @@ struct FileReferenceWork {
 
 static mut FILE_REFERENCE_WORK: Vec<FileReferenceWork> = Vec::new();
 
+#[derive(Clone, Copy)]
+enum RelatedDeviceKind { Ordinary, Video }
+
+enum RelatedDevicePhase { Resolve, ReadyReply, ReplyEntered, ReleaseAfterAck, CancelCleanup }
+
+/// A preheld exact FileObject pointer reference pins the ordinary or video projection while
+/// this physical Call waits for a newly attached top Device's consumer-local pool body.
+struct RelatedDeviceWork {
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    source: PhysicalSource,
+    domain: nt_io_manager::HostedDomainIdentity,
+    object: u64,
+    kind: RelatedDeviceKind,
+    status: i32,
+    device: u64,
+    phase: RelatedDevicePhase,
+    uncertain: bool,
+}
+
+static mut RELATED_DEVICE_WORK: Vec<RelatedDeviceWork> = Vec::new();
+
+unsafe fn submit_related_device(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64,
+    source: PhysicalSource, object: u64,
+) -> Option<(i32, u64, u64, u64)> {
+    let PhysicalDomain::Provider { catalog, domain: provider } = source.domain else {
+        return Some((STATUS_INVALID_HANDLE, 0, 0, 0));
+    };
+    let domain = match crate::driver_launch::win32k_device_consumer::retained_consumer_domain(
+        catalog, provider, source.pml4,
+    ) {
+        Ok(domain) => domain,
+        Err(status) => return Some((status, 0, 0, 0)),
+    };
+    let _durable = crate::allocator::enter_durable();
+    let token = match runtime::next_service_wait_token() {
+        Ok(token) if token != 0 => token,
+        _ => return Some((STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0)),
+    };
+    let rows = &mut *core::ptr::addr_of_mut!(RELATED_DEVICE_WORK);
+    if rows.try_reserve(1).is_err() {
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0));
+    }
+    let kind = if crate::video_device::video_file_projection_contains(object) {
+        RelatedDeviceKind::Video
+    } else {
+        RelatedDeviceKind::Ordinary
+    };
+    let reference = match kind {
+        RelatedDeviceKind::Video =>
+            crate::video_device::reference_video_file_pointer(domain, object),
+        RelatedDeviceKind::Ordinary =>
+            crate::driver_launch::win32k_file_owners::reference_pointer(domain, object),
+    };
+    if let Err(status) = reference {
+        return Some((status, 0, 0, 0));
+    }
+    rows.push(RelatedDeviceWork {
+        route, dispatch, reply, token, source, domain, object, kind,
+        status: 0, device: 0, phase: RelatedDevicePhase::Resolve, uncertain: false,
+    });
+    if runtime::park_retained_service(route, token).is_err() {
+        let mut work = rows.pop().expect("unparked related Device owner");
+        if work.release_pointer().is_err() {
+            work.uncertain = true;
+            rows.push(work);
+        }
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0));
+    }
+    DEVICE_NAME_NEXT_RETRY.store(crate::monotonic_time_100ns(), Ordering::Release);
+    None
+}
+
+impl RelatedDeviceWork {
+    unsafe fn source_current(&self) -> bool {
+        let provider_current = match self.source.domain {
+            PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(self.route).ok() == Some(self.source)
+            && runtime::dispatch(self.route).ok() == Some(self.dispatch)
+            && runtime::parked_service_wait_identity(self.route, self.dispatch)
+                .ok().flatten() == Some((self.reply, self.token))
+    }
+
+    unsafe fn release_pointer(&mut self) -> Result<(), i32> {
+        if self.object == 0 { return Ok(()); }
+        match self.kind {
+            RelatedDeviceKind::Video => {
+                crate::video_device::release_video_file_projection(self.domain, self.object)?;
+            }
+            RelatedDeviceKind::Ordinary => {
+                crate::driver_launch::win32k_file_owners::dereference_pointer(self.domain, self.object)?;
+            }
+        }
+        self.object = 0;
+        Ok(())
+    }
+
+    unsafe fn advance(&mut self) -> DeviceNameStep {
+        use crate::driver_launch::win32k_device_consumer::ProjectionError;
+        if self.uncertain { return DeviceNameStep::Wait; }
+        if !matches!(self.phase, RelatedDevicePhase::CancelCleanup)
+            && runtime::retained_service_cancelled(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+            if runtime::acknowledge_retained_service_cancellation(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return DeviceNameStep::Wait; }
+            self.phase = RelatedDevicePhase::CancelCleanup;
+        }
+        if matches!(self.phase, RelatedDevicePhase::CancelCleanup) {
+            if self.release_pointer().is_err() { return DeviceNameStep::Wait; }
+            return DeviceNameStep::Finished;
+        }
+        if matches!(self.phase, RelatedDevicePhase::ReleaseAfterAck) {
+            if self.release_pointer().is_err() { return DeviceNameStep::Wait; }
+            return DeviceNameStep::Finished;
+        }
+        if matches!(self.phase, RelatedDevicePhase::ReplyEntered) {
+            let acknowledged = match runtime::reconcile_retained_service_reply(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+                Ok(acknowledged) => acknowledged,
+                Err(_) => { self.uncertain = true; return DeviceNameStep::Wait; }
+            };
+            if !acknowledged { return DeviceNameStep::Wait; }
+            if runtime::retire_stopped_acknowledged_retained_service(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return DeviceNameStep::Wait; }
+            self.phase = RelatedDevicePhase::ReleaseAfterAck;
+            if self.release_pointer().is_err() { return DeviceNameStep::Wait; }
+            return DeviceNameStep::Finished;
+        }
+        if !self.source_current() { self.uncertain = true; return DeviceNameStep::Wait; }
+        match self.phase {
+            RelatedDevicePhase::Resolve => {
+                let result = match self.kind {
+                    RelatedDeviceKind::Video => crate::video_device::try_video_related_device_object(
+                        self.domain, self.object,
+                    ),
+                    RelatedDeviceKind::Ordinary =>
+                        crate::driver_launch::win32k_file_owners::try_related_device_address(
+                            self.domain, self.object,
+                        ),
+                };
+                match result {
+                    Ok(device) => {
+                        self.status = 0;
+                        self.device = device;
+                        self.phase = RelatedDevicePhase::ReadyReply;
+                        DeviceNameStep::Progress
+                    }
+                    Err(ProjectionError::BusyNoEffect) => DeviceNameStep::Wait,
+                    Err(ProjectionError::Indeterminate) => {
+                        self.uncertain = true;
+                        DeviceNameStep::Wait
+                    }
+                    Err(ProjectionError::Status(status)) => {
+                        self.status = status;
+                        self.device = 0;
+                        self.phase = RelatedDevicePhase::ReadyReply;
+                        DeviceNameStep::Progress
+                    }
+                }
+            }
+            RelatedDevicePhase::ReadyReply => {
+                self.phase = RelatedDevicePhase::ReplyEntered;
+                if runtime::wake_file_object_related_device_service(
+                    self.route, self.dispatch, self.reply, self.token,
+                    self.status, self.device,
+                ).is_err() && matches!(runtime::retained_service_reply_not_entered(
+                    self.route, self.dispatch, self.reply, self.token,
+                ), Ok(true)) {
+                    self.phase = RelatedDevicePhase::ReadyReply;
+                    return DeviceNameStep::Wait;
+                }
+                DeviceNameStep::Progress
+            }
+            RelatedDevicePhase::ReplyEntered | RelatedDevicePhase::ReleaseAfterAck
+                | RelatedDevicePhase::CancelCleanup => unreachable!(),
+        }
+    }
+}
+
 /// Complete typed handle admission before parking; the original Reply remains the only
 /// delivery authority. Pool work starts later in `FileReferenceWork::advance`.
 unsafe fn submit_file_reference(
@@ -426,7 +617,8 @@ pub(crate) fn device_name_next_deadline() -> Option<u64> {
     (crate::service_sec_image::section_create_handler_available()
         && (DEVICE_NAME_ACTIVE.load(Ordering::Acquire)
         || unsafe { (&*core::ptr::addr_of!(DEVICE_NAME_WORK)).iter().any(|work| !work.uncertain)
-            || (&*core::ptr::addr_of!(FILE_REFERENCE_WORK)).iter().any(|work| !work.uncertain) })
+            || (&*core::ptr::addr_of!(FILE_REFERENCE_WORK)).iter().any(|work| !work.uncertain)
+            || (&*core::ptr::addr_of!(RELATED_DEVICE_WORK)).iter().any(|work| !work.uncertain) })
     )
         .then(|| DEVICE_NAME_NEXT_RETRY.load(Ordering::Acquire))
 }
@@ -434,7 +626,8 @@ pub(crate) fn device_name_next_deadline() -> Option<u64> {
 pub(crate) fn device_name_has_outstanding() -> bool {
     DEVICE_NAME_ACTIVE.load(Ordering::Acquire)
         || unsafe { !(&*core::ptr::addr_of!(DEVICE_NAME_WORK)).is_empty()
-            || !(&*core::ptr::addr_of!(FILE_REFERENCE_WORK)).is_empty() }
+            || !(&*core::ptr::addr_of!(FILE_REFERENCE_WORK)).is_empty()
+            || !(&*core::ptr::addr_of!(RELATED_DEVICE_WORK)).is_empty() }
 }
 
 pub(crate) fn device_name_wake_due(now: u64) -> u64 {
@@ -482,6 +675,21 @@ pub(crate) unsafe fn redrive_device_name() -> bool {
         }
         if !finished { (&mut *core::ptr::addr_of_mut!(FILE_REFERENCE_WORK)).push(work); }
     }
+    let related_work = {
+        let rows = &mut *core::ptr::addr_of_mut!(RELATED_DEVICE_WORK);
+        rows.iter().position(|work| !work.uncertain).map(|index| rows.remove(index))
+    };
+    if let Some(mut work) = related_work {
+        let mut finished = false;
+        for _ in 0..5 {
+            match work.advance() {
+                DeviceNameStep::Progress => progressed = true,
+                DeviceNameStep::Wait => break,
+                DeviceNameStep::Finished => { progressed = true; finished = true; break; }
+            }
+        }
+        if !finished { (&mut *core::ptr::addr_of_mut!(RELATED_DEVICE_WORK)).push(work); }
+    }
     DEVICE_NAME_NEXT_RETRY.store(crate::monotonic_time_100ns().saturating_add(RETRY_100NS), Ordering::Release);
     DEVICE_NAME_ACTIVE.store(false, Ordering::Release);
     progressed
@@ -499,7 +707,7 @@ unsafe fn service_win32k_retained_file_object_request(
 ) -> (i32, u64, u64, u64) {
     use crate::win32k_subsystem::{
         W32_FILE_OBJECT_DEREFERENCE_POINTER, W32_FILE_OBJECT_LABEL,
-        W32_FILE_OBJECT_REFERENCE_POINTER, W32_FILE_OBJECT_RELATED_DEVICE,
+        W32_FILE_OBJECT_REFERENCE_POINTER,
         W32_FILE_OBJECT_RELEASE_WAIT, W32_FILE_OBJECT_WAIT_IDENTITY,
     };
     let (route, dispatch) = match crate::provider_service_ingress::authenticate(
@@ -560,18 +768,6 @@ unsafe fn service_win32k_retained_file_object_request(
                 Err(status) => (status, 0, 0, 0),
             }
         }
-        W32_FILE_OBJECT_RELATED_DEVICE if access == 0 && mode == 0 => {
-            if crate::video_device::video_file_projection_contains(object) {
-                return match crate::video_device::video_related_device_object(domain, object) {
-                    Ok(device) => (0, device, 0, 0),
-                    Err(status) => (status.raw(), 0, 0, 0),
-                };
-            }
-            match crate::driver_launch::win32k_file_owners::related_device_address(domain, object) {
-                Ok(device) => (0, device, 0, 0),
-                Err(status) => (status, 0, 0, 0),
-            }
-        }
         W32_FILE_OBJECT_WAIT_IDENTITY if access == 0 && mode == 0 => {
             match crate::driver_launch::win32k_file_owners::acquire_wait_identity_for_event(
                 domain, object,
@@ -616,13 +812,33 @@ pub(crate) unsafe fn service_win32k_file_object_request(
         op,
         W32_FILE_OBJECT_REFERENCE_POINTER
             | W32_FILE_OBJECT_DEREFERENCE_POINTER
-            | W32_FILE_OBJECT_RELATED_DEVICE
             | W32_FILE_OBJECT_WAIT_IDENTITY
             | W32_FILE_OBJECT_RELEASE_WAIT
     ) {
         return Some(service_win32k_retained_file_object_request(
             channel, reply_cap, badge, mi, op, object, access, mode,
         ));
+    }
+    if op == W32_FILE_OBJECT_RELATED_DEVICE {
+        let (route, dispatch) = match crate::provider_service_ingress::authenticate(
+            channel, reply_cap, badge, mi, (W32_FILE_OBJECT_LABEL << 12) | 4,
+        ) {
+            Ok(owner) => owner,
+            Err(status) => return Some((status as i32, 0, 0, 0)),
+        };
+        if access != 0 || mode != 0 {
+            return Some((STATUS_INVALID_PARAMETER, 0, 0, 0));
+        }
+        let source = match crate::provider_service_ingress::physical_win32k_provider(
+            channel, route, dispatch,
+        ) {
+            Ok(source) => source,
+            Err(status) => return Some((status as i32, 0, 0, 0)),
+        };
+        if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
+            return Some((0xC000_00A3u32 as i32, 0, 0, 0));
+        }
+        return submit_related_device(route, dispatch, reply_cap, source, object);
     }
     let expected_words = if op == W32_FILE_OBJECT_DEVICE_NAME { 5 } else { 4 };
     let (route, dispatch, caller) = match authenticate_win32k_service_request(

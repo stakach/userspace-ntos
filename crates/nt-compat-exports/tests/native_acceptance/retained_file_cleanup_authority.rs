@@ -137,7 +137,6 @@ fn retained_file_pointer_wait_and_video_paths_receive_physical_consumer_domain()
     for operation in [
         "W32_FILE_OBJECT_REFERENCE_POINTER",
         "W32_FILE_OBJECT_DEREFERENCE_POINTER",
-        "W32_FILE_OBJECT_RELATED_DEVICE",
         "W32_FILE_OBJECT_WAIT_IDENTITY",
         "W32_FILE_OBJECT_RELEASE_WAIT",
     ] {
@@ -164,12 +163,10 @@ fn retained_file_pointer_wait_and_video_paths_receive_physical_consumer_domain()
                     name.as_str(),
                     "reference_pointer"
                         | "dereference_pointer"
-                        | "related_device_address"
                         | "acquire_wait_identity_for_event"
                         | "release_wait_identity"
                         | "reference_video_file_pointer"
                         | "release_video_file_projection"
-                        | "video_related_device_object"
                 ) {
                     assert!(call.args.len() >= 2,
                         "{name} must receive authenticated consumer domain, not only a raw pointer/token");
@@ -188,11 +185,17 @@ fn retained_file_pointer_wait_and_video_paths_receive_physical_consumer_domain()
     operations.visit_item_fn(&retained);
     assert_eq!(
         operations.0.len(),
-        8,
-        "all retained File, wait and video operations remain checked"
+        6,
+        "all synchronous retained File and wait operations remain checked"
     );
     for operation in &operations.0 {
         before(&names, "retained_consumer_domain", operation);
+    }
+    let related = function(&file, "submit_related_device");
+    let related_calls = calls(&related);
+    for operation in ["reference_pointer", "reference_video_file_pointer"] {
+        before(&related_calls, "retained_consumer_domain", operation);
+        before(&related_calls, operation, "park_retained_service");
     }
 }
 
@@ -445,8 +448,8 @@ fn ordinary_and_video_pointer_owners_check_domain_before_reference_effects() {
         ),
         (
             "win32k_file_owners.rs",
-            "related_device_address",
-            "related_file_device_address",
+            "try_related_device_address",
+            "try_related_file_device_address",
         ),
         (
             "video_projection_owners.rs",
@@ -460,8 +463,8 @@ fn ordinary_and_video_pointer_owners_check_domain_before_reference_effects() {
         ),
         (
             "video_projection_owners.rs",
-            "related_device_address",
-            "related_file_device_address",
+            "try_related_device_address",
+            "try_related_file_device_address",
         ),
     ] {
         let owner = function(&source(file), name);
