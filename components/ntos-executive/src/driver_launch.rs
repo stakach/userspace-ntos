@@ -56639,6 +56639,7 @@ struct HostedPnpTransaction {
     pending_start_proof_violation_recorded: bool,
     mmio_usage_published: bool,
     interrupt_usage_published: bool,
+    interrupt_publication_diag_count: [u64; 3],
     dma_usage_published: bool,
     resource_snapshot_published: bool,
     power_state_published: bool,
@@ -58182,6 +58183,61 @@ unsafe fn trace_pnp_publication_repair(
     if phase == b"enter" && next == b"mmio" {
         trace_pnp_mmio_admission(irp_id, binding);
     }
+}
+
+#[derive(Clone, Copy)]
+enum InterruptPublicationRefusal {
+    PoolLockBusy,
+    ProjectionValidation,
+    InstalledLiveMismatch,
+}
+
+/// Attribute a retained START publication refusal to its exact IRP and device binding.
+/// Each cause has its own bounded sampler so a noisy pool holder cannot hide a later mismatch.
+unsafe fn trace_pnp_interrupt_publication_refusal(
+    cause: InterruptPublicationRefusal,
+    irp_id: IrpId,
+    binding: HostedDeviceBinding,
+    status: nt_status::NtStatus,
+    installed: Option<hosted_device_publication_decision::InstalledInterrupt>,
+    live: Option<hosted_device_publication_decision::LiveInterruptProjection>,
+) {
+    let (name, cause_index) = match cause {
+        InterruptPublicationRefusal::PoolLockBusy => (b"pool-lock-busy".as_slice(), 0),
+        InterruptPublicationRefusal::ProjectionValidation =>
+            (b"projection-validation".as_slice(), 1),
+        InterruptPublicationRefusal::InstalledLiveMismatch =>
+            (b"installed-live-mismatch".as_slice(), 2),
+    };
+    let Some(transaction) = (unsafe { hosted_pnp_transactions_mut() })
+        .iter_mut().find(|row| row.irp_id == irp_id && row.binding == binding)
+    else { return; };
+    let ordinal = transaction.interrupt_publication_diag_count[cause_index].saturating_add(1);
+    transaction.interrupt_publication_diag_count[cause_index] = ordinal;
+    if ordinal > 8 && !ordinal.is_power_of_two() { return; }
+    print_str(b"[hosted-pnp-interrupt-publication] cause="); print_str(name);
+    print_str(b" ordinal="); print_u64(ordinal);
+    print_str(b" irp/driver/device/pdo/projection-instance=");
+    for value in [irp_id.raw(), binding.driver_id, binding.device_id,
+        binding.pdo_device_id, binding.projection_instance as u64] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b" status=0x"); print_hex(status.raw() as u32);
+    print_str(b" installed(present/object/id/grant)=");
+    for value in [u64::from(installed.is_some()), installed.map_or(0, |row| row.object),
+        installed.map_or(0, |row| row.interrupt_id),
+        installed.map_or(0, |row| row.grant_generation)] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b" live(present/object/pool-gen/connection/id/grant)=");
+    for value in [u64::from(live.is_some()), live.map_or(0, |row| row.object),
+        live.map_or(0, |row| row.pool_generation),
+        u64::from(live.is_some_and(|row| row.connection.is_some())),
+        live.and_then(|row| row.connection).map_or(0, |row| row.0),
+        live.and_then(|row| row.connection).map_or(0, |row| row.1)] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
 }
 
 fn note_relation_gate(reason: u64, active_mask: u64, queued: usize, selected_pdo: u64) {
@@ -60155,10 +60211,22 @@ unsafe fn finish_hosted_start_publication(irp_id: IrpId) -> Result<(), nt_status
         let projection_inst = instance(binding.projection_instance)
             .filter(|inst| instance_domain_identity(*inst) == Some(binding.projection_domain))
             .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
-        let live_projection =
-            hosted_device_allocations::has_live_interrupt_projection_for_binding(
-                projection_inst, binding,
-            )?.map(|(object, pool_generation, connection)| {
+        let live_projection = match hosted_device_allocations::has_live_interrupt_projection_for_binding(
+            projection_inst, binding,
+        ) {
+            Ok(live) => live,
+            Err(status) => {
+                unsafe { trace_pnp_interrupt_publication_refusal(
+                    if status == nt_status::NtStatus::DEVICE_BUSY {
+                        InterruptPublicationRefusal::PoolLockBusy
+                    } else {
+                        InterruptPublicationRefusal::ProjectionValidation
+                    },
+                    irp_id, binding, status, None, None,
+                ) };
+                return Err(status);
+            }
+        }.map(|(object, pool_generation, connection)| {
                 hosted_device_publication_decision::LiveInterruptProjection {
                     object, pool_generation, connection,
                 }
@@ -60177,6 +60245,10 @@ unsafe fn finish_hosted_start_publication(irp_id: IrpId) -> Result<(), nt_status
         if hosted_device_publication_decision::start_publication(
             installed_interrupt, live_projection,
         ) == hosted_device_publication_decision::StartPublication::Unresolved {
+            unsafe { trace_pnp_interrupt_publication_refusal(
+                InterruptPublicationRefusal::InstalledLiveMismatch, irp_id, binding,
+                nt_status::NtStatus::DEVICE_BUSY, installed_interrupt, live_projection,
+            ) };
             return Err(nt_status::NtStatus::DEVICE_BUSY);
         }
         hosted_pnp_transactions_mut()
@@ -77174,6 +77246,7 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
         pending_start_proof_violation_recorded: false,
         mmio_usage_published: false,
         interrupt_usage_published: false,
+        interrupt_publication_diag_count: [0; 3],
         dma_usage_published: false,
         resource_snapshot_published: false,
         power_state_published: false,
@@ -77488,6 +77561,7 @@ pub(crate) unsafe fn start_hosted_device_canonical(
         pending_start_proof_violation_recorded: false,
         mmio_usage_published: false,
         interrupt_usage_published: false,
+        interrupt_publication_diag_count: [0; 3],
         dma_usage_published: false,
         resource_snapshot_published: false,
         power_state_published: false,
