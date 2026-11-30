@@ -990,8 +990,16 @@ impl Work {
                 let Ok(source_identity) = MonitorPdoIdentity::new(
                     source_domain, monitor.pdo, source_registration.generation(),
                 ) else { source.quarantine(); self.indeterminate = true; return false; };
-                let Ok(projected) = crate::win32k_device_consumer::ensure_projection(device)
-                else { return false; };
+                let projected = match crate::win32k_device_consumer::try_ensure_projection(device) {
+                    Ok(projected) => projected,
+                    Err(crate::win32k_device_consumer::ProjectionError::BusyNoEffect) => return false,
+                    Err(crate::win32k_device_consumer::ProjectionError::Indeterminate) => {
+                        source.quarantine();
+                        self.indeterminate = true;
+                        return false;
+                    }
+                    Err(crate::win32k_device_consumer::ProjectionError::Status(_)) => return false,
+                };
                 let Some(registration) = io_manager_mut()
                     .hosted_device_pointer_registration(caller_domain, projected)
                 else { source.quarantine(); self.indeterminate = true; return false; };
