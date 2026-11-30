@@ -60245,6 +60245,34 @@ unsafe fn finish_hosted_start_publication(irp_id: IrpId) -> Result<(), nt_status
         if hosted_device_publication_decision::start_publication(
             installed_interrupt, live_projection,
         ) == hosted_device_publication_decision::StartPublication::Unresolved {
+            // The refusal sampler below is bounded by this exact IRP. Preserve the
+            // distinction between an absent root connection and one filtered by rundown or
+            // projection validation without dumping the whole connection table.
+            if installed_interrupt.is_none() {
+                let ordinal = transaction.interrupt_publication_diag_count[2];
+                if ordinal < 8 || ordinal.saturating_add(1).is_power_of_two() {
+                    let retained = hosted_irq_connections().and_then(|connections| {
+                        connections.iter().copied().find(|connection| connection.binding == binding)
+                    });
+                    let disposition = retained.map_or(0, |connection| {
+                        match connection.rundown.disposition() {
+                            InterruptConnectionDisposition::Active => 1,
+                            InterruptConnectionDisposition::Retiring => 2,
+                            InterruptConnectionDisposition::Quarantined => 3,
+                            InterruptConnectionDisposition::Released => 4,
+                        }
+                    });
+                    print_str(b"[hosted-pnp-interrupt-root] irp/object/id/grant/disposition/projection-match=");
+                    for value in [irp_id.raw(), retained.map_or(0, |row| row.interrupt_object),
+                        retained.map_or(0, |row| row.route.tokens.interrupt_id),
+                        retained.map_or(0, |row| row.grant.grant_generation),
+                        disposition,
+                        retained.map_or(0, |row| u64::from(hosted_irq_projection_matches(row)))] {
+                        print_str(b"/"); print_hex_u64(value);
+                    }
+                    print_str(b"\n");
+                }
+            }
             unsafe { trace_pnp_interrupt_publication_refusal(
                 InterruptPublicationRefusal::InstalledLiveMismatch, irp_id, binding,
                 nt_status::NtStatus::DEVICE_BUSY, installed_interrupt, live_projection,
@@ -62582,6 +62610,32 @@ enum HostedIrqConnectionDispatchOutcome {
     DeferredBusy,
 }
 
+/// Sample exact failing connection stages. A refusal usually quarantines its line, but keep a
+/// small per-interrupt slot budget so repeated failures cannot dominate serial output.
+fn trace_hosted_irq_dispatch_refusal(
+    stage: &[u8], connection: HostedIrqConnection, status: nt_status::NtStatus,
+    detail: [u64; 3],
+) {
+    static COUNTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let slot = (connection.route.tokens.interrupt_id as usize) % COUNTS.len();
+    let count = COUNTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 8 && !count.is_power_of_two() { return; }
+    print_str(b"[hosted-irq-dispatch-refusal] stage="); print_str(stage);
+    print_str(b" n="); print_u64(count);
+    print_str(b" driver/device/pdo/instance/domain/cookie/object/id/grant=");
+    for value in [connection.binding.driver_id, connection.binding.device_id,
+        connection.binding.pdo_device_id, connection.binding.projection_instance as u64,
+        connection.binding.projection_domain.domain_id.raw(),
+        connection.binding.projection_domain.cookie, connection.interrupt_object,
+        connection.route.tokens.interrupt_id, connection.grant.grant_generation] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b" status=0x"); print_hex(status.raw() as u32);
+    print_str(b" detail=");
+    for value in detail { print_str(b"/"); print_hex_u64(value); }
+    print_str(b"\n");
+}
+
 unsafe fn hosted_irq_private_projection(connection: HostedIrqConnection) -> Option<(u64, u64)> {
     let binding = connection.binding;
     let (_, inst) = instance_by_driver_id(binding.driver_id).filter(|(_, inst)| inst.ready)?;
@@ -62649,22 +62703,35 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
     // Trace a parked ordinary bank while the separate IRQ bank carries this dispatch.
     let _ = retained_hosted_irp_bank_conflicts(ordinary_shared);
     let (irq_shared, irq_cnode) = hosted_irq_private_projection(connection)
-        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
-    restore_hosted_device_resource_state(binding, irq_shared, irq_cnode, false)?;
+        .ok_or_else(|| {
+            let status = nt_status::NtStatus::INVALID_DEVICE_REQUEST;
+            trace_hosted_irq_dispatch_refusal(b"private-projection", connection, status, [0; 3]);
+            status
+        })?;
+    if let Err(status) = restore_hosted_device_resource_state(binding, irq_shared, irq_cnode, false) {
+        trace_hosted_irq_dispatch_refusal(b"resource-restore", connection, status,
+            [irq_shared, irq_cnode, 0]);
+        return Err(status);
+    }
     let outcome = hosted_irq_broker::dispatch_interrupt(connection);
     match outcome {
         Err(status) => {
             refresh_hosted_device_resource_state(binding, irq_shared);
+            trace_hosted_irq_dispatch_refusal(b"broker", connection, status, [0; 3]);
             Err(status)
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Completed(result)) => {
             if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 1 {
                 refresh_hosted_device_resource_state(binding, irq_shared);
-                return Err(if result.status == STATUS_SUCCESS {
+                let status = if result.status == STATUS_SUCCESS {
                     nt_status::NtStatus::INVALID_DEVICE_REQUEST
                 } else {
                     nt_status::NtStatus(result.status)
-                });
+                };
+                trace_hosted_irq_dispatch_refusal(b"invalid-completion", connection, status,
+                    [u64::from(result.faulted), result.status as u32 as u64,
+                        result.value_count as u64]);
+                return Err(status);
             }
             let claimed = result.claimed();
             let deliveries =

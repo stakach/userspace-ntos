@@ -15,7 +15,7 @@ fn deferred_irq_distinguishes_actual_lock_from_arena_transaction() {
     let arena_busy = &dispatch[dispatch.find("Err(nt_hosted_runtime::HostedIrqArenaError::Busy) => {").unwrap()..];
     let arena_busy = &arena_busy[..arena_busy.find("Err(error) => {").unwrap()];
     assert!(
-        arena_busy.find("release_hosted_irq_actual_lock_lease(outer_lock)?").unwrap()
+        arena_busy.find("release_hosted_irq_actual_lock_lease(outer_lock)").unwrap()
             < arena_busy.find("trace_irq_contention(b\"arena-transaction\"").unwrap(),
         "diagnostics must not prolong the actual-lock lease after arena contention"
     );

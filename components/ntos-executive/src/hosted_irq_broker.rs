@@ -2477,12 +2477,22 @@ fn trace_irq_contention(
 pub(super) unsafe fn dispatch_interrupt(
     connection: HostedIrqConnection,
 ) -> Result<HostedIrqRootDispatchOutcome, nt_status::NtStatus> {
-    validate_hosted_irq_actual_lock(connection)?;
-    let lane = lane_view(connection)?;
+    validate_hosted_irq_actual_lock(connection).map_err(|status| {
+        trace_hosted_irq_dispatch_refusal(b"actual-lock-validation", connection, status, [0; 3]);
+        status
+    })?;
+    let lane = lane_view(connection).map_err(|status| {
+        trace_hosted_irq_dispatch_refusal(b"lane-view", connection, status, [0; 3]);
+        status
+    })?;
     let mut lanes = Vec::new();
     lanes
         .try_reserve_exact(1)
-        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+        .map_err(|_| {
+            let status = nt_status::NtStatus::INSUFFICIENT_RESOURCES;
+            trace_hosted_irq_dispatch_refusal(b"lane-reserve", connection, status, [0; 3]);
+            status
+        })?;
     let outer_lock = match hosted_irq_actual_locks_mut()
         .acquire(connection.actual_lock, connection.rundown.identity())
     {
@@ -2495,7 +2505,11 @@ pub(super) unsafe fn dispatch_interrupt(
             trace_irq_contention(b"actual-lock", connection, lane, holder, arena);
             return Ok(HostedIrqRootDispatchOutcome::DeferredBusy)
         }
-        Err(error) => return Err(hosted_irq_actual_lock_status(error)),
+        Err(error) => {
+            let status = hosted_irq_actual_lock_status(error);
+            trace_hosted_irq_dispatch_refusal(b"actual-lock-acquire", connection, status, [0; 3]);
+            return Err(status);
+        }
     };
     let arena = lane.arena();
     let transaction = match arena.control.root_begin_transaction(
@@ -2507,13 +2521,21 @@ pub(super) unsafe fn dispatch_interrupt(
             // The lease is this attempt's lock, not the competing arena owner.
             let holder = Some(outer_lock);
             let snapshot = arena.control.root_contention_snapshot(lane.identity).ok();
-            release_hosted_irq_actual_lock_lease(outer_lock)?;
+            release_hosted_irq_actual_lock_lease(outer_lock).map_err(|status| {
+                trace_hosted_irq_dispatch_refusal(b"busy-lock-release", connection, status, [0; 3]);
+                status
+            })?;
             trace_irq_contention(b"arena-transaction", connection, lane, holder, snapshot);
             return Ok(HostedIrqRootDispatchOutcome::DeferredBusy);
         }
         Err(error) => {
-            release_hosted_irq_actual_lock_lease(outer_lock)?;
-            return Err(arena_status(error));
+            release_hosted_irq_actual_lock_lease(outer_lock).map_err(|status| {
+                trace_hosted_irq_dispatch_refusal(b"arena-lock-release", connection, status, [0; 3]);
+                status
+            })?;
+            let status = arena_status(error);
+            trace_hosted_irq_dispatch_refusal(b"arena-begin", connection, status, [0; 3]);
+            return Err(status);
         }
     };
     let command = nt_hosted_runtime::HostedIrqDispatchCommand {
@@ -2538,8 +2560,13 @@ pub(super) unsafe fn dispatch_interrupt(
         Ok(token) => token,
         Err(error) => {
             let _ = arena.control.root_finish_transaction(lane.identity, transaction);
-            release_hosted_irq_actual_lock_lease(outer_lock)?;
-            return Err(arena_status(error));
+            release_hosted_irq_actual_lock_lease(outer_lock).map_err(|status| {
+                trace_hosted_irq_dispatch_refusal(b"publish-lock-release", connection, status, [0; 3]);
+                status
+            })?;
+            let status = arena_status(error);
+            trace_hosted_irq_dispatch_refusal(b"publish", connection, status, [0; 3]);
+            return Err(status);
         }
     };
     lanes.push(HostedIrqActiveLane {
@@ -2612,12 +2639,28 @@ pub(super) unsafe fn dispatch_interrupt(
         .outer_lock
         .take()
         .map_or(Ok(()), |lease| release_hosted_irq_actual_lock_lease(lease));
-    let result = result?;
-    service_release?;
-    finish?;
-    outer_release?;
+    let result = result.map_err(|status| {
+        trace_hosted_irq_dispatch_refusal(b"drive-dispatch", connection, status, [0; 3]);
+        status
+    })?;
+    service_release.map_err(|status| {
+        trace_hosted_irq_dispatch_refusal(b"service-lock-release", connection, status, [0; 3]);
+        status
+    })?;
+    finish.map_err(|status| {
+        trace_hosted_irq_dispatch_refusal(b"arena-finish", connection, status, [0; 3]);
+        status
+    })?;
+    outer_release.map_err(|status| {
+        trace_hosted_irq_dispatch_refusal(b"outer-lock-release", connection, status, [0; 3]);
+        status
+    })?;
     if leaked_service_lock || leaked_recursive_state || leaked_class_callback || dispatch_faulted {
-        return Err(nt_status::NtStatus::UNSUCCESSFUL);
+        let status = nt_status::NtStatus::UNSUCCESSFUL;
+        trace_hosted_irq_dispatch_refusal(b"completion-state", connection, status,
+            [u64::from(leaked_service_lock), u64::from(leaked_recursive_state),
+                u64::from(leaked_class_callback) | (u64::from(dispatch_faulted) << 1)]);
+        return Err(status);
     }
     Ok(HostedIrqRootDispatchOutcome::Completed(result))
 }
