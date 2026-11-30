@@ -272,12 +272,13 @@ pub(super) fn claim_newest_start_child(epoch: u64) -> Option<StartChildClaim> {
 /// Two matching STARTs are enough to prove ambiguity without allocating during a
 /// retained AddDevice turn. These are read-only candidates; the exact kept row is
 /// revalidated when claimed.
-pub(super) fn matching_start_child_candidates(
+pub(super) fn matching_start_prerequisite_candidates(
     route: nt_component_suspension::peer_registry::PeerRoute,
     epoch: u64,
 ) -> [nt_driver_start::StartChildCandidate; 2] {
     let empty = nt_driver_start::StartChildCandidate {
-        ticket: 0, route, child_ready: false, refused_at_epoch: None,
+        ticket: 0, route, child_ready: false, parent_retryable: false,
+        refused_at_epoch: None,
     };
     let mut candidates = [empty; 2];
     let mut found = 0;
@@ -285,9 +286,14 @@ pub(super) fn matching_start_child_candidates(
         if row.start_irp_id.is_some() {
             trace_start_candidate_reasons(id, row, route, epoch);
         }
-        if found == 2 || !start_matches_route(row, route, epoch) { return; }
+        if found == 2 || !start_same_physical_route(row, route)
+            || row.refused_child_epoch == Some(epoch) { return; }
+        let child_ready = claimable_start_child(row, epoch);
+        let parent_retryable = row.continuation.retryable();
+        if !child_ready && !parent_retryable { return; }
         candidates[found] = nt_driver_start::StartChildCandidate {
-            ticket: id, route, child_ready: true, refused_at_epoch: row.refused_child_epoch,
+            ticket: id, route, child_ready, parent_retryable,
+            refused_at_epoch: row.refused_child_epoch,
         };
         found += 1;
     });
@@ -352,23 +358,43 @@ fn start_same_physical_route(
 /// Read-only exact prerequisite probe. A numeric ticket is only a selector: the
 /// claim below repeats every route, instance, executor and readiness check before
 /// removing the physical owner from the kept table.
-pub(super) fn exact_start_child_candidate(
+pub(super) fn exact_start_prerequisite_candidate(
     id: u64,
     route: nt_component_suspension::peer_registry::PeerRoute,
     epoch: u64,
 ) -> Option<nt_driver_start::StartChildCandidate> {
     let mut candidate = None;
     kept().inspect_kept(|current, row| {
-        if current == id && start_matches_route(row, route, epoch) {
+        if current == id && start_same_physical_route(row, route)
+            && row.refused_child_epoch != Some(epoch) {
+            let child_ready = claimable_start_child(row, epoch);
+            let parent_retryable = row.continuation.retryable();
+            if !child_ready && !parent_retryable { return; }
             candidate = Some(nt_driver_start::StartChildCandidate {
                 ticket: id,
                 route,
-                child_ready: true,
+                child_ready,
+                parent_retryable,
                 refused_at_epoch: row.refused_child_epoch,
             });
         }
     });
     candidate
+}
+
+/// Check one kept parent's current physical route and service-call readiness before
+/// an exact parent redrive. The redrive repeats these checks after claiming it.
+pub(super) fn exact_start_parent_retryable(
+    id: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> bool {
+    let mut ready = false;
+    kept().inspect_kept(|current, row| {
+        if current == id {
+            ready = start_same_physical_route(row, route) && row.continuation.retryable();
+        }
+    });
+    ready
 }
 
 /// Remove only the chosen START. A reused ticket or changed physical route never

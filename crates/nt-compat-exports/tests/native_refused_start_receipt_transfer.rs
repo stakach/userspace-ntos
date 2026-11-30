@@ -27,9 +27,10 @@ fn native_function(name: &str) -> &'static str {
 #[test]
 fn refused_child_certificate_resumes_only_its_exact_start() {
     let source = format!(
-        "{SUPPORT}\n{}\n{}\n{CASES}",
+        "{SUPPORT}\n{}\n{}\n{}\n{CASES}",
         native_function("resume_refused_start_prerequisite"),
         native_function("run_one_exact_start_prerequisite_child_step"),
+        native_function("run_one_exact_start_prerequisite_parent_step"),
     );
     let directory = std::env::temp_dir().join(format!(
         "nt-refused-start-receipt-{}-{}",
@@ -167,6 +168,7 @@ struct State {
     reject_deposit: bool,
     resume_allowed: bool,
     child_ready: bool,
+    parent_retryable: bool,
     first_redrive_yields_child: bool,
     next_child_refused: bool,
     refusals: usize,
@@ -190,6 +192,10 @@ mod hosted_backend_pumps {
     use super::*;
     pub struct Claim { pub id: u64 }
     pub fn exact_start_resume_allowed() -> bool { state().lock().unwrap().resume_allowed }
+    pub fn exact_start_parent_retryable(id: u64, route: u64) -> bool {
+        let state = state().lock().unwrap();
+        id == state.exact_start && route == state.route && state.parent_retryable
+    }
 
     pub fn claim_exact_start_child(id: u64, route: u64, epoch: u64) -> Option<Claim> {
         let mut state = state().lock().unwrap();
@@ -243,6 +249,21 @@ mod hosted_backend_pumps {
 "#;
 
 const CASES: &str = r#"
+#[test]
+fn retryable_parent_without_a_child_runs_once_under_the_exact_add_device() {
+    reset();
+    state().lock().unwrap().child_ready = false;
+    state().lock().unwrap().first_redrive_yields_child = true;
+    state().lock().unwrap().parent_retryable = true;
+    assert_eq!(unsafe { run_one_exact_start_prerequisite_parent_step(12, 9, || true) },
+        ExactStartPrerequisiteProgress::Retained);
+    let state = state().lock().unwrap();
+    assert_eq!((state.claim_count, state.deposit_count, state.resume_count), (0, 0, 1));
+    assert_eq!(state.nested_child_runs, 0);
+    assert!(state.child_ready);
+    assert_eq!(state.add_device_owner, 77);
+}
+
 #[test]
 fn no_effect_receipt_goes_to_one_exact_start_and_leaves_add_device_owned() {
     reset();

@@ -31,8 +31,39 @@ fn candidate(ticket: u64, route: PeerRoute) -> StartChildCandidate {
         ticket,
         route,
         child_ready: true,
+        parent_retryable: false,
         refused_at_epoch: None,
     }
+}
+
+#[test]
+fn exact_no_entry_refusal_can_redrive_a_retryable_parent_without_child_work() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let target = route(7);
+    let unrelated = route(8);
+    let refusal = RefusedFileChild::NoEntry {
+        irp_id: 101, route: target, epoch: 5,
+    };
+    let waiting = StartChildCandidate {
+        ticket: 12, route: target, child_ready: false,
+        parent_retryable: true, refused_at_epoch: None,
+    };
+    assert_eq!(
+        select(&turn, 42, true, 5, &[refusal], &[candidate(13, unrelated), waiting]),
+        AddDeviceStartPrerequisite::DriveExactStartParent { ticket: 12, route: target },
+    );
+    assert_eq!(
+        select(&turn, 42, false, 5, &[refusal], &[waiting]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle,
+    );
+    let retained = RetainedStartPrerequisite::after_progress(
+        &turn, 42, true, 5, refusal,
+        AddDeviceStartPrerequisite::DriveExactStartParent { ticket: 12, route: target },
+    ).expect("one exact parent retry remains owned under AddDevice");
+    assert_eq!(
+        retained.select_next_child(&turn, 42, true, 5, &[waiting]),
+        AddDeviceStartPrerequisite::DriveExactStartParent { ticket: 12, route: target },
+    );
 }
 
 fn select(

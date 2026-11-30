@@ -246,6 +246,28 @@ pub(crate) enum ExactStartPrerequisiteProgress {
     Returned,
 }
 
+/// Resume one exact START parent whose next provider Call is already available.
+/// No AddDevice child observation is transferred: that File child was refused
+/// before entry and remains governed by the AddDevice batch's admission epoch.
+pub(crate) unsafe fn run_one_exact_start_prerequisite_parent_step(
+    ticket: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    mut add_device_exact: impl FnMut() -> bool,
+) -> ExactStartPrerequisiteProgress {
+    use ExactStartPrerequisiteProgress::*;
+    if !add_device_exact() || !hosted_backend_pumps::exact_start_resume_allowed()
+        || !hosted_backend_pumps::exact_start_parent_retryable(ticket, route)
+        || !add_device_exact()
+    {
+        return Blocked;
+    }
+    if hosted_backend_pumps::redrive_exact_start(ticket, route) {
+        Returned
+    } else {
+        Retained
+    }
+}
+
 /// Run one newly yielded File child of the retained START prerequisite. The parked
 /// AddDevice permit and the START's physical route are checked at every selection;
 /// an ordinary START cannot take this exclusive root turn.
@@ -316,19 +338,19 @@ pub(crate) unsafe fn resume_refused_start_prerequisite(
     }
 }
 
-pub(crate) fn matching_start_child_candidates(
+pub(crate) fn matching_start_prerequisite_candidates(
     route: nt_component_suspension::peer_registry::PeerRoute,
     epoch: u64,
 ) -> [nt_driver_start::StartChildCandidate; 2] {
-    hosted_backend_pumps::matching_start_child_candidates(route, epoch)
+    hosted_backend_pumps::matching_start_prerequisite_candidates(route, epoch)
 }
 
-pub(crate) fn exact_start_child_candidate(
+pub(crate) fn exact_start_prerequisite_candidate(
     ticket: u64,
     route: nt_component_suspension::peer_registry::PeerRoute,
     epoch: u64,
 ) -> Option<nt_driver_start::StartChildCandidate> {
-    hosted_backend_pumps::exact_start_child_candidate(ticket, route, epoch)
+    hosted_backend_pumps::exact_start_prerequisite_candidate(ticket, route, epoch)
 }
 
 /// A deposited child makes its exact retained START parent eligible for one root resume.

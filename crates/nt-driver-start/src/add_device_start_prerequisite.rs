@@ -22,12 +22,13 @@ pub enum RefusedFileChild {
     Indeterminate,
 }
 
-/// A retained START's captured ingress route and read-only child readiness.
+/// A retained START's captured ingress route and read-only work readiness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartChildCandidate {
     pub ticket: u64,
     pub route: PeerRoute,
     pub child_ready: bool,
+    pub parent_retryable: bool,
     pub refused_at_epoch: Option<u64>,
 }
 
@@ -36,16 +37,19 @@ pub struct StartChildCandidate {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddDeviceStartPrerequisite {
     AwaitLaneIdle,
+    /// Deposit one no-entry File observation into this exact START child wait.
     DriveExactStart { ticket: u64, route: PeerRoute },
+    /// Consume this START's own ready provider Call without a new child receipt.
+    DriveExactStartParent { ticket: u64, route: PeerRoute },
 }
 
-/// A START that remained unfinished after consuming the AddDevice child's one-use
-/// no-entry observation. The original refusal cannot be replayed; this retained
-/// selection permits only the same kept START to run a newly yielded child.
+/// A START that remained unfinished after exact progress justified by an AddDevice
+/// child's no-entry refusal. The refusal cannot be replayed; this retained
+/// selection permits only the same kept START's later child or parent work.
 ///
 /// This is selection metadata, not a Reply or native dispatch authority. The native
 /// adapter must retain the AddDevice turn and revalidate the exact kept START before
-/// each child step. It must construct this only after the initial transfer succeeded.
+/// each step. It must construct this only after that exact START progressed.
 #[must_use = "retain the exact START until it returns or its AddDevice owner retires"]
 pub struct RetainedStartPrerequisite<O> {
     add_device_owner: O,
@@ -60,8 +64,9 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
     }
 
     /// Keep one certain, exact refusal's selected START after its child observation
-    /// was transferred. A stale or uncertain witness cannot seed a continuation.
-    pub fn after_transfer<I>(
+    /// was transferred or its own ready parent Call was redriven. A stale or
+    /// uncertain witness cannot seed a continuation.
+    pub fn after_progress<I>(
         turn: &RootChildTurn<O, I>,
         observed_owner: O,
         exact_parked: bool,
@@ -80,12 +85,10 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
         else {
             return None;
         };
-        let AddDeviceStartPrerequisite::DriveExactStart {
-            ticket,
-            route: selected_route,
-        } = selected
-        else {
-            return None;
+        let (ticket, selected_route) = match selected {
+            AddDeviceStartPrerequisite::DriveExactStart { ticket, route }
+            | AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } => (ticket, route),
+            AddDeviceStartPrerequisite::AwaitLaneIdle => return None,
         };
         if irp_id == 0 || refused_epoch != epoch || ticket == 0 || route != selected_route {
             return None;
@@ -95,6 +98,21 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
             ticket,
             route,
         })
+    }
+
+    /// Retain a START after a no-entry child receipt was deposited into it.
+    pub fn after_transfer<I>(
+        turn: &RootChildTurn<O, I>,
+        observed_owner: O,
+        exact_parked: bool,
+        epoch: u64,
+        refusal: RefusedFileChild,
+        selected: AddDeviceStartPrerequisite,
+    ) -> Option<Self> {
+        if !matches!(selected, AddDeviceStartPrerequisite::DriveExactStart { .. }) {
+            return None;
+        }
+        Self::after_progress(turn, observed_owner, exact_parked, epoch, refusal, selected)
     }
 
     /// Select at most the exact kept START after it yielded another child. A changed
@@ -121,14 +139,15 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
         };
         if same_ticket.next().is_some()
             || start.route != self.route
-            || !start.child_ready
+            || !(start.child_ready || start.parent_retryable)
             || start.refused_at_epoch == Some(epoch)
         {
             return AwaitLaneIdle;
         }
-        DriveExactStart {
-            ticket: self.ticket,
-            route: self.route,
+        if start.child_ready {
+            DriveExactStart { ticket: self.ticket, route: self.route }
+        } else {
+            DriveExactStartParent { ticket: self.ticket, route: self.route }
         }
     }
 }
@@ -165,7 +184,7 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq, I>(
 
     let mut matches = starts.iter().filter(|start| {
         start.ticket != 0
-            && start.child_ready
+            && (start.child_ready || start.parent_retryable)
             && start.refused_at_epoch != Some(epoch)
             && start.route == *route
     });
@@ -175,8 +194,9 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq, I>(
     if matches.next().is_some() {
         return AwaitLaneIdle;
     }
-    DriveExactStart {
-        ticket: start.ticket,
-        route: start.route,
+    if start.child_ready {
+        DriveExactStart { ticket: start.ticket, route: start.route }
+    } else {
+        DriveExactStartParent { ticket: start.ticket, route: start.route }
     }
 }

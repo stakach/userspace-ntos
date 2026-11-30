@@ -15634,7 +15634,7 @@ unsafe fn resume_add_device_start_prerequisite(
         return false;
     };
     let exact = || ParkedRootAddDevicePermit::retained(turn, unsafe { &*handler }).is_some();
-    let starts = crate::driver_launch::matching_start_child_candidates(route, epoch);
+    let starts = crate::driver_launch::matching_start_prerequisite_candidates(route, epoch);
     let exact_parked = exact();
     trace_add_device_prerequisite(2, epoch, [
         route.badge(), u64::from(exact_parked), starts[0].ticket,
@@ -15645,17 +15645,30 @@ unsafe fn resume_add_device_start_prerequisite(
         turn, owner, exact_parked, epoch, &[witness], &starts,
     );
     trace_add_device_prerequisite(3, epoch, [
-        u64::from(matches!(selected,
-            nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { .. })),
+        u64::from(!matches!(selected,
+            nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle)),
         0, 0, 0, 0, 0,
     ]);
-    let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } = selected
-    else { return false; };
-    let progress = crate::driver_launch::resume_refused_start_prerequisite(
-        ticket, route, epoch, step, exact,
-    );
+    let (ticket, route, progress) = match selected {
+        nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } => {
+            let progress = crate::driver_launch::resume_refused_start_prerequisite(
+                ticket, route, epoch, step, exact,
+            );
+            (ticket, route, progress)
+        }
+        nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } => {
+            // The refused AddDevice child had no provider entry. It supplies no
+            // observation to a START parent that is ready on its own service Call.
+            drop(step);
+            let progress = crate::driver_launch::run_one_exact_start_prerequisite_parent_step(
+                ticket, route, exact,
+            );
+            (ticket, route, progress)
+        }
+        nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle => return false,
+    };
     if progress == crate::driver_launch::ExactStartPrerequisiteProgress::Retained {
-        *retained = RootStartPrerequisite::after_transfer(
+        *retained = RootStartPrerequisite::after_progress(
             turn, owner, exact(), epoch, witness, selected,
         );
     }

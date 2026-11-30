@@ -341,17 +341,18 @@ pub(super) unsafe fn maintain(
         // A certified no-entry AddDevice child may have transferred its receipt
         // to one retained START. Its later child yields remain eligible under this
         // exact parked turn; the ordinary newest-START selector stays fenced.
-        let exact_start_child = lp.ingress.root_start_prerequisite.as_ref().and_then(|chain| {
+        let exact_start_work = lp.ingress.root_start_prerequisite.as_ref().and_then(|chain| {
             let turn = lp.ingress.root_add_device_turn.as_ref()?;
             let exact = ParkedRootAddDevicePermit::retained(turn, &*nt_handler).is_some();
             let epoch = crate::driver_launch::hosted_admission_epoch();
             let (ticket, route) = chain.selected_start();
-            let candidate = crate::driver_launch::exact_start_child_candidate(ticket, route, epoch);
+            let candidate = crate::driver_launch::exact_start_prerequisite_candidate(ticket, route, epoch);
             let starts: &[nt_driver_start::StartChildCandidate] = candidate.as_ref()
                 .map(core::slice::from_ref).unwrap_or(&[]);
             match chain.select_next_child(turn, turn.owner(), exact, epoch, starts) {
-                nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } =>
-                    Some((ticket, route)),
+                selected @ (nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { .. }
+                    | nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent { .. }) =>
+                    Some(selected),
                 nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle => None,
             }
         });
@@ -363,13 +364,22 @@ pub(super) unsafe fn maintain(
         {
             let (ran_start_child, exact_start_returned) = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
-                if let Some((ticket, route)) = exact_start_child {
+                if let Some(selected) = exact_start_work {
                     let turn = lp.ingress.root_add_device_turn.as_ref()
                         .expect("retained START has a parked AddDevice turn");
-                    let progress = crate::driver_launch::run_one_exact_start_prerequisite_child_step(
-                        ticket, route,
-                        || ParkedRootAddDevicePermit::retained(turn, &*nt_handler).is_some(),
-                    );
+                    let progress = match selected {
+                        nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } =>
+                            crate::driver_launch::run_one_exact_start_prerequisite_child_step(
+                                ticket, route,
+                                || ParkedRootAddDevicePermit::retained(turn, &*nt_handler).is_some(),
+                            ),
+                        nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } =>
+                            crate::driver_launch::run_one_exact_start_prerequisite_parent_step(
+                                ticket, route,
+                                || ParkedRootAddDevicePermit::retained(turn, &*nt_handler).is_some(),
+                            ),
+                        nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle => unreachable!(),
+                    };
                     (
                         progress != crate::driver_launch::ExactStartPrerequisiteProgress::Blocked,
                         progress == crate::driver_launch::ExactStartPrerequisiteProgress::Returned,
