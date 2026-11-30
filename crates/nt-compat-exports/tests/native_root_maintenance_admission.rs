@@ -8,8 +8,10 @@ fn maintenance_snapshot_is_durable_before_any_physical_hold_effect() {
     let admit = ROOT.split("unsafe fn admit_pending_win32k_dispatch(").nth(1)
         .expect("win32k handoff").split("unsafe fn component_suspension_cancel_scope(")
         .next().unwrap();
+    let maintenance = admit.split("if win32k_glue::pending_root_maintenance_dispatch_is_some() {")
+        .nth(1).expect("root maintenance branch")
+        .split("// One native yield carries one suspension").next().unwrap();
     for required in [
-        "pending_root_maintenance_dispatch_is_some",
         "root_maintenance_owner::reserve_capacity",
         "take_pending_root_maintenance_dispatch",
         "RootReplyPark::prepare",
@@ -18,13 +20,13 @@ fn maintenance_snapshot_is_durable_before_any_physical_hold_effect() {
         "admit_root_maintenance_owned",
         "reply_park.try_commit()",
     ] {
-        assert!(admit.contains(required), "missing retained maintenance admission step: {required}");
+        assert!(maintenance.contains(required), "missing retained maintenance admission step: {required}");
     }
-    assert!(admit.find("root_maintenance_owner::retain").unwrap()
-        < admit.find("physical.acquire()").unwrap(),
+    assert!(maintenance.find("root_maintenance_owner::retain").unwrap()
+        < maintenance.find("physical.acquire()").unwrap(),
         "the physical effect must follow the durable owner record");
-    assert!(admit.find("admit_root_maintenance_owned").unwrap()
-        < admit.find("reply_park.try_commit()").unwrap(),
+    assert!(maintenance.find("admit_root_maintenance_owned").unwrap()
+        < maintenance.find("reply_park.try_commit()").unwrap(),
         "the root Reply must park only after the typed continuation owns it");
 }
 

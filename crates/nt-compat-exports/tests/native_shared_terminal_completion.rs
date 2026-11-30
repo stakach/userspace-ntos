@@ -68,7 +68,7 @@ fn shared_hosted_terminal_keeps_exact_owner_until_final_call_completion() {
                     && path.path.segments[0].ident == "PendingSharedReturn"
                     && path.path.segments[1].ident == "new") {
                 let args: Vec<_> = call.args.iter().collect();
-                self.pending |= args.len() == 7
+                self.pending |= args.len() == 8
                     && path_is(args[0], "route")
                     && path_is(args[1], "dispatch")
                     && path_is(args[2], "reply_object");

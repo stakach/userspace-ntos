@@ -23,6 +23,7 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
                 calls: usize,
                 constructor: Option<String>,
                 fields: Vec<(String, bool)>,
+                gui_retained: bool,
             }
             impl<'ast> Visit<'ast> for Capture {
                 fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
@@ -35,6 +36,16 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
                                 "initial capture must use the original syscall and completion arguments");
                         }
                         self.calls += 1;
+                    }
+                    if matches!(call.func.as_ref(), syn::Expr::Path(path)
+                        if path.path.segments.last().is_some_and(|part|
+                            part.ident == "retain_ordinary_gui_copyout"))
+                    {
+                        self.gui_retained = call.args.len() >= 2
+                            && ["arg_snapshot_len", "arg_snapshot"].iter()
+                                .zip(call.args.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev())
+                                .all(|(expected, argument)| matches!(argument,
+                                    syn::Expr::Path(path) if path.path.is_ident(expected)));
                     }
                     syn::visit::visit_expr_call(self, call);
                 }
@@ -64,10 +75,15 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
                     syn::visit::visit_expr_struct(self, expression);
                 }
             }
-            let mut capture = Capture { calls: 0, constructor: None, fields: Vec::new() };
+            let mut capture = Capture { calls: 0, constructor: None, fields: Vec::new(), gui_retained: false };
             capture.visit_block(&branch.then_branch);
             if capture.calls != 0 {
                 assert_eq!(capture.calls, 1, "one canonical capture per initial suspension branch");
+                if capture.gui_retained {
+                    assert!(capture.constructor.is_none(),
+                        "ordinary GUI snapshot must be retained by its dedicated owner");
+                    return;
+                }
                 assert_eq!(capture.fields.len(), 2, "both original snapshot fields must be retained");
                 assert!(capture.fields.iter().all(|(_, canonical)| *canonical),
                     "initial pending dispatch must store its canonical capture");
