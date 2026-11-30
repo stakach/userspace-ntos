@@ -2200,6 +2200,30 @@ pub(super) fn collect_pump_returned(irp_id: IrpId, key: ExternalFileIrpPumpKey) 
 /// A resumed pump the manager reported as never entered: its row is gone, so its status waits
 /// here for the caller's collection.
 static mut PLAIN_REFUSALS: Vec<(IrpId, nt_status::NtStatus)> = Vec::new();
+// A child may replace its parent's File rows before the parent can accept the one-use
+// observation. Keep that observation until its exact IRP/key can take it; never run a
+// replacement child or redispatch the entered provider request.
+static mut PLAIN_CHILD_STEP_ORPHANS: Vec<(
+    IrpId, ExternalFileIrpPumpKey, crate::service_sec_image::NestedChildStep,
+)> = Vec::new();
+
+fn plain_child_step_orphans() -> &'static mut Vec<(
+    IrpId, ExternalFileIrpPumpKey, crate::service_sec_image::NestedChildStep,
+)> {
+    unsafe { &mut *core::ptr::addr_of_mut!(PLAIN_CHILD_STEP_ORPHANS) }
+}
+
+fn redrive_plain_child_step_orphans() {
+    let orphans = plain_child_step_orphans();
+    let mut index = 0;
+    while index < orphans.len() {
+        let (irp_id, key, step) = orphans.remove(index);
+        if let Err(step) = record_suspended_pump_child_step(irp_id, key, step) {
+            orphans.insert(index, (irp_id, key, step));
+            index += 1;
+        }
+    }
+}
 
 fn take_plain_refusal(irp_id: IrpId) -> Option<nt_status::NtStatus> {
     let refusals = unsafe { &mut *core::ptr::addr_of_mut!(PLAIN_REFUSALS) };
@@ -2210,6 +2234,10 @@ fn take_plain_refusal(irp_id: IrpId) -> Option<nt_status::NtStatus> {
 /// Root boundary only: continue each ordinary row's kept pump once (#420). A return stays in
 /// the row for its caller; a no-effect refusal keeps the pump; an uncertain one is fenced.
 pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
+    redrive_plain_child_step_orphans();
+    // A failed exact deposit still owns a completed child observation. Do not run any
+    // other plain child or parent while that receipt is outside its File row.
+    if !plain_child_step_orphans().is_empty() { return 0; }
     let count = rows().iter().filter(|owner| owner.flight == Flight::PumpSuspended
         && matches!(owner.plain_pump, Some(nt_hosted_runtime::KeptFilePump::Suspended(_)
             | nt_hosted_runtime::KeptFilePump::DeferredCompletion)))
@@ -2221,11 +2249,34 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
         let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { return None };
         let key = owner.plain_pump.as_ref()?.resume_key(pump.invocation.key())?;
         let retryable = owner.flight == Flight::PumpSuspended
-            && pump.continuation.retry_without_new_child();
-        if retryable { Some((owner.irp_id?, key, owner.proof_scope)) } else { None }
+            && (pump.continuation.retry_without_new_child()
+                || pump.continuation.child_work_ready());
+        if retryable { Some((owner.id, owner.irp_id?, key, owner.proof_scope)) } else { None }
     }));
+    // The newest File parent encloses older retained work. Its child must be observed first;
+    // swap-removal of completed rows does not preserve Vec order.
+    selected.sort_unstable_by_key(|(row_id, _, _, _)| core::cmp::Reverse(*row_id));
     let mut progressed = 0;
-    for (irp_id, key, scope) in selected {
+    for (_, irp_id, key, scope) in selected {
+        if plain_child_step_orphans().iter().any(|(owner, owner_key, _)|
+            *owner == irp_id && *owner_key == key)
+        {
+            // Its prior one-use observation is still retained outside the row.
+            continue;
+        }
+        let child_ready = suspended_pump_child_ready(irp_id, key);
+        if child_ready {
+            // Reserve the fallback owner before entering child effects. A no-ready step
+            // still certifies that no child entered and permits the exact parent restore.
+            if plain_child_step_orphans().try_reserve(1).is_err() { continue; }
+            let step = crate::service_sec_image::drive_one_nested_file_child_step();
+            if let Err(step) = record_suspended_pump_child_step(irp_id, key, step) {
+                plain_child_step_orphans().push((irp_id, key, step));
+                trace_plain_pump(b"child-step-orphaned", irp_id);
+                continue;
+            }
+            progressed += 1;
+        }
         // A pump resumes only under the exact scope it was entered with (crate policy).
         let scope_guard = match nt_hosted_runtime::scoped_resume(pending_scsi_proof_slot(), scope) {
             nt_hosted_runtime::ScopedResume::Resume => None,
@@ -2262,6 +2313,9 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
             PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::Status(_))
             | PortConnectPumpDrive::UnownedReturned(_) => trace_plain_pump(b"unowned", irp_id),
         }
+        // A child can publish newer File work. Give that work its own root turn before
+        // selecting another child from the previous snapshot of retained parents.
+        if child_ready { break; }
     }
     progressed
 }
