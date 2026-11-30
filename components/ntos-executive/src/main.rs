@@ -3231,6 +3231,7 @@ const DELAY_TIMER_SOURCE_SUBJECT_ASSIGN: u64 = 59;
 const DELAY_TIMER_SOURCE_WIN32K_IOCTL_CAPTURE: u64 = 60;
 const DELAY_TIMER_SOURCE_WIN32K_READ_CAPTURE: u64 = 61;
 const DELAY_TIMER_SOURCE_WIN32K_QUERY_CAPTURE: u64 = 62;
+const DELAY_TIMER_SOURCE_WIN32K_SECTION_MAP_CAPTURE: u64 = 63;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
@@ -18021,6 +18022,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(20, section_pagein_work::wake_due(now_100ns))
         + subdrain!(20, u64::from(completion_retry::next_deadline().is_some()))
         + subdrain!(13, provider_section_map_work::wake_due(now_100ns))
+        + subdrain!(13, provider_section_map_broker::wake_due(now_100ns))
         + subdrain!(25, native_image_pagein_work::wake_due(now_100ns))
         + subdrain!(25, vm_lock_pagein_work::wake_due(now_100ns))
         + subdrain!(25, vm_copy_work::wake_due(now_100ns))

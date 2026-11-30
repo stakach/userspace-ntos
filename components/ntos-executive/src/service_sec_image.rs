@@ -7434,24 +7434,37 @@ pub(crate) unsafe fn service_win32k_section_map_request(
     first: u64,
     second: u64,
     third: u64,
-) -> (i32, u64, u64, u64) {
+    generation: u64,
+) -> Option<(i32, u64, u64, u64)> {
+    let expected_words = if op == crate::provider_section_map_broker::OP_MAP { 5 } else { 4 };
     let (route, dispatch, caller) = match authenticate_win32k_service_request(
         channel,
         reply_cap,
         badge,
         mi,
-        (crate::win32k_subsystem::W32_SECTION_MAP_LABEL << 12) | 4,
+        (crate::win32k_subsystem::W32_SECTION_MAP_LABEL << 12) | expected_words,
     ) {
         Ok(owner) => owner,
-        Err(status) => return (status as i32, 0, 0, 0),
+        Err(status) => return Some((status as i32, 0, 0, 0)),
     };
     let handler = match registry_live_handler() {
         Ok(handler) if handler.loop_ctx.is_some() => handler,
-        _ => return (0xC000_00A3u32 as i32, 0, 0, 0),
+        _ => return Some((0xC000_00A3u32 as i32, 0, 0, 0)),
     };
-    crate::provider_section_map_broker::dispatch(
+    if op == crate::provider_section_map_broker::OP_MAP {
+        let source = match crate::provider_service_ingress::physical_win32k_provider(
+            channel, route, dispatch,
+        ) {
+            Ok(source) => source,
+            Err(status) => return Some((status as i32, 0, 0, 0)),
+        };
+        return crate::provider_section_map_broker::submit_map(
+            route, dispatch, caller, reply_cap, source, first, second, third, generation,
+        );
+    }
+    Some(crate::provider_section_map_broker::dispatch(
         handler, route, dispatch, caller, op, first, second, third,
-    )
+    ))
 }
 
 pub(crate) unsafe fn service_win32k_section_unmap_request(
@@ -8482,11 +8495,12 @@ pub(crate) unsafe fn nested_hosted_file_work_ready() -> bool {
         || crate::hosted_routed_file_close_work::nested_work_ready()
         || crate::driver_launch::nested_win32k_source_work_ready()
         || crate::provider_section_broker::nested_work_ready()
+        || crate::provider_section_map_broker::nested_work_ready()
         || crate::provider_directory_broker::nested_work_ready()
 }
 
 // Read-only readiness census for an indeterminate nested child under a Pending CONNECT.
-// Bits 0..2: StartFdo, CONNECT, HOOK; 3..19 follow the remaining runners in
+// Bits 0..2: StartFdo, CONNECT, HOOK; 3..20 follow the remaining runners in
 // redrive_nested_hosted_file_work, from create through directory broker.
 unsafe fn nested_child_ready_bits() -> u64 {
     macro_rules! bit { ($index:expr, $ready:expr) => { u64::from($ready) << $index }; }
@@ -8510,7 +8524,8 @@ unsafe fn nested_child_ready_bits() -> u64 {
         | bit!(16, crate::hosted_routed_file_close_work::nested_work_ready())
         | bit!(17, crate::driver_launch::nested_win32k_source_work_ready())
         | bit!(18, crate::provider_section_broker::nested_work_ready())
-        | bit!(19, crate::provider_directory_broker::nested_work_ready())
+        | bit!(19, crate::provider_section_map_broker::nested_work_ready())
+        | bit!(20, crate::provider_directory_broker::nested_work_ready())
 }
 
 unsafe fn trace_nested_child_selection(stage: u64, detail: u64) {
@@ -8644,6 +8659,8 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
         || unsafe { crate::driver_launch::redrive_nested_win32k_source_work(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_section_broker::nested_work_ready(),
         || unsafe { crate::provider_section_broker::redrive_nested_ready(handler) }) { return (pass, true); }
+    if nested_runner(&mut pass, crate::provider_section_map_broker::nested_work_ready(),
+        || unsafe { crate::provider_section_map_broker::redrive(&mut *handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_directory_broker::nested_work_ready(),
         || unsafe { crate::provider_directory_broker::redrive_nested_ready(handler) }) { return (pass, true); }
     crate::provider_mm_section_objects::redrive(handler);

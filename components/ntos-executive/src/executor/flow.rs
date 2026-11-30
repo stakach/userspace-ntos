@@ -329,6 +329,7 @@ pub(super) unsafe fn mark_wait_parked(
         && crate::process_image_snapshot_work::next_deadline().is_none()
         && crate::section_pagein_work::next_deadline().is_none()
         && crate::provider_section_map_work::next_deadline().is_none()
+        && !crate::provider_section_map_broker::outstanding()
         && crate::native_image_pagein_work::next_deadline().is_none()
         && crate::vm_lock_pagein_work::next_deadline().is_none()
         && crate::vm_copy_work::next_deadline().is_none()

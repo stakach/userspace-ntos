@@ -92,6 +92,7 @@ enum ServiceCompletion {
         handle: u64,
     },
     SectionMap { status: i32, base: u64, size: u64 },
+    Win32kSectionMap { status: i32, map_token: u64, base: u64, size: u64 },
     GdiImage { status: i32, module: u64 },
 }
 
@@ -120,6 +121,8 @@ impl ServiceCompletion {
             } => (4, [status as u32 as u64, token, handle, 0]),
             Self::SectionMap { status, base, size } =>
                 (4, [status as u32 as u64, base, size, 0]),
+            Self::Win32kSectionMap { status, map_token, base, size } =>
+                (4, [status as u32 as u64, map_token, base, size]),
             Self::GdiImage { status, module } => {
                 (2, [status as u32 as u64, if status == 0 { module } else { 0 }, 0, 0])
             }
@@ -158,6 +161,7 @@ fn trace_nested_pnp_service_wait(stage: &[u8], wait: &Wait) {
         Some(ServiceCompletion::Directory { .. }) => 6,
         Some(ServiceCompletion::SectionCreate { .. }) => 7,
         Some(ServiceCompletion::SectionMap { .. }) => 8,
+        Some(ServiceCompletion::Win32kSectionMap { .. }) => 10,
         Some(ServiceCompletion::GdiImage { .. }) => 9,
     };
     print_str(b" phase/kind/completion/autonomous/retry/retired=");
@@ -396,6 +400,19 @@ pub(crate) unsafe fn wake_section_map_service(
     wake_with_completion(route, dispatch, reply, token,
         ServiceCompletion::SectionMap {
             status, base: if status == 0 { base } else { 0 },
+            size: if status == 0 { size } else { 0 },
+        })
+}
+
+pub(crate) unsafe fn wake_win32k_section_map_service(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, token: u64,
+    status: i32, map_token: u64, base: u64, size: u64,
+) -> Result<(), Error> {
+    wake_with_completion(route, dispatch, reply, token,
+        ServiceCompletion::Win32kSectionMap {
+            status,
+            map_token: if status == 0 { map_token } else { 0 },
+            base: if status == 0 { base } else { 0 },
             size: if status == 0 { size } else { 0 },
         })
 }

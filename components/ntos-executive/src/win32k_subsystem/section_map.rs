@@ -67,7 +67,23 @@ pub(super) extern "win64" fn map(
             core::slice::from_raw_parts_mut(packet as *mut u8, wire::PACKET_BYTES),
         )
         .expect("fixed Section map packet has the exact wire length");
-        let (status, token, base, size) = call(MAP, packet, wire::PACKET_BYTES as u64);
+        let generation = provider_pool_allocation_identity(packet)
+            .expect("Section map packet allocation identity").allocation_generation;
+        let pin = pin_component_provider_pool_packet_exact(packet, wire::PACKET_BYTES, generation)
+            .expect("Section map exact packet pin");
+        let (words, raw, token, base, size) = crate::driver_launch::call_on5_raw(
+            (LABEL << 12) | 5, MAP, packet, wire::PACKET_BYTES as u64, 0, generation,
+        );
+        let canonical = raw == raw as u32 as u64 || raw == raw as u32 as i32 as i64 as u64;
+        if words != 4 || !canonical
+            || ((raw as u32 as i32) < 0 && (token != 0 || base != 0 || size != 0))
+        {
+            crate::provider_bugcheck::report(0xc4, [LABEL, MAP, words, raw]);
+        }
+        if !release_component_provider_pool_packet_exact(pin) {
+            crate::provider_bugcheck::report(0xc4, [LABEL, MAP, packet, generation]);
+        }
+        let status = raw as u32 as i32;
         assert!(provider_pool_free(packet), "Section map packet allocation must retire");
         if status < 0 {
             return status;

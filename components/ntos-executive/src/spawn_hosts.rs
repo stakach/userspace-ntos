@@ -4479,21 +4479,21 @@ unsafe fn component_pump_loop(
         } else if label == crate::win32k_subsystem::W32_SECTION_MAP_LABEL
             && ch.caps.kind == ReqKind::Syscall
         {
-            let (status, out1, out2, out3) = unsafe {
+            let result = unsafe {
                 crate::service_sec_image::service_win32k_section_map_request(
-                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3,
+                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4,
                 )
             };
-            pump_reply_recv4_into!(
-                ch,
-                *reply_cap,
-                msg,
-                4,
-                status as u32 as u64,
-                out1,
-                out2,
-                out3
-            );
+            if let Some((status, out1, out2, out3)) = result {
+                pump_reply_recv4_into!(
+                    ch, *reply_cap, msg, 4, status as u32 as u64, out1, out2, out3
+                );
+            } else if shared_pump::service_wait_yields(ch) {
+                outcome.provider_wait_suspended = true;
+                break;
+            } else {
+                msg = pump_recv(ch, *reply_cap);
+            }
             continue;
         } else if label == crate::win32k_subsystem::W32_SECTION_UNMAP_LABEL
             && ch.caps.kind == ReqKind::Syscall

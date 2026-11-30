@@ -130,6 +130,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
         (section_pagein_work::next_deadline(), DELAY_TIMER_SOURCE_SECTION_PAGEIN),
         (completion_retry::next_deadline(), DELAY_TIMER_SOURCE_COMPLETION_RETRY),
         (provider_section_map_work::next_deadline(), DELAY_TIMER_SOURCE_PROVIDER_SECTION_MAP),
+        (provider_section_map_broker::next_deadline(), DELAY_TIMER_SOURCE_WIN32K_SECTION_MAP_CAPTURE),
         (native_image_pagein_work::next_deadline(), DELAY_TIMER_SOURCE_NATIVE_IMAGE_PAGEIN),
         (vm_lock_pagein_work::next_deadline(), DELAY_TIMER_SOURCE_VM_LOCK_PAGEIN),
         (vm_copy_work::next_deadline(), DELAY_TIMER_SOURCE_VM_COPY),

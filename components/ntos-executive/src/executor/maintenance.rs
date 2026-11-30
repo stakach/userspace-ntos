@@ -789,6 +789,7 @@ pub(super) unsafe fn maintain(
             hosted_loaded_images_ptr);
         crate::section_pagein_work::redrive(&mut nt_handler);
         crate::provider_section_map_work::redrive(&mut nt_handler);
+        let _ = crate::provider_section_map_broker::redrive(&mut nt_handler);
         crate::native_image_pagein_work::redrive(&mut nt_handler, &nt_dispatcher);
         crate::vm_lock_pagein_work::redrive(&mut nt_handler);
         crate::vm_copy_work::redrive(&mut nt_handler);
