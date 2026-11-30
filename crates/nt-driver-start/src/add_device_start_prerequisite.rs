@@ -38,9 +38,15 @@ pub struct StartChildCandidate {
 pub enum AddDeviceStartPrerequisite {
     AwaitLaneIdle,
     /// Deposit one no-entry File observation into this exact START child wait.
-    DriveExactStart { ticket: u64, route: PeerRoute },
+    DriveExactStart {
+        ticket: u64,
+        route: PeerRoute,
+    },
     /// Consume this START's own ready provider Call without a new child receipt.
-    DriveExactStartParent { ticket: u64, route: PeerRoute },
+    DriveExactStartParent {
+        ticket: u64,
+        route: PeerRoute,
+    },
 }
 
 /// A START that remained unfinished after exact progress justified by an AddDevice
@@ -87,7 +93,9 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
         };
         let (ticket, selected_route) = match selected {
             AddDeviceStartPrerequisite::DriveExactStart { ticket, route }
-            | AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } => (ticket, route),
+            | AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } => {
+                (ticket, route)
+            }
             AddDeviceStartPrerequisite::AwaitLaneIdle => return None,
         };
         if irp_id == 0 || refused_epoch != epoch || ticket == 0 || route != selected_route {
@@ -145,9 +153,15 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
             return AwaitLaneIdle;
         }
         if start.child_ready {
-            DriveExactStart { ticket: self.ticket, route: self.route }
+            DriveExactStart {
+                ticket: self.ticket,
+                route: self.route,
+            }
         } else {
-            DriveExactStartParent { ticket: self.ticket, route: self.route }
+            DriveExactStartParent {
+                ticket: self.ticket,
+                route: self.route,
+            }
         }
     }
 }
@@ -195,8 +209,14 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq, I>(
         return AwaitLaneIdle;
     }
     if start.child_ready {
-        DriveExactStart { ticket: start.ticket, route: start.route }
+        DriveExactStart {
+            ticket: start.ticket,
+            route: start.route,
+        }
     } else {
-        DriveExactStartParent { ticket: start.ticket, route: start.route }
+        DriveExactStartParent {
+            ticket: start.ticket,
+            route: start.route,
+        }
     }
 }
