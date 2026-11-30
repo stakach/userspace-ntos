@@ -253,6 +253,45 @@ pub(super) fn admission_refusals() -> u64 {
     ADMISSION_REFUSALS.load(Ordering::Acquire)
 }
 
+/// Identify a no-entry File refusal while an exact AddDevice turn owns the root. This is
+/// diagnostic only: the retained row, admission decision, and Reply are unchanged.
+fn trace_add_device_admission_refusal(id: u64, irp: IrpId, major: u8) {
+    if !crate::service_sec_image::root_add_device_exclusive_pending() { return; }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() { return; }
+
+    let owner = row(id);
+    let row_irp_exact = owner.irp_id == Some(irp);
+    let authority = owner.authorities.iter().find(|authority| {
+        owner.primary_driver.is_some_and(|driver| driver.raw() == authority.driver_id)
+    });
+    let exact = authority.is_some_and(|authority| authority.live());
+    let route = authority.filter(|_| exact)
+        .and_then(|authority| hosted_ingress_sources::primary_route(authority.instance));
+    let lane = authority.filter(|_| exact).map(|authority| unsafe {
+        hosted_class_irp_lane::ordinary_admission_snapshot(authority.instance)
+    }).unwrap_or((0, 0, 0, 0));
+
+    print_str(b"[add-device-file-refused] n/row/irp/major/row-irp-exact/device/driver/owner-instance/domain/cookie/exact/route-badge/route-ep/lane-phase/route-ready/claim-idle/worker=");
+    print_u64(n); print_str(b"/"); print_u64(id); print_str(b"/");
+    print_hex_u64(irp.raw()); print_str(b"/"); print_hex_u64(major as u64);
+    print_str(b"/"); print_u64(u64::from(row_irp_exact));
+    for value in [
+        owner.primary_device.map_or(0, |device| device.raw()),
+        owner.primary_driver.map_or(0, |driver| driver.raw()),
+        authority.map_or(0, |authority| authority.instance as u64),
+        authority.map_or(0, |authority| authority.domain.domain_id.raw()),
+        authority.map_or(0, |authority| authority.domain.cookie),
+        u64::from(exact), route.map_or(0, |route| route.badge()),
+        route.map_or(0, |route| route.endpoint()),
+        lane.0, lane.1, lane.2, lane.3,
+    ] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Advanced when a worker lane frees or a never-admitted queue head retires (#427).
 static LANE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -2898,6 +2937,7 @@ fn settle_returned_dispatch(
             }
             // This caller re-prepares a busy refusal itself.
             ADMISSION_REFUSALS.fetch_add(1, Ordering::AcqRel);
+            trace_add_device_admission_refusal(id, irp_id, prepared.projection().major);
             if discard(id, prepared).is_err() {
                 return Ok(DispatchResult::Outstanding { irp_id });
             }
