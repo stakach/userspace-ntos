@@ -4398,15 +4398,22 @@ unsafe fn component_pump_loop(
         } else if label == crate::win32k_subsystem::W32_FILE_OBJECT_LABEL
             && ch.caps.kind == ReqKind::Syscall
         {
-            let (status, out1, out2, out3) = if shared_pump::authenticated_badge(ch, msg.badge) {
+            let result = if shared_pump::authenticated_badge(ch, msg.badge) {
                 crate::service_sec_image::service_win32k_file_object_request(
-                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3,
+                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4,
                 )
             } else {
-                (nt_process::STATUS_INVALID_PARAMETER as i32, 0, 0, 0)
+                Some((nt_process::STATUS_INVALID_PARAMETER as i32, 0, 0, 0))
             };
-            pump_reply_recv4_into!(ch, *reply_cap, msg, 4,
-                status as u32 as u64, out1, out2, out3);
+            if let Some((status, out1, out2, out3)) = result {
+                pump_reply_recv4_into!(ch, *reply_cap, msg, 4,
+                    status as u32 as u64, out1, out2, out3);
+            } else if shared_pump::service_wait_yields(ch) {
+                outcome.provider_wait_suspended = true;
+                break;
+            } else {
+                msg = pump_recv(ch, *reply_cap);
+            }
             continue;
         } else if label == crate::win32k_subsystem::W32_DIRECTORY_LABEL
             && ch.caps.kind == ReqKind::Syscall

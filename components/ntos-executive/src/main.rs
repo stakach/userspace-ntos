@@ -3232,6 +3232,7 @@ const DELAY_TIMER_SOURCE_WIN32K_IOCTL_CAPTURE: u64 = 60;
 const DELAY_TIMER_SOURCE_WIN32K_READ_CAPTURE: u64 = 61;
 const DELAY_TIMER_SOURCE_WIN32K_QUERY_CAPTURE: u64 = 62;
 const DELAY_TIMER_SOURCE_WIN32K_SECTION_MAP_CAPTURE: u64 = 63;
+const DELAY_TIMER_SOURCE_WIN32K_FILE_OBJECT_DEVICE_NAME: u64 = 64;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
@@ -18032,6 +18033,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(19, gdi_routed_image_work::wake_due(now_100ns))
         + subdrain!(19, hosted_kernel_win32k_source_armed::wake_due(now_100ns))
         + subdrain!(19, provider_win32k_subject::assign_wake_due(now_100ns))
+        + subdrain!(19, service_sec_image::win32k_file_object_device_name_wake_due(now_100ns))
         + subdrain!(19, unsafe { driver_launch::win32k_buffered_ioctl_capture_wake_due(now_100ns) })
         + subdrain!(19, unsafe { driver_launch::win32k_async_read_capture_wake_due(now_100ns) })
         + subdrain!(19, unsafe { driver_launch::win32k_file_query_capture_wake_due(now_100ns) })

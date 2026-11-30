@@ -800,6 +800,7 @@ pub(super) unsafe fn maintain(
         crate::gdi_routed_image_work::redrive(&mut nt_handler);
         crate::hosted_kernel_win32k_source_armed::redrive();
         crate::provider_win32k_subject::redrive_assigns();
+        crate::service_sec_image::redrive_win32k_file_object_device_name();
         crate::service_sec_image::redrive_win32k_process_query(&*nt_handler);
         crate::provider_directory_broker::redrive(nt_handler as *mut _);
         crate::provider_mm_section_objects::redrive(nt_handler as *mut _);

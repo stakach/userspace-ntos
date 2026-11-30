@@ -339,6 +339,7 @@ pub(super) unsafe fn mark_wait_parked(
         && !crate::gdi_routed_image_work::has_outstanding()
         && !crate::hosted_kernel_win32k_source_armed::has_outstanding()
         && !crate::provider_win32k_subject::has_outstanding_assigns()
+        && !crate::service_sec_image::win32k_file_object_device_name_has_outstanding()
         && !driver_launch::win32k_buffered_ioctl_capture_outstanding()
         && !driver_launch::win32k_async_read_capture_outstanding()
         && !driver_launch::win32k_file_query_capture_outstanding()

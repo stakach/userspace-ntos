@@ -71,12 +71,28 @@ pub(super) extern "win64" fn query_object(
         if device_packet == 0 {
             return STATUS_INSUFFICIENT_RESOURCES_LOCAL;
         }
-        let (status, device_bytes, file_id, _) = win32k_file_object_broker_call(
+        let generation = provider_pool_allocation_identity(device_packet)
+            .expect("File ObjectNameInformation packet identity").allocation_generation;
+        let pin = pin_component_provider_pool_packet_exact(
+            device_packet, FILE_OBJECT_NAME_SCRATCH_BYTES, generation,
+        ).expect("File ObjectNameInformation exact packet pin");
+        let (words, raw, device_bytes, file_id, spare) = crate::driver_launch::call_on5_raw(
+            (W32_FILE_OBJECT_LABEL << 12) | 5,
             W32_FILE_OBJECT_DEVICE_NAME,
             device_packet,
             FILE_OBJECT_NAME_SCRATCH_BYTES as u64,
             handle,
+            generation,
         );
+        let canonical = raw == raw as u32 as u64 || raw == raw as u32 as i32 as i64 as u64;
+        if words != 4 || !canonical || spare != 0 {
+            crate::provider_bugcheck::report(0xc4, [W32_FILE_OBJECT_LABEL, device_packet, words, raw]);
+        }
+        if !release_component_provider_pool_packet_exact(pin) {
+            crate::provider_bugcheck::report(0xc4,
+                [W32_FILE_OBJECT_LABEL, device_packet, generation, 0]);
+        }
+        let status = raw as u32 as i32;
         if status != 0 {
             if !provider_pool_free(device_packet) {
                 crate::provider_bugcheck::report(
