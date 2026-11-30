@@ -78,6 +78,10 @@ pub(super) struct RetainedFileRouteSnapshot {
     pub executor_tcb: u64,
     pub shared_va: u64,
     pub ordinary_worker: bool,
+    pub pump_kind: u64,
+    pub retryable: bool,
+    pub awaiting_own_wake: bool,
+    pub scheduler_yield_pending: bool,
 }
 
 pub(super) fn retained_file_route_snapshot(
@@ -100,6 +104,10 @@ pub(super) fn retained_file_route_snapshot(
                 executor_tcb: continuation.executor_tcb,
                 shared_va: continuation.shared_va,
                 ordinary_worker: continuation.ordinary_worker,
+                pump_kind: continuation.pump_kind_for_census(),
+                retryable: continuation.retry_without_new_child(),
+                awaiting_own_wake: continuation.awaiting_own_wake(),
+                scheduler_yield_pending: continuation.scheduler_yield_pending(),
             });
         }
     });

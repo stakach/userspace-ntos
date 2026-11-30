@@ -146,6 +146,10 @@ pub(crate) struct ServiceWaitCensus {
     pub(crate) external_top: u64,
     /// 0 absent, 1 retained, 2 observation unavailable.
     pub(crate) next_call: u64,
+    /// 0 no, 1 yes, 2 observation unavailable.
+    pub(crate) can_resume: u64,
+    /// Zero means no lane is running; otherwise this is lane index plus one.
+    pub(crate) running_lane: u64,
     pub(crate) flags: u64,
 }
 
@@ -165,6 +169,8 @@ pub(crate) unsafe fn service_wait_census(
     let external_top = lanes().external_top(route.identity().lane).ok().flatten().unwrap_or(0);
     let next_call = next_message(route)
         .map(|message| u64::from(message.is_some())).unwrap_or(2);
+    let running_lane = lanes().running()
+        .map_or(0, |lane| u64::from(lane.index) + 1);
     let mut phase = 0;
     let mut token = 0;
     let mut flags = 0;
@@ -182,8 +188,13 @@ pub(crate) unsafe fn service_wait_census(
         if wait.autonomous { flags |= 4; }
         if external_top == token { flags |= 8; }
     }
+    let can_resume = if let Some(wait) = first {
+        lanes().can_resume_external(route.identity().lane, wait.reply, wait.token)
+            .map(u64::from).unwrap_or(2)
+    } else { 2 };
     ServiceWaitCensus {
-        route_rows, exact_rows, phase, token, external_top, next_call, flags,
+        route_rows, exact_rows, phase, token, external_top, next_call,
+        can_resume, running_lane, flags,
     }
 }
 

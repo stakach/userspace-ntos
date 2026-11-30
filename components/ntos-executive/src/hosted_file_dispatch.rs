@@ -136,7 +136,7 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     } else {
         print_str(b"unknown");
     }
-    print_str(b" kept-file=count/irp/seq/major/instance/dispatch-instance/tcb/bank/worker=");
+    print_str(b" kept-file=count/irp/seq/major/instance/dispatch-instance/tcb/bank/worker/pump/retryable/awaiting/yield-pending=");
     if let Some(kept) = retained_file {
         print_u64(kept.count);
         print_str(b"/0x");
@@ -155,6 +155,10 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
         print_hex64(kept.shared_va);
         print_str(b"/");
         print_u64(u64::from(kept.ordinary_worker));
+        print_str(b"/"); print_u64(kept.pump_kind);
+        print_str(b"/"); print_u64(u64::from(kept.retryable));
+        print_str(b"/"); print_u64(u64::from(kept.awaiting_own_wake));
+        print_str(b"/"); print_u64(u64::from(kept.scheduler_yield_pending));
     } else {
         print_str(b"none");
     }
@@ -171,13 +175,15 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
         print_str(b"/"); print_u64(parent.parent_phase);
         print_str(b"/0x"); print_hex64(parent.parent_reply);
         print_str(b"/0x"); print_hex64(parent.flags);
-        print_str(b" primary-wait=route-rows/exact-rows/phase/token/top/next-call/flags=");
+        print_str(b" primary-wait=route-rows/exact-rows/phase/token/top/next-call/can-resume/running/flags=");
         print_u64(wait.route_rows as u64);
         print_str(b"/"); print_u64(wait.exact_rows as u64);
         print_str(b"/"); print_u64(wait.phase);
         print_str(b"/"); print_u64(wait.token);
         print_str(b"/"); print_u64(wait.external_top);
         print_str(b"/"); print_u64(wait.next_call);
+        print_str(b"/"); print_u64(wait.can_resume);
+        print_str(b"/"); print_u64(wait.running_lane);
         print_str(b"/0x"); print_hex64(wait.flags);
     }
     print_str(b"\n");
@@ -381,6 +387,10 @@ impl FileDispatchContinuation {
 
     pub(super) fn retry_without_new_child(&self) -> bool {
         self.native.retry_without_new_child()
+    }
+
+    pub(super) fn pump_kind_for_census(&self) -> u64 {
+        self.native.pump_kind_for_census()
     }
 
     pub(super) fn scheduler_yield_pending(&self) -> bool {

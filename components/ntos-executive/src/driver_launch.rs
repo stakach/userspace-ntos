@@ -78688,6 +78688,19 @@ impl FileIrpPumpContinuation {
         self.child_step.is_some() || self.restore_retryable()
     }
 
+    /// Read-only phase of the native pump retained by this File dispatch.
+    pub(super) fn pump_kind_for_census(&self) -> u64 {
+        match self.pump.as_ref() {
+            Some(component_scheduler::HostedPumpRestore::ParkedDispatchWait(_)) => 1,
+            Some(component_scheduler::HostedPumpRestore::SchedulerYieldRetained(_)) => 2,
+            Some(component_scheduler::HostedPumpRestore::ChildWorkPending(_)) => 3,
+            Some(component_scheduler::HostedPumpRestore::ChildWorkReady { .. }) => 4,
+            Some(component_scheduler::HostedPumpRestore::Restored(_)) => 5,
+            Some(_) => 6,
+            None => 0,
+        }
+    }
+
     /// The native pump is parked mid-receive after a scheduler yield; its lane still runs.
     pub(super) fn scheduler_yield_pending(&self) -> bool {
         self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::scheduler_yield_pending)
