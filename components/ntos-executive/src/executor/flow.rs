@@ -337,6 +337,7 @@ pub(super) unsafe fn mark_wait_parked(
         && crate::provider_section_broker::next_deadline().is_none()
         && !crate::gdi_routed_image_work::has_outstanding()
         && !crate::hosted_kernel_win32k_source_armed::has_outstanding()
+        && !crate::provider_win32k_subject::has_outstanding_assigns()
         && !crate::service_sec_image::win32k_process_query_has_outstanding()
         && !source_irp_probe_outstanding
         && !crate::native_directory_open_work::occupied()

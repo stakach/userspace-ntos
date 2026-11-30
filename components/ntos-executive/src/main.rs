@@ -3227,6 +3227,7 @@ const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;
 const DELAY_TIMER_SOURCE_SOURCE_ARMED: u64 = 57;
 const DELAY_TIMER_SOURCE_WIN32K_CREATE_CAPTURE: u64 = 58;
+const DELAY_TIMER_SOURCE_SUBJECT_ASSIGN: u64 = 59;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
@@ -18025,6 +18026,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(19, provider_section_broker::wake_due(now_100ns))
         + subdrain!(19, gdi_routed_image_work::wake_due(now_100ns))
         + subdrain!(19, hosted_kernel_win32k_source_armed::wake_due(now_100ns))
+        + subdrain!(19, provider_win32k_subject::assign_wake_due(now_100ns))
         + subdrain!(19, unsafe { driver_launch::hosted_win32k_create_capture_wake_due(now_100ns) })
         + subdrain!(19, service_sec_image::win32k_process_query_wake_due(now_100ns))
         + subdrain!(21, provider_directory_broker::wake_due(now_100ns))

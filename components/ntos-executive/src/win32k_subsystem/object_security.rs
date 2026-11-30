@@ -110,18 +110,26 @@ unsafe fn assign_from_descriptors(
     }
     let output = core::slice::from_raw_parts_mut(buffer as *mut u8, len);
     packet.encode(output).expect("validated assignment packet length");
-    let (words, raw, first, second, third) = crate::driver_launch::call_on4_raw(
-        (W32_SUBJECT_LABEL << 12) | 4,
+    let generation = provider_pool_allocation_identity(buffer)
+        .expect("assignment packet allocation identity")
+        .allocation_generation;
+    let pin = pin_component_provider_pool_packet_exact(buffer, len, generation)
+        .expect("assignment packet exact allocation pin");
+    let (words, raw, first, second, third) = crate::driver_launch::call_on5_raw(
+        (W32_SUBJECT_LABEL << 12) | 5,
         4,
         lease.id,
         buffer,
         len as u64,
+        generation,
     );
     if words != 4 || first != 0 || second != 0 || third != 0
         || (raw != raw as u32 as u64 && raw != raw as u32 as i32 as i64 as u64)
     {
         crate::provider_bugcheck::report(0xc4, [W32_SUBJECT_LABEL, 4, words, raw]);
     }
+    let released = release_component_provider_pool_packet_exact(pin);
+    assert!(released, "assignment packet pin lost its owner");
     assert!(provider_pool_free(buffer), "assignment packet allocation lost its owner");
     drop(lease);
     raw as u32 as i32

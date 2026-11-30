@@ -7493,28 +7493,42 @@ pub(crate) unsafe fn service_win32k_subject_request(
     first: u64,
     second: u64,
     third: u64,
-) -> (i32, u64, u64, u64) {
+    generation: u64,
+) -> Option<(i32, u64, u64, u64)> {
+    let expected_mi = (crate::win32k_subsystem::W32_SUBJECT_LABEL << 12)
+        | if op == 4 { 5 } else { 4 };
     let (route, dispatch, caller) = match authenticate_win32k_service_request(
         channel,
         reply_cap,
         badge,
         mi,
-        (crate::win32k_subsystem::W32_SUBJECT_LABEL << 12) | 4,
+        expected_mi,
     ) {
         Ok(owner) => owner,
-        Err(status) => return (status as i32, 0, 0, 0),
+        Err(status) => return Some((status as i32, 0, 0, 0)),
     };
     let caller = if channel.logical_caller.is_some() {
         match with_provider_process_manager(|pm| {
             pm.capture_native_handle_caller(caller.original_thread(), nt_types::AccessMode::UserMode)
         }) {
             Ok(caller) => caller,
-            Err(status) => return (status as i32, 0, 0, 0),
+            Err(status) => return Some((status as i32, 0, 0, 0)),
         }
     } else {
         caller
     };
-    crate::provider_win32k_subject::dispatch(route, dispatch, caller, op, first, second, third)
+    if op == 4 {
+        let source = match crate::provider_service_ingress::physical_win32k_provider(
+            channel, route, dispatch,
+        ) {
+            Ok(source) => source,
+            Err(status) => return Some((status as i32, 0, 0, 0)),
+        };
+        return crate::provider_win32k_subject::submit_assign(
+            route, dispatch, caller, reply_cap, source, first, second, third, generation,
+        ).map(|status| (status, 0, 0, 0));
+    }
+    Some(crate::provider_win32k_subject::dispatch(route, dispatch, caller, op, first, second, third))
 }
 
 pub(crate) unsafe fn service_win32k_file_close_request(
