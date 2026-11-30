@@ -400,12 +400,13 @@ fn native_retained_bridge_uses_actual_io_identity_not_live_acquisition_policy() 
         !calls(&bridge).iter().any(|name| name == "live_consumer"),
         "release uses the retained binding, not acquisition policy"
     );
-    assert!(
-        calls(&function(&file, "reference_file_by_handle"))
-            .iter()
-            .any(|name| name == "live_consumer"),
-        "fresh acquisition policy remains unchanged"
-    );
+    let fresh = function(&source("win32k_file_owners.rs"), "prepare_reference_handle");
+    for required in ["with_provider_process_manager", "prepare_handle_reference"] {
+        assert!(
+            calls(&fresh).iter().any(|name| name == required),
+            "fresh handle acquisition retains its {required} authority check"
+        );
+    }
     for current in [
         "current_win32k_provider_domain",
         "win32k_provider_domain_is_current",
