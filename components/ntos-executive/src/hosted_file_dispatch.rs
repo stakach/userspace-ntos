@@ -137,7 +137,7 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
         print_str(b"unknown");
     }
     print_str(b" kept-file=count/irp/seq/major/instance/dispatch-instance/tcb/bank/worker/pump/retryable/awaiting/yield-pending=");
-    if let Some(kept) = retained_file {
+    if let Some(ref kept) = retained_file {
         print_u64(kept.count);
         print_str(b"/0x");
         print_hex64(kept.irp_id);
@@ -162,6 +162,7 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
     } else {
         print_str(b"none");
     }
+    let mut primary_tcb_probe = None;
     if let Some(primary) = primary {
         let parent = runtime::nested::retained_child_work_census(primary);
         let wait = runtime::service_wait_census(
@@ -185,8 +186,28 @@ pub(super) unsafe fn trace_scsi_ingress_busy(
         print_str(b"/"); print_u64(wait.can_resume);
         print_str(b"/"); print_u64(wait.running_lane);
         print_str(b"/0x"); print_hex64(wait.flags);
+        // A parked primary needs its provider's next Call before it can resume. Sample its
+        // physical worker on the first few already-bounded Busy observations only.
+        if count <= 4 && primary == route && wait.exact_rows == 1 && wait.next_call == 0 {
+            if let Some(kept) = retained_file.as_ref().filter(|kept| {
+                kept.count == 1 && kept.instance == instance
+                    && kept.dispatch_instance == instance && kept.pump_kind == 1
+                    && kept.awaiting_own_wake && kept.executor_tcb == primary.identity().executor
+            }) {
+                if let (Some(reply), Ok(current)) =
+                    (parent.current_reply, runtime::current_reply(primary))
+                {
+                    if reply != 0 && reply == current {
+                        primary_tcb_probe = Some((kept.executor_tcb, reply));
+                    }
+                }
+            }
+        }
     }
     print_str(b"\n");
+    if let Some((tcb, reply)) = primary_tcb_probe {
+        crate::win32k_glue::trace_hosted_tcb_debug_state(b"scsi-primary-wait", tcb, reply);
+    }
 }
 
 fn record_scsi_execute_refusal(projection: &IrpProjection, stage: usize, status: nt_status::NtStatus) {
