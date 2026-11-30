@@ -39,6 +39,95 @@ pub enum AddDeviceStartPrerequisite {
     DriveExactStart { ticket: u64, route: PeerRoute },
 }
 
+/// A START that remained unfinished after consuming the AddDevice child's one-use
+/// no-entry observation. The original refusal cannot be replayed; this retained
+/// selection permits only the same kept START to run a newly yielded child.
+///
+/// This is selection metadata, not a Reply or native dispatch authority. The native
+/// adapter must retain the AddDevice turn and revalidate the exact kept START before
+/// each child step. It must construct this only after the initial transfer succeeded.
+#[must_use = "retain the exact START until it returns or its AddDevice owner retires"]
+pub struct RetainedStartPrerequisite<O> {
+    add_device_owner: O,
+    ticket: u64,
+    route: PeerRoute,
+}
+
+impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
+    /// Keep one certain, exact refusal's selected START after its child observation
+    /// was transferred. A stale or uncertain witness cannot seed a continuation.
+    pub fn after_transfer<I>(
+        turn: &RootChildTurn<O, I>,
+        observed_owner: O,
+        exact_parked: bool,
+        epoch: u64,
+        refusal: RefusedFileChild,
+        selected: AddDeviceStartPrerequisite,
+    ) -> Option<Self> {
+        if !exact_parked || turn.owner() != observed_owner {
+            return None;
+        }
+        let RefusedFileChild::NoEntry {
+            irp_id,
+            route,
+            epoch: refused_epoch,
+        } = refusal
+        else {
+            return None;
+        };
+        let AddDeviceStartPrerequisite::DriveExactStart {
+            ticket,
+            route: selected_route,
+        } = selected
+        else {
+            return None;
+        };
+        if irp_id == 0 || refused_epoch != epoch || ticket == 0 || route != selected_route {
+            return None;
+        }
+        Some(Self {
+            add_device_owner: observed_owner,
+            ticket,
+            route,
+        })
+    }
+
+    /// Select at most the exact kept START after it yielded another child. A changed
+    /// AddDevice reservation, physical route, duplicate ticket, or same-epoch refusal
+    /// leaves both owners parked. Admission epoch may advance while this owner waits.
+    pub fn select_next_child<I>(
+        &self,
+        turn: &RootChildTurn<O, I>,
+        observed_owner: O,
+        exact_parked: bool,
+        epoch: u64,
+        starts: &[StartChildCandidate],
+    ) -> AddDeviceStartPrerequisite {
+        use AddDeviceStartPrerequisite::*;
+        if !exact_parked
+            || turn.owner() != self.add_device_owner
+            || observed_owner != self.add_device_owner
+        {
+            return AwaitLaneIdle;
+        }
+        let mut same_ticket = starts.iter().filter(|start| start.ticket == self.ticket);
+        let Some(start) = same_ticket.next() else {
+            return AwaitLaneIdle;
+        };
+        if same_ticket.next().is_some()
+            || start.route != self.route
+            || !start.child_ready
+            || start.refused_at_epoch == Some(epoch)
+        {
+            return AwaitLaneIdle;
+        }
+        DriveExactStart {
+            ticket: self.ticket,
+            route: self.route,
+        }
+    }
+}
+
 /// Choose one START only when one certain no-entry refusal identifies its exact route.
 ///
 /// `exact_parked` is the native adapter's current validation of the retained AddDevice

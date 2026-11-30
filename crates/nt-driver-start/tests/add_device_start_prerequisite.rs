@@ -7,7 +7,7 @@ use nt_component_suspension::{
 };
 use nt_driver_start::{
     select_add_device_start_prerequisite, AddDeviceRootTurn, AddDeviceStartPrerequisite,
-    RefusedFileChild, StartChildCandidate,
+    RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
 };
 
 fn route(domain_generation: u64) -> PeerRoute {
@@ -191,5 +191,117 @@ fn uncertain_or_ambiguous_refusal_never_authorizes_a_prerequisite() {
             &[candidate(12, target), candidate(13, target)]
         ),
         AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+}
+
+#[test]
+fn transferred_start_that_yields_another_child_remains_the_exact_prerequisite() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let target = route(7);
+    let unrelated = route(8);
+    let refusal = RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    };
+    let selected = select(&turn, 42, true, 5, &[refusal], &[candidate(12, target)]);
+    let retained = RetainedStartPrerequisite::after_transfer(&turn, 42, true, 5, refusal, selected)
+        .expect("the exact START child observation was transferred");
+
+    // A NoReady observation restored the provider, which immediately yielded a new
+    // nested child. The AddDevice turn is still parked; the ordinary START selector
+    // is therefore closed, but this same START must remain eligible.
+    assert_eq!(
+        retained.select_next_child(
+            &turn,
+            42,
+            true,
+            5,
+            &[candidate(13, unrelated), candidate(12, target)],
+        ),
+        AddDeviceStartPrerequisite::DriveExactStart {
+            ticket: 12,
+            route: target
+        },
+    );
+    assert_eq!(
+        turn.owner(),
+        42,
+        "the prerequisite never releases AddDevice"
+    );
+}
+
+#[test]
+fn retained_prerequisite_cannot_select_a_foreign_stale_or_refused_start() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let target = route(7);
+    let replacement = route(8);
+    let refusal = RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    };
+    let selected = AddDeviceStartPrerequisite::DriveExactStart {
+        ticket: 12,
+        route: target,
+    };
+    let retained =
+        RetainedStartPrerequisite::after_transfer(&turn, 42, true, 5, refusal, selected).unwrap();
+    let await_lane = AddDeviceStartPrerequisite::AwaitLaneIdle;
+    assert!(RetainedStartPrerequisite::after_transfer(
+        &turn,
+        42,
+        true,
+        5,
+        RefusedFileChild::Indeterminate,
+        selected,
+    )
+    .is_none());
+    assert!(
+        RetainedStartPrerequisite::after_transfer(&turn, 42, true, 6, refusal, selected,).is_none()
+    );
+
+    for (owner, exact, epoch, starts) in [
+        (43, true, 5, vec![candidate(12, target)]),
+        (42, false, 5, vec![candidate(12, target)]),
+        (42, true, 5, vec![candidate(13, target)]),
+        (42, true, 5, vec![candidate(12, replacement)]),
+        (
+            42,
+            true,
+            5,
+            vec![StartChildCandidate {
+                child_ready: false,
+                ..candidate(12, target)
+            }],
+        ),
+        (
+            42,
+            true,
+            5,
+            vec![StartChildCandidate {
+                refused_at_epoch: Some(5),
+                ..candidate(12, target)
+            }],
+        ),
+        (
+            42,
+            true,
+            5,
+            vec![candidate(12, target), candidate(12, target)],
+        ),
+    ] {
+        assert_eq!(
+            retained.select_next_child(&turn, owner, exact, epoch, &starts),
+            await_lane
+        );
+    }
+    assert_eq!(
+        retained.select_next_child(&turn, 42, true, 6, &[candidate(12, target)]),
+        AddDeviceStartPrerequisite::DriveExactStart {
+            ticket: 12,
+            route: target
+        },
+        "a new admission epoch may wake the same retained physical START",
     );
 }

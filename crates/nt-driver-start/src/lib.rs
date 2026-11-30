@@ -23,7 +23,7 @@ pub use add_device_selection::{
 };
 pub use add_device_start_prerequisite::{
     select_add_device_start_prerequisite, AddDeviceStartPrerequisite, RefusedFileChild,
-    StartChildCandidate,
+    RetainedStartPrerequisite, StartChildCandidate,
 };
 pub use add_device_turn_call::{add_device_turn_call, AddDeviceTurnCall};
 pub use nt_component_suspension::{
