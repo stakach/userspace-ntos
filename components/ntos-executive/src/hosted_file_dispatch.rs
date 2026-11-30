@@ -16,6 +16,31 @@ use nt_io_manager::detached_file_irp::{
 /// Root's completion-storage selector copies the retained Type3InputBuffer before ACK.
 pub(super) const FSD_DISPATCH_COPY_MUTABLE_INPUT: u64 = super::FSD_DISPATCH_COPY_MUTABLE_INPUT;
 
+const SCSI_EXECUTE_REFUSAL_STAGES: [&[u8]; 3] =
+    [b"prepare", b"reserve-data", b"dispatch-busy"];
+static SCSI_EXECUTE_REFUSALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SCSI_EXECUTE_LAST_STATUS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn record_scsi_execute_refusal(projection: &IrpProjection, stage: usize, status: nt_status::NtStatus) {
+    if !matches!(&projection.parameters, IoParameters::Scsi(_)) { return; }
+    SCSI_EXECUTE_LAST_STATUS[stage].store(status.raw() as u32 as u64, Ordering::Relaxed);
+    SCSI_EXECUTE_REFUSALS[stage].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn print_scsi_execute_refusals() {
+    for (stage, label) in SCSI_EXECUTE_REFUSAL_STAGES.iter().enumerate() {
+        let count = SCSI_EXECUTE_REFUSALS[stage].load(Ordering::Relaxed);
+        if count == 0 { continue; }
+        print_str(b"[census] scsi-execute-refusal stage=");
+        print_str(label);
+        print_str(b" count=");
+        print_u64(count);
+        print_str(b" last-status=0x");
+        print_hex64(SCSI_EXECUTE_LAST_STATUS[stage].load(Ordering::Relaxed));
+        print_str(b"\n");
+    }
+}
+
 #[must_use = "retain either the manager return or the original invocation and native continuation"]
 pub(super) enum InvokeResult {
     Returned(ExternalFileIrpReturn),
@@ -985,12 +1010,16 @@ fn execute_retaining(
             instance_index, projection, input.len(), output.len(), capture,
         ) {
             Ok(prepared) => prepared,
-            Err(status) => return FileExecuteProgress::Returned(
-                HostedIrpTransportResult::NotDispatched { status }),
+            Err(status) => {
+                record_scsi_execute_refusal(projection, 0, status);
+                return FileExecuteProgress::Returned(
+                    HostedIrpTransportResult::NotDispatched { status });
+            }
         };
     let mut tail = ExecuteTail::none(instance_index, projection.irp_id.raw(), projection.major,
         route_instance, route_inst);
     if let Err(status) = tail.reserve_scsi_data(&request, projection) {
+        record_scsi_execute_refusal(projection, 1, status);
         return FileExecuteProgress::Returned(HostedIrpTransportResult::NotDispatched { status });
     }
     let progress = unsafe {
@@ -1011,8 +1040,14 @@ fn execute_retaining(
         )
     };
     match progress {
-        HostedIrpDispatchProgress::Returned(result) =>
-            FileExecuteProgress::Returned(tail.finish(result)),
+        HostedIrpDispatchProgress::Returned(result) => {
+            if let Some(HostedIrpTransportResult::NotDispatched { status }) = result.as_ref() {
+                if *status == nt_status::NtStatus::DEVICE_BUSY {
+                    record_scsi_execute_refusal(projection, 2, *status);
+                }
+            }
+            FileExecuteProgress::Returned(tail.finish(result))
+        }
         HostedIrpDispatchProgress::ChildWorkYield(native) =>
             FileExecuteProgress::ChildWorkYield(FileDispatchContinuation {
                 native, instance_index, capture, mode: FilePumpMode::Retained,

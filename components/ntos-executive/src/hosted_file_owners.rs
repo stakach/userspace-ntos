@@ -426,6 +426,7 @@ pub(super) fn file_read_write_dispatch_for_diagnostic(irp_id: IrpId) -> bool {
 }
 
 pub(super) fn print_rpc_phase() {
+    hosted_file_dispatch::print_scsi_execute_refusals();
     let queue: [u64; 4] = core::array::from_fn(|stage| IRP_QUEUE_COUNTS[stage].load(Ordering::Relaxed));
     if queue.iter().any(|count| *count != 0) {
         print_str(b"[irp-queue-census] queued/retried/admitted/refused=");
