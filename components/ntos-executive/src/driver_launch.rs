@@ -71585,12 +71585,19 @@ pub(crate) unsafe fn service_win32k_file_query(
 }
 
 pub(crate) unsafe fn service_win32k_file_read(
-    ch: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    reply: u64,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
     packet: u64,
     packet_length: u64,
     handle: u64,
+    generation: u64,
 ) -> Option<i32> {
-    hosted_kernel_win32k_async_read::submit(ch, packet, packet_length, handle)
+    hosted_kernel_win32k_async_read::submit(
+        route, dispatch, caller, reply, source, packet, packet_length, handle, generation,
+    )
 }
 
 pub(crate) unsafe fn service_win32k_file_read_completion(
@@ -71607,6 +71614,18 @@ pub(crate) unsafe fn service_win32k_file_read_release(
     handle: u64,
 ) -> i32 {
     hosted_kernel_win32k_async_read::release_token(ch, token, handle)
+}
+
+pub(crate) unsafe fn win32k_async_read_capture_next_deadline() -> Option<u64> {
+    hosted_kernel_win32k_async_read::next_capture_deadline()
+}
+
+pub(crate) unsafe fn win32k_async_read_capture_wake_due(now: u64) -> u64 {
+    hosted_kernel_win32k_async_read::capture_wake_due(now)
+}
+
+pub(crate) unsafe fn win32k_async_read_capture_outstanding() -> bool {
+    hosted_kernel_win32k_async_read::capture_outstanding()
 }
 
 pub(crate) unsafe fn service_win32k_file_ioctl(

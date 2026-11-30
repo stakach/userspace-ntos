@@ -321,15 +321,24 @@ pub(super) extern "win64" fn read(
             }
             return STATUS_INVALID_PARAMETER_I32;
         }
-        let (words, raw, _, _, _) = crate::driver_launch::call_on4_raw(
-            (W32_FILE_READ_LABEL << 12) | 4,
+        let generation = provider_pool_allocation_identity(packet)
+            .expect("async read packet allocation identity")
+            .allocation_generation;
+        let pin = pin_component_provider_pool_packet_exact(packet, total, generation)
+            .expect("async read packet exact allocation pin");
+        let (words, raw, _, _, _) = crate::driver_launch::call_on5_raw(
+            (W32_FILE_READ_LABEL << 12) | 5,
             packet,
             total as u64,
             handle,
             0,
+            generation,
         );
         if words != 1 || (raw != raw as u32 as u64 && raw != raw as u32 as i32 as i64 as u64) {
             crate::provider_bugcheck::report(0xc4, [W32_FILE_READ_LABEL, packet, words, raw]);
+        }
+        if !release_component_provider_pool_packet_exact(pin) {
+            crate::provider_bugcheck::report(0xc4, [W32_FILE_READ_LABEL, packet, generation, 11]);
         }
         let response =
             wire::decode_response(core::slice::from_raw_parts(packet as *const u8, total));

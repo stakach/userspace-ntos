@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
+use crate::spawn_hosts::shared_ingress::owner::runtime::{PhysicalDomain, PhysicalSource};
 use nt_io_manager::retained_read_forward::ReadCompletion;
 use nt_io_manager::win32k_async_read_wire as wire;
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
@@ -9,12 +10,33 @@ use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference
 const FILE_READ_DATA: u32 = 1;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
+const CAPTURE_RETRY_100NS: u64 = 1_000_000;
 
 struct Work {
     route: nt_component_suspension::peer_registry::PeerRoute,
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     reply: u64,
     token: u64,
+    source: PhysicalSource,
+    caller: NativeHandleCaller,
+    handle: u64,
+    packet: u64,
+    length: usize,
+    generation: u64,
+    phase: CapturePhase,
+    retry_100ns: u64,
+    uncertain: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CapturePhase { Capture, ReadyReply(i32), ReplyEntered }
+
+struct CapturedWork {
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    source: PhysicalSource,
     handle: u64,
     caller: NativeHandleCaller,
     actor: NativeThreadProcessReference,
@@ -40,9 +62,13 @@ struct Work {
     /// The claimed IRP ACK answered still running: only the identical ACK is retried.
     ack_retry: bool,
     prior_file_signal: Option<bool>,
+    uncertain: bool,
 }
 
-static mut WORK: Vec<Option<Work>> = Vec::new();
+static mut CAPTURES: Vec<Option<Work>> = Vec::new();
+static mut CAPTURE_EXECUTING: Vec<usize> = Vec::new();
+static CAPTURE_CURSOR: AtomicU64 = AtomicU64::new(0);
+static mut WORK: Vec<Option<CapturedWork>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 // A completed token remains queryable until its provider consumes the exact completion.
 type OperationIdentity = (nt_component_suspension::peer_registry::PeerRoute, u64, u64);
@@ -114,39 +140,67 @@ pub(crate) unsafe fn release_token(
     STATUS_SUCCESS
 }
 
-/// Rejections before `park_retained_service` have no external read effect: the request packet
-/// remains token-zero, and the provider may release its pins after the direct NT error Reply.
+/// Admit the original Call before touching the provider pool. A malformed packet is answered
+/// through the same retained Reply; Busy leaves the Call and its component pin in place.
 pub(crate) unsafe fn submit(
-    channel: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    caller: NativeHandleCaller,
+    reply: u64,
+    source: PhysicalSource,
     packet: u64,
     packet_length: u64,
     handle: u64,
+    generation: u64,
 ) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
-    let caller = match crate::provider_registry_caller::resolve(channel) {
-        Ok(caller) => caller,
-        Err(status) => return Some(status as i32),
-    };
-    let route = match runtime::channel_route(channel) {
-        Ok(Some(route)) => route,
-        _ => return Some(STATUS_INVALID_HANDLE),
-    };
-    let dispatch = match runtime::dispatch(route) {
-        Ok(dispatch) => dispatch,
-        _ => return Some(STATUS_INVALID_HANDLE),
-    };
-    let reply = match runtime::current_reply(route) {
-        Ok(reply) => reply,
-        _ => return Some(STATUS_INVALID_HANDLE),
-    };
     let Ok(length) = usize::try_from(packet_length) else {
         return Some(STATUS_INVALID_BUFFER_SIZE as i32);
     };
-    let (lease, bytes) = match crate::win32k_subsystem::capture_provider_pool_packet(packet, length)
-    {
-        Ok(captured) => captured,
-        Err(status) => return Some(status as i32),
+    if length < wire::HEADER_BYTES || length > wire::HEADER_BYTES + wire::MAX_READ_BYTES as usize
+        || packet == 0 || generation == 0
+    { return Some(STATUS_INVALID_PARAMETER); }
+    let token = match runtime::next_service_wait_token() {
+        Ok(token) if token != 0 => token,
+        _ => return Some(STATUS_INSUFFICIENT_RESOURCES),
     };
+    let slot = (&*core::ptr::addr_of!(CAPTURES)).iter().enumerate()
+        .find_map(|(index, row)| (row.is_none()
+            && !(&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index)).then_some(index));
+    if slot.is_none() && (&mut *core::ptr::addr_of_mut!(CAPTURES)).try_reserve(1).is_err() {
+        return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let work = Work {
+        route, dispatch, reply, token, source, caller, handle, packet, length, generation,
+        phase: CapturePhase::Capture, retry_100ns: crate::monotonic_time_100ns(), uncertain: false,
+    };
+    let index = if let Some(index) = slot {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work);
+        index
+    } else {
+        let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
+        rows.push(Some(work));
+        rows.len() - 1
+    };
+    if runtime::park_retained_service(route, token).is_err() {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take();
+        return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    None
+}
+
+unsafe fn submit_captured(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    caller: NativeHandleCaller,
+    reply: u64,
+    token: u64,
+    source: PhysicalSource,
+    handle: u64,
+    lease: crate::win32k_subsystem::ProviderPoolPacketLease,
+    bytes: Vec<u8>,
+) -> Option<i32> {
+    let _durable = crate::allocator::enter_durable();
     let request = match wire::decode_request(&bytes) {
         Ok(request) => request,
         Err(error) => return Some(wire_status(error)),
@@ -228,20 +282,12 @@ pub(crate) unsafe fn submit(
             .expect("unentered win32k read actor");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let token =
-        match runtime::next_service_wait_token() {
-            Ok(token) if token != 0 => token,
-            _ => {
-                crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
-                    .expect("unentered win32k read actor");
-                return Some(STATUS_INSUFFICIENT_RESOURCES);
-            }
-        };
-    let work = Work {
+    let work = CapturedWork {
         route,
         dispatch,
         reply,
         token,
+        source,
         handle,
         caller,
         actor,
@@ -269,22 +315,13 @@ pub(crate) unsafe fn submit(
         cancel_ack_claimed: false,
         ack_retry: false,
         prior_file_signal: None,
+        uncertain: false,
     };
-    let index = if let Some(index) = slot {
+    if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        index
     } else {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
         rows.push(Some(work));
-        rows.len() - 1
-    };
-    if runtime::park_retained_service(route, token).is_err() {
-        let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index]
-            .take()
-            .expect("unparked win32k read");
-        crate::service_sec_image::with_provider_process_manager(|pm| work.actor.release(pm))
-            .expect("unparked win32k read actor");
-        return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     (&mut *core::ptr::addr_of_mut!(ACTIVE)).push((route, handle, token));
     let trace = SUBMIT_TRACE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -302,8 +339,154 @@ pub(crate) unsafe fn submit(
 
 static SUBMIT_TRACE: AtomicU64 = AtomicU64::new(0);
 
+enum CaptureStep { Progress, Wait, Finished }
+
 impl Work {
+    fn cancelled(&self) -> bool {
+        unsafe { runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token) }
+    }
+
+    unsafe fn advance(&mut self, now: u64) -> CaptureStep {
+        if self.uncertain { return CaptureStep::Wait; }
+        if matches!(self.phase, CapturePhase::ReplyEntered) {
+            if !matches!(runtime::reconcile_retained_service_reply(
+                self.route, self.dispatch, self.reply, self.token,
+            ), Ok(true)) { return CaptureStep::Wait; }
+            runtime::retire_stopped_acknowledged_retained_service(
+                self.route, self.dispatch, self.reply, self.token,
+            ).expect("rejected async read Reply retirement");
+            return CaptureStep::Finished;
+        }
+        if self.cancelled() {
+            return if runtime::acknowledge_retained_service_cancellation(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_ok() { CaptureStep::Finished } else { CaptureStep::Wait };
+        }
+        match self.phase {
+            CapturePhase::Capture => {
+                if now < self.retry_100ns { return CaptureStep::Wait; }
+                let provider_current = match self.source.domain {
+                    PhysicalDomain::Provider { catalog, domain } =>
+                        (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                            && crate::win32k_provider_domain_is_current(domain),
+                    _ => false,
+                };
+                if !provider_current
+                    || runtime::physical_source(self.route).ok() != Some(self.source)
+                    || runtime::dispatch(self.route).ok() != Some(self.dispatch)
+                    || runtime::parked_service_wait_identity(self.route, self.dispatch)
+                        .ok().flatten() != Some((self.reply, self.token))
+                {
+                    self.uncertain = true;
+                    return CaptureStep::Wait;
+                }
+                self.phase = match crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                    self.packet, self.length, self.generation,
+                ) {
+                    Ok((lease, bytes)) => match submit_captured(
+                        self.route, self.dispatch, self.caller, self.reply, self.token,
+                        self.source, self.handle, lease, bytes,
+                    ) {
+                        None => return CaptureStep::Finished,
+                        Some(status) => CapturePhase::ReadyReply(status),
+                    },
+                    Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+                        self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+                        return CaptureStep::Wait;
+                    }
+                    Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+                        CapturePhase::ReadyReply(STATUS_INVALID_HANDLE),
+                    Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) =>
+                        CapturePhase::ReadyReply(STATUS_INSUFFICIENT_RESOURCES),
+                    Err(crate::win32k_subsystem::RootPoolError::Indeterminate) => {
+                        self.uncertain = true;
+                        return CaptureStep::Wait;
+                    }
+                };
+                CaptureStep::Progress
+            }
+            CapturePhase::ReadyReply(status) => {
+                self.phase = CapturePhase::ReplyEntered;
+                if runtime::wake_service(self.route, self.dispatch, self.reply, self.token, status)
+                    .is_err() && matches!(runtime::retained_service_reply_not_entered(
+                        self.route, self.dispatch, self.reply, self.token,
+                    ), Ok(true))
+                {
+                    self.phase = CapturePhase::ReadyReply(status);
+                    return CaptureStep::Wait;
+                }
+                CaptureStep::Progress
+            }
+            CapturePhase::ReplyEntered => unreachable!(),
+        }
+    }
+}
+
+pub(crate) unsafe fn next_capture_deadline() -> Option<u64> {
+    (&*core::ptr::addr_of!(CAPTURES)).iter().filter_map(|row| row.as_ref())
+        .filter(|work| !work.uncertain).map(|work| work.retry_100ns).min()
+}
+
+pub(crate) unsafe fn capture_wake_due(now: u64) -> u64 {
+    u64::from(next_capture_deadline().is_some_and(|deadline| now >= deadline))
+}
+
+pub(crate) unsafe fn capture_outstanding() -> bool {
+    (&*core::ptr::addr_of!(CAPTURES)).iter().any(Option::is_some)
+        || !(&*core::ptr::addr_of!(CAPTURE_EXECUTING)).is_empty()
+}
+
+unsafe fn redrive_capture() -> bool {
+    let _durable = crate::allocator::enter_durable();
+    let count = (&*core::ptr::addr_of!(CAPTURES)).len();
+    if count == 0 { return false; }
+    let start = CAPTURE_CURSOR.load(Ordering::Relaxed) as usize % count;
+    let Some((index, mut work)) = (0..count).find_map(|step| {
+        let index = (start + step) % count;
+        if (&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index) { return None; }
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take().map(|work| (index, work))
+    }) else { return false; };
+    if (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).try_reserve(1).is_err() {
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work);
+        return false;
+    }
+    (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).push(index);
+    CAPTURE_CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    let now = crate::monotonic_time_100ns();
+    let mut finished = false;
+    let mut progressed = false;
+    for _ in 0..3 {
+        match work.advance(now) {
+            CaptureStep::Progress => progressed = true,
+            CaptureStep::Wait => break,
+            CaptureStep::Finished => { progressed = true; finished = true; break; }
+        }
+    }
+    if !finished {
+        work.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+        (&mut *core::ptr::addr_of_mut!(CAPTURES))[index] = Some(work);
+    }
+    assert_eq!((&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).pop(), Some(index));
+    progressed
+}
+
+impl CapturedWork {
+    unsafe fn source_current(&self, require_parked: bool) -> bool {
+        let provider_current = match self.source.domain {
+            PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(self.route).ok() == Some(self.source)
+            && runtime::dispatch(self.route).ok() == Some(self.dispatch)
+            && (!require_parked || runtime::parked_service_wait_identity(self.route, self.dispatch)
+                .ok().flatten() == Some((self.reply, self.token)))
+    }
+
     unsafe fn ready_for_nested_step(&self) -> bool {
+        if self.uncertain { return false; }
         if !self.entered {
             return false;
         }
@@ -436,14 +619,17 @@ impl Work {
     }
 
     unsafe fn publish_pending(&mut self) -> bool {
+        if !self.source_current(true) { self.uncertain = true; return false; }
         if !self.packet_prepared {
             if wire::publish_pending(&mut self.packet, self.token).is_err() {
                 crate::provider_bugcheck::report(0xc4, [self.token, self.file.file_id(), 0, 0]);
             }
             self.packet_prepared = true;
         }
-        if !crate::win32k_subsystem::publish_provider_pool_packet(self.lease, &self.packet) {
-            return false;
+        match crate::win32k_subsystem::try_publish_root_provider_pool_packet(self.lease, &self.packet) {
+            Ok(()) => {},
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return false,
+            Err(_) => { self.uncertain = true; return false; }
         }
         self.delivery
             .begin_pending_reply(&self.token)
@@ -460,6 +646,7 @@ impl Work {
     }
 
     unsafe fn publish_inline_error(&mut self, handler: *mut ExecNtHandler) -> bool {
+        if !self.source_current(true) { self.uncertain = true; return false; }
         let (status, _) = self.terminal.expect("inline read error");
         if !self.packet_prepared {
             if wire::publish_inline_terminal(&mut self.packet, self.token, status, &[]).is_err() {
@@ -470,8 +657,10 @@ impl Work {
             }
             self.packet_prepared = true;
         }
-        if !crate::win32k_subsystem::publish_provider_pool_packet(self.lease, &self.packet) {
-            return false;
+        match crate::win32k_subsystem::try_publish_root_provider_pool_packet(self.lease, &self.packet) {
+            Ok(()) => {},
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return false,
+            Err(_) => { self.uncertain = true; return false; }
         }
         if let Some(previous) = self.prior_file_signal {
             (*handler)
@@ -495,10 +684,12 @@ impl Work {
     }
 
     unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+        if self.uncertain { return false; }
         if !self.entered {
             if self.cancelled() {
                 return self.finish_cancelled(handler);
             }
+            if !self.source_current(true) { self.uncertain = true; return false; }
             self.entered = true;
             self.delivery
                 .submitted(&self.token)
@@ -628,6 +819,7 @@ impl Work {
         if self.ack_claimed {
             return self.ack_retry && self.acknowledge_and_retire(handler);
         }
+        if !self.source_current(false) { self.uncertain = true; return false; }
         let bytes = self
             .delivery
             .begin_output(&self.token)
@@ -807,10 +999,14 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
 }
 
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) {
+    let _ = redrive_capture();
     let _ = redrive_one(handler, false);
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
+    if next_capture_deadline().is_some_and(|deadline| crate::monotonic_time_100ns() >= deadline) {
+        return true;
+    }
     (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
             && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
@@ -818,6 +1014,7 @@ pub(super) unsafe fn nested_work_ready() -> bool {
 }
 
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
+    if redrive_capture() { return true; }
     let trace = NESTED_READY_TRACE.fetch_add(1, Ordering::Relaxed);
     if trace < 8 {
         print_str(b"[win32k-async-read] nested-ready\n");
