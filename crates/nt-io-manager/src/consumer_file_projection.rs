@@ -221,6 +221,40 @@ impl PreparedConsumerFileReference {
         })
     }
 
+    /// A second Call may have prepared its own File reference while the first Call was
+    /// still building this FileObject. Adopt that already owned reference after the
+    /// opening handle closes, without opening the handle again or creating another body.
+    /// Refusal returns the exact receipt for checked release or retry.
+    pub fn adopt_existing<P>(
+        self,
+        io: &mut IoManager<P>,
+        projection: &mut ConsumerFileProjection,
+    ) -> Result<u64, (NtStatus, Self)> {
+        let preflight = (|| {
+            io.validate_file_reference(&self.reference)?;
+            if projection.identity.file_id() != self.file
+                || projection.identity.domain() != self.domain
+                || projection.device.device_id() != self.device
+                || projection.device.domain() != self.domain
+            {
+                return Err(NtStatus::INVALID_HANDLE);
+            }
+            projection.validate_live(io)?;
+            let file = io.file(self.file).ok_or(NtStatus::INVALID_HANDLE)?;
+            if file.device_id != self.device || file.close_dispatched || file.state == FileState::Closed {
+                return Err(NtStatus::FILE_CLOSED);
+            }
+            projection.references.try_reserve(1)
+                .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+            Ok(())
+        })();
+        if let Err(status) = preflight {
+            return Err((status, self));
+        }
+        projection.references.push(self.reference);
+        Ok(projection.identity.address())
+    }
+
     /// Release an unadopted pre-wait owner; failed checked release returns it for retry.
     pub fn release<P>(mut self, io: &mut IoManager<P>) -> Result<(), (NtStatus, Self)> {
         io.release_file_reference(&mut self.reference)
@@ -327,6 +361,10 @@ impl ConsumerFileProjection {
 
     pub fn pointer_reference_count(&self) -> usize {
         self.references.len()
+    }
+
+    pub fn opening_handle_is_open(&self) -> bool {
+        self.handle_open
     }
 
     pub fn is_ready_to_retire(&self) -> bool {
@@ -543,6 +581,58 @@ mod tests {
         let flags = u32::from_le_bytes(bytes[0x50..0x54].try_into().unwrap());
         assert_eq!(flags & 0x1003e, before.mode.wdm_mode_flags().unwrap());
 
+        projection.dereference(&mut io, identity).unwrap();
+        projection.retire(&mut io).unwrap();
+        io.pump();
+        assert_eq!(io.file_reference_count(file), 0);
+    }
+
+    #[test]
+    fn second_prepared_reference_joins_one_projection_after_handle_close() {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let first = ConsumerFileProjection::prepare_handle_reference(&mut io, file, device, domain).unwrap();
+        let second = ConsumerFileProjection::prepare_handle_reference(&mut io, file, device, domain).unwrap();
+        assert_eq!(io.file_reference_count(file), 2);
+        io.close(client, handle).unwrap();
+        let registration = io.bind_hosted_device_pointer(domain, 0x6000, device).unwrap();
+        let identity = first.bind_file_identity(&mut io, 0x5000).unwrap();
+        let mut bytes = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        let mut projection = first.adopt(&mut io, identity, registration, &mut bytes)
+            .unwrap_or_else(|(status, _)| panic!("first adoption failed: {status:?}"));
+        let pointer = second.adopt_existing(&mut io, &mut projection)
+            .unwrap_or_else(|(status, _)| panic!("second adoption failed: {status:?}"));
+        assert_eq!(pointer, 0x5000);
+        assert_eq!(projection.pointer_reference_count(), 2);
+        assert_eq!(io.file_reference_count(file), 2);
+        assert!(!projection.is_ready_to_retire());
+        projection.dereference(&mut io, identity).unwrap();
+        projection.dereference(&mut io, identity).unwrap();
+        projection.retire(&mut io).unwrap();
+        io.pump();
+        assert_eq!(io.file_reference_count(file), 0);
+    }
+
+    #[test]
+    fn existing_projection_rejects_wrong_domain_and_manager_without_losing_owner() {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let other_domain = io.register_hosted_domain();
+        let first = ConsumerFileProjection::prepare_handle_reference(&mut io, file, device, domain).unwrap();
+        let second = ConsumerFileProjection::prepare_handle_reference(&mut io, file, device, other_domain).unwrap();
+        let registration = io.bind_hosted_device_pointer(domain, 0x6000, device).unwrap();
+        let identity = first.bind_file_identity(&mut io, 0x5000).unwrap();
+        let mut bytes = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        let mut projection = first.adopt(&mut io, identity, registration, &mut bytes)
+            .unwrap_or_else(|(status, _)| panic!("first adoption failed: {status:?}"));
+        let mut foreign_manager = IoManager::new(MockObjectPort::new());
+        let (status, second) = second.adopt_existing(&mut foreign_manager, &mut projection).unwrap_err();
+        assert_eq!(status, NtStatus::INVALID_PARAMETER);
+        let (status, second) = second.adopt_existing(&mut io, &mut projection).unwrap_err();
+        assert_eq!(status, NtStatus::INVALID_HANDLE);
+        assert_eq!(io.file_reference_count(file), 2);
+        assert_eq!(projection.pointer_reference_count(), 1);
+        second.release(&mut io).unwrap_or_else(|(status, _)| panic!("release failed: {status:?}"));
+        io.close(client, handle).unwrap();
+        projection.handle_closed(identity).unwrap();
         projection.dereference(&mut io, identity).unwrap();
         projection.retire(&mut io).unwrap();
         io.pump();

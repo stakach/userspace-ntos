@@ -42,6 +42,7 @@ pub(crate) use services::{
     wake_gdi_image_service, wake_service,
     wake_win32k_subject_assign_service,
     wake_file_object_device_name_service,
+    wake_file_object_reference_handle_service,
 };
 
 #[path = "component_ingress_retirement.rs"]

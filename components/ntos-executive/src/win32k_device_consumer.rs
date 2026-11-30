@@ -315,6 +315,27 @@ pub(crate) unsafe fn ensure_projection(device: nt_io_manager::DeviceId) -> Resul
     }
 }
 
+/// Return the exact enduring Device pointer receipt for a File builder after the one-attempt
+/// projection step. The File owner adopts its own reference separately.
+pub(crate) unsafe fn file_device_registration(
+    device: nt_io_manager::DeviceId,
+    domain: HostedDomainIdentity,
+) -> Result<nt_io_manager::HostedDevicePointerRegistration, i32> {
+    let consumer = live_consumer()?;
+    if consumer.domain != domain {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+    let row = consumer.projections.iter().find(|row| row.device == device && row.bound)
+        .ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+    let registration = row.registration.ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+    if registration.address() != row.address
+        || io_manager_mut().hosted_device_pointer_registration(domain, row.address) != Some(registration)
+    {
+        return Err(STATUS_INVALID_DEVICE_REQUEST);
+    }
+    Ok(registration)
+}
+
 #[cfg(feature = "source-irp-integration")]
 pub(crate) unsafe fn try_retain_probe_projection(
     device: nt_io_manager::DeviceId,
@@ -421,16 +442,6 @@ pub(crate) unsafe fn create_file_projection(
     .map_err(|status| status.raw())
 }
 
-pub(crate) unsafe fn reference_file_by_handle(
-    projection: &mut nt_io_manager::consumer_file_projection::ConsumerFileProjection,
-    identity: nt_io_manager::HostedFileIdentity,
-) -> Result<u64, i32> {
-    live_consumer()?;
-    projection
-        .reference_by_handle(io_manager_mut(), identity)
-        .map_err(|status| status.raw())
-}
-
 pub(crate) unsafe fn reference_file_by_pointer(
     projection: &mut nt_io_manager::consumer_file_projection::ConsumerFileProjection,
     identity: nt_io_manager::HostedFileIdentity,
@@ -492,7 +503,10 @@ pub(crate) unsafe fn retire_file_projection(
     }
     io_manager_mut()
         .unbind_hosted_file_identity(identity)
-        .map(|_| ())
+        .and_then(|outcome| match outcome {
+            nt_io_manager::HostedFileUnbindOutcome::Removed => Ok(()),
+            _ => Err(nt_status::NtStatus::INVALID_HANDLE),
+        })
         .map_err(|status| status.raw())
 }
 

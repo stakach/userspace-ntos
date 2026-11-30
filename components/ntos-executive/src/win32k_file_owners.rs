@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 use core::ptr::{addr_of, addr_of_mut};
 
 use nt_io_manager::{
-    consumer_file_projection::ConsumerFileProjection, DeviceId, FileId, FileReference,
+    consumer_file_projection::{ConsumerFileProjection, PreparedConsumerFileReference},
+    DeviceId, FileId, FileReference,
     HostedDomainIdentity, HostedFileIdentity, HostedFilePublicationLease, HostedFileWaitLeaseLedger,
     WDM_X64_FILE_OBJECT_EVENT_OFFSET, WDM_X64_FILE_OBJECT_EVENT_SIGNAL_STATE_OFFSET,
     WDM_X64_FILE_OBJECT_SIZE,
@@ -20,6 +21,14 @@ enum Phase {
     Building,
     Live,
     Retiring,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildError {
+    BusyNoEffect,
+    Indeterminate,
+    Status(i32),
 }
 
 struct Row {
@@ -28,11 +37,15 @@ struct Row {
     handle: u64,
     file_id: FileId,
     device_id: DeviceId,
+    domain: HostedDomainIdentity,
     address: u64,
     allocation: Option<crate::win32k_subsystem::RootProviderPoolAllocation>,
     identity: Option<HostedFileIdentity>,
     projection: Option<ConsumerFileProjection>,
     phase: Phase,
+    pending: usize,
+    handle_closed: bool,
+    failure: Option<i32>,
 }
 
 static mut ROWS: Vec<Row> = Vec::new();
@@ -244,25 +257,98 @@ pub(crate) unsafe fn sync_event_signal(file_id: u64, signaled: bool) {
     }
 }
 
-unsafe fn build(id: u64) -> Result<(), i32> {
-    let (file_id, device_id) = {
-        let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-        (row.file_id, row.device_id)
+/// Each call owns a separately prepared canonical File reference. The first caller builds one
+/// consumer-local body; later callers adopt their already owned references into that same body.
+/// A pool Busy leaves the Building row and its exact allocation receipts unchanged.
+pub(crate) unsafe fn try_build(
+    id: u64,
+    prepared: &mut Option<PreparedConsumerFileReference>,
+) -> Result<u64, BuildError> {
+    let owner = row(id).ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
+    if let Some(status) = owner.failure {
+        return Err(BuildError::Status(status));
+    }
+    if owner.phase == Phase::Uncertain {
+        return Err(BuildError::Indeterminate);
+    }
+    let (file_id, device_id) = (owner.file_id, owner.device_id);
+    let receipt = prepared.as_ref().ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
+    if receipt.file_id() != file_id || receipt.device_id() != device_id
+        || receipt.domain() != owner.domain
+    {
+        return Err(BuildError::Status(STATUS_INVALID_HANDLE));
+    }
+    if let Some(projection) = row(id).and_then(|owner| owner.projection.as_mut()) {
+        let receipt = prepared.take().ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
+        return match receipt.adopt_existing(io_manager_mut(), projection) {
+            Ok(pointer) => Ok(pointer),
+            Err((status, receipt)) => {
+                *prepared = Some(receipt);
+                Err(BuildError::Status(status.raw()))
+            }
+        };
+    }
+    if row(id).is_some_and(|owner| owner.phase != Phase::Building) {
+        return Err(BuildError::Status(STATUS_INVALID_HANDLE));
+    }
+    win32k_device_consumer::try_ensure_projection(device_id).map_err(|error| match error {
+        win32k_device_consumer::ProjectionError::BusyNoEffect => BuildError::BusyNoEffect,
+        win32k_device_consumer::ProjectionError::Indeterminate => BuildError::Indeterminate,
+        win32k_device_consumer::ProjectionError::Status(status) => BuildError::Status(status),
+    })?;
+    try_allocate_file_body(id)?;
+    let address = row(id).ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?.address;
+    if row(id).is_some_and(|owner| owner.identity.is_none()) {
+        let identity = receipt.bind_file_identity(io_manager_mut(), address)
+            .map_err(|status| BuildError::Status(status.raw()))?;
+        row(id).ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?.identity = Some(identity);
+    }
+    let identity = row(id).and_then(|owner| owner.identity)
+        .ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
+    let registration = win32k_device_consumer::file_device_registration(device_id, receipt.domain())
+        .map_err(BuildError::Status)?;
+    let bytes = core::slice::from_raw_parts_mut(address as *mut u8, WDM_X64_FILE_OBJECT_SIZE);
+    let receipt = prepared.take().ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
+    let projection = match receipt.adopt(io_manager_mut(), identity, registration, bytes) {
+        Ok(projection) => projection,
+        Err((status, receipt)) => {
+            *prepared = Some(receipt);
+            return Err(BuildError::Status(status.raw()));
+        }
     };
-    let _ = win32k_device_consumer::ensure_projection(device_id)?;
-    let allocation = crate::win32k_subsystem::allocate_root_provider_pool_allocation(WDM_X64_FILE_OBJECT_SIZE as u64)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    let address = allocation.address();
-    let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-    owner.address = address;
+    let owner = row(id).ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
+    owner.projection = Some(projection);
+    if owner.handle_closed && owner.projection.as_ref().is_some_and(|projection| projection.opening_handle_is_open()) {
+        // Adoption already consumed a canonical pointer reference. An impossible close
+        // mismatch cannot be reported as an ordinary failed build or replayed safely.
+        if owner.projection.as_mut().is_none_or(|projection| projection.handle_closed(identity).is_err()) {
+            owner.phase = Phase::Uncertain;
+            return Err(BuildError::Indeterminate);
+        }
+    }
+    owner.phase = if owner.handle_closed { Phase::Retiring } else { Phase::Live };
+    Ok(address)
+}
+
+/// The only native pool allocation for a File body. A held component gate returns Busy with
+/// no partial Row or allocator effect; a successful receipt is recorded before publication.
+unsafe fn try_allocate_file_body(id: u64) -> Result<(), BuildError> {
+    if row(id).is_some_and(|owner| owner.allocation.is_some()) {
+        return Ok(());
+    }
+    let allocation = crate::win32k_subsystem::try_allocate_root_provider_pool_allocation(
+        WDM_X64_FILE_OBJECT_SIZE as u64,
+    ).map_err(|error| match error {
+        crate::win32k_subsystem::RootPoolError::BusyNoEffect => BuildError::BusyNoEffect,
+        crate::win32k_subsystem::RootPoolError::Indeterminate => BuildError::Indeterminate,
+        crate::win32k_subsystem::RootPoolError::InvalidIdentity =>
+            BuildError::Status(STATUS_INVALID_HANDLE),
+        crate::win32k_subsystem::RootPoolError::InsufficientResources =>
+            BuildError::Status(STATUS_INSUFFICIENT_RESOURCES),
+    })?;
+    let owner = row(id).ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
+    owner.address = allocation.address();
     owner.allocation = Some(allocation);
-    let identity = win32k_device_consumer::bind_file_projection(address, file_id, device_id)?;
-    row(id).ok_or(STATUS_INVALID_HANDLE)?.identity = Some(identity);
-    win32k_device_consumer::write_file_projection(identity, device_id)?;
-    let projection = win32k_device_consumer::create_file_projection(identity, device_id)?;
-    let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-    row.projection = Some(projection);
-    row.phase = Phase::Live;
     Ok(())
 }
 
@@ -272,7 +358,7 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
         return Err(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-    if owner.phase != Phase::Retiring {
+    if owner.phase != Phase::Retiring || owner.pending != 0 {
         return Err(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     if let Some(projection) = owner.projection.as_mut() {
@@ -288,9 +374,18 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
         owner.identity = None;
     }
     if let Some(allocation) = owner.allocation {
-        if allocation.address() != owner.address
-            || !crate::win32k_subsystem::retire_root_provider_pool_allocation(allocation) {
-            return Err(nt_status::NtStatus::DEVICE_BUSY.raw());
+        if allocation.address() != owner.address {
+            owner.phase = Phase::Uncertain;
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation) {
+            Ok(()) => {},
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) =>
+                return Err(nt_status::NtStatus::DEVICE_BUSY.raw()),
+            Err(_) => {
+                owner.phase = Phase::Uncertain;
+                return Err(STATUS_INVALID_HANDLE);
+            }
         }
         owner.address = 0;
         owner.allocation = None;
@@ -300,15 +395,17 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
     Ok(())
 }
 
-/// Called only after the ingress has authenticated win32k's physical service lane.
-pub(crate) unsafe fn reference_handle(
+/// Admission authenticates a typed process handle and retains a canonical File before a
+/// retained service Reply is parked. No native pool effect occurs here.
+pub(crate) unsafe fn prepare_reference_handle(
     caller: NativeHandleCaller,
     handle: u64,
     access: u32,
     mode: u8,
-) -> (i32, u64, u32, u32) {
+    domain: HostedDomainIdentity,
+) -> Result<(u64, PreparedConsumerFileReference, u32, u32), i32> {
     let _durable = crate::allocator::enter_durable();
-    let result = (|| -> Result<(u64, u32, u32), i32> {
+    (|| -> Result<(u64, PreparedConsumerFileReference, u32, u32), i32> {
         if mode > 1 {
             return Err(STATUS_INVALID_PARAMETER);
         }
@@ -333,38 +430,66 @@ pub(crate) unsafe fn reference_handle(
         }
         if let Some(id) = id_for_handle(owner, handle, file_id) {
             let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-            if row.device_id != device_id || row.phase != Phase::Live {
+            if row.device_id != device_id || row.domain != domain || row.phase == Phase::Uncertain
+                || row.failure.is_some() || row.handle_closed
+            {
                 return Err(STATUS_INVALID_HANDLE);
             }
-            let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
-            let projection = row.projection.as_mut().ok_or(STATUS_INVALID_HANDLE)?;
-            let pointer = win32k_device_consumer::reference_file_by_handle(projection, identity)?;
-            return Ok((pointer, grant, attributes));
+            let next = row.pending.checked_add(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let receipt = ConsumerFileProjection::prepare_handle_reference(
+                io_manager_mut(), file_id, device_id, domain,
+            ).map_err(|status| status.raw())?;
+            row.pending = next;
+            return Ok((id, receipt, grant, attributes));
         }
         let next = (*addr_of!(NEXT_ID)).checked_add(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         rows().try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let receipt = ConsumerFileProjection::prepare_handle_reference(
+            io_manager_mut(), file_id, device_id, domain,
+        ).map_err(|status| status.raw())?;
         let id = *addr_of!(NEXT_ID);
         rows().push(Row {
-            id, owner, handle, file_id, device_id, address: 0, allocation: None,
+            id, owner, handle, file_id, device_id, domain, address: 0, allocation: None,
             identity: None, projection: None, phase: Phase::Building,
+            pending: 1, handle_closed: false, failure: None,
         });
         *addr_of_mut!(NEXT_ID) = next;
-        if let Err(status) = build(id) {
-            row(id).ok_or(STATUS_INVALID_HANDLE)?.phase = Phase::Retiring;
-            let _ = retire(id);
-            return Err(status);
+        Ok((id, receipt, grant, attributes))
+    })()
+}
+
+pub(crate) unsafe fn fail_build(id: u64, status: i32) {
+    if let Some(owner) = row(id) {
+        if owner.phase == Phase::Building {
+            owner.failure = Some(status);
+            owner.phase = Phase::Retiring;
         }
-        let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-        let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
-        let pointer = win32k_device_consumer::reference_file_by_handle(
-            row.projection.as_mut().ok_or(STATUS_INVALID_HANDLE)?, identity,
-        )?;
-        Ok((pointer, grant, attributes))
-    })();
-    match result {
-        Ok((pointer, grant, attributes)) => (STATUS_SUCCESS, pointer, grant, attributes),
-        Err(status) => (status, 0, 0, 0),
     }
+}
+
+pub(crate) unsafe fn quarantine_build(id: u64) {
+    if let Some(owner) = row(id) {
+        owner.phase = Phase::Uncertain;
+    }
+}
+
+pub(crate) unsafe fn finish_pending(id: u64) -> Result<(), i32> {
+    let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
+    owner.pending = owner.pending.checked_sub(1).ok_or(STATUS_INVALID_HANDLE)?;
+    if owner.pending == 0 && owner.phase == Phase::Building {
+        owner.phase = Phase::Retiring;
+    }
+    if owner.pending == 0 && owner.phase == Phase::Retiring {
+        let _ = retire(id);
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn rollback_adopted_reference(id: u64) -> Result<(), i32> {
+    let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
+    let identity = owner.identity.ok_or(STATUS_INVALID_HANDLE)?;
+    let projection = owner.projection.as_mut().ok_or(STATUS_INVALID_HANDLE)?;
+    win32k_device_consumer::dereference_file_owner(projection, identity)
 }
 
 pub(crate) unsafe fn reference_pointer(domain: HostedDomainIdentity, address: u64) -> Result<u64, i32> {
@@ -448,8 +573,9 @@ pub(crate) unsafe fn handle_closed(
             let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
             row.projection.as_mut().ok_or(STATUS_INVALID_HANDLE)?
                 .handle_closed(identity).map_err(|status| status.raw())?;
+            row.phase = Phase::Retiring;
         }
-        row.phase = Phase::Retiring;
+        row.handle_closed = true;
     }
     redrive();
     Ok(())

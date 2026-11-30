@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_process::native_handle::NativeHandleCaller;
+use nt_io_manager::consumer_file_projection::PreparedConsumerFileReference;
 use spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalDomain, PhysicalSource};
 
 const STATUS_INVALID_HANDLE: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
@@ -39,6 +40,197 @@ struct DeviceNameWork {
 static mut DEVICE_NAME_WORK: Vec<DeviceNameWork> = Vec::new();
 static DEVICE_NAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DEVICE_NAME_NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
+
+enum FileReferencePhase { Build, ReleaseOwner, ReadyReply, ReplyEntered, CancelCleanup }
+
+/// One physical Call and one preheld canonical File reference per handle-reference request.
+struct FileReferenceWork {
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    source: PhysicalSource,
+    caller: NativeHandleCaller,
+    handle: u64,
+    row_id: u64,
+    prepared: Option<PreparedConsumerFileReference>,
+    granted: u32,
+    attributes: u32,
+    status: i32,
+    pointer: u64,
+    phase: FileReferencePhase,
+    uncertain: bool,
+}
+
+static mut FILE_REFERENCE_WORK: Vec<FileReferenceWork> = Vec::new();
+
+/// Complete typed handle admission before parking; the original Reply remains the only
+/// delivery authority. Pool work starts later in `FileReferenceWork::advance`.
+unsafe fn submit_file_reference(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, source: PhysicalSource,
+    caller: NativeHandleCaller, handle: u64, access: u32, mode: u8,
+) -> Option<(i32, u64, u64, u64)> {
+    let PhysicalDomain::Provider { catalog, domain: provider } = source.domain else {
+        return Some((STATUS_INVALID_HANDLE, 0, 0, 0));
+    };
+    let domain = match crate::driver_launch::win32k_device_consumer::retained_consumer_domain(
+        catalog, provider, source.pml4,
+    ) {
+        Ok(domain) => domain,
+        Err(status) => return Some((status, 0, 0, 0)),
+    };
+    let _durable = crate::allocator::enter_durable();
+    let token = match runtime::next_service_wait_token() {
+        Ok(token) if token != 0 => token,
+        _ => return Some((STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0)),
+    };
+    let rows = &mut *core::ptr::addr_of_mut!(FILE_REFERENCE_WORK);
+    if rows.try_reserve(1).is_err() {
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0));
+    }
+    let (row_id, prepared, granted, attributes) =
+        match crate::driver_launch::win32k_file_owners::prepare_reference_handle(
+            caller, handle, access, mode, domain,
+        ) {
+            Ok(prepared) => prepared,
+            Err(status) => return Some((status, 0, 0, 0)),
+        };
+    rows.push(FileReferenceWork {
+        route, dispatch, reply, token, source, caller, handle, row_id,
+        prepared: Some(prepared), granted, attributes,
+        status: 0, pointer: 0, phase: FileReferencePhase::Build, uncertain: false,
+    });
+    if runtime::park_retained_service(route, token).is_err() {
+        let mut work = rows.pop().expect("unparked File reference owner");
+        if work.release_prepared().is_err() {
+            work.uncertain = true;
+            rows.push(work);
+        } else {
+            let _ = crate::driver_launch::win32k_file_owners::finish_pending(row_id);
+        }
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0));
+    }
+    DEVICE_NAME_NEXT_RETRY.store(crate::monotonic_time_100ns(), Ordering::Release);
+    None
+}
+
+impl FileReferenceWork {
+    unsafe fn source_current(&self) -> bool {
+        let provider_current = match self.source.domain {
+            PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        provider_current
+            && runtime::physical_source(self.route).ok() == Some(self.source)
+            && runtime::dispatch(self.route).ok() == Some(self.dispatch)
+            && runtime::parked_service_wait_identity(self.route, self.dispatch)
+                .ok().flatten() == Some((self.reply, self.token))
+    }
+
+    unsafe fn release_prepared(&mut self) -> Result<(), i32> {
+        let Some(receipt) = self.prepared.take() else { return Ok(()); };
+        match receipt.release(crate::driver_launch::io_manager_mut()) {
+            Ok(()) => Ok(()),
+            Err((status, receipt)) => {
+                self.prepared = Some(receipt);
+                Err(status.raw())
+            }
+        }
+    }
+
+    unsafe fn advance(&mut self) -> DeviceNameStep {
+        if self.uncertain { return DeviceNameStep::Wait; }
+        if !matches!(self.phase, FileReferencePhase::CancelCleanup)
+            && runtime::retained_service_cancelled(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+            if runtime::acknowledge_retained_service_cancellation(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return DeviceNameStep::Wait; }
+            self.phase = FileReferencePhase::CancelCleanup;
+        }
+        if matches!(self.phase, FileReferencePhase::CancelCleanup) {
+            if self.release_prepared().is_err() { return DeviceNameStep::Wait; }
+            if self.pointer != 0 {
+                if crate::driver_launch::win32k_file_owners::rollback_adopted_reference(
+                    self.row_id,
+                ).is_err() { return DeviceNameStep::Wait; }
+                self.pointer = 0;
+            }
+            if crate::driver_launch::win32k_file_owners::finish_pending(self.row_id).is_err() {
+                self.uncertain = true;
+                return DeviceNameStep::Wait;
+            }
+            return DeviceNameStep::Finished;
+        }
+        if matches!(self.phase, FileReferencePhase::ReplyEntered) {
+            let acknowledged = match runtime::reconcile_retained_service_reply(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+                Ok(acknowledged) => acknowledged,
+                Err(_) => { self.uncertain = true; return DeviceNameStep::Wait; }
+            };
+            if !acknowledged { return DeviceNameStep::Wait; }
+            if runtime::retire_stopped_acknowledged_retained_service(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_err() { self.uncertain = true; return DeviceNameStep::Wait; }
+            if crate::driver_launch::win32k_file_owners::finish_pending(self.row_id).is_err() {
+                self.uncertain = true;
+                return DeviceNameStep::Wait;
+            }
+            return DeviceNameStep::Finished;
+        }
+        if !self.source_current() { self.uncertain = true; return DeviceNameStep::Wait; }
+        match self.phase {
+            FileReferencePhase::Build => match crate::driver_launch::win32k_file_owners::try_build(
+                self.row_id, &mut self.prepared,
+            ) {
+                Ok(pointer) => {
+                    self.status = 0;
+                    self.pointer = pointer;
+                    self.phase = FileReferencePhase::ReadyReply;
+                    DeviceNameStep::Progress
+                }
+                Err(crate::driver_launch::win32k_file_owners::BuildError::BusyNoEffect) =>
+                    DeviceNameStep::Wait,
+                Err(crate::driver_launch::win32k_file_owners::BuildError::Indeterminate) => {
+                    crate::driver_launch::win32k_file_owners::quarantine_build(self.row_id);
+                    self.uncertain = true;
+                    DeviceNameStep::Wait
+                }
+                Err(crate::driver_launch::win32k_file_owners::BuildError::Status(status)) => {
+                    crate::driver_launch::win32k_file_owners::fail_build(self.row_id, status);
+                    self.status = status;
+                    self.granted = 0;
+                    self.attributes = 0;
+                    self.phase = FileReferencePhase::ReleaseOwner;
+                    DeviceNameStep::Progress
+                }
+            },
+            FileReferencePhase::ReleaseOwner => {
+                if self.release_prepared().is_err() { return DeviceNameStep::Wait; }
+                self.phase = FileReferencePhase::ReadyReply;
+                DeviceNameStep::Progress
+            }
+            FileReferencePhase::ReadyReply => {
+                self.phase = FileReferencePhase::ReplyEntered;
+                if runtime::wake_file_object_reference_handle_service(
+                    self.route, self.dispatch, self.reply, self.token,
+                    self.status, self.pointer, self.granted as u64, self.attributes as u64,
+                ).is_err() && matches!(runtime::retained_service_reply_not_entered(
+                    self.route, self.dispatch, self.reply, self.token,
+                ), Ok(true)) {
+                    self.phase = FileReferencePhase::ReadyReply;
+                    return DeviceNameStep::Wait;
+                }
+                DeviceNameStep::Progress
+            }
+            FileReferencePhase::ReplyEntered | FileReferencePhase::CancelCleanup => unreachable!(),
+        }
+    }
+}
 
 /// Admission only records the packet and parks its original Reply. No pool read occurs here.
 unsafe fn submit_device_name(
@@ -233,14 +425,16 @@ impl DeviceNameWork {
 pub(crate) fn device_name_next_deadline() -> Option<u64> {
     (crate::service_sec_image::section_create_handler_available()
         && (DEVICE_NAME_ACTIVE.load(Ordering::Acquire)
-        || unsafe { (&*core::ptr::addr_of!(DEVICE_NAME_WORK)).iter().any(|work| !work.uncertain) })
+        || unsafe { (&*core::ptr::addr_of!(DEVICE_NAME_WORK)).iter().any(|work| !work.uncertain)
+            || (&*core::ptr::addr_of!(FILE_REFERENCE_WORK)).iter().any(|work| !work.uncertain) })
     )
         .then(|| DEVICE_NAME_NEXT_RETRY.load(Ordering::Acquire))
 }
 
 pub(crate) fn device_name_has_outstanding() -> bool {
     DEVICE_NAME_ACTIVE.load(Ordering::Acquire)
-        || unsafe { !(&*core::ptr::addr_of!(DEVICE_NAME_WORK)).is_empty() }
+        || unsafe { !(&*core::ptr::addr_of!(DEVICE_NAME_WORK)).is_empty()
+            || !(&*core::ptr::addr_of!(FILE_REFERENCE_WORK)).is_empty() }
 }
 
 pub(crate) fn device_name_wake_due(now: u64) -> u64 {
@@ -257,24 +451,37 @@ pub(crate) unsafe fn redrive_device_name() -> bool {
         || !device_name_nested_ready()
         || DEVICE_NAME_ACTIVE.swap(true, Ordering::AcqRel) { return false; }
     let _durable = crate::allocator::enter_durable();
-    let mut work = {
+    let device_work = {
         let rows = &mut *core::ptr::addr_of_mut!(DEVICE_NAME_WORK);
-        let Some(index) = rows.iter().position(|work| !work.uncertain) else {
-            DEVICE_NAME_ACTIVE.store(false, Ordering::Release);
-            return false;
-        };
-        rows.remove(index)
+        rows.iter().position(|work| !work.uncertain).map(|index| rows.remove(index))
     };
     let mut progressed = false;
-    let mut finished = false;
-    for _ in 0..5 {
-        match work.advance() {
-            DeviceNameStep::Progress => progressed = true,
-            DeviceNameStep::Wait => break,
-            DeviceNameStep::Finished => { progressed = true; finished = true; break; }
+    if let Some(mut work) = device_work {
+        let mut finished = false;
+        for _ in 0..5 {
+            match work.advance() {
+                DeviceNameStep::Progress => progressed = true,
+                DeviceNameStep::Wait => break,
+                DeviceNameStep::Finished => { progressed = true; finished = true; break; }
+            }
         }
+        if !finished { (&mut *core::ptr::addr_of_mut!(DEVICE_NAME_WORK)).push(work); }
     }
-    if !finished { (&mut *core::ptr::addr_of_mut!(DEVICE_NAME_WORK)).push(work); }
+    let reference_work = {
+        let rows = &mut *core::ptr::addr_of_mut!(FILE_REFERENCE_WORK);
+        rows.iter().position(|work| !work.uncertain).map(|index| rows.remove(index))
+    };
+    if let Some(mut work) = reference_work {
+        let mut finished = false;
+        for _ in 0..5 {
+            match work.advance() {
+                DeviceNameStep::Progress => progressed = true,
+                DeviceNameStep::Wait => break,
+                DeviceNameStep::Finished => { progressed = true; finished = true; break; }
+            }
+        }
+        if !finished { (&mut *core::ptr::addr_of_mut!(FILE_REFERENCE_WORK)).push(work); }
+    }
     DEVICE_NAME_NEXT_RETRY.store(crate::monotonic_time_100ns().saturating_add(RETRY_100NS), Ordering::Release);
     DEVICE_NAME_ACTIVE.store(false, Ordering::Release);
     progressed
@@ -446,11 +653,14 @@ pub(crate) unsafe fn service_win32k_file_object_request(
             let (Ok(access), Ok(mode)) = (u32::try_from(access), u8::try_from(mode)) else {
                 return Some((nt_process::STATUS_INVALID_PARAMETER as i32, 0, 0, 0));
             };
-            let (status, pointer, granted, attributes) =
-                crate::driver_launch::win32k_file_owners::reference_handle(
-                    caller, object, access, mode,
-                );
-            Some((status, pointer, granted as u64, attributes as u64))
+            let source = match crate::provider_service_ingress::physical_win32k_provider(
+                channel, route, dispatch,
+            ) {
+                Ok(source) => source,
+                Err(status) => return Some((status as i32, 0, 0, 0)),
+            };
+            submit_file_reference(route, dispatch, reply_cap, source, caller,
+                object, access, mode)
         }
         _ => Some((nt_process::STATUS_INVALID_PARAMETER as i32, 0, 0, 0)),
     }
