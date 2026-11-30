@@ -724,6 +724,31 @@ unsafe fn drive_entered_pump(
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 4, Some(&result));
         trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 4, Some(&result));
     }
+    // A semantic service can park the worker's exact Call before shared receive sees the wait.
+    // The File owner already retains this invocation; attach the authenticated wait to its
+    // receive-only continuation instead of treating the unfinished result as a fault wall.
+    if result.provider_wait_suspended() && result.provider_wait_request.is_none()
+        && channel.caps.parked_dispatch_yield && parent.is_none()
+    {
+        let parked = route.and_then(|route| runtime::dispatch(route).ok().and_then(|dispatch|
+            runtime::parked_service_wait_identity(route, dispatch).ok().flatten()
+                .map(|(reply, token)| crate::win32k_glue::ServiceWaitYield {
+                    route, dispatch, reply, token,
+                })));
+        let promoted = parked.is_some_and(|wait| {
+            if !result.promote_deferred_service_wait(wait) {
+                return false;
+            }
+            // Shared receive may have adopted a later Call after the entry snapshot.
+            // Retain the Reply authenticated by the live parked-service owner.
+            channel.reply_cap = wait.reply;
+            true
+        });
+        if !promoted {
+            refusal::retain_uncertain(
+                refusal::Invariant::YieldedReceiveContinuation, channel, &mut result, false);
+        }
+    }
     // The provider parked a wait inside this File dispatch: leave the root loop running and
     // keep the receive half for the File owner (#420, #427 A).
     if let Some(wait) = result.service_wait_yield.filter(|wait|

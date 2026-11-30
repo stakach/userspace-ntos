@@ -79325,10 +79325,20 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     scsi_srb_pump_timing.enter_pump();
     let mode = yielded.as_ref().map(|(_, mode)| *mode);
     let pump = match (mode, scsi_srb_pump_owner.as_ref(), caller) {
-        (Some(FilePumpMode::ChildWork), Some(owner), Some(caller)) =>
-            component_scheduler::hosted_component_pump_observed_child_work(&ch, Some(caller), owner),
-        (Some(FilePumpMode::ChildWork), None, Some(caller)) =>
-            component_scheduler::hosted_component_pump_with_caller_child_work(&ch, caller),
+        (Some(FilePumpMode::ChildWork), owner, Some(caller)) => {
+            // The File row owns this invocation across root child steps and an exact parked
+            // service wait. The scheduler clears this capability under a physical parent.
+            let ch = crate::spawn_hosts::PumpChannel {
+                caps: crate::spawn_hosts::HostCaps { parked_dispatch_yield: true, ..ch.caps },
+                ..ch
+            };
+            match owner {
+                Some(owner) => component_scheduler::hosted_component_pump_observed_child_work(
+                    &ch, Some(caller), owner),
+                None => component_scheduler::hosted_component_pump_with_caller_child_work(
+                    &ch, caller),
+            }
+        }
         (Some(FilePumpMode::Retained), owner, Some(caller)) => {
             // The File row keeps this pump, so a wait the provider parks inside the dispatch
             // may leave the root loop running (#420, #427 A).

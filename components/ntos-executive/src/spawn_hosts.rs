@@ -2581,6 +2581,32 @@ impl PumpResult {
         self.provider_wait_request.is_some() || self.service_deferred
     }
 
+    /// An entered hosted File service may stop on its own retained Call before the shared
+    /// receive observes the wait. Promote that stop only after the ingress owner proves the
+    /// exact parked route, dispatch, Reply and token. The resulting receive continuation never
+    /// resends the original request or service Reply.
+    pub(crate) fn promote_deferred_service_wait(
+        &mut self,
+        wait: crate::win32k_glue::ServiceWaitYield,
+    ) -> bool {
+        if !self.service_deferred || self.provider_wait_request.is_some()
+            || self.service_wait_yield.is_some()
+            || self.refused_before_entry || self.wall_label != 0 || self.wall_exception != 0
+            || self.reply_cap == 0 || self.reply_cap != wait.reply || wait.token == 0
+            || wait.route.identity().lane != wait.dispatch.lane()
+        {
+            return false;
+        }
+        let mut converted = *self;
+        converted.service_deferred = false;
+        converted.service_wait_yield = Some(wait);
+        if !converted.is_service_wait_yield() {
+            return false;
+        }
+        *self = converted;
+        true
+    }
+
     pub(crate) fn receive_yield(&self) -> Option<crate::win32k_glue::ReceiveYield> {
         self.ingress_yield.and_then(PumpIngressYield::receive)
     }
