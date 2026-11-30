@@ -269,6 +269,66 @@ pub(super) fn claim_newest_start_child(epoch: u64) -> Option<StartChildClaim> {
     Some(StartChildClaim { id, parent })
 }
 
+/// Two matching STARTs are enough to prove ambiguity without allocating during a
+/// retained AddDevice turn. These are read-only candidates; the exact kept row is
+/// revalidated when claimed.
+pub(super) fn matching_start_child_candidates(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+) -> [nt_driver_start::StartChildCandidate; 2] {
+    let empty = nt_driver_start::StartChildCandidate {
+        ticket: 0, route, child_ready: false, refused_at_epoch: None,
+    };
+    let mut candidates = [empty; 2];
+    let mut found = 0;
+    kept().inspect_kept(|id, row| {
+        if found == 2 || !start_matches_route(row, route, epoch) { return; }
+        candidates[found] = nt_driver_start::StartChildCandidate {
+            ticket: id, route, child_ready: true, refused_at_epoch: row.refused_child_epoch,
+        };
+        found += 1;
+    });
+    candidates
+}
+
+fn start_matches_route(
+    row: &KeptBackend,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+) -> bool {
+    if !claimable_start_child(row, epoch) { return false; }
+    let Continuation::File(continuation) = &row.continuation else { return false; };
+    continuation.ingress_route == route
+        && instance(continuation.inst).is_some_and(|current| {
+            instance_domain_identity(current) == instance_domain_identity(continuation.d)
+                && current.tcb == route.identity().executor
+        })
+        && hosted_ingress_sources::primary_route(continuation.inst) == Some(route)
+}
+
+/// Remove only the chosen START. A reused ticket or changed physical route never
+/// consumes the owner's child observation.
+pub(super) fn claim_exact_start_child(
+    id: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+) -> Option<StartChildClaim> {
+    let mut eligible = false;
+    kept().inspect_kept(|current, row| {
+        if current == id { eligible = start_matches_route(row, route, epoch); }
+    });
+    if !eligible { return None; }
+    let parent = kept().take_pump(id)?;
+    if !start_matches_route(&parent, route, epoch) {
+        if kept().unfinished(id, parent).is_err() {
+            unreachable!("exact START owner lost its kept backend row");
+        }
+        return None;
+    }
+    trace(b"start-prerequisite-claimed", id);
+    Some(StartChildClaim { id, parent })
+}
+
 /// An admission refusal ran no child. Return the unchanged parent so the root can wait for
 /// the next lane-idle epoch without manufacturing a child observation.
 pub(super) fn release_start_child(mut claim: StartChildClaim, refused_epoch: Option<u64>) {
@@ -283,13 +343,14 @@ pub(super) fn release_start_child(mut claim: StartChildClaim, refused_epoch: Opt
 pub(super) fn deposit_start_child(
     mut claim: StartChildClaim,
     step: crate::service_sec_image::NestedChildStep,
-) -> Result<(), crate::service_sec_image::NestedChildStep> {
+) -> Result<u64, crate::service_sec_image::NestedChildStep> {
     let result = match &mut claim.parent.continuation {
         Continuation::File(continuation) => continuation.record_child_step(step),
         Continuation::VideoFindAdapter(_) => unreachable!("START claim selected video channel"),
     };
+    let id = claim.id;
     release_start_child(claim, None);
-    result
+    result.map(|()| id)
 }
 
 /// Hold room for one FindAdapter pump before it enters, so [`keep_channel`] never allocates.
@@ -354,31 +415,70 @@ pub(super) unsafe fn redrive() -> usize {
     let mut progressed = 0;
     for id in ids {
         // A resume may keep or collect another row: hold no borrow across it.
-        let Some(KeptBackend { continuation, mut output, tail, start_irp_id, refused_child_epoch }) = kept().take_pump(id)
+        let Some(parent) = kept().take_pump(id)
         else { continue };
-        match continuation.resume(&mut output) {
-            Ok(result) => {
-                let result = tail.finish_returned(result);
-                if kept().returned(id, (result, output)).is_err() {
-                    trace(b"unowned-return", id);
-                    continue;
-                }
-                trace(b"returned", id);
-                crate::completion_retry::returned();
-                progressed += 1;
-            }
-            Err(continuation) => {
-                if kept().unfinished(id, KeptBackend { continuation, output, tail, start_irp_id, refused_child_epoch }).is_err() {
-                    trace(b"unowned-pump", id);
-                }
-            }
-        }
+        progressed += usize::from(resume_claimed_backend(id, parent));
     }
     if progressed != 0 {
         // File rows (lifecycle, lower File work) collect on the File delivery retry.
         crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
     }
     progressed
+}
+
+/// Resume one deposited START certificate while its matching AddDevice turn remains
+/// parked. The ordinary redrive's younger-owner and scoped-SCSI fences still apply.
+pub(super) unsafe fn redrive_exact_start(id: u64) -> bool {
+    if !exact_start_resume_allowed() { return false; }
+    let mut eligible = false;
+    kept().inspect_kept(|current, row| {
+        if current == id { eligible = row.start_irp_id.is_some() && row.continuation.retryable(); }
+    });
+    if !eligible { return false; }
+    let Some(parent) = kept().take_pump(id) else { return false; };
+    trace(b"start-prerequisite-resume", id);
+    let returned = resume_claimed_backend(id, parent);
+    if returned {
+        crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
+    }
+    returned
+}
+
+pub(super) unsafe fn exact_start_resume_allowed() -> bool {
+    let unscoped: Option<ActivePendingScsiProofAuthority> = None;
+    if !matches!(
+        nt_hosted_runtime::scoped_resume(pending_scsi_proof_slot(), unscoped),
+        nt_hosted_runtime::ScopedResume::Resume,
+    ) { return false; }
+    if crate::driver_launch::unsettled_queued_callback()
+        || crate::service_sec_image::root_queued_callback_exclusive_pending()
+        || crate::driver_launch::generic_file_pump_unsettled_after(0)
+    { return false; }
+    true
+}
+
+unsafe fn resume_claimed_backend(id: u64, parent: KeptBackend) -> bool {
+    let KeptBackend { continuation, mut output, tail, start_irp_id, refused_child_epoch } = parent;
+    match continuation.resume(&mut output) {
+        Ok(result) => {
+            let result = tail.finish_returned(result);
+            if kept().returned(id, (result, output)).is_err() {
+                trace(b"unowned-return", id);
+                return false;
+            }
+            trace(b"returned", id);
+            crate::completion_retry::returned();
+            true
+        }
+        Err(continuation) => {
+            if kept().unfinished(id, KeptBackend {
+                continuation, output, tail, start_irp_id, refused_child_epoch,
+            }).is_err() {
+                trace(b"unowned-pump", id);
+            }
+            false
+        }
+    }
 }
 
 fn trace(stage: &[u8], id: u64) {

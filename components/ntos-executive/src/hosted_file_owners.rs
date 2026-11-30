@@ -249,6 +249,72 @@ impl Row {
 /// (#427): a nested child refused this way is waiting, not uncertain.
 static ADMISSION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
+/// A File caller can report a certain no-entry refusal only after the prepared IRP has
+/// left the I/O Manager. The aggregate admission counter above advances before that
+/// discard and is therefore not proof that the owner retired (#589).
+#[derive(Clone, Copy)]
+struct NoEntryWitness {
+    irp_id: IrpId,
+    instance: usize,
+    domain: HostedDomainIdentity,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+}
+
+static DISCARDED_NO_ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+// File settlement and root child selection run on the serialized executive turn, as do ROWS.
+static mut LAST_DISCARDED_NO_ENTRY: Option<(u64, NoEntryWitness)> = None;
+
+pub(super) fn discarded_no_entry_sequence() -> u64 {
+    DISCARDED_NO_ENTRY_SEQUENCE.load(Ordering::Acquire)
+}
+
+/// Read the one successful discard made during this root child pass. More than one
+/// refusal, a replaced physical domain, or a changed route is ambiguous and gives no
+/// authority to advance another retained parent.
+pub(super) fn one_discarded_no_entry_since(
+    before: u64,
+    epoch: u64,
+) -> Option<nt_driver_start::RefusedFileChild> {
+    let after = discarded_no_entry_sequence();
+    if after != before.checked_add(1)? { return None; }
+    let (sequence, witness) = unsafe { *core::ptr::addr_of!(LAST_DISCARDED_NO_ENTRY) }?;
+    if sequence != after || witness.irp_id.raw() == 0 { return None; }
+    let authority = Authority::capture(witness.instance)?;
+    if authority.domain != witness.domain || !authority.live()
+        || hosted_ingress_sources::primary_route(witness.instance) != Some(witness.route)
+    {
+        return None;
+    }
+    Some(nt_driver_start::RefusedFileChild::NoEntry {
+        irp_id: witness.irp_id.raw(), route: witness.route, epoch,
+    })
+}
+
+fn capture_no_entry_refusal(id: u64, irp_id: IrpId) -> Option<NoEntryWitness> {
+    let owner = row(id);
+    if owner.irp_id != Some(irp_id) { return None; }
+    let primary = owner.primary_driver?;
+    let authority = owner.authorities.iter().copied()
+        .find(|authority| authority.driver_id == primary.raw() && authority.live())?;
+    let route = hosted_ingress_sources::primary_route(authority.instance)?;
+    // Peer domain numbers are globally fresh source-registry identities, a
+    // different namespace from HostedDomainId. The canonical primary route
+    // authenticates its physical domain; its executor must be this live TCB.
+    if route.identity().executor != authority.tcb {
+        return None;
+    }
+    Some(NoEntryWitness {
+        irp_id, instance: authority.instance, domain: authority.domain, route,
+    })
+}
+
+fn publish_discarded_no_entry_refusal(witness: Option<NoEntryWitness>) {
+    let Some(witness) = witness else { return; };
+    let sequence = DISCARDED_NO_ENTRY_SEQUENCE.load(Ordering::Relaxed).wrapping_add(1);
+    unsafe { *core::ptr::addr_of_mut!(LAST_DISCARDED_NO_ENTRY) = Some((sequence, witness)); }
+    DISCARDED_NO_ENTRY_SEQUENCE.store(sequence, Ordering::Release);
+}
+
 pub(super) fn admission_refusals() -> u64 {
     ADMISSION_REFUSALS.load(Ordering::Acquire)
 }
@@ -2938,9 +3004,11 @@ fn settle_returned_dispatch(
             // This caller re-prepares a busy refusal itself.
             ADMISSION_REFUSALS.fetch_add(1, Ordering::AcqRel);
             trace_add_device_admission_refusal(id, irp_id, prepared.projection().major);
+            let witness = capture_no_entry_refusal(id, irp_id);
             if discard(id, prepared).is_err() {
                 return Ok(DispatchResult::Outstanding { irp_id });
             }
+            publish_discarded_no_entry_refusal(witness);
             Err(nt_status::NtStatus::DEVICE_BUSY)
         }
         ExternalFileIrpResult::NotEntered { status, prepared } => {

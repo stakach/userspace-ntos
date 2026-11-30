@@ -235,6 +235,41 @@ pub(crate) unsafe fn run_one_pending_start_child_step() -> bool {
     true
 }
 
+/// The AddDevice runner already made a certified no-entry pass. Transfer that
+/// one-use observation to its exact retained START prerequisite; do not rerun the
+/// generic nested selector or any unrelated kept backend parent.
+pub(crate) unsafe fn resume_refused_start_prerequisite(
+    ticket: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+    step: crate::service_sec_image::NestedChildStep,
+    mut add_device_exact: impl FnMut() -> bool,
+) -> bool {
+    if step.ran_child() || !add_device_exact()
+        || !hosted_backend_pumps::exact_start_resume_allowed()
+    { return false; }
+    let Some(claim) = hosted_backend_pumps::claim_exact_start_child(ticket, route, epoch) else {
+        return false;
+    };
+    if !add_device_exact() {
+        hosted_backend_pumps::release_start_child(claim, None);
+        return false;
+    }
+    let Ok(id) = hosted_backend_pumps::deposit_start_child(claim, step) else {
+        return false;
+    };
+    if !add_device_exact() { return false; }
+    let _ = hosted_backend_pumps::redrive_exact_start(id);
+    true
+}
+
+pub(crate) fn matching_start_child_candidates(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+) -> [nt_driver_start::StartChildCandidate; 2] {
+    hosted_backend_pumps::matching_start_child_candidates(route, epoch)
+}
+
 /// A deposited child makes its exact retained START parent eligible for one root resume.
 pub(crate) fn pending_start_parent_retryable() -> bool {
     hosted_backend_pumps::start_child_probe(hosted_admission_epoch()).3 != 0
@@ -80260,6 +80295,17 @@ pub(crate) fn hosted_admission_counts() -> nt_component_suspension::AdmissionCou
         refusals: hosted_file_owners::admission_refusals(),
         admitted: hosted_file_dispatch::admitted_exits(),
     }
+}
+
+pub(crate) fn discarded_no_entry_sequence() -> u64 {
+    hosted_file_owners::discarded_no_entry_sequence()
+}
+
+pub(crate) fn one_discarded_no_entry_since(
+    before: u64,
+    epoch: u64,
+) -> Option<nt_driver_start::RefusedFileChild> {
+    hosted_file_owners::one_discarded_no_entry_since(before, epoch)
 }
 
 /// Advanced whenever a hosted lane becomes admissible again (#427): a request refused

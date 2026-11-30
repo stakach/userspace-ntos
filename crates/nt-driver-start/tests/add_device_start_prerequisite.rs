@@ -1,0 +1,195 @@
+//! A certain, no-entry File refusal can name one retained START whose child must run
+//! before the parked AddDevice can retry (#589). The AddDevice turn remains owned.
+
+use nt_component_suspension::{
+    peer_registry::{PeerIdentity, PeerRegistry, PeerRoute},
+    LaneHandle,
+};
+use nt_driver_start::{
+    select_add_device_start_prerequisite, AddDeviceRootTurn, AddDeviceStartPrerequisite,
+    RefusedFileChild, StartChildCandidate,
+};
+
+fn route(domain_generation: u64) -> PeerRoute {
+    let mut peers = PeerRegistry::new(20, 1);
+    let mut staged = peers
+        .stage(PeerIdentity {
+            domain: 9,
+            domain_generation,
+            executor: 100 + domain_generation,
+            lane: LaneHandle {
+                index: 1,
+                generation: 1,
+            },
+        })
+        .unwrap();
+    peers.publish(&mut staged).unwrap()
+}
+
+fn candidate(ticket: u64, route: PeerRoute) -> StartChildCandidate {
+    StartChildCandidate {
+        ticket,
+        route,
+        child_ready: true,
+        refused_at_epoch: None,
+    }
+}
+
+fn select(
+    turn: &AddDeviceRootTurn<u64, ()>,
+    observed_owner: u64,
+    exact_parked: bool,
+    epoch: u64,
+    refusals: &[RefusedFileChild],
+    starts: &[StartChildCandidate],
+) -> AddDeviceStartPrerequisite {
+    select_add_device_start_prerequisite(
+        turn,
+        observed_owner,
+        exact_parked,
+        epoch,
+        refusals,
+        starts,
+    )
+}
+
+#[test]
+fn no_entry_refusal_selects_only_the_ready_start_on_its_exact_route() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let target = route(7);
+    let unrelated = route(8);
+    let refusal = RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    };
+    assert_eq!(
+        select(
+            &turn,
+            42,
+            true,
+            5,
+            &[refusal],
+            &[candidate(11, unrelated), candidate(12, target)],
+        ),
+        AddDeviceStartPrerequisite::DriveExactStart {
+            ticket: 12,
+            route: target
+        },
+    );
+    assert_eq!(
+        turn.owner(),
+        42,
+        "selection must retain the AddDevice owner"
+    );
+}
+
+#[test]
+fn foreign_or_stale_add_device_owner_cannot_release_a_start() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let target = route(7);
+    let refusal = [RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    }];
+    let starts = [candidate(12, target)];
+    assert_eq!(
+        select(&turn, 43, true, 5, &refusal, &starts),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select(&turn, 42, false, 5, &refusal, &starts),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+}
+
+#[test]
+fn route_generation_and_ready_state_are_exact() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let target = route(7);
+    let replacement = route(8);
+    let refusal = [RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    }];
+    assert_eq!(
+        select(&turn, 42, true, 5, &refusal, &[candidate(12, replacement)]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle,
+    );
+    assert_eq!(
+        select(
+            &turn,
+            42,
+            true,
+            5,
+            &refusal,
+            &[StartChildCandidate {
+                child_ready: false,
+                ..candidate(12, target)
+            }]
+        ),
+        AddDeviceStartPrerequisite::AwaitLaneIdle,
+    );
+    assert_eq!(
+        select(
+            &turn,
+            42,
+            true,
+            5,
+            &refusal,
+            &[StartChildCandidate {
+                refused_at_epoch: Some(5),
+                ..candidate(12, target)
+            }]
+        ),
+        AddDeviceStartPrerequisite::AwaitLaneIdle,
+    );
+    assert_eq!(
+        select(&turn, 42, true, 6, &refusal, &[candidate(12, target)]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle,
+    );
+}
+
+#[test]
+fn uncertain_or_ambiguous_refusal_never_authorizes_a_prerequisite() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let target = route(7);
+    let refusal = RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    };
+    let starts = [candidate(12, target)];
+    assert_eq!(
+        select(&turn, 42, true, 5, &[], &starts),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select(
+            &turn,
+            42,
+            true,
+            5,
+            &[RefusedFileChild::Indeterminate],
+            &starts
+        ),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select(&turn, 42, true, 5, &[refusal, refusal], &starts),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select(
+            &turn,
+            42,
+            true,
+            5,
+            &[refusal],
+            &[candidate(12, target), candidate(13, target)]
+        ),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+}

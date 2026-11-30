@@ -444,7 +444,9 @@ pub(super) unsafe fn maintain(
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             run_one_pending_add_device_child_step(nt_handler as *mut _)
         };
-        let Some(ParkedAddDeviceStep { owner: reservation, ran_child, awaiting_lane_idle }) =
+        let Some(ParkedAddDeviceStep {
+            owner: reservation, ran_child, awaiting_lane_idle, refused_prerequisite,
+        }) =
             selected else {
             if let Some(turn) = lp.ingress.root_add_device_turn.take() {
                 let owner = turn.owner();
@@ -497,6 +499,16 @@ pub(super) unsafe fn maintain(
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"add-device-reservation-changed");
             return ControlFlow::Break(Turn::Exit);
+        }
+        if let Some((step, witness)) = refused_prerequisite {
+            let turn = lp.ingress.root_add_device_turn.as_ref().expect("parked AddDevice turn");
+            if resume_add_device_start_prerequisite(
+                turn, nt_handler as *const _, reservation, step, witness,
+            ) {
+                // Only the matching START ticket was resumed. The AddDevice batch still
+                // waits on its original lane epoch; take a new root selection shot.
+                continue 'queued_callback_settlement;
+            }
         }
         let mut awaiting_connect_child = false;
         let still_parked = {
