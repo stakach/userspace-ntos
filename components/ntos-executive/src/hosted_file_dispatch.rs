@@ -21,6 +21,38 @@ const SCSI_EXECUTE_REFUSAL_STAGES: [&[u8]; 3] =
 static SCSI_EXECUTE_REFUSALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SCSI_EXECUTE_LAST_STATUS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Read-only attribution for a SCSI request rejected before provider entry.
+#[derive(Clone, Copy)]
+pub(super) enum ScsiAdmissionBusyStage {
+    WorkerSelection,
+    IngressRoute,
+    TransferLease,
+    ResourceState,
+    ProjectionBank,
+    WorkerEntry,
+}
+
+const SCSI_ADMISSION_BUSY_NAMES: [&[u8]; 6] = [
+    b"worker-selection", b"ingress-route", b"transfer-lease", b"resource-state",
+    b"projection-bank", b"worker-entry",
+];
+static SCSI_ADMISSION_BUSY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static SCSI_ADMISSION_BUSY_INSTANCE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static SCSI_ADMISSION_BUSY_IRP: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(super) fn record_scsi_admission_busy(
+    request: Option<&IrpDispatchRequest>,
+    stage: ScsiAdmissionBusyStage,
+    instance: usize,
+) {
+    let Some(request) = request else { return; };
+    if request._reserved0 != nt_io_abi::IRP_DISPATCH_SCSI_SRB { return; }
+    let index = stage as usize;
+    SCSI_ADMISSION_BUSY_INSTANCE[index].store(instance as u64, Ordering::Relaxed);
+    SCSI_ADMISSION_BUSY_IRP[index].store(request.irp_id, Ordering::Relaxed);
+    SCSI_ADMISSION_BUSY[index].fetch_add(1, Ordering::Relaxed);
+}
+
 fn record_scsi_execute_refusal(projection: &IrpProjection, stage: usize, status: nt_status::NtStatus) {
     if !matches!(&projection.parameters, IoParameters::Scsi(_)) { return; }
     SCSI_EXECUTE_LAST_STATUS[stage].store(status.raw() as u32 as u64, Ordering::Relaxed);
@@ -37,6 +69,19 @@ pub(super) fn print_scsi_execute_refusals() {
         print_u64(count);
         print_str(b" last-status=0x");
         print_hex64(SCSI_EXECUTE_LAST_STATUS[stage].load(Ordering::Relaxed));
+        print_str(b"\n");
+    }
+    for (stage, label) in SCSI_ADMISSION_BUSY_NAMES.iter().enumerate() {
+        let count = SCSI_ADMISSION_BUSY[stage].load(Ordering::Relaxed);
+        if count == 0 { continue; }
+        print_str(b"[census] scsi-admission-busy stage=");
+        print_str(label);
+        print_str(b" count=");
+        print_u64(count);
+        print_str(b" instance=");
+        print_u64(SCSI_ADMISSION_BUSY_INSTANCE[stage].load(Ordering::Relaxed));
+        print_str(b" irp=0x");
+        print_hex64(SCSI_ADMISSION_BUSY_IRP[stage].load(Ordering::Relaxed));
         print_str(b"\n");
     }
 }

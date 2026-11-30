@@ -79128,6 +79128,11 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         match selection {
             Some(selection) => Some(selection),
             None => {
+                hosted_file_dispatch::record_scsi_admission_busy(
+                    dispatch_request.as_ref(),
+                    hosted_file_dispatch::ScsiAdmissionBusyStage::WorkerSelection,
+                    dispatch_index,
+                );
                 return Some(HostedIrpTransportResult::NotDispatched {
                     status: nt_status::NtStatus::DEVICE_BUSY,
                 });
@@ -79153,6 +79158,11 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     if !crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(ingress_route)
         .ok()?
     {
+        hosted_file_dispatch::record_scsi_admission_busy(
+            dispatch_request.as_ref(),
+            hosted_file_dispatch::ScsiAdmissionBusyStage::IngressRoute,
+            dispatch_index,
+        );
         return Some(HostedIrpTransportResult::NotDispatched {
             status: nt_status::NtStatus::DEVICE_BUSY,
         });
@@ -79203,6 +79213,13 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     ) {
         Ok(guard) => guard,
         Err(status) => {
+            if status == nt_status::NtStatus::DEVICE_BUSY {
+                hosted_file_dispatch::record_scsi_admission_busy(
+                    dispatch_request.as_ref(),
+                    hosted_file_dispatch::ScsiAdmissionBusyStage::TransferLease,
+                    dispatch_index,
+                );
+            }
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     };
@@ -79225,6 +79242,13 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         };
         let cnode = class_selection.as_ref().map_or(d.cnode, |selection| selection.cnode);
         if let Err(status) = restore_hosted_device_resource_state(binding, bank, cnode, false) {
+            if status == nt_status::NtStatus::DEVICE_BUSY {
+                hosted_file_dispatch::record_scsi_admission_busy(
+                    dispatch_request.as_ref(),
+                    hosted_file_dispatch::ScsiAdmissionBusyStage::ResourceState,
+                    dispatch_index,
+                );
+            }
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     }
@@ -79406,6 +79430,13 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     }
     if let Some(guard) = _device_dispatch_context.as_mut() {
         if let Err(status) = guard.bind_projection_shared(ch.shared_va) {
+            if status == nt_status::NtStatus::DEVICE_BUSY {
+                hosted_file_dispatch::record_scsi_admission_busy(
+                    dispatch_request.as_ref(),
+                    hosted_file_dispatch::ScsiAdmissionBusyStage::ProjectionBank,
+                    dispatch_index,
+                );
+            }
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     }
@@ -79450,6 +79481,11 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             dispatch_index, selection, Some(canonical_irp_id),
             selection.newly_retains(canonical_irp_id),
         ) {
+            hosted_file_dispatch::record_scsi_admission_busy(
+                dispatch_request.as_ref(),
+                hosted_file_dispatch::ScsiAdmissionBusyStage::WorkerEntry,
+                dispatch_index,
+            );
             return Some(HostedIrpTransportResult::NotDispatched {
                 status: nt_status::NtStatus::DEVICE_BUSY,
             });
