@@ -15567,6 +15567,23 @@ fn trace_add_device_child_wait(stage: &[u8], epoch: u64) {
     print_str(b"\n");
 }
 
+/// Bounded read-only evidence for the post-discard START prerequisite decision (#589).
+/// Stages: 1 File refusal; 2 exact AddDevice permit and candidate census; 3 selection;
+/// 4 exact START transfer. Values are stage-specific and never grant authority.
+fn trace_add_device_prerequisite(stage: u64, epoch: u64, values: [u64; 6]) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    print_str(b"[add-device-prerequisite] n/stage/epoch/a/b/c/d/e/f=");
+    print_u64(n);
+    print_str(b"/"); print_u64(stage);
+    print_str(b"/"); print_u64(epoch);
+    for value in values {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn run_add_device_child(epoch: u64) -> AddDeviceChildRun {
     let before = crate::driver_launch::hosted_admission_counts();
     let before_discard = crate::driver_launch::discarded_no_entry_sequence();
@@ -15575,11 +15592,21 @@ unsafe fn run_add_device_child(epoch: u64) -> AddDeviceChildRun {
     // A Waiting pass reports NoReady (#427); only its refusal tells it from "nothing ready".
     if !step.ran_child() && after.refusals != before.refusals {
         trace_add_device_child_wait(b"refused", epoch);
+        let witness = (before.refusals.checked_add(1) == Some(after.refusals))
+            .then(|| crate::driver_launch::one_discarded_no_entry_since(before_discard, epoch))
+            .flatten();
+        trace_add_device_prerequisite(1, epoch, [
+            before.refusals, after.refusals, before_discard,
+            crate::driver_launch::discarded_no_entry_sequence(),
+            u64::from(witness.is_some()),
+            witness.map_or(0, |witness| match witness {
+                nt_driver_start::RefusedFileChild::NoEntry { irp_id, .. } => irp_id,
+                nt_driver_start::RefusedFileChild::Indeterminate => 0,
+            }),
+        ]);
         return AddDeviceChildRun::Refused {
             step,
-            witness: (before.refusals.checked_add(1) == Some(after.refusals))
-                .then(|| crate::driver_launch::one_discarded_no_entry_since(before_discard, epoch))
-                .flatten(),
+            witness,
         };
     }
     AddDeviceChildRun::Deposit(step)
@@ -15601,14 +15628,27 @@ unsafe fn resume_add_device_start_prerequisite(
     };
     let exact = || ParkedRootAddDevicePermit::retained(turn, unsafe { &*handler }).is_some();
     let starts = crate::driver_launch::matching_start_child_candidates(route, epoch);
+    let exact_parked = exact();
+    trace_add_device_prerequisite(2, epoch, [
+        route.badge(), u64::from(exact_parked), starts[0].ticket,
+        u64::from(starts[0].child_ready), starts[1].ticket,
+        u64::from(starts[1].child_ready),
+    ]);
     let selected = nt_driver_start::select_add_device_start_prerequisite(
-        turn, owner, exact(), epoch, &[witness], &starts,
+        turn, owner, exact_parked, epoch, &[witness], &starts,
     );
+    trace_add_device_prerequisite(3, epoch, [
+        u64::from(matches!(selected,
+            nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { .. })),
+        0, 0, 0, 0, 0,
+    ]);
     let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } = selected
     else { return false; };
-    crate::driver_launch::resume_refused_start_prerequisite(
+    let resumed = crate::driver_launch::resume_refused_start_prerequisite(
         ticket, route, epoch, step, exact,
-    )
+    );
+    trace_add_device_prerequisite(4, epoch, [ticket, u64::from(resumed), 0, 0, 0, 0]);
+    resumed
 }
 
 /// Run at most one certified nested File step for an exact retained AddDevice batch. Its

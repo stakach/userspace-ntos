@@ -282,6 +282,9 @@ pub(super) fn matching_start_child_candidates(
     let mut candidates = [empty; 2];
     let mut found = 0;
     kept().inspect_kept(|id, row| {
+        if row.start_irp_id.is_some() {
+            trace_start_candidate_reasons(id, row, route, epoch);
+        }
         if found == 2 || !start_matches_route(row, route, epoch) { return; }
         candidates[found] = nt_driver_start::StartChildCandidate {
             ticket: id, route, child_ready: true, refused_at_epoch: row.refused_child_epoch,
@@ -289,6 +292,39 @@ pub(super) fn matching_start_child_candidates(
         found += 1;
     });
     candidates
+}
+
+/// Diagnostic only: bit 0 is START, 1 no same-epoch refusal, 2 File,
+/// 3 child ready, 4 exact route, 5 exact instance/domain and executor,
+/// 6 current primary route. No bit grants admission or changes ownership.
+fn trace_start_candidate_reasons(
+    id: u64,
+    row: &KeptBackend,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    epoch: u64,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 24 && !n.is_power_of_two() { return; }
+    let mut bits = 1u64;
+    if row.refused_child_epoch != Some(epoch) { bits |= 1 << 1; }
+    if let Continuation::File(continuation) = &row.continuation {
+        bits |= 1 << 2;
+        if continuation.child_work_ready() { bits |= 1 << 3; }
+        if continuation.ingress_route == route { bits |= 1 << 4; }
+        if instance(continuation.inst).is_some_and(|current| {
+            instance_domain_identity(current) == instance_domain_identity(continuation.d)
+                && current.tcb == route.identity().executor
+        }) { bits |= 1 << 5; }
+        if hosted_ingress_sources::primary_route(continuation.inst) == Some(route) {
+            bits |= 1 << 6;
+        }
+    }
+    print_str(b"[start-candidate-reasons] n/id/epoch/bits=");
+    print_u64(n); print_str(b"/"); print_u64(id);
+    print_str(b"/"); print_u64(epoch);
+    print_str(b"/"); print_u64(bits);
+    print_str(b"\n");
 }
 
 fn start_matches_route(

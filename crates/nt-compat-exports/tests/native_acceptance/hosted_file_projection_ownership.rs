@@ -125,7 +125,7 @@ fn detached_file_row_owns_exact_projection_stack_before_native_invoke() {
             "capture authentic physical {physical}, not only canonical DeviceId"
         );
     }
-    let entry = evidence(&function(&file, "dispatch").unwrap().block);
+    let entry = delegated(&file, "dispatch");
     assert!(has(&entry.calls, "dispatch_with_port_connect"));
     let dispatch = evidence(&function(&file, "dispatch_with_port_connect").unwrap().block);
     let capture = dispatch
@@ -222,7 +222,7 @@ fn detached_file_pending_and_uncertain_paths_keep_projection_ownership() {
         retained: 0,
         invalid: false,
     };
-    let entry = evidence(&function(&file, "dispatch").unwrap().block);
+    let entry = delegated(&file, "dispatch");
     assert!(has(&entry.calls, "dispatch_with_port_connect"));
     let dispatch = evidence(&function(&file, "dispatch_with_port_connect").unwrap().block);
     assert!(has(&dispatch.calls, "settle_returned_dispatch"),
