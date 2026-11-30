@@ -1241,12 +1241,16 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     progressed
 }
 
-pub(super) fn capture_next_deadline() -> Option<u64> {
-    let handler_available = crate::service_sec_image::section_create_handler_available();
+fn capture_next_deadline_for(handler_available: bool) -> Option<u64> {
     (CAPTURE_ACTIVE.load(Ordering::Acquire)
         || unsafe { (&*core::ptr::addr_of!(CAPTURES)).iter()
             .any(|work| work.eligible_with_handler(handler_available)) })
         .then(|| CAPTURE_RETRY.load(Ordering::Acquire))
+}
+
+pub(super) fn capture_next_deadline() -> Option<u64> {
+    let handler_available = crate::service_sec_image::section_create_handler_available();
+    capture_next_deadline_for(handler_available)
 }
 
 pub(super) fn capture_wake_due(now: u64) -> u64 {
@@ -1258,16 +1262,17 @@ pub(super) fn capture_outstanding() -> bool {
         || unsafe { !(&*core::ptr::addr_of!(CAPTURES)).is_empty() }
 }
 
-unsafe fn capture_ready() -> bool {
-    capture_next_deadline().is_some_and(|deadline| deadline <= crate::monotonic_time_100ns())
+unsafe fn capture_ready(handler_available: bool) -> bool {
+    capture_next_deadline_for(handler_available)
+        .is_some_and(|deadline| deadline <= crate::monotonic_time_100ns())
 }
 
 unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
-    if !capture_ready() || CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
+    let handler_available = !handler.is_null();
+    if !capture_ready(handler_available) || CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
         return false;
     }
     let _durable = crate::allocator::enter_durable();
-    let handler_available = !handler.is_null();
     let mut work = {
         let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
         let Some(index) = rows.iter().position(|work| work.eligible_with_handler(handler_available)) else {
@@ -1298,7 +1303,7 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
-    capture_ready() || (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
+    capture_ready(false) || (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
             && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
     })

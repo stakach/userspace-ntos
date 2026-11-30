@@ -315,14 +315,84 @@ fn reply_cleanup_remains_eligible_when_live_handler_disappears() {
         assert!(rule.contains(phase),
             "{phase} can finish without the live process manager");
     }
-    let deadline = function(ROOT, "capture_next_deadline");
-    let mut calls = Calls::default();
-    calls.visit_item_fn(&deadline);
-    assert!(calls.0.iter().any(|call| call == "eligible_with_handler"),
-        "the timer must select cleanup rows even if admission needs a handler");
     let drive = function(ROOT, "redrive_capture");
     let mut drive_calls = Calls::default();
     drive_calls.visit_item_fn(&drive);
     assert!(drive_calls.0.iter().any(|call| call == "eligible_with_handler"),
         "redrive must select a cleanup row without a live handler");
+}
+
+#[test]
+fn nested_source_pnp_admit_uses_the_actual_redrive_handler_context() {
+    // A timer sees the published global handler. Nested readiness has no
+    // handler argument, and a nested redrive can receive null even while that
+    // global pointer is live. Both contexts must use the same row policy.
+    #[derive(Default)]
+    struct NamedCalls(Vec<syn::ExprCall>);
+    impl<'ast> Visit<'ast> for NamedCalls {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if matches!(call.func.as_ref(), Expr::Path(path)
+                if path.path.segments.last().is_some_and(|part| matches!(
+                    part.ident.to_string().as_str(), "capture_next_deadline_for" | "capture_ready"
+                ))) {
+                self.0.push(call.clone());
+            }
+            visit::visit_expr_call(self, call);
+        }
+    }
+    let row_policy = method(ROOT, "CaptureWork", "eligible_with_handler");
+    let mut row_calls = Calls::default();
+    row_calls.visit_impl_item_fn(&row_policy);
+    assert!(row_calls.0.iter().any(|name| name == "retained_service_cancelled"),
+        "sealed cancellation stays eligible without a handler");
+    let mut row_names = Names::default();
+    row_names.visit_impl_item_fn(&row_policy);
+    assert!(row_names.0.iter().any(|name| name == "uncertain")
+        && row_names.0.iter().any(|name| name == "handler_available"),
+        "uncertain rows remain quarantined while admission checks the handler");
+
+    let deadline_for = function(ROOT, "capture_next_deadline_for");
+    assert!(named_input(&deadline_for, "handler_available"));
+    let mut deadline_calls = Calls::default();
+    deadline_calls.visit_item_fn(&deadline_for);
+    assert!(deadline_calls.0.iter().any(|name| name == "eligible_with_handler"),
+        "timer and redrive must reuse CaptureWork's eligibility rule");
+    let timer = function(ROOT, "capture_next_deadline");
+    let mut timer_calls = Calls::default();
+    timer_calls.visit_item_fn(&timer);
+    assert!(timer_calls.0.iter().any(|name| name == "section_create_handler_available"),
+        "the physical timer may use published handler availability");
+    let mut timer_forward = NamedCalls::default();
+    timer_forward.visit_item_fn(&timer);
+    assert!(timer_forward.0.iter().any(|call| call.args.last().is_some_and(|arg|
+        matches!(arg, Expr::Path(path) if path.path.is_ident("handler_available")))),
+        "timer must pass its observed availability into the shared deadline selector");
+
+    let ready = function(ROOT, "capture_ready");
+    assert!(named_input(&ready, "handler_available"));
+    let mut ready_forward = NamedCalls::default();
+    ready_forward.visit_item_fn(&ready);
+    assert!(ready_forward.0.iter().any(|call| call.args.last().is_some_and(|arg|
+        matches!(arg, Expr::Path(path) if path.path.is_ident("handler_available")))),
+        "due checks cannot silently substitute the global handler");
+
+    let redrive = function(ROOT, "redrive_capture");
+    let mut redrive_calls = Calls::default();
+    redrive_calls.visit_item_fn(&redrive);
+    assert!(redrive_calls.0.iter().any(|name| name == "is_null")
+        && redrive_calls.0.iter().any(|name| name == "eligible_with_handler"),
+        "redrive must derive availability from its pointer and select by shared row policy");
+    let mut redrive_forward = NamedCalls::default();
+    redrive_forward.visit_item_fn(&redrive);
+    assert!(redrive_forward.0.iter().any(|call| call.args.last().is_some_and(|arg|
+        matches!(arg, Expr::Path(path) if path.path.is_ident("handler_available")))),
+        "redrive readiness must use its local handler availability");
+
+    let nested = function(ROOT, "nested_work_ready");
+    let mut nested_calls = NamedCalls::default();
+    nested_calls.visit_item_fn(&nested);
+    assert!(nested_calls.0.iter().any(|call| {
+        call.args.len() == 1 && matches!(&call.args[0], Expr::Lit(lit)
+            if matches!(&lit.lit, syn::Lit::Bool(value) if !value.value()))
+    }), "nested readiness without a handler must not advertise a gated Admit row");
 }
