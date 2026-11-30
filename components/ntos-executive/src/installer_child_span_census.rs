@@ -26,6 +26,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEXT_GAP_SCAN_100NS: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_READS_USED: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_READS_REFUSED: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_FIRST_ERROR_SC: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_FIRST_ERROR_STATUS: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_OWNER_BEFORE_REFUSED: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_BINDING_REFUSED: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_SC_UNAVAILABLE: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_OWNER_AFTER_REFUSED: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_FINALS_USED: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_FINALS_REFUSED: AtomicU64 = AtomicU64::new(0);
 static mut CENSUS_GATE: CensusEpochGate = CensusEpochGate::new(CENSUS_LIMIT);
@@ -78,22 +85,39 @@ fn read_sched_runtime(sched_context: u64) -> Option<RuntimeSample> {
         RUNTIME_READS_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let read = sel4_rt::sched_context_read_runtime(sched_context).ok()?;
+    let read = match sel4_rt::sched_context_read_runtime(sched_context) {
+        Ok(read) => read,
+        Err(status) => {
+            if RUNTIME_READ_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
+                RUNTIME_FIRST_ERROR_SC.store(sched_context, Ordering::Relaxed);
+                RUNTIME_FIRST_ERROR_STATUS.store(status, Ordering::Relaxed);
+            }
+            return None;
+        }
+    };
     Some(RuntimeSample { sched_context, bound_us: read.bound_time_us,
         donated_us: read.donated_time_us })
 }
 
 fn runtime_sample(handler: &ExecNtHandler, owner: SpanOwner, badge: u64) -> PairedRuntimeSample {
     if exact_owner(handler, owner.process_index, owner.thread_id, badge) != Some(owner) {
+        RUNTIME_OWNER_BEFORE_REFUSED.fetch_add(1, Ordering::Relaxed);
         return PairedRuntimeSample::default();
     }
     let Some(binding) = handler.thread_runtime.executable_by_tid(owner.thread_id)
-        .map(|runtime| runtime.binding()) else { return PairedRuntimeSample::default() };
+        .map(|runtime| runtime.binding()) else {
+        RUNTIME_BINDING_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return PairedRuntimeSample::default();
+    };
     if binding.pi != owner.process_index || binding.badge != badge {
+        RUNTIME_BINDING_REFUSED.fetch_add(1, Ordering::Relaxed);
         return PairedRuntimeSample::default();
     }
     let observed_sched_context = handler.observed_sched_context_for_binding(binding);
     let sched_context = observed_sched_context.filter(|sc| *sc != 0);
+    if sched_context.is_none() {
+        RUNTIME_SC_UNAVAILABLE.fetch_add(1, Ordering::Relaxed);
+    }
     let sample = {
         let _message = unsafe { crate::ipc_message::SavedMessageBuffer::capture() };
         PairedRuntimeSample {
@@ -103,6 +127,7 @@ fn runtime_sample(handler: &ExecNtHandler, owner: SpanOwner, badge: u64) -> Pair
     };
     if exact_owner(handler, owner.process_index, owner.thread_id, badge) != Some(owner)
         || handler.observed_sched_context_for_binding(binding) != observed_sched_context {
+        RUNTIME_OWNER_AFTER_REFUSED.fetch_add(1, Ordering::Relaxed);
         return PairedRuntimeSample::default();
     }
     sample
@@ -144,6 +169,25 @@ fn retire_stale(handler: &ExecNtHandler) {
                     runtime.root_donated_us, runtime.root_unclassified_100ns / 10_000,
                     runtime.root_failed_read, runtime.root_changed_context,
                     runtime.root_counter_regression].into_iter().enumerate() {
+                    if index != 0 { print_str(b"/"); }
+                    print_u64(value);
+                }
+                print_str(b" runtime-read-census/used/refused/errors/first-sc/first-status=");
+                for (index, value) in [RUNTIME_READS_USED.load(Ordering::Relaxed),
+                    RUNTIME_READS_REFUSED.load(Ordering::Relaxed),
+                    RUNTIME_READ_ERRORS.load(Ordering::Relaxed),
+                    RUNTIME_FIRST_ERROR_SC.load(Ordering::Relaxed),
+                    RUNTIME_FIRST_ERROR_STATUS.load(Ordering::Relaxed)]
+                    .into_iter().enumerate() {
+                    if index != 0 { print_str(b"/"); }
+                    print_u64(value);
+                }
+                print_str(b" runtime-owner-refusals/before/binding/sc-missing/after=");
+                for (index, value) in [RUNTIME_OWNER_BEFORE_REFUSED.load(Ordering::Relaxed),
+                    RUNTIME_BINDING_REFUSED.load(Ordering::Relaxed),
+                    RUNTIME_SC_UNAVAILABLE.load(Ordering::Relaxed),
+                    RUNTIME_OWNER_AFTER_REFUSED.load(Ordering::Relaxed)]
+                    .into_iter().enumerate() {
                     if index != 0 { print_str(b"/"); }
                     print_u64(value);
                 }
