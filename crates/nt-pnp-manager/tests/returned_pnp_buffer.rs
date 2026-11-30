@@ -345,7 +345,8 @@ fn terminal_publication_checks_entire_minted_target_registration_not_public_gett
         ..request()
     };
     let foreign = foreign_manager.target;
-    assert_eq!(foreign.domain(), original.target.domain());
+    assert_eq!(foreign.domain().domain_id, original.target.domain().domain_id);
+    assert_ne!(foreign.domain().cookie, original.target.domain().cookie);
     assert_eq!(foreign.address(), original.target.address());
     assert_eq!(foreign.device_id(), original.target.device_id());
     assert_eq!(foreign.generation(), original.target.generation());
