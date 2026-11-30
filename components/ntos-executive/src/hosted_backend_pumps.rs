@@ -465,19 +465,57 @@ pub(super) unsafe fn redrive() -> usize {
 /// Resume one deposited START certificate while its matching AddDevice turn remains
 /// parked. The ordinary redrive's younger-owner and scoped-SCSI fences still apply.
 pub(super) unsafe fn redrive_exact_start(id: u64) -> bool {
-    if !exact_start_resume_allowed() { return false; }
+    if !exact_start_resume_allowed() {
+        trace_exact_start_redrive(1, id, false);
+        return false;
+    }
     let mut eligible = false;
     kept().inspect_kept(|current, row| {
         if current == id { eligible = row.start_irp_id.is_some() && row.continuation.retryable(); }
     });
-    if !eligible { return false; }
-    let Some(parent) = kept().take_pump(id) else { return false; };
+    if !eligible {
+        trace_exact_start_redrive(2, id, false);
+        return false;
+    }
+    let Some(parent) = kept().take_pump(id) else {
+        trace_exact_start_redrive(3, id, false);
+        return false;
+    };
     trace(b"start-prerequisite-resume", id);
     let returned = resume_claimed_backend(id, parent);
     if returned {
         crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
     }
+    trace_exact_start_redrive(4, id, returned);
     returned
+}
+
+/// Diagnostic only: 1 fence, 2 not retryable, 3 claim lost, 4 resumed.
+/// The row fields are read after the decision and never authorize another effect.
+fn trace_exact_start_redrive(stage: u64, id: u64, returned: bool) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let mut row_state = [0u64; 5];
+    kept().inspect_kept(|current, row| {
+        if current != id { return; }
+        row_state[0] = 1;
+        if let Continuation::File(continuation) = &row.continuation {
+            row_state[1] = u64::from(continuation.retry_without_new_child());
+            row_state[2] = u64::from(continuation.child_work_ready());
+            row_state[3] = continuation.pump_kind_for_census();
+            row_state[4] = u64::from(continuation.awaiting_own_wake());
+        }
+    });
+    let fences = u64::from(unsafe { crate::driver_launch::unsettled_queued_callback() })
+        | (u64::from(crate::service_sec_image::root_queued_callback_exclusive_pending()) << 1)
+        | (u64::from(crate::driver_launch::generic_file_pump_unsettled_after(0)) << 2);
+    print_str(b"[start-exact-redrive] n/stage/id/returned/row/retryable/ready/kind/own-wake/fences=");
+    for value in [n, stage, id, u64::from(returned), row_state[0], row_state[1],
+        row_state[2], row_state[3], row_state[4], fences] {
+        print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
 }
 
 pub(super) unsafe fn exact_start_resume_allowed() -> bool {
