@@ -7742,19 +7742,29 @@ pub(crate) unsafe fn service_win32k_file_ioctl_request(
     length: u64,
     handle: u64,
     reserved: u64,
+    generation: u64,
 ) -> Option<i32> {
     if reserved != 0 {
         return Some(nt_process::STATUS_INVALID_PARAMETER as i32);
     }
-    if let Err(status) = authenticate_win32k_service_request(
-        channel, reply_cap, badge, mi, (crate::win32k_subsystem::W32_FILE_IOCTL_LABEL << 12) | 4,
+    let (route, dispatch, caller) = match authenticate_win32k_service_request(
+        channel, reply_cap, badge, mi, (crate::win32k_subsystem::W32_FILE_IOCTL_LABEL << 12) | 5,
     ) {
-        return Some(status as i32);
-    }
+        Ok(owner) => owner,
+        Err(status) => return Some(status as i32),
+    };
+    let source = match crate::provider_service_ingress::physical_win32k_provider(
+        channel, route, dispatch,
+    ) {
+        Ok(source) => source,
+        Err(status) => return Some(status as i32),
+    };
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
         return Some(0xC000_00A3u32 as i32);
     }
-    crate::driver_launch::service_win32k_file_ioctl(channel, packet, length, handle)
+    crate::driver_launch::service_win32k_file_ioctl(
+        route, dispatch, caller, reply_cap, source, packet, length, handle, generation,
+    )
 }
 
 pub(crate) unsafe fn service_win32k_file_ioctl_completion(
