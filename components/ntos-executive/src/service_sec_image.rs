@@ -7607,18 +7607,27 @@ pub(crate) unsafe fn service_win32k_file_create_request(
 ) -> Option<nt_io_manager::io_create_file_reply::IoCreateFileReply> {
     use nt_io_manager::io_create_file_reply::IoCreateFileReply;
     let rejected = |status| Some(IoCreateFileReply::Rejected { status });
-    if spare != [0; 2] {
+    if spare[0] == 0 || spare[1] != 0 {
         return rejected(nt_process::STATUS_INVALID_PARAMETER);
     }
-    if let Err(status) = authenticate_win32k_service_request(
+    let (route, dispatch, _) = match authenticate_win32k_service_request(
         channel, reply_cap, badge, mi, (crate::win32k_subsystem::W32_FILE_CREATE_LABEL << 12) | 4,
     ) {
-        return rejected(status);
-    }
+        Ok(authenticated) => authenticated,
+        Err(status) => return rejected(status),
+    };
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
         return rejected(0xC000_00A3);
     }
-    crate::driver_launch::service_win32k_io_create_file(channel, packet, length)
+    let source = match crate::provider_service_ingress::physical_win32k_provider(
+        channel, route, dispatch,
+    ) {
+        Ok(source) => source,
+        Err(status) => return rejected(status),
+    };
+    crate::driver_launch::service_win32k_io_create_file(
+        channel, route, dispatch, reply_cap, source, packet, length, spare[0],
+    )
 }
 
 pub(crate) unsafe fn service_win32k_file_query_request(

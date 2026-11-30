@@ -63,13 +63,24 @@ fn dispatch(captured: CapturedDriverCreate) -> i32 {
             free_packet(packet);
             return wire_status(error);
         }
+        let generation = provider_pool_allocation_identity(packet)
+            .map(|identity| identity.allocation_generation)
+            .filter(|generation| *generation != 0)
+            .unwrap_or_else(|| crate::provider_bugcheck::report(
+                0xc4, [W32_FILE_CREATE_LABEL, packet, length as u64, 1]));
+        let pin = pin_component_provider_pool_packet_exact(packet, length, generation)
+            .unwrap_or_else(|| crate::provider_bugcheck::report(
+                0xc4, [W32_FILE_CREATE_LABEL, packet, generation, 2]));
         let (words, status, iosb_status, information, handle) = crate::driver_launch::call_on4_raw(
             (W32_FILE_CREATE_LABEL << 12) | 4,
             packet,
             length as u64,
-            0,
+            generation,
             0,
         );
+        if !release_component_provider_pool_packet_exact(pin) {
+            crate::provider_bugcheck::report(0xc4, [W32_FILE_CREATE_LABEL, packet, generation, 3]);
+        }
         free_packet(packet);
         if words != 4 {
             crate::provider_bugcheck::report(0xc4, [W32_FILE_CREATE_LABEL, packet, words, status]);

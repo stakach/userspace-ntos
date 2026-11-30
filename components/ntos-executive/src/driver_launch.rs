@@ -71499,15 +71499,17 @@ pub(crate) fn service_hosted_driver_io_create_file(
 
 pub(crate) fn service_win32k_io_create_file(
     ch: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
     packet: u64,
     packet_length: u64,
+    generation: u64,
 ) -> Option<nt_io_manager::io_create_file_reply::IoCreateFileReply> {
-    use nt_io_manager::io_create_file_reply::IoCreateFileReply;
-    let captured = match hosted_io_create_file_ingress::capture_win32k(ch, packet, packet_length) {
-        Ok(captured) => captured,
-        Err(status) => return Some(IoCreateFileReply::Rejected { status }),
-    };
-    match unsafe { hosted_io_create_file_work::submit(ch, captured) } {
+    match unsafe { hosted_io_create_file_work::submit_win32k(
+        ch, route, dispatch, reply, source, packet, packet_length, generation,
+    ) } {
         hosted_io_create_file_work::SubmitResult::Ready(reply) => Some(reply),
         hosted_io_create_file_work::SubmitResult::Deferred => None,
     }
@@ -71515,6 +71517,14 @@ pub(crate) fn service_win32k_io_create_file(
 
 pub(crate) unsafe fn redrive_hosted_driver_io_create_file(handler: *mut ExecNtHandler) {
     hosted_io_create_file_work::redrive(handler);
+}
+
+pub(crate) unsafe fn hosted_win32k_create_capture_next_deadline() -> Option<u64> {
+    hosted_io_create_file_work::next_capture_deadline()
+}
+
+pub(crate) unsafe fn hosted_win32k_create_capture_wake_due(now: u64) -> u64 {
+    hosted_io_create_file_work::capture_wake_due(now)
 }
 
 pub(crate) unsafe fn nested_hosted_driver_create_ready() -> bool {

@@ -146,6 +146,8 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
         (provider_section_broker::next_deadline(), DELAY_TIMER_SOURCE_PROVIDER_SECTION),
         (gdi_routed_image_work::next_deadline(), DELAY_TIMER_SOURCE_GDI_ROUTED_IMAGE),
         (hosted_kernel_win32k_source_armed::next_deadline(), DELAY_TIMER_SOURCE_SOURCE_ARMED),
+        (driver_launch::hosted_win32k_create_capture_next_deadline(),
+            DELAY_TIMER_SOURCE_WIN32K_CREATE_CAPTURE),
         (service_sec_image::win32k_process_query_next_deadline(),
             DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY),
         (source_irp_probe, DELAY_TIMER_SOURCE_SOURCE_IRP_PROBE),

@@ -51,7 +51,7 @@ fn index(calls: &[String], name: &str) -> usize {
 
 #[test]
 fn win32k_absolute_names_resolve_only_through_the_object_manager_to_a_registered_device() {
-    let capture = function_calls(INGRESS, "capture_win32k");
+    let capture = function_calls(INGRESS, "capture_win32k_bytes");
     assert!(capture.iter().any(|call| call == "resolve_request"));
     let request = function_calls(INGRESS, "resolve_request");
     assert!(request.iter().any(|call| call == "resolve_absolute_name"));

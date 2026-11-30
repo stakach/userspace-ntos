@@ -59,10 +59,230 @@ struct Work {
     nested_pnp_trace_count: core::cell::Cell<u8>,
 }
 
+/// The original win32k Call owns its packet pin until the component receives one Reply.
+/// This row is published before root touches the provider pool; Busy changes only its retry
+/// deadline. On capture it transfers the same token to `Work` without a second service park.
+struct PendingWin32kCapture {
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    source: runtime::PhysicalSource,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    packet: u64,
+    length: usize,
+    generation: u64,
+    phase: PendingCapturePhase,
+    retry_100ns: u64,
+    uncertain: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PendingCapturePhase { Capture, ReadyReply(IoCreateFileReply), ReplyEntered }
+
+static mut PENDING_WIN32K: Vec<Option<PendingWin32kCapture>> = Vec::new();
+static mut PENDING_EXECUTING: Vec<usize> = Vec::new();
+const CAPTURE_RETRY_100NS: u64 = 1_000_000;
+
 static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static NESTED_PNP_CREATE_STAGE_ROWS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) unsafe fn submit_win32k(
+    channel: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    source: runtime::PhysicalSource,
+    packet: u64,
+    packet_length: u64,
+    generation: u64,
+) -> SubmitResult {
+    let _durable = crate::allocator::enter_durable();
+    let length = match usize::try_from(packet_length) {
+        Ok(length) if length >= nt_io_manager::io_create_file_wire::IO_CREATE_FILE_WIRE_HEADER_BYTES => length,
+        _ => return rejected(STATUS_INVALID_PARAMETER as u32),
+    };
+    if generation == 0 || reply == 0
+        || runtime::channel_route(channel).ok().flatten() != Some(route)
+        || runtime::dispatch(route).ok() != Some(dispatch)
+        || runtime::current_reply(route).ok() != Some(reply)
+        || runtime::physical_source(route).ok() != Some(source)
+    {
+        return rejected(STATUS_INVALID_HANDLE as u32);
+    }
+    let caller = match crate::provider_registry_caller::resolve(channel) {
+        Ok(caller) => caller,
+        Err(status) => return rejected(status),
+    };
+    let slot = (&*core::ptr::addr_of!(PENDING_WIN32K)).iter().enumerate().find_map(|(index, row)| {
+        (row.is_none() && !(&*core::ptr::addr_of!(PENDING_EXECUTING)).contains(&index))
+            .then_some(index)
+    });
+    if slot.is_none() && (&mut *core::ptr::addr_of_mut!(PENDING_WIN32K)).try_reserve(1).is_err() {
+        return rejected(STATUS_INSUFFICIENT_RESOURCES_LOCAL);
+    }
+    let token = match runtime::next_service_wait_token() {
+        Ok(token) => token,
+        Err(_) => return rejected(STATUS_INSUFFICIENT_RESOURCES_LOCAL),
+    };
+    let pending = PendingWin32kCapture {
+        route, dispatch, reply, token, source, caller, packet, length, generation,
+        phase: PendingCapturePhase::Capture, retry_100ns: crate::monotonic_time_100ns(),
+        uncertain: false,
+    };
+    let index = if let Some(index) = slot {
+        (&mut *core::ptr::addr_of_mut!(PENDING_WIN32K))[index] = Some(pending);
+        index
+    } else {
+        let rows = &mut *core::ptr::addr_of_mut!(PENDING_WIN32K);
+        rows.push(Some(pending));
+        rows.len() - 1
+    };
+    if runtime::park_retained_service(route, token).is_err() {
+        (&mut *core::ptr::addr_of_mut!(PENDING_WIN32K))[index].take()
+            .expect("unparked win32k CREATE capture");
+        return rejected(STATUS_INSUFFICIENT_RESOURCES_LOCAL);
+    }
+    SubmitResult::Deferred
+}
+
+enum CaptureStep { Pending, Finished }
+
+impl PendingWin32kCapture {
+    fn cancelled(&self) -> bool {
+        unsafe { runtime::retained_service_cancelled(
+            self.route, self.dispatch, self.reply, self.token,
+        ) }
+    }
+
+    fn due(&self, now: u64) -> bool {
+        !self.uncertain && now >= self.retry_100ns
+    }
+
+    unsafe fn advance(&mut self, now: u64) -> CaptureStep {
+        if self.uncertain { return CaptureStep::Pending; }
+        if matches!(self.phase, PendingCapturePhase::ReplyEntered) {
+            let acknowledged = match runtime::reconcile_retained_service_reply(
+                self.route, self.dispatch, self.reply, self.token,
+            ) {
+                Ok(acknowledged) => acknowledged,
+                Err(_) => { self.uncertain = true; return CaptureStep::Pending; }
+            };
+            if acknowledged {
+                return if runtime::retire_stopped_acknowledged_retained_service(
+                    self.route, self.dispatch, self.reply, self.token,
+                ).is_ok() { CaptureStep::Finished } else {
+                    self.uncertain = true;
+                    CaptureStep::Pending
+                };
+            }
+            if self.cancelled() {
+                return if runtime::acknowledge_retained_service_cancellation(
+                    self.route, self.dispatch, self.reply, self.token,
+                ).is_ok() { CaptureStep::Finished } else {
+                    self.uncertain = true;
+                    CaptureStep::Pending
+                };
+            }
+            self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+            return CaptureStep::Pending;
+        }
+        if self.cancelled() {
+            return if runtime::acknowledge_retained_service_cancellation(
+                self.route, self.dispatch, self.reply, self.token,
+            ).is_ok() { CaptureStep::Finished } else {
+                self.uncertain = true;
+                CaptureStep::Pending
+            };
+        }
+        if !self.due(now) { return CaptureStep::Pending; }
+        let provider_current = match self.source.domain {
+            runtime::PhysicalDomain::Provider { catalog, domain } =>
+                (&*core::ptr::addr_of!(crate::PROVIDER_WAIT_DOMAINS)).identity() == Some(catalog)
+                    && crate::win32k_provider_domain_is_current(domain),
+            _ => false,
+        };
+        if runtime::physical_source(self.route).ok() != Some(self.source)
+            || !provider_current
+            || runtime::dispatch(self.route).ok() != Some(self.dispatch)
+            || runtime::parked_service_wait_identity(self.route, self.dispatch).ok().flatten()
+                != Some((self.reply, self.token))
+        {
+            self.uncertain = true;
+            return CaptureStep::Pending;
+        }
+        if matches!(self.phase, PendingCapturePhase::Capture) {
+            self.phase = match crate::win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
+                self.packet, self.length, self.generation,
+            ) {
+                Ok((_, bytes)) => {
+                    let captured = hosted_io_create_file_ingress::capture_win32k_bytes(
+                        self.caller, &bytes,
+                    );
+                    // Name resolution can reenter a provider and observe a sealed stop.
+                    // No CREATE or Reply has entered yet, so retire this exact wait first.
+                    if self.cancelled() {
+                        return if runtime::acknowledge_retained_service_cancellation(
+                            self.route, self.dispatch, self.reply, self.token,
+                        ).is_ok() { CaptureStep::Finished } else {
+                            self.uncertain = true;
+                            CaptureStep::Pending
+                        };
+                    }
+                    let reply = match captured {
+                        Ok(captured) => {
+                            // Name resolution may reenter provider work. Recheck the exact
+                            // parked Call before transferring its token to the CREATE row.
+                            if runtime::physical_source(self.route).ok() != Some(self.source)
+                                || runtime::dispatch(self.route).ok() != Some(self.dispatch)
+                                || runtime::parked_service_wait_identity(self.route, self.dispatch)
+                                    .ok().flatten() != Some((self.reply, self.token))
+                            {
+                                self.uncertain = true;
+                                return CaptureStep::Pending;
+                            }
+                            match submit_exact(
+                                captured, self.route, self.dispatch, self.reply, Some(self.token),
+                            ) {
+                                SubmitResult::Deferred => return CaptureStep::Finished,
+                                SubmitResult::Ready(reply) => reply,
+                            }
+                        }
+                        Err(status) => IoCreateFileReply::Rejected { status },
+                    };
+                    PendingCapturePhase::ReadyReply(reply)
+                }
+                Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+                    self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+                    return CaptureStep::Pending;
+                }
+                Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+                    PendingCapturePhase::ReadyReply(IoCreateFileReply::Rejected {
+                        status: STATUS_INVALID_HANDLE as u32,
+                    }),
+                Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) =>
+                    PendingCapturePhase::ReadyReply(IoCreateFileReply::Rejected {
+                        status: STATUS_INSUFFICIENT_RESOURCES_LOCAL,
+                    }),
+                Err(crate::win32k_subsystem::RootPoolError::Indeterminate) => {
+                    self.uncertain = true;
+                    return CaptureStep::Pending;
+                }
+            };
+        }
+        if let PendingCapturePhase::ReadyReply(reply) = self.phase {
+            self.phase = PendingCapturePhase::ReplyEntered;
+            self.retry_100ns = now.saturating_add(CAPTURE_RETRY_100NS);
+            // The effect is marked before entering the Reply. Reconcile its exact ACK later.
+            let _ = runtime::wake_file_create_service(
+                self.route, self.dispatch, self.reply, self.token, reply,
+            );
+        }
+        CaptureStep::Pending
+    }
+}
 
 /// A retained CREATE is moved into `advance` before its provider can reenter the pump.
 /// This owner emits copied values at entry and settlement; the enclosed pump reads no Work.
@@ -109,15 +329,6 @@ pub(super) unsafe fn submit(
     captured: hosted_io_create_file_ingress::CapturedCreate,
 ) -> SubmitResult {
     let _durable = crate::allocator::enter_durable();
-    // The non-ordinary extras need their own typed object/security transactions. Reject them
-    // before CREATE, rather than silently discarding requested NT semantics.
-    if captured.request.policy.major != major::IRP_MJ_CREATE
-        || captured.request.security_descriptor.is_some()
-        || captured.request.security_qos.is_some()
-        || captured.request.extra_create_parameters.is_some()
-    {
-        return rejected(STATUS_NOT_SUPPORTED_LOCAL);
-    }
     let route = match runtime::channel_route(channel) {
         Ok(Some(route)) => route,
         _ => return rejected(STATUS_INVALID_HANDLE as u32),
@@ -130,6 +341,28 @@ pub(super) unsafe fn submit(
         Ok(reply) => reply,
         Err(_) => return rejected(STATUS_INVALID_HANDLE as u32),
     };
+    submit_exact(captured, route, dispatch, reply, None)
+}
+
+/// A pending win32k capture transfers its original retained service token into this CREATE.
+/// No second park or Reply occurs between the packet capture and the active row publication.
+unsafe fn submit_exact(
+    captured: hosted_io_create_file_ingress::CapturedCreate,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    retained_token: Option<u64>,
+) -> SubmitResult {
+    let _durable = crate::allocator::enter_durable();
+    // The non-ordinary extras need their own typed object/security transactions. Reject them
+    // before CREATE, rather than silently discarding requested NT semantics.
+    if captured.request.policy.major != major::IRP_MJ_CREATE
+        || captured.request.security_descriptor.is_some()
+        || captured.request.security_qos.is_some()
+        || captured.request.extra_create_parameters.is_some()
+    {
+        return rejected(STATUS_NOT_SUPPORTED_LOCAL);
+    }
     let actor = match crate::service_sec_image::with_provider_process_manager(|pm| {
         pm.validate_native_handle_caller(captured.caller)?;
         pm.reference_native_requestor(captured.caller)
@@ -171,16 +404,19 @@ pub(super) unsafe fn submit(
         }).expect("unadmitted provider CREATE owners");
         return rejected(STATUS_INSUFFICIENT_RESOURCES_LOCAL);
     }
-    let token = match runtime::next_service_wait_token() {
-        Ok(token) => token,
-        Err(_) => {
+    let token = match retained_token {
+        Some(token) => token,
+        None => match runtime::next_service_wait_token() {
+            Ok(token) => token,
+            Err(_) => {
             let mut actor = actor;
             crate::with_provider_security_managers(|pm, tokens| {
                 subject.release(tokens)?;
                 actor.release(pm)
             }).expect("unadmitted provider CREATE owners");
             return rejected(STATUS_INSUFFICIENT_RESOURCES_LOCAL);
-        }
+            }
+        },
     };
     let work = Work {
         captured, route, dispatch, reply, token, actor, subject: Some(subject), publication: None,
@@ -204,7 +440,7 @@ pub(super) unsafe fn submit(
         rows.push(Some(work));
         rows.len() - 1
     };
-    if runtime::park_retained_service(route, token).is_err() {
+    if retained_token.is_none() && runtime::park_retained_service(route, token).is_err() {
         let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index]
             .take().expect("unparked provider CREATE work");
         crate::with_provider_security_managers(|pm, tokens| {
@@ -810,6 +1046,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
 }
 
 pub(super) unsafe fn redrive(handler: *mut ExecNtHandler) {
+    redrive_win32k_capture();
     // The outer service loop must reconcile entered Replies as well as ready
     // provider completions. Nested dispatch cannot retry an uncertain Reply.
     let count = (&*core::ptr::addr_of!(WORK)).len();
@@ -819,17 +1056,59 @@ pub(super) unsafe fn redrive(handler: *mut ExecNtHandler) {
     // Inline provider completions need no new ingress event to advance their retained Reply.
     // A bounded drain also covers a full chain of STATUS_REPARSE name traversals.
     for _ in 0..(MAX_REPARSE_TRAVERSAL as usize * 8) {
-        if !nested_work_ready() || !redrive_one(handler, true) { break; }
+        if !nested_work_ready() || !redrive_nested_ready(handler) { break; }
     }
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
-    (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
+    pending_win32k_ready(crate::monotonic_time_100ns()) ||
+        (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
             && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
     })
 }
 
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    redrive_one(handler, true)
+    redrive_win32k_capture() || redrive_one(handler, true)
+}
+
+pub(super) unsafe fn next_capture_deadline() -> Option<u64> {
+    (&*core::ptr::addr_of!(PENDING_WIN32K)).iter().filter_map(|row| row.as_ref())
+        .filter(|row| !row.uncertain)
+        .map(|row| row.retry_100ns).min()
+}
+
+pub(super) unsafe fn capture_wake_due(now: u64) -> u64 {
+    u64::from(next_capture_deadline().is_some_and(|deadline| deadline <= now))
+}
+
+unsafe fn pending_win32k_ready(now: u64) -> bool {
+    (&*core::ptr::addr_of!(PENDING_WIN32K)).iter().enumerate().any(|(index, row)| {
+        !(&*core::ptr::addr_of!(PENDING_EXECUTING)).contains(&index)
+            && row.as_ref().is_some_and(|row| row.due(now))
+    })
+}
+
+/// A selected row lives on this stack across decode and CREATE publication; an executing slot
+/// cannot be reused by a reentrant provider pump. Only one service token owns both stages.
+unsafe fn redrive_win32k_capture() -> bool {
+    let _durable = crate::allocator::enter_durable();
+    let now = crate::monotonic_time_100ns();
+    let selected = (&*core::ptr::addr_of!(PENDING_WIN32K)).iter().enumerate()
+        .find_map(|(index, row)| {
+            (!(&*core::ptr::addr_of!(PENDING_EXECUTING)).contains(&index)
+                && row.as_ref().is_some_and(|row| row.due(now)))
+                .then_some(index)
+        });
+    let Some(index) = selected else { return false };
+    if (&mut *core::ptr::addr_of_mut!(PENDING_EXECUTING)).try_reserve(1).is_err() {
+        return false;
+    }
+    (&mut *core::ptr::addr_of_mut!(PENDING_EXECUTING)).push(index);
+    let mut row = (&mut *core::ptr::addr_of_mut!(PENDING_WIN32K))[index]
+        .take().expect("selected win32k CREATE capture");
+    let finished = matches!(row.advance(now), CaptureStep::Finished);
+    if !finished { (&mut *core::ptr::addr_of_mut!(PENDING_WIN32K))[index] = Some(row); }
+    assert_eq!((&mut *core::ptr::addr_of_mut!(PENDING_EXECUTING)).pop(), Some(index));
+    true
 }

@@ -2317,23 +2317,6 @@ pub(crate) unsafe fn release_component_provider_pool_packet_exact(pin: SharedPoo
     shared_pool::release_pin(&mut memory, pin.native).is_ok()
 }
 
-pub(crate) unsafe fn copy_provider_pool_allocation(p: u64, length: usize) -> Result<Vec<u8>, u32> {
-    if !provider_pool_contains(p) || length == 0 || length as u64 >= WIN32K_POOL_FRAMES * 0x1000 {
-        return Err(0xC000_000D);
-    }
-    let _guard = provider_pool_lock().ok_or(0xC000_009Au32)?;
-    let capacity = shared_pool::allocation_capacity(&ProviderPoolMemory, p - WIN32K_POOL_VADDR)
-        .map_err(|_| 0xC000_000Du32)?;
-    if length as u64 > capacity {
-        return Err(0xC000_000D);
-    }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|_| 0xC000_009Au32)?;
-    bytes.resize(length, 0);
-    core::ptr::copy_nonoverlapping(p as *const u8, bytes.as_mut_ptr(), length);
-    Ok(bytes)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct ProviderPoolPacketLease {
     pointer: u64,
