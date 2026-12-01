@@ -1300,7 +1300,7 @@ fn read_le_u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
-fn nt_boolean_arg(value: u64) -> bool {
+pub(crate) fn nt_boolean_arg(value: u64) -> bool {
     (value as u8) != 0
 }
 
@@ -39142,28 +39142,17 @@ impl ExecNtHandler {
                 0
             }
             NativeService::NtSetSystemTime => unsafe { self.nt_set_system_time(ctx, args) },
-            NativeService::NtDelayExecution => {
-                let alertable = nt_boolean_arg(args[0]);
-                let interval_ptr = args[1];
-                let mut bytes = [0u8; 8];
-                if interval_ptr == 0 || !unsafe { self.xas_read(interval_ptr, &mut bytes) } {
-                    DELAY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
-                    return 0xC000_0005;
+            NativeService::NtDelayExecution => match unsafe { self.capture_delay_execution(args) } {
+                crate::delay_execution_capture::DelayExecutionCapture::Immediate(status) => status,
+                crate::delay_execution_capture::DelayExecutionCapture::Timed {
+                    interval_100ns, alertable,
+                } => {
+                    self.delay_requested = true;
+                    self.delay_interval_100ns = interval_100ns;
+                    self.delay_alertable = alertable;
+                    0
                 }
-                let interval = i64::from_le_bytes(bytes);
-                if alertable {
-                    match unsafe { self.try_deliver_current_user_apc(0x0000_00C0) } {
-                        Ok(true) => return 0x0000_00C0,
-                        Ok(false) => {}
-                        Err(status) => return status,
-                    }
-                }
-                self.delay_requested = true;
-                self.delay_interval_100ns = interval;
-                self.delay_alertable = alertable;
-                DELAY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
-                0
-            }
+            },
             NativeService::NtYieldExecution => {
                 let current_tid = self.current_tid as nt_process::ThreadId;
                 let has_candidate = self.pm.has_yield_candidate(current_tid);
