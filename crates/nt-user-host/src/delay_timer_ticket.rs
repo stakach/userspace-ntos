@@ -5,7 +5,30 @@
 //! entry owned by that live job and the same hosted thread activation.
 
 use nt_component_suspension::{ExecutorTimerWait, LiveJobId};
-use nt_delay_execution::{CancelClaim, DueClaim, Queue, WaitOwner};
+use nt_delay_execution::{CancelClaim, DueClaim, ExecutorWaitReservation, Queue, WaitOwner, Waiter};
+
+fn checked_waiter_ticket(
+    waiter: Waiter<LiveJobId>,
+    queue_identity: u64,
+    job: LiveJobId,
+) -> Option<ExecutorTimerWait> {
+    if waiter.owner != WaitOwner::Executor(job) || waiter.activation.thread_generation == 0 {
+        return None;
+    }
+    // SAFETY: The queue itself issued this nonzero sequence and still retains its exact row.
+    // The constructor checks process, TID and badge against the table-issued job origin.
+    unsafe {
+        ExecutorTimerWait::after_checked_queue_entry(
+            job,
+            queue_identity,
+            waiter.sequence,
+            waiter.activation.process,
+            waiter.thread_id,
+            waiter.badge,
+            waiter.activation.thread_generation,
+        )
+    }
+}
 
 pub fn checked_executor_timer_wait(
     queue: &Queue<LiveJobId>,
@@ -14,23 +37,22 @@ pub fn checked_executor_timer_wait(
 ) -> Option<ExecutorTimerWait> {
     let waiter = queue.waiting_by_sequence(sequence)?;
     let queue_identity = queue.identity()?;
-    if waiter.owner != WaitOwner::Executor(job) || waiter.activation.thread_generation == 0 {
+    checked_waiter_ticket(waiter, queue_identity.get(), job)
+}
+
+/// Mint the timer ticket before private park without exposing its queue row to due selection.
+/// Only the move-only reservation from this exact queue and the matching live job may use it.
+pub fn checked_reserved_executor_timer_wait(
+    queue: &Queue<LiveJobId>,
+    reservation: &ExecutorWaitReservation<LiveJobId>,
+    job: LiveJobId,
+) -> Option<ExecutorTimerWait> {
+    let waiter = queue.reserved_executor_waiter(reservation)?;
+    let identity = queue.identity()?.get();
+    if identity != reservation.queue_identity() || waiter.sequence != reservation.sequence() {
         return None;
     }
-    // SAFETY: The queue itself issued this nonzero sequence and still retains its
-    // waiting entry. The constructor checks process, TID and badge against the
-    // table-issued job origin before returning a ticket.
-    unsafe {
-        ExecutorTimerWait::after_checked_queue_entry(
-            job,
-            queue_identity.get(),
-            waiter.sequence,
-            waiter.activation.process,
-            waiter.thread_id,
-            waiter.badge,
-            waiter.activation.thread_generation,
-        )
-    }
+    checked_waiter_ticket(waiter, identity, job)
 }
 
 /// Admit an entered due claim only for the ticket minted from this queue's

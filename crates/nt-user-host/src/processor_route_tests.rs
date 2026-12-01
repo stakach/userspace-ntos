@@ -786,6 +786,60 @@ fn executor_timer_ticket_requires_a_matching_live_queue_owner() {
 }
 
 #[test]
+fn reserved_executor_timer_ticket_is_exact_and_not_due_selectable() {
+    let fixture = job();
+    let mut queue = DelayQueue::<LiveJobId>::new();
+    let reservation = queue
+        .reserve_executor_wait(executor_timer_waiter(fixture.job, binding(), 9))
+        .unwrap();
+    let ticket = crate::delay_timer_ticket::checked_reserved_executor_timer_wait(
+        &queue, &reservation, fixture.job,
+    )
+    .expect("exact reserved row mints a timer park ticket");
+    assert_eq!(ticket.queue_identity(), reservation.queue_identity());
+    assert_eq!(ticket.queue_sequence(), reservation.sequence());
+    assert_eq!(ticket.thread_generation(), 9);
+    assert_eq!(queue.waiting_by_sequence(reservation.sequence()), None);
+    assert_eq!(queue.begin_due(TimeSnapshot {
+        monotonic_100ns: 110,
+        system_time_100ns: 1_000,
+        clock_generation: 0,
+    }), None);
+
+    let foreign_thread = ThreadBinding { tid: binding().tid + 1, ..binding() };
+    let foreign = job_with_identity(foreign_thread, placement().sched_context, true);
+    assert_eq!(
+        crate::delay_timer_ticket::checked_reserved_executor_timer_wait(
+            &queue, &reservation, foreign.job,
+        ),
+        None
+    );
+    let other = DelayQueue::<LiveJobId>::new();
+    assert_eq!(
+        crate::delay_timer_ticket::checked_reserved_executor_timer_wait(
+            &other, &reservation, fixture.job,
+        ),
+        None
+    );
+    let activated = unsafe {
+        queue.activate_reserved_executor_after_park(
+            reservation, fixture.job, WaitActivation {
+                process: binding().process,
+                thread_generation: 9,
+            },
+        )
+    }
+    .unwrap();
+    assert_eq!(activated.sequence, ticket.queue_sequence());
+    assert_eq!(
+        crate::delay_timer_ticket::checked_executor_timer_wait(
+            &queue, ticket.queue_sequence(), fixture.job,
+        ),
+        Some(ticket)
+    );
+}
+
+#[test]
 fn entered_or_reused_queue_slot_cannot_mint_a_new_executor_timer_ticket() {
     let fixture = job();
     let mut queue = DelayQueue::<LiveJobId>::new();

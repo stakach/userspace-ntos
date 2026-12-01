@@ -373,7 +373,9 @@ impl<E: Copy + Eq> Queue<E> {
     /// remains spent, so a later replacement cannot be reached by the old ticket.
     ///
     /// # Safety
-    /// The caller must prove that neither the worker Call nor any timer/Reply effect was entered.
+    /// The caller must prove that no worker Call, timer wake, or hosted Reply send was entered.
+    /// Detaching root's Reply selector is allowed only while a durable owner retains that Reply
+    /// and can finish an exact no-effect abort without replay.
     pub unsafe fn remove_reserved_executor_no_effect(
         &mut self,
         reservation: ExecutorWaitReservation<E>,
@@ -428,6 +430,12 @@ impl<E: Copy + Eq> Queue<E> {
     /// row remains waiting for its own timer route and cannot hide a later root row.
     pub fn begin_root_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
         self.begin_due_matching(now, |owner| matches!(owner, WaitOwner::RootReply(_)))
+    }
+
+    /// A timer worker may claim only an executor-owned wait. An earlier root Reply remains
+    /// available to the root path and cannot become a worker terminal by accident.
+    pub fn begin_executor_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
+        self.begin_due_matching(now, |owner| matches!(owner, WaitOwner::Executor(_)))
     }
 
     fn begin_due_matching(

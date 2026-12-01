@@ -146,3 +146,31 @@ fn root_reply_and_invalid_activation_cannot_reserve_executor_capacity() {
     assert!(queue.is_empty());
     assert_eq!(queue.identity(), None);
 }
+
+#[test]
+fn executor_due_selection_leaves_root_reply_and_reserved_job_untouched() {
+    let mut queue = Queue::<u64>::new();
+    let mut root = executor_waiter(41, 11);
+    root.owner = WaitOwner::RootReply(NonZeroU64::new(300).unwrap());
+    let root_sequence = queue.insert(root).unwrap();
+    let reserved = queue
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    let active = queue.insert(executor_waiter(43, 11)).unwrap();
+
+    let due = queue
+        .begin_executor_due(now())
+        .expect("executor row is due");
+    assert_eq!(due.waiter().sequence, active);
+    assert_eq!(queue.checked_root_reply_due(due), None);
+    assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
+    assert_eq!(
+        queue.reserved_executor_waiter(&reserved).unwrap().sequence,
+        reserved.sequence()
+    );
+    let root_due = queue
+        .begin_root_due(now())
+        .expect("root reply is still waiting");
+    assert_eq!(root_due.waiter().sequence, root_sequence);
+    assert_eq!(queue.checked_root_reply_due(root_due), NonZeroU64::new(300));
+}
