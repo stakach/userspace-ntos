@@ -15,7 +15,9 @@
 //!    the reply. Only then is X's parent handed back for release.
 //! 4. X's owner restores X and takes the reply once; it is sent as the receive's first act.
 //!
-//! A fenced inner pump never runs its step and never replies: every resource stays held.
+//! When the pump has finished but its tail sees a no-effect Busy, the row keeps the true result
+//! and redrives only that tail. A stale or uncertain tail is fenced with its parent and Reply.
+//! A fenced inner pump likewise never runs its step or replies: every resource stays held.
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -27,6 +29,14 @@ pub struct RegistrationRefused<T, S, P> {
     pub parent: T,
     pub step: S,
     pub pump: P,
+}
+
+/// A tail-only registration returns every owner when its exact parent already has a row.
+#[derive(Debug, Eq, PartialEq)]
+pub struct TailRegistrationRefused<T, S> {
+    pub reason: RegistrationRefusal,
+    pub parent: T,
+    pub step: S,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,8 +58,12 @@ pub struct SettledParent<K, T> {
 enum Phase<T, S, P, E, R> {
     /// The step and pump are kept; X has not reached its reply yet.
     Registered { parent: T, step: S, pump: P },
+    /// The provider already returned; X has not reached its intercepted reply yet.
+    RegisteredTail { parent: T, step: S },
     /// X's reply envelope was intercepted. The pump is driven at root boundaries.
     Awaiting { parent: T, step: S, pump: P, envelope: E },
+    /// The provider result is in `step`; only the no-effect tail may be retried.
+    TailPending { parent: T, step: S, envelope: E },
     /// The pump is out with its driver. Nothing else may drive it meanwhile.
     Driving { parent: T, step: S, envelope: E },
     /// The pump finished and the step is out with its runner, which owes the reply.
@@ -94,6 +108,18 @@ pub enum Completion<S, P, R> {
     /// The step's own tail entered another pump that stopped unfinished: keep the remaining
     /// step and that pump for the same parked parent.
     Again(S, P),
+    /// The provider finished, but a no-effect tail check was busy. Never drive its pump again.
+    RetryTail(S),
+    /// The post-provider tail lost exact identity or entered an uncertain effect. Keep all owners.
+    FenceTail(S),
+}
+
+/// The outcome of one no-pump tail attempt. An uncertain result is never retried.
+#[derive(Debug, Eq, PartialEq)]
+pub enum TailCompletion<S, R> {
+    Reply(R),
+    Retry(S),
+    Fence(S),
 }
 
 impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
@@ -128,6 +154,22 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
         Ok(())
     }
 
+    /// Register an already completed provider's tail before X's reply is intercepted.
+    /// Capacity was held before provider entry; this transition cannot allocate.
+    pub fn register_tail_reserved(
+        &mut self, reservation: ServiceReservation, key: K, parent: T, step: S,
+    ) -> Result<(), TailRegistrationRefused<T, S>> {
+        self.release(reservation);
+        if self.rows.iter().any(|row| row.key == key) {
+            return Err(TailRegistrationRefused {
+                reason: RegistrationRefusal::Duplicate, parent, step,
+            });
+        }
+        debug_assert!(self.rows.capacity() > self.rows.len() + self.reserved);
+        self.rows.push(Row { key, phase: Phase::RegisteredTail { parent, step } });
+        Ok(())
+    }
+
     fn row(&mut self, key: K) -> Option<&mut Row<K, T, S, P, E, R>> {
         self.rows.iter_mut().find(|row| row.key == key)
     }
@@ -156,12 +198,16 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
     /// now awaits is returned. Any other reply is handed back unchanged.
     pub fn intercept(&mut self, owns: impl Fn(K) -> bool, envelope: E) -> Result<K, E> {
         let Some(row) = self.rows.iter_mut()
-            .find(|row| matches!(row.phase, Phase::Registered { .. }) && owns(row.key))
+            .find(|row| matches!(row.phase,
+                Phase::Registered { .. } | Phase::RegisteredTail { .. }) && owns(row.key))
         else { return Err(envelope) };
-        let Phase::Registered { parent, step, pump } =
-            core::mem::replace(&mut row.phase, Phase::Moving)
-        else { unreachable!("matched above") };
-        row.phase = Phase::Awaiting { parent, step, pump, envelope };
+        row.phase = match core::mem::replace(&mut row.phase, Phase::Moving) {
+            Phase::Registered { parent, step, pump } =>
+                Phase::Awaiting { parent, step, pump, envelope },
+            Phase::RegisteredTail { parent, step } =>
+                Phase::TailPending { parent, step, envelope },
+            _ => unreachable!("matched above"),
+        };
         Ok(row.key)
     }
 
@@ -169,8 +215,9 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
     /// refusal: the owner retries later and must not fence the lane.
     pub fn awaiting(&self, key: K) -> bool {
         self.rows.iter().any(|row| row.key == key && matches!(row.phase,
-            Phase::Registered { .. } | Phase::Awaiting { .. } | Phase::Driving { .. }
-                | Phase::Completing { .. }))
+            Phase::Registered { .. } | Phase::RegisteredTail { .. }
+                | Phase::Awaiting { .. } | Phase::TailPending { .. }
+                | Phase::Driving { .. } | Phase::Completing { .. }))
     }
 
     /// The services whose lane has replied and whose pump may be driven, in registration
@@ -183,6 +230,23 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
 
     /// Whether any service's pump may be driven.
     pub fn has_drivable(&self) -> bool { self.drivable().next().is_some() }
+
+    /// Tails whose provider result is already retained and whose Reply was intercepted.
+    pub fn drivable_tails(&self) -> impl Iterator<Item = K> + '_ {
+        self.rows.iter()
+            .filter(|row| matches!(row.phase, Phase::TailPending { .. }))
+            .map(|row| row.key)
+    }
+
+    /// Take one no-pump tail; its owner must call `continue_tail`, `fence_tail`, or `settle`.
+    pub fn take_tail(&mut self, key: K) -> Option<S> {
+        let row = self.row(key).filter(|row| matches!(row.phase, Phase::TailPending { .. }))?;
+        let Phase::TailPending { parent, step, envelope } =
+            core::mem::replace(&mut row.phase, Phase::Moving)
+        else { unreachable!("matched above") };
+        row.phase = Phase::Completing { parent, envelope };
+        Some(step)
+    }
 
     /// Take `key`'s pump to drive it once. It must come back through [`Self::unfinished`],
     /// [`Self::fenced`] or [`Self::finished`].
@@ -239,6 +303,31 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
             core::mem::replace(&mut row.phase, Phase::Moving)
         else { unreachable!("matched above") };
         row.phase = Phase::Awaiting { parent, step, pump, envelope };
+        Ok(())
+    }
+
+    /// A completed provider's target check was Busy before copyout. Retain its exact result
+    /// and Reply envelope for another no-effect tail attempt.
+    pub fn continue_tail(&mut self, key: K, step: S) -> Result<(), S> {
+        let Some(row) = self.row(key).filter(|row| matches!(row.phase, Phase::Completing { .. }))
+        else { return Err(step) };
+        let Phase::Completing { parent, envelope } =
+            core::mem::replace(&mut row.phase, Phase::Moving)
+        else { unreachable!("matched above") };
+        row.phase = Phase::TailPending { parent, step, envelope };
+        Ok(())
+    }
+
+    /// Stale identity or uncertain post-provider effect: keep parent, result and Reply forever.
+    pub fn fence_tail(&mut self, key: K, step: S) -> Result<(), S> {
+        let Some(row) = self.row(key).filter(|row| matches!(row.phase, Phase::Completing { .. }))
+        else { return Err(step) };
+        let Phase::Completing { parent, envelope } =
+            core::mem::replace(&mut row.phase, Phase::Moving)
+        else { unreachable!("matched above") };
+        row.phase = Phase::Fenced {
+            _parent: parent, _step: Some(step), _pump: None, _envelope: envelope,
+        };
         Ok(())
     }
 
@@ -303,7 +392,37 @@ pub fn drive_one<K: Copy + Eq, T, S, P, E, R, O, Owner>(
                     let _ = services(owner).continue_with(key, step, pump);
                     None
                 }
+                Completion::RetryTail(step) => {
+                    let _ = services(owner).continue_tail(key, step);
+                    None
+                }
+                Completion::FenceTail(step) => {
+                    let _ = services(owner).fence_tail(key, step);
+                    None
+                }
             }
+        }
+    }
+}
+
+/// Redrive only a completed provider's tail. No pump or provider dispatch exists in this path.
+/// The row is moved out before `complete`, so a nested service may register during copyout.
+pub fn drive_tail_one<K: Copy + Eq, T, S, P, E, R, Owner>(
+    owner: &mut Owner,
+    services: impl Fn(&mut Owner) -> &mut ServiceContinuations<K, T, S, P, E, R>,
+    key: K,
+    complete: impl FnOnce(S) -> TailCompletion<S, R>,
+) -> Option<SettledParent<K, T>> {
+    let step = services(owner).take_tail(key)?;
+    match complete(step) {
+        TailCompletion::Reply(reply) => services(owner).settle(key, reply),
+        TailCompletion::Retry(step) => {
+            let _ = services(owner).continue_tail(key, step);
+            None
+        }
+        TailCompletion::Fence(step) => {
+            let _ = services(owner).fence_tail(key, step);
+            None
         }
     }
 }
@@ -476,5 +595,82 @@ mod tests {
         assert_eq!(runs, vec![(7, 0x10), (8, 0x10)]);
         assert_eq!(settled, Some(SettledParent { key: 3, parent: "parent" }));
         assert_eq!(services.take_reply(3), Some((0xE, (1, 0x10))));
+    }
+
+    #[test]
+    fn a_finished_provider_result_survives_busy_without_replaying_its_pump() {
+        type TailServices = ServiceContinuations<u32, &'static str, (u8, i32), u8, u64, (u64, i32)>;
+        let mut services = TailServices::new();
+        services.register(3, "parent", (7, 0), 0).unwrap();
+        assert_eq!(services.intercept(|owner| owner == 3, 0xE), Ok(3));
+        let mut pump_drives = 0;
+        assert_eq!(drive_one(&mut services, |services| services, 3,
+            |_| { pump_drives += 1; PumpProgress::Finished(42) },
+            |(target, _), result| Completion::RetryTail((target, result))), None);
+        assert_eq!(pump_drives, 1);
+        assert!(services.awaiting(3) && !services.has_drivable());
+        assert_eq!(services.drivable_tails().collect::<alloc::vec::Vec<_>>(), vec![3]);
+        assert_eq!(services.take_reply(3), None);
+        assert_eq!(drive_tail_one(&mut services, |services| services, 3,
+            |step| {
+                assert_eq!(step, (7, 42), "the true provider result and target stay together");
+                TailCompletion::Retry(step)
+            }), None);
+        assert_eq!(pump_drives, 1);
+        assert_eq!(services.take_reply(3), None);
+        assert_eq!(drive_tail_one(&mut services, |services| services, 3,
+            |(target, result)| {
+                assert_eq!(target, 7);
+                TailCompletion::Reply((1, result))
+            }), Some(SettledParent { key: 3, parent: "parent" }));
+        assert_eq!(services.take_reply(3), Some((0xE, (1, 42))));
+        assert_eq!(services.take_reply(3), None);
+    }
+
+    #[test]
+    fn a_stale_tail_fences_the_parent_result_and_reply() {
+        let mut services = intercepted(3, 0);
+        assert_eq!(drive_one(&mut services, |services| services, 3, advance,
+            |step, _| Completion::RetryTail(step)), None);
+        assert_eq!(drive_tail_one(&mut services, |services| services, 3,
+            TailCompletion::Fence), None);
+        assert!(!services.awaiting(3));
+        assert!(!services.has_drivable());
+        assert_eq!(services.drivable_tails().next(), None);
+        assert_eq!(services.take_reply(3), None);
+        let row = services.row(3).unwrap();
+        assert!(matches!(&row.phase, Phase::Fenced {
+            _parent: "parent", _step: Some(7), _pump: None, _envelope: 0xE,
+        }), "the exact target, parent and Reply envelope remain owned");
+    }
+
+    #[test]
+    fn a_reserved_inline_tail_waits_for_its_exact_reply_envelope() {
+        let mut services = Services::new();
+        let slot = services.reserve().unwrap();
+        let capacity = services.rows.capacity();
+        services.register_tail_reserved(slot, 3, "parent", 7).unwrap();
+        assert_eq!(services.rows.capacity(), capacity, "registration cannot allocate after entry");
+        assert!(services.awaiting(3));
+        assert_eq!(services.drivable_tails().next(), None);
+        assert_eq!(drive_tail_one(&mut services, |services| services, 3,
+            |_| -> TailCompletion<u8, (u64, i32)> { panic!("no envelope yet") }), None);
+        assert_eq!(services.intercept(|owner| owner == 3, 0xE), Ok(3));
+        assert_eq!(drive_tail_one(&mut services, |services| services, 3,
+            |step| TailCompletion::Reply((1, i32::from(step)))),
+            Some(SettledParent { key: 3, parent: "parent" }));
+        assert_eq!(services.take_reply(3), Some((0xE, (1, 7))));
+    }
+
+    #[test]
+    fn duplicate_inline_tail_registration_returns_every_owner() {
+        let mut services = intercepted(3, 0);
+        let slot = services.reserve().unwrap();
+        assert_eq!(services.register_tail_reserved(slot, 3, "other", 8),
+            Err(TailRegistrationRefused {
+                reason: RegistrationRefusal::Duplicate, parent: "other", step: 8,
+            }));
+        assert!(services.awaiting(3));
+        assert_eq!(services.take_reply(3), None);
     }
 }
