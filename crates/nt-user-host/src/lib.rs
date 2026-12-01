@@ -131,6 +131,7 @@ pub mod processor_route;
 pub mod processor_deferred_query;
 pub mod delay_timer_ticket;
 pub mod timer_worker_protocol;
+pub mod deferred_timer_call;
 #[cfg(test)]
 mod processor_route_tests;
 pub mod main_spawn_publication;

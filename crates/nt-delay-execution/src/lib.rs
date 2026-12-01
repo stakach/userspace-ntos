@@ -116,6 +116,8 @@ pub struct WaitActivation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitOwner<E = Infallible> {
     RootReply(NonZeroU64),
+    /// A route-owned wait selected by an executor on due delivery. The `E` value can identify
+    /// a deferred CALLS row; it does not imply a physical worker remains occupied while waiting.
     Executor(E),
 }
 
@@ -342,12 +344,14 @@ impl<E: Copy + Eq> Queue<E> {
             .map(|slot| slot.waiter)
     }
 
-    /// Publish a reserved timer only after the exact worker returned a checked park terminal
-    /// and offered its private Reply again. An uncertain Call must keep the reservation instead.
+    /// Publish a reserved timer only after its native owner checked that the hosted Reply was
+    /// parked. A route with a private park Call must also check that worker's park terminal and
+    /// next receive. An uncertain effect keeps the reservation instead.
     ///
     /// # Safety
-    /// The caller must have accepted that exact worker's TimerParked yield and checked its
-    /// next receive before invoking this transition.
+    /// The caller must have retained the exact hosted Reply and positively checked its native
+    /// park. If a worker park Call was entered, its exact TimerParked yield and next receive must
+    /// also have been accepted before invoking this transition.
     pub unsafe fn activate_reserved_executor_after_park(
         &mut self,
         reservation: ExecutorWaitReservation<E>,

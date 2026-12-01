@@ -13,7 +13,31 @@ use nt_component_suspension::{LiveJobId, LiveJobNoEffect, RootReplyIdentity, Roo
 use nt_user_host::processor_deferred_query::{
     CancellingProcessorQuery, DeferredProcessorQuery, PreparedProcessorQuery,
 };
+use nt_user_host::deferred_timer_call::{
+    ParkedTimerCall, PreparedTimerCall, TimerCallId, TimerReplyParkReceipt,
+};
 use nt_user_host::thread_physical_placement::PlacementIdentity;
+
+type TimerId = TimerCallId<crate::HostedThreadRole>;
+type TimerQueue = nt_delay_execution::Queue<TimerId>;
+
+/// The queue is separate from root-only delay waits so its due claims cannot be mistaken for
+/// authority to send a hosted Reply. CALLS owns every reserved or activated queue row.
+static mut TIMER_CALL_QUEUE: TimerQueue = TimerQueue::new();
+
+enum DeferredTimerPhase {
+    Prepared { owner: PreparedTimerCall<crate::HostedThreadRole>, park_committed: bool },
+    Parked(ParkedTimerCall<crate::HostedThreadRole>),
+}
+
+impl DeferredTimerPhase {
+    fn id(&self) -> TimerId {
+        match self {
+            Self::Prepared { owner, .. } => owner.id(),
+            Self::Parked(owner) => owner.id(),
+        }
+    }
+}
 
 /// Exact native owner key. A numeric Reply cap alone cannot identify a retained Call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +138,7 @@ struct HostedCall {
     /// owner's later settlement; no selector may deliver it again.
     handoff_quarantine: Option<HandoffQuarantine<crate::HostedThreadRole>>,
     deferred_processor: Option<DeferredProcessorPhase>,
+    deferred_timer: Option<DeferredTimerPhase>,
 }
 static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -631,6 +656,7 @@ pub(super) unsafe fn retain(
         root_ingress: None,
         handoff_quarantine: None,
         deferred_processor: None,
+        deferred_timer: None,
     });
     Ok(())
 }
@@ -1319,6 +1345,9 @@ pub(crate) unsafe fn can_park_hosted_reply(reply: u64) -> bool {
                     | DeferredProcessorPhase::CheckedOut { .. }
                     | DeferredProcessorPhase::EntryIntent { .. }
                     | DeferredProcessorPhase::Active { .. }))
+                && !matches!(row.deferred_timer.as_ref(),
+                    Some(DeferredTimerPhase::Parked(_)
+                        | DeferredTimerPhase::Prepared { park_committed: true, .. }))
                 && crate::service_sec_image::hosted_ingress_binding(row.binding.badge)
                     == Some(row.binding)
                 && row
@@ -1366,6 +1395,165 @@ fn processor_ticket_matches_owner(row: &HostedCall, ticket: ProcessorDeferredTic
             && row.recycled.as_ref().is_some_and(|ready| ready.reply() == ticket.reply.cap()))
 }
 
+fn timer_id_matches_call(row: &HostedCall, id: TimerId) -> bool {
+    row.binding == id.caller() && row.delivered && !row.released
+        && row.completion.is_none()
+        && row.call.as_ref().is_some_and(|call| {
+            call.reply() == id.reply().cap()
+                && call.admission_sequence() == id.admission_sequence()
+                && call.executor() == id.caller().tcb
+                && call.message().badge() == id.caller().badge
+        })
+}
+
+/// Only `NoEffect` permits the future live ingress adapter to send a failure status on the
+/// original selected Reply. `Retained` keeps CALLS and any reserved queue row unavailable.
+enum TimerParkFailure {
+    NoEffect(Error),
+    Retained(Error),
+}
+
+/// Prepare a timer row in the exact retained CALLS entry before detaching the root Reply.
+/// A positive native park activates the separate timer queue; a proven no-effect refusal
+/// removes only that reserved row. Any uncertain physical observation leaves both owners held.
+/// The live NtDelayExecution path does not call this until its due and cancellation terminals
+/// are wired to the same CALLS owner.
+unsafe fn park_timer_call(
+    caller: Binding,
+    placement: PlacementIdentity,
+    reply: RootReplyIdentity,
+    activation: nt_delay_execution::WaitActivation,
+    deadline: nt_delay_execution::Deadline,
+    diagnostic: Option<nt_delay_execution::WaitDiagnostic>,
+) -> Result<TimerId, TimerParkFailure> {
+    let (index, sequence) = {
+        let records = &*core::ptr::addr_of!(CALLS);
+        let mut matches = records.iter().enumerate().filter(|(_, row)| row.as_ref().is_some_and(|row| {
+            row.binding == caller && row.delivered && !row.released && row.completion.is_none()
+                && row.call.as_ref().is_some_and(|call| call.reply() == reply.cap())
+        }));
+        let index = matches.next().map(|(index, _)| index)
+            .ok_or(TimerParkFailure::Retained(Error::Admission))?;
+        if matches.next().is_some() {
+            return Err(TimerParkFailure::Retained(Error::Admission));
+        }
+        let row = records[index].as_ref()
+            .ok_or(TimerParkFailure::Retained(Error::Admission))?;
+        let call = row.call.as_ref()
+            .ok_or(TimerParkFailure::Retained(Error::Admission))?;
+        if row.deferred_timer.is_some() || row.deferred_processor.is_some()
+            || row.root_ingress.is_some() || row.receive_settlement.is_some()
+            || row.handoff_quarantine.is_some() || !call.can_park()
+            || call.executor() != caller.tcb || call.message().badge() != caller.badge
+            || crate::service_sec_image::hosted_ingress_binding(caller.badge) != Some(caller)
+        { return Err(TimerParkFailure::Retained(Error::Admission)); }
+        (index, call.admission_sequence())
+    };
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(caller.tcb, reply.cap())
+        != Ok(ReplyBindingObservation::BoundToTarget)
+    { return Err(TimerParkFailure::Retained(Error::Reply)); }
+    let park = crate::root_reply_park::RootReplyPark::prepare_exact_hosted(reply.cap())
+        .ok_or(TimerParkFailure::Retained(Error::Retain))?;
+    let id = {
+        // The row and queue are serialized by the root loop. Hold the row borrow while
+        // reserving the queue entry so no successful reservation can lose its CALLS owner.
+        let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index]
+            .as_mut().ok_or(TimerParkFailure::Retained(Error::Retain))?;
+        if row.deferred_timer.is_some() {
+            return Err(TimerParkFailure::Retained(Error::Retain));
+        }
+        let prepared = PreparedTimerCall::prepare(
+            caller, caller, placement, crate::wait_reply_pool_ref(), reply, sequence,
+            crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed), activation,
+            &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE), deadline, diagnostic,
+        ).map_err(|_| TimerParkFailure::NoEffect(Error::Admission))?;
+        let id = prepared.id();
+        row.deferred_timer = Some(DeferredTimerPhase::Prepared {
+            owner: prepared, park_committed: false,
+        });
+        id
+    };
+    if park.try_commit().is_err() {
+        let binding = crate::spawn_hosts::query_component_reply_binding(caller.tcb, reply.cap())
+            .unwrap_or(ReplyBindingObservation::BoundElsewhere);
+        let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index]
+            .as_mut().ok_or(TimerParkFailure::Retained(Error::Retain))?;
+        if !timer_id_matches_call(row, id)
+            || row.deferred_timer.as_ref().is_none_or(|phase| phase.id() != id)
+            || !matches!(row.deferred_timer.as_ref(),
+                Some(DeferredTimerPhase::Prepared { park_committed: false, .. }))
+        { return Err(TimerParkFailure::Retained(Error::Retain)); }
+        let Some(DeferredTimerPhase::Prepared { owner, park_committed: false }) =
+            row.deferred_timer.take() else {
+                return Err(TimerParkFailure::Retained(Error::Retain));
+            };
+        match owner.abort_no_effect(
+            &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE), crate::wait_reply_pool_ref(),
+            crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed), binding,
+        ) {
+            Ok(_) => return Err(TimerParkFailure::NoEffect(Error::Retain)),
+            Err((_, owner)) => {
+                row.deferred_timer = Some(DeferredTimerPhase::Prepared {
+                    owner, park_committed: false,
+                });
+                return Err(TimerParkFailure::Retained(Error::Retain));
+            }
+        }
+    }
+    {
+        let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index]
+            .as_mut().ok_or(TimerParkFailure::Retained(Error::Retain))?;
+        if !timer_id_matches_call(row, id)
+            || row.deferred_timer.as_ref().is_none_or(|phase| phase.id() != id)
+        { return Err(TimerParkFailure::Retained(Error::Retain)); }
+        let Some(DeferredTimerPhase::Prepared { owner, park_committed }) =
+            row.deferred_timer.as_mut() else {
+                return Err(TimerParkFailure::Retained(Error::Retain));
+            };
+        if owner.id() != id {
+            return Err(TimerParkFailure::Retained(Error::Retain));
+        }
+        *park_committed = true;
+    }
+    let binding = crate::spawn_hosts::query_component_reply_binding(caller.tcb, reply.cap())
+        .unwrap_or(ReplyBindingObservation::BoundElsewhere);
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index]
+        .as_mut().ok_or(TimerParkFailure::Retained(Error::Retain))?;
+    if !timer_id_matches_call(row, id)
+        || row.deferred_timer.as_ref().is_none_or(|phase| phase.id() != id)
+        || !matches!(row.deferred_timer.as_ref(),
+            Some(DeferredTimerPhase::Prepared { park_committed: true, .. }))
+    { return Err(TimerParkFailure::Retained(Error::Retain)); }
+    let Some(DeferredTimerPhase::Prepared { owner, .. }) = row.deferred_timer.take()
+    else { return Err(TimerParkFailure::Retained(Error::Retain)); };
+    let receipt = TimerReplyParkReceipt::after_checked_native_commit(
+        id, crate::wait_reply_pool_ref(),
+        crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed), binding,
+    );
+    let Some(receipt) = receipt else {
+        row.deferred_timer = Some(DeferredTimerPhase::Prepared {
+            owner, park_committed: true,
+        });
+        return Err(TimerParkFailure::Retained(Error::Retain));
+    };
+    match owner.after_checked_reply_park(
+        receipt, &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE),
+        crate::wait_reply_pool_ref(), crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed),
+    ) {
+        Ok(owner) => {
+            row.deferred_timer = Some(DeferredTimerPhase::Parked(owner));
+            Ok(id)
+        }
+        Err((_, owner)) => {
+            row.deferred_timer = Some(DeferredTimerPhase::Prepared {
+                owner, park_committed: true,
+            });
+            Err(TimerParkFailure::Retained(Error::Retain))
+        }
+    }
+}
+
 /// Retain the exact delivered Call before changing the root selector. The row itself is the
 /// durable owner, so a refused or uncertain park cannot erase the physical Reply.
 pub(crate) unsafe fn park_processor_query(
@@ -1386,7 +1574,8 @@ pub(crate) unsafe fn park_processor_query(
         let ticket = ProcessorDeferredTicket {
             caller, placement, reply, admission_sequence: call.admission_sequence(),
         };
-        if row.deferred_processor.is_some() || row.root_ingress.is_some()
+        if row.deferred_processor.is_some() || row.deferred_timer.is_some()
+            || row.root_ingress.is_some()
             || row.receive_settlement.is_some() || row.handoff_quarantine.is_some()
             || !call.can_park() || !processor_ticket_matches_call(row, ticket)
         { return Err(Error::Admission); }
@@ -1407,7 +1596,8 @@ pub(crate) unsafe fn park_processor_query(
     {
         let records = &mut *core::ptr::addr_of_mut!(CALLS);
         let row = records[index].as_mut().ok_or(Error::Admission)?;
-        if !processor_ticket_matches_call(row, ticket) || row.deferred_processor.is_some() {
+        if !processor_ticket_matches_call(row, ticket) || row.deferred_processor.is_some()
+            || row.deferred_timer.is_some() {
             return Err(Error::Admission);
         }
         row.deferred_processor = Some(DeferredProcessorPhase::Prepared {
@@ -1712,7 +1902,7 @@ unsafe fn restartable_row(reply: u64, tcb: u64) -> Result<&'static mut HostedCal
         .filter_map(Option::as_mut)
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .ok_or(Error::Reply)?;
-    if row.deferred_processor.is_some()
+    if row.deferred_processor.is_some() || row.deferred_timer.is_some()
         || !row.delivered
         || row.binding.tcb != tcb
         || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
@@ -1861,7 +2051,7 @@ unsafe fn reply_hosted_inner(
                 || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
             { return Err(Error::Admission); }
         }
-        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
         None => {}
     }
     if let Some(completion) = row.completion {
@@ -1954,7 +2144,7 @@ unsafe fn finish_acknowledged_hosted_reply_inner(
                 if *held == ticket && *active == job)
             && processor_ticket_matches_owner(row, ticket) => {}
         Some(_) => return Err(Error::Admission),
-        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
         None => {}
     }
     if row.completion == Some(Completion::Acknowledged) {
@@ -2772,7 +2962,7 @@ unsafe fn stop_retained_hosted_call(
             Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
             && processor_ticket_matches_call(row, ticket) => {}
         Some(_) => return Err(Error::Admission),
-        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
         None => {}
     }
     let call = row.call.as_ref().ok_or(Error::Reply)?;
@@ -2920,7 +3110,7 @@ unsafe fn cancel_hosted_inner(
             Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
             && processor_ticket_matches_call(row, ticket) => {}
         Some(_) => return Err(Error::Admission),
-        None if row.deferred_processor.is_some() => return Err(Error::Retain),
+        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
         None => {}
     }
     if let Some(completion) = row.completion {
@@ -2998,7 +3188,8 @@ pub(crate) unsafe fn release_hosted_reply(reply: u64) -> Result<(), Error> {
                 .is_some_and(|ready| ready.reply() == reply)
         })
         .ok_or(Error::Reply)?;
-    if row.deferred_processor.is_some() || row.call.is_some() || row.completion.is_none() {
+    if row.deferred_processor.is_some() || row.deferred_timer.is_some()
+        || row.call.is_some() || row.completion.is_none() {
         return Err(Error::Reply);
     }
     row.released = true;
@@ -3026,7 +3217,7 @@ pub(super) unsafe fn recycle_completed() -> Result<(), Error> {
         let Some(row) = record.as_mut() else {
             continue;
         };
-        if !row.released || row.deferred_processor.is_some()
+        if !row.released || row.deferred_processor.is_some() || row.deferred_timer.is_some()
             || !receive_settlement_consumed(row) || row.root_ingress.is_some() {
             continue;
         }
