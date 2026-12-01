@@ -16,7 +16,7 @@ from scripts.ci_kvm_interaction import (
 )
 from scripts.ci_kvm_smoke import (DESKTOP_EPOCH_SEALED_RECORD, SerialPanicDetector,
                                   send_input_batches)
-from scripts.ci_kvm_cursor import CursorProof, cursor_is_at_target
+from scripts.ci_kvm_cursor import CursorProof, cursor_is_at_target, measure_cursor_hotspot
 from scripts.ci_kvm_visual_proof import VisualProof, contains_search_focus_caret
 
 DOCUMENT = {
@@ -60,7 +60,8 @@ class ParseScriptTests(unittest.TestCase):
         # button input was sent before the cursor reached its target. Measure
         # the pointer before the search click, then prove focus and query.
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
-                     "kvm_processor_route_interaction_steps.json"):
+                     "kvm_processor_route_interaction_steps.json",
+                     "kvm_class_output_interaction_steps.json"):
             with self.subTest(profile=name):
                 profile = Path(__file__).resolve().parents[1] / name
                 script = load_script(profile)
@@ -70,7 +71,7 @@ class ParseScriptTests(unittest.TestCase):
                 search = script.steps[start_index + 2]
                 launch = script.steps[start_index + 3]
                 self.assertEqual(focus.name, "search-focus")
-                self.assertEqual(focus.actions, (("verified_click_if_needed", (100, 690)),))
+                self.assertEqual(focus.actions, (("click", (100, 690)),))
                 self.assertEqual(focus.readiness_poll_seconds, 1.5)
                 self.assertEqual(focus.wait_seconds, 30)
                 self.assertEqual(search.name, "command-prompt-search")
@@ -78,7 +79,7 @@ class ParseScriptTests(unittest.TestCase):
                 self.assertEqual(search.readiness_poll_seconds, 2.0)
                 self.assertEqual(launch.name, "command-prompt")
                 self.assertEqual(launch.actions,
-                                 (("verified_click", (100, 690)), ("key", ("ret",))))
+                                 (("click", (100, 690)), ("key", ("ret",))))
                 self.assertEqual(launch.readiness_poll_seconds, 4.0)
 
     def test_default_script_parses(self):
@@ -99,11 +100,10 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",
                           "search-focus", "command-prompt-search", "command-prompt", "ver"])
-        self.assertEqual(script.steps[3].actions,
-                         (("verified_click_if_needed", (100, 690)),))
+        self.assertEqual(script.steps[3].actions, (("click", (100, 690)),))
         self.assertEqual(script.steps[4].actions, (("type", "command"),))
         self.assertEqual(script.steps[5].actions,
-                         (("verified_click", (100, 690)), ("key", ("ret",))))
+                         (("click", (100, 690)), ("key", ("ret",))))
         self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
 
     def test_removed_search_retry_option_is_rejected(self):
@@ -160,6 +160,43 @@ class ParseScriptTests(unittest.TestCase):
             interaction.advance(now[0])
             self.assertEqual(screenshots, ["native-kvm-interact-01-baseline.ppm"])
 
+    def test_recorded_search_ibeam_uses_post_click_focus_proof(self):
+        # KVM 46747425432: the Start edit was not focused. Aim 1 measured an
+        # arrow at (100,691), then aim 2 changed to an I-beam at the same edit.
+        # Arrow-only stabilization waited for 34 frames and never sent a button.
+        # These exact-pixel crops came from the three full-screen frames whose
+        # SHA-256 values are, respectively:
+        # 7afeac3c6659a9f4c1fbe6992cd38273fa0e00e2aed532284c1fd1d6d3c98c5c
+        # 0aeccdbd60e5002e332c02e5875c95fe3fa19909633892a96e010477586ab753
+        # a2869939d3066ef5325090db93d5a26c26eb5e3008155d20cb020c244a5f0ec7
+        fixtures = Path(__file__).parent / "fixtures"
+        crops = {
+            "precheck5": "48331e66f01798e24758e8f8445a24bf58a2893d9284ac15682bbcce1c6b9ad5",
+            "aim1": "5feaa20fdd12c35f9ddb4ab3afec58e5cd3af641950657c0fe7c77500b1ce638",
+            "aim2": "1558886e605ad8d476b96119fa61f37891f96152b08536fa4b5238e1cc957b76",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for name, digest in crops.items():
+                frame = gzip.decompress(
+                    (fixtures / f"search_focus_{name}_46747425432.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(frame).hexdigest(), digest)
+                frames[name] = Path(directory) / f"{name}.ppm"
+                frames[name].write_bytes(frame)
+            self.assertEqual(measure_cursor_hotspot(frames["precheck5"], frames["aim1"],
+                                                   origin=(10, 675)), (100, 691))
+            self.assertIsNone(measure_cursor_hotspot(frames["precheck5"], frames["aim2"],
+                                                     origin=(10, 675)))
+
+        script = load_script(DEFAULT_SCRIPT)
+        focus = next(step for step in script.steps if step.name == "search-focus")
+        launch = next(step for step in script.steps if step.name == "command-prompt")
+        self.assertEqual(focus.actions, (("click", (100, 690)),))
+        self.assertEqual(focus.readiness_poll_seconds, 1.5,
+                         "typing needs an independently captured post-click caret")
+        self.assertEqual(launch.actions, (("click", (100, 690)), ("key", ("ret",))))
+        self.assertEqual(launch.readiness_poll_seconds, 4.0)
+
     def test_seal_armed_launch_reestablishes_focus_after_late_console(self):
         # KVM 45468676396 showed LiberNT's Run\AppLauncher console stealing
         # Enter after Explorer sealed. KVM 46740216664 still had that console
@@ -169,7 +206,7 @@ class ParseScriptTests(unittest.TestCase):
         launch = next(step for step in script.steps if step.name == "command-prompt")
         self.assertEqual(script.arm, "seal")
         self.assertEqual(launch.actions,
-                         (("verified_click", (100, 690)), ("key", ("ret",))),
+                         (("click", (100, 690)), ("key", ("ret",))),
                          "a late foreground console can consume an unbound Enter")
 
     def test_invalid_documents_fail_before_boot(self):
@@ -330,6 +367,37 @@ class InteractionRunnerTests(unittest.TestCase):
         return InteractionRunner(parse_script(DOCUMENT), perform or self.performed.append,
                                  capture or self.captured.append, self.log, self.clock)
 
+    def test_search_edit_click_cannot_type_until_post_click_caret_is_proved(self):
+        # A plain click may address an edit whose pointer has become an I-beam,
+        # but its QMP acknowledgement alone says nothing about guest focus.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "search-focus", "actions": [{"click": [100, 690]}],
+                                    "wait_seconds": 6, "readiness_poll_seconds": 1.5},
+                                   {"name": "command-prompt-search",
+                                    "actions": [{"type": "command"}], "wait_seconds": 0}]})
+        proofs = iter((False, True))
+        runner = InteractionRunner(
+            script, self.performed.append, self.captured.append, self.log, self.clock,
+            checks={"search-focus": lambda name: VisualProof(
+                next(proofs), image_name=name, image_sha256="captured-focus-frame-sha")})
+        runner.arm(0)
+        runner.advance(0)
+        self.assertFalse(any(event["type"] == "key" for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.clock.now = 2
+        runner.advance(2)
+        self.assertFalse(any(event["type"] == "key" for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.clock.now = 4
+        runner.advance(4)
+        self.assertTrue(runner.checkpoints["search-focus"].passed)
+        self.assertEqual(runner.checkpoints["search-focus"].image_sha256,
+                         "captured-focus-frame-sha")
+        self.assertTrue(any(event["type"] == "key" for batch in self.performed
+                            for events, _ in batch for event in events))
+
     def test_recorded_blinking_search_focus_skips_uncertain_click(self):
         # KVM 46254068625: the neutral frame already had the Start edit caret,
         # while a later aim frame lacked it because the caret blinked. The
@@ -404,13 +472,11 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertIsNone(measured_low_gain(neutral, target, (195, 626),
                                             (11, 21), 0))
 
-    def test_profile_search_click_waits_for_measured_cursor(self):
-        profile = json.loads(DEFAULT_SCRIPT.read_text())
-        focus = next(step for step in profile["steps"] if step["name"] == "search-focus")
-        self.assertEqual(focus["actions"], [{"verified_click_if_needed": [100, 690]}])
-        # Exercise the unconditional measured-click contract separately from
-        # the profile's already-focused conditional path.
-        focus["actions"] = [{"verified_click": [100, 690]}]
+    def test_measured_click_waits_for_cursor_at_target(self):
+        # The verified action remains available for pointing cursors even though
+        # the text-edit profiles use an independently checked post-click caret.
+        focus = {"name": "search-focus", "actions": [{"verified_click": [100, 690]}],
+                 "wait_seconds": 30, "readiness_poll_seconds": 1.5}
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [{"name": "baseline", "actions": [],
                                           "wait_seconds": 0}, focus]})
