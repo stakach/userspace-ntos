@@ -205,26 +205,35 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
     }
 
     /// Atomically retain a real terminal from a restored nested parent. The caller's physical
-    /// owner still holds the original root Reply; this pure transition does not synthesize `R`
-    /// or enter a native effect. Every refusal returns both owned values unchanged.
+    /// owner still holds the original root Reply. `current_reply` is the authenticated
+    /// receive-next Reply bound to this running lane; the nested key retains the original
+    /// parent Reply. This pure transition does not synthesize `R` or enter a native effect.
+    /// The caller must first validate `nested` against its retained `NestedRestoreFrame`:
+    /// the lane cannot recover the historical parent Reply after receive-next adoption.
+    /// Every refusal returns both owned values unchanged.
     pub fn retain_nested_restored_terminal_owned(
         &mut self,
         nested: NestedRestoreKey,
+        current_reply: u64,
         outer_callback_token: Option<u64>,
         admission_sequence: u64,
         continuation: C,
         payload: T,
     ) -> Result<TerminalIdentity, (LaneError, C, T)> {
         self.retain_nested_restored_terminal_with_callback_owned(
-            nested, outer_callback_token, None, admission_sequence, continuation, payload,
+            nested, current_reply, outer_callback_token, None, admission_sequence,
+            continuation, payload,
         )
     }
 
     /// Retain a newly published callback above the optional still-running outer callback.
     /// The new token becomes live in the lane only after all native terminal stages acknowledge.
+    /// The caller must validate the immutable `nested` key against its retained frame before
+    /// offering `current_reply`, which is checked against the running lane binding here.
     pub fn retain_nested_restored_callback_terminal_owned(
         &mut self,
         nested: NestedRestoreKey,
+        current_reply: u64,
         outer_callback_token: Option<u64>,
         new_callback_token: u64,
         admission_sequence: u64,
@@ -232,7 +241,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         payload: T,
     ) -> Result<TerminalIdentity, (LaneError, C, T)> {
         self.retain_nested_restored_terminal_with_callback_owned(
-            nested, outer_callback_token, Some(new_callback_token), admission_sequence,
+            nested, current_reply, outer_callback_token, Some(new_callback_token), admission_sequence,
             continuation, payload,
         )
     }
@@ -281,6 +290,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
     fn retain_nested_restored_terminal_with_callback_owned(
         &mut self,
         nested: NestedRestoreKey,
+        current_reply: u64,
         outer_callback_token: Option<u64>,
         new_callback_token: Option<u64>,
         admission_sequence: u64,
@@ -291,7 +301,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         let route = scope.route();
         let dispatch = scope.dispatch();
         self.retain_external_terminal_with_callback_owned(
-            route, dispatch, nested.parent_reply(), nested.owner(),
+            route, dispatch, current_reply, nested.owner(),
             SuspensionKey::nested_restore(scope.sequence()), outer_callback_token,
             new_callback_token, admission_sequence, continuation, payload,
         )

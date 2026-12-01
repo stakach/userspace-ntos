@@ -179,13 +179,15 @@ fn restored_nested_terminal_admission_is_exact_and_returns_both_values_on_refusa
     let identity = scope.identity();
     let key = NestedRestoreKey::new(identity, reply, 501, owner).unwrap();
     let stale = NestedRestoreKey::new(identity, reply + 1, 501, owner).unwrap();
-    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(key, None, 1, 123, ()),
+    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(key, reply, None, 1, 123, ()),
         Err((_, 123, ()))));
     f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
-    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(stale, None, 1, 123, ()),
+    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(
+        stale, stale.parent_reply(), None, 1, 123, (),
+    ),
         Err((_, 123, ()))));
     assert_eq!(f.lanes.suspension_count(dispatch.lane()), Ok(0));
-    let terminal = f.lanes.retain_nested_restored_terminal_owned(key, None, 1, 123, ()).unwrap();
+    let terminal = f.lanes.retain_nested_restored_terminal_owned(key, reply, None, 1, 123, ()).unwrap();
     assert_eq!(terminal.key(), SuspensionKey::nested_restore(identity.sequence()));
     assert!(matches!(f.lanes.frame(dispatch.lane(), terminal.key()).unwrap().unwrap().phase,
         SuspensionPhase::NestedTerminal));
@@ -206,6 +208,104 @@ fn restored_nested_terminal_admission_is_exact_and_returns_both_values_on_refusa
 }
 
 #[test]
+fn restored_nested_terminal_uses_the_acknowledged_receive_next_reply() {
+    use crate::{IngressReplyObservation, NestedRestoreFrame,
+        NestedRestoreFrameError as FrameError, NestedRestoreKey, NestedRestorePhase,
+        SuspensionKey, SuspensionPhase, TerminalStage, TerminalStageOutcome};
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let original_reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    let owner = receive_owner(dispatch);
+    let mut scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let key = NestedRestoreKey::new(scope.identity(), original_reply, 501, owner).unwrap();
+    let mut frame = NestedRestoreFrame::prepare(key, 0xBEEF_u64);
+    frame.retain(key).unwrap();
+    frame.begin_retry(key).unwrap();
+    f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
+    frame.acknowledge_restored(key).unwrap();
+    frame.begin_receive(key).unwrap();
+
+    // The restored service Call has physically acknowledged Reply A. The same dispatch
+    // receives a new Call with its own held Reply B and adopts it without changing epoch.
+    f.receiver.reply_stored(route, dispatch, &f.lanes, bound, |_| {
+        IngressReplyObservation::Acknowledged
+    }).unwrap();
+    let next_reply = f.receiver.reply();
+    f.receiver.begin_receive_for_owner(
+        &f.lanes, IngressExecutionOwner::Dispatch(dispatch),
+    ).unwrap();
+    f.receiver.capture(2).ok().unwrap();
+    f.receiver.resolve(IngressReceiveDisposition::Call).ok().unwrap();
+    f.receiver.retain(
+        &f.lanes, ComponentIngress::new(20, next_reply + 1).unwrap(),
+        &mut f.peers, route.badge(), bound,
+    ).ok().unwrap();
+    let mut displaced = None;
+    f.receiver.adopt_interim_call(
+        route, dispatch, next_reply, &mut f.lanes, &mut f.peers, &mut displaced,
+        |_, reply| Ok::<_, u8>(if reply == original_reply {
+            ReplyBindingObservation::Free
+        } else {
+            ReplyBindingObservation::BoundToTarget
+        }),
+    ).unwrap();
+    assert_eq!(displaced.as_ref().unwrap().reply(), original_reply);
+    assert_eq!(f.lanes.binding(dispatch.lane()).unwrap().reply_object, next_reply);
+    assert_eq!(key.parent_reply(), original_reply);
+    assert_eq!(f.lanes.active_dispatch_identity(dispatch.lane()), Ok(Some(dispatch)));
+    assert_eq!(frame.record_receive_result(key, 123), Ok(0xBEEF));
+
+    // The immutable nested key still identifies the original parent and root Replies;
+    // admission must bind the terminal to the physically current Reply B.
+    for wrong_reply in [original_reply, next_reply + 1] {
+        assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(
+            key, wrong_reply, None, 1, 123, (),
+        ), Err((crate::LaneError::WrongBinding, 123, ()))));
+    }
+    let stale_key = NestedRestoreKey::new(
+        scope.identity(), original_reply, key.root_reply(),
+        crate::SuspensionOwner { dispatch_id: owner.dispatch_id + 1, ..owner },
+    ).unwrap();
+    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(
+        stale_key, next_reply, None, 1, 123, (),
+    ), Err((_, 123, ()))));
+    let stale_parent = NestedRestoreKey::new(
+        scope.identity(), original_reply + 1, key.root_reply(), owner,
+    ).unwrap();
+    assert_eq!(frame.transfer_result_no_effects(stale_parent, Ok::<_, u64>),
+        Err(FrameError::InvalidIdentity));
+    let stale_root = NestedRestoreKey::new(
+        scope.identity(), original_reply, key.root_reply() + 1, owner,
+    ).unwrap();
+    assert_eq!(frame.transfer_result_no_effects(stale_root, Ok::<_, u64>),
+        Err(FrameError::InvalidIdentity));
+    assert_eq!(frame.phase(), NestedRestorePhase::ResultRetained);
+    assert_eq!(f.lanes.suspension_count(dispatch.lane()), Ok(0));
+    let terminal = frame.transfer_result_no_effects(key, |continuation| {
+        f.lanes.retain_nested_restored_terminal_owned(
+            key, next_reply, None, 1, continuation, (),
+        ).map_err(|(_, continuation, ())| continuation)
+    }).unwrap();
+    assert_eq!(frame.phase(), NestedRestorePhase::Consumed);
+    assert_eq!(terminal.key(), SuspensionKey::nested_restore(scope.identity().sequence()));
+    assert!(matches!(f.lanes.frame(dispatch.lane(), terminal.key()).unwrap().unwrap().phase,
+        SuspensionPhase::NestedTerminal));
+    for stage in [TerminalStage::Output, TerminalStage::Context,
+        TerminalStage::Publication, TerminalStage::Reply] {
+        let mut attempt = f.lanes.begin_terminal_stage(terminal, next_reply, stage).unwrap();
+        f.lanes.record_terminal_stage(&mut attempt, next_reply,
+            TerminalStageOutcome::Acknowledged).unwrap();
+    }
+    let retired = f.lanes.finish_shared_nested_restore_terminal(
+        route, dispatch, terminal, next_reply, Ok(())).unwrap().unwrap();
+    assert_eq!((retired.continuation, retired.payload), (123, ()));
+    assert_eq!(f.lanes.binding(dispatch.lane()).unwrap().reply_object, next_reply);
+    assert_eq!(f.lanes.suspension_count(dispatch.lane()), Ok(0));
+}
+
+#[test]
 fn nested_callback_terminal_preserves_its_existing_external_token_through_ack() {
     use crate::{NestedRestoreKey, TerminalStage, TerminalStageOutcome};
     let mut f = Fixture::new();
@@ -221,12 +321,12 @@ fn nested_callback_terminal_preserves_its_existing_external_token_through_ack() 
     ).unwrap();
     let key = NestedRestoreKey::new(scope.identity(), reply, 501, owner).unwrap();
     f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
-    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(key, None, 1, 123, ()),
+    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(key, reply, None, 1, 123, ()),
         Err((_, 123, ()))));
-    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(key, Some(callback + 1),
+    assert!(matches!(f.lanes.retain_nested_restored_terminal_owned(key, reply, Some(callback + 1),
         1, 123, ()), Err((_, 123, ()))));
     let terminal = f.lanes.retain_nested_restored_terminal_owned(
-        key, Some(callback), 1, 123, (),
+        key, reply, Some(callback), 1, 123, (),
     ).unwrap();
     assert_eq!(terminal.external_token(), Some(callback));
     for stage in [TerminalStage::Output, TerminalStage::Context,
@@ -290,7 +390,7 @@ fn resumed_nested_callback_terminal_must_retain_new_token_after_ack() {
     let key = NestedRestoreKey::new(scope.identity(), reply, 501, owner).unwrap();
     f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
     let terminal = f.lanes.retain_nested_restored_callback_terminal_owned(
-        key, Some(77), 88, 1, 123, (),
+        key, reply, Some(77), 88, 1, 123, (),
     ).unwrap();
     for stage in [TerminalStage::Output, TerminalStage::Context,
         TerminalStage::Publication, TerminalStage::Reply] {

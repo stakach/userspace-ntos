@@ -69,6 +69,41 @@ fn exact(row: &Row, ticket: NestedRestoreOwnerTicket) -> bool {
 }
 
 static OWNER_STATE_TRACE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static TERMINAL_REFUSAL_TRACE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// A completed nested result may retain its original parent Reply after the running lane
+/// adopts a new Call. Record the exact no-effect refusal without changing either owner.
+unsafe fn trace_completed_terminal_refusal(
+    ticket: NestedRestoreOwnerTicket, stage: &[u8], error: Option<nt_component_suspension::LaneError>,
+    pump_reply: u64,
+) {
+    let sample = TERMINAL_REFUSAL_TRACE_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 32 && !sample.is_power_of_two() { return; }
+    let error = match error {
+        None => 0,
+        Some(nt_component_suspension::LaneError::InvalidIdentity) => 1,
+        Some(nt_component_suspension::LaneError::DuplicateBinding) => 2,
+        Some(nt_component_suspension::LaneError::NoCapacity) => 3,
+        Some(nt_component_suspension::LaneError::NotFound) => 4,
+        Some(nt_component_suspension::LaneError::StaleGeneration) => 5,
+        Some(nt_component_suspension::LaneError::WrongBinding) => 6,
+        Some(nt_component_suspension::LaneError::Busy) => 7,
+        Some(nt_component_suspension::LaneError::InvalidPhase) => 8,
+        Some(nt_component_suspension::LaneError::Suspension(_)) => 9,
+    };
+    let key = ticket.key;
+    let current = runtime::current_reply(key.scope().route()).ok().unwrap_or(0);
+    print_str(b"[nested-completed-terminal-refusal] stage/sample/error/row/gen/route/epoch/parent-reply/current-reply/pump-reply/root-reply=");
+    print_str(stage);
+    print_str(b"/");
+    for value in [sample, error, ticket.index as u64, ticket.generation,
+        key.scope().route().badge(), key.scope().dispatch().epoch(),
+        key.parent_reply(), current, pump_reply, key.root_reply()] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
 
 /// Diagnostic receipt for a nested receive or transition into quarantine. A receive can
 /// send its old Reply and adopt a new one before GUI copyout; show both identities and
@@ -384,19 +419,34 @@ pub(crate) unsafe fn trace_running_lane_owner(
         matches += 1;
         let pending = row.frame.continuation_ref(key).ok().copied();
         let pump = pending.map(|pending| pending.snapshot.pump);
-        let (result_kind, result_status) = match row.result {
-            None => (0, 0),
-            Some(win32k_glue::NestedRestorePumpCompletion::Restored(_)) => (1, 0),
-            Some(win32k_glue::NestedRestorePumpCompletion::NestedReparked(_)) => (2, 0),
-            Some(win32k_glue::NestedRestorePumpCompletion::ReceiveReparked(_)) => (3, 0),
-            Some(win32k_glue::NestedRestorePumpCompletion::ServiceReparked(_)) => (4, 0),
+        let (result_kind, result_subtype, result_status) = match row.result {
+            None => (0, 0, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::Restored(result)) => {
+                use win32k_glue::ProviderWaitPumpCompletion as Completion;
+                let (subtype, status) = match result {
+                    Completion::Completed(_) => (1, 0),
+                    Completion::Reparked(_) => (2, 0),
+                    Completion::LpcReparked(_) => (3, 0),
+                    Completion::UserCallbackSuspended => (4, 0),
+                    Completion::Failed(status) => (5, status as u32 as u64),
+                    Completion::RetainedFailure(_, status) => (6, status as u32 as u64),
+                    Completion::CaptureRefused(_, _, _) => (7, 0),
+                    Completion::ReceiveReparked(_) => (8, 0),
+                    Completion::ServiceReparked(_) => (9, 0),
+                    Completion::NestedSourceDeferred => (10, 0),
+                };
+                (1, subtype, status)
+            }
+            Some(win32k_glue::NestedRestorePumpCompletion::NestedReparked(_)) => (2, 0, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::ReceiveReparked(_)) => (3, 0, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::ServiceReparked(_)) => (4, 0, 0),
             Some(win32k_glue::NestedRestorePumpCompletion::RetainedFailure(status)) =>
-                (5, status as u64),
+                (5, 0, status as u64),
         };
-        print_str(b"[running-lane-nested-owner] sample/row/gen/phase/root-parked/result-entered/result-kind/result-status/parent-reply/root-reply/pump-reply/pump-status/completed/scheduler/receive/root-ingress/service-wait/maintenance/nested/child/quarantined/gui-copyout/callback-failure/terminal=");
+        print_str(b"[running-lane-nested-owner] sample/row/gen/phase/root-parked/result-entered/result-kind/result-subtype/result-status/parent-reply/root-reply/pump-reply/pump-status/completed/scheduler/receive/root-ingress/service-wait/maintenance/nested/child/quarantined/gui-copyout/callback-failure/terminal=");
         for value in [sample, index as u64, row.generation, row.frame.phase() as u64,
             u64::from(row.root_parked), u64::from(row.result_entered),
-            result_kind, result_status, key.parent_reply(), key.root_reply(),
+            result_kind, result_subtype, result_status, key.parent_reply(), key.root_reply(),
             pump.map_or(0, |pump| pump.reply_cap),
             pump.map_or(0, |pump| pump.status as u32 as u64),
             pump.map_or(0, |pump| u64::from(pump.completed)),
@@ -1137,6 +1187,22 @@ pub(crate) unsafe fn settle_result(
     Some(result)
 }
 
+/// The nested key retains the acknowledged parent Reply. A receive-next may adopt a new
+/// physical Reply on the same dispatch before settlement. Resolve that current Reply through
+/// the retained channel and generational route immediately before terminal admission.
+unsafe fn current_nested_terminal_reply(
+    key: NestedRestoreKey,
+    pending: &win32k_glue::PendingNestedRestoreDispatch,
+) -> Option<u64> {
+    let route = key.scope().route();
+    let reply = pending.snapshot.pump.reply_cap;
+    (reply != 0
+        && runtime::channel_route(&pending.snapshot.channel).ok().flatten() == Some(route)
+        && runtime::dispatch(route).ok() == Some(key.scope().dispatch())
+        && runtime::current_reply(route).ok() == Some(reply))
+        .then_some(reply)
+}
+
 /// A real callback reached by the resumed receive half retains its newly captured input and
 /// token through the ordinary four-stage callback terminal. A pure admission refusal returns
 /// the non-Copy native payload to this row; it never recaptures the shared callback bank.
@@ -1183,6 +1249,9 @@ pub(crate) unsafe fn transfer_callback_terminal(
     };
     let mut payload = Some(offered);
     let retained = row.frame.transfer_result_no_effects(ticket.key, |pending| {
+        let Some(current_reply) = current_nested_terminal_reply(ticket.key, &pending) else {
+            return Err(pending);
+        };
         let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
             pending: PendingComponentDispatch::NestedRestore(PendingNestedTerminalDispatch {
                 ticket, client: pending.snapshot.client,
@@ -1193,7 +1262,8 @@ pub(crate) unsafe fn transfer_callback_terminal(
         let Some(offered) = payload.take() else { return Err(pending); };
         match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
             .retain_nested_restored_callback_terminal_owned(
-                ticket.key, outer_token, new_token, sequence, continuation, offered,
+                ticket.key, current_reply, outer_token, new_token, sequence,
+                continuation, offered,
             )
         {
             Ok(identity) => Ok(identity),
@@ -1235,6 +1305,11 @@ pub(crate) unsafe fn transfer_completed_terminal(
         .get_mut(ticket.index)?.as_mut()?;
     if !exact(row, ticket) || row.terminal.is_some() { return None; }
     let retained = row.frame.transfer_result_no_effects(ticket.key, |pending| {
+        let Some(current_reply) = current_nested_terminal_reply(ticket.key, &pending) else {
+            trace_completed_terminal_refusal(ticket, b"current-reply", None,
+                pending.snapshot.pump.reply_cap);
+            return Err(pending);
+        };
         // An in-callback nested syscall returns through its existing external token. It is not
         // NtCallbackReturn, so no staged parent-TCB context may be manufactured for this path.
         let external_token = match (pending.origin.nested_user_callback,
@@ -1245,11 +1320,17 @@ pub(crate) unsafe fn transfer_completed_terminal(
                 if lane == pending.snapshot.dispatch.lane
                     && pending.snapshot.callback_token == Some(token)
                     && token != 0 => Some(token),
-            _ => return Err(pending),
+            _ => {
+                trace_completed_terminal_refusal(ticket, b"origin", None,
+                    pending.snapshot.pump.reply_cap);
+                return Err(pending);
+            }
         };
         if pending.origin.registered_client
             && !win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
         {
+            trace_completed_terminal_refusal(ticket, b"client", None,
+                pending.snapshot.pump.reply_cap);
             return Err(pending);
         }
         let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
@@ -1262,14 +1343,24 @@ pub(crate) unsafe fn transfer_completed_terminal(
         let payload = component_terminal::NativeTerminal::completed(dispatch);
         match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
             .retain_nested_restored_terminal_owned(
-                ticket.key, external_token, sequence, continuation, payload,
+                ticket.key, current_reply, external_token, sequence,
+                continuation, payload,
             )
         {
             Ok(identity) => Ok(identity),
-            Err((_error, _continuation, _payload)) => Err(pending),
+            Err((error, _continuation, _payload)) => {
+                trace_completed_terminal_refusal(ticket, b"lane", Some(error),
+                    pending.snapshot.pump.reply_cap);
+                Err(pending)
+            }
         }
     });
-    let Ok(identity) = retained else { return None; };
+    let Ok(identity) = retained else {
+        if !matches!(retained, Err(nt_component_suspension::NestedRestoreFrameError::RefusedNoEffects)) {
+            trace_completed_terminal_refusal(ticket, b"frame", None, 0);
+        }
+        return None;
+    };
     row.terminal = Some(identity);
     Some(identity)
 }

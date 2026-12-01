@@ -41,7 +41,7 @@ fn nested_callback_terminal_pushes_new_token_above_exact_outer_callback_after_ac
         (Some(outer), 0),
     ] {
         assert!(matches!(f.lanes.retain_nested_restored_callback_terminal_owned(
-            key, observed_outer, offered_new, 1, 123, (),
+            key, reply, observed_outer, offered_new, 1, 123, (),
         ), Err((_, 123, ()))));
         assert_eq!(f.lanes.external_top(lane), Ok(Some(outer)));
         assert_eq!(f.lanes.external_depth(lane), Ok(1));
@@ -49,7 +49,7 @@ fn nested_callback_terminal_pushes_new_token_above_exact_outer_callback_after_ac
     }
 
     let terminal = f.lanes.retain_nested_restored_callback_terminal_owned(
-        key, Some(outer), new_callback, 1, 123, (),
+        key, reply, Some(outer), new_callback, 1, 123, (),
     ).unwrap();
     assert_eq!(terminal.external_token(), Some(new_callback));
     assert_eq!(f.lanes.external_top(lane), Ok(Some(outer)));
@@ -92,10 +92,10 @@ fn nested_callback_terminal_without_outer_token_reparks_only_new_callback() {
     f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
 
     assert!(matches!(f.lanes.retain_nested_restored_callback_terminal_owned(
-        key, Some(77), 88, 1, 123, (),
+        key, reply, Some(77), 88, 1, 123, (),
     ), Err((_, 123, ()))));
     let terminal = f.lanes.retain_nested_restored_callback_terminal_owned(
-        key, None, 88, 1, 123, (),
+        key, reply, None, 88, 1, 123, (),
     ).unwrap();
     assert_eq!(terminal.external_token(), Some(88));
     acknowledge_callback_terminal(&mut f.lanes, terminal, reply);
