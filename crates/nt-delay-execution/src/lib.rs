@@ -439,7 +439,9 @@ impl<E: Copy + Eq> Queue<E> {
     /// Root may enter only a due row that owns a hosted Reply. An earlier executor
     /// row remains waiting for its own timer route and cannot hide a later root row.
     pub fn begin_root_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
-        self.begin_due_matching(now, |waiter| matches!(waiter.owner, WaitOwner::RootReply(_)))
+        self.begin_due_matching(now, |waiter| {
+            matches!(waiter.owner, WaitOwner::RootReply(_))
+        })
     }
 
     /// A timer worker may claim only an executor-owned wait. An earlier root Reply remains
