@@ -108,6 +108,8 @@ impl SchedulerYieldStep {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReceiveResume { SchedulerService }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartupKind { Source, Class }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PumpChannel { shared_va: u64, tcb: u64, reply_cap: u64, child_work_capable: bool }
@@ -123,7 +125,9 @@ struct EnteredPump {
     resume: ReceiveResume,
     ordinals: (Option<u64>, Option<u64>),
 }
-struct PendingSchedulerYield { entered: EnteredPump, dispatch: Option<Dispatch> }
+struct PendingSchedulerYield {
+    entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
+}
 enum HostedPumpRestore { SchedulerYieldRetained(PendingSchedulerYield), Uncertain(EnteredPump) }
 struct ComponentSchedulerScope;
 impl ComponentSchedulerScope {
@@ -221,7 +225,9 @@ unsafe fn nested_start(child_work_capable: bool) -> HostedPumpRestore {
     })
 }
 
-fn assert_exact_retained(result: HostedPumpRestore, expected_reply: u64) -> PendingSchedulerYield {
+fn assert_exact_retained(
+    result: HostedPumpRestore, expected_reply: u64, expected_origin: SchedulerYieldOrigin,
+) -> PendingSchedulerYield {
     let HostedPumpRestore::SchedulerYieldRetained(pending) = result else {
         panic!("repeated scheduler yields reached a refused fourth receive before the typed START owner got a turn");
     };
@@ -234,6 +240,7 @@ fn assert_exact_retained(result: HostedPumpRestore, expected_reply: u64) -> Pend
     assert!(pending.entered.channel.child_work_capable);
     assert_eq!(pending.entered.parent, Some(OUTER_PARENT));
     assert_eq!(pending.dispatch, Some(Dispatch { route: START_ROUTE, epoch: 1_888 }));
+    assert_eq!(pending.origin, expected_origin);
     assert!(!UNCERTAIN.load(Ordering::SeqCst), "an exact owner turn must not fence the live START");
     pending
 }
@@ -250,7 +257,9 @@ fn reset() {
 fn service_refusal_keeps_the_exact_start_and_parent_without_receiving() {
     reset();
     REFUSE_SERVICE.store(true, Ordering::SeqCst);
-    assert_exact_retained(unsafe { nested_start(true) }, START_REPLY);
+    assert_exact_retained(
+        unsafe { nested_start(true) }, START_REPLY, SchedulerYieldOrigin::ServiceRefused,
+    );
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
     assert_eq!(HANDOFFS.load(Ordering::SeqCst), 0);
 }
@@ -259,10 +268,14 @@ fn service_refusal_keeps_the_exact_start_and_parent_without_receiving() {
 fn renewed_dpc_and_block_demand_gives_the_start_owner_a_fair_turn() {
     reset();
     REFUSE_SERVICE.store(false, Ordering::SeqCst);
-    let first = assert_exact_retained(unsafe { nested_start(true) }, ADOPTED_REPLY);
+    let first = assert_exact_retained(
+        unsafe { nested_start(true) }, ADOPTED_REPLY, SchedulerYieldOrigin::PostReceive,
+    );
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 1);
     assert_eq!(HANDOFFS.load(Ordering::SeqCst), 1);
-    assert_exact_retained(unsafe { drive(first.entered) }, ADOPTED_REPLY);
+    assert_exact_retained(
+        unsafe { drive(first.entered) }, ADOPTED_REPLY, SchedulerYieldOrigin::PostReceive,
+    );
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 2);
     assert_eq!(HANDOFFS.load(Ordering::SeqCst), 2);
 }

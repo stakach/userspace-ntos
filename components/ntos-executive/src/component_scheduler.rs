@@ -628,6 +628,14 @@ enum ReceiveResume {
 pub(super) struct PendingSchedulerYield {
     entered: EnteredPump,
     dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
+    origin: SchedulerYieldOrigin,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SchedulerYieldOrigin {
+    ServiceRefused,
+    PostReceive,
+    NestedRestore,
 }
 
 /// Observational continuation stage. The retained ticket is still owned by PendingSchedulerYield;
@@ -694,6 +702,7 @@ unsafe fn drive_scheduler_receive_once(
                     resume: ReceiveResume::SchedulerService, ordinals: entered.ordinals,
                 },
                 dispatch,
+                origin: SchedulerYieldOrigin::ServiceRefused,
             });
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 3, Some(result));
@@ -762,7 +771,7 @@ unsafe fn drive_entered_pump(
                 }
                 entered.channel.reply_cap = entered.result.reply_cap;
                 return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
-                    entered, dispatch,
+                    entered, dispatch, origin: SchedulerYieldOrigin::PostReceive,
                 });
             }
             SchedulerReceiveIteration::Continue => {}
@@ -892,6 +901,7 @@ unsafe fn drive_entered_pump(
                 resume: ReceiveResume::NestedRestore, ordinals,
             },
             dispatch,
+            origin: SchedulerYieldOrigin::NestedRestore,
         });
     }
     if result.completed {
@@ -948,16 +958,42 @@ unsafe fn drive_entered_pump(
 /// the pump as if it had never stopped. A refusal returns the same retained pump.
 pub(super) unsafe fn resume_scheduler_yield(mut pending: PendingSchedulerYield) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
-    // The pump already owns its outer parent. A lane running here would be a second parent
-    // nothing parked for this slice, so it waits for a boundary without one.
+    // A post-receive turn may still own its own running lane: its next scheduler service
+    // parks that lane before the receive. The old refused-service and nested-restore paths
+    // have no such witness, and a foreign running lane always keeps this owner retained.
     if runtime::running_lane().is_some() {
-        return HostedPumpRestore::SchedulerYieldRetained(pending);
+        let same_running = if pending.origin == SchedulerYieldOrigin::PostReceive {
+            match (pending.dispatch, pending.entered.route, runtime::hold_snapshot().running) {
+                (Some(dispatch), Some(route), Some(running)) => {
+                    let reply = pending.entered.result.reply_cap;
+                    running.lane == dispatch.lane()
+                        && running.dispatch == Some(dispatch)
+                        && running.route == Some(route)
+                        && running.binding.is_some_and(|binding| binding.reply_object == reply)
+                        && running.physical.is_some_and(|source| {
+                            source.tcb == pending.entered.channel.tcb
+                                && source.pml4 == pending.entered.channel.pml4
+                                && runtime::physical_source(route).ok() == Some(source)
+                        })
+                        && running.quarantined == Some(false)
+                        && reply != 0
+                        && pending.entered.channel.reply_cap == reply
+                        && runtime::current_reply(route).ok() == Some(reply)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !same_running {
+            return HostedPumpRestore::SchedulerYieldRetained(pending);
+        }
     }
     pending.entered.step = retry_scheduler_yield_restore(pending.entered.step);
     if !matches!(pending.entered.step, SchedulerYieldStep::Service | SchedulerYieldStep::Receive) {
         return HostedPumpRestore::SchedulerYieldRetained(pending);
     }
-    let PendingSchedulerYield { mut entered, dispatch } = pending;
+    let PendingSchedulerYield { mut entered, dispatch, origin: _ } = pending;
     // The lane runs again. It must still be the exact dispatch, caller and projection that
     // stopped; otherwise the receive is never taken and the result stays uncertain.
     let authentic = match entered.route {
