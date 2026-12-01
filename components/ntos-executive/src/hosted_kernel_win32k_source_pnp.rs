@@ -302,13 +302,6 @@ unsafe fn finish_capture(
             return Some(status);
         }
     };
-    if request.iosb_va == 0
-        || super::hosted_kernel_win32k_source_ioctl::Target::capture(route, request.iosb_va, 16).is_none()
-    {
-        if let Some(event) = event.take() { release_event(handler, event); }
-        target.release(io_manager_mut()).expect("unentered PnP target");
-        return Some(STATUS_INVALID_PARAMETER);
-    };
     let slot = (&*core::ptr::addr_of!(WORK)).iter().enumerate().find_map(|(index, row)| {
         (row.is_none() && !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)).then_some(index)
     });
@@ -493,6 +486,23 @@ impl CaptureWork {
             }
             CapturePhase::Admit => {
                 if handler.is_null() { return CaptureStep::Wait; }
+                let request = self.request.expect("captured PnP request");
+                if request.iosb_va == 0 { return self.fail(STATUS_INVALID_PARAMETER); }
+                match super::hosted_kernel_win32k_source_ioctl::Target::try_capture(
+                    self.route, request.iosb_va, 16,
+                ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+                        return self.fail(STATUS_INVALID_PARAMETER),
+                    Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) =>
+                        return CaptureStep::Wait,
+                    Err(crate::win32k_subsystem::RootPoolError::InsufficientResources) =>
+                        return self.fail(STATUS_INSUFFICIENT_RESOURCES),
+                    Err(crate::win32k_subsystem::RootPoolError::Indeterminate) => {
+                        self.uncertain = true;
+                        return CaptureStep::Wait;
+                    }
+                }
                 let (packet_lease, packet) = self.request_packet.take()
                     .expect("captured PnP request packet");
                 let status = finish_capture(
