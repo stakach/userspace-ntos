@@ -114,12 +114,14 @@ pub enum Completion<S, P, R> {
     FenceTail(S),
 }
 
-/// The outcome of one no-pump tail attempt. An uncertain result is never retried.
+/// The outcome of one tail attempt. A newly entered unfinished pump is retained, never replayed.
 #[derive(Debug, Eq, PartialEq)]
-pub enum TailCompletion<S, R> {
+pub enum TailCompletion<S, P, R> {
     Reply(R),
     Retry(S),
     Fence(S),
+    /// The tail entered another pump that stopped unfinished; drive that pump for this row.
+    Again(S, P),
 }
 
 impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
@@ -405,13 +407,14 @@ pub fn drive_one<K: Copy + Eq, T, S, P, E, R, O, Owner>(
     }
 }
 
-/// Redrive only a completed provider's tail. No pump or provider dispatch exists in this path.
+/// Redrive a retained tail without replaying the pump that produced it. The tail may enter a
+/// new pump, which is then owned by this same parent and envelope until its true completion.
 /// The row is moved out before `complete`, so a nested service may register during copyout.
 pub fn drive_tail_one<K: Copy + Eq, T, S, P, E, R, Owner>(
     owner: &mut Owner,
     services: impl Fn(&mut Owner) -> &mut ServiceContinuations<K, T, S, P, E, R>,
     key: K,
-    complete: impl FnOnce(S) -> TailCompletion<S, R>,
+    complete: impl FnOnce(S) -> TailCompletion<S, P, R>,
 ) -> Option<SettledParent<K, T>> {
     let step = services(owner).take_tail(key)?;
     match complete(step) {
@@ -422,6 +425,10 @@ pub fn drive_tail_one<K: Copy + Eq, T, S, P, E, R, Owner>(
         }
         TailCompletion::Fence(step) => {
             let _ = services(owner).fence_tail(key, step);
+            None
+        }
+        TailCompletion::Again(step, pump) => {
+            let _ = services(owner).continue_with(key, step, pump);
             None
         }
     }
@@ -654,7 +661,7 @@ mod tests {
         assert!(services.awaiting(3));
         assert_eq!(services.drivable_tails().next(), None);
         assert_eq!(drive_tail_one(&mut services, |services| services, 3,
-            |_| -> TailCompletion<u8, (u64, i32)> { panic!("no envelope yet") }), None);
+            |_| -> TailCompletion<u8, u8, (u64, i32)> { panic!("no envelope yet") }), None);
         assert_eq!(services.intercept(|owner| owner == 3, 0xE), Ok(3));
         assert_eq!(drive_tail_one(&mut services, |services| services, 3,
             |step| TailCompletion::Reply((1, i32::from(step)))),
@@ -671,6 +678,33 @@ mod tests {
                 reason: RegistrationRefusal::Duplicate, parent: "other", step: 8,
             }));
         assert!(services.awaiting(3));
+        assert_eq!(services.take_reply(3), None);
+    }
+
+    #[test]
+    fn an_inline_tail_can_keep_a_new_pump_without_losing_its_reply() {
+        let mut services = Services::new();
+        let slot = services.reserve().unwrap();
+        services.register_tail_reserved(slot, 3, "parent", 7).unwrap();
+        assert_eq!(services.intercept(|owner| owner == 3, 0xE), Ok(3));
+        assert_eq!(drive_tail_one(&mut services, |services| services, 3,
+            |step| TailCompletion::Again(step + 1, 0)), None);
+        assert!(services.awaiting(3));
+        assert_eq!(services.take_reply(3), None);
+        assert_eq!(services.drivable_tails().next(), None);
+        assert_eq!(services.drivable().collect::<alloc::vec::Vec<_>>(), vec![3]);
+        assert!(matches!(&services.row(3).unwrap().phase, Phase::Awaiting {
+            parent: "parent", step: 8, pump: 0, envelope: 0xE,
+        }), "the new pump inherits the exact parent, tail, and Reply envelope");
+        let mut pump_drives = 0;
+        assert_eq!(drive_one(&mut services, |services| services, 3,
+            |_| { pump_drives += 1; PumpProgress::Finished(42) },
+            |step, result| {
+                assert_eq!(step, 8);
+                Completion::Reply((1, result))
+            }), Some(SettledParent { key: 3, parent: "parent" }));
+        assert_eq!(pump_drives, 1);
+        assert_eq!(services.take_reply(3), Some((0xE, (1, 42))));
         assert_eq!(services.take_reply(3), None);
     }
 }
