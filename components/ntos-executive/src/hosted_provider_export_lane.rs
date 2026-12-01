@@ -330,6 +330,7 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         reply_cap: spawn.reply_cap, ingress_route: None, construction: spawn.construction,
         component_slot: spawn.component_slot, exec_alias_slot: spawn.exec_alias_slot,
         component_scratch_va: spawn.component_scratch_va, exec_scratch_va: spawn.exec_scratch_va,
+        shared_bank: spawn.shared_bank,
         raw_cnode: spawn.raw_cnode, cnode: spawn.cnode, sched_context: spawn.sched_context,
     };
     hosted_driver_thread_runtimes_mut().push(worker);

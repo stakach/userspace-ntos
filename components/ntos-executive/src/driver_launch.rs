@@ -17194,7 +17194,7 @@ fn current_hosted_worker_scratch_va() -> Option<u64> {
     hosted_worker_component_base_from_rsp(rsp)?.checked_add(FSD_WORKER_SCRATCH_OFFSET)
 }
 
-fn hosted_worker_component_to_exec_va(
+fn hosted_worker_stack_or_scratch_to_exec_va(
     runtime: HostedDriverThreadRuntime,
     component_va: u64,
     bytes: u64,
@@ -17219,6 +17219,19 @@ fn hosted_worker_component_to_exec_va(
     })
 }
 
+/// Only an authenticated caller runtime may project its own retained shared bank. Services that
+/// search by component address use the narrower stack/scratch projection above.
+fn hosted_worker_component_to_exec_va(
+    runtime: HostedDriverThreadRuntime,
+    component_va: u64,
+    bytes: u64,
+) -> Option<u64> {
+    hosted_worker_stack_or_scratch_to_exec_va(runtime, component_va, bytes).or_else(|| {
+        let bank = runtime.shared_bank?;
+        translate_component_range(component_va, bytes, bank.component, bank.bytes, bank.executive)
+    })
+}
+
 fn hosted_driver_runtime_for_worker_component_range(
     instance: usize,
     component_va: u64,
@@ -17231,7 +17244,7 @@ fn hosted_driver_runtime_for_worker_component_range(
             .copied()
             .find(|rt| {
                 rt.instance == instance
-                    && hosted_worker_component_to_exec_va(*rt, component_va, bytes).is_some()
+                    && hosted_worker_stack_or_scratch_to_exec_va(*rt, component_va, bytes).is_some()
             })
     }
 }
@@ -17249,7 +17262,7 @@ fn hosted_driver_wait_array_exec_va(
         })
         .or_else(|| {
             hosted_driver_runtime_for_worker_component_range(instance, component_array, bytes)
-                .and_then(|rt| hosted_worker_component_to_exec_va(rt, component_array, bytes))
+                .and_then(|rt| hosted_worker_stack_or_scratch_to_exec_va(rt, component_array, bytes))
         })
 }
 
@@ -17266,7 +17279,7 @@ fn hosted_driver_wait_object_exec_va(
         })
         .or_else(|| {
             hosted_driver_runtime_for_worker_component_range(instance, component_object, 0x20)
-                .and_then(|rt| hosted_worker_component_to_exec_va(rt, component_object, 0x20))
+                .and_then(|rt| hosted_worker_stack_or_scratch_to_exec_va(rt, component_object, 0x20))
         })
 }
 
@@ -17279,7 +17292,7 @@ fn hosted_driver_component_object_exec_va(
     component_to_exec_va_for_instance(instance, inst, component_object, bytes).or_else(|| {
         hosted_driver_runtime_for_worker_component_range(instance, component_object, bytes)
             .and_then(|runtime| {
-                hosted_worker_component_to_exec_va(runtime, component_object, bytes)
+                hosted_worker_stack_or_scratch_to_exec_va(runtime, component_object, bytes)
             })
     })
 }
@@ -17717,7 +17730,7 @@ pub(crate) unsafe fn hosted_driver_timer_wake_due(
                 component_to_exec_va_for_instance(instance_index, inst, expiry.timer_ptr, 0x40)
                     .or_else(|| {
                         runtime.and_then(|worker| {
-                            hosted_worker_component_to_exec_va(worker, expiry.timer_ptr, 0x40)
+                            hosted_worker_stack_or_scratch_to_exec_va(worker, expiry.timer_ptr, 0x40)
                         })
                     });
             let Some(exec_timer) = exec_timer else {
@@ -67450,6 +67463,7 @@ struct HostedDriverThreadRuntime {
     exec_alias_slot: u64,
     component_scratch_va: u64,
     exec_scratch_va: u64,
+    shared_bank: Option<HostedWorkerSharedBank>,
     raw_cnode: u64,
     cnode: u64,
     sched_context: u64,
@@ -67466,6 +67480,7 @@ struct HostedWorkerSharedBankSpec {
 struct HostedWorkerSharedBank {
     component: u64,
     executive: u64,
+    bytes: u64,
     arg_component: Option<u64>,
     arg_executive: Option<u64>,
 }
@@ -73176,6 +73191,7 @@ unsafe fn spawn_hosted_driver_worker_thread_with_shared_bank(
             Some(HostedWorkerSharedBank {
                 component: component_base.checked_add(spec.offset)?,
                 executive: exec_base.checked_add(spec.offset)?,
+                bytes: spec.frames.checked_mul(0x1000)?,
                 arg_component: spec.arg_offset.and_then(|offset| component_base.checked_add(offset)),
                 arg_executive: spec.arg_offset.and_then(|offset| exec_base.checked_add(offset)),
             })
@@ -74532,6 +74548,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             exec_alias_slot: spawn.exec_alias_slot,
             component_scratch_va: spawn.component_scratch_va,
             exec_scratch_va: spawn.exec_scratch_va,
+            shared_bank: spawn.shared_bank,
             raw_cnode: spawn.raw_cnode,
             cnode: spawn.cnode,
             sched_context: spawn.sched_context,
