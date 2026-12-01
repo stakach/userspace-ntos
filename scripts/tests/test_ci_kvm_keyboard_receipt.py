@@ -59,9 +59,16 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                       for event in events if event["type"] == "key"]
             self.assertTrue(set(qcodes) <= SCAN_CODES.keys())
             if name == "kvm_filebasic_interaction_steps.json":
-                # Search types seven letters and Enter: sixteen make/break receipts
-                # replace the pointer-only shortcut click.
-                self.assertEqual(len(qcodes), 540)
+                # Search types seven letters. The result is launched by a
+                # measured click, so no unbound Enter goes to a late console.
+                search = next(step for step in script.steps
+                              if step.name == "command-prompt-search")
+                search_qcodes = [event["data"]["key"]["data"]
+                                 for action in search.actions
+                                 for events, _pause in action_batches(action, script.screen)
+                                 for event in events if event["type"] == "key"]
+                self.assertEqual(len(search_qcodes), 14)
+                self.assertNotIn("ret", search_qcodes)
 
 
 if __name__ == "__main__":

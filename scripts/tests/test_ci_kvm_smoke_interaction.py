@@ -56,9 +56,9 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual(step.actions, (("type", "processor_probe.exe\n"),))
 
     def test_desktop_profiles_prove_search_before_entering_command_prompt(self):
-        # KVM 46204372543 moved the pointer into the edit only after a retry;
-        # button input was sent before the cursor reached its target. Measure
-        # the pointer before the search click, then prove focus and query.
+        # KVM 46756249696 showed the Start menu but a click in its search edit
+        # left the placeholder unchanged. Type directly while the menu is open,
+        # prove the query and result, then measure the pointer before launch.
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json"):
@@ -67,19 +67,13 @@ class ParseScriptTests(unittest.TestCase):
                 script = load_script(profile)
                 names = [step.name for step in script.steps]
                 start_index = names.index("start-menu")
-                focus = script.steps[start_index + 1]
-                search = script.steps[start_index + 2]
-                launch = script.steps[start_index + 3]
-                self.assertEqual(focus.name, "search-focus")
-                self.assertEqual(focus.actions, (("click", (100, 690)),))
-                self.assertEqual(focus.readiness_poll_seconds, 1.5)
-                self.assertEqual(focus.wait_seconds, 30)
+                search = script.steps[start_index + 1]
+                launch = script.steps[start_index + 2]
                 self.assertEqual(search.name, "command-prompt-search")
                 self.assertEqual(search.actions, (("type", "command"),))
                 self.assertEqual(search.readiness_poll_seconds, 2.0)
                 self.assertEqual(launch.name, "command-prompt")
-                self.assertEqual(launch.actions,
-                                 (("click", (100, 690)), ("key", ("ret",))))
+                self.assertEqual(launch.actions, (("verified_click", (100, 261)),))
                 self.assertEqual(launch.readiness_poll_seconds, 4.0)
 
     def test_default_script_parses(self):
@@ -87,7 +81,7 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual(script.screen, (1024, 768))
         self.assertEqual(script.steps[0].name, "baseline")
         # Prove cursor aim and a real click on neutral wallpaper before opening
-        # Start. Focus the edit explicitly, then gate Enter on the visible search result.
+        # Start. Gate the measured result click on visible query and result.
         self.assertEqual(script.steps[1].actions,
                          (("verified_click", (925, 100)),))
         self.assertEqual(script.steps[2].actions, (("click", (28, 743)),))
@@ -95,24 +89,23 @@ class ParseScriptTests(unittest.TestCase):
         # still absent; 45425894277 had a visible menu after a 60 s settle.
         self.assertEqual(script.steps[2].wait_seconds, 60.0)
         self.assertEqual([step.readiness_poll_seconds for step in script.steps],
-                         [None, None, 2.0, 1.5, 2.0, 4.0, None])
-        # A ready console screenshot is required after the real Enter.
+                         [None, None, 2.0, 2.0, 4.0, None])
+        # A ready console screenshot is required after the measured click.
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",
-                          "search-focus", "command-prompt-search", "command-prompt", "ver"])
-        self.assertEqual(script.steps[3].actions, (("click", (100, 690)),))
-        self.assertEqual(script.steps[4].actions, (("type", "command"),))
-        self.assertEqual(script.steps[5].actions,
-                         (("click", (100, 690)), ("key", ("ret",))))
-        self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
+                          "command-prompt-search", "command-prompt", "ver"])
+        self.assertEqual(script.steps[3].actions, (("type", "command"),))
+        self.assertEqual(script.steps[4].actions, (("verified_click", (100, 261)),))
+        self.assertEqual(script.steps[5].actions, (("type", "ver\n"),))
 
     def test_removed_search_retry_option_is_rejected(self):
         profile = json.loads(DEFAULT_SCRIPT.read_text())
-        focus = next(step for step in profile["steps"] if step["name"] == "search-focus")
-        focus["retry_actions_once"] = True
+        search = next(step for step in profile["steps"]
+                      if step["name"] == "command-prompt-search")
+        search["retry_actions_once"] = True
         with self.assertRaisesRegex(ValueError, "must be an object"):
             parse_script({"screen": profile["screen"], "settle_seconds": 0,
-                          "steps": [focus]})
+                          "steps": [search]})
 
     def test_document_parses_to_ordered_steps(self):
         script = parse_script(DOCUMENT)
@@ -189,24 +182,21 @@ class ParseScriptTests(unittest.TestCase):
                                                      origin=(10, 675)))
 
         script = load_script(DEFAULT_SCRIPT)
-        focus = next(step for step in script.steps if step.name == "search-focus")
+        self.assertNotIn("search-focus", [step.name for step in script.steps],
+                         "the old I-beam path must not block keyboard search")
         launch = next(step for step in script.steps if step.name == "command-prompt")
-        self.assertEqual(focus.actions, (("click", (100, 690)),))
-        self.assertEqual(focus.readiness_poll_seconds, 1.5,
-                         "typing needs an independently captured post-click caret")
-        self.assertEqual(launch.actions, (("click", (100, 690)), ("key", ("ret",))))
+        self.assertEqual(launch.actions, (("verified_click", (100, 261)),))
         self.assertEqual(launch.readiness_poll_seconds, 4.0)
 
     def test_seal_armed_launch_reestablishes_focus_after_late_console(self):
         # KVM 45468676396 showed LiberNT's Run\AppLauncher console stealing
         # Enter after Explorer sealed. KVM 46740216664 still had that console
-        # foreground on an otherwise usable desktop. Clicking the visible
-        # search edit immediately before Enter reestablishes its keyboard focus.
+        # foreground on an otherwise usable desktop. Clicking the visually
+        # proven result avoids sending Enter to that unrelated console.
         script = load_script(DEFAULT_SCRIPT)
         launch = next(step for step in script.steps if step.name == "command-prompt")
         self.assertEqual(script.arm, "seal")
-        self.assertEqual(launch.actions,
-                         (("click", (100, 690)), ("key", ("ret",))),
+        self.assertEqual(launch.actions, (("verified_click", (100, 261)),),
                          "a late foreground console can consume an unbound Enter")
 
     def test_invalid_documents_fail_before_boot(self):
