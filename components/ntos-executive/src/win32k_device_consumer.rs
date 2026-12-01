@@ -7,13 +7,31 @@ use nt_provider_wait::{CatalogIdentity, ProviderDomainIdentity};
 #[path = "win32k_device_consumer/identity_bridge.rs"]
 mod identity_bridge;
 
+#[derive(Clone, Copy)]
+enum ProjectionAllocation {
+    Live(crate::win32k_subsystem::RootProviderPoolAllocation),
+    Quarantined {
+        allocation: crate::win32k_subsystem::RootProviderPoolAllocation,
+        status: i32,
+    },
+}
+
+impl ProjectionAllocation {
+    fn live(self) -> Option<crate::win32k_subsystem::RootProviderPoolAllocation> {
+        match self {
+            Self::Live(allocation) => Some(allocation),
+            Self::Quarantined { .. } => None,
+        }
+    }
+}
+
 struct Projection {
     address: u64,
     device: nt_io_manager::DeviceId,
     registration: Option<nt_io_manager::HostedDevicePointerRegistration>,
     bound: bool,
     pdo_identity: Option<nt_pnp_manager::DevnodeIdentity>,
-    owned_allocation: Option<crate::win32k_subsystem::RootProviderPoolAllocation>,
+    owned_allocation: Option<ProjectionAllocation>,
 }
 
 struct Consumer {
@@ -244,7 +262,8 @@ pub(crate) unsafe fn try_ensure_projection(
         .map_err(|_| ProjectionError::Status(STATUS_INVALID_PARAMETER))?.allocation_size() as u64;
     let size = driver_size + extension_size + device_size;
     let (base, address) = if let Some(row) = consumer.projections.iter().find(|row| row.device == device) {
-        let allocation = row.owned_allocation.ok_or(ProjectionError::Status(STATUS_DEVICE_NOT_READY))?;
+        let allocation = row.owned_allocation.and_then(ProjectionAllocation::live)
+            .ok_or(ProjectionError::Status(STATUS_DEVICE_NOT_READY))?;
         let (base, recorded_size) = (allocation.address(), allocation.length());
         if recorded_size != size || row.address != base + driver_size + extension_size {
             return Err(ProjectionError::Status(STATUS_INVALID_DEVICE_REQUEST));
@@ -270,7 +289,7 @@ pub(crate) unsafe fn try_ensure_projection(
             registration: None,
             bound: false,
             pdo_identity,
-            owned_allocation: Some(allocation),
+            owned_allocation: Some(ProjectionAllocation::Live(allocation)),
         });
         (base, address)
     };
@@ -634,6 +653,11 @@ pub(crate) unsafe fn retire_quiescent_projections() -> Result<(), i32> {
     }
     let consumer = consumer_mut()?;
     consumer.retiring = true;
+    if let Some(ProjectionAllocation::Quarantined { status, .. }) =
+        consumer.projections.last().and_then(|row| row.owned_allocation)
+    {
+        return Err(status);
+    }
     if !crate::win32k_glue::win32k_physical_lanes_quiescent()
         || crate::driver_launch::source_pnp_capture_outstanding()
         || crate::driver_launch::source_ioctl_capture_outstanding()
@@ -659,11 +683,31 @@ pub(crate) unsafe fn retire_quiescent_projections() -> Result<(), i32> {
             }
             row.bound = false;
         }
-        if let Some(allocation) = row.owned_allocation {
-            if !crate::win32k_subsystem::retire_root_provider_pool_allocation(allocation) {
-                return Err(STATUS_DEVICE_NOT_READY);
+        if let Some(ProjectionAllocation::Quarantined { status, .. }) = row.owned_allocation {
+            return Err(status);
+        }
+        if let Some(ProjectionAllocation::Live(allocation)) = row.owned_allocation {
+            use crate::win32k_subsystem::RootPoolError;
+            match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation) {
+                Ok(()) => row.owned_allocation = None,
+                Err(error) => {
+                    let status = match error {
+                        RootPoolError::BusyNoEffect => STATUS_DEVICE_NOT_READY,
+                        RootPoolError::InvalidIdentity => STATUS_ACCESS_DENIED,
+                        RootPoolError::InsufficientResources => STATUS_INSUFFICIENT_RESOURCES,
+                        RootPoolError::Indeterminate => nt_status::NtStatus::UNSUCCESSFUL.raw(),
+                    };
+                    if error != RootPoolError::BusyNoEffect {
+                        // A non-Busy failure may follow an uncertain Free. Keep its exact
+                        // receipt and refuse subsequent attempts instead of replaying it.
+                        row.owned_allocation = Some(ProjectionAllocation::Quarantined {
+                            allocation,
+                            status,
+                        });
+                    }
+                    return Err(status);
+                }
             }
-            row.owned_allocation = None;
         }
         consumer.projections.pop();
     }
