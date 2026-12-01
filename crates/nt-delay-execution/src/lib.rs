@@ -146,6 +146,7 @@ enum WaitPhase {
 struct WaitSlot<E> {
     waiter: Waiter<E>,
     phase: WaitPhase,
+    due_attempt: u64,
 }
 
 /// A due effect entered for this exact queue record. Only the queue can mint it.
@@ -153,6 +154,7 @@ struct WaitSlot<E> {
 pub struct DueClaim<E = Infallible> {
     queue_identity: u64,
     waiter: Waiter<E>,
+    due_attempt: u64,
 }
 
 impl<E: Copy> DueClaim<E> {
@@ -168,9 +170,9 @@ pub struct CancelClaim<E = Infallible> {
     waiter: Waiter<E>,
 }
 
-/// Capacity and a nonwrapping ticket reserved for one executor wait before its private park
-/// Call. The row is invisible to due selection until the exact worker park is checked.
-#[must_use = "activate after checked worker park or retain through a proven no-effect abort"]
+/// Capacity and a nonwrapping ticket reserved for one executor wait before its hosted Reply
+/// is parked. The row is invisible to due selection until that exact park is checked.
+#[must_use = "activate after checked Reply park or retain through a proven no-effect abort"]
 #[derive(Debug)]
 pub struct ExecutorWaitReservation<E> {
     queue_identity: u64,
@@ -205,6 +207,7 @@ pub struct Queue<E = Infallible> {
     slots: Vec<Option<WaitSlot<E>>>,
     identity: u64,
     next_sequence: u64,
+    next_due_attempt: u64,
     allocation_failures: u64,
     store_failures: u64,
 }
@@ -222,6 +225,7 @@ impl<E: Copy + Eq> Queue<E> {
             slots: Vec::new(),
             identity: 0,
             next_sequence: 1,
+            next_due_attempt: 1,
             allocation_failures: 0,
             store_failures: 0,
         }
@@ -295,7 +299,11 @@ impl<E: Copy + Eq> Queue<E> {
         }
         waiter.sequence = issued_sequence;
         self.next_sequence = next_sequence;
-        let entry = Some(WaitSlot { waiter, phase });
+        let entry = Some(WaitSlot {
+            waiter,
+            phase,
+            due_attempt: 0,
+        });
         if let Some(slot) = free_slot {
             self.slots[slot] = entry;
         } else {
@@ -345,13 +353,11 @@ impl<E: Copy + Eq> Queue<E> {
     }
 
     /// Publish a reserved timer only after its native owner checked that the hosted Reply was
-    /// parked. A route with a private park Call must also check that worker's park terminal and
-    /// next receive. An uncertain effect keeps the reservation instead.
+    /// parked. An uncertain park keeps the reservation instead.
     ///
     /// # Safety
     /// The caller must have retained the exact hosted Reply and positively checked its native
-    /// park. If a worker park Call was entered, its exact TimerParked yield and next receive must
-    /// also have been accepted before invoking this transition.
+    /// park. No private worker Call may be inferred from the hosted Reply park.
     pub unsafe fn activate_reserved_executor_after_park(
         &mut self,
         reservation: ExecutorWaitReservation<E>,
@@ -461,11 +467,16 @@ impl<E: Copy + Eq> Queue<E> {
             .filter(|(_, waiter)| matches_owner(waiter.owner) && waiter.deadline.is_due(now))
             .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
             .map(|(index, _)| index)?;
+        let next_attempt = self.next_due_attempt.checked_add(1)?;
         let slot = self.slots[index].as_mut()?;
+        let due_attempt = self.next_due_attempt;
+        self.next_due_attempt = next_attempt;
         slot.phase = WaitPhase::DueEntered;
+        slot.due_attempt = due_attempt;
         Some(DueClaim {
             queue_identity: self.identity,
             waiter: slot.waiter,
+            due_attempt,
         })
     }
 
@@ -476,10 +487,36 @@ impl<E: Copy + Eq> Queue<E> {
         if self.identity == 0 || claim.queue_identity != self.identity {
             return false;
         }
-        self.slots
-            .iter()
-            .flatten()
-            .any(|slot| slot.phase == WaitPhase::DueEntered && slot.waiter == claim.waiter)
+        self.slots.iter().flatten().any(|slot| {
+            slot.phase == WaitPhase::DueEntered
+                && slot.waiter == claim.waiter
+                && slot.due_attempt == claim.due_attempt
+        })
+    }
+
+    /// Reoffer one executor due claim when the table proves its private Call had no effect.
+    /// The original sequence and activation remain unchanged. Cancellation, a replacement row,
+    /// or a foreign queue cannot be reopened by this claim.
+    ///
+    /// # Safety
+    /// The exact native worker job must have returned a no-effect receipt; no timer result or
+    /// hosted Reply send may have entered for this claim.
+    pub unsafe fn reoffer_executor_due_no_effect(&mut self, claim: DueClaim<E>) -> bool {
+        if !matches!(claim.waiter.owner, WaitOwner::Executor(_))
+            || self.next_due_attempt.checked_add(1).is_none()
+            || !self.due_claim_is_current(claim)
+        {
+            return false;
+        }
+        let Some(slot) = self.slots.iter_mut().flatten().find(|slot| {
+            slot.phase == WaitPhase::DueEntered
+                && slot.waiter == claim.waiter
+                && slot.due_attempt == claim.due_attempt
+        }) else {
+            return false;
+        };
+        slot.phase = WaitPhase::Waiting;
+        true
     }
 
     /// A native root wake may use only the Reply owned by this exact entered claim.
@@ -588,7 +625,9 @@ impl<E: Copy + Eq> Queue<E> {
         }
         let slot = self.slots.iter_mut().find(|slot| {
             slot.as_ref().is_some_and(|slot| {
-                slot.waiter == claim.waiter && slot.phase == WaitPhase::DueEntered
+                slot.waiter == claim.waiter
+                    && slot.phase == WaitPhase::DueEntered
+                    && slot.due_attempt == claim.due_attempt
             })
         })?;
         slot.take().map(|slot| slot.waiter)

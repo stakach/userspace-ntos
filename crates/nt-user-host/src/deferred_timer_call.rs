@@ -4,7 +4,8 @@
 //! a row; neither it nor the queue's due timestamp authorizes a private Call or hosted Reply.
 
 use nt_component_suspension::{
-    ReplyBindingObservation, RootReplyIdentity, RootReplySlotState, RootReplySlotTable,
+    LiveJobId, LiveJobNoEffect, LiveJobSettlement, ReplyBindingObservation, RootReplyIdentity,
+    RootReplySlotState, RootReplySlotTable,
 };
 use nt_delay_execution::{
     CancelClaim, Deadline, DueClaim, ExecutorWaitReservation, Queue, WaitActivation,
@@ -48,6 +49,8 @@ pub enum TimerCallError {
     WrongActivation,
     WrongSelector,
     Queue,
+    WrongJob,
+    WrongSettlement,
 }
 
 /// Minted only after the exact root park returned success and the original hosted Reply stayed
@@ -100,6 +103,15 @@ pub struct PreparedTimerCall<R> {
 pub struct ParkedTimerCall<R> {
     id: TimerCallId<R>,
     waiter: Waiter<TimerCallId<R>>,
+}
+
+/// A due claim bound to one table-issued private job. CALLS must retain this move-only owner
+/// through uncertain Call effects and until the exact hosted Reply is acknowledged.
+#[must_use = "retain the due job until no-effect reoffer or exact Reply settlement"]
+pub struct TimerDueJob<R> {
+    parked: ParkedTimerCall<R>,
+    claim: DueClaim<TimerCallId<R>>,
+    job: LiveJobId,
 }
 
 impl<R: Copy + Eq> PreparedTimerCall<R> {
@@ -272,11 +284,113 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
             && claim.waiter().owner == WaitOwner::Executor(self.id))
         .then_some(claim)
     }
+
+    /// Bind the exact entered queue claim to a live job already bound by the executor table
+    /// to this CALLS row's hosted Reply and physical worker endpoint.
+    ///
+    /// # Safety
+    /// Native must have bound `job` with this exact `id.reply` and revalidated the published
+    /// caller, physical placement, Reply generation, and queue claim before private Call entry.
+    pub unsafe fn bind_due_job(
+        self,
+        queue: &Queue<TimerCallId<R>>,
+        claim: DueClaim<TimerCallId<R>>,
+        replies: &RootReplySlotTable,
+        observed: TimerCallObservation<R>,
+        job: LiveJobId,
+    ) -> Result<TimerDueJob<R>, (TimerCallError, Self)> {
+        if self.checked_due(queue, claim, replies, observed) != Some(claim) {
+            return Err((TimerCallError::Queue, self));
+        }
+        if job.nonce() == 0
+            || !job.origin().matches(
+                self.id.caller.pi,
+                self.id.caller.process,
+                self.id.caller.tid,
+                self.id.caller.badge,
+                self.id.caller.tcb,
+                self.id.placement.sched_context,
+            )
+        {
+            return Err((TimerCallError::WrongJob, self));
+        }
+        Ok(TimerDueJob {
+            parked: self,
+            claim,
+            job,
+        })
+    }
+}
+
+impl<R: Copy + Eq> TimerDueJob<R> {
+    pub const fn id(&self) -> TimerCallId<R> {
+        self.parked.id
+    }
+    pub const fn job(&self) -> LiveJobId {
+        self.job
+    }
+
+    /// The table's move-only no-effect receipt permits the exact due claim to become waiting
+    /// again. Its next due attempt will get a fresh generation, invalidating this claim.
+    pub fn reoffer_after_no_effect(
+        self,
+        queue: &mut Queue<TimerCallId<R>>,
+        replies: &RootReplySlotTable,
+        observed: TimerCallObservation<R>,
+        no_effect: LiveJobNoEffect,
+    ) -> Result<ParkedTimerCall<R>, (TimerCallError, Self, LiveJobNoEffect)> {
+        if no_effect.job() != self.job {
+            return Err((TimerCallError::WrongJob, self, no_effect));
+        }
+        if self
+            .parked
+            .checked_due(queue, self.claim, replies, observed)
+            != Some(self.claim)
+            || !unsafe { queue.reoffer_executor_due_no_effect(self.claim) }
+        {
+            return Err((TimerCallError::Queue, self, no_effect));
+        }
+        Ok(self.parked)
+    }
+
+    /// Only the table's one-use settlement for the same job, issued after its checked private
+    /// terminal and exact hosted Reply ACK, may retire this queue attempt. A refusal returns
+    /// both move-only owners so CALLS retains the uncertain or superseded effect.
+    pub fn finish_after_ack(
+        self,
+        queue: &mut Queue<TimerCallId<R>>,
+        replies: &RootReplySlotTable,
+        observed: TimerCallObservation<R>,
+        settlement: LiveJobSettlement,
+    ) -> Result<(TimerCallId<R>, Waiter<TimerCallId<R>>), (TimerCallError, Self, LiveJobSettlement)>
+    {
+        if settlement.job() != self.job {
+            return Err((TimerCallError::WrongSettlement, self, settlement));
+        }
+        if !self.parked.matches_retained_fields(replies, observed)
+            || !queue.due_claim_is_current(self.claim)
+            || self.claim.waiter() != self.parked.waiter
+        {
+            return Err((TimerCallError::Queue, self, settlement));
+        }
+        let Some(waiter) = queue.finish_due_exact(self.claim, true) else {
+            return Err((TimerCallError::Queue, self, settlement));
+        };
+        Ok((self.parked.id, waiter))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nt_component_suspension::executor_local::{
+        PhysicalTcbClaim, PhysicalWorkerEndpointClaim, TcbIdentity,
+    };
+    use nt_component_suspension::{
+        ExactPassiveReceiveProof, ExecutorFaultBinding, ExecutorResume, ExecutorRun, ExecutorTable,
+        HostedIngressClaim, IngressReplyObservation, LiveHostedReplySettlementObservation,
+        LiveNormalTerminal,
+    };
     use nt_delay_execution::TimeSnapshot;
     use nt_types::{ProcessGeneration, ProcessIdentity};
 
@@ -380,6 +494,126 @@ mod tests {
             admission_sequence: id.admission_sequence(),
             selected_reply: 0,
             binding: ReplyBindingObservation::BoundToTarget,
+        }
+    }
+
+    struct TimerJobFixture {
+        table: ExecutorTable,
+        run: ExecutorRun,
+        endpoint: PhysicalWorkerEndpointClaim,
+        _tcb: PhysicalTcbClaim,
+        _private_owner: RootReplySlotTable,
+        _supervisor_owner: RootReplySlotTable,
+        private_reply: RootReplyIdentity,
+        job: LiveJobId,
+    }
+
+    fn timer_job(
+        caller: ThreadBinding<()>,
+        hosted_owner: &RootReplySlotTable,
+        hosted_reply: RootReplyIdentity,
+        entered: bool,
+    ) -> TimerJobFixture {
+        let (mut table, token) = ExecutorTable::try_new(1).unwrap();
+        unsafe { table.register(&token) }.unwrap();
+        let run = table.resume(token, ExecutorResume::Unrouted).ok().unwrap();
+        let tcb = unsafe { PhysicalTcbClaim::new(TcbIdentity::new(0x20, 7), 0x120).unwrap() };
+        let mut private_owner = RootReplySlotTable::new(1).unwrap();
+        let private_reply = private_owner.insert_used(0x130).unwrap();
+        let mut supervisor_owner = RootReplySlotTable::new(1).unwrap();
+        let supervisor_reply = supervisor_owner.insert_used(0x140).unwrap();
+        let fault = unsafe {
+            ExecutorFaultBinding::from_native(run.executor(), &tcb, private_reply, supervisor_reply)
+                .unwrap()
+        };
+        table.bind_fault(&run, fault).unwrap();
+        let endpoint = unsafe { PhysicalWorkerEndpointClaim::from_native(&tcb, 0x180, 1).unwrap() };
+        let ingress = unsafe {
+            HostedIngressClaim::after_checked_native_ingress(
+                caller.pi,
+                caller.process,
+                caller.tid,
+                caller.badge,
+                caller.tcb,
+                placement(caller).sched_context,
+                hosted_reply,
+            )
+            .unwrap()
+        };
+        let job = table
+            .bind_live_job(&run, hosted_owner, hosted_reply, &endpoint, ingress)
+            .unwrap();
+        if entered {
+            table
+                .mark_live_job_call_entered(&run, job, hosted_owner, hosted_reply, &endpoint)
+                .unwrap();
+        }
+        TimerJobFixture {
+            table,
+            run,
+            endpoint,
+            _tcb: tcb,
+            _private_owner: private_owner,
+            _supervisor_owner: supervisor_owner,
+            private_reply,
+            job,
+        }
+    }
+
+    impl TimerJobFixture {
+        fn settle(
+            mut self,
+            hosted_owner: &RootReplySlotTable,
+            hosted_reply: RootReplyIdentity,
+        ) -> LiveJobSettlement {
+            let executor = self.run.executor();
+            let rearm = unsafe {
+                ExactPassiveReceiveProof::after_checked_query(
+                    executor,
+                    &self.endpoint,
+                    self.private_reply,
+                )
+                .unwrap()
+            };
+            let terminal = unsafe {
+                LiveNormalTerminal::acknowledged(self.job, 0, self.private_reply, rearm).unwrap()
+            };
+            let (token, result) = self
+                .table
+                .accept_live_terminal(self.run, terminal)
+                .ok()
+                .unwrap();
+            assert_eq!(result, 0);
+            let ack = unsafe {
+                LiveHostedReplySettlementObservation::after_checked_native_completion(
+                    hosted_owner,
+                    hosted_reply,
+                    IngressReplyObservation::Acknowledged,
+                )
+                .unwrap()
+            };
+            self.table
+                .observe_live_hosted_reply_settlement(&token, executor, self.job, ack)
+                .unwrap()
+        }
+
+        fn abort(
+            mut self,
+            hosted_owner: &RootReplySlotTable,
+            hosted_reply: RootReplyIdentity,
+        ) -> LiveJobNoEffect {
+            unsafe {
+                self.table.abort_live_job_before_native(
+                    self.run,
+                    self.job,
+                    hosted_owner,
+                    hosted_reply,
+                    &self.endpoint,
+                )
+            }
+            .ok()
+            .unwrap()
+            .1
         }
     }
 
@@ -628,5 +862,125 @@ mod tests {
             parked.checked_due(&queue, new_due, &replies, observed(parked.id())),
             None
         );
+    }
+
+    #[test]
+    fn due_job_requires_exact_origin_and_move_only_terminal_plus_hosted_ack() {
+        let mut replies = RootReplySlotTable::new(2).unwrap();
+        let first_reply = replies.insert_used(0x150).unwrap();
+        let second_reply = replies.insert_used(0x151).unwrap();
+        let mut queue = Queue::new();
+        let first = park(
+            prepare(&mut queue, &replies, first_reply, caller(10), 1, 11),
+            &mut queue,
+            &replies,
+        );
+        let second = park(
+            prepare(&mut queue, &replies, second_reply, caller(20), 2, 21),
+            &mut queue,
+            &replies,
+        );
+        let first_claim = queue.begin_executor_due(now()).unwrap();
+        let second_claim = queue.begin_executor_due(now()).unwrap();
+        let first_job = timer_job(caller(10), &replies, first_reply, true);
+        let second_job = timer_job(caller(20), &replies, second_reply, true);
+        let first_observed = observed(first.id());
+        let first = unsafe {
+            first.bind_due_job(
+                &queue,
+                first_claim,
+                &replies,
+                first_observed,
+                second_job.job,
+            )
+        }
+        .err()
+        .expect("foreign job cannot take this row")
+        .1;
+        let due = unsafe {
+            first.bind_due_job(&queue, first_claim, &replies, first_observed, first_job.job)
+        }
+        .ok()
+        .unwrap();
+        let foreign_settlement = second_job.settle(&replies, second_reply);
+        let due_observed = observed(due.id());
+        let (error, due, _foreign_settlement) = due
+            .finish_after_ack(&mut queue, &replies, due_observed, foreign_settlement)
+            .err()
+            .expect("another job's acknowledged Reply cannot settle this due claim");
+        assert_eq!(error, TimerCallError::WrongSettlement);
+        assert!(queue.due_claim_is_current(first_claim));
+        assert!(queue.due_claim_is_current(second_claim));
+        let settlement = first_job.settle(&replies, first_reply);
+        let mut after_ack = observed(due.id());
+        after_ack.binding = ReplyBindingObservation::Free;
+        let (id, waiter) = due
+            .finish_after_ack(&mut queue, &replies, after_ack, settlement)
+            .ok()
+            .unwrap();
+        assert_eq!(id.reply(), first_reply);
+        assert_eq!(waiter, first_claim.waiter());
+        assert!(!queue.due_claim_is_current(first_claim));
+        assert!(queue.due_claim_is_current(second_claim));
+        assert_eq!(second.waiter(), second_claim.waiter());
+    }
+
+    #[test]
+    fn no_effect_job_reoffers_with_new_due_attempt_and_old_claim_stays_stale() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue,
+            &replies,
+        );
+        let first_claim = queue.begin_executor_due(now()).unwrap();
+        let job = timer_job(caller(10), &replies, reply, false);
+        let parked_observed = observed(parked.id());
+        let due =
+            unsafe { parked.bind_due_job(&queue, first_claim, &replies, parked_observed, job.job) }
+                .ok()
+                .unwrap();
+        let no_effect = job.abort(&replies, reply);
+        let due_observed = observed(due.id());
+        let parked = due
+            .reoffer_after_no_effect(&mut queue, &replies, due_observed, no_effect)
+            .ok()
+            .unwrap();
+        let next_claim = queue.begin_executor_due(now()).unwrap();
+        assert_ne!(first_claim, next_claim);
+        assert_eq!(next_claim.waiter(), parked.waiter());
+        assert!(!queue.due_claim_is_current(first_claim));
+        assert_eq!(queue.finish_due_exact(first_claim, true), None);
+        assert!(queue.due_claim_is_current(next_claim));
+    }
+
+    #[test]
+    fn cancel_entered_after_due_prevents_ack_from_removing_wait() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue,
+            &replies,
+        );
+        let claim = queue.begin_executor_due(now()).unwrap();
+        let job = timer_job(caller(10), &replies, reply, true);
+        let parked_observed = observed(parked.id());
+        let due = unsafe { parked.bind_due_job(&queue, claim, &replies, parked_observed, job.job) }
+            .ok()
+            .unwrap();
+        let cancel = queue.begin_cancel_exact(claim.waiter()).unwrap();
+        let settlement = job.settle(&replies, reply);
+        let due_observed = observed(due.id());
+        let (error, _due, _settlement) = due
+            .finish_after_ack(&mut queue, &replies, due_observed, settlement)
+            .err()
+            .expect("cancellation retains the due owner and ACK receipt");
+        assert_eq!(error, TimerCallError::Queue);
+        assert!(queue.cancel_claim_is_current(cancel));
+        assert!(!queue.due_claim_is_current(claim));
     }
 }

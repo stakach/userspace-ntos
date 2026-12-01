@@ -174,3 +174,65 @@ fn executor_due_selection_leaves_root_reply_and_reserved_job_untouched() {
     assert_eq!(root_due.waiter().sequence, root_sequence);
     assert_eq!(queue.checked_root_reply_due(root_due), NonZeroU64::new(300));
 }
+
+#[test]
+fn no_effect_due_reoffer_preserves_ticket_and_cannot_reopen_cancel_or_foreign_queue() {
+    let mut queue = Queue::<u64>::new();
+    let reservation = queue
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    let waiting =
+        unsafe { queue.activate_reserved_executor_after_park(reservation, 42, activation(11)) }
+            .unwrap();
+    let due = queue.begin_executor_due(now()).unwrap();
+    let mut foreign = Queue::<u64>::new();
+    let foreign_reservation = foreign
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    unsafe {
+        foreign.activate_reserved_executor_after_park(foreign_reservation, 42, activation(11))
+    }
+    .unwrap();
+    assert!(!unsafe { foreign.reoffer_executor_due_no_effect(due) });
+    assert!(unsafe { queue.reoffer_executor_due_no_effect(due) });
+    assert!(!queue.due_claim_is_current(due));
+    assert_eq!(queue.waiting_by_sequence(waiting.sequence), Some(waiting));
+    let reoffered = queue.begin_executor_due(now()).unwrap();
+    assert_eq!(reoffered.waiter(), waiting);
+    assert_eq!(
+        queue.finish_due_exact(due, true),
+        None,
+        "a reoffered due attempt cannot revive an earlier claim"
+    );
+    assert_eq!(queue.finish_due_exact(reoffered, true), Some(waiting));
+
+    let reservation = queue
+        .reserve_executor_wait(executor_waiter(42, 12))
+        .unwrap();
+    let waiting =
+        unsafe { queue.activate_reserved_executor_after_park(reservation, 42, activation(12)) }
+            .unwrap();
+    let due = queue.begin_executor_due(now()).unwrap();
+    let cancel = queue.begin_cancel_exact(waiting).unwrap();
+    assert!(!unsafe { queue.reoffer_executor_due_no_effect(due) });
+    assert!(queue.cancel_claim_is_current(cancel));
+}
+
+#[test]
+fn exhausted_due_attempt_identity_retains_entered_claim() {
+    let mut queue = Queue::<u64>::new();
+    let reservation = queue
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    unsafe { queue.activate_reserved_executor_after_park(reservation, 42, activation(11)) }
+        .unwrap();
+    queue.next_due_attempt = u64::MAX - 1;
+    let due = queue.begin_executor_due(now()).unwrap();
+    assert!(!unsafe { queue.reoffer_executor_due_no_effect(due) });
+    assert!(queue.due_claim_is_current(due));
+    assert_eq!(
+        queue.next_deadline(now()),
+        None,
+        "entered due remains retained, not spuriously scheduled with a wrapped identity"
+    );
+}
