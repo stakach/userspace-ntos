@@ -2340,31 +2340,94 @@ pub(crate) struct SharedPoolPin {
     native: shared_pool::ExclusivePin,
 }
 
-pub(crate) unsafe fn pin_root_provider_pool_packet(lease: ProviderPoolPacketLease)
-    -> Option<SharedPoolPin>
-{
-    if registered_provider_wait_domain() != Some(lease.provider) { return None; }
-    let _pool = provider_pool_lock()?;
-    let mut memory = ProviderPoolMemory;
-    let offset = lease.pointer - WIN32K_POOL_VADDR;
-    if shared_pool::allocation_identity(&memory, offset) != Ok(lease.allocation)
-        || shared_pool::allocation_capacity(&memory, offset) != Ok(lease.capacity) { return None; }
-    let native = shared_pool::pin_exclusive(&mut memory, lease.allocation).ok()?;
-    Some(SharedPoolPin { provider: lease.provider, allocation: lease.allocation, native })
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComponentProviderPacketError {
+    NoEffect,
+    InvalidIdentity,
+    Indeterminate,
 }
 
-pub(crate) unsafe fn retire_pinned_root_provider_pool_packet(
-    lease: ProviderPoolPacketLease, pin: SharedPoolPin,
-) -> bool {
-    if registered_provider_wait_domain() != Some(lease.provider)
-        || pin.provider != lease.provider || pin.allocation != lease.allocation { return false; }
-    let Some(_pool) = provider_pool_lock() else { return false; };
+/// A component may wait for its own pool lock, but no private catalog may see its new
+/// packet between allocation and exclusive pinning. The initializer writes only this
+/// packet while the same physical lock is held and must not reenter the pool.
+pub(crate) unsafe fn allocate_pinned_component_provider_pool_packet_with(
+    length: usize,
+    initialize: impl FnOnce(ProviderPoolPacketLease),
+) -> Result<(ProviderPoolPacketLease, SharedPoolPin), ComponentProviderPacketError> {
+    if length == 0 || length as u64 >= WIN32K_POOL_FRAMES * 0x1000 {
+        return Err(ComponentProviderPacketError::NoEffect);
+    }
+    let provider = registered_provider_wait_domain().ok_or(ComponentProviderPacketError::NoEffect)?;
+    let _pool = component_provider_pool_lock().ok_or(ComponentProviderPacketError::NoEffect)?;
+    if registered_provider_wait_domain() != Some(provider) {
+        return Err(ComponentProviderPacketError::NoEffect);
+    }
     let mut memory = ProviderPoolMemory;
-    let offset = lease.pointer - WIN32K_POOL_VADDR;
-    if shared_pool::allocation_identity(&memory, offset) != Ok(lease.allocation)
-        || shared_pool::allocation_capacity(&memory, offset) != Ok(lease.capacity) { return false; }
-    // Validation and freeing are one physical-lock operation; never expose an unpinned gap.
-    shared_pool::retire_pinned(&mut memory, pin.native).is_ok()
+    let allocation = match shared_pool::allocate(&mut memory, length as u64, true) {
+        Ok(allocation) => allocation,
+        Err(shared_pool::PoolError::Corrupt) => {
+            crate::provider_bugcheck::report(0xc4, [length as u64, 0, 0, 122]);
+        }
+        Err(_) => return Err(ComponentProviderPacketError::NoEffect),
+    };
+    let native = match shared_pool::pin_exclusive(&mut memory, allocation.identity) {
+        Ok(pin) => pin,
+        Err(shared_pool::PoolError::Corrupt) => {
+            // A failed header write may have entered. Preserve the allocation rather than
+            // freeing or publishing it with uncertain pin ownership.
+            crate::provider_bugcheck::report(0xc4, [allocation.payload_offset, length as u64, 0, 123]);
+        }
+        Err(_) => {
+            // A known pin refusal has not installed ownership. Roll back under this lock;
+            // failed rollback is uncertain and cannot authorize reuse of the allocation.
+            if shared_pool::free(&mut memory, allocation.payload_offset).is_err() {
+                crate::provider_bugcheck::report(0xc4, [allocation.payload_offset, length as u64, 0, 124]);
+            }
+            return Err(ComponentProviderPacketError::NoEffect);
+        }
+    };
+    let packet = ProviderPoolPacketLease {
+        pointer: WIN32K_POOL_VADDR + allocation.payload_offset,
+        length,
+        provider,
+        allocation: allocation.identity,
+        capacity: allocation.capacity,
+    };
+    let pin = SharedPoolPin { provider, allocation: allocation.identity, native };
+    initialize(packet);
+    Ok((packet, pin))
+}
+
+/// Retire the exact component packet and its pin as one pool operation.
+pub(crate) unsafe fn retire_pinned_component_provider_pool_packet(
+    packet: ProviderPoolPacketLease,
+    pin: SharedPoolPin,
+) -> Result<(), ComponentProviderPacketError> {
+    if !provider_pool_contains(packet.pointer)
+        || packet.length == 0 || packet.length as u64 > packet.capacity
+        || registered_provider_wait_domain() != Some(packet.provider)
+        || pin.provider != packet.provider || pin.allocation != packet.allocation
+    {
+        return Err(ComponentProviderPacketError::InvalidIdentity);
+    }
+    let _pool = component_provider_pool_lock().ok_or(ComponentProviderPacketError::NoEffect)?;
+    if registered_provider_wait_domain() != Some(packet.provider) {
+        return Err(ComponentProviderPacketError::InvalidIdentity);
+    }
+    let memory = ProviderPoolMemory;
+    let offset = packet.pointer - WIN32K_POOL_VADDR;
+    if shared_pool::allocation_identity(&memory, offset) != Ok(packet.allocation)
+        || shared_pool::allocation_capacity(&memory, offset) != Ok(packet.capacity)
+    {
+        return Err(ComponentProviderPacketError::InvalidIdentity);
+    }
+    match shared_pool::retire_pinned(&mut ProviderPoolMemory, pin.native) {
+        Ok(_) => Ok(()),
+        Err(shared_pool::PoolError::Corrupt) => {
+            crate::provider_bugcheck::report(0xc4, [packet.pointer, packet.length as u64, 0, 125]);
+        }
+        Err(_) => Err(ComponentProviderPacketError::Indeterminate),
+    }
 }
 
 mod root_pool;
@@ -2375,87 +2438,6 @@ pub(crate) use root_pool::{RootProviderPoolAllocation, root_provider_pool_census
     try_capture_root_provider_pool_packet_by_generation,
     try_publish_root_provider_pool_packet, try_release_root_provider_pool_packet_pin};
 pub(crate) use root_pool::try_provider_pool_packet_lease_live;
-
-pub(crate) unsafe fn capture_provider_pool_packet(
-    pointer: u64,
-    length: usize,
-) -> Result<(ProviderPoolPacketLease, Vec<u8>), u32> {
-    if !provider_pool_contains(pointer) || length == 0 || length as u64 >= WIN32K_POOL_FRAMES * 0x1000 {
-        return Err(STATUS_INVALID_PARAMETER_I32 as u32);
-    }
-    let provider = registered_provider_wait_domain().ok_or(STATUS_INVALID_PARAMETER_I32 as u32)?;
-    let _guard = provider_pool_lock().ok_or(STATUS_INSUFFICIENT_RESOURCES_I32 as u32)?;
-    let offset = pointer - WIN32K_POOL_VADDR;
-    let memory = ProviderPoolMemory;
-    let capacity = shared_pool::allocation_capacity(&memory, offset)
-        .map_err(|_| STATUS_INVALID_PARAMETER_I32 as u32)?;
-    if capacity < length as u64 {
-        return Err(STATUS_INVALID_PARAMETER_I32 as u32);
-    }
-    let allocation = shared_pool::allocation_identity(&memory, offset)
-        .map_err(|_| STATUS_INVALID_PARAMETER_I32 as u32)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|_| STATUS_INSUFFICIENT_RESOURCES_I32 as u32)?;
-    bytes.resize(length, 0);
-    core::ptr::copy_nonoverlapping(pointer as *const u8, bytes.as_mut_ptr(), length);
-    Ok((ProviderPoolPacketLease { pointer, length, provider, allocation, capacity }, bytes))
-}
-
-pub(crate) unsafe fn allocate_root_provider_pool_packet(
-    length: usize,
-) -> Option<(ProviderPoolPacketLease, Vec<u8>)> {
-    if length == 0 || length as u64 >= WIN32K_POOL_FRAMES * 0x1000 {
-        return None;
-    }
-    let provider = registered_provider_wait_domain()?;
-    let _guard = provider_pool_lock()?;
-    let mut memory = ProviderPoolMemory;
-    let native = shared_pool::allocate(&mut memory, length as u64, true).ok()?;
-    let pointer = WIN32K_POOL_VADDR + native.payload_offset;
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(length).is_err() {
-        shared_pool::free(&mut memory, native.payload_offset).ok()?;
-        return None;
-    }
-    bytes.resize(length, 0);
-    Some((ProviderPoolPacketLease {
-        pointer, length, provider, allocation: native.identity, capacity: native.capacity,
-    }, bytes))
-}
-
-pub(crate) unsafe fn retire_root_provider_pool_packet(lease: ProviderPoolPacketLease) -> bool {
-    if registered_provider_wait_domain() != Some(lease.provider) {
-        return false;
-    }
-    let Some(_guard) = provider_pool_lock() else { return false };
-    let mut memory = ProviderPoolMemory;
-    let offset = lease.pointer - WIN32K_POOL_VADDR;
-    shared_pool::allocation_identity(&memory, offset) == Ok(lease.allocation)
-        && shared_pool::allocation_capacity(&memory, offset) == Ok(lease.capacity)
-        && shared_pool::free(&mut memory, offset).is_ok()
-}
-
-pub(crate) unsafe fn publish_provider_pool_packet(
-    lease: ProviderPoolPacketLease,
-    bytes: &[u8],
-) -> bool {
-    if bytes.len() != lease.length || registered_provider_wait_domain() != Some(lease.provider) {
-        return false;
-    }
-    let Some(_guard) = provider_pool_lock() else { return false };
-    if registered_provider_wait_domain() != Some(lease.provider) {
-        return false;
-    }
-    let offset = lease.pointer - WIN32K_POOL_VADDR;
-    let memory = ProviderPoolMemory;
-    if shared_pool::allocation_identity(&memory, offset) != Ok(lease.allocation)
-        || !matches!(shared_pool::allocation_capacity(&memory, offset), Ok(capacity) if capacity >= lease.length as u64)
-    {
-        return false;
-    }
-    core::ptr::copy_nonoverlapping(bytes.as_ptr(), lease.pointer as *mut u8, bytes.len());
-    true
-}
 
 struct ProviderPoolRetirement {
     pointers: Vec<u64>,

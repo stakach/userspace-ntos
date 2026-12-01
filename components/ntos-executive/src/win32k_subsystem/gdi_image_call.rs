@@ -91,29 +91,23 @@ unsafe fn set_information_inner(class: u64, buffer: u64, length: u64,
     };
     let _durable = crate::allocator::enter_durable();
     *stage = b"packet-allocation";
-    let Some((packet, mut storage)) =
-        allocate_root_provider_pool_packet(bytes.len() + core::mem::size_of::<Outstanding>())
-    else {
+    let Some(packet_length) = bytes.len().checked_add(core::mem::size_of::<Outstanding>()) else {
         file_ioctl_target::release_output(output);
         return STATUS_INSUFFICIENT_RESOURCES_I32;
     };
-    *stage = b"packet-pin";
-    let Some(packet_pin) = pin_root_provider_pool_packet(packet) else {
-        if !retire_root_provider_pool_packet(packet) {
-            fatal(buffer, 2);
+    let (packet, packet_pin) = match allocate_pinned_component_provider_pool_packet_with(
+        packet_length,
+        |packet| core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(), packet.address() as *mut u8, bytes.len(),
+        ),
+    ) {
+        Ok(owned) => owned,
+        Err(ComponentProviderPacketError::NoEffect) => {
+            file_ioctl_target::release_output(output);
+            return STATUS_INSUFFICIENT_RESOURCES_I32;
         }
-        file_ioctl_target::release_output(output);
-        return STATUS_INSUFFICIENT_RESOURCES_I32;
+        Err(_) => fatal(buffer, 1),
     };
-    storage[..bytes.len()].copy_from_slice(&bytes);
-    *stage = b"packet-publish";
-    if !publish_provider_pool_packet(packet, &storage) {
-        if !retire_pinned_root_provider_pool_packet(packet, packet_pin) {
-            fatal(buffer, 1);
-        }
-        file_ioctl_target::release_output(output);
-        return STATUS_INSUFFICIENT_RESOURCES_I32;
-    }
     let row_address = packet.address() + bytes.len() as u64;
     {
         let _metadata = ProviderMetadataGuard::acquire();
@@ -215,10 +209,9 @@ unsafe fn set_information_inner(class: u64, buffer: u64, length: u64,
             (*(previous as *mut Outstanding)).next = next;
         }
     }
-    if !retire_pinned_root_provider_pool_packet(packet, packet_pin) {
-        let _metadata = ProviderMetadataGuard::acquire();
-        (*(row_address as *mut Outstanding)).next = REQUESTS.load(Ordering::Acquire);
-        REQUESTS.store(row_address, Ordering::Release);
+    if retire_pinned_component_provider_pool_packet(packet, packet_pin).is_err() {
+        // An uncertain retirement may have changed the arena; do not write an old
+        // Outstanding row back into storage that might already have been freed.
         fatal(buffer, 8);
     }
     reply.status as i32

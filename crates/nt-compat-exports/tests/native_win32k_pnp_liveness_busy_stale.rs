@@ -37,7 +37,7 @@ fn fixture_source() -> String {
     let lease = between(
         POOL,
         "#[derive(Clone, Copy)]\npub(crate) struct ProviderPoolPacketLease",
-        "pub(crate) unsafe fn pin_root_provider_pool_packet(",
+        "pub(crate) unsafe fn allocate_pinned_component_provider_pool_packet_with(",
     );
     let root_types = between(
         ROOT,
