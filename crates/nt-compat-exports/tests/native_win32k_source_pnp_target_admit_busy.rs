@@ -21,14 +21,27 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     &source[first..last]
 }
 
+fn method<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source.find(signature).expect("native target capture method");
+    let open = source[start..].find('{').expect("native method body") + start;
+    let mut depth = 0;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 { return &source[start..=open + offset]; }
+            }
+            _ => {}
+        }
+    }
+    panic!("complete native target capture method");
+}
+
 fn fixture_source() -> String {
     let hosted_lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../nt-hosted-runtime/src/hosted_pool_lock.rs");
-    let target_capture = between(
-        IOCTL,
-        "    pub(super) unsafe fn try_capture(",
-        "    pub(super) unsafe fn address_if_live(",
-    );
+    let target_capture = method(IOCTL, "    pub(super) unsafe fn try_capture(");
     let admit_prefix = between(
         PNP,
         "            CapturePhase::Admit => {",
