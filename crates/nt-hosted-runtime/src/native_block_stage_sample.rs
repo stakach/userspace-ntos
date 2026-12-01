@@ -10,6 +10,7 @@ pub enum NativeBlockStageOwner {
     Storage,
     Checkpoint,
     Fold,
+    SystemBatch,
 }
 
 impl NativeBlockStageOwner {
@@ -22,6 +23,7 @@ impl NativeBlockStageOwner {
             Self::Storage => b"storage",
             Self::Checkpoint => b"checkpoint",
             Self::Fold => b"fold",
+            Self::SystemBatch => b"system-batch",
         }
     }
 }
@@ -227,9 +229,11 @@ mod tests {
             NativeBlockStageOwner::Storage,
             NativeBlockStageOwner::Checkpoint,
             NativeBlockStageOwner::Fold,
+            NativeBlockStageOwner::SystemBatch,
         ];
-        let labels: [&[u8]; 6] = [
+        let labels: [&[u8]; 7] = [
             b"mutation", b"relation", b"hive", b"storage", b"checkpoint", b"fold",
+            b"system-batch",
         ];
         for (index, owner) in owners.into_iter().enumerate() {
             let observation = NativeBlockStageObservation {

@@ -12,7 +12,10 @@ use nt_io_manager::{
     scsi_srb_wire::decode_scsi_completion,
     IoParameters, StackFlags,
 };
-use nt_hosted_runtime::{drain_cached_claims, CacheClaimStep};
+use nt_hosted_runtime::{
+    drain_cached_claims, CacheClaimStep, NativeBlockStageObservation, NativeBlockStageOwner,
+    NativeBlockStageSampler,
+};
 
 const CACHE_CLAIMS_PER_TURN: usize = 32;
 const MOUNTED_RETRY_DELAY_100NS: u64 = 100_000;
@@ -78,6 +81,61 @@ static NATIVE_PENDING_IRP: AtomicU64 = AtomicU64::new(0);
 static NATIVE_PENDING_STARTED: AtomicU64 = AtomicU64::new(0);
 static NATIVE_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
 static NATIVE_PENDING_SOURCE: AtomicU64 = AtomicU64::new(0);
+
+// The single physical slot and NativeServiceGuard serialize this diagnostic owner. Samples
+// describe the first exact terminal observed after the completion pump, not IRQ arrival.
+static mut NATIVE_BLOCK_STAGE_SAMPLER: NativeBlockStageSampler = NativeBlockStageSampler::new();
+
+struct NativeBlockStagePending {
+    class: u8,
+    owner: NativeBlockStageOwner,
+    irp: u64,
+    ticket: u64,
+    claimed_at_100ns: u64,
+    dispatch_started_at_100ns: u64,
+    dispatch_returned_at_100ns: u64,
+    terminal_at: Option<u64>,
+}
+
+impl NativeBlockStagePending {
+    fn complete(self, acknowledged_at_100ns: Option<u64>, completed_at_100ns: Option<u64>)
+        -> Option<NativeBlockStageObservation>
+    {
+        Some(NativeBlockStageObservation {
+            class: self.class,
+            owner: self.owner,
+            irp: self.irp,
+            ticket: self.ticket,
+            claimed_at_100ns: self.claimed_at_100ns,
+            dispatch_started_at_100ns: self.dispatch_started_at_100ns,
+            dispatch_returned_at_100ns: self.dispatch_returned_at_100ns,
+            terminal_seen_at_100ns: self.terminal_at?,
+            acknowledged_at_100ns: acknowledged_at_100ns?,
+            completed_at_100ns: completed_at_100ns?,
+        })
+    }
+}
+
+fn observe_native_block_stage(observation: NativeBlockStageObservation) {
+    let sampler = unsafe { &mut *core::ptr::addr_of_mut!(NATIVE_BLOCK_STAGE_SAMPLER) };
+    let Some(sample) = sampler.observe(observation) else { return; };
+    print_str(b"[native-block-stage] seq/class/owner/irp/ticket=");
+    print_u64(u64::from(sample.sequence)); print_str(b"/");
+    print_u64(u64::from(observation.class)); print_str(b"/");
+    print_str(observation.owner.label()); print_str(b"/");
+    print_hex64(observation.irp); print_str(b"/");
+    print_u64(observation.ticket);
+    print_str(b" claim/dispatch/return/terminal-observed/ack/owner-complete-100ns=");
+    for (index, stamp) in [observation.claimed_at_100ns,
+        observation.dispatch_started_at_100ns, observation.dispatch_returned_at_100ns,
+        observation.terminal_seen_at_100ns, observation.acknowledged_at_100ns,
+        observation.completed_at_100ns].into_iter().enumerate()
+    {
+        if index != 0 { print_str(b"/"); }
+        print_u64(stamp);
+    }
+    print_str(b"\n");
+}
 
 // Measurement only: authenticated metadata bytes are copied after terminal/ACK, but every
 // request still enters the physical route. This measures whether repeat lookups justify a
@@ -484,6 +542,24 @@ fn record_entered_installed_read(claim: &WorkClaim) {
 }
 
 impl WorkClaim {
+    fn stage_owner(&self) -> Option<(u8, NativeBlockStageOwner)> {
+        match self {
+            // Classes 1–4 retain the sector kind's census order; 13 denotes snapshots.
+            Self::Sector(_) => Some((u8::try_from(self.census_kind() + 1).ok()?,
+                NativeBlockStageOwner::Sector)),
+            Self::Snapshot(claim) => Some((13, match claim.owner_index() {
+                0 => NativeBlockStageOwner::Mutation,
+                1 => NativeBlockStageOwner::Relation,
+                2 => NativeBlockStageOwner::Hive,
+                3 => NativeBlockStageOwner::Storage,
+                4 => NativeBlockStageOwner::Checkpoint,
+                5 => NativeBlockStageOwner::Fold,
+                6 => NativeBlockStageOwner::SystemBatch,
+                _ => return None,
+            })),
+        }
+    }
+
     fn census_kind(&self) -> usize {
         match self {
             Self::Sector(SectorClaim::Create(_)) => 0,
@@ -786,6 +862,7 @@ struct Pending {
     started_ticks: u64,
     dispatch_returned_ticks: u64,
     terminal_ticks: u64,
+    stage: Option<NativeBlockStagePending>,
 }
 
 static mut PENDING: Option<Pending> = None;
@@ -982,6 +1059,11 @@ unsafe fn poll_pending() -> usize {
             // Identity uncertainty retains the ticket and packet; a numeric IRP is not proof.
             return 0;
         }
+        if let Some(stage) = pending.stage.as_mut() {
+            if stage.terminal_at.is_none() {
+                stage.terminal_at = crate::diagnostic_time_100ns();
+            }
+        }
         let status = nt_status::NtStatus(completion.status as i32);
         let mut packet = Vec::new();
         if status.is_success() {
@@ -1002,10 +1084,17 @@ unsafe fn poll_pending() -> usize {
     if crate::completion_retry::retried(acknowledge_completed_irp_strict(pending.irp.raw())).is_err() {
         return 0;
     }
+    let acknowledged_at_100ns = crate::diagnostic_time_100ns();
     let mut pending = slot.take().expect("acknowledged native sector owner disappeared");
     NATIVE_PENDING_IRP.store(0, Ordering::Release);
+    let stage = pending.stage.take();
     let terminal = pending.terminal.take().unwrap();
     settle(pending, terminal);
+    if let Some(observation) = stage.and_then(|stage| {
+        stage.complete(acknowledged_at_100ns, crate::diagnostic_time_100ns())
+    }) {
+        observe_native_block_stage(observation);
+    }
     1
 }
 
@@ -1259,6 +1348,7 @@ unsafe fn dispatch_claim(
     wal_authority: Option<PendingScsiProofAuthority>,
 ) -> CacheClaimStep {
     let claim_started_ticks = crate::disk_census_ticks();
+    let claimed_at_100ns = crate::diagnostic_time_100ns();
     if claim.mount() != route.mount.value() {
         claim.refuse_unentered(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         return CacheClaimStep::Stop(1);
@@ -1395,10 +1485,12 @@ unsafe fn dispatch_claim(
         }
     } else { None };
     let started_ticks = crate::disk_census_ticks();
+    let dispatch_started_at_100ns = crate::diagnostic_time_100ns();
     let dispatch = hosted_file_owners::dispatch_deferring(
         caller, request, input, &output, ExternalFileIrpDispatchPolicy::ScsiAtDevice,
     );
     let dispatch_returned_ticks = crate::disk_census_ticks();
+    let dispatch_returned_at_100ns = crate::diagnostic_time_100ns();
     drop(_authority_guard);
     match dispatch {
         Ok(hosted_file_owners::DispatchResult::Returned { irp_id, status, buffers, .. }) => {
@@ -1415,7 +1507,7 @@ unsafe fn dispatch_claim(
             let (_, packet) = buffers.into_parts();
             settle(Pending { claim, ticket, route, command, irp: irp_id,
                 requestor_tid, terminal: None, started_ticks, dispatch_returned_ticks,
-                terminal_ticks },
+                terminal_ticks, stage: None },
                 Terminal { status, packet });
             CacheClaimStep::Stop(1)
         }
@@ -1430,9 +1522,19 @@ unsafe fn dispatch_claim(
             observe_metadata_shadow(route, &claim);
             let source = claim.source();
             let bytes = command.data_len();
+            let stage = match (claim.stage_owner(), claimed_at_100ns,
+                dispatch_started_at_100ns, dispatch_returned_at_100ns)
+            {
+                (Some((class, owner)), Some(claimed), Some(started), Some(returned)) =>
+                    Some(NativeBlockStagePending { class, owner, irp: irp_id.raw(),
+                        ticket: ticket.sequence, claimed_at_100ns: claimed,
+                        dispatch_started_at_100ns: started,
+                        dispatch_returned_at_100ns: returned, terminal_at: None }),
+                _ => None,
+            };
             *core::ptr::addr_of_mut!(PENDING) = Some(Pending {
                 claim, ticket, route, command, irp: irp_id, requestor_tid, terminal: None,
-                started_ticks, dispatch_returned_ticks, terminal_ticks: 0,
+                started_ticks, dispatch_returned_ticks, terminal_ticks: 0, stage,
             });
             NATIVE_PENDING_STARTED.store(started_ticks, Ordering::Relaxed);
             NATIVE_PENDING_BYTES.store(bytes as u64, Ordering::Relaxed);
