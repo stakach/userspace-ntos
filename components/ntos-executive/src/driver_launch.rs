@@ -20554,6 +20554,22 @@ unsafe fn hosted_pci_device_function() -> (u32, u32, u32) {
 
 const HOSTED_PCI_CONFIG_OP_READ: u64 = 0;
 const HOSTED_PCI_CONFIG_OP_WRITE: u64 = 1;
+static HOSTED_PCI_CONFIG_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn trace_hosted_pci_config(
+    stage: u64, instance: usize, bus: u32, slot: u32, offset: u32, length: u32,
+    status: i32, transferred: u64, first_dword: u32,
+) {
+    if offset != 0 || length < 4
+        || HOSTED_PCI_CONFIG_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[pci-hal-read] stage/instance/bus/slot/offset/length/status/transferred/first-dword=");
+    for value in [stage, instance as u64, bus as u64, slot as u64, offset as u64,
+        length as u64, status as u32 as u64, transferred, first_dword as u64] {
+        print_hex_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
 
 fn hosted_pci_config_call(
     op: u64,
@@ -33736,6 +33752,7 @@ unsafe fn complete_provider_export_marshal(
     state: &ProviderMarshalState,
     provider_instance: usize,
     provider_inst: DriverInstance,
+    provider_export_rva: u64,
     result: &mut u64,
     dma_indeterminate: bool,
 ) {
@@ -33921,6 +33938,25 @@ unsafe fn complete_provider_export_marshal(
             copyout.provider_exec_va,
             copyout.bytes,
         );
+        // Observe the generic provider-handle/configuration-read argument shape, without
+        // matching a driver or export name or logging unrelated output buffers.
+        if policy.argument_count == 5
+            && matches!(policy.args[0], HostedProviderArgumentMarshal::ProviderHandle)
+            && matches!(policy.args[3],
+                HostedProviderArgumentMarshal::CallerOutBuffer { length_arg: 4 })
+            && (4..=256).contains(&copyout.bytes)
+        {
+            static PCI_EXPORT_COPY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+            if PCI_EXPORT_COPY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 128 {
+                print_str(b"[provider-buffer-copy] rva/result/bytes/first-dword=");
+                for value in [provider_export_rva, *result, copyout.bytes,
+                    read_unaligned(copyout.dependent_exec_va as *const u32) as u64] {
+                    print_hex_u64(value);
+                    print_str(b"/");
+                }
+                print_str(b"\n");
+            }
+        }
         index += 1;
     }
     let mut free_index = 0usize;
@@ -35405,6 +35441,7 @@ impl ProviderExportTail {
             &marshal_state,
             singleton.instance,
             provider_inst,
+            provider_export_rva,
             &mut result,
             dma_indeterminate,
         );
@@ -69508,7 +69545,13 @@ pub(crate) fn pci_config_for(
     let length = (range >> 32) as u32;
     let access = match nt_pnp::validate_pci_config_access(bus_number, slot_number, offset, length) {
         Ok(access) if access.length != 0 => access,
-        _ => return (STATUS_INVALID_PARAMETER, 0),
+        _ => {
+            if op == HOSTED_PCI_CONFIG_OP_READ {
+                trace_hosted_pci_config(1, instance, bus_number, slot_number, offset, length,
+                    STATUS_INVALID_PARAMETER, 0, 0);
+            }
+            return (STATUS_INVALID_PARAMETER, 0);
+        }
     };
     let Some(exec_buffer) =
         component_to_exec_va_for_instance(instance, inst, component_buffer, access.length as u64)
@@ -69522,6 +69565,10 @@ pub(crate) fn pci_config_for(
                 })
             })
     else {
+        if op == HOSTED_PCI_CONFIG_OP_READ {
+            trace_hosted_pci_config(2, instance, bus_number, slot_number, offset, length,
+                STATUS_INVALID_PARAMETER, 0, 0);
+        }
         return (STATUS_INVALID_PARAMETER, 0);
     };
     let result = unsafe {
@@ -69536,8 +69583,23 @@ pub(crate) fn pci_config_for(
         }
     };
     match result {
-        Ok(()) => (STATUS_SUCCESS, access.length as u64),
-        Err(status) => (status.raw(), 0),
+        Ok(()) => {
+            if op == HOSTED_PCI_CONFIG_OP_READ {
+                let first = if access.length >= 4 {
+                    unsafe { core::ptr::read_unaligned(exec_buffer as *const u32) }
+                } else { 0 };
+                trace_hosted_pci_config(3, instance, bus_number, slot_number, offset, length,
+                    STATUS_SUCCESS, access.length as u64, first);
+            }
+            (STATUS_SUCCESS, access.length as u64)
+        }
+        Err(status) => {
+            if op == HOSTED_PCI_CONFIG_OP_READ {
+                trace_hosted_pci_config(4, instance, bus_number, slot_number, offset, length,
+                    status.raw(), 0, 0);
+            }
+            (status.raw(), 0)
+        }
     }
 }
 

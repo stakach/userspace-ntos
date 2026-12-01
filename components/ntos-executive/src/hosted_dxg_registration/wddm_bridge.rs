@@ -389,7 +389,7 @@ impl BridgeTail {
             return reject(b"caller-range-retired", slot, STATUS_ACCESS_VIOLATION);
         }
         complete_provider_export_marshal(policy, &state, singleton.instance, provider_inst,
-            &mut result, false);
+            provider_rva, &mut result, false);
         trace(b"done", slot, provider_rva, &caller_args[..argument_count], result);
         (STATUS_SUCCESS, result)
     }

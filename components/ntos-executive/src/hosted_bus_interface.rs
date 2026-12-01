@@ -38,6 +38,32 @@ struct Row {
 
 static mut CATALOG: Option<BusInterfaceCatalog> = None;
 static mut ROWS: Vec<Row> = Vec::new();
+static PCI_QUERY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static PCI_READ_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn trace_pci_query(status: i32, lease: u64, size: u16, version: u16) {
+    if PCI_QUERY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[pci-interface-query] status/lease/size/version=");
+    for value in [status as u32 as u64, lease, size as u64, version as u64] {
+        print_hex_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
+fn trace_pci_read(bus: u32, slot: u32, offset: u32, length: u32,
+    status: i32, transferred: u64, first_dword: u32,
+) {
+    if offset != 0 || length < 4
+        || PCI_READ_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[pci-interface-read] bus/slot/offset/length/status/transferred/first-dword=");
+    for value in [bus as u64, slot as u64, offset as u64, length as u64,
+        status as u32 as u64, transferred, first_dword as u64] {
+        print_hex_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
 
 unsafe fn catalog() -> &'static mut BusInterfaceCatalog {
     let slot = &mut *core::ptr::addr_of_mut!(CATALOG);
@@ -223,6 +249,7 @@ pub(super) unsafe fn try_query_interface(device: u64, irp: u64, next: u64, previ
     let size = read_unaligned((next + INTERFACE_SIZE_OFFSET) as *const u16);
     let version = read_unaligned((next + INTERFACE_VERSION_OFFSET) as *const u16);
     let interface = read_unaligned((next + INTERFACE_POINTER_OFFSET) as *const u64);
+    let mut issued_lease = 0;
     let status = if version < 1 {
         nt_status::NtStatus::NOT_SUPPORTED.raw()
     } else if size < BUS_INTERFACE_STANDARD_X64_SIZE {
@@ -236,6 +263,7 @@ pub(super) unsafe fn try_query_interface(device: u64, irp: u64, next: u64, previ
     } else {
         let (status, lease, _) = callback(QUERY, device, irp,
             size as u64 | ((version as u64) << 16));
+        issued_lease = lease;
         if status == STATUS_SUCCESS && lease != 0 {
             core::ptr::write_bytes(interface as *mut u8, 0, BUS_INTERFACE_STANDARD_X64_SIZE as usize);
             write_unaligned(interface as *mut u16, BUS_INTERFACE_STANDARD_X64_SIZE);
@@ -250,6 +278,7 @@ pub(super) unsafe fn try_query_interface(device: u64, irp: u64, next: u64, previ
             STATUS_SUCCESS
         } else if status == STATUS_SUCCESS { STATUS_INVALID_DEVICE_REQUEST } else { status }
     };
+    trace_pci_query(status, issued_lease, size, version);
     Some(complete_query(device, irp, next, previous_location, status))
 }
 
@@ -330,7 +359,13 @@ pub(crate) fn service(
             }
             VALIDATE | READ_CONFIG | WRITE_CONFIG => {
                 let row = match current_row(ch, reply_cap, consumer, value1) {
-                    Ok(row) => row, Err(status) => return (status.raw(), 0, 0),
+                    Ok(row) => row, Err(status) => {
+                        if op == READ_CONFIG {
+                            trace_pci_read(0, 0, (value3 >> 16) as u16 as u32,
+                                (value3 >> 32) as u32, status.raw(), 0, 0);
+                        }
+                        return (status.raw(), 0, 0);
+                    },
                 };
                 if op == VALIDATE {
                     return (STATUS_SUCCESS, row.binding.pdo_object, row.bus_number as u64);
@@ -341,18 +376,34 @@ pub(crate) fn service(
                 if data_type != PCI_WHICHSPACE_CONFIG
                     && data_type != BUS_DATA_TYPE_PCI_CONFIGURATION
                 {
+                    if op == READ_CONFIG {
+                        trace_pci_read(row.bus_number, row.slot_number, offset, length,
+                            STATUS_INVALID_PARAMETER, 0, 0);
+                    }
                     return (STATUS_INVALID_PARAMETER, 0, 0);
                 }
                 let access = match nt_pnp::validate_pci_config_access(
                     row.bus_number, row.slot_number, offset, length,
                 ) { Ok(access) if access.length != 0 => access,
-                    _ => return (STATUS_INVALID_PARAMETER, 0, 0), };
+                    _ => {
+                        if op == READ_CONFIG {
+                            trace_pci_read(row.bus_number, row.slot_number, offset, length,
+                                STATUS_INVALID_PARAMETER, 0, 0);
+                        }
+                        return (STATUS_INVALID_PARAMETER, 0, 0);
+                    }, };
                 let exec_buffer = component_to_exec_va_for_instance(
                     instance_index, inst, value2, access.length as u64,
                 ).or_else(|| caller.runtime.and_then(|worker| hosted_worker_component_to_exec_va(
                     worker, value2, access.length as u64,
                 )));
-                let Some(exec_buffer) = exec_buffer else { return (STATUS_INVALID_PARAMETER, 0, 0); };
+                let Some(exec_buffer) = exec_buffer else {
+                    if op == READ_CONFIG {
+                        trace_pci_read(row.bus_number, row.slot_number, offset, length,
+                            STATUS_INVALID_PARAMETER, 0, 0);
+                    }
+                    return (STATUS_INVALID_PARAMETER, 0, 0);
+                };
                 let result = if op == READ_CONFIG {
                     crate::pnp::read_pci_config(access, core::slice::from_raw_parts_mut(
                         exec_buffer as *mut u8, access.length as usize,
@@ -363,8 +414,23 @@ pub(crate) fn service(
                     ))
                 };
                 match result {
-                    Ok(()) => (STATUS_SUCCESS, access.length as u64, 0),
-                    Err(status) => (status.raw(), 0, 0),
+                    Ok(()) => {
+                        if op == READ_CONFIG {
+                            let first = if access.length >= 4 {
+                                core::ptr::read_unaligned(exec_buffer as *const u32)
+                            } else { 0 };
+                            trace_pci_read(row.bus_number, row.slot_number, offset, length,
+                                STATUS_SUCCESS, access.length as u64, first);
+                        }
+                        (STATUS_SUCCESS, access.length as u64, 0)
+                    }
+                    Err(status) => {
+                        if op == READ_CONFIG {
+                            trace_pci_read(row.bus_number, row.slot_number, offset, length,
+                                status.raw(), 0, 0);
+                        }
+                        (status.raw(), 0, 0)
+                    }
                 }
             }
             _ => (STATUS_INVALID_PARAMETER, 0, 0),
