@@ -653,6 +653,87 @@ impl PendingSchedulerYield {
     }
 }
 
+enum SchedulerReceiveIteration {
+    Continue,
+    Stop,
+    Retained(PendingSchedulerYield),
+}
+
+/// Service one yielded scheduler checkpoint and continue only its receive half. The caller
+/// keeps driving renewed yields exactly as before; this boundary owns no retry policy.
+unsafe fn drive_scheduler_receive_once(
+    scope: &ComponentSchedulerScope,
+    entered: &mut EnteredPump,
+    mut timeline: Option<&mut scsi_srb_pump_owner::ScsiSrbPumpTimeline<'_, SCSI_SRB_PUMP_OWNER_SLOTS>>,
+    observed_owner: Option<&scsi_srb_pump_owner::ScsiSrbPumpOwnerClaim<'_, SCSI_SRB_PUMP_OWNER_SLOTS>>,
+) -> SchedulerReceiveIteration {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let (startup_ordinal, class_startup_ordinal) = entered.ordinals;
+    let channel = &mut entered.channel;
+    let result = &mut entered.result;
+    let step = &mut entered.step;
+    if !step.may_receive() {
+        if let Some(timeline) = timeline.as_mut() {
+            timeline.transition(scsi_srb_pump_owner::ScsiSrbPumpStage::SchedulerService,
+                crate::disk_census_ticks());
+        }
+        trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 2, Some(result));
+        trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 2, Some(result));
+        let serviced = scope.service_irq_yield(channel.shared_va);
+        if let (Some(owner), Ok(sample)) = (observed_owner, serviced.as_ref()) {
+            owner.record_scheduler_service(*sample);
+        }
+        *step = scheduler_yield_step(serviced);
+        if !step.may_receive() {
+            // The lane is held or was never serviced: receiving on it would block the root.
+            let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+            return SchedulerReceiveIteration::Retained(PendingSchedulerYield {
+                entered: EnteredPump {
+                    channel: *channel, route: entered.route, caller: entered.caller,
+                    parent: entered.parent.take(), result: *result, step: *step,
+                    resume: ReceiveResume::SchedulerService, ordinals: entered.ordinals,
+                },
+                dispatch,
+            });
+        }
+        trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 3, Some(result));
+        trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 3, Some(result));
+    }
+    *step = SchedulerYieldStep::Service;
+    if entered.route.is_some() {
+        let _ = handoff_exact_component_once(channel.tcb);
+    }
+    // The component has been entered. A lost Reply or receive continuation cannot be
+    // repaired here: stop pumping and keep the result uncertain, never completed.
+    if let Some(route) = entered.route {
+        let Ok(reply) = runtime::current_reply(route) else {
+            refusal::retain_uncertain(
+                refusal::Invariant::YieldedCanonicalReply, channel, result,
+                entered.parent.is_some());
+            return SchedulerReceiveIteration::Stop;
+        };
+        channel.reply_cap = reply;
+    }
+    if let Some(timeline) = timeline.as_mut() {
+        timeline.transition(scsi_srb_pump_owner::ScsiSrbPumpStage::ReceiveContinuation,
+            crate::disk_census_ticks());
+    }
+    *result = match crate::spawn_hosts::component_pump_continue_receive_after_scheduler_service(
+        channel, result)
+    {
+        Ok(continued) => continued,
+        Err(_) => {
+            refusal::retain_uncertain(
+                refusal::Invariant::YieldedReceiveContinuation, channel, result,
+                entered.parent.is_some());
+            return SchedulerReceiveIteration::Stop;
+        }
+    };
+    trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 4, Some(result));
+    trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 4, Some(result));
+    SchedulerReceiveIteration::Continue
+}
+
 unsafe fn drive_entered_pump(
     scope: &ComponentSchedulerScope,
     entered: EnteredPump,
@@ -660,70 +741,19 @@ unsafe fn drive_entered_pump(
     observed_owner: Option<&scsi_srb_pump_owner::ScsiSrbPumpOwnerClaim<'_, SCSI_SRB_PUMP_OWNER_SLOTS>>,
 ) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let mut entered = entered;
+    while entered.result.scheduler_yielded {
+        match drive_scheduler_receive_once(scope, &mut entered, timeline.as_mut(), observed_owner) {
+            SchedulerReceiveIteration::Continue => {}
+            SchedulerReceiveIteration::Stop => break,
+            SchedulerReceiveIteration::Retained(pending) =>
+                return HostedPumpRestore::SchedulerYieldRetained(pending),
+        }
+    }
     let EnteredPump { mut channel, route, caller, mut parent, mut result, mut step, resume: _, ordinals } =
         entered;
     let (startup_ordinal, class_startup_ordinal) = ordinals;
     let channel = &mut channel;
-    while result.scheduler_yielded {
-        if !step.may_receive() {
-            if let Some(timeline) = timeline.as_mut() {
-                timeline.transition(scsi_srb_pump_owner::ScsiSrbPumpStage::SchedulerService,
-                    crate::disk_census_ticks());
-            }
-            trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 2, Some(&result));
-            trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 2, Some(&result));
-            let serviced = scope.service_irq_yield(channel.shared_va);
-            if let (Some(owner), Ok(sample)) = (observed_owner, serviced.as_ref()) {
-                owner.record_scheduler_service(*sample);
-            }
-            step = scheduler_yield_step(serviced);
-            if !step.may_receive() {
-                // The lane is held or was never serviced: receiving on it would block the root.
-                let dispatch = route.and_then(|route| runtime::dispatch(route).ok());
-                return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
-                    entered: EnteredPump {
-                        channel: *channel, route, caller, parent, result, step,
-                        resume: ReceiveResume::SchedulerService, ordinals,
-                    },
-                    dispatch,
-                });
-            }
-            trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 3, Some(&result));
-            trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 3, Some(&result));
-        }
-        step = SchedulerYieldStep::Service;
-        if route.is_some() {
-            let _ = handoff_exact_component_once(channel.tcb);
-        }
-        // The component has been entered. A lost Reply or receive continuation cannot be
-        // repaired here: stop pumping and keep the result uncertain, never completed.
-        if let Some(route) = route {
-            let Ok(reply) = runtime::current_reply(route) else {
-                refusal::retain_uncertain(
-                    refusal::Invariant::YieldedCanonicalReply, channel, &mut result,
-                    parent.is_some());
-                break;
-            };
-            channel.reply_cap = reply;
-        }
-        if let Some(timeline) = timeline.as_mut() {
-            timeline.transition(scsi_srb_pump_owner::ScsiSrbPumpStage::ReceiveContinuation,
-                crate::disk_census_ticks());
-        }
-        result = match crate::spawn_hosts::component_pump_continue_receive_after_scheduler_service(
-            channel, &result)
-        {
-            Ok(continued) => continued,
-            Err(_) => {
-                refusal::retain_uncertain(
-                    refusal::Invariant::YieldedReceiveContinuation, channel, &mut result,
-                    parent.is_some());
-                break;
-            }
-        };
-        trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 4, Some(&result));
-        trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 4, Some(&result));
-    }
     // A semantic service can park the worker's exact Call before shared receive sees the wait.
     // The File owner already retains this invocation; attach the authenticated wait to its
     // receive-only continuation instead of treating the unfinished result as a fault wall.
