@@ -1,8 +1,8 @@
 //! Native passive executors for issue #382.
 //!
 //! The diagnostic worker is proof-only. The processor worker handles its typed private calls;
-//! the timer worker remains in private receive until timer routing is admitted. None borrows
-//! `LoopState`. The kernel's checked SC-unbind ACK proves readiness. Worker-specific caps and
+//! the timer worker validates private park/due requests but receives no live delay yet. None
+//! borrows `LoopState`. The kernel's checked SC-unbind ACK proves readiness. Worker-specific caps and
 //! mapped frames remain with this owner on failure or an uncertain effect. The root's paging
 //! cache and failed SC construction rows retain their own resources.
 
@@ -37,6 +37,9 @@ mod private_transport;
 #[cfg(feature = "executor-processor-number-route")]
 #[path = "native_processor_route.rs"]
 mod processor_route;
+#[cfg(feature = "executor-processor-number-route")]
+#[path = "native_timer_worker.rs"]
+mod timer_worker;
 #[cfg(feature = "executor-processor-number-route")]
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
@@ -87,6 +90,17 @@ struct WorkerEntryArgs {
     processor_nonce: core::sync::atomic::AtomicU64,
     #[cfg(feature = "executor-processor-number-route")]
     processor_trace_count: core::sync::atomic::AtomicU64,
+    // Root publishes the ticket words before the nonce with Release. The timer worker loads
+    // nonce with Acquire and never treats the copied words as authority without its private
+    // request. Root must retain the exact queue/job owner through both private Calls.
+    #[cfg(feature = "executor-processor-number-route")]
+    timer_queue_identity: core::sync::atomic::AtomicU64,
+    #[cfg(feature = "executor-processor-number-route")]
+    timer_queue_sequence: core::sync::atomic::AtomicU64,
+    #[cfg(feature = "executor-processor-number-route")]
+    timer_thread_generation: core::sync::atomic::AtomicU64,
+    #[cfg(feature = "executor-processor-number-route")]
+    timer_nonce: core::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -422,6 +436,14 @@ impl NativeWorkerProbe {
                 processor_nonce: core::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "executor-processor-number-route")]
                 processor_trace_count: core::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "executor-processor-number-route")]
+                timer_queue_identity: core::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "executor-processor-number-route")]
+                timer_queue_sequence: core::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "executor-processor-number-route")]
+                timer_thread_generation: core::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "executor-processor-number-route")]
+                timer_nonce: core::sync::atomic::AtomicU64::new(0),
             },
             b"entry-alloc",
         )?);
@@ -806,6 +828,10 @@ extern "C" fn worker_entry(args: *const WorkerEntryArgs) -> ! {
     #[cfg(feature = "executor-processor-number-route")]
     if args.role == NativeWorkerRole::Processor {
         processor_route::worker_loop(args)
+    }
+    #[cfg(feature = "executor-processor-number-route")]
+    if args.role == NativeWorkerRole::Timer {
+        timer_worker::worker_loop(args)
     }
     unsafe {
         core::arch::asm!(
