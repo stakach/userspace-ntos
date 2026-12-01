@@ -347,6 +347,8 @@ unsafe fn finish_capture(
     packet_lease: crate::win32k_subsystem::ProviderPoolPacketLease,
     packet: Vec<u8>,
     source: SourcePhysical,
+    output_target: Target,
+    iosb_target: Target,
 ) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
     if crate::win32k_glue::win32k_stack_alias_for_route(route, stack_pointer, 1).is_none() {
@@ -404,13 +406,6 @@ unsafe fn finish_capture(
         target.release(io_manager_mut()).expect("mismatched FSD source target");
         return Some(STATUS_INVALID_PARAMETER);
     }
-    let output_target = Target::capture(route, source.output_va, u64::from(source.output_capacity));
-    let iosb_target = Target::capture(route, source.iosb_va, 16);
-    let (Some(output_target), Some(iosb_target)) = (output_target, iosb_target) else {
-        if let Some(event) = event.take() { release_event(handler, event); }
-        target.release(io_manager_mut()).expect("unentered FSD source target");
-        return Some(STATUS_INVALID_PARAMETER);
-    };
     let mut output = Vec::new();
     let slot = (&*core::ptr::addr_of!(WORK)).iter().enumerate().find_map(|(index, row)| {
         (row.is_none() && !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)).then_some(index)
@@ -591,6 +586,20 @@ impl CaptureWork {
             }
             CapturePhase::Admit => {
                 if handler.is_null() { return CaptureStep::Wait; }
+                let request = wire::decode_request(&self.packet.as_ref()
+                    .expect("captured FSD request").1).expect("validated FSD request");
+                let auxiliary = self.auxiliary.expect("captured FSD IRP");
+                let output_target = match Target::try_capture(self.route, auxiliary.output_va,
+                    u64::from(request.output_capacity)) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return self.fail(STATUS_INVALID_PARAMETER),
+                    Err(error) => return self.capture_fault(error.into()),
+                };
+                let iosb_target = match Target::try_capture(self.route, auxiliary.iosb_va, 16) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return self.fail(STATUS_INVALID_PARAMETER),
+                    Err(error) => return self.capture_fault(error.into()),
+                };
                 let (packet_lease, packet) = self.packet.take().expect("captured FSD request");
                 let request = wire::decode_request(&packet).expect("validated FSD request");
                 let mut input = Vec::new();
@@ -601,7 +610,6 @@ impl CaptureWork {
                 }
                 input.extend_from_slice(request.input);
                 output_initial.extend_from_slice(request.output_initial);
-                let auxiliary = self.auxiliary.expect("captured FSD IRP");
                 let source = SourcePhysical {
                     lease: self.irp.expect("captured FSD IRP"),
                     system_lease: self.system_lease, mdl_lease: self.mdl_lease,
@@ -613,6 +621,7 @@ impl CaptureWork {
                 match finish_capture(
                     &self.channel, self.reply, self.route, self.dispatch, self.reply, self.token,
                     self.stack_pointer, handler, packet_lease, packet, source,
+                    output_target, iosb_target,
                 ) {
                     None => CaptureStep::Transferred,
                     Some(status) => self.fail(status),

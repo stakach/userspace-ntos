@@ -279,15 +279,31 @@ pub(super) enum Target {
 }
 
 impl Target {
+    /// Keep the existing synchronous contract for callers that have not yet moved their
+    /// retained packet into a one-attempt admission step.
     pub(super) unsafe fn capture(route: Route, va: u64, len: u64) -> Option<Self> {
+        loop {
+            match Self::try_capture(route, va, len) {
+                Ok(target) => return target,
+                Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => crate::yield_now(),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    pub(super) unsafe fn try_capture(
+        route: Route,
+        va: u64,
+        len: u64,
+    ) -> Result<Option<Self>, crate::win32k_subsystem::RootPoolError> {
         if len == 0 {
-            return Some(Self::None);
+            return Ok(Some(Self::None));
         }
         if let Some(alias) = crate::win32k_glue::win32k_stack_alias_for_route(route, va, len) {
-            return Some(Self::Stack { va, alias, len });
+            return Ok(Some(Self::Stack { va, alias, len }));
         }
-        crate::win32k_subsystem::file_ioctl_target::capture_root_output(va, len)
-            .map(Self::Stable)
+        crate::win32k_subsystem::file_ioctl_target::try_capture_root_output(va, len)
+            .map(|target| target.map(Self::Stable))
     }
 
     pub(super) unsafe fn address_if_live(&self, route: Route) -> Option<u64> {
@@ -577,6 +593,8 @@ unsafe fn finish_capture(
     packet_lease: crate::win32k_subsystem::ProviderPoolPacketLease,
     packet: Vec<u8>,
     source: RootSource,
+    output_target: Target,
+    iosb_target: Target,
 ) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
     if crate::win32k_glue::win32k_stack_alias_for_route(route, provider_stack_pointer, 1)
@@ -618,18 +636,6 @@ unsafe fn finish_capture(
             target.release(io_manager_mut()).expect("unentered source IOCTL target");
             return Some(status);
         }
-    };
-    let output_target = if nt_io_abi::ioctl::method(request.code)
-        == nt_io_abi::ioctl::METHOD_IN_DIRECT {
-        Some(Target::None)
-    } else {
-        Target::capture(route, request.output_va, u64::from(request.output_capacity))
-    };
-    let iosb_target = Target::capture(route, request.iosb_va, 16);
-    let (Some(output_target), Some(iosb_target)) = (output_target, iosb_target) else {
-        if let Some(event) = event.take() { release_event(handler, event); }
-        target.release(io_manager_mut()).expect("unentered source IOCTL target");
-        return Some(STATUS_INVALID_PARAMETER);
     };
     let mut input = Vec::new();
     let mut output = Vec::new();
@@ -822,6 +828,24 @@ impl CaptureWork {
             }
             CapturePhase::Admit => {
                 if handler.is_null() { return CaptureStep::Wait; }
+                let request = wire::decode_request(&self.packet.as_ref()
+                    .expect("captured IOCTL packet").1).expect("validated source IOCTL request");
+                let output_target = if nt_io_abi::ioctl::method(request.code)
+                    == nt_io_abi::ioctl::METHOD_IN_DIRECT {
+                    Target::None
+                } else {
+                    match Target::try_capture(self.route, request.output_va,
+                        u64::from(request.output_capacity)) {
+                        Ok(Some(target)) => target,
+                        Ok(None) => return self.fail(STATUS_INVALID_PARAMETER),
+                        Err(error) => return self.capture_fault(error.into()),
+                    }
+                };
+                let iosb_target = match Target::try_capture(self.route, request.iosb_va, 16) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return self.fail(STATUS_INVALID_PARAMETER),
+                    Err(error) => return self.capture_fault(error.into()),
+                };
                 let (packet_lease, packet) = self.packet.take().expect("captured IOCTL packet");
                 let source = RootSource {
                     internal: self.internal, irp: self.irp.expect("captured IOCTL IRP"),
@@ -830,6 +854,7 @@ impl CaptureWork {
                 match finish_capture(
                     &self.channel, self.reply, self.route, self.dispatch, self.reply, self.token,
                     self.provider_stack_pointer, handler, packet_lease, packet, source,
+                    output_target, iosb_target,
                 ) {
                     None => CaptureStep::Transferred,
                     Some(status) => self.fail(status),
