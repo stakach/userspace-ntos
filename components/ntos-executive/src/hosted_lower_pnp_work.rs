@@ -75,6 +75,43 @@ fn trace_owner(stage: &[u8], sample: u64, start_ticket: u64, start_irp: u64, slo
     print_str(b"\n");
 }
 
+/// Observe the exact parked lane without changing the retained Call or its Reply. An ACKed
+/// pending reply needs a held next Call before the saved receive can resume; the two absences
+/// have different causes and must not be collapsed into a generic START timeout.
+unsafe fn trace_wait_readiness(sample: u64, slot: usize, work: &Work) {
+    let admission = runtime::admission_readiness(work.route);
+    let wait_ready = runtime::service_wait_resume_ready_exact(
+        work.route, work.dispatch, work.reply, work.token,
+    );
+    let next = runtime::next_message(work.route);
+    let provider_irp = work.retained.as_ref().map(RetainedLowerPnpForward::provider_irp);
+    let provider_complete = provider_irp.is_some_and(|irp| {
+        io_manager_mut().completed_irp(irp).is_some()
+    });
+    print_str(b"[lower-pnp-wait-readiness] sample/slot/route/epoch/reply/token/admission/receive-busy/held-call/held-reply/lane-idle/receiver-current-reply/retained-reply-owner/wait-ready/next-call/provider-complete=");
+    for value in [
+        sample, slot as u64, work.route.badge(), work.dispatch.epoch(), work.reply, work.token,
+        u64::from(admission.is_ok()),
+        u64::from(admission.as_ref().is_ok_and(|state| state.receive_busy)),
+        u64::from(admission.as_ref().is_ok_and(|state| state.held_call)),
+        u64::from(admission.as_ref().is_ok_and(|state| state.held_call_reply)),
+        u64::from(admission.as_ref().is_ok_and(|state| state.lane_idle)),
+        u64::from(admission.as_ref().is_ok_and(|state| state.receiver_current_reply)),
+        u64::from(admission.as_ref().is_ok_and(|state| state.retained_reply_owner.is_some())),
+        match wait_ready { Ok(true) => 1, Ok(false) => 0, Err(_) => 2 },
+        match next { Ok(Some(_)) => 1, Ok(None) => 0, Err(_) => 2 },
+        u64::from(provider_complete),
+    ] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+    if sample == 1 || sample.is_power_of_two() {
+        crate::win32k_glue::trace_hosted_tcb_debug_state(
+            b"lower-pnp-wait", work.route.identity().executor, work.reply,
+        );
+    }
+}
+
 /// Called only by the bounded kept-START census. Inspect all live Work rows, since a nested PCI
 /// request has a different source domain from its E1000 parent. Executing rows lack a Work
 /// snapshot, so report their source identities separately rather than guessing a route or Reply.
@@ -92,6 +129,7 @@ pub(super) unsafe fn trace_lower_pnp_owners_for_start(
                 || work.terminal.is_some() || work.prepared.is_some();
             if entered != priority || captured == 16 { continue; }
             trace_owner(b"start-context", sample, start_ticket, start_irp, slot, work);
+            unsafe { trace_wait_readiness(sample, slot, work); }
             captured += 1;
         }
     }
