@@ -22,8 +22,8 @@ pub use add_device_selection::{
     AwaitingBusPdo,
 };
 pub use add_device_start_prerequisite::{
-    select_add_device_start_prerequisite, AddDeviceStartPrerequisite, RefusedFileChild,
-    RetainedStartPrerequisite, StartChildCandidate,
+    select_add_device_start_prerequisite, select_running_lane_start_parent,
+    AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
 };
 pub use add_device_turn_call::{add_device_turn_call, AddDeviceTurnCall};
 pub use nt_component_suspension::{

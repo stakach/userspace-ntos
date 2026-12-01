@@ -6,9 +6,84 @@ use nt_component_suspension::{
     LaneHandle,
 };
 use nt_driver_start::{
-    select_add_device_start_prerequisite, AddDeviceRootTurn, AddDeviceStartPrerequisite,
-    RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
+    select_add_device_start_prerequisite, select_running_lane_start_parent, AddDeviceRootTurn,
+    AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
 };
+
+#[test]
+fn running_lane_selects_only_its_retryable_start_while_add_device_is_parked() {
+    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let running = route(7);
+    let foreign = route(8);
+    let owned = StartChildCandidate {
+        ticket: 16,
+        route: running,
+        child_ready: false,
+        parent_retryable: true,
+        refused_at_epoch: None,
+    };
+    let waiting = StartChildCandidate {
+        parent_retryable: false,
+        ..owned
+    };
+    let ready_child = StartChildCandidate {
+        child_ready: true,
+        parent_retryable: false,
+        ..owned
+    };
+    let foreign_owner = StartChildCandidate {
+        route: foreign,
+        ..owned
+    };
+    let selected = AddDeviceStartPrerequisite::DriveExactStartParent {
+        ticket: 16,
+        route: running,
+    };
+    assert_eq!(
+        select_running_lane_start_parent(&turn, 42, true, running, &[foreign_owner, owned]),
+        selected
+    );
+    assert_eq!(
+        select_running_lane_start_parent(&turn, 42, false, running, &[owned]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select_running_lane_start_parent(&turn, 43, true, running, &[owned]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select_running_lane_start_parent(&turn, 42, true, running, &[foreign_owner]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select_running_lane_start_parent(&turn, 42, true, running, &[waiting]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select_running_lane_start_parent(&turn, 42, true, running, &[ready_child]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select_running_lane_start_parent(&turn, 42, true, running, &[owned, owned]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+    assert_eq!(
+        select_running_lane_start_parent(
+            &turn,
+            42,
+            true,
+            running,
+            &[
+                StartChildCandidate {
+                    ticket: 17,
+                    ..owned
+                },
+                owned
+            ]
+        ),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+}
 
 fn route(domain_generation: u64) -> PeerRoute {
     let mut peers = PeerRegistry::new(20, 1);

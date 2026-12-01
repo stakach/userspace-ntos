@@ -220,3 +220,33 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq, I>(
         }
     }
 }
+
+/// A running lane may be owned by a retained START even while an unrelated AddDevice
+/// turn is parked. Select only one parent that can continue its own already-entered
+/// receive. This does not create a no-entry child observation or grant Reply authority;
+/// the native adapter rechecks the current physical dispatch and kept ticket.
+pub fn select_running_lane_start_parent<O: Copy + Eq, I>(
+    turn: &RootChildTurn<O, I>,
+    observed_owner: O,
+    exact_parked: bool,
+    running_route: PeerRoute,
+    starts: &[StartChildCandidate],
+) -> AddDeviceStartPrerequisite {
+    use AddDeviceStartPrerequisite::*;
+    if !exact_parked || turn.owner() != observed_owner {
+        return AwaitLaneIdle;
+    }
+    let mut matches = starts
+        .iter()
+        .filter(|start| start.ticket != 0 && start.route == running_route);
+    let Some(start) = matches.next() else {
+        return AwaitLaneIdle;
+    };
+    if matches.next().is_some() || !start.parent_retryable || start.child_ready {
+        return AwaitLaneIdle;
+    }
+    DriveExactStartParent {
+        ticket: start.ticket,
+        route: running_route,
+    }
+}

@@ -14996,9 +14996,10 @@ unsafe fn prepare_parked_add_device_receive(
 /// ready outer receive boundary is itself that continuation and is driven by the receive.
 unsafe fn running_lane_gate(
     handler: &mut ExecNtHandler,
-    add_device: Option<RootAddDeviceOwner>,
+    add_device: Option<&RootAddDeviceTurn>,
 ) -> nt_user_host::component_pump::RunningLaneGate {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let add_device_owner = add_device.map(|turn| turn.owner());
     let mut passes = 0u64;
     let gate = nt_user_host::component_pump::drive_running_lane_before_idle_receive(
         || if runtime::outer_boundary_ready() { None } else { runtime::hold_snapshot().running },
@@ -15018,7 +15019,10 @@ unsafe fn running_lane_gate(
             if add_device.is_none() && crate::driver_launch::pending_start_parent_retryable() {
                 let _ = crate::driver_launch::drive_kept_pumps();
             }
-            if let Some(owner) = add_device {
+            if let Some(turn) = add_device {
+                let _ = drive_exact_running_start_parent(running, handler, turn);
+            }
+            if let Some(owner) = add_device_owner {
                 if root_add_device_retry_without_new_child(handler, owner) {
                     redrive_flat_root_add_device_selected(handler, owner);
                 }
@@ -15031,7 +15035,7 @@ unsafe fn running_lane_gate(
             if let Some(route) = running.route {
                 if crate::driver_launch::trace_kept_start_owners_for_running_route(route) {
                     print_str(b"[kept-start-add-device] owner=");
-                    if let Some(owner) = add_device {
+                    if let Some(owner) = add_device_owner {
                         print_root_add_device_owner(handler, owner);
                     } else {
                         print_str(b"none");
@@ -15049,6 +15053,29 @@ unsafe fn running_lane_gate(
         }
     }
     gate
+}
+
+/// The running lane may belong to an ordinary retained START even while a
+/// different AddDevice batch owns the root turn. The physical candidate probe
+/// selects one exact kept parent; the turn, reservation and physical owner are
+/// rechecked before its own receive. No AddDevice child observation is minted.
+unsafe fn drive_exact_running_start_parent(
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+    handler: &ExecNtHandler,
+    turn: &RootAddDeviceTurn,
+) -> bool {
+    let Some(route) = running.route else { return false; };
+    let owner = turn.owner();
+    let exact = || ParkedRootAddDevicePermit::retained(turn, handler).is_some();
+    let Some(candidates) = crate::driver_launch::running_start_parent_candidates(running)
+    else { return false; };
+    let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } =
+        nt_driver_start::select_running_lane_start_parent(
+            turn, owner, exact(), route, &candidates,
+        ) else { return false; };
+    crate::driver_launch::run_one_exact_running_start_parent_step(
+        ticket, route, running, exact,
+    ) != crate::driver_launch::ExactStartPrerequisiteProgress::Blocked
 }
 
 fn trace_running_lane_gate(

@@ -482,6 +482,74 @@ pub(super) fn exact_start_parent_retryable(
     ready
 }
 
+/// Read-only candidates for the *current* running dispatch. A kept ticket and
+/// matching badge alone are insufficient: the physical scheduler continuation
+/// must still hold this lane generation, dispatch, Reply, and executor source.
+pub(super) unsafe fn running_start_parent_candidates(
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+) -> Option<[nt_driver_start::StartChildCandidate; 2]> {
+    let route = running.route?;
+    let empty = nt_driver_start::StartChildCandidate {
+        ticket: 0, route, child_ready: false, parent_retryable: false,
+        refused_at_epoch: None,
+    };
+    let mut candidates = [empty; 2];
+    let Ok(reply) = crate::spawn_hosts::shared_ingress::owner::runtime::current_reply(route)
+    else { return None; };
+    let mut found = 0;
+    kept().inspect_kept(|id, row| {
+        if found == candidates.len() || !running_start_physical_matches(row, running, reply) {
+            return;
+        }
+        let Continuation::File(continuation) = &row.continuation else { return; };
+        candidates[found] = nt_driver_start::StartChildCandidate {
+            ticket: id, route, child_ready: continuation.child_work_ready(),
+            parent_retryable: continuation.retry_without_new_child(),
+            refused_at_epoch: row.refused_child_epoch,
+        };
+        found += 1;
+    });
+    Some(candidates)
+}
+
+fn running_start_physical_matches(
+    row: &KeptBackend,
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+    reply: u64,
+) -> bool {
+    let (Some(route), Some(dispatch), Some(source)) =
+        (running.route, running.dispatch, running.physical) else { return false; };
+    if running.quarantined != Some(false)
+        || running.lane != dispatch.lane()
+        || !start_same_physical_route(row, route)
+    { return false; }
+    let Continuation::File(continuation) = &row.continuation else { return false; };
+    continuation.pump.as_ref()
+        .and_then(component_scheduler::HostedPumpRestore::child_work_identity)
+        .is_some_and(|physical| physical.route == route
+            && physical.dispatch == dispatch
+            && physical.reply_cap == reply
+            && physical.tcb == source.tcb
+            && physical.pml4 == source.pml4)
+}
+
+/// Recheck all physical identities immediately before the exact kept-ticket
+/// claim. The claimed continuation and scheduler authenticate them again before
+/// their native receive; this function never redrives another START.
+pub(super) unsafe fn redrive_exact_running_start(
+    id: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+) -> bool {
+    if running.route != Some(route) { return false; }
+    let Some(candidates) = running_start_parent_candidates(running) else { return false; };
+    if candidates.iter().filter(|candidate| candidate.ticket != 0).count() != 1
+        || !candidates.iter().any(|candidate| candidate.ticket == id
+            && candidate.parent_retryable && !candidate.child_ready)
+    { return false; }
+    redrive_exact_start(id, route)
+}
+
 /// Remove only the chosen START. A reused ticket or changed physical route never
 /// consumes the owner's child observation.
 pub(super) fn claim_exact_start_child(

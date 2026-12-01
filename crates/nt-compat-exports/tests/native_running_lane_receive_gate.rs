@@ -83,3 +83,24 @@ fn running_lane_gate_drives_retained_start_parent_before_idle_receive() {
     assert!(gate.contains("RunningLaneGate::Undriven"),
         "a parent that cannot advance its physical receive must still be reported as undriven");
 }
+
+/// KVM 46697330017 had a parked Disk AddDevice turn and a different retained START
+/// ticket on the exact running lane. The ordinary kept-pump pass is fenced under
+/// AddDevice, so the gate needs an exact START owner pass before deciding to exit.
+#[test]
+fn parked_add_device_gate_drives_only_the_exact_running_start_owner() {
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
+        .split("\nfn trace_running_lane_gate(").next().unwrap();
+    let owner_pass = gate.split("|running| {").nth(1).unwrap()
+        .split("\n        },").next().unwrap();
+    assert!(owner_pass.contains("drive_exact_running_start_parent("),
+        "a parked AddDevice must not hide an exact retained START on the running lane");
+    assert!(owner_pass.contains("root_add_device_retry_without_new_child(handler, owner)"),
+        "the AddDevice turn must remain parked under its own owner");
+    assert!(service.contains("nt_driver_start::select_running_lane_start_parent("),
+        "the native adapter must select one exact route-matched START");
+    let backend = include_str!("../../../components/ntos-executive/src/hosted_backend_pumps.rs");
+    assert!(backend.contains("child_work_identity"),
+        "the selector must check the retained physical child-work dispatch and Reply");
+}

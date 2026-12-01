@@ -268,6 +268,34 @@ pub(crate) unsafe fn run_one_exact_start_prerequisite_parent_step(
     }
 }
 
+/// Continue only the retained START whose physical receive currently owns the
+/// running lane. A distinct parked AddDevice turn stays owned throughout. The
+/// caller selects the ticket with the exact turn; the backend rechecks route,
+/// dispatch and Reply before claiming the kept pump.
+pub(crate) unsafe fn run_one_exact_running_start_parent_step(
+    ticket: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+    mut add_device_exact: impl FnMut() -> bool,
+) -> ExactStartPrerequisiteProgress {
+    use ExactStartPrerequisiteProgress::*;
+    if !add_device_exact() || !hosted_backend_pumps::exact_start_resume_allowed()
+        || !hosted_backend_pumps::exact_start_parent_retryable(ticket, route)
+        || !add_device_exact()
+    { return Blocked; }
+    if hosted_backend_pumps::redrive_exact_running_start(ticket, route, running) {
+        Returned
+    } else {
+        Retained
+    }
+}
+
+pub(crate) unsafe fn running_start_parent_candidates(
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+) -> Option<[nt_driver_start::StartChildCandidate; 2]> {
+    hosted_backend_pumps::running_start_parent_candidates(running)
+}
+
 /// Run one newly yielded File child of the retained START prerequisite. The parked
 /// AddDevice permit and the START's physical route are checked at every selection;
 /// an ordinary START cannot take this exclusive root turn.

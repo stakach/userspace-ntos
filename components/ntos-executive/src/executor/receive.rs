@@ -43,8 +43,7 @@ pub(super) unsafe fn drive_running_lane(
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
 ) -> ControlFlow<Turn, ()> {
-    let add_device = ingress.root_add_device_turn.as_ref().map(|turn| turn.owner());
-    match running_lane_gate(nt_handler, add_device) {
+    match running_lane_gate(nt_handler, ingress.root_add_device_turn.as_ref()) {
         nt_user_host::component_pump::RunningLaneGate::Idle => ControlFlow::Continue(()),
         nt_user_host::component_pump::RunningLaneGate::Undriven => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
