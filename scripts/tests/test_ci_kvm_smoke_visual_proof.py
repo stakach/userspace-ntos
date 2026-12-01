@@ -431,6 +431,51 @@ class VisualProofTests(unittest.TestCase):
         self.assertTrue(contains_command_prompt_search_result(
             "2) Command Prompt\nUser\nShut down\n"))
 
+    def test_saved_start_menu_placeholder_survives_sparse_ocr_misread(self):
+        # KVM 46592699463: the original frame paints the Start search edit,
+        # but sparse full-frame OCR reads its caret and S as "Igearch".
+        fixtures = Path(__file__).parent / "fixtures"
+        sparse = (fixtures / "start_menu_46592699463.ocr.txt").read_text()
+        digest = "fd4de16526893688436a1bfb818d83fa04afca9a8924fcc1217898db4f8eb93c"
+        self.assertFalse(contains_start_menu_search_box(sparse))
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "start-menu.ppm"
+            image.write_bytes(gzip.decompress(
+                (fixtures / "start_menu_46592699463.ppm.gz").read_bytes()))
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.side_effect = (
+                    subprocess.CompletedProcess([], 0, sparse, ""),
+                    subprocess.CompletedProcess([], 0, "lsearch programs and files\n", ""),
+                )
+                proof = prove_start_menu_search_box(image)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.image_sha256, digest)
+            self.assertIn("Igearch programs and files", proof.ocr_text)
+            self.assertIn("search crop: lsearch programs and files", proof.ocr_text)
+            self.assertEqual(ocr.call_count, 2)
+
+    def test_start_menu_crop_cannot_replace_missing_menu_or_placeholder(self):
+        frame = b"P6\n1 1\n255\n\0\0\0"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "start-menu.ppm"
+            image.write_bytes(frame)
+            with patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=frame), \
+                 patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.side_effect = (
+                    subprocess.CompletedProcess([], 0, "All Programs\nIgearch programs and files\n", ""),
+                    subprocess.CompletedProcess([], 0, "unrelated search result\n", ""),
+                )
+                rejected = prove_start_menu_search_box(image)
+                self.assertFalse(rejected.passed)
+                self.assertEqual(ocr.call_count, 2)
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.return_value = subprocess.CompletedProcess(
+                    [], 0, "Igearch programs and files\n", "")
+                rejected = prove_start_menu_search_box(image)
+                self.assertFalse(rejected.passed)
+                self.assertEqual(ocr.call_count, 1)
+
     def test_ppm_crop_preserves_exact_original_pixels_at_double_size(self):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / "frame.ppm"

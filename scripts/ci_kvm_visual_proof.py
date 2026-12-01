@@ -462,8 +462,30 @@ def prove_attrib_help_completion(image):
 
 def prove_start_menu_search_box(image):
     """Require the original frame to show the Start menu search control."""
-    return _prove_image(image, contains_start_menu_search_box,
-                        "Start menu search box not visible")
+    proof = _prove_image(image, contains_start_menu_search_box,
+                         "Start menu search box not visible")
+    if proof.passed or proof.fatal or START_PROGRAMS.search(proof.ocr_text) is None:
+        return proof
+    try:
+        frame = crop_ppm(image, *SEARCH_QUERY_CROP, scale=2)
+        ocr = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+            input=frame, capture_output=True, timeout=20, check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return VisualProof(False, proof.ocr_text, f"search crop OCR unavailable: {error}",
+                           proof.image_name, proof.image_sha256, fatal=True)
+    cropped = (ocr.stdout.decode("utf-8", errors="replace")
+               if isinstance(ocr.stdout, bytes) else ocr.stdout)
+    transcript = proof.ocr_text + "\nsearch crop: " + cropped
+    if ocr.returncode != 0:
+        detail = (ocr.stderr.decode("utf-8", errors="replace")
+                  if isinstance(ocr.stderr, bytes) else ocr.stderr)
+        return VisualProof(False, transcript, f"search crop OCR failed ({ocr.returncode}): {detail.strip()}",
+                           proof.image_name, proof.image_sha256, fatal=True)
+    passed = START_SEARCH_BOX.search(cropped) is not None
+    return VisualProof(passed, transcript, "" if passed else proof.error,
+                       proof.image_name, proof.image_sha256)
 
 
 def prove_search_focus(image):
