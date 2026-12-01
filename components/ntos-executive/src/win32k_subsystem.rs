@@ -2458,19 +2458,6 @@ pub(crate) unsafe fn publish_provider_pool_packet(
     true
 }
 
-pub(crate) unsafe fn provider_pool_packet_lease_live(lease: ProviderPoolPacketLease) -> bool {
-    if registered_provider_wait_domain() != Some(lease.provider) {
-        return false;
-    }
-    // Root can hold the provider's execution while it owns this physical lock.
-    // Busy means not revalidated now, not permission to retire or discard the lease.
-    let Some(_guard) = try_provider_pool_lock() else { return false };
-    let offset = lease.pointer - WIN32K_POOL_VADDR;
-    let memory = ProviderPoolMemory;
-    shared_pool::allocation_identity(&memory, offset) == Ok(lease.allocation)
-        && matches!(shared_pool::allocation_capacity(&memory, offset), Ok(capacity) if capacity >= lease.length as u64)
-}
-
 struct ProviderPoolRetirement {
     pointers: Vec<u64>,
     shared_identities: Vec<shared_pool::AllocationIdentity>,

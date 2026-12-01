@@ -126,14 +126,13 @@ struct RootSource {
 }
 
 impl RootSource {
-    unsafe fn live(&self) -> bool {
-        crate::win32k_subsystem::provider_pool_packet_lease_live(self.irp)
-            && self.system_buffer.is_none_or(|lease| {
-                crate::win32k_subsystem::provider_pool_packet_lease_live(lease)
-            })
-            && self.mdl.is_none_or(|lease| {
-                crate::win32k_subsystem::provider_pool_packet_lease_live(lease)
-            })
+    unsafe fn live(&self) -> Result<bool, crate::win32k_subsystem::RootPoolError> {
+        for lease in [Some(self.irp), self.system_buffer, self.mdl].into_iter().flatten() {
+            if !crate::win32k_subsystem::try_provider_pool_packet_lease_live(lease)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1264,12 +1263,27 @@ impl Work {
         &self.output[..length]
     }
 
+    fn retain_source_liveness(
+        &mut self,
+        live: Result<bool, crate::win32k_subsystem::RootPoolError>,
+    ) -> bool {
+        match live {
+            Ok(true) => true,
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => false,
+            Ok(false) | Err(_) => {
+                self.indeterminate = true;
+                false
+            }
+        }
+    }
+
     unsafe fn deliver_terminal(&mut self) -> bool {
         if self.terminal_acknowledged { return true; }
         if self.indeterminate { return false; }
         let (status, information) = self.terminal.expect("source IOCTL terminal");
         if self.terminal_packet.is_none() {
-            if !self.source.live()
+            let source_live = self.source.live();
+            if !self.retain_source_liveness(source_live)
                 || (!self.discarding && (self.output_target.address_if_live(self.route).is_none()
                     || self.iosb_target.address_if_live(self.route).is_none()))
             { return false; }
@@ -1602,9 +1616,12 @@ impl Work {
         if runtime::retained_service_owner_stopped(self.route, self.dispatch, self.reply, self.token) {
             return self.finish_stopped(handler);
         }
+        if self.indeterminate { return false; }
         if !self.entered {
             if !target_dispatch_ready(self.target.device_id()) { return false; }
-            if !self.source.live() || self.target.validate(io_manager_mut()).is_err() {
+            let source_live = self.source.live();
+            if !self.retain_source_liveness(source_live)
+                || self.target.validate(io_manager_mut()).is_err() {
                 return false;
             }
             let aperture = if self.internal { Ok(()) } else {

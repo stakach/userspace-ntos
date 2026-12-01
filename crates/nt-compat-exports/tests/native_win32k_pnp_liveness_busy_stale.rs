@@ -39,15 +39,6 @@ fn fixture_source() -> String {
         "#[derive(Clone, Copy)]\npub(crate) struct ProviderPoolPacketLease",
         "pub(crate) unsafe fn pin_root_provider_pool_packet(",
     );
-    let old_liveness = if POOL.contains("pub(crate) unsafe fn provider_pool_packet_lease_live(") {
-        between(
-            POOL,
-            "pub(crate) unsafe fn provider_pool_packet_lease_live(",
-            "struct ProviderPoolRetirement {",
-        )
-    } else {
-        ""
-    };
     let root_types = between(
         ROOT,
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) enum RootPoolError",
@@ -77,8 +68,8 @@ fn fixture_source() -> String {
         "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n",
         shared_pool, hosted_lock
     );
-    for part in [MOCKS, memory, lock, lease, old_liveness, root_types, validation,
-        typed_liveness, "mod win32k_subsystem { pub(crate) use crate::{RootPoolError, provider_pool_packet_lease_live, try_provider_pool_packet_lease_live}; }\n",
+    for part in [MOCKS, memory, lock, lease, root_types, validation,
+        typed_liveness, "mod win32k_subsystem { pub(crate) use crate::{RootPoolError, try_provider_pool_packet_lease_live}; }\n",
         "mod pnp { use super::*; impl Work {\n", source_liveness, relation_prefix,
         "self.relation_claimed = true; true }\n}\npub(super) unsafe fn prepare_relation(work: &mut Work) -> bool { work.prepare_relation() }\n}\n", CASE] {
         source.push_str(part);
