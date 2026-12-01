@@ -183,12 +183,32 @@ jobs:
             /dll/win32/comctl32/amd64_microsoft.windows.common-controls_6595b64144ccf1df_5.82.2600.2982_none_deadbeef.manifest
             /dll/win32/comctl32/amd64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.2600.2982_none_deadbeef.manifest
             /win32ss/drivers/miniport/bochs/bochsmp.inf
+      - name: Resolve weekly APT archive cache key
+        id: apt-cache-week
+        run: printf 'week=%s\n' "$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore APT package archives
+        id: apt-deb-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ntos-apt-archives
+          key: native-kvm-apt-v1-ubuntu-24.04-amd64-${{ steps.apt-cache-week.outputs.week }}
+          restore-keys: |
+            native-kvm-apt-v1-ubuntu-24.04-amd64-
       - name: Install native build and QEMU tools
         timeout-minutes: 30
         run: |
+          archive_dir="${RUNNER_TEMP:?}/ntos-apt-archives"
+          sudo install -d -m 0755 -o _apt -g root "$archive_dir"
           sudo apt-get update
           # The headless QMP/PPM runner does not need QEMU's GUI and multimedia recommends.
-          sudo apt-get install -y --no-install-recommends build-essential clang curl libarchive-tools ovmf qemu-system-x86 7zip mtools dosfstools tesseract-ocr tesseract-ocr-eng
+          sudo apt-get -o Dir::Cache::archives="$archive_dir" -o APT::Keep-Downloaded-Packages=true install -y --no-install-recommends build-essential clang curl libarchive-tools ovmf qemu-system-x86 7zip mtools dosfstools tesseract-ocr tesseract-ocr-eng
+          # Only complete package archives belong in the cross-run cache.
+          sudo rm -rf -- "$archive_dir/partial"
+          sudo rm -f -- "$archive_dir/lock"
+          sudo chown -R "$(id -u):$(id -g)" "$archive_dir"
+          printf 'Cached APT archives: '
+          find "$archive_dir" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' | wc -l
           # Ubuntu's 7zip package exposes 7z; the project uses the equivalent 7zz CLI.
           if ! command -v 7zz >/dev/null && command -v 7z >/dev/null; then
             sudo ln -s "$(command -v 7z)" /usr/local/bin/7zz
@@ -196,6 +216,13 @@ jobs:
           for tool in bsdtar 7zz qemu-system-x86_64 clang cc python3 mcopy mdir mmd mkfs.fat tesseract; do
             command -v "$tool"
           done
+      - name: Save APT package archives
+        if: steps.apt-deb-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ntos-apt-archives
+          key: native-kvm-apt-v1-ubuntu-24.04-amd64-${{ steps.apt-cache-week.outputs.week }}
       - name: Install the current nightly for the native build
         run: |
           # The build scripts invoke +nightly and track the current nightly. The host
