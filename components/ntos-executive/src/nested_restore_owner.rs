@@ -316,6 +316,67 @@ pub(crate) unsafe fn next_retry() -> Option<NestedRestoreOwnerTicket> {
     })
 }
 
+/// Evidence at the idle-receive safety gate. Match the exact running lane and route; a
+/// numeric Reply alone cannot identify the owner after capability reuse.
+pub(crate) unsafe fn trace_running_lane_owner(
+    running: &runtime::RunningSnapshot,
+) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 { return; }
+    let mut matches = 0u64;
+    for (index, row) in (&*core::ptr::addr_of!(ROWS)).iter().enumerate() {
+        let Some(row) = row.as_ref() else { continue; };
+        let key = row.frame.key();
+        if running.route != Some(key.scope().route())
+            || key.scope().dispatch().lane() != running.lane
+        { continue; }
+        matches += 1;
+        let pending = row.frame.continuation_ref(key).ok().copied();
+        let pump = pending.map(|pending| pending.snapshot.pump);
+        let (result_kind, result_status) = match row.result {
+            None => (0, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::Restored(_)) => (1, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::NestedReparked(_)) => (2, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::ReceiveReparked(_)) => (3, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::ServiceReparked(_)) => (4, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::RetainedFailure(status)) =>
+                (5, status as u64),
+        };
+        print_str(b"[running-lane-nested-owner] sample/row/gen/phase/root-parked/result-entered/result-kind/result-status/parent-reply/root-reply/pump-reply/pump-status/completed/scheduler/receive/root-ingress/service-wait/maintenance/nested/child/quarantined/gui-copyout/callback-failure/terminal=");
+        for value in [sample, index as u64, row.generation, row.frame.phase() as u64,
+            u64::from(row.root_parked), u64::from(row.result_entered),
+            result_kind, result_status, key.parent_reply(), key.root_reply(),
+            pump.map_or(0, |pump| pump.reply_cap),
+            pump.map_or(0, |pump| pump.status as u32 as u64),
+            pump.map_or(0, |pump| u64::from(pump.completed)),
+            pump.map_or(0, |pump| u64::from(pump.scheduler_yielded)),
+            pump.map_or(0, |pump| u64::from(pump.receive_yield().is_some())),
+            pump.map_or(0, |pump| u64::from(pump.root_ingress_yield().is_some())),
+            pump.map_or(0, |pump| u64::from(pump.service_wait_yield.is_some())),
+            pump.map_or(0, |pump| u64::from(pump.maintenance_yield.is_some())),
+            pump.map_or(0, |pump| u64::from(pump.nested_restore_yield.is_some())),
+            pump.map_or(0, |pump| u64::from(pump.nested_child_work.is_some())),
+            pump.map_or(0, |pump| u64::from(pump.nested_restore_quarantined.is_some())),
+            pump.map_or(0, |pump| u64::from(pump.gui_copyout_reply.is_some()
+                || pump.gui_copyout_pending.is_some())),
+            row.callback_failure.unwrap_or(0) as u64, u64::from(row.terminal.is_some())] {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
+    }
+    if matches == 0 {
+        print_str(b"[running-lane-nested-owner] sample/no-matching-row/lane/gen/route=");
+        for value in [sample, running.lane.index as u64, running.lane.generation,
+            running.route.map_or(0, |route| route.badge())] {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
+    }
+}
+
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten()
         .filter(|row| row.root_parked && !row.gui_copyout_in_flight

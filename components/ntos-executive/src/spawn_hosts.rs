@@ -2223,7 +2223,7 @@ unsafe fn pump_reply_recv4(
     reply_r2: u64,
     reply_r3: u64,
 ) -> PumpMessage {
-    pump_reply_recv4_traced(ch, reply_cap, reply_msginfo, reply_r0, reply_r1, reply_r2, reply_r3, None, false, None)
+    pump_reply_recv4_traced(ch, reply_cap, reply_msginfo, reply_r0, reply_r1, reply_r2, reply_r3, None, false, None, None)
 }
 
 /// A reply owed to a lane whose parent restore was refused while its service ran (#333). The
@@ -2425,6 +2425,7 @@ unsafe fn pump_reply_recv4_traced(
     power_report_badge: Option<u64>,
     trace_system_thread_reply: bool,
     dpc_reply: Option<(u64, u64)>,
+    service_reply_sample: Option<u64>,
 ) -> PumpMessage {
     let deferred = &mut *core::ptr::addr_of_mut!(DEFERRED);
     if !deferred.is_empty() {
@@ -2434,6 +2435,7 @@ unsafe fn pump_reply_recv4_traced(
                 words: [reply_r0, reply_r1, reply_r2, reply_r3], dpc_reply,
             };
             if let Ok(ticket) = deferred.intercept(|ticket| ticket.identity().route() == route, reply) {
+                trace_nested_service_reply_path(service_reply_sample, b"deferred-intercept", reply_cap);
                 return shared_pump::nested_restore_refusal(Some(ticket));
             }
         }
@@ -2444,6 +2446,7 @@ unsafe fn pump_reply_recv4_traced(
         reply_cap, info: reply_msginfo, words: [reply_r0, reply_r1, reply_r2, reply_r3], dpc_reply,
     };
     if let Some(ticket) = crate::driver_launch::intercept_service_reply(ch, envelope) {
+        trace_nested_service_reply_path(service_reply_sample, b"service-intercept", reply_cap);
         return shared_pump::nested_restore_refusal(Some(ticket));
     }
     if let Some((dpc, generation)) = dpc_reply {
@@ -2467,6 +2470,8 @@ unsafe fn pump_reply_recv4_traced(
     let reply_started = file_pump_diagnostic::start(ch);
     crate::driver_launch::trace_port_connect_handoff_probe(30, ch, reply_cap);
     let sent = shared_pump::reply(ch, reply_cap, reply_msginfo, [reply_r0, reply_r1, reply_r2, reply_r3]);
+    trace_nested_service_reply_path(service_reply_sample,
+        if sent { &b"reply-accepted"[..] } else { &b"reply-refused"[..] }, reply_cap);
     crate::driver_launch::trace_port_connect_handoff_probe(31, ch, u64::from(sent));
     file_pump_diagnostic::record_reply(reply_started);
     if trace_system_thread_reply {
@@ -2490,6 +2495,7 @@ unsafe fn pump_reply_recv4_traced(
             ch.tcb, reply_cap);
     }
     if shared_pump::autonomous(ch) {
+        trace_nested_service_reply_path(service_reply_sample, b"autonomous", reply_cap);
         let route = shared_ingress::owner::runtime::channel_route(ch).ok().flatten()
             .expect("authenticated autonomous source");
         if shared_ingress::owner::runtime::finish_autonomous(route).is_err() { return PumpMessage::transport_wall(); }
@@ -2507,6 +2513,7 @@ unsafe fn pump_reply_recv4_traced(
             && crate::driver_launch::hosted_driver_dpc_activation_pending(),
     };
     if receive_demand.scheduler_yield() {
+        trace_nested_service_reply_path(service_reply_sample, b"scheduler-yield", reply_cap);
         if let Some((dpc, generation)) = dpc_reply {
             crate::driver_launch::hosted_dpc_transition_trace::record(
                 3, None, dpc, generation, 1, reply_r0 as u32 as i32,
@@ -2526,9 +2533,23 @@ unsafe fn pump_reply_recv4_traced(
             ch.tcb, reply_cap);
     }
     crate::driver_launch::trace_port_connect_handoff_probe(32, ch, reply_cap);
+    trace_nested_service_reply_path(service_reply_sample, b"receive-next", reply_cap);
     let received = pump_recv(ch, reply_cap);
     crate::driver_launch::trace_port_connect_handoff_probe(33, ch, reply_cap);
     received
+}
+
+/// Correlate one deferred service Reply with its physical send and receive branch. The
+/// sample is assigned at the nested owner, so other hot Reply paths do not exhaust this log.
+fn trace_nested_service_reply_path(sample: Option<u64>, stage: &[u8], reply: u64) {
+    let Some(sample) = sample else { return; };
+    crate::print_str(b"[nested-service-reply-path] sample/stage/reply=");
+    crate::print_u64(sample);
+    crate::print_str(b"/");
+    crate::print_str(stage);
+    crate::print_str(b"/");
+    crate::print_u64(reply);
+    crate::print_str(b"\n");
 }
 
 /// The outcome of one pump: `(status, completed)`. `completed=true` iff the server re-parked at its
@@ -3400,6 +3421,67 @@ unsafe fn component_pump_continue_receive_half(
     )
 }
 
+static NESTED_SERVICE_REPLY_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// Receipt only: the service row has been taken, but no physical Reply has been sent yet.
+/// Keep the sample paired with the actual send/receive branch and returned message.
+unsafe fn trace_nested_service_reply_before(
+    ch: &PumpChannel, previous: &PumpResult, reply: u64, service_tail: bool,
+) -> Option<u64> {
+    let sample = NESTED_SERVICE_REPLY_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 32 { return None; }
+    let runtime = shared_ingress::owner::runtime::hold_snapshot();
+    let route = shared_ingress::owner::runtime::channel_route(ch).ok().flatten();
+    let current = route.and_then(|route|
+        shared_ingress::owner::runtime::current_reply(route).ok()).unwrap_or(0);
+    let ticket = previous.nested_restore_yield;
+    crate::print_str(b"[nested-service-reply] before sample/service-tail/route/ticket-route/ticket-epoch/ch-tcb/ch-reply/previous-reply/service-reply/current-reply/running-lane/running-gen/lane-receives=");
+    for value in [sample, u64::from(service_tail), route.map_or(0, |route| route.badge()),
+        ticket.map_or(0, |ticket| ticket.identity().route().badge()),
+        ticket.map_or(0, |ticket| ticket.identity().dispatch().epoch()),
+        ch.tcb, ch.reply_cap, previous.reply_cap, reply, current,
+        runtime.running.map_or(0, |running| running.lane.index as u64),
+        runtime.running.map_or(0, |running| running.lane.generation),
+        shared_ingress::owner::runtime::lane_receives()] {
+        crate::print_u64(value);
+        crate::print_str(b"/");
+    }
+    crate::print_str(b"\n");
+    Some(sample)
+}
+
+unsafe fn trace_nested_service_reply_after(
+    sample: Option<u64>, ch: &PumpChannel, first: &PumpMessage,
+) {
+    let Some(sample) = sample else { return; };
+    let runtime = shared_ingress::owner::runtime::hold_snapshot();
+    let current = shared_ingress::owner::runtime::channel_route(ch).ok().flatten()
+        .and_then(|route| shared_ingress::owner::runtime::current_reply(route).ok())
+        .unwrap_or(0);
+    let ingress = match first.ingress_yield {
+        None => 0,
+        Some(PumpIngressYield::Receive(_)) => 1,
+        Some(PumpIngressYield::RootIngress(_)) => 2,
+    };
+    crate::print_str(b"[nested-service-reply] after sample/label/badge/mi/m0/received/shared-reply/scheduler/ingress(1=receive,2=root)/service-wait/maintenance/nested/child/quarantined/finished/current-reply/running-lane/running-gen/lane-receives=");
+    for value in [sample, first.label(), first.badge, first.mi, first.m0,
+        u64::from(first.received.is_some()), first.shared_reply.unwrap_or(0),
+        u64::from(first.scheduler_yield), ingress,
+        u64::from(first.service_wait_yield.is_some()),
+        u64::from(first.maintenance_yield.is_some()),
+        u64::from(first.nested_restore_yield.is_some()),
+        u64::from(first.nested_child_work.is_some()),
+        u64::from(first.nested_restore_quarantined.is_some()),
+        u64::from(first.service_finished), current,
+        runtime.running.map_or(0, |running| running.lane.index as u64),
+        runtime.running.map_or(0, |running| running.lane.generation),
+        shared_ingress::owner::runtime::lane_receives()] {
+        crate::print_u64(value);
+        crate::print_str(b"/");
+    }
+    crate::print_str(b"\n");
+}
+
 unsafe fn component_pump_continue_receive_half_scoped(
     ch: &PumpChannel,
     previous: &PumpResult,
@@ -3435,20 +3517,28 @@ unsafe fn component_pump_continue_receive_half_scoped(
     // A reply deferred behind this restore is sent first; it is the receive's own request.
     use crate::driver_launch::ServiceDelivery;
     let deferred = previous.nested_restore_yield.and_then(|ticket|
-        (&mut *core::ptr::addr_of_mut!(DEFERRED)).release(ticket).map(ServiceDelivery::Reply)
-            .or_else(|| crate::driver_launch::take_service_reply(ticket)));
+        (&mut *core::ptr::addr_of_mut!(DEFERRED)).release(ticket)
+            .map(|reply| (ServiceDelivery::Reply(reply), false))
+            .or_else(|| crate::driver_launch::take_service_reply(ticket)
+                .map(|delivery| (delivery, true))));
     let first = if let Some(reply) = gui_reply {
         Some(pump_reply_recv(ch, reply.reply_cap, 1, reply.status as u32 as u64))
     } else { match deferred {
-        Some(ServiceDelivery::Reply(reply)) => Some(pump_reply_recv4_traced(
-            ch, reply.reply_cap, reply.info, reply.words[0], reply.words[1], reply.words[2],
-            reply.words[3], None, false, reply.dpc_reply)),
+        Some((ServiceDelivery::Reply(reply), service_tail)) => {
+            let sample = trace_nested_service_reply_before(
+                ch, previous, reply.reply_cap, service_tail);
+            let first = pump_reply_recv4_traced(
+                ch, reply.reply_cap, reply.info, reply.words[0], reply.words[1], reply.words[2],
+                reply.words[3], None, false, reply.dpc_reply, sample);
+            trace_nested_service_reply_after(sample, ch, &first);
+            Some(first)
+        },
         // A kept CONNECT submit whose stages all returned parks the lane's Call now that the
         // lane runs again, exactly as its service would have before replying (#420).
-        Some(ServiceDelivery::ParkConnect(envelope, parked)) => match parked.park() {
+        Some((ServiceDelivery::ParkConnect(envelope, parked), _)) => match parked.park() {
             Some((status, accepted)) => Some(pump_reply_recv4_traced(
                 ch, envelope.reply_cap, envelope.info, status as u32 as u64, u64::from(accepted),
-                0, 0, None, false, envelope.dpc_reply)),
+                0, 0, None, false, envelope.dpc_reply, None)),
             None if shared_pump::service_wait_yields(ch) => None,
             None => Some(pump_recv(ch, reply_cap)),
         },
@@ -4957,7 +5047,7 @@ unsafe fn component_pump_loop(
                     ch, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4, msg.badge, *reply_cap,
                 );
             msg = pump_reply_recv4_traced(
-                ch, *reply_cap, 2, status as u32 as u64, handle, 0, 0, None, true, None,
+                ch, *reply_cap, 2, status as u32 as u64, handle, 0, 0, None, true, None, None,
             );
             continue;
         } else if label == crate::driver_launch::FSD_SERVICE_PS_GET_CURRENT_THREAD_ID_LABEL
@@ -5665,7 +5755,7 @@ unsafe fn component_pump_loop(
                 );
             msg = pump_reply_recv4_traced(
                 ch, *reply_cap, 3, status as u32 as u64,
-                inserted, generation, 0, None, false, Some((msg.m0, generation)),
+                inserted, generation, 0, None, false, Some((msg.m0, generation)), None,
             );
             continue;
         } else if label == crate::driver_launch::FSD_SERVICE_REMOVE_DPC_LABEL
@@ -5871,7 +5961,7 @@ unsafe fn component_pump_loop(
                 );
                 msg = pump_reply_recv4_traced(
                     ch, *reply_cap, 4, status as u32 as u64,
-                    required_len, transfer_token, chunk_len, Some(msg.badge), false, None,
+                    required_len, transfer_token, chunk_len, Some(msg.badge), false, None, None,
                 );
             } else {
                 pump_reply_recv4_into!(

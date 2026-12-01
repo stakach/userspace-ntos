@@ -15027,6 +15027,7 @@ unsafe fn running_lane_gate(
     );
     if gate == nt_user_host::component_pump::RunningLaneGate::Undriven {
         if let Some(running) = runtime::hold_snapshot().running {
+            crate::nested_restore_owner::trace_running_lane_owner(&running);
             print_str(b"[running-lane-gate] undriven lane/gen/route=");
             print_u64(running.lane.index as u64);
             print_str(b"/");
