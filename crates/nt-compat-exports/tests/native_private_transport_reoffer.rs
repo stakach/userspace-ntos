@@ -30,14 +30,16 @@ fn reoffer_requires_exact_result_nonce_and_physical_reply() {
         r#"
         use std::sync::atomic::{AtomicBool, Ordering};
         static OFFERED: AtomicBool = AtomicBool::new(true);
+        static QUERY_ERROR: AtomicBool = AtomicBool::new(false);
         mod sel4_rt {
             pub mod reply_binding {
-                use super::super::{Ordering, OFFERED};
+                use super::super::{Ordering, OFFERED, QUERY_ERROR};
                 pub unsafe fn query_exact_offer(
                     tcb: u64, reply: u64, endpoint: u64,
                 ) -> Result<bool, ()> {
-                    assert_eq!((tcb, reply, endpoint), (11, 12, 13));
-                    Ok(OFFERED.load(Ordering::Relaxed))
+                    if QUERY_ERROR.load(Ordering::Relaxed) { return Err(()); }
+                    Ok(OFFERED.load(Ordering::Relaxed)
+                        && (tcb, reply, endpoint) == (11, 12, 13))
                 }
             }
         }
@@ -57,7 +59,12 @@ fn reoffer_requires_exact_result_nonce_and_physical_reply() {
             assert!(!check(3, 0, 41));
             assert!(!check(2, u32::MAX as u64 + 1, 41));
             assert!(!check(2, 0, 42));
+            assert!(!native_private_transport::checked_reoffer(2, 0, 41, 2, 41, 10, 12, 13));
+            assert!(!native_private_transport::checked_reoffer(2, 0, 41, 2, 41, 11, 12, 14));
             OFFERED.store(false, Ordering::Relaxed);
+            assert!(!check(2, 0, 41));
+            OFFERED.store(true, Ordering::Relaxed);
+            QUERY_ERROR.store(true, Ordering::Relaxed);
             assert!(!check(2, 0, 41));
         }
         "#,
