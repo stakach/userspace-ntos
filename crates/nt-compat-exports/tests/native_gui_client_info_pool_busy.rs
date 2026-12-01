@@ -148,7 +148,7 @@ fn gui_pool_busy_has_no_copyout_effect_and_entered_reply_is_reconciled() {
     assert!(COPYOUT.contains("RootPoolError::Indeterminate")
         && COPYOUT.contains("retained(spawn_hosts::GuiCopyoutCaptureState::Indeterminate)")
         && PUMP.contains("pending.capture_state != GuiCopyoutCaptureState::BusyNoEffect")
-        && NESTED.contains("copyout.capture_state == crate::spawn_hosts::GuiCopyoutCaptureState::Indeterminate"),
+        && NESTED.contains("copyout.capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect"),
         "uncertain pool capture must fence the original Reply, not send an invalid status or retry");
     assert!(PUMP.contains("pump.gui_copyout_pending = None")
         && PUMP.contains("pump.gui_copyout_reply = Some")

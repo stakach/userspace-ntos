@@ -8010,19 +8010,65 @@ pub(crate) unsafe fn service_win32k_file_query_delivered(
     mi: u64,
     packet: u64,
     handle: u64,
+    retained: Option<spawn_hosts::GuiCopyoutPending>,
     spare: [u64; 2],
-) -> i32 {
+    effect_entered: &mut bool,
+) -> Result<i32, spawn_hosts::GuiCopyoutPending> {
+    let mut stale_or_initial_error = |status| {
+        if let Some(mut owner) = retained {
+            *effect_entered = true;
+            owner.capture_state = spawn_hosts::GuiCopyoutCaptureState::Stale;
+            Err(owner)
+        } else {
+            Ok(status)
+        }
+    };
     if spare != [0; 2] {
-        return nt_process::STATUS_INVALID_PARAMETER as i32;
+        return stale_or_initial_error(nt_process::STATUS_INVALID_PARAMETER as i32);
     }
-    if let Err(status) = authenticate_win32k_service_request(
+    let (route, dispatch, _) = match authenticate_win32k_service_request(
         channel, reply_cap, badge, mi,
         (crate::win32k_subsystem::W32_FILE_QUERY_DELIVERED_LABEL << 12) | 4,
     ) {
-        return status as i32;
+        Ok(owner) => owner,
+        Err(status) => return stale_or_initial_error(status as i32),
+    };
+    let physical_source = match crate::provider_service_ingress::physical_win32k_provider(
+        channel, route, dispatch,
+    ) {
+        Ok(source) => source,
+        Err(status) => return stale_or_initial_error(status as i32),
+    };
+    if retained.is_some_and(|owner| {
+        owner.route != route || owner.dispatch != dispatch
+            || owner.physical_source != physical_source
+            || owner.reply_cap != reply_cap || owner.badge != badge
+            || owner.mi != mi || owner.packet != packet || owner.bytes != 0
+            || !owner.matches_channel(channel)
+            || !matches!(owner.kind,
+                spawn_hosts::GuiCopyoutPendingKind::FileDeliveryAck { handle: saved }
+                    if saved == handle)
+    }) {
+        return stale_or_initial_error(nt_process::STATUS_INVALID_PARAMETER as i32);
     }
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
-    crate::driver_launch::service_win32k_file_query_delivered(channel, packet, handle, handler)
+    let pending = |capture_state, generation| spawn_hosts::GuiCopyoutPending {
+        route, dispatch, reply_cap, tcb: channel.tcb,
+        client_pi: channel.client_pi, client_generation: channel.client_generation,
+        badge, mi, packet, bytes: 0, generation, physical_source, capture_state,
+        kind: spawn_hosts::GuiCopyoutPendingKind::FileDeliveryAck { handle },
+    };
+    match crate::driver_launch::service_win32k_file_query_delivered(
+        channel, packet, handle, retained.map(|owner| owner.generation), handler, effect_entered,
+    ) {
+        crate::driver_launch::FileDeliveryAck::Ready(status) => Ok(status),
+        crate::driver_launch::FileDeliveryAck::BusyNoEffect { generation } =>
+            Err(pending(spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect, generation)),
+        crate::driver_launch::FileDeliveryAck::Stale { generation } =>
+            Err(pending(spawn_hosts::GuiCopyoutCaptureState::Stale, generation)),
+        crate::driver_launch::FileDeliveryAck::Indeterminate { generation } =>
+            Err(pending(spawn_hosts::GuiCopyoutCaptureState::Indeterminate, generation)),
+    }
 }
 
 pub(crate) unsafe fn service_win32k_file_cancel_request(

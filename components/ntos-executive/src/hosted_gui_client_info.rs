@@ -142,6 +142,7 @@ pub(super) unsafe fn service(
         client_pi: channel.client_pi, client_generation: channel.client_generation,
         badge, mi, packet: packet_address, bytes: packet_bytes, generation,
         physical_source, capture_state,
+        kind: spawn_hosts::GuiCopyoutPendingKind::GuiClientInfo,
     };
     let (_, bytes) = match win32k_subsystem::try_capture_root_provider_pool_packet_by_generation(
         packet_address, packet_bytes as usize, generation,

@@ -2238,7 +2238,7 @@ pub(crate) struct DeferredReply {
     dpc_reply: Option<(u64, u64)>,
 }
 
-/// A GUI copyout service has finished, but its physical Call is still bound to this Reply.
+/// A provider service has finished, but its physical Call is still bound to this Reply.
 /// This value crosses the isolated pump boundary without consulting root-owned rows or locks.
 #[derive(Clone, Copy)]
 pub(crate) struct GuiCopyoutReply {
@@ -2250,12 +2250,19 @@ pub(crate) struct GuiCopyoutReply {
     status: i32,
 }
 
-/// Pool capture retained the physical Call and Reply. Only BusyNoEffect permits retry of the
-/// same pinned allocation generation; Indeterminate fences the original owner in place.
+/// A provider service retained its physical Call and Reply. Only BusyNoEffect permits retry
+/// of the same allocation generation; Indeterminate fences the original owner in place.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum GuiCopyoutCaptureState {
     BusyNoEffect,
+    Stale,
     Indeterminate,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum GuiCopyoutPendingKind {
+    GuiClientInfo,
+    FileDeliveryAck { handle: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -2273,6 +2280,7 @@ pub(crate) struct GuiCopyoutPending {
     pub generation: u64,
     pub physical_source: shared_ingress::owner::runtime::PhysicalSource,
     pub capture_state: GuiCopyoutCaptureState,
+    pub kind: GuiCopyoutPendingKind,
 }
 
 impl GuiCopyoutPending {
@@ -2287,8 +2295,8 @@ impl GuiCopyoutPending {
     }
 }
 
-/// Retry only the first, certified no-effect packet capture. A ready status is stored on the
-/// same PumpResult; its owner must restore and validate the physical GUI page before Reply.
+/// Retry only a certified no-effect provider service. A ready status is stored on the same
+/// PumpResult; its owner must restore and validate the physical GUI page before Reply.
 pub(crate) unsafe fn resume_gui_copyout_capture(
     channel: &PumpChannel,
     pump: &mut PumpResult,
@@ -2309,10 +2317,19 @@ pub(crate) unsafe fn resume_gui_copyout_capture(
     {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
-    match crate::service_sec_image::service_win32k_gui_client_info(
-        channel, pending.reply_cap, pending.badge, pending.mi,
-        pending.packet, pending.bytes, pending.generation, 0, effect_entered,
-    ) {
+    let result = match pending.kind {
+        GuiCopyoutPendingKind::GuiClientInfo =>
+            crate::service_sec_image::service_win32k_gui_client_info(
+                channel, pending.reply_cap, pending.badge, pending.mi,
+                pending.packet, pending.bytes, pending.generation, 0, effect_entered,
+            ),
+        GuiCopyoutPendingKind::FileDeliveryAck { handle } =>
+            crate::service_sec_image::service_win32k_file_query_delivered(
+                channel, pending.reply_cap, pending.badge, pending.mi,
+                pending.packet, handle, Some(pending), [0; 2], effect_entered,
+            ),
+    };
+    match result {
         Err(retry) => {
             if *effect_entered || retry.capture_state != GuiCopyoutCaptureState::BusyNoEffect
                 || retry.physical_source != pending.physical_source
@@ -2320,6 +2337,10 @@ pub(crate) unsafe fn resume_gui_copyout_capture(
                 || retry.dispatch != pending.dispatch || retry.reply_cap != pending.reply_cap
                 || retry.packet != pending.packet || retry.bytes != pending.bytes
                 || retry.generation != pending.generation
+                || retry.tcb != pending.tcb || retry.client_pi != pending.client_pi
+                || retry.client_generation != pending.client_generation
+                || retry.badge != pending.badge || retry.mi != pending.mi
+                || retry.kind != pending.kind
             {
                 return Err(nt_process::STATUS_INVALID_PARAMETER);
             }
@@ -2555,7 +2576,7 @@ pub(crate) struct PumpResult {
     /// The true service result and still-bound physical Reply. A nested parent owner decides
     /// whether its exact page is active before this Reply may be sent.
     pub gui_copyout_reply: Option<GuiCopyoutReply>,
-    /// Exact pinned packet and still-bound Reply after a no-effect pool lock refusal.
+    /// Exact provider request and still-bound Reply after a no-effect pool lock refusal.
     pub gui_copyout_pending: Option<GuiCopyoutPending>,
     /// The adapter refused this dispatch before the component was entered: no request was
     /// delivered, so the target keeps its retained Call and remains dispatchable.
@@ -3724,18 +3745,20 @@ fn trace_gui_copyout_reply_boundary(
 /// Complete an ordinary child GUI copyout on its own physical channel, or return a parent
 /// service's true result without sending. The isolated pump reads only its copied channel and
 /// message; the nested parent row checks physical page authority after this value reaches root.
-enum GuiCopyoutService {
+enum ProviderServiceReply {
     Replied(PumpMessage),
     Retained(GuiCopyoutReply),
 }
 
-unsafe fn reply_to_gui_copyout_service(
+unsafe fn reply_to_provider_service(
     channel: &PumpChannel, message: &PumpMessage, reply_cap: u64, status: i32,
-    retain_for_nested_parent: bool,
-) -> GuiCopyoutService {
-    trace_gui_copyout_reply_boundary(channel, message, reply_cap, status);
+    retain_for_nested_parent: bool, trace_gui_copyout: bool,
+) -> ProviderServiceReply {
+    if trace_gui_copyout {
+        trace_gui_copyout_reply_boundary(channel, message, reply_cap, status);
+    }
     if retain_for_nested_parent {
-        return GuiCopyoutService::Retained(GuiCopyoutReply {
+        return ProviderServiceReply::Retained(GuiCopyoutReply {
             route: channel.ingress_route,
             tcb: channel.tcb,
             client_pi: channel.client_pi,
@@ -3744,7 +3767,7 @@ unsafe fn reply_to_gui_copyout_service(
             status,
         });
     }
-    GuiCopyoutService::Replied(pump_reply_recv(channel, reply_cap, 1, status as u32 as u64))
+    ProviderServiceReply::Replied(pump_reply_recv(channel, reply_cap, 1, status as u32 as u64))
 }
 
 #[inline(never)]
@@ -4352,14 +4375,14 @@ unsafe fn component_pump_loop(
                     break;
                 }
             };
-            match reply_to_gui_copyout_service(
-                ch, &msg, *reply_cap, status, retain_gui_copyout_for_nested_parent,
+            match reply_to_provider_service(
+                ch, &msg, *reply_cap, status, retain_gui_copyout_for_nested_parent, true,
             ) {
-                GuiCopyoutService::Replied(received) => {
+                ProviderServiceReply::Replied(received) => {
                     msg = received;
                     continue;
                 }
-                GuiCopyoutService::Retained(reply) => {
+                ProviderServiceReply::Retained(reply) => {
                     outcome.gui_copyout_reply = Some(reply);
                     break;
                 }
@@ -4367,15 +4390,36 @@ unsafe fn component_pump_loop(
         } else if label == crate::win32k_subsystem::W32_FILE_QUERY_DELIVERED_LABEL
             && ch.caps.kind == ReqKind::Syscall
         {
-            let status = if shared_pump::authenticated_badge(ch, msg.badge) {
+            let mut effect_entered = false;
+            let result = if shared_pump::authenticated_badge(ch, msg.badge) {
                 crate::service_sec_image::service_win32k_file_query_delivered(
-                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, [msg.m2, msg.m3],
+                    ch, *reply_cap, msg.badge, msg.mi, msg.m0, msg.m1, None, [msg.m2, msg.m3],
+                    &mut effect_entered,
                 )
             } else {
-                nt_process::STATUS_INVALID_PARAMETER as i32
+                Ok(nt_process::STATUS_INVALID_PARAMETER as i32)
             };
-            pump_reply_recv_into!(ch, *reply_cap, msg, 1, status as u32 as u64);
-            continue;
+            let status = match result {
+                Ok(status) => status,
+                Err(pending) => {
+                    assert!(pending.capture_state != GuiCopyoutCaptureState::BusyNoEffect
+                        || !effect_entered, "File ACK pool Busy followed a signal effect");
+                    outcome.gui_copyout_pending = Some(pending);
+                    break;
+                }
+            };
+            match reply_to_provider_service(
+                ch, &msg, *reply_cap, status, retain_gui_copyout_for_nested_parent, false,
+            ) {
+                ProviderServiceReply::Replied(received) => {
+                    msg = received;
+                    continue;
+                }
+                ProviderServiceReply::Retained(reply) => {
+                    outcome.gui_copyout_reply = Some(reply);
+                    break;
+                }
+            }
         } else if label == crate::win32k_subsystem::W32_FILE_CANCEL_LABEL
             && ch.caps.kind == ReqKind::Syscall
         {

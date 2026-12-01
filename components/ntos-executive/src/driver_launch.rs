@@ -809,6 +809,7 @@ mod hosted_kernel_file_control;
 mod hosted_kernel_file_transport;
 #[path = "hosted_kernel_file_read_query.rs"]
 mod hosted_kernel_file_read_query;
+pub(crate) use hosted_kernel_file_read_query::FileDeliveryAck;
 #[path = "hosted_kernel_win32k_async_read.rs"]
 mod hosted_kernel_win32k_async_read;
 #[path = "hosted_power_broker.rs"]
@@ -72143,12 +72144,20 @@ pub(crate) unsafe fn service_win32k_file_query_delivered(
     ch: &crate::spawn_hosts::PumpChannel,
     packet: u64,
     handle: u64,
+    expected_generation: Option<u64>,
     handler: *mut ExecNtHandler,
-) -> i32 {
+    effect_entered: &mut bool,
+) -> hosted_kernel_file_read_query::FileDeliveryAck {
     if handler.is_null() {
-        return STATUS_DEVICE_NOT_READY;
+        if let Some(generation) = expected_generation {
+            *effect_entered = true;
+            return hosted_kernel_file_read_query::FileDeliveryAck::Indeterminate { generation };
+        }
+        return hosted_kernel_file_read_query::FileDeliveryAck::Ready(STATUS_DEVICE_NOT_READY);
     }
-    hosted_kernel_file_read_query::acknowledge_win32k_delivery(ch, packet, handle, handler)
+    hosted_kernel_file_read_query::acknowledge_win32k_delivery(
+        ch, packet, handle, expected_generation, handler, effect_entered,
+    )
 }
 
 pub(crate) unsafe fn service_win32k_file_cancel(

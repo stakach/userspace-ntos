@@ -74,6 +74,7 @@ struct Work {
     cancel_requested: bool,
     reply_entered: bool,
     delivery_required: bool,
+    delivery_effect_entered: bool,
     delivery_acked: bool,
 }
 
@@ -420,6 +421,7 @@ unsafe fn submit_captured(
         cancel_requested: false,
         reply_entered: false,
         delivery_required: false,
+        delivery_effect_entered: false,
         delivery_acked: false,
     };
     let index = if let Some(index) = slot {
@@ -1063,54 +1065,119 @@ pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
     redrive_one(handler, true)
 }
 
+/// The File packet is unpinned between the first service Reply and this second physical ACK.
+/// A held pool gate is a known no-effect refusal; it cannot be reported to win32k as a stale
+/// packet. An unreadable identity or entered File signal fences this ACK against replay.
+pub(crate) enum FileDeliveryAck {
+    Ready(i32),
+    BusyNoEffect { generation: u64 },
+    Stale { generation: u64 },
+    Indeterminate { generation: u64 },
+}
+
+impl FileDeliveryAck {
+    fn stale_or_initial_error(
+        expected_generation: Option<u64>, effect_entered: &mut bool, status: i32,
+    ) -> Self {
+        if let Some(generation) = expected_generation {
+            *effect_entered = true;
+            Self::Stale { generation }
+        } else {
+            Self::Ready(status)
+        }
+    }
+}
+
 /// Win32k calls this only after copying the completed packet into the caller's buffer and IOSB.
 /// The File event must not become ready while those writes are still outstanding.
 pub(crate) unsafe fn acknowledge_win32k_delivery(
     channel: &crate::spawn_hosts::PumpChannel,
     packet: u64,
     handle: u64,
+    expected_generation: Option<u64>,
     handler: *mut ExecNtHandler,
-) -> i32 {
+    effect_entered: &mut bool,
+) -> FileDeliveryAck {
     let _durable = crate::allocator::enter_durable();
     let route = match runtime::channel_route(channel) {
         Ok(Some(route)) => route,
-        _ => return STATUS_INVALID_HANDLE,
+        _ => return FileDeliveryAck::stale_or_initial_error(
+            expected_generation, effect_entered, STATUS_INVALID_HANDLE),
+    };
+    let dispatch = match runtime::dispatch(route) {
+        Ok(dispatch) => dispatch,
+        _ => return FileDeliveryAck::stale_or_initial_error(
+            expected_generation, effect_entered, STATUS_INVALID_HANDLE),
+    };
+    let source = match runtime::physical_source(route) {
+        Ok(source) => source,
+        _ => return FileDeliveryAck::stale_or_initial_error(
+            expected_generation, effect_entered, STATUS_INVALID_HANDLE),
     };
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
     let Some((index, work)) = rows.iter_mut().enumerate().find_map(|(index, row)| {
         row.as_mut()
             .filter(|work| {
                 work.route == route
+                    && work.dispatch == dispatch
+                    && work.physical_source == Some(source)
                     && work.handle == handle
                     && work.packet == packet
+                    && expected_generation.is_none_or(|generation| work.generation == generation)
                     && matches!(work.source, PacketSource::Win32k { .. })
             })
             .map(|work| (index, work))
     }) else {
-        return STATUS_INVALID_PARAMETER;
+        return FileDeliveryAck::stale_or_initial_error(
+            expected_generation, effect_entered, STATUS_INVALID_PARAMETER);
     };
+    let generation = work.generation;
+    if work.uncertain || (work.delivery_effect_entered && !work.delivery_acked) {
+        work.uncertain = true;
+        *effect_entered = true;
+        return FileDeliveryAck::Indeterminate { generation };
+    }
     if (&*core::ptr::addr_of!(EXECUTING)).contains(&index)
         || !work.reply_entered
         || !work.delivery_required
         || work.delivery_acked
         || work.cancelled()
     {
-        return STATUS_INVALID_PARAMETER;
+        return FileDeliveryAck::stale_or_initial_error(
+            expected_generation, effect_entered, STATUS_INVALID_PARAMETER);
     }
     let PacketSource::Win32k { lease, .. } = &work.source else {
         unreachable!()
     };
-    if !crate::win32k_subsystem::provider_pool_packet_lease_live(*lease) {
-        return STATUS_INVALID_PARAMETER;
+    match crate::win32k_subsystem::try_provider_pool_packet_lease_live(*lease) {
+        Ok(true) => {}
+        Ok(false) | Err(crate::win32k_subsystem::RootPoolError::InvalidIdentity) =>
+            return FileDeliveryAck::stale_or_initial_error(
+                expected_generation, effect_entered, STATUS_INVALID_PARAMETER),
+        Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) =>
+            return FileDeliveryAck::BusyNoEffect { generation },
+        Err(_) => {
+            work.uncertain = true;
+            *effect_entered = true;
+            return FileDeliveryAck::Indeterminate { generation };
+        }
     }
-    (*handler)
+    // Record the effect boundary before changing the File event. An uncertain Set cannot
+    // cause a second signal or another ACK Reply on a later root turn.
+    work.delivery_effect_entered = true;
+    *effect_entered = true;
+    if (*handler)
         .file_completion
         .set_signaled(work.file.file_id(), true)
-        .expect("delivered win32k File query signal");
+        .is_err()
+    {
+        work.uncertain = true;
+        return FileDeliveryAck::Indeterminate { generation };
+    }
+    work.delivery_acked = true;
     let mut objects = (*handler).dispatcher_objects(None);
     crate::service_sec_image::provider_wait_select_ready(&mut objects);
-    work.delivery_acked = true;
-    STATUS_SUCCESS
+    FileDeliveryAck::Ready(STATUS_SUCCESS)
 }
 
 fn invoke(handle: u64, iosb: u64, output: u64, length: u32, operation: Operation) -> i32 {

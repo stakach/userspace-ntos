@@ -785,7 +785,7 @@ pub(crate) unsafe fn run_one(
             .get_mut(ticket.index).and_then(Option::as_mut);
         let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
         if pump.gui_copyout_pending.is_some_and(|copyout|
-            copyout.capture_state == crate::spawn_hosts::GuiCopyoutCaptureState::Indeterminate)
+            copyout.capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect)
         {
             row.quarantined_parent_pump = Some(pump);
             let _ = row.frame.quarantine_receive(ticket.key);

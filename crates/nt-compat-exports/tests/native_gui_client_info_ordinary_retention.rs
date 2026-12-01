@@ -28,7 +28,7 @@ fn ordinary_gui_reply_waits_for_exact_page_and_never_recopies_after_entry() {
     assert!(source.contains("effect_entered") && source.contains("gui_copyout_pending")
         && source.contains("resume_gui_copyout_capture"),
         "the original packet and Reply must survive Busy, while entered mapping cannot be retried");
-    assert!(source.contains("GuiCopyoutCaptureState::Indeterminate")
+    assert!(source.contains("capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect")
         && source.contains("quarantine"),
         "an uncertain capture must retain and fence the original owner");
     let page = source.find("admit_exact_reply")

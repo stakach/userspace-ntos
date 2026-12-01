@@ -96,7 +96,7 @@ pub(crate) unsafe fn retain_ordinary_gui_copyout(
         return false;
     };
     let quarantined = pump.gui_copyout_pending.is_some_and(|pending|
-        pending.capture_state == crate::spawn_hosts::GuiCopyoutCaptureState::Indeterminate
+        pending.capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect
             || !pending.matches_channel(&channel)
             || pending.reply_cap != pump.reply_cap
             || pending.dispatch.lane() != dispatch.lane)
