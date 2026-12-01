@@ -1387,7 +1387,8 @@ unsafe fn trace_interim_adoption_refusal(
     if sample > 16 && !sample.is_power_of_two() { return; }
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let current = current_reply(route).ok();
-    let dispatch_epoch = dispatch(route).ok().map_or(0, |dispatch| dispatch.epoch());
+    let dispatch_identity = dispatch(route).ok();
+    let dispatch_epoch = dispatch_identity.map_or(0, |dispatch| dispatch.epoch());
     let binding_code = |reply: u64| match crate::spawn_hosts::query_component_reply_binding(
         route.identity().executor, reply,
     ) {
@@ -1407,17 +1408,33 @@ unsafe fn trace_interim_adoption_refusal(
         Some(nt_component_suspension::ReservedReceivePhase::Held) => 3,
         Some(nt_component_suspension::ReservedReceivePhase::Finished) => 4,
     };
+    let lane_phase = match lanes().phase(route.identity().lane) {
+        Ok(nt_component_suspension::LanePhase::Running) => 1,
+        Ok(nt_component_suspension::LanePhase::Suspended) => 2,
+        Ok(nt_component_suspension::LanePhase::NestedExecution(_)) => 3,
+        Ok(_) => 4,
+        Err(_) => 0,
+    };
+    let wait = service_wait_census(route, dispatch_identity, old_reply);
+    let old_acknowledged = match (dispatch_identity, old_reply, owner().receiver.as_ref()) {
+        (Some(dispatch), Some(reply), Some(receiver)) =>
+            receiver.stored_reply_acknowledged(route, dispatch, reply)
+                .map(u64::from).unwrap_or(2),
+        _ => 2,
+    };
     print_str(b"[interim-adoption-refused] sample/reason=");
     crate::print_u64(sample);
     print_str(b"/");
     print_str(refusal.label());
-    print_str(b" route/domain/gen/lane/lane-gen/tcb/epoch/old/incoming/current/old-binding/incoming-binding/receive-phase/pending-reply=");
+    print_str(b" route/domain/gen/lane/lane-gen/tcb/epoch/old/incoming/current/old-binding/incoming-binding/receive-phase/pending-reply/lane-phase/running-lane/old-ack/wait-rows/exact-waits/wait-phase/wait-token/external-top/can-resume=");
     for value in [
         route.badge(), route.identity().domain, route.identity().domain_generation,
         u64::from(route.identity().lane.index), route.identity().lane.generation,
         route.identity().executor, dispatch_epoch, old_reply.unwrap_or(0), incoming,
         current.unwrap_or(0), old_binding, incoming_binding, receive_phase_code,
-        u64::from(owner().pending_reply.is_some()),
+        u64::from(owner().pending_reply.is_some()), lane_phase, wait.running_lane,
+        old_acknowledged, wait.route_rows as u64, wait.exact_rows as u64,
+        wait.phase, wait.token, wait.external_top, wait.can_resume,
     ] {
         crate::print_u64(value);
         print_str(b"/");

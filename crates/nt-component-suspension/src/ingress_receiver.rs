@@ -133,7 +133,7 @@ pub use startup_ready::StartupReadyError;
 mod startup_fault;
 pub use startup_fault::StartupFaultError;
 mod interim_adoption;
-pub use interim_adoption::InterimAdoptionError;
+pub use interim_adoption::{InterimAdoptionError, InterimCallSelection};
 mod bootstrap_adoption;
 pub use bootstrap_adoption::BootstrapAdoptionError;
 mod nested_execution;

@@ -113,7 +113,7 @@ pub use root_reply_replacement::{
     RootReplyRetypeOutcome,
     RootReplySlotState, RootReplySlotTable,
 };
-pub use ingress_receiver::{BootstrapAdoptionError, CanonicalCompletionError, IngressReceiver, InterimAdoptionError, StartupFaultError, StartupReadyError, StoredCompletionError, StoredReplyError};
+pub use ingress_receiver::{BootstrapAdoptionError, CanonicalCompletionError, IngressReceiver, InterimAdoptionError, InterimCallSelection, StartupFaultError, StartupReadyError, StoredCompletionError, StoredReplyError};
 pub use reserved_receive::{ReservedIngressReceive, ReservedReceiveError, ReservedReceivePhase};
 mod startup;
 pub use startup::StartupError;

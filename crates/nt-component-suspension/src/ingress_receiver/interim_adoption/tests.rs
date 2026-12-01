@@ -343,6 +343,69 @@ fn wrong_epoch_foreign_registry_and_nonrunning_phase_refuse() {
 }
 
 #[test]
+fn acknowledged_parked_call_defers_held_next_call_until_exact_dispatch_resumes() {
+    let (mut lanes, mut peers, route, dispatch, mut receiver) = setup(false);
+    let lane = route.identity().lane;
+    let mut pending = None;
+    lanes.suspend_running(lane, 40, 77).unwrap();
+    assert_eq!(
+        receiver.reply_parked_stored(route, dispatch, 77, &lanes, &peers, bound, |reply| {
+            assert_eq!(reply, 40);
+            IngressReplyObservation::Acknowledged
+        }),
+        Ok(IngressReplyObservation::Acknowledged)
+    );
+
+    // A Free old Reply and Bound incoming Reply do not confer execution ownership while the
+    // exact lane is suspended. This is the #594 Connect wait/next-Call interleaving.
+    assert_eq!(
+        receiver.select_interim_call(route, dispatch, 41, &lanes, &peers),
+        Ok(InterimCallSelection::Defer)
+    );
+    assert!(pending.is_none());
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::Suspended));
+    assert_eq!(lanes.running(), None);
+    assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
+    assert_eq!(lanes.binding(lane).unwrap().reply_object, 40);
+    assert_eq!(lanes.external_top(lane), Ok(Some(77)));
+    assert_eq!(receiver.store.stored_reply(route, 40).unwrap().admitted, Some(dispatch));
+    assert_eq!(receiver.stored_reply_acknowledged(route, dispatch, 40), Ok(true));
+    assert!(receiver.store.stored_reply(route, 41).unwrap().is_held());
+    assert_eq!(*receiver.store.stored_reply(route, 41).unwrap().message(), 200);
+    assert_eq!(peers.state(route).unwrap().1, 2);
+
+    // A different epoch or registry cannot borrow the defer decision as adoption authority.
+    let stale = crate::LaneDispatchIdentity { lane, epoch: dispatch.epoch() + 1 };
+    assert_eq!(
+        receiver.select_interim_call(route, stale, 41, &lanes, &peers),
+        Err(InterimAdoptionError::WrongOwner)
+    );
+    let (_, foreign, _, _, _) = setup(true);
+    assert_eq!(
+        receiver.select_interim_call(route, dispatch, 41, &lanes, &foreign),
+        Err(InterimAdoptionError::WrongOwner)
+    );
+
+    lanes.resume_external(lane, 40, 77).unwrap();
+    lanes.retire_external_running(lane, 40, 77).unwrap();
+    assert_eq!(
+        receiver.select_interim_call(route, dispatch, 41, &lanes, &peers),
+        Ok(InterimCallSelection::Adopt)
+    );
+    assert_eq!(
+        receiver.adopt_interim_call(
+            route, dispatch, 41, &mut lanes, &mut peers, &mut pending, proof
+        ),
+        Ok(100)
+    );
+    assert_eq!(pending.as_ref().unwrap().reply(), 40);
+    assert_eq!(lanes.binding(lane).unwrap().reply_object, 41);
+    assert_eq!(lanes.external_top(lane), Ok(None));
+    assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
+    assert_eq!(peers.state(route).unwrap().1, 1);
+}
+
+#[test]
 fn resumed_external_callback_keeps_exact_token_through_handoff() {
     let (mut lanes, mut peers, route, dispatch, mut receiver) = setup(true);
     let lane = route.identity().lane;
