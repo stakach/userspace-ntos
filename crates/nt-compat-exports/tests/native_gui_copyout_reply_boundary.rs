@@ -15,15 +15,15 @@ fn production_boundary() -> String {
     let (branch, _) = branch
         .split_once("} else if label == crate::win32k_subsystem::W32_FILE_QUERY_DELIVERED_LABEL")
         .expect("next native service branch");
-    assert!(branch.contains("match reply_to_gui_copyout_service("));
+    assert!(branch.contains("match reply_to_provider_service("));
     assert!(branch.contains("outcome.gui_copyout_reply = Some(reply)"));
     let (_, tail) = SOURCE
-        .split_once("unsafe fn reply_to_gui_copyout_service(")
+        .split_once("unsafe fn reply_to_provider_service(")
         .expect("extracted native GUI copyout Reply boundary");
     let (body, _) = tail
         .split_once("\n#[inline(never)]\nunsafe fn component_pump_loop(")
         .expect("next native pump function");
-    let function = format!("unsafe fn reply_to_gui_copyout_service({body}");
+    let function = format!("unsafe fn reply_to_provider_service({body}");
     syn::parse_str::<syn::ItemFn>(&function).expect("complete native GUI Reply function");
     function
 }
@@ -85,7 +85,7 @@ struct GuiCopyoutReply {
     status: i32,
 }
 
-enum GuiCopyoutService {
+enum ProviderServiceReply {
     Replied(PumpMessage),
     Retained(GuiCopyoutReply),
 }
@@ -172,8 +172,8 @@ fn unguarded_child_page_sends_the_true_status_once() {
     *PAGE.lock().unwrap() = page;
     let status = 0xc000_000d_u32 as i32;
     let message = PumpMessage { badge: 0x456 };
-    let result = unsafe { reply_to_gui_copyout_service(&channel, &message, 0xddd, status, false) };
-    assert!(matches!(result, GuiCopyoutService::Replied(_)));
+    let result = unsafe { reply_to_provider_service(&channel, &message, 0xddd, status, false, true) };
+    assert!(matches!(result, ProviderServiceReply::Replied(_)));
     assert_eq!(&*PHYSICAL_REPLIES.lock().unwrap(), &[PhysicalReply {
         route: channel.ingress_route.unwrap(),
         tcb: channel.tcb,
@@ -200,9 +200,9 @@ fn exact_parent_page_yields_its_reply_for_root_validation() {
     let status = 0xc000_000d_u32 as i32;
     let message = PumpMessage { badge: 0x456 };
     let retained = unsafe {
-        reply_to_gui_copyout_service(&channel, &message, 0xddd, status, true)
+        reply_to_provider_service(&channel, &message, 0xddd, status, true, true)
     };
-    let GuiCopyoutService::Retained(reply) = retained else {
+    let ProviderServiceReply::Retained(reply) = retained else {
         panic!("parent Reply must reach root before a physical send");
     };
     assert_eq!(reply.status, status);
@@ -225,8 +225,8 @@ fn foreign_child_page_after_restore_refusal_does_not_send_parent_reply() {
         restore_effect: RestoreEffect::Uncertain,
     };
     let message = PumpMessage { badge: 0x456 };
-    let retained = unsafe { reply_to_gui_copyout_service(&channel, &message, 0xddd, 0, true) };
-    let GuiCopyoutService::Retained(reply) = retained else {
+    let retained = unsafe { reply_to_provider_service(&channel, &message, 0xddd, 0, true, true) };
+    let ProviderServiceReply::Retained(reply) = retained else {
         panic!("nested parent Reply must cross to root ownership before any send");
     };
     assert_eq!(reply.route, channel.ingress_route);
