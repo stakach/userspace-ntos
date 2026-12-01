@@ -123,6 +123,85 @@ pub(crate) enum Error {
     Admission,
     Reply,
     Retirement,
+    Adoption,
+}
+
+/// The adoption result is diagnostic evidence. In particular, recycling a
+/// displaced Reply occurs after the new Call became canonical, so that refusal
+/// must not be mistaken for a pre-effect admission failure.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AdoptionRefusal {
+    PendingReplyRecovery,
+    UnknownCaller,
+    ProbeQuery,
+    ProbeReplyNotFree,
+    ProbeBindingMismatch,
+    PendingReply,
+    WrongOwner,
+    TerminalActive,
+    NotAcknowledged,
+    NotHeld,
+    ReplyInUse,
+    OldReplyNotFree,
+    IncomingNotBound,
+    Query,
+    Store,
+    Finish,
+    RecycleReply,
+    UnexpectedReply,
+    Other,
+}
+
+impl AdoptionRefusal {
+    fn from_receive(error: super::super::ReceiveError) -> Self {
+        use nt_component_suspension::{InterimAdoptionError, ReceiveProbeError};
+        use super::super::ReceiveError;
+        match error {
+            ReceiveError::PendingReplyRecovery => Self::PendingReplyRecovery,
+            ReceiveError::Probe(ReceiveProbeError::UnknownCaller) => Self::UnknownCaller,
+            ReceiveError::Probe(ReceiveProbeError::Query(_)) => Self::ProbeQuery,
+            ReceiveError::Probe(ReceiveProbeError::ReplyNotFree) => Self::ProbeReplyNotFree,
+            ReceiveError::Probe(ReceiveProbeError::BindingMismatch) => Self::ProbeBindingMismatch,
+            ReceiveError::Interim(InterimAdoptionError::PendingReply) => Self::PendingReply,
+            ReceiveError::Interim(InterimAdoptionError::WrongOwner) => Self::WrongOwner,
+            ReceiveError::Interim(InterimAdoptionError::TerminalActive) => Self::TerminalActive,
+            ReceiveError::Interim(InterimAdoptionError::NotAcknowledged) => Self::NotAcknowledged,
+            ReceiveError::Interim(InterimAdoptionError::NotHeld) => Self::NotHeld,
+            ReceiveError::Interim(InterimAdoptionError::ReplyInUse) => Self::ReplyInUse,
+            ReceiveError::Interim(InterimAdoptionError::OldReplyNotFree) => Self::OldReplyNotFree,
+            ReceiveError::Interim(InterimAdoptionError::IncomingNotBound) => Self::IncomingNotBound,
+            ReceiveError::Interim(InterimAdoptionError::Query(_)) => Self::Query,
+            ReceiveError::Interim(InterimAdoptionError::Store(_)) => Self::Store,
+            ReceiveError::Interim(InterimAdoptionError::Finish(_)) => Self::Finish,
+            ReceiveError::Retain(_) => Self::RecycleReply,
+            ReceiveError::Reply(_) => Self::UnexpectedReply,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::PendingReplyRecovery => b"pending-reply-recovery",
+            Self::UnknownCaller => b"unknown-caller",
+            Self::ProbeQuery => b"probe-query",
+            Self::ProbeReplyNotFree => b"probe-reply-not-free",
+            Self::ProbeBindingMismatch => b"probe-binding-mismatch",
+            Self::PendingReply => b"pending-reply",
+            Self::WrongOwner => b"wrong-owner",
+            Self::TerminalActive => b"terminal-active",
+            Self::NotAcknowledged => b"not-acknowledged",
+            Self::NotHeld => b"not-held",
+            Self::ReplyInUse => b"reply-in-use",
+            Self::OldReplyNotFree => b"old-reply-not-free",
+            Self::IncomingNotBound => b"incoming-not-bound",
+            Self::Query => b"reply-query",
+            Self::Store => b"store",
+            Self::Finish => b"finish",
+            Self::RecycleReply => b"recycle-reply",
+            Self::UnexpectedReply => b"unexpected-reply",
+            Self::Other => b"other",
+        }
+    }
 }
 
 struct NativePeer {
@@ -1277,12 +1356,73 @@ pub(crate) unsafe fn adopt(route: PeerRoute, incoming: u64) -> Result<(), Error>
             .recycle_pending_reply(lanes(), route.identity().executor)
             .map_err(|_| Error::Reply)
     } else {
-        owner()
+        let old_reply = current_reply(route).ok();
+        let result = owner()
             .adopt_interim_call(lanes(), route, dispatch, incoming, |route| {
                 resolve(route, false)
-            })
-            .map_err(|_| Error::Admission)
+            });
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let refusal = AdoptionRefusal::from_receive(error);
+                trace_interim_adoption_refusal(route, incoming, old_reply, refusal);
+                Err(Error::Adoption)
+            }
+        }
     }
+}
+
+/// Failure-only observation after the adoption borrow has ended. The old and
+/// incoming Calls remain owned by their existing rows; these capability queries
+/// cannot authorize replay or Reply disposal.
+unsafe fn trace_interim_adoption_refusal(
+    route: PeerRoute,
+    incoming: u64,
+    old_reply: Option<u64>,
+    refusal: AdoptionRefusal,
+) {
+    use nt_component_suspension::ReplyBindingObservation as Binding;
+    static REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let sample = REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    let current = current_reply(route).ok();
+    let dispatch_epoch = dispatch(route).ok().map_or(0, |dispatch| dispatch.epoch());
+    let binding_code = |reply: u64| match crate::spawn_hosts::query_component_reply_binding(
+        route.identity().executor, reply,
+    ) {
+        Ok(Binding::Free) => 1,
+        Ok(Binding::Offered) => 2,
+        Ok(Binding::BoundToTarget) => 3,
+        Ok(Binding::BoundElsewhere) => 4,
+        Err(_) => 0,
+    };
+    let old_binding = old_reply.map_or(0, |reply| binding_code(reply));
+    let incoming_binding = binding_code(incoming);
+    let receive_phase = owner().receiver.as_ref().and_then(|receiver| receiver.phase());
+    let receive_phase_code = match receive_phase {
+        None => 0,
+        Some(nt_component_suspension::ReservedReceivePhase::Receiving) => 1,
+        Some(nt_component_suspension::ReservedReceivePhase::Captured) => 2,
+        Some(nt_component_suspension::ReservedReceivePhase::Held) => 3,
+        Some(nt_component_suspension::ReservedReceivePhase::Finished) => 4,
+    };
+    print_str(b"[interim-adoption-refused] sample/reason=");
+    crate::print_u64(sample);
+    print_str(b"/");
+    print_str(refusal.label());
+    print_str(b" route/domain/gen/lane/lane-gen/tcb/epoch/old/incoming/current/old-binding/incoming-binding/receive-phase/pending-reply=");
+    for value in [
+        route.badge(), route.identity().domain, route.identity().domain_generation,
+        u64::from(route.identity().lane.index), route.identity().lane.generation,
+        route.identity().executor, dispatch_epoch, old_reply.unwrap_or(0), incoming,
+        current.unwrap_or(0), old_binding, incoming_binding, receive_phase_code,
+        u64::from(owner().pending_reply.is_some()),
+    ] {
+        crate::print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
 }
 
 pub(crate) unsafe fn reply(route: PeerRoute, reply: u64, words: &[u64]) -> Result<(), Error> {

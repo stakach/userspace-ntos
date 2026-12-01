@@ -108,6 +108,7 @@ fn physical_error_code(error: runtime::Error) -> u64 {
         runtime::Error::Protocol => 10,
         runtime::Error::Fault => 11,
         runtime::Error::Admission => 12,
+        runtime::Error::Adoption => 15,
         runtime::Error::Reply => 13,
         runtime::Error::Retirement => 14,
     }
