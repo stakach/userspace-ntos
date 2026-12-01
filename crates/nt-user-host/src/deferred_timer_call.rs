@@ -11,6 +11,7 @@ use nt_delay_execution::{
     CancelClaim, Deadline, DueClaim, ExecutorWaitReservation, Queue, WaitActivation,
     WaitDiagnostic, WaitOwner, Waiter,
 };
+use core::num::NonZeroU64;
 
 use crate::thread_binding::ThreadBinding;
 use crate::thread_physical_placement::PlacementIdentity;
@@ -103,6 +104,47 @@ pub struct PreparedTimerCall<R> {
 pub struct ParkedTimerCall<R> {
     id: TimerCallId<R>,
     waiter: Waiter<TimerCallId<R>>,
+    queue_identity: NonZeroU64,
+}
+
+/// Due entered for one queue generation before a private table job has been bound. CALLS
+/// retains this owner through physical preflight and a table no-effect abort; it cannot be
+/// selected by another timer scan while the claim is current.
+#[must_use = "bind to an exact table job or reoffer after proven no-effect"]
+pub struct ClaimedTimerCall<R> {
+    parked: ParkedTimerCall<R>,
+    claim: DueClaim<TimerCallId<R>>,
+}
+
+/// A table-issued proof that a bound private job never entered its Call. The queue claim and
+/// hosted owner are checked again before restoring the timer to Waiting.
+#[must_use = "consume with the exact claimed timer or retain"]
+pub struct TimerUnstartedNoEffect<R> {
+    id: TimerCallId<R>,
+    claim: DueClaim<TimerCallId<R>>,
+    no_effect: LiveJobNoEffect,
+}
+
+impl<R: Copy + Eq> TimerUnstartedNoEffect<R> {
+    pub fn after_table_abort(
+        id: TimerCallId<R>,
+        claim: DueClaim<TimerCallId<R>>,
+        job: LiveJobId,
+        no_effect: LiveJobNoEffect,
+    ) -> Result<Self, (TimerCallError, LiveJobNoEffect)> {
+        if no_effect.job() != job
+            || job.nonce() == 0
+            || claim.waiter().owner != WaitOwner::Executor(id)
+            || claim.waiter().activation != id.activation
+            || !job.origin().matches(
+                id.caller.pi, id.caller.process, id.caller.tid, id.caller.badge,
+                id.caller.tcb, id.placement.sched_context,
+            )
+        {
+            return Err((TimerCallError::WrongJob, no_effect));
+        }
+        Ok(Self { id, claim, no_effect })
+    }
 }
 
 /// A due claim bound to one table-issued private job. CALLS must retain this move-only owner
@@ -225,9 +267,11 @@ impl<R: Copy + Eq> PreparedTimerCall<R> {
             return Err((TimerCallError::WrongReply, self));
         }
         let Self { id, reservation } = self;
+        let queue_identity = NonZeroU64::new(reservation.queue_identity())
+            .expect("issued executor reservation has a queue identity");
         match unsafe { queue.activate_reserved_executor_after_park(reservation, id, id.activation) }
         {
-            Ok(waiter) => Ok(ParkedTimerCall { id, waiter }),
+            Ok(waiter) => Ok(ParkedTimerCall { id, waiter, queue_identity }),
             Err(reservation) => Err((TimerCallError::Queue, Self { id, reservation })),
         }
     }
@@ -267,6 +311,30 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
         self.waiter
     }
 
+    /// Atomically enter only this CALLS owner's due row. A foreign queue with copied fields
+    /// cannot claim or strand another wait; a refusal returns the still-parked owner.
+    pub fn begin_due_exact(
+        self,
+        queue: &mut Queue<TimerCallId<R>>,
+        now: nt_delay_execution::TimeSnapshot,
+        replies: &RootReplySlotTable,
+        observed: TimerCallObservation<R>,
+    ) -> Result<ClaimedTimerCall<R>, (TimerCallError, Self)> {
+        if !self.matches_retained_fields(replies, observed)
+            || observed.binding != ReplyBindingObservation::BoundToTarget
+            || queue.identity() != Some(self.queue_identity)
+            || queue.waiting_by_sequence(self.waiter.sequence) != Some(self.waiter)
+        {
+            return Err((TimerCallError::Queue, self));
+        }
+        let Some(claim) = queue.begin_executor_due_exact(
+            self.queue_identity, now, self.waiter,
+        ) else {
+            return Err((TimerCallError::Queue, self));
+        };
+        Ok(ClaimedTimerCall { parked: self, claim })
+    }
+
     fn matches_retained_fields(
         &self,
         replies: &RootReplySlotTable,
@@ -291,6 +359,7 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
     ) -> Option<DueClaim<TimerCallId<R>>> {
         (self.matches_retained_fields(replies, observed)
             && observed.binding == ReplyBindingObservation::BoundToTarget
+            && queue.identity() == Some(self.queue_identity)
             && queue.due_claim_is_current(claim)
             && claim.waiter() == self.waiter
             && claim.waiter().owner == WaitOwner::Executor(self.id))
@@ -308,6 +377,7 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
     ) -> Option<CancelClaim<TimerCallId<R>>> {
         (self.matches_retained_fields(replies, observed)
             && observed.binding == ReplyBindingObservation::BoundToTarget
+            && queue.identity() == Some(self.queue_identity)
             && queue.cancel_claim_is_current(claim)
             && claim.waiter() == self.waiter
             && claim.waiter().owner == WaitOwner::Executor(self.id))
@@ -329,10 +399,9 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
         {
             return Err((TimerCallError::Queue, self));
         }
-        let Some(identity) = queue.identity() else {
-            return Err((TimerCallError::Queue, self));
-        };
-        let Some(claim) = queue.begin_executor_cancel_waiting_exact(identity, self.waiter) else {
+        let Some(claim) = queue.begin_executor_cancel_waiting_exact(
+            self.queue_identity, self.waiter,
+        ) else {
             return Err((TimerCallError::Queue, self));
         };
         Ok(TimerCancelJob { parked: self, claim })
@@ -372,6 +441,58 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
             claim,
             job,
         })
+    }
+}
+
+impl<R: Copy + Eq> ClaimedTimerCall<R> {
+    pub const fn id(&self) -> TimerCallId<R> {
+        self.parked.id
+    }
+
+    pub const fn claim(&self) -> DueClaim<TimerCallId<R>> {
+        self.claim
+    }
+
+    /// Bind a table-issued job to this retained claim. A refusal returns the move-only claim
+    /// to CALLS; it must not silently leave the queue in DueEntered without an owner.
+    ///
+    /// # Safety
+    /// Native must have bound `job` to this exact hosted Reply and physical worker endpoint,
+    /// and must retain the table job through a checked no-effect abort or entered terminal.
+    pub unsafe fn bind_due_job(
+        self,
+        queue: &Queue<TimerCallId<R>>,
+        replies: &RootReplySlotTable,
+        observed: TimerCallObservation<R>,
+        job: LiveJobId,
+    ) -> Result<TimerDueJob<R>, (TimerCallError, Self)> {
+        let Self { parked, claim } = self;
+        match unsafe { parked.bind_due_job(queue, claim, replies, observed, job) } {
+            Ok(due) => Ok(due),
+            Err((error, parked)) => Err((error, Self { parked, claim })),
+        }
+    }
+
+    /// Restore only this unentered attempt after the exact table job returned its move-only
+    /// no-effect receipt and a fresh observation still binds the hosted Reply to this CALLS row.
+    pub fn reoffer_unstarted_no_effect(
+        self,
+        queue: &mut Queue<TimerCallId<R>>,
+        replies: &RootReplySlotTable,
+        observed: TimerCallObservation<R>,
+        receipt: TimerUnstartedNoEffect<R>,
+    ) -> Result<ParkedTimerCall<R>, (TimerCallError, Self, TimerUnstartedNoEffect<R>)> {
+        if receipt.id != self.parked.id || receipt.claim != self.claim
+            || receipt.no_effect.job().nonce() == 0
+        {
+            return Err((TimerCallError::WrongSettlement, self, receipt));
+        }
+        if self.parked.checked_due(queue, self.claim, replies, observed) != Some(self.claim)
+            || !unsafe { queue.reoffer_executor_due_no_effect(self.claim) }
+        {
+            return Err((TimerCallError::Queue, self, receipt));
+        }
+        Ok(self.parked)
     }
 }
 
@@ -1128,5 +1249,132 @@ mod tests {
         assert_eq!(error, TimerCallError::Queue);
         assert!(queue.due_claim_is_current(due));
         assert_eq!(parked.waiter(), due.waiter());
+    }
+
+    #[test]
+    fn claimed_timer_bind_refusal_keeps_exact_due_row_and_reply_owned() {
+        let mut replies = RootReplySlotTable::new(2).unwrap();
+        let first_reply = replies.insert_used(0x150).unwrap();
+        let second_reply = replies.insert_used(0x151).unwrap();
+        let mut queue = Queue::new();
+        let first = park(
+            prepare(&mut queue, &replies, first_reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let second = park(
+            prepare(&mut queue, &replies, second_reply, caller(20), 2, 21),
+            &mut queue, &replies,
+        );
+        let first_id = first.id();
+        let claim = first.begin_due_exact(&mut queue, now(), &replies, observed(first_id))
+            .ok().expect("exact first parked Call becomes a retained claim");
+        let first_due = claim.claim();
+        let foreign_job = timer_job(caller(20), &replies, second_reply, false);
+        let (error, claim) = unsafe {
+            claim.bind_due_job(&queue, &replies, observed(first_id), foreign_job.job)
+        }.err().expect("foreign table job cannot take the entered claim");
+        assert_eq!(error, TimerCallError::WrongJob);
+        assert_eq!(claim.id(), first_id);
+        assert!(queue.due_claim_is_current(first_due));
+        assert_eq!(replies.state(first_reply), Ok(RootReplySlotState::Used));
+        assert_eq!(queue.waiting_by_sequence(second.waiter().sequence), Some(second.waiter()));
+    }
+
+    #[test]
+    fn claimed_timer_unstarted_no_effect_reoffers_with_new_attempt() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        let original = claimed.claim();
+        let job = timer_job(caller(10), &replies, reply, false);
+        let job_id = job.job;
+        let table_no_effect = job.abort(&replies, reply);
+        let no_effect = TimerUnstartedNoEffect::after_table_abort(
+            id, original, job_id, table_no_effect,
+        ).expect("table proved no private Call entered for this hosted owner");
+        let parked = claimed.reoffer_unstarted_no_effect(
+            &mut queue, &replies, observed(id), no_effect,
+        ).ok().unwrap();
+        assert_eq!(queue.waiting_by_sequence(parked.waiter().sequence), Some(parked.waiter()));
+        let next = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        assert_ne!(original, next.claim(), "the reoffered attempt spends a generation");
+        assert!(!queue.due_claim_is_current(original));
+        assert_eq!(queue.finish_due_exact(original, true), None);
+        assert!(queue.due_claim_is_current(next.claim()));
+    }
+
+    #[test]
+    fn foreign_queue_and_foreign_no_effect_receipt_cannot_reoffer_timer() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let mut foreign_queue = Queue::new();
+        let (error, parked) = parked.begin_due_exact(
+            &mut foreign_queue, now(), &replies, observed(id),
+        ).err().expect("a copied waiter cannot claim another queue");
+        assert_eq!(error, TimerCallError::Queue);
+        assert_eq!(foreign_queue.len(), 0);
+        let foreign_parked = park(
+            prepare(&mut foreign_queue, &replies, reply, caller(10), 1, 11),
+            &mut foreign_queue, &replies,
+        );
+        // A copied owner ID can match when the same admission fields are supplied; the
+        // queue identity still keeps the two generations distinct.
+        assert_eq!(foreign_parked.id(), id);
+        let foreign_claimed = foreign_parked.begin_due_exact(
+            &mut foreign_queue, now(), &replies, observed(id),
+        ).ok().unwrap();
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        let exact = claimed.claim();
+        let job = timer_job(caller(10), &replies, reply, false);
+        let job_id = job.job;
+        let table_no_effect = job.abort(&replies, reply);
+        let foreign = TimerUnstartedNoEffect::after_table_abort(
+            id, foreign_claimed.claim(), job_id, table_no_effect,
+        ).expect("table no-effect is bound to the foreign queue's copied claim");
+        let (error, claimed, _foreign) = claimed.reoffer_unstarted_no_effect(
+            &mut queue, &replies, observed(id), foreign,
+        ).err().expect("foreign receipt must retain the entered owner");
+        assert_eq!(error, TimerCallError::WrongSettlement);
+        assert!(queue.due_claim_is_current(exact));
+        assert_eq!(claimed.claim(), exact);
+    }
+
+    #[test]
+    fn entered_or_uncertain_private_call_cannot_restore_claim_as_no_effect() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        let exact = claimed.claim();
+        let mut job = timer_job(caller(10), &replies, reply, true);
+        let due = unsafe { claimed.bind_due_job(&queue, &replies, observed(id), job.job) }
+            .ok().unwrap();
+        assert!(unsafe { job.table.abort_live_job_before_native(
+            job.run, job.job, &replies, reply, &job.endpoint,
+        ) }.is_err(), "entered private Call cannot be undone as a no-effect job");
+        assert_eq!(due.id(), id);
+        assert!(queue.due_claim_is_current(exact));
+        assert_eq!(replies.state(reply), Ok(RootReplySlotState::Used));
     }
 }

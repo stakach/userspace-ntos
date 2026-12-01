@@ -439,19 +439,35 @@ impl<E: Copy + Eq> Queue<E> {
     /// Root may enter only a due row that owns a hosted Reply. An earlier executor
     /// row remains waiting for its own timer route and cannot hide a later root row.
     pub fn begin_root_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
-        self.begin_due_matching(now, |owner| matches!(owner, WaitOwner::RootReply(_)))
+        self.begin_due_matching(now, |waiter| matches!(waiter.owner, WaitOwner::RootReply(_)))
     }
 
     /// A timer worker may claim only an executor-owned wait. An earlier root Reply remains
     /// available to the root path and cannot become a worker terminal by accident.
     pub fn begin_executor_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
-        self.begin_due_matching(now, |owner| matches!(owner, WaitOwner::Executor(_)))
+        self.begin_due_matching(now, |waiter| matches!(waiter.owner, WaitOwner::Executor(_)))
+    }
+
+    /// Claim only this queue's exact waiting executor row. A copied waiter from another
+    /// queue or an earlier activation cannot enter a different due row on mismatch.
+    pub fn begin_executor_due_exact(
+        &mut self,
+        queue_identity: NonZeroU64,
+        now: TimeSnapshot,
+        expected: Waiter<E>,
+    ) -> Option<DueClaim<E>> {
+        if self.identity != queue_identity.get()
+            || !matches!(expected.owner, WaitOwner::Executor(_))
+        {
+            return None;
+        }
+        self.begin_due_matching(now, |waiter| waiter == expected)
     }
 
     fn begin_due_matching(
         &mut self,
         now: TimeSnapshot,
-        matches_owner: impl Fn(WaitOwner<E>) -> bool,
+        matches_waiter: impl Fn(Waiter<E>) -> bool,
     ) -> Option<DueClaim<E>> {
         if self.identity == 0 {
             return None;
@@ -464,7 +480,7 @@ impl<E: Copy + Eq> Queue<E> {
                 slot.filter(|slot| slot.phase == WaitPhase::Waiting)
                     .map(|slot| (index, slot.waiter))
             })
-            .filter(|(_, waiter)| matches_owner(waiter.owner) && waiter.deadline.is_due(now))
+            .filter(|(_, waiter)| matches_waiter(*waiter) && waiter.deadline.is_due(now))
             .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
             .map(|(index, _)| index)?;
         let next_attempt = self.next_due_attempt.checked_add(1)?;
