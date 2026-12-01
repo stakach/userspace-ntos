@@ -37,24 +37,31 @@ impl<'ast> Visit<'ast> for Effects {
     }
 }
 
+fn function<'a>(file: &'a syn::File, name: &str) -> &'a syn::ItemFn {
+    file.items.iter().find_map(|item| match item {
+        Item::Fn(function) if function.sig.ident == name => Some(function),
+        _ => None,
+    }).unwrap_or_else(|| panic!("missing pool boundary {name}"))
+}
+
 #[test]
 fn root_pool_lease_revalidation_never_waits_for_an_execution_held_component() {
     let file = syn::parse_file(include_str!(
         "../../../components/ntos-executive/src/win32k_subsystem.rs"
     )).unwrap();
-    let function = |name: &str| file.items.iter().find_map(|item| match item {
-        Item::Fn(function) if function.sig.ident == name => Some(function),
-        _ => None,
-    }).unwrap_or_else(|| panic!("missing pool boundary {name}"));
+    let root_file = syn::parse_file(include_str!(
+        "../../../components/ntos-executive/src/win32k_subsystem/root_pool.rs"
+    )).unwrap();
     let mut effects = Effects::default();
-    effects.visit_item_fn(function("provider_pool_packet_lease_live"));
+    effects.visit_item_fn(function(&root_file, "try_provider_pool_packet_lease_live"));
     assert!(effects.calls.iter().any(|name| name == "try_provider_pool_lock"),
         "root lease revalidation must defer on a busy physical pool lock");
     assert!(!effects.calls.iter().any(|name| name == "provider_pool_lock"),
         "yielding cannot release a lock held by an execution-held provider");
+    assert_eq!(effects.loops, 0, "typed lease revalidation must attempt once");
 
     let mut effects = Effects::default();
-    effects.visit_item_fn(function("try_provider_pool_lock"));
+    effects.visit_item_fn(function(&file, "try_provider_pool_lock"));
     assert_eq!(effects.loops, 0, "root physical pool admission must attempt once");
     assert!(!effects.calls.iter().any(|name| name == "yield_now" || name == "provider_pool_lock"));
     assert_eq!(effects.calls.iter().filter(|name| name.as_str() == "try_acquire_hosted_pool_lock").count(), 1,
