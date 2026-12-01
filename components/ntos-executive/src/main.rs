@@ -16,6 +16,10 @@
 
 extern crate alloc;
 
+/// The one native delay queue can retain either a root Reply or an exact live executor job.
+/// Timer worker routing is admitted separately; root still owns the existing Reply effects.
+pub(crate) type ServiceDelayQueue = nt_delay_execution::Queue<nt_component_suspension::LiveJobId>;
+
 // Re-export the kernel ABI at crate root so `server` can `use crate::*`.
 pub use sel4_rt::*;
 mod serial_records;
@@ -2912,7 +2916,7 @@ fn watchdog_deadline() -> Option<u64> {
 /// Arm the deadman. Scoped ON once the GUI stack has produced authentic desktop pixels. From there
 /// the boot frontier includes SCM/EventLog/shell work that can block inside nested component receives;
 /// any true silence must produce diagnostics instead of leaving the run to hang.
-pub(crate) unsafe fn watchdog_arm(queue: &nt_delay_execution::Queue, handler: &ExecNtHandler) {
+pub(crate) unsafe fn watchdog_arm(queue: &crate::ServiceDelayQueue, handler: &ExecNtHandler) {
     if !EXEC_DEADMAN_WATCHDOG || WATCHDOG_ARMED.swap(1, Ordering::Relaxed) != 0 {
         return;
     }
@@ -17653,7 +17657,7 @@ unsafe fn delay_timer_init() -> bool {
 }
 
 unsafe fn delay_timer_next_deadline(
-    queue: &nt_delay_execution::Queue,
+    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
 ) -> Option<(u64, u64)> {
@@ -17755,7 +17759,7 @@ unsafe fn arm_nested_registry_retry_before_receive() -> bool {
 }
 
 unsafe fn delay_timer_rearm(
-    queue: &nt_delay_execution::Queue,
+    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
 ) -> nt_kernel_exec::TimerRearmOutcome {
     delay_timer_rearm_with_snapshot(queue, handler, nt_time_snapshot)
@@ -17765,7 +17769,7 @@ unsafe fn delay_timer_rearm(
 /// producer can publish just after the last queue scan without sending an endpoint message.
 /// The poll deadline is stable across unrelated timer rearms and is consumed only when due.
 unsafe fn delay_timer_arm_queued_work_receive_poll(
-    queue: &nt_delay_execution::Queue,
+    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
 ) -> bool {
     timer_deadline::arm_queued_work_receive_poll(monotonic_time_100ns());
@@ -17775,7 +17779,7 @@ unsafe fn delay_timer_arm_queued_work_receive_poll(
 /// Select deadlines from one caller-owned causal snapshot. The physical PIT
 /// programming path still samples time afresh after selection.
 unsafe fn delay_timer_rearm_at(
-    queue: &nt_delay_execution::Queue,
+    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
     selection_time: nt_time::TimeSnapshot,
 ) -> nt_kernel_exec::TimerRearmOutcome {
@@ -17783,7 +17787,7 @@ unsafe fn delay_timer_rearm_at(
 }
 
 unsafe fn delay_timer_rearm_with_snapshot(
-    queue: &nt_delay_execution::Queue,
+    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
     selection_time: impl FnOnce() -> nt_time::TimeSnapshot,
 ) -> nt_kernel_exec::TimerRearmOutcome {
@@ -17810,7 +17814,7 @@ unsafe fn delay_timer_rearm_with_snapshot(
 }
 
 unsafe fn delay_timer_rearm_and_drain_overdue(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> u64 {
     delay_timer_rearm(queue, handler);
@@ -17820,20 +17824,20 @@ unsafe fn delay_timer_rearm_and_drain_overdue(
 /// Copied timing from the exact waiter parked for the registered subsystem role.
 /// It never decides whether a timer is due or whether a Reply may be sent.
 fn trace_subsystem_delay_observation(
-    waiter: nt_delay_execution::Waiter, now_100ns: u64, cause: u64, reply_effect: bool,
+    waiter: nt_delay_execution::Waiter<nt_component_suspension::LiveJobId>,
+    now_100ns: u64, cause: u64, reply_effect: bool,
 ) {
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
     let Some(observation) = waiter.observation else { return; };
     let Some(age) = now_100ns.checked_sub(observation.parked_at_100ns) else { return; };
     if age < 10_000_000 || SAMPLES.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
     print_str(b"[csrss-wait] kind=delay pi/pid/pgen/tid/tgen/badge/seq/reply/cause/effect/age-ms=");
-    let reply_cap = match waiter.owner {
-        nt_delay_execution::WaitOwner::RootReply(cap) => cap.get(),
-        nt_delay_execution::WaitOwner::Executor(never) => match never {},
+    let nt_delay_execution::WaitOwner::RootReply(reply_cap) = waiter.owner else {
+        return;
     };
     for (index, value) in [observation.process_index as u64, observation.process_id,
         observation.process_generation, waiter.thread_id, observation.thread_generation,
-        waiter.badge, waiter.sequence, reply_cap, cause, u64::from(reply_effect),
+        waiter.badge, waiter.sequence, reply_cap.get(), cause, u64::from(reply_effect),
         age / 10_000].into_iter().enumerate() {
         if index != 0 { print_str(b"/"); }
         print_u64(value);
@@ -17857,7 +17861,7 @@ fn delay_wait_activation(
 
 unsafe fn delay_park(
     handler: &mut ExecNtHandler,
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     deadline: nt_delay_execution::Deadline,
     reply_cap: u64,
     thread_id: u64,
@@ -17913,14 +17917,14 @@ unsafe fn delay_park(
 
 unsafe fn delay_wake_due(
     handler: &mut ExecNtHandler,
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     now: nt_time::TimeSnapshot,
 ) -> u64 {
     let mut woken = 0;
-    while let Some(due) = queue.begin_due(now) {
+    while let Some(due) = queue.begin_root_due(now) {
         let waiter = due.waiter();
         let Some(reply_cap) = queue.checked_root_reply_due(due).map(|cap| cap.get()) else {
-            // A non-root owner has no hosted Reply to send; retain its entered claim.
+            // A stale or changed claim has no hosted Reply authority.
             break;
         };
         let other_started = disk_census_ticks();
@@ -18063,7 +18067,7 @@ unsafe fn timer_hosted_driver_wake_due(
 /// Every source uses the scan's clock generation, even if hosted IPC adjusts system time.
 /// A subsequent scan/rearm samples the new clock rather than mixing anchors within this pass.
 unsafe fn delay_timer_drain_due_work(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
     now: nt_time::TimeSnapshot,
     probe: Option<&mut hosted_timer_source6_probe::Scan>,
@@ -18109,7 +18113,7 @@ unsafe fn delay_timer_drain_due_work(
 }
 
 pub(crate) unsafe fn delay_timer_drain_overdue_without_badge(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> u64 {
     let Some(_delivery) = TIMER_DELIVERY_GATE.try_enter() else {
@@ -18343,7 +18347,7 @@ fn thread_wait_state_stats() -> (usize, usize, usize, u64, u64) {
 }
 
 unsafe fn teardown_pending_job_time_terminations(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) {
     let process_indices = core::mem::take(&mut handler.pending_job_terminations);
@@ -18353,7 +18357,7 @@ unsafe fn teardown_pending_job_time_terminations(
 }
 
 unsafe fn delay_timer_interrupt(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) {
     let delivery = TIMER_DELIVERY_GATE
@@ -18396,7 +18400,7 @@ unsafe fn ack_parked_queued_callback_retry_timer() -> Result<(), nt_status::NtSt
 }
 
 unsafe fn delay_timer_interrupt_claimed(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
     _delivery: &nt_time::TimerDeliveryGuard<'_>,
 ) {
@@ -18465,7 +18469,7 @@ unsafe fn delay_timer_interrupt_claimed(
     }
 }
 
-unsafe fn delay_timer_shutdown(queue: &nt_delay_execution::Queue, handler: &ExecNtHandler) {
+unsafe fn delay_timer_shutdown(queue: &crate::ServiceDelayQueue, handler: &ExecNtHandler) {
     if DELAY_TIMER_HANDLER.load(Ordering::Relaxed) == 0
         || delay_timer_next_deadline(queue, handler, nt_time_snapshot()).is_some()
     {
@@ -18477,7 +18481,7 @@ unsafe fn delay_timer_shutdown(queue: &nt_delay_execution::Queue, handler: &Exec
 }
 
 unsafe fn delay_cancel_thread(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
     thread_id: u64,
 ) -> bool {
@@ -18485,10 +18489,10 @@ unsafe fn delay_cancel_thread(
     let Some(activation) = handler.hosted_thread_pi_for_tid(thread_id)
         .and_then(|pi| delay_wait_activation(handler, pi, thread_id))
     else { return false; };
-    while let Some(waiter) = queue.oldest_thread_exact(thread_id, activation) {
+    while let Some(waiter) = queue.oldest_root_thread_exact(thread_id, activation) {
         let Some(cancel) = queue.begin_cancel_exact(waiter) else { return false; };
         let Some(cap) = queue.checked_root_reply_cancel(cancel).map(|cap| cap.get()) else {
-            // The owner remains retained until its own cancellation effect completes.
+            // The selected root owner remains retained until its cancellation effect completes.
             return false;
         };
         let cancelled = cancel_parked_reply_transport(cap);
@@ -19484,7 +19488,7 @@ unsafe fn release_hosted_thread_win32_context(
 
 unsafe fn terminate_hosted_thread_mechanism(
     tid: u64,
-    delay_queue: &mut nt_delay_execution::Queue,
+    delay_queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> bool {
     if handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId) {
@@ -19646,7 +19650,7 @@ unsafe fn terminate_hosted_thread_mechanism(
 unsafe fn terminate_hosted_process_mechanisms(
     process_index: u8,
     preserve_tid: Option<u64>,
-    delay_queue: &mut nt_delay_execution::Queue,
+    delay_queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> usize {
     let Some(pid) = handler.pm_pid_for_pi(process_index as usize) else {
@@ -19771,7 +19775,7 @@ unsafe fn teardown_job_terminated_processes(
     process_indices: Vec<u8>,
     caller_process_index: u8,
     skip_process_index: Option<u8>,
-    delay_queue: &mut nt_delay_execution::Queue,
+    delay_queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) {
     for process_index in process_indices {

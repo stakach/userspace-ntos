@@ -42,7 +42,7 @@ fn admission_status(error: KernelProviderWaitAdmissionError<u32>) -> u32 {
 /// bootstrap blocking admission uses its separate receive/deadline owner.
 pub(crate) unsafe fn publish_runtime_waits(handler: &mut ExecNtHandler) {
     let queue =
-        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const nt_delay_execution::Queue;
+        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const crate::ServiceDelayQueue;
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) != handler as *mut ExecNtHandler as u64
         || queue.is_null()
         || DELAY_TIMER_HANDLER.load(Ordering::Relaxed) == 0

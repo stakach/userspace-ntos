@@ -10,7 +10,9 @@ pub struct DispatcherDeadlines {
 }
 
 impl DispatcherDeadlines {
-    pub fn collect(queue: &Queue, timers: Option<&ProviderTimerTable>, now: TimeSnapshot) -> Self {
+    pub fn collect<E: Copy + Eq>(
+        queue: &Queue<E>, timers: Option<&ProviderTimerTable>, now: TimeSnapshot,
+    ) -> Self {
         Self {
             delay: queue.next_deadline(now),
             provider_timer: timers.and_then(|timers| timers.next_deadline(now)),

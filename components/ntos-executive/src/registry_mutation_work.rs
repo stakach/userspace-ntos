@@ -243,7 +243,7 @@ impl Caller {
     }
 }
 
-type HostedContext<'a> = Option<(&'a mut ExecNtHandler, &'a mut nt_delay_execution::Queue)>;
+type HostedContext<'a> = Option<(&'a mut ExecNtHandler, &'a mut crate::ServiceDelayQueue)>;
 
 fn system_mutation_storage(prepared: &PreparedSystemHiveMutation) -> Result<Vec<u8>, u32> {
     let journal = prepared.durable_journal();
@@ -1787,7 +1787,7 @@ pub(crate) fn wake_due(now: u64) -> u64 {
 }
 
 /// Top-level only. The selected owner is moved, never borrowed, across component IPC.
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut nt_delay_execution::Queue) {
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::ServiceDelayQueue) {
     report_queued_committed(handler);
     redrive_inner(Some((handler, queue)), None);
 }

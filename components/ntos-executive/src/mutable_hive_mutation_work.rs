@@ -697,7 +697,7 @@ fn release_completion(handler: &mut ExecNtHandler, caller: &mut HostedCaller) {
 }
 
 unsafe fn advance(
-    handler: &mut ExecNtHandler, queue: Option<&mut nt_delay_execution::Queue>, work: &mut Work,
+    handler: &mut ExecNtHandler, queue: Option<&mut crate::ServiceDelayQueue>, work: &mut Work,
     earlier_unpublished: bool,
 ) -> Result<bool, u32> {
     work.cancelled |= match &work.caller {
@@ -980,7 +980,7 @@ fn blocks_later_preparation(phase: &Phase) -> bool {
 
 /// The outer service loop advances every row, including each hosted Reply.
 pub(crate) unsafe fn redrive(
-    handler: &mut ExecNtHandler, queue: &mut nt_delay_execution::Queue,
+    handler: &mut ExecNtHandler, queue: &mut crate::ServiceDelayQueue,
 ) {
     redrive_rows(handler, Some(queue));
 }
@@ -1010,7 +1010,7 @@ pub(crate) fn pending_nested_hive_wal_io() -> Option<u64> {
 }
 
 unsafe fn redrive_rows(
-    handler: &mut ExecNtHandler, mut queue: Option<&mut nt_delay_execution::Queue>,
+    handler: &mut ExecNtHandler, mut queue: Option<&mut crate::ServiceDelayQueue>,
 ) {
     let ready_journal = HIVE_COMPLETION.current();
     let Some(pass) = nt_config_client::mutation_retry_schedule::mutable_hive_pass(

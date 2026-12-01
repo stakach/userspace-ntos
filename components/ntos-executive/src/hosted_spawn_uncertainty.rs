@@ -349,7 +349,7 @@ pub(crate) fn next_deadline() -> Option<u64> {
 }
 
 pub(crate) unsafe fn wake_due(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
     now_100ns: u64,
 ) -> u64 {
@@ -372,7 +372,7 @@ pub(crate) unsafe fn redrive_child_abort(
     child: nt_user_host::ProcessMechanism,
     phase: AbortPhase,
     status: u32,
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> ChildAbortObservation {
     if child.pi >= MAX_PI || child.pi > u8::MAX as usize || status == 0 {
@@ -407,7 +407,7 @@ pub(crate) unsafe fn redrive_child_abort(
 /// Redrive only recorded definitive failures. Native teardown and Reply effects are
 /// separated by exact, monotonic ownership transitions; a failed Reply is never sent twice.
 pub(crate) unsafe fn redrive(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> u64 {
     RETRY_AT_100NS.store(0, Ordering::Release);

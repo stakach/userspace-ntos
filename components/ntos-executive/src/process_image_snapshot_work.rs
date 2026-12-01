@@ -291,7 +291,7 @@ enum Step { Progress, Wait, Done }
 
 pub(crate) unsafe fn redrive(
     handler: &mut ExecNtHandler,
-    delay_queue: &mut nt_delay_execution::Queue,
+    delay_queue: &mut crate::ServiceDelayQueue,
     ntdll: (u64, &nt_pe_loader::PeFile),
     fault_ep: u64,
     procs: &mut [ProcExec],
@@ -359,7 +359,7 @@ pub(crate) unsafe fn redrive(
 
 unsafe fn advance(
     handler: &mut ExecNtHandler,
-    delay_queue: &mut nt_delay_execution::Queue,
+    delay_queue: &mut crate::ServiceDelayQueue,
     work: &mut Work,
     ntdll: (u64, &nt_pe_loader::PeFile),
     fault_ep: u64,

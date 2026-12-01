@@ -293,6 +293,20 @@ impl<E: Copy + Eq> Queue<E> {
     /// Claim the oldest due owner without releasing it. A failed or uncertain
     /// native effect keeps this phase and cannot rearm or resend it.
     pub fn begin_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
+        self.begin_due_matching(now, |_| true)
+    }
+
+    /// Root may enter only a due row that owns a hosted Reply. An earlier executor
+    /// row remains waiting for its own timer route and cannot hide a later root row.
+    pub fn begin_root_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
+        self.begin_due_matching(now, |owner| matches!(owner, WaitOwner::RootReply(_)))
+    }
+
+    fn begin_due_matching(
+        &mut self,
+        now: TimeSnapshot,
+        matches_owner: impl Fn(WaitOwner<E>) -> bool,
+    ) -> Option<DueClaim<E>> {
         if self.identity == 0 {
             return None;
         }
@@ -304,7 +318,7 @@ impl<E: Copy + Eq> Queue<E> {
                 slot.filter(|slot| slot.phase == WaitPhase::Waiting)
                     .map(|slot| (index, slot.waiter))
             })
-            .filter(|(_, waiter)| waiter.deadline.is_due(now))
+            .filter(|(_, waiter)| matches_owner(waiter.owner) && waiter.deadline.is_due(now))
             .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
             .map(|(index, _)| index)?;
         let slot = self.slots[index].as_mut()?;
@@ -346,6 +360,27 @@ impl<E: Copy + Eq> Queue<E> {
         thread_id: u64,
         activation: WaitActivation,
     ) -> Option<Waiter<E>> {
+        self.oldest_thread_exact_matching(thread_id, activation, |_| true)
+    }
+
+    /// Root teardown may cancel its own Reply rows without entering an earlier
+    /// executor row. The executor row still prevents the thread from retiring.
+    pub fn oldest_root_thread_exact(
+        &self,
+        thread_id: u64,
+        activation: WaitActivation,
+    ) -> Option<Waiter<E>> {
+        self.oldest_thread_exact_matching(thread_id, activation, |owner| {
+            matches!(owner, WaitOwner::RootReply(_))
+        })
+    }
+
+    fn oldest_thread_exact_matching(
+        &self,
+        thread_id: u64,
+        activation: WaitActivation,
+        matches_owner: impl Fn(WaitOwner<E>) -> bool,
+    ) -> Option<Waiter<E>> {
         self.slots
             .iter()
             .flatten()
@@ -353,6 +388,7 @@ impl<E: Copy + Eq> Queue<E> {
                 slot.waiter.thread_id == thread_id
                     && slot.waiter.activation == activation
                     && slot.phase != WaitPhase::CancelEntered
+                    && matches_owner(slot.waiter.owner)
             })
             .min_by_key(|slot| slot.waiter.sequence)
             .map(|slot| slot.waiter)

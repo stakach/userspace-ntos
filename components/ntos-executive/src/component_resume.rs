@@ -776,7 +776,7 @@ unsafe fn reconcile_runtime(handler: &mut ExecNtHandler) -> Option<nt_kernel_exe
     let now = monotonic_time_100ns();
     reconcile_demand(&handler.pm, now);
     let queue =
-        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const nt_delay_execution::Queue;
+        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const crate::ServiceDelayQueue;
     let _message = crate::ipc_message::SavedMessageBuffer::capture();
     Some(delay_timer_rearm_at(&*queue, handler, nt_time_snapshot_at(now)))
 }

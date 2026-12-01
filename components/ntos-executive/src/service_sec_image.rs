@@ -556,7 +556,7 @@ static mut SERVICE_HOSTED_LOADED_IMAGES_WORK: HostedLoadedImageTable =
 static mut SERVICE_GENERIC_SECTIONS_WORK: GenericSectionTable = GenericSectionTable::new();
 static SERVICE_GENERIC_SECTIONS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static BOOTSTRAP_SECTION_OWNER_ACTIVE: AtomicBool = AtomicBool::new(false);
-static mut SERVICE_DELAY_QUEUE_WORK: Option<nt_delay_execution::Queue> = None;
+static mut SERVICE_DELAY_QUEUE_WORK: Option<crate::ServiceDelayQueue> = None;
 static SERVICE_DELAY_DRAIN_HANDLER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn section_create_handler_available() -> bool {
@@ -6465,7 +6465,7 @@ pub(crate) unsafe fn initialize_service_delay_queue_work() -> Result<(), u32> {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
     let _durable = allocator::enter_durable();
-    let mut queue = nt_delay_execution::Queue::new();
+    let mut queue = crate::ServiceDelayQueue::new();
     if !queue.reserve_capacity(DELAY_WAITER_INITIAL_RESERVE) {
         return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -6501,12 +6501,12 @@ pub(crate) fn service_delay_queue_stats() -> (usize, usize, usize, u64, u64) {
 
 unsafe fn register_service_delay_drain_context(
     handler: &mut ExecNtHandler,
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
 ) {
     BOOTSTRAP_SECTION_OWNER_ACTIVE.store(false, Ordering::Release);
     SERVICE_DELAY_DRAIN_HANDLER.store(handler as *mut ExecNtHandler as u64, Ordering::Release);
     SERVICE_DELAY_DRAIN_QUEUE.store(
-        queue as *mut nt_delay_execution::Queue as u64,
+        queue as *mut crate::ServiceDelayQueue as u64,
         Ordering::Release,
     );
 }
@@ -6611,7 +6611,7 @@ fn service_watchdog_record_crash_parked(mask: u64) {
 pub(crate) unsafe fn rearm_registered_delay_timer() -> nt_kernel_exec::TimerRearmOutcome {
     let handler_ptr = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     let queue_ptr =
-        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *mut nt_delay_execution::Queue;
+        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *mut crate::ServiceDelayQueue;
     if handler_ptr.is_null() || queue_ptr.is_null() || !delay_timer_init() {
         return nt_kernel_exec::TimerRearmOutcome::Unavailable;
     }
@@ -6634,7 +6634,7 @@ pub(crate) unsafe fn rearm_registered_active_delay_timer_with_handler(handler: &
     {
         return;
     }
-    let queue = SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const nt_delay_execution::Queue;
+    let queue = SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const crate::ServiceDelayQueue;
     if !queue.is_null() {
         delay_timer_rearm(&*queue, handler);
     }
@@ -6664,7 +6664,7 @@ unsafe fn rearm_requested_mounted_native_timer(handler: &ExecNtHandler) {
     }
     let Some(attempt) = MOUNTED_NATIVE_TIMER_REARM_DEMAND
         .begin(crate::mounted_volume::mounted_sector_claimable()) else { return };
-    let queue = SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const nt_delay_execution::Queue;
+    let queue = SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const crate::ServiceDelayQueue;
     let outcome = delay_timer_rearm(&*queue, handler);
     let _ = attempt.finish(outcome);
 }
@@ -8502,7 +8502,7 @@ pub(crate) unsafe fn service_win32k_atom_request(
 }
 
 unsafe fn delay_timer_rearm_after_park(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
     has_deadline: bool,
 ) {
@@ -8519,7 +8519,7 @@ pub(crate) unsafe fn drain_nested_pump_timer_delivery() -> bool {
     }
     let handler_ptr = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     let queue_ptr =
-        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *mut nt_delay_execution::Queue;
+        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *mut crate::ServiceDelayQueue;
     if handler_ptr.is_null() || queue_ptr.is_null() {
         return false;
     }
@@ -8546,7 +8546,7 @@ pub(crate) unsafe fn drain_nested_pump_timer_delivery() -> bool {
 /// hosted Reply. Settle that deferred tick in place before using the Reply for
 /// a new receive; the caller must not replay its current message or response.
 unsafe fn prepare_service_receive(
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> bool {
     loop {
@@ -12233,7 +12233,7 @@ pub(crate) unsafe fn service_sec_image(
     // end at each call site; queue-taking helpers must return before the next nested rearm.
     let delay_queue = (&mut *core::ptr::addr_of_mut!(SERVICE_DELAY_QUEUE_WORK))
         .as_mut()
-        .expect("delay wait queue must be initialized before providers") as *mut nt_delay_execution::Queue;
+        .expect("delay wait queue must be initialized before providers") as *mut crate::ServiceDelayQueue;
     nt_handler.global_atoms = Some(crate::atom_bootstrap::take());
     register_service_delay_drain_context(&mut nt_handler, &mut *delay_queue);
     // Bootstrap may already have armed the PIT. Reconcile the transferred deadlines

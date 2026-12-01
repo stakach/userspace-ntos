@@ -391,7 +391,7 @@ unsafe fn finish(handler: &mut ExecNtHandler, identity: Identity) {
 
 pub(crate) unsafe fn redrive_terminated_runtimes(
     handler: &mut ExecNtHandler,
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
 ) {
     if TERMINATION_ACTIVE.swap(true, Ordering::AcqRel) {
         return;

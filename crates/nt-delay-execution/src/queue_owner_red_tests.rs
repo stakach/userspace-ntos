@@ -238,6 +238,66 @@ fn typed_waiter(owner: WaitOwner<ExecutorJob>, thread_generation: u64) -> Waiter
 }
 
 #[test]
+fn root_due_skips_earlier_executor_without_entering_or_releasing_it() {
+    let mut queue = Queue::<ExecutorJob>::new();
+    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 1);
+    let root_reply = NonZeroU64::new(300).unwrap();
+    let root = typed_waiter(WaitOwner::RootReply(root_reply), 1);
+    let executor_sequence = queue.insert(executor).unwrap();
+    let root_sequence = queue.insert(root).unwrap();
+
+    let due = queue
+        .begin_root_due(now(110))
+        .expect("later root Reply is due");
+    assert_eq!(due.waiter().sequence, root_sequence);
+    assert_eq!(queue.checked_root_reply_due(due), Some(root_reply));
+    assert_eq!(
+        queue.waiting_by_sequence(executor_sequence).unwrap().owner,
+        executor.owner
+    );
+    assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
+    assert_eq!(queue.begin_root_due(now(110)), None);
+
+    let executor_due = queue
+        .begin_due(now(110))
+        .expect("executor row remains waiting");
+    assert_eq!(executor_due.waiter().sequence, executor_sequence);
+    assert_eq!(queue.checked_root_reply_due(executor_due), None);
+    assert_eq!(queue.finish_due_exact(executor_due, false), None);
+    assert!(queue.has_thread_exact(executor_due.waiter()));
+}
+
+#[test]
+fn root_cancel_skips_earlier_executor_and_keeps_thread_retirement_pending() {
+    let mut queue = Queue::<ExecutorJob>::new();
+    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 1);
+    let root_reply = NonZeroU64::new(300).unwrap();
+    let root = typed_waiter(WaitOwner::RootReply(root_reply), 1);
+    let executor_sequence = queue.insert(executor).unwrap();
+    let root_sequence = queue.insert(root).unwrap();
+
+    let selected = queue
+        .oldest_root_thread_exact(root.thread_id, root.activation)
+        .expect("later root Reply can be cancelled");
+    assert_eq!(selected.sequence, root_sequence);
+    let cancel = queue.begin_cancel_exact(selected).unwrap();
+    assert_eq!(queue.checked_root_reply_cancel(cancel), Some(root_reply));
+    assert_eq!(queue.finish_cancel_exact(cancel, true), Some(selected));
+    assert_eq!(
+        queue.oldest_root_thread_exact(root.thread_id, root.activation),
+        None
+    );
+    assert!(queue.has_thread_activation(executor.thread_id, executor.activation));
+    assert_eq!(
+        queue
+            .oldest_thread_exact(executor.thread_id, executor.activation)
+            .unwrap()
+            .sequence,
+        executor_sequence,
+    );
+}
+
+#[test]
 fn mixed_owner_root_reply_preflight_requires_its_current_physical_claim() {
     let reply = NonZeroU64::new(300).unwrap();
     let root = typed_waiter(WaitOwner::RootReply(reply), 1);

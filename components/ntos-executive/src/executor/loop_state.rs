@@ -112,7 +112,7 @@ pub(super) struct Ingress {
     pub(super) fault_ep: u64,
     /// Bootstrap and runtime retain one queue at the same address; only the stable owner
     /// address is kept across nested driver dispatch.
-    pub(super) delay_queue: *mut nt_delay_execution::Queue,
+    pub(super) delay_queue: *mut crate::ServiceDelayQueue,
     pub(super) receive_boundary: Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>,
     pub(super) root_add_device_turn: Option<RootAddDeviceTurn>,
     /// Exact START selected by one certified AddDevice no-entry refusal. This is

@@ -630,7 +630,7 @@ enum Step {
     Done,
 }
 
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut nt_delay_execution::Queue) {
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::ServiceDelayQueue) {
     // No retained row means no due decision to make, so the clock is not read.
     if has_work() && completion_retry::due() {
         // A kept pump returned while a row's copy or ACK waited for it (#420).
@@ -903,7 +903,7 @@ fn finish_file_extension(work: &mut Work, status: u32) {
 
 unsafe fn advance(
     handler: &mut ExecNtHandler,
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     work: &mut Work,
 ) -> Step {
     work.cancelled |=

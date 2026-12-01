@@ -153,7 +153,7 @@ fn observe_process_terminal(nt_handler: &mut ExecNtHandler, process_index: u8) {
 /// no Reply to drop), for a termination decided outside a syscall turn.
 pub(crate) unsafe fn teardown_remote_process(
     nt_handler: &mut ExecNtHandler,
-    delay_queue: &mut nt_delay_execution::Queue,
+    delay_queue: &mut crate::ServiceDelayQueue,
     process_index: u8,
 ) {
     observe_process_terminal(nt_handler, process_index);

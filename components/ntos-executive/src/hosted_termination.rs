@@ -5,7 +5,7 @@ use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
 pub(crate) unsafe fn reconcile(
     handler: &mut ExecNtHandler,
-    queue: &mut nt_delay_execution::Queue,
+    queue: &mut crate::ServiceDelayQueue,
     caller: ProviderLogicalCaller,
 ) -> bool {
     let tid = caller.thread().thread_id();
