@@ -1,0 +1,148 @@
+use super::*;
+
+fn now() -> TimeSnapshot {
+    TimeSnapshot {
+        monotonic_100ns: 110,
+        system_time_100ns: 1_010,
+        clock_generation: 0,
+    }
+}
+
+fn activation(generation: u64) -> WaitActivation {
+    WaitActivation {
+        process: nt_types::ProcessIdentity {
+            pid: 4,
+            generation: nt_types::ProcessGeneration::Hosted(3),
+        },
+        thread_generation: generation,
+    }
+}
+
+fn executor_waiter(owner: u64, generation: u64) -> Waiter<u64> {
+    Waiter {
+        deadline: due_time(-10, 100, 1_000),
+        sequence: 0,
+        owner: WaitOwner::Executor(owner),
+        thread_id: 7,
+        badge: 200,
+        activation: activation(generation),
+        observation: None,
+    }
+}
+
+#[test]
+fn reserved_executor_wait_is_not_due_until_checked_park_activation() {
+    let mut queue = Queue::new();
+    let reservation = queue
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    let reserved = queue.reserved_executor_waiter(&reservation).unwrap();
+    assert_ne!(reservation.queue_identity(), 0);
+    assert_ne!(reserved.sequence, 0);
+    assert_eq!(reservation.sequence(), reserved.sequence);
+    assert_eq!(queue.len(), 1, "the reserved row still blocks retirement");
+    assert!(queue.has_thread_id(7));
+    assert_eq!(queue.next_deadline(now()), None);
+    assert_eq!(queue.waiting_by_sequence(reserved.sequence), None);
+    assert_eq!(queue.begin_due(now()), None);
+    assert_eq!(queue.begin_cancel_exact(reserved), None);
+
+    let activated =
+        unsafe { queue.activate_reserved_executor_after_park(reservation, 42, activation(11)) }
+            .unwrap();
+    assert_eq!(activated, reserved);
+    assert_eq!(
+        queue.waiting_by_sequence(activated.sequence),
+        Some(activated)
+    );
+    assert!(queue.next_deadline(now()).is_some());
+    let due = queue
+        .begin_due(now())
+        .expect("checked park admits the timer");
+    assert_eq!(due.waiter(), activated);
+    assert_eq!(queue.checked_root_reply_due(due), None);
+    assert_eq!(queue.finish_due_exact(due, true), Some(activated));
+}
+
+#[test]
+fn wrong_owner_activation_and_queue_cannot_activate_reserved_wait() {
+    let mut first = Queue::new();
+    let mut foreign = Queue::new();
+    let reservation = first
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    let reserved = first.reserved_executor_waiter(&reservation).unwrap();
+    let _foreign_reservation = foreign
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+
+    assert_eq!(foreign.reserved_executor_waiter(&reservation), None);
+    let reservation =
+        unsafe { foreign.activate_reserved_executor_after_park(reservation, 42, activation(11)) }
+            .unwrap_err();
+    let reservation =
+        unsafe { first.activate_reserved_executor_after_park(reservation, 43, activation(11)) }
+            .unwrap_err();
+    let reservation =
+        unsafe { first.activate_reserved_executor_after_park(reservation, 42, activation(12)) }
+            .unwrap_err();
+    assert_eq!(first.reserved_executor_waiter(&reservation), Some(reserved));
+    assert_eq!(first.begin_due(now()), None);
+    assert_eq!(
+        unsafe { first.activate_reserved_executor_after_park(reservation, 42, activation(11)) }
+            .unwrap(),
+        reserved
+    );
+}
+
+#[test]
+fn no_effect_removal_spends_ticket_without_touching_replacement() {
+    let mut queue = Queue::new();
+    let reservation = queue
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    let original = queue.reserved_executor_waiter(&reservation).unwrap();
+    let reservation =
+        unsafe { queue.remove_reserved_executor_no_effect(reservation, 42, activation(12)) }
+            .unwrap_err();
+    let reservation =
+        unsafe { queue.remove_reserved_executor_no_effect(reservation, 43, activation(11)) }
+            .unwrap_err();
+    assert_eq!(queue.reserved_executor_waiter(&reservation), Some(original));
+    assert_eq!(
+        unsafe { queue.remove_reserved_executor_no_effect(reservation, 42, activation(11)) }
+            .unwrap(),
+        original
+    );
+    assert!(queue.is_empty());
+
+    let replacement = queue
+        .reserve_executor_wait(executor_waiter(42, 12))
+        .unwrap();
+    assert!(replacement.sequence() > original.sequence);
+    assert_eq!(queue.waiting_by_sequence(original.sequence), None);
+    let replacement =
+        unsafe { queue.activate_reserved_executor_after_park(replacement, 42, activation(11)) }
+            .unwrap_err();
+    let mut expected = executor_waiter(42, 12);
+    expected.sequence = replacement.sequence();
+    assert_eq!(queue.reserved_executor_waiter(&replacement), Some(expected));
+    assert_eq!(queue.begin_due(now()), None);
+}
+
+#[test]
+fn root_reply_and_invalid_activation_cannot_reserve_executor_capacity() {
+    let mut queue = Queue::<u64>::new();
+    let mut root = executor_waiter(42, 11);
+    root.owner = WaitOwner::RootReply(NonZeroU64::new(300).unwrap());
+    assert!(matches!(
+        queue.reserve_executor_wait(root),
+        Err(ExecutorReserveError::WrongOwner)
+    ));
+    assert!(matches!(
+        queue.reserve_executor_wait(executor_waiter(42, 0)),
+        Err(ExecutorReserveError::InvalidActivation)
+    ));
+    assert!(queue.is_empty());
+    assert_eq!(queue.identity(), None);
+}

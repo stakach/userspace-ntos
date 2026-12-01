@@ -134,6 +134,7 @@ pub struct Waiter<E = Infallible> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaitPhase {
+    ReservedExecutor,
     Waiting,
     DueEntered,
     CancelEntered,
@@ -163,6 +164,33 @@ impl<E: Copy> DueClaim<E> {
 pub struct CancelClaim<E = Infallible> {
     queue_identity: u64,
     waiter: Waiter<E>,
+}
+
+/// Capacity and a nonwrapping ticket reserved for one executor wait before its private park
+/// Call. The row is invisible to due selection until the exact worker park is checked.
+#[must_use = "activate after checked worker park or retain through a proven no-effect abort"]
+#[derive(Debug)]
+pub struct ExecutorWaitReservation<E> {
+    queue_identity: u64,
+    sequence: u64,
+    _owner: core::marker::PhantomData<E>,
+}
+
+impl<E> ExecutorWaitReservation<E> {
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub const fn queue_identity(&self) -> u64 {
+        self.queue_identity
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutorReserveError {
+    WrongOwner,
+    InvalidActivation,
+    Insert(InsertError),
 }
 
 impl<E: Copy> CancelClaim<E> {
@@ -223,7 +251,16 @@ impl<E: Copy + Eq> Queue<E> {
 
     fn insert_with_identity_source(
         &mut self,
+        waiter: Waiter<E>,
+        source: &AtomicU64,
+    ) -> Result<u64, InsertError> {
+        self.store_with_phase(waiter, WaitPhase::Waiting, source)
+    }
+
+    fn store_with_phase(
+        &mut self,
         mut waiter: Waiter<E>,
+        phase: WaitPhase,
         source: &AtomicU64,
     ) -> Result<u64, InsertError> {
         let Some(next_sequence) = self.next_sequence.checked_add(1) else {
@@ -256,16 +293,107 @@ impl<E: Copy + Eq> Queue<E> {
         }
         waiter.sequence = issued_sequence;
         self.next_sequence = next_sequence;
-        let entry = Some(WaitSlot {
-            waiter,
-            phase: WaitPhase::Waiting,
-        });
+        let entry = Some(WaitSlot { waiter, phase });
         if let Some(slot) = free_slot {
             self.slots[slot] = entry;
         } else {
             self.slots.push(entry);
         }
         Ok(issued_sequence)
+    }
+
+    /// Issue an exact queue ticket and reserve storage without making the wait timer-visible.
+    /// The caller must retain the returned reservation across a possible private Call effect.
+    pub fn reserve_executor_wait(
+        &mut self,
+        waiter: Waiter<E>,
+    ) -> Result<ExecutorWaitReservation<E>, ExecutorReserveError> {
+        if !matches!(waiter.owner, WaitOwner::Executor(_)) {
+            return Err(ExecutorReserveError::WrongOwner);
+        }
+        if waiter.thread_id == 0 || waiter.activation.thread_generation == 0 {
+            return Err(ExecutorReserveError::InvalidActivation);
+        }
+        let sequence = self
+            .store_with_phase(waiter, WaitPhase::ReservedExecutor, &NEXT_QUEUE_IDENTITY)
+            .map_err(ExecutorReserveError::Insert)?;
+        Ok(ExecutorWaitReservation {
+            queue_identity: self.identity,
+            sequence,
+            _owner: core::marker::PhantomData,
+        })
+    }
+
+    /// Read only the current reserved row; a copied sequence is not enough to enter a worker.
+    pub fn reserved_executor_waiter(
+        &self,
+        reservation: &ExecutorWaitReservation<E>,
+    ) -> Option<Waiter<E>> {
+        if self.identity == 0 || self.identity != reservation.queue_identity {
+            return None;
+        }
+        self.slots
+            .iter()
+            .flatten()
+            .find(|slot| {
+                slot.phase == WaitPhase::ReservedExecutor
+                    && slot.waiter.sequence == reservation.sequence
+            })
+            .map(|slot| slot.waiter)
+    }
+
+    /// Publish a reserved timer only after the exact worker returned a checked park terminal
+    /// and offered its private Reply again. An uncertain Call must keep the reservation instead.
+    ///
+    /// # Safety
+    /// The caller must have accepted that exact worker's TimerParked yield and checked its
+    /// next receive before invoking this transition.
+    pub unsafe fn activate_reserved_executor_after_park(
+        &mut self,
+        reservation: ExecutorWaitReservation<E>,
+        expected_owner: E,
+        expected_activation: WaitActivation,
+    ) -> Result<Waiter<E>, ExecutorWaitReservation<E>> {
+        if self.identity == 0 || self.identity != reservation.queue_identity {
+            return Err(reservation);
+        }
+        let Some(slot) = self.slots.iter_mut().flatten().find(|slot| {
+            slot.phase == WaitPhase::ReservedExecutor
+                && slot.waiter.sequence == reservation.sequence
+                && slot.waiter.owner == WaitOwner::Executor(expected_owner)
+                && slot.waiter.activation == expected_activation
+        }) else {
+            return Err(reservation);
+        };
+        slot.phase = WaitPhase::Waiting;
+        Ok(slot.waiter)
+    }
+
+    /// Undo only a still-reserved row when no private Call was entered. Its issued sequence
+    /// remains spent, so a later replacement cannot be reached by the old ticket.
+    ///
+    /// # Safety
+    /// The caller must prove that neither the worker Call nor any timer/Reply effect was entered.
+    pub unsafe fn remove_reserved_executor_no_effect(
+        &mut self,
+        reservation: ExecutorWaitReservation<E>,
+        expected_owner: E,
+        expected_activation: WaitActivation,
+    ) -> Result<Waiter<E>, ExecutorWaitReservation<E>> {
+        if self.identity == 0 || self.identity != reservation.queue_identity {
+            return Err(reservation);
+        }
+        let Some(slot) = self.slots.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|slot| {
+                slot.phase == WaitPhase::ReservedExecutor
+                    && slot.waiter.sequence == reservation.sequence
+                    && slot.waiter.owner == WaitOwner::Executor(expected_owner)
+                    && slot.waiter.activation == expected_activation
+            })
+        }) else {
+            return Err(reservation);
+        };
+        Ok(slot.take().expect("checked reserved row").waiter)
     }
 
     pub fn next_deadline(&self, now: TimeSnapshot) -> Option<u64> {
@@ -405,7 +533,10 @@ impl<E: Copy + Eq> Queue<E> {
             .iter_mut()
             .flatten()
             .find(|slot| slot.waiter == waiter)?;
-        if slot.phase == WaitPhase::CancelEntered {
+        if matches!(
+            slot.phase,
+            WaitPhase::ReservedExecutor | WaitPhase::CancelEntered
+        ) {
             return None;
         }
         slot.phase = WaitPhase::CancelEntered;
@@ -557,6 +688,10 @@ mod queue_reservation_tests;
 #[cfg(test)]
 #[path = "queue_owner_red_tests.rs"]
 mod queue_owner_red_tests;
+
+#[cfg(test)]
+#[path = "queue_executor_reservation_tests.rs"]
+mod queue_executor_reservation_tests;
 
 #[cfg(test)]
 mod tests {
