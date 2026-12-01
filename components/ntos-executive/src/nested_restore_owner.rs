@@ -440,6 +440,7 @@ pub(crate) unsafe fn trace_running_lane_owner(
             Some(win32k_glue::NestedRestorePumpCompletion::NestedReparked(_)) => (2, 0, 0),
             Some(win32k_glue::NestedRestorePumpCompletion::ReceiveReparked(_)) => (3, 0, 0),
             Some(win32k_glue::NestedRestorePumpCompletion::ServiceReparked(_)) => (4, 0, 0),
+            Some(win32k_glue::NestedRestorePumpCompletion::MaintenanceReparked(_)) => (6, 0, 0),
             Some(win32k_glue::NestedRestorePumpCompletion::RetainedFailure(status)) =>
                 (5, 0, status as u64),
         };
@@ -1394,6 +1395,171 @@ fn quarantine_wait_transfer(ticket: NestedRestoreOwnerTicket) {
     print_str(b"\n");
 }
 
+#[repr(u64)]
+#[derive(Clone, Copy)]
+enum MaintenanceTransferStage {
+    IdentityRefused = 1,
+    CapacityRefused = 2,
+    RetainRefused = 3,
+    LaneRefused = 4,
+    LaneRollbackRefused = 5,
+    PhysicalRefused = 6,
+    PhysicalUncertain = 7,
+    MarkRefused = 8,
+    Admitted = 9,
+}
+
+static MAINTENANCE_TRANSFER_TRACE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+fn trace_maintenance_transfer(
+    stage: MaintenanceTransferStage,
+    nested: NestedRestoreOwnerTicket,
+    maintenance: Option<root_maintenance_owner::RootMaintenanceTicket>,
+) {
+    let sample = MAINTENANCE_TRANSFER_TRACE_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 32 && !sample.is_power_of_two() { return; }
+    print_str(b"[nested-maintenance-transfer] stage/sample/nested-row/nested-gen/maintenance-row/maintenance-gen/route/dispatch/reply/root-reply=");
+    for value in [stage as u64, sample, nested.index as u64, nested.generation,
+        maintenance.map_or(0, |ticket| ticket.index as u64),
+        maintenance.map_or(0, |ticket| ticket.generation),
+        maintenance.map_or(0, |ticket| ticket.route.badge()),
+        maintenance.map_or(0, |ticket| ticket.dispatch.epoch()),
+        maintenance.map_or(0, |ticket| ticket.reply), nested.key.root_reply()] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
+/// The nested parent already parked the root Reply. Transfer its exact return target to a
+/// generation-bound maintenance owner before admitting the running dispatch, then acquire the
+/// physical exclusion. A failed or uncertain effect never manufactures another root park.
+unsafe fn maintenance_admit_with_transfer(
+    nested_ticket: NestedRestoreOwnerTicket,
+    pending: win32k_glue::PendingRootMaintenanceDispatch,
+    root_reply: u64,
+    return_target: HostedReturnTarget<win32k_glue::StagedUserCallbackContext>,
+    origin: NestedWaitTransfer,
+    destination: HostedContinuationDestination,
+    expected_owner: nt_component_suspension::SuspensionOwner,
+) -> RetainedWaitAdmission {
+    let yielded = pending.yielded;
+    let lane = yielded.dispatch.lane();
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    if !matches!(origin, NestedWaitTransfer::None)
+        || destination != HostedContinuationDestination::Win32k
+        || !matches!(return_target.delivery(),
+            Some(nt_user_host::hosted_return_target::HostedReply::Syscall { reply_cap })
+                if reply_cap == root_reply)
+        || root_reply == 0
+        || yielded.owner != expected_owner
+        || pending.snapshot.callback_token.is_some()
+        || pending.snapshot.pump.reply_cap != yielded.reply
+        || pending.snapshot.dispatch.lane != lane
+        || pending.snapshot.dispatch.dispatch_id != yielded.owner.dispatch_id
+        || yielded.route.identity().lane != lane
+        || lanes.active_dispatch_identity(lane) != Ok(Some(yielded.dispatch))
+        || lanes.phase(lane) != Ok(nt_component_suspension::LanePhase::Running)
+        || lanes.peer_route(lane) != Ok(Some(yielded.route))
+        || lanes.suspension_count(lane) != Ok(0)
+        || lanes.external_depth(lane) != Ok(0)
+        || !lanes.binding(lane).is_ok_and(|binding| {
+            binding.reply_object == yielded.reply
+                && binding.executor_id == pending.snapshot.channel.tcb
+                && binding.executor_id == yielded.route.identity().executor
+                && binding.receive_endpoint == pending.snapshot.channel.fault_ep
+                && binding.receive_endpoint == yielded.route.endpoint()
+        })
+        || runtime::dispatch(yielded.route).ok() != Some(yielded.dispatch)
+        || runtime::current_reply(yielded.route).ok() != Some(yielded.reply)
+        || runtime::channel_route(&pending.snapshot.channel).ok().flatten()
+            != Some(yielded.route)
+        || !runtime::physical_source(yielded.route).ok().is_some_and(|physical| {
+            matches!(physical.domain, runtime::PhysicalDomain::Provider { domain, .. }
+                if domain.domain == yielded.owner.provider_domain
+                    && domain.generation == yielded.owner.provider_generation)
+        })
+        || !win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
+        || !crate::current_win32k_provider_domain().is_some_and(|provider| {
+            provider.domain == yielded.owner.provider_domain
+                && provider.generation == yielded.owner.provider_generation
+        })
+    {
+        trace_maintenance_transfer(MaintenanceTransferStage::IdentityRefused,
+            nested_ticket, None);
+        return RetainedWaitAdmission::RefusedNoEffect;
+    }
+
+    let Some(reservation) = root_maintenance_owner::reserve_capacity() else {
+        trace_maintenance_transfer(MaintenanceTransferStage::CapacityRefused,
+            nested_ticket, None);
+        return RetainedWaitAdmission::RefusedNoEffect;
+    };
+    let ticket = match root_maintenance_owner::retain(reservation, pending, root_reply) {
+        Ok(ticket) => ticket,
+        Err(_) => {
+            root_maintenance_owner::cancel_reservation(reservation);
+            trace_maintenance_transfer(MaintenanceTransferStage::RetainRefused,
+                nested_ticket, None);
+            return RetainedWaitAdmission::RefusedNoEffect;
+        }
+    };
+    let key = nt_component_suspension::SuspensionKey::root_maintenance(yielded.dispatch.epoch());
+    let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+        pending: PendingComponentDispatch::RootMaintenance(pending),
+        return_target,
+        destination,
+    });
+    let admitted = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .admit_root_maintenance_owned(
+            lane, yielded.reply, yielded.dispatch, key,
+            next_dispatcher_wait_sequence(), yielded.owner, yielded.captured_pass,
+            continuation,
+        ).is_ok();
+    if !admitted {
+        return if root_maintenance_owner::discard_unentered(ticket) {
+            trace_maintenance_transfer(MaintenanceTransferStage::LaneRefused,
+                nested_ticket, Some(ticket));
+            RetainedWaitAdmission::RefusedNoEffect
+        } else {
+            let _ = root_maintenance_owner::quarantine_admission(ticket);
+            trace_maintenance_transfer(MaintenanceTransferStage::LaneRollbackRefused,
+                nested_ticket, Some(ticket));
+            RetainedWaitAdmission::Indeterminate
+        };
+    }
+
+    let acquired = root_maintenance_owner::with_physical(ticket, |physical| physical.acquire())
+        .is_some_and(|result| result.is_ok());
+    if !acquired {
+        let no_effects = root_maintenance_owner::with_physical(ticket, |physical| {
+            physical.acquire_has_no_effects()
+        }).unwrap_or(false);
+        if no_effects
+            && (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .rollback_admission(lane, yielded.reply, key).is_ok()
+            && root_maintenance_owner::discard_unentered(ticket)
+        {
+            trace_maintenance_transfer(MaintenanceTransferStage::PhysicalRefused,
+                nested_ticket, Some(ticket));
+            return RetainedWaitAdmission::RefusedNoEffect;
+        }
+        let _ = root_maintenance_owner::quarantine_admission(ticket);
+        trace_maintenance_transfer(MaintenanceTransferStage::PhysicalUncertain,
+            nested_ticket, Some(ticket));
+        return RetainedWaitAdmission::Indeterminate;
+    }
+    if !root_maintenance_owner::mark_admitted(ticket, key) {
+        let _ = root_maintenance_owner::quarantine_admission(ticket);
+        trace_maintenance_transfer(MaintenanceTransferStage::MarkRefused,
+            nested_ticket, Some(ticket));
+        return RetainedWaitAdmission::Indeterminate;
+    }
+    trace_maintenance_transfer(MaintenanceTransferStage::Admitted,
+        nested_ticket, Some(ticket));
+    RetainedWaitAdmission::Accepted
+}
+
 /// Hand a real later wait to its existing admission owner with the already parked root Reply.
 /// A no-effect refusal leaves the real result and root Reply retained for a later outer turn;
 /// an indeterminate admission fences them permanently instead of replaying the operation.
@@ -1402,14 +1568,14 @@ pub(crate) unsafe fn transfer_genuine_wait(
     handler: *mut ExecNtHandler,
 ) -> bool {
     if handler.is_null() { return false; }
-    let (result, destination) = {
+    let (result, return_target, destination) = {
         let Some(row) = (&*core::ptr::addr_of!(ROWS))
             .get(ticket.index).and_then(Option::as_ref) else { return false; };
         if !exact(row, ticket) || !row.root_parked
             || row.frame.phase() != NestedRestorePhase::ResultRetained
         { return false; }
         let Some(result) = row.result else { return false; };
-        (result, row.destination)
+        (result, row.return_target, row.destination)
     };
     let root_reply = ticket.key.root_reply();
     let row = (&mut *core::ptr::addr_of_mut!(ROWS))
@@ -1443,6 +1609,12 @@ pub(crate) unsafe fn transfer_genuine_wait(
                 if service_wait_expected_owner(next) == Some(ticket.key.owner()) => {
                     service_wait_admit_with_transfer(next, root_reply, origin, destination)
                 }
+            win32k_glue::NestedRestorePumpCompletion::MaintenanceReparked(next) => {
+                maintenance_admit_with_transfer(
+                    ticket, next, root_reply, return_target, origin, destination,
+                    ticket.key.owner(),
+                )
+            }
             _ => RetainedWaitAdmission::RefusedNoEffect,
         };
         match admitted {

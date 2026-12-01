@@ -482,3 +482,84 @@ fn uncertain_nested_wait_admission_retains_original_result_without_retry() {
     }), Err(Error::InvalidPhase));
     assert_eq!(attempts, 2);
 }
+
+#[test]
+fn nested_result_transfers_to_exact_root_maintenance_owner() {
+    use crate::{LanePhase, NestedRestoreFrame, NestedRestoreFrameError as Error,
+        NestedRestoreKey, NestedRestorePhase as Phase, SuspensionKey, SuspensionPhase};
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let lane = dispatch.lane();
+    let reply = f.lanes.binding(lane).unwrap().reply_object;
+    let owner = receive_owner(dispatch);
+    let mut scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let nested = NestedRestoreKey::new(scope.identity(), reply, 501, owner).unwrap();
+    let maintenance = SuspensionKey::root_maintenance(dispatch.epoch());
+    let mut frame = NestedRestoreFrame::prepare(nested, 123_u64);
+    frame.retain(nested).unwrap();
+    frame.begin_retry(nested).unwrap();
+    f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
+    frame.acknowledge_restored(nested).unwrap();
+    frame.begin_receive(nested).unwrap();
+    assert_eq!(frame.record_receive_result(nested, 456), Ok(123));
+
+    let wrong_root = NestedRestoreKey::new(scope.identity(), reply, 502, owner).unwrap();
+    assert_eq!(frame.transfer_result_no_effects(wrong_root, Ok::<_, u64>),
+        Err(Error::InvalidIdentity));
+    assert_eq!(frame.continuation_ref(nested), Ok(&456));
+
+    // The lane rejects a different physical Reply without taking the returned result.
+    assert_eq!(frame.transfer_result_no_effects(nested, |result| {
+        f.lanes.admit_root_maintenance_owned(
+            lane, reply + 1, dispatch, maintenance, 1, owner, 8, result,
+        ).map_err(|(_, result)| result)
+    }), Err(Error::RefusedNoEffects));
+    assert_eq!(frame.phase(), Phase::ResultRetained);
+    assert_eq!(frame.continuation_ref(nested), Ok(&456));
+    assert_eq!(f.lanes.phase(lane), Ok(LanePhase::Running));
+    assert_eq!(f.lanes.suspension_count(lane), Ok(0));
+
+    frame.transfer_result_no_effects(nested, |result| {
+        f.lanes.admit_root_maintenance_owned(
+            lane, reply, dispatch, maintenance, 1, owner, 8, result,
+        ).map_err(|(_, result)| result)
+    }).unwrap();
+    assert_eq!(frame.phase(), Phase::Consumed);
+    assert_eq!(frame.continuation_ref(nested), Err(Error::InvalidPhase));
+    assert_eq!(f.lanes.phase(lane), Ok(LanePhase::Suspended));
+    let parked = f.lanes.frame(lane, maintenance).unwrap().unwrap();
+    assert_eq!(parked.continuation, 456);
+    assert_eq!(parked.phase, SuspensionPhase::MaintenanceWaiting { captured_pass: 8 });
+}
+
+#[test]
+fn uncertain_nested_to_maintenance_transfer_keeps_result_quarantined() {
+    use crate::{NestedRestoreFrame, NestedRestoreFrameError as Error, NestedRestoreKey,
+        NestedRestorePhase as Phase, NestedRestoreTransferRefusal as Refusal};
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    let mut scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let nested = NestedRestoreKey::new(scope.identity(), reply, 501,
+        receive_owner(dispatch)).unwrap();
+    let mut frame = NestedRestoreFrame::prepare(nested, 123_u64);
+    frame.retain(nested).unwrap();
+    frame.begin_retry(nested).unwrap();
+    f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
+    frame.acknowledge_restored(nested).unwrap();
+    frame.begin_receive(nested).unwrap();
+    assert_eq!(frame.record_receive_result(nested, 456), Ok(123));
+
+    assert_eq!(frame.transfer_result_with(nested, |result| {
+        assert_eq!(*result, 456);
+        Err::<(), _>(Refusal::Indeterminate)
+    }), Err(Error::Indeterminate));
+    assert_eq!(frame.phase(), Phase::Quarantined);
+    assert_eq!(frame.continuation_ref(nested), Ok(&456));
+    assert_eq!(frame.transfer_result_no_effects(nested, Ok::<_, u64>),
+        Err(Error::InvalidPhase));
+}

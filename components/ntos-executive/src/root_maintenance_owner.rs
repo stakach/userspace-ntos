@@ -37,6 +37,7 @@ enum State {
     Retained,
     Admitted,
     Resuming,
+    Quarantined,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,7 +199,60 @@ pub(crate) unsafe fn with_physical<T>(
     use_hold: impl FnOnce(&mut PhysicalExecutionHold) -> T,
 ) -> Option<T> {
     let row = row_mut(ticket)?;
+    if row.state == State::Quarantined { return None; }
     Some(use_hold(&mut row.physical))
+}
+
+/// Discard a checkpoint that never entered physical execution and whose pure admission was
+/// either refused or rolled back. A slot is reusable only after the exact dispatch is running
+/// again with no maintenance frame or other suspension left behind.
+pub(crate) unsafe fn discard_unentered(ticket: RootMaintenanceTicket) -> bool {
+    let Some(held) = row(ticket) else { return false; };
+    if held.state != State::Retained
+        || !held.physical.acquire_has_no_effects()
+        || held.continuation.is_some()
+        || held.key.is_some()
+        || held.callback.is_some()
+        || held.post_pump.is_some()
+        || held.callback_token.is_some()
+        || held.next_repark.is_some()
+    { return false; }
+
+    let lane = ticket.dispatch.lane();
+    let lanes = &*core::ptr::addr_of!(super::COMPONENT_SUSPENSIONS);
+    if ticket.route.identity().lane != lane
+        || held.pending.snapshot.dispatch.lane != lane
+        || lanes.phase(lane) != Ok(nt_component_suspension::LanePhase::Running)
+        || lanes.active_dispatch_identity(lane) != Ok(Some(ticket.dispatch))
+        || lanes.peer_route(lane) != Ok(Some(ticket.route))
+        || !lanes.binding(lane).is_ok_and(|binding| {
+            binding.reply_object == ticket.reply
+                && binding.executor_id == held.pending.snapshot.channel.tcb
+                && binding.executor_id == ticket.route.identity().executor
+                && binding.receive_endpoint == held.pending.snapshot.channel.fault_ep
+                && binding.receive_endpoint == ticket.route.endpoint()
+        })
+        || lanes.suspension_count(lane) != Ok(0)
+        || lanes.external_depth(lane) != Ok(0)
+    { return false; }
+
+    // A successor retained by an older checkpoint cannot be recycled independently.
+    let rows = &mut *core::ptr::addr_of_mut!(ROWS);
+    if rows.iter().any(|slot| matches!(slot,
+        Some(Slot::Active(row)) if row.next_repark == Some(ticket)))
+    { return false; }
+    rows[ticket.index] = None;
+    true
+}
+
+/// Fence an uncertain admission without releasing its Reply, continuation, or physical hold.
+/// No ready, returned, repark, or terminal selector accepts this state.
+pub(crate) unsafe fn quarantine_admission(ticket: RootMaintenanceTicket) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state == State::Quarantined { return true; }
+    if row.state != State::Retained { return false; }
+    row.state = State::Quarantined;
+    true
 }
 
 pub(crate) unsafe fn store_continuation(

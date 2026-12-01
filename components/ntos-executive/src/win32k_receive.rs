@@ -158,6 +158,7 @@ pub(crate) enum NestedRestorePumpCompletion {
     NestedReparked(PendingNestedRestoreDispatch),
     ReceiveReparked(PendingReceiveDispatch),
     ServiceReparked(PendingServiceWaitDispatch),
+    MaintenanceReparked(PendingRootMaintenanceDispatch),
     RetainedFailure(u32),
 }
 
@@ -167,34 +168,81 @@ pub(crate) enum NestedRestorePumpCompletion {
 pub(crate) unsafe fn settle_nested_restore_result(
     pending: PendingNestedRestoreDispatch,
 ) -> NestedRestorePumpCompletion {
+    use nt_component_suspension::{classify_nested_receive_yield,
+        NestedReceiveDisposition as YieldDisposition, NestedReceiveYields};
     let mut pump = pending.snapshot.pump;
     let snapshot = pending.snapshot;
-    if pump.provider_wait_capture_refusal.is_some() {
-        // The nested owner still retains the complete returned snapshot and bound Reply.
-        return NestedRestorePumpCompletion::RetainedFailure(nt_process::STATUS_INVALID_PARAMETER);
-    }
-    if pump.nested_restore_yield.is_some() || pump.nested_restore_quarantined.is_some() {
-        let mut next = pending;
-        next.snapshot.shared_resume = snapshot.shared_resume;
-        return NestedRestorePumpCompletion::NestedReparked(next);
-    }
-    if let Some(yielded) = pump.receive_yield() {
-        return NestedRestorePumpCompletion::ReceiveReparked(PendingReceiveDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                shared_resume: yielded.shared_resume,
-                ..snapshot
-            },
-        });
-    }
-    if let Some(yielded) = pump.service_wait_yield {
-        return NestedRestorePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                shared_resume: snapshot.shared_resume,
-                ..snapshot
-            },
-        });
+    let receive_yield = pump.receive_yield();
+    let first = classify_nested_receive_yield(NestedReceiveYields {
+        status: pump.status as u32,
+        completed: pump.completed,
+        capture_refused: pump.provider_wait_capture_refusal.is_some(),
+        nested: pump.nested_restore_yield.is_some()
+            || pump.nested_restore_quarantined.is_some(),
+        receive: receive_yield.is_some(),
+        service_wait: pump.service_wait_yield.is_some(),
+        maintenance: pump.maintenance_yield.is_some(),
+    });
+    match first {
+        YieldDisposition::CaptureRefused => {
+            // The nested owner still retains the complete returned snapshot and bound Reply.
+            return NestedRestorePumpCompletion::RetainedFailure(
+                nt_process::STATUS_INVALID_PARAMETER);
+        }
+        YieldDisposition::Nested => {
+            let mut next = pending;
+            next.snapshot.shared_resume = snapshot.shared_resume;
+            return NestedRestorePumpCompletion::NestedReparked(next);
+        }
+        YieldDisposition::Receive => {
+            let Some(yielded) = receive_yield else {
+                return NestedRestorePumpCompletion::RetainedFailure(
+                    nt_process::STATUS_INVALID_PARAMETER);
+            };
+            return NestedRestorePumpCompletion::ReceiveReparked(PendingReceiveDispatch {
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    shared_resume: yielded.shared_resume,
+                    ..snapshot
+                },
+            });
+        }
+        YieldDisposition::ServiceWait => {
+            let Some(yielded) = pump.service_wait_yield else {
+                return NestedRestorePumpCompletion::RetainedFailure(
+                    nt_process::STATUS_INVALID_PARAMETER);
+            };
+            return NestedRestorePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    shared_resume: snapshot.shared_resume,
+                    ..snapshot
+                },
+            });
+        }
+        YieldDisposition::Maintenance => {
+            let Some(yielded) = pump.maintenance_yield else {
+                return NestedRestorePumpCompletion::RetainedFailure(
+                    nt_process::STATUS_INVALID_PARAMETER);
+            };
+            return NestedRestorePumpCompletion::MaintenanceReparked(
+                PendingRootMaintenanceDispatch {
+                    yielded,
+                    snapshot: SuspendedPumpSnapshot {
+                        pump,
+                        callback_token: None,
+                        shared_resume: capture_shared_resume_snapshot(
+                            snapshot.dispatch, snapshot.client,
+                        ),
+                        ..snapshot
+                    },
+                });
+        }
+        YieldDisposition::Conflicting => {
+            // More than one reported yield cannot claim the returned Reply.
+            return NestedRestorePumpCompletion::RetainedFailure(pump.status as u32);
+        }
+        YieldDisposition::Settle => {}
     }
     pump.dispatch_return = capture_win32k_dispatch_return(
         pump.dispatch_return_receipt,

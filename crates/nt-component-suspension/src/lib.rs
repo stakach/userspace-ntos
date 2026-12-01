@@ -52,6 +52,10 @@ pub use no_entry_admission_wait::{
     NoEntryAdmissionOutcome, NoEntryAdmissionSource, NoEntryAdmissionWait,
 };
 mod nested_child_redrive;
+mod nested_receive_classification;
+pub use nested_receive_classification::{
+    classify_nested_receive_yield, NestedReceiveDisposition, NestedReceiveYields,
+};
 pub use nested_child_redrive::{
     combine_nested_child_redrives, fold_nested_child_redrive, nested_child_redrive, nested_rows_pass,
     AdmissionCounts, NestedChildDecision, NestedChildRedrive, NestedRowAttempt,
