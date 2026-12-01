@@ -9510,6 +9510,13 @@ const WDM_X64_IO_STACK_COPY_TO_NEXT_BYTES: u64 = WDM_X64_IO_STACK_COMPLETION_ROU
 const WDM_X64_SL_PENDING_RETURNED: u8 = 0x01;
 const WDM_X64_SL_ERROR_RETURNED: u8 = 0x02;
 
+/// Preserve the lower stack's pending return for the completion cursor, including when the
+/// provider has already published terminal IoStatus before this CallDriver frame resumes.
+unsafe fn mark_forwarded_stack_pending_returned(next: u64) {
+    let control = (next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8;
+    write_unaligned(control, read_unaligned(control) | WDM_X64_SL_PENDING_RETURNED);
+}
+
 const WDM_X64_IO_TYPE_IRP: u16 = 6;
 const IO_TYPE_CSQ_IRP_CONTEXT: u32 = 1;
 const IO_TYPE_CSQ: u32 = 2;
@@ -10443,8 +10450,7 @@ impl ForwardProjectionCaller {
         write_unaligned((irp + 0xb8) as *mut u64, next);
         write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
         if self.typed && status as u32 == STATUS_PENDING {
-            let control = (next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8;
-            write_unaligned(control, read_unaligned(control) | WDM_X64_SL_PENDING_RETURNED);
+            mark_forwarded_stack_pending_returned(next);
             hosted_forward_origin::arm_pending(self.label, irp, token);
             return STATUS_PENDING as i32;
         }
@@ -10632,8 +10638,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     device,
                 );
                 if status as u32 == STATUS_PENDING {
-                    let stack_control = (next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8;
-                    write_unaligned(stack_control, read_unaligned(stack_control) | WDM_X64_SL_PENDING_RETURNED);
+                    mark_forwarded_stack_pending_returned(next);
                     hosted_forward_origin::arm_pending(FSD_SERVICE_CONNECT_FORWARD_LABEL, irp, token);
                     return STATUS_PENDING as i32;
                 }
@@ -10743,8 +10748,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 device,
             );
             if status as u32 == STATUS_PENDING {
-                let control = (next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8;
-                write_unaligned(control, read_unaligned(control) | WDM_X64_SL_PENDING_RETURNED);
+                mark_forwarded_stack_pending_returned(next);
                 hosted_forward_origin::arm_pending(forward_label, irp, token);
                 return STATUS_PENDING as i32;
             }
@@ -10955,6 +10959,9 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     current_location_after_forward,
                 );
                 write_unaligned((irp + 0xb8) as *mut u64, next);
+                if status as u32 == STATUS_PENDING {
+                    mark_forwarded_stack_pending_returned(next);
+                }
                 let _ = complete_hosted_irp(irp);
                 let (ack_label, ack_status, _, _, _) = call_on4(
                     (FSD_SERVICE_LOWER_PNP_FORWARD_LABEL << 12) | 4,
