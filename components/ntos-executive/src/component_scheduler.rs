@@ -744,6 +744,27 @@ unsafe fn drive_entered_pump(
     let mut entered = entered;
     while entered.result.scheduler_yielded {
         match drive_scheduler_receive_once(scope, &mut entered, timeline.as_mut(), observed_owner) {
+            SchedulerReceiveIteration::Continue if entered.result.scheduler_yielded
+                && entered.channel.child_work_capable =>
+            {
+                use crate::spawn_hosts::shared_ingress::owner::runtime;
+                // The typed caller owns this entered pump and its parked parent. Give root
+                // one turn before servicing a renewed yield, so other work can wake it.
+                // Shared receive may have adopted a new Call: authenticate its Reply now.
+                let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+                let reply = entered.route.and_then(|route| runtime::current_reply(route).ok());
+                if dispatch.is_none() || reply != Some(entered.result.reply_cap)
+                    || entered.result.reply_cap == 0
+                {
+                    refusal::retain_uncertain(refusal::Invariant::YieldedCanonicalReply,
+                        &mut entered.channel, &mut entered.result, entered.parent.is_some());
+                    break;
+                }
+                entered.channel.reply_cap = entered.result.reply_cap;
+                return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
+                    entered, dispatch,
+                });
+            }
             SchedulerReceiveIteration::Continue => {}
             SchedulerReceiveIteration::Stop => break,
             SchedulerReceiveIteration::Retained(pending) =>
