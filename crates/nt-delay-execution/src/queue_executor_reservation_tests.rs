@@ -236,3 +236,60 @@ fn exhausted_due_attempt_identity_retains_entered_claim() {
         "entered due remains retained, not spuriously scheduled with a wrapped identity"
     );
 }
+
+#[test]
+fn executor_cancel_enters_only_the_exact_waiting_row() {
+    let mut queue = Queue::<u64>::new();
+    let reservation = queue
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    let waiting =
+        unsafe { queue.activate_reserved_executor_after_park(reservation, 42, activation(11)) }
+            .unwrap();
+    let mut foreign = Queue::<u64>::new();
+    let foreign_reservation = foreign
+        .reserve_executor_wait(executor_waiter(42, 11))
+        .unwrap();
+    let foreign_waiting = unsafe {
+        foreign.activate_reserved_executor_after_park(foreign_reservation, 42, activation(11))
+    }
+    .unwrap();
+    assert_eq!(
+        queue.begin_executor_cancel_waiting_exact(foreign.identity().unwrap(), foreign_waiting),
+        None
+    );
+    let identity = queue.identity().unwrap();
+    let mut wrong = waiting;
+    wrong.activation = activation(12);
+    assert_eq!(
+        queue.begin_executor_cancel_waiting_exact(identity, wrong),
+        None
+    );
+    let cancel = queue
+        .begin_executor_cancel_waiting_exact(identity, waiting)
+        .expect("exact waiting executor row may enter cancellation");
+    assert_eq!(
+        queue.begin_executor_cancel_waiting_exact(identity, waiting),
+        None
+    );
+    assert!(queue.cancel_claim_is_current(cancel));
+    assert_eq!(queue.finish_cancel_exact(cancel, true), Some(waiting));
+
+    let reservation = queue
+        .reserve_executor_wait(executor_waiter(42, 12))
+        .unwrap();
+    let replacement =
+        unsafe { queue.activate_reserved_executor_after_park(reservation, 42, activation(12)) }
+            .unwrap();
+    assert!(replacement.sequence > waiting.sequence);
+    assert_eq!(
+        queue.begin_executor_cancel_waiting_exact(identity, waiting),
+        None
+    );
+    let due = queue.begin_executor_due(now()).unwrap();
+    assert_eq!(
+        queue.begin_executor_cancel_waiting_exact(identity, replacement),
+        None
+    );
+    assert!(queue.due_claim_is_current(due));
+}

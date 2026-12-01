@@ -595,6 +595,30 @@ impl<E: Copy + Eq> Queue<E> {
         })
     }
 
+    /// Enter cancellation only for this queue's exact waiting executor row. An entered due
+    /// effect must settle through its worker; changing it to CancelEntered would invalidate
+    /// the due claim while its private Call and hosted Reply remain outstanding.
+    pub fn begin_executor_cancel_waiting_exact(
+        &mut self,
+        queue_identity: NonZeroU64,
+        waiter: Waiter<E>,
+    ) -> Option<CancelClaim<E>> {
+        if self.identity != queue_identity.get() || !matches!(waiter.owner, WaitOwner::Executor(_))
+        {
+            return None;
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.waiter == waiter && slot.phase == WaitPhase::Waiting)?;
+        slot.phase = WaitPhase::CancelEntered;
+        Some(CancelClaim {
+            queue_identity: self.identity,
+            waiter: slot.waiter,
+        })
+    }
+
     /// Confirm that this queue still retains the exact entered cancellation. A copied claim
     /// from another queue or a retired row cannot authorize an executor teardown effect.
     pub fn cancel_claim_is_current(&self, claim: CancelClaim<E>) -> bool {
