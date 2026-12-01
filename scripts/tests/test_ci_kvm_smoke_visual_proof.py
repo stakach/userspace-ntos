@@ -492,6 +492,21 @@ class VisualProofTests(unittest.TestCase):
         self.assertFalse(contains_ver_result("Command Prompt\n!!!! C:\\Users\\User>ver\n"
                                              "Microsoft Windows [Version 10.0.26100.1]\n"))
 
+    def test_recorded_46562361186_ver_keeps_command_and_version_evidence(self):
+        # Exact full-frame OCR from the 7/7 desktop interaction, original PPM SHA-256:
+        # 9277ffd2b2c6914982870dab183e969c6604b124e4a31469f22780c8d0c18351.
+        # The original framebuffer visibly spells Microsoft Windows; sparse OCR loses
+        # its narrow i and inserts spaces around the version punctuation.
+        transcript = ("Command Prompt\nC:\\Users\\User>ver\n"
+                      "Mcrosoft Windows [Version 10. 0. 26100. 1]\n"
+                      "C:\\Users\\User>\n")
+        self.assertTrue(contains_ver_result(transcript))
+        # The same PPM decoded by the local Tesseract package reads Wondows.
+        self.assertTrue(contains_ver_result(transcript.replace("Windows [Version", "Wondows [Version")))
+        self.assertFalse(contains_ver_result(transcript.replace(">ver", ">dir")))
+        self.assertFalse(contains_ver_result(transcript.replace("Mcrosoft Windows", "Unrelated text")))
+        self.assertFalse(contains_ver_result(transcript.replace("[Version 10. 0. 26100. 1]", "[Version unknown]")))
+
     def test_recorded_ready_prompt_ignores_separate_punctuation_spillover(self):
         # Original full step-6 PPM SHA-256 from mainline run 45248027167:
         # 2cb84c651432283ecf1e3e4bcae3209a2326a5ddb285712b6ff8d54df7e835dc.

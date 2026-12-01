@@ -14,7 +14,10 @@ except ImportError:
 
 OCR_PUNCT_PREFIX = r"[ \t]*[^\w\s]{0,3}[ \t]*"
 COMMAND = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>[ \t]*ver[ \t]*$")
-RESULT = re.compile(r"(?im)^[ \t]*Microsoft Windows[ \t]*\[Version[ \t]+\d+(?:\.\d+)+\][ \t]*$")
+# Sparse full-frame OCR drops the narrow i in Microsoft, can read Windows as
+# Wondows, and inserts spaces around version dots on the saved 7/7 frame.
+# Keep the product words, version digits, brackets, and whole result line anchored.
+RESULT = re.compile(r"(?im)^[ \t]*M(?:i)?crosoft W[io]ndows[ \t]*\[Version[ \t]+\d+(?:[ \t]*\.[ \t]*\d+)+\][ \t]*$")
 ATTRIB_COMMAND = re.compile(
     r"(?im)^" + OCR_PUNCT_PREFIX +
     r"(?P<directory>[a-z]:\\[^\r\n>]*)>[ \t]*attrib[ \t]+(?P<name>[a-z0-9._-]+)[ \t]*$"
