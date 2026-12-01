@@ -39,7 +39,8 @@ START_SEARCH_BOX = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX +
 # Keep the title anchored and limit that prefix so console text cannot pass.
 SEARCH_RESULT_PREFIX = r"[ \t]*(?:[0-9]{1,2}[)\].][ \t]*)?[^\w\s]{0,3}[ \t]*"
 SEARCH_COMMAND_PROMPT = re.compile(r"(?im)^" + SEARCH_RESULT_PREFIX + r"Command Prompt[ \t]*$")
-SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut down[ \t]*$")
+# Sparse OCR may also join the painted Shut down word boundary.
+SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut[ \t]*down\.?[ \t]*$")
 # Pinned 1024x768 LiberNT Start edit interior. The full-frame sparse OCR has
 # misread its tiny text; a doubled crop reads the exact query on saved frames.
 SEARCH_QUERY_CROP = (17, 683, 210, 702)

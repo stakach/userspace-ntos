@@ -402,6 +402,8 @@ class VisualProofTests(unittest.TestCase):
         # it does not paint a standalone "Programs" heading in search mode.
         results = "Command Prompt\ncommand\nShut down\n"
         recorded_search = "2) Command Prompt\nUser\n\u00bb\n\u2018command\nShut down\n"
+        joined_shutdown = "2) command Prompt\n\u2018command\nShutdown\n"
+        punctuated_shutdown = "=) command Prompt\n\u2018command\nShutdown.\n"
         self.assertTrue(contains_start_menu_search_box(menu))
         # Tesseract on the actual 45425894277 Start screenshot includes
         # Explorer's chevron as a prefix to the All Programs line.
@@ -417,6 +419,12 @@ class VisualProofTests(unittest.TestCase):
         # Actual 45439719217 OCR read the shortcut icon as "2)" and the edit
         # caret as a leading quote, though both are plainly visible.
         self.assertTrue(contains_command_prompt_search_result(recorded_search))
+        # Exact OCR from same-disk run 46555840825 joined the Shutdown
+        # word boundary although the visible Start menu showed both controls.
+        self.assertTrue(contains_command_prompt_search_result(joined_shutdown))
+        # The same saved framebuffer reads with a trailing punctuation glyph
+        # under the local OCR build; the shortcut title remains exact.
+        self.assertTrue(contains_command_prompt_search_result(punctuated_shutdown))
         self.assertFalse(contains_command_prompt_search_result(menu))
         self.assertFalse(contains_command_prompt_search_result(
             "command\nNo items match your search.\n"))
