@@ -30,6 +30,7 @@ ATTRIB_RETURNED = re.compile(
 )
 NEXT_PROMPT = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>")
 READY_TITLE = re.compile(r"(?im)^[^\w\r\n]{0,3}Command Prompt[ \t]*$")
+READY_BANNER = re.compile(r"(?im)\bLiberNT[ \t]*\[Version[ \t]+\d")
 # Sparse-text OCR may join up to three punctuation glyphs from adjacent desktop
 # text to the prompt line, and read the block cursor as a trailing comma. Keep
 # the drive-path token and line tail anchored so typed commands still fail.
@@ -47,6 +48,10 @@ SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut[ \t]*dow
 # Pinned 1024x768 LiberNT Start edit interior. The full-frame sparse OCR has
 # misread its tiny text; a doubled crop reads the exact query on saved frames.
 SEARCH_QUERY_CROP = (17, 683, 210, 702)
+# Original pixels covering the foreground console in the pinned 1024x768
+# desktop. Full-frame sparse OCR may mix the older console and Start menu into
+# the new window; the cropped block OCR preserves its title, banner and prompt.
+READY_CONSOLE_CROP = (130, 130, 760, 610)
 # On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
 # caret at x=19, y=684..699 inside the Start search edit. Both successful
 # boots of KVM 46193293774 show it; the unfocused 46199510408 frame does not.
@@ -271,7 +276,34 @@ def _prove_image(image, predicate, missing):
 
 def prove_ready_prompt(image):
     """Require a visible ready Command Prompt before any test command is typed."""
-    return _prove_image(image, contains_ready_prompt, "ready Command Prompt not visible")
+    proof = _prove_image(image, contains_ready_prompt,
+                         "ready Command Prompt not visible")
+    if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
+        return proof
+    try:
+        frame = crop_ppm(image, *READY_CONSOLE_CROP)
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+            input=frame, capture_output=True, timeout=20, check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return VisualProof(False, proof.ocr_text, f"foreground OCR unavailable: {error}",
+                           proof.image_name, proof.image_sha256, fatal=True)
+    foreground = (result.stdout.decode("utf-8", errors="replace")
+                  if isinstance(result.stdout, bytes) else result.stdout)
+    transcript = proof.ocr_text + "\nforeground crop:\n" + foreground
+    if result.returncode != 0:
+        stderr = (result.stderr.decode("utf-8", errors="replace")
+                  if isinstance(result.stderr, bytes) else result.stderr)
+        return VisualProof(False, transcript,
+                           f"foreground OCR failed ({result.returncode}): {stderr.strip()}",
+                           proof.image_name, proof.image_sha256, fatal=True)
+    title = re.search(r"(?i)\bCommand Prompt\b", foreground)
+    banner = READY_BANNER.search(foreground, title.end()) if title else None
+    ready = READY_PROMPT.search(foreground, banner.end()) if banner else None
+    return VisualProof(ready is not None, transcript,
+                       "" if ready else proof.error,
+                       proof.image_name, proof.image_sha256)
 
 
 def prove_basicproof_create_input(image):

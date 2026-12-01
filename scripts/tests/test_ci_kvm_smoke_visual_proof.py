@@ -544,6 +544,61 @@ class VisualProofTests(unittest.TestCase):
             self.assertFalse(rejected.passed)
             self.assertEqual(rejected.image_sha256, proof.image_sha256)
 
+    def test_saved_overlapped_console_needs_foreground_crop(self):
+        # KVM 46576041183 reached Explorer, but sparse OCR misread the new
+        # console's prompt. The preceding Start result still shows an older
+        # console and must never be accepted as the newly launched one.
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            ("command_prompt_search_before_46576041183.ppm.gz",
+             "6b1637ae7df7ea496ac045885fa1d24ba36d29f4a72c133d4081fa429484349c",
+             "‘Command Prompt\nAPPLAUNCH_DONE\n",
+             "APPLAUNCH_NO_DISK\nAPPLAUNCH_DONE\n", False),
+            ("command_prompt_ready_after_46576041183.ppm.gz",
+             "0c2c3de782d8ef82371ab41c4e5a5913e949f6403339223230298d5daa23e6c5",
+             "‘Command Prompt\nLiberNT [Version 0.4.17]\nC:\\Ubers\\ User,\n",
+             "Command Prompt\nLiberNT [Version 0.4.17]\nC:\\Users\\User>,\n", True),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for filename, digest, sparse, foreground, expected in cases:
+                with self.subTest(frame=filename):
+                    image = Path(directory) / filename.removesuffix(".gz")
+                    image.write_bytes(gzip.decompress((fixtures / filename).read_bytes()))
+                    self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                        ocr.side_effect = (
+                            subprocess.CompletedProcess([], 0, sparse, ""),
+                            subprocess.CompletedProcess([], 0, foreground, ""),
+                        )
+                        proof = prove_ready_prompt(image)
+                    self.assertEqual(proof.passed, expected)
+                    self.assertEqual(proof.image_sha256, digest)
+                    if expected:
+                        self.assertEqual(len(ocr.call_args_list), 2)
+                        self.assertEqual(ocr.call_args_list[1].args[0][-1], "6")
+                        self.assertEqual(ocr.call_args_list[1].kwargs["input"],
+                                         crop_ppm(image, 130, 130, 760, 610))
+                        self.assertIn("C:\\Users\\User>", proof.ocr_text)
+
+    def test_cropped_old_or_typed_prompt_cannot_prove_ready(self):
+        image_bytes = b"P6\n1 1\n255\n\0\0\0"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "console.ppm"
+            image.write_bytes(image_bytes)
+            for sparse, foreground in (
+                ("old console title only\n", "LiberNT [Version 0.4]\nC:\\Users\\User>\n"),
+                ("Command Prompt\n", "LiberNT [Version 0.4]\nC:\\Users\\User>ver\n"),
+                ("Command Prompt\n", "C:\\Users\\User>\n"),
+            ):
+                with self.subTest(sparse=sparse, foreground=foreground), \
+                     patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=image_bytes), \
+                     patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                    ocr.side_effect = (
+                        subprocess.CompletedProcess([], 0, sparse, ""),
+                        subprocess.CompletedProcess([], 0, foreground, ""),
+                    )
+                    self.assertFalse(prove_ready_prompt(image).passed)
+
     def test_recorded_boot_one_result_is_visible_but_obscured_boot_two_is_not(self):
         self.assertTrue(contains_ver_result(BOOT1_OCR))
         self.assertFalse(contains_ver_result(BOOT2_OCR))
