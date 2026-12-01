@@ -213,9 +213,4 @@ impl RootIoctlOutputTarget {
         }
     }
 
-    /// Buffered IOCTL publication still uses its older boolean target contract. Keep that
-    /// caller working until its retained terminal owner handles Busy separately.
-    pub(crate) unsafe fn is_live(self) -> bool {
-        self.try_is_live().unwrap_or(false)
-    }
 }

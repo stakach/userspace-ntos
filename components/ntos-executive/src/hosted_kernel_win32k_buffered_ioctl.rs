@@ -50,11 +50,14 @@ enum OutputTarget {
 }
 
 impl OutputTarget {
-    unsafe fn address_if_live(&self) -> Option<u64> {
+    unsafe fn try_address_if_live(&self)
+        -> Result<Option<u64>, crate::win32k_subsystem::RootPoolError>
+    {
         match self {
-            Self::None => Some(0),
-            Self::Stack(alias) => Some(*alias),
-            Self::Stable(target) => target.is_live().then(|| target.address()),
+            Self::None => Ok(Some(0)),
+            Self::Stack(alias) => Ok(Some(*alias)),
+            Self::Stable(target) => target.try_is_live()
+                .map(|live| live.then(|| target.address())),
         }
     }
 }
@@ -823,6 +826,7 @@ impl CapturedWork {
         if crate::win32k_glue::win32k_stack_alias_for_route(self.route, self.iosb_va, 16)
             != Some(self.iosb_alias)
         {
+            self.uncertain = true;
             return false;
         }
         let output_address = match &self.target {
@@ -832,18 +836,24 @@ impl CapturedWork {
                     self.output_va,
                     self.output.len() as u64,
                 ) else {
+                    self.uncertain = true;
                     return false;
                 };
                 if live_alias != *alias {
+                    self.uncertain = true;
                     return false;
                 }
                 live_alias
             }
             other => {
-                let Some(address) = other.address_if_live() else {
-                    return false;
-                };
-                address
+                match other.try_address_if_live() {
+                    Ok(Some(address)) => address,
+                    Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return false,
+                    Ok(None) | Err(_) => {
+                        self.uncertain = true;
+                        return false;
+                    }
+                }
             }
         };
         let bytes = self
