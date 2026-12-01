@@ -603,20 +603,38 @@ impl Work {
             self.relation.is_some() as u64 | ((self.relation_packet.is_some() as u64) << 1), self.relation_transferred as u64]
     }
 
-    unsafe fn source_live(&self) -> bool {
-        crate::win32k_subsystem::provider_pool_packet_lease_live(self.source)
-            && self.source.native_identity().allocation_generation == self.source_generation
+    unsafe fn source_live(&self) -> Result<bool, crate::win32k_subsystem::RootPoolError> {
+        if self.source.native_identity().allocation_generation != self.source_generation {
+            return Ok(false);
+        }
+        crate::win32k_subsystem::try_provider_pool_packet_lease_live(self.source)
     }
 
-    unsafe fn relation_live(&self) -> bool {
-        crate::win32k_subsystem::provider_pool_packet_lease_live(self.relation_allocation)
-            && self.relation_allocation.native_identity().allocation_generation
-                == self.relation_generation
+    unsafe fn relation_live(&self) -> Result<bool, crate::win32k_subsystem::RootPoolError> {
+        if self.relation_allocation.native_identity().allocation_generation != self.relation_generation {
+            return Ok(false);
+        }
+        crate::win32k_subsystem::try_provider_pool_packet_lease_live(self.relation_allocation)
+    }
+
+    fn retain_liveness(&mut self, live: Result<bool, crate::win32k_subsystem::RootPoolError>) -> bool {
+        match live {
+            Ok(true) => true,
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => false,
+            Ok(false) | Err(_) => {
+                self.indeterminate = true;
+                false
+            }
+        }
     }
 
     unsafe fn enter(&mut self) -> bool {
+        if self.indeterminate { return false; }
         if self.entered { return true; }
-        if !self.source_live() || !self.relation_live()
+        let source_live = self.source_live();
+        if !self.retain_liveness(source_live) { return false; }
+        let relation_live = self.relation_live();
+        if !self.retain_liveness(relation_live)
             || self.target.validate(io_manager_mut()).is_err() {
             return false;
         }
@@ -709,17 +727,25 @@ impl Work {
     }
 
     unsafe fn prepare_relation(&mut self) -> bool {
+        if self.indeterminate { return false; }
         if self.terminal.is_some() { return true; }
-        let receipt = self.receipt.as_ref().expect("terminal PnP receipt");
-        if !receipt.status().is_success() {
-            if receipt.information() != 0 { return false; }
-            self.terminal = Some((receipt.status().raw() as u32, 0));
+        let (status, information) = {
+            let receipt = self.receipt.as_ref().expect("terminal PnP receipt");
+            (receipt.status(), receipt.information())
+        };
+        if !status.is_success() {
+            if information != 0 { return false; }
+            self.terminal = Some((status.raw() as u32, 0));
             return true;
         }
-        if !self.source_live() || !self.relation_live()
+        let source_live = self.source_live();
+        if !self.retain_liveness(source_live) { return false; }
+        let relation_live = self.relation_live();
+        if !self.retain_liveness(relation_live)
             || self.target.validate(io_manager_mut()).is_err() {
             return false;
         }
+        let receipt = self.receipt.as_ref().expect("terminal PnP receipt");
         self.relation_claimed = true;
         if self.source_allocation.is_none() {
             let Some(source_allocation) = hosted_driver_relation_source::DriverRelationSource::capture(
@@ -773,11 +799,12 @@ impl Work {
             Err(crate::win32k_device_consumer::ProjectionError::Status(_)) => return false,
         };
         self.projected_pdo = Some(projected_pdo);
+        let relation_live = self.relation_live();
+        if !self.retain_liveness(relation_live) { return false; }
+        let receipt = self.receipt.as_ref().expect("terminal PnP receipt");
         let source_allocation = self.source_allocation.as_ref()
             .expect("claimed PnP source allocation");
-        if !source_allocation.validate() || !self.relation_live() {
-            return false;
-        }
+        if !source_allocation.validate() { return false; }
         let relation_bytes = nt_pnp_manager::TARGET_DEVICE_RELATIONS_X64_BYTES as u64;
         let source_arena = ProviderArenaIdentity {
             id: 1, generation: source_allocation.generation(),
@@ -850,7 +877,10 @@ impl Work {
         if self.indeterminate { return false; }
         let (status, information) = self.terminal.expect("PnP terminal result");
         if self.terminal_packet.is_none() {
-            if !self.source_live() || !self.relation_live() { return false; }
+            let source_live = self.source_live();
+            if !self.retain_liveness(source_live) { return false; }
+            let relation_live = self.relation_live();
+            if !self.retain_liveness(relation_live) { return false; }
             let handoff = wire::SourcePnpTerminalHandoff {
                 delivery: if self.pending { wire::TerminalDelivery::Pending } else { wire::TerminalDelivery::Inline },
                 nonce: self.nonce, token: self.token, source_irp_va: self.source_address,
