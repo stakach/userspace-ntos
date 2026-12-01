@@ -32,6 +32,27 @@ fn queue(deadline: Deadline) -> Queue {
     queue
 }
 
+fn executor_queue(deadline: Deadline) -> Queue<u64> {
+    let mut queue = Queue::new();
+    queue.insert(Waiter {
+        deadline,
+        sequence: 0,
+        owner: WaitOwner::Executor(83),
+        thread_id: 24,
+        badge: 30,
+        activation: WaitActivation {
+            process: nt_types::ProcessIdentity {
+                pid: 20,
+                generation: nt_types::ProcessGeneration::Hosted(2),
+            },
+            thread_generation: 3,
+        },
+        observation: None,
+    })
+    .unwrap();
+    queue
+}
+
 fn timers(interval: i64) -> ProviderTimerTable {
     let mut timers = ProviderTimerTable::new(ProviderDomainIdentity {
         domain: 7,
@@ -161,4 +182,38 @@ fn infinite_wait_and_absent_or_cancelled_timer_have_no_target() {
         expected
     );
     assert_eq!(queue.len(), 1);
+}
+
+#[test]
+fn executor_delay_wins_only_when_earlier_than_root_delay() {
+    let root = queue(Deadline::from_nt_timeout(Some(-200), now(10, 1_000)));
+    let executor = executor_queue(Deadline::from_nt_timeout(Some(-50), now(10, 1_000)));
+    let baseline = DispatcherDeadlines::collect(&root, None, now(10, 1_000));
+    assert_eq!(baseline.delay, Some(210));
+    assert_eq!(
+        baseline
+            .with_executor_delay(executor.next_deadline(now(10, 1_000)))
+            .delay,
+        Some(60)
+    );
+    assert_eq!(baseline.with_executor_delay(Some(250)).delay, Some(210));
+    assert_eq!(baseline.with_executor_delay(None).delay, Some(210));
+    assert_eq!(root.len(), 1, "deadline selection must not claim the root waiter");
+    assert_eq!(executor.len(), 1, "deadline selection must not claim the CALLS waiter");
+}
+
+#[test]
+fn executor_delay_is_visible_without_a_root_waiter() {
+    let root: Queue<()> = Queue::new();
+    let executor = executor_queue(Deadline::from_nt_timeout(Some(-50), now(10, 1_000)));
+    let baseline = DispatcherDeadlines::collect(&root, None, now(10, 1_000));
+    assert_eq!(baseline.delay, None);
+    assert_eq!(
+        baseline
+            .with_executor_delay(executor.next_deadline(now(10, 1_000)))
+            .delay,
+        Some(60)
+    );
+    assert_eq!(root.len(), 0);
+    assert_eq!(executor.len(), 1);
 }

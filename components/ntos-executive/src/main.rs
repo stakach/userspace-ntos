@@ -17664,7 +17664,12 @@ unsafe fn delay_timer_next_deadline(
 ) -> Option<(u64, u64)> {
     timer_deadline::next(now, timer_deadline::OwnerDeadlines {
         dispatcher: nt_user_host::dispatcher_deadlines::DispatcherDeadlines::collect(
-            queue, handler.provider_timers.as_ref(), now,
+            queue,
+            handler.provider_timers.as_ref(),
+            now,
+        )
+        .with_executor_delay(
+            spawn_hosts::shared_ingress::owner::runtime::timer_call_next_deadline(now),
         ),
         user_timer: handler.user_timer_next_deadline(now),
         job_time: handler.job_time_sample_next_deadline(),

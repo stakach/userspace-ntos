@@ -18,6 +18,15 @@ impl DispatcherDeadlines {
             provider_timer: timers.and_then(|timers| timers.next_deadline(now)),
         }
     }
+
+    /// Include a separately owned executor delay queue without changing provider timer order.
+    pub fn with_executor_delay(mut self, executor_delay: Option<u64>) -> Self {
+        self.delay = match (self.delay, executor_delay) {
+            (Some(root), Some(executor)) => Some(root.min(executor)),
+            (root, executor) => root.or(executor),
+        };
+        self
+    }
 }
 
 #[cfg(test)]

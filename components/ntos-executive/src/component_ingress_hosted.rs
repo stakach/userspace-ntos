@@ -25,6 +25,12 @@ type TimerQueue = nt_delay_execution::Queue<TimerId>;
 /// authority to send a hosted Reply. CALLS owns every reserved or activated queue row.
 static mut TIMER_CALL_QUEUE: TimerQueue = TimerQueue::new();
 
+/// The root timer samples this queue at the same clock generation as its root-owned waits.
+/// CALLS remains the sole owner of each queue row; a deadline is only scheduling data.
+pub(crate) unsafe fn timer_call_next_deadline(now: nt_delay_execution::TimeSnapshot) -> Option<u64> {
+    (&*core::ptr::addr_of!(TIMER_CALL_QUEUE)).next_deadline(now)
+}
+
 enum DeferredTimerPhase {
     Prepared { owner: PreparedTimerCall<crate::HostedThreadRole>, park_committed: bool },
     Parked(ParkedTimerCall<crate::HostedThreadRole>),
