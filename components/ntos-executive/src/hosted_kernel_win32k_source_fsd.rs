@@ -817,10 +817,19 @@ impl Work {
             let valid_information = if self.source.major == major::IRP_MJ_READ {
                 information <= u64::from(self.source.output_capacity)
             } else { information <= self.source.input.len() as u64 };
-            if !valid_information
-                || (!self.discarding && (self.output_target.address_if_live(self.route).is_none()
-                    || self.iosb_target.address_if_live(self.route).is_none()))
-            { return false; }
+            if !valid_information { return false; }
+            if !self.discarding {
+                for target in [&self.output_target, &self.iosb_target] {
+                    match target.try_address_if_live(self.route) {
+                        Ok(Some(_)) => {}
+                        Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return false,
+                        Ok(None) | Err(_) => {
+                            self.indeterminate = true;
+                            return false;
+                        }
+                    }
+                }
+            }
             let handoff = wire::SourceFsdTerminalHandoff {
                 delivery: if self.pending { wire::TerminalDelivery::Pending } else { wire::TerminalDelivery::Inline },
                 nonce: self.nonce, token: self.token, source_irp_va: self.source_address,

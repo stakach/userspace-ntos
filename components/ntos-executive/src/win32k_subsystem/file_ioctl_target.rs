@@ -175,7 +175,7 @@ impl RootIoctlOutputTarget {
         }
     }
 
-    pub(crate) unsafe fn is_live(self) -> bool {
+    pub(crate) unsafe fn try_is_live(self) -> Result<bool, RootPoolError> {
         match self {
             Self::Pool {
                 provider,
@@ -184,17 +184,21 @@ impl RootIoctlOutputTarget {
                 length,
             } => {
                 if registered_provider_wait_domain() != Some(provider) {
-                    return false;
+                    return Ok(false);
                 }
-                let Some(_guard) = try_provider_pool_lock() else {
-                    return false;
-                };
-                shared_pool::containing_allocation(
+                if !provider_pool_ready() {
+                    return Err(RootPoolError::InvalidIdentity);
+                }
+                let _guard = try_provider_pool_lock().ok_or(RootPoolError::BusyNoEffect)?;
+                match shared_pool::containing_allocation(
                     &ProviderPoolMemory,
                     address - WIN32K_POOL_VADDR,
                     length,
-                )
-                .is_ok_and(|location| location.identity == identity)
+                ) {
+                    Ok(location) => Ok(location.identity == identity),
+                    Err(shared_pool::PoolError::Corrupt) => Err(RootPoolError::Indeterminate),
+                    Err(_) => Ok(false),
+                }
             }
             Self::Image {
                 provider,
@@ -202,10 +206,16 @@ impl RootIoctlOutputTarget {
                 address,
                 length,
             } => {
-                registered_provider_wait_domain() == Some(provider)
+                Ok(registered_provider_wait_domain() == Some(provider)
                     && WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire) == map_owner
-                    && writable_image_range(address, length)
+                    && writable_image_range(address, length))
             }
         }
+    }
+
+    /// Buffered IOCTL publication still uses its older boolean target contract. Keep that
+    /// caller working until its retained terminal owner handles Busy separately.
+    pub(crate) unsafe fn is_live(self) -> bool {
+        self.try_is_live().unwrap_or(false)
     }
 }

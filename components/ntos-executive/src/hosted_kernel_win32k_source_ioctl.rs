@@ -306,16 +306,23 @@ impl Target {
             .map(|target| target.map(Self::Stable))
     }
 
-    pub(super) unsafe fn address_if_live(&self, route: Route) -> Option<u64> {
+    pub(super) unsafe fn try_address_if_live(
+        &self, route: Route,
+    ) -> Result<Option<u64>, crate::win32k_subsystem::RootPoolError> {
         match self {
-            Self::None => Some(0),
+            Self::None => Ok(Some(0)),
             Self::Stack { va, alias, len } => {
-                (crate::win32k_glue::win32k_stack_alias_for_route(route, *va, *len)
-                    == Some(*alias))
-                    .then_some(*alias)
+                Ok((crate::win32k_glue::win32k_stack_alias_for_route(route, *va, *len)
+                    == Some(*alias)).then_some(*alias))
             }
-            Self::Stable(target) => target.is_live().then(|| target.address()),
+            Self::Stable(target) => target.try_is_live()
+                .map(|live| live.then(|| target.address())),
         }
+    }
+
+    /// The WDDM bridge has not yet moved its post-provider tail to a retained retry owner.
+    pub(super) unsafe fn address_if_live(&self, route: Route) -> Option<u64> {
+        self.try_address_if_live(route).ok().flatten()
     }
 }
 
@@ -1308,10 +1315,19 @@ impl Work {
         let (status, information) = self.terminal.expect("source IOCTL terminal");
         if self.terminal_packet.is_none() {
             let source_live = self.source.live();
-            if !self.retain_source_liveness(source_live)
-                || (!self.discarding && (self.output_target.address_if_live(self.route).is_none()
-                    || self.iosb_target.address_if_live(self.route).is_none()))
-            { return false; }
+            if !self.retain_source_liveness(source_live) { return false; }
+            if !self.discarding {
+                for target in [&self.output_target, &self.iosb_target] {
+                    match target.try_address_if_live(self.route) {
+                        Ok(Some(_)) => {}
+                        Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return false,
+                        Ok(None) | Err(_) => {
+                            self.indeterminate = true;
+                            return false;
+                        }
+                    }
+                }
+            }
             let output = self.output_slice();
             let Ok(length) = wire::terminal_packet_len(output.len()) else { return false };
             let mut packet = Vec::new();

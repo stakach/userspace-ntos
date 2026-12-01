@@ -192,7 +192,8 @@ impl Target {
 }
 struct OutputTarget;
 impl OutputTarget {
-    fn address_if_live(&self, _: u64) -> Option<u64> { Some(0x2000) }
+    fn try_address_if_live(&self, _: u64)
+        -> Result<Option<u64>, win32k_subsystem::RootPoolError> { Ok(Some(0x2000)) }
 }
 static mut IO_MANAGER: IoManager = IoManager;
 unsafe fn io_manager_mut() -> &'static mut IoManager {
