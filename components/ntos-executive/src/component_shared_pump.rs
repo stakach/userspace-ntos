@@ -913,18 +913,35 @@ unsafe fn observe_pump_receive_return(
     }
 }
 
+/// A copied, diagnostic-only identity for one enclosed receive iteration.
+struct EnclosedDispatchWait {
+    route: PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    sample: u64,
+}
+
+enum ParkedDispatchWaitDecision {
+    NoWait,
+    YieldToRoot(crate::win32k_glue::ServiceWaitYield),
+    ContinueEnclosed(EnclosedDispatchWait),
+}
+
 /// Read-only: the exact parked service wait of this pump's own lane, when its File owner may
 /// keep the receive half. Root-level File dispatches only; see the crate rule.
 unsafe fn parked_dispatch_wait_yield(
     ch: &PumpChannel, route: PeerRoute,
-) -> Option<crate::win32k_glue::ServiceWaitYield> {
+) -> ParkedDispatchWaitDecision {
     if !ch.caps.parked_dispatch_yield || ch.caps.kind != ReqKind::Irp
         || ch.kernel_caller.is_some()
         || crate::writable_fs::volume_owner::owns_volume()
     {
-        return None;
+        return ParkedDispatchWaitDecision::NoWait;
     }
-    let dispatch = runtime::dispatch(route).ok()?;
+    let Ok(dispatch) = runtime::dispatch(route) else {
+        return ParkedDispatchWaitDecision::NoWait;
+    };
     let parked = runtime::parked_service_wait_identity(route, dispatch).ok().flatten();
     let decision = nt_component_suspension::parked_dispatch_receive(
         nt_component_suspension::ParkedDispatch {
@@ -937,14 +954,22 @@ unsafe fn parked_dispatch_wait_yield(
         });
     match decision {
         nt_component_suspension::ParkedDispatchReceive::YieldToRoot => {
-            let (reply, token) = parked?;
-            Some(crate::win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
+            let Some((reply, token)) = parked else {
+                return ParkedDispatchWaitDecision::NoWait;
+            };
+            ParkedDispatchWaitDecision::YieldToRoot(
+                crate::win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
         }
         nt_component_suspension::ParkedDispatchReceive::Continue => {
             if let Some(wait) = parked.filter(|_| PumpReceiveScope::enclosed()) {
-                trace_enclosed_dispatch_wait(ch, route, dispatch, wait);
+                let sample = trace_enclosed_dispatch_wait(ch, route, dispatch, wait);
+                // A copied observation for this receive iteration only. It grants no right to
+                // resume the parked Reply and does not replace the receive owner's identity.
+                return ParkedDispatchWaitDecision::ContinueEnclosed(EnclosedDispatchWait {
+                    route, dispatch, reply: wait.0, token: wait.1, sample,
+                });
             }
-            None
+            ParkedDispatchWaitDecision::NoWait
         }
     }
 }
@@ -992,10 +1017,10 @@ unsafe fn trace_enclosed_dispatch_wait(
     route: PeerRoute,
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     parked: (u64, u64),
-) {
+) -> u64 {
     static TRACED: AtomicU64 = AtomicU64::new(0);
     let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n > 16 && !n.is_power_of_two() { return; }
+    if n > 16 && !n.is_power_of_two() { return n; }
     crate::print_str(b"[parked-dispatch] stage=enclosed n/route/lane/epoch/depth/reply/token/tcb/cap/lane-gen=");
     for value in [n, route.badge(), u64::from(dispatch.lane().index), dispatch.epoch(),
         crate::executor::local().receive_depth.load(Ordering::Relaxed),
@@ -1039,6 +1064,27 @@ unsafe fn trace_enclosed_dispatch_wait(
         crate::driver_launch::hosted_irq_delivery_census();
     crate::print_str(b"[parked-dispatch-irq] sample/received/pending/serviced/deferred/acknowledged=");
     for value in [n, received, pending, serviced, deferred, acknowledged] {
+        crate::print_str(b"/");
+        crate::print_u64(value);
+    }
+    crate::print_str(b"\n");
+    n
+}
+
+/// Correlate one enclosed parked wait with this same pump iteration's physical Receive. The
+/// sample and wait identity were copied at the Continue decision; neither is receive authority.
+unsafe fn trace_enclosed_physical_receive(
+    stage: &[u8], wait: &EnclosedDispatchWait, ch: &PumpChannel, route: PeerRoute,
+    blocking: bool, arrival_route: u64, arrival_reply: u64,
+) {
+    if wait.sample > 16 && !wait.sample.is_power_of_two() { return; }
+    crate::print_str(b"[enclosed-physical-receive] stage=");
+    crate::print_str(stage);
+    crate::print_str(b" sample/current-route/wait-route/lane/lane-gen/epoch/wait-reply/token/tcb/channel-reply/blocking/arrival-route/arrival-reply=");
+    for value in [wait.sample, route.badge(), wait.route.badge(),
+        u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+        wait.dispatch.epoch(), wait.reply, wait.token, ch.tcb, ch.reply_cap,
+        u64::from(blocking), arrival_route, arrival_reply] {
         crate::print_str(b"/");
         crate::print_u64(value);
     }
@@ -1110,6 +1156,7 @@ pub(super) unsafe fn receive(
     // and one covers the bookkeeping after it; the pump work in between ends each phase.
     let mut census_clock = nt_time::PhaseClock::new();
     loop {
+        let mut enclosed_wait = None;
         record_active_syscall_transition(
             &census_scope, SYSCALL_PHASE_PUMP_WORK, &mut census_clock);
         trace_ps_create_receive(ch, b"loop", Some(route));
@@ -1144,10 +1191,16 @@ pub(super) unsafe fn receive(
             }
             // An ordinary File dispatch whose own wait is parked leaves the root loop running;
             // its File owner keeps this receive half until the wait's wake (#420, #427 A).
-            if let Some(yielded) = parked_dispatch_wait_yield(ch, route) {
-                trace_ps_create_receive(ch, b"dispatch-wait-yield", Some(route));
-                trace_parked_dispatch_yield(yielded);
-                return PumpMessage::hosted_service_wait_yield(yielded);
+            match parked_dispatch_wait_yield(ch, route) {
+                ParkedDispatchWaitDecision::YieldToRoot(yielded) => {
+                    trace_ps_create_receive(ch, b"dispatch-wait-yield", Some(route));
+                    trace_parked_dispatch_yield(yielded);
+                    return PumpMessage::hosted_service_wait_yield(yielded);
+                }
+                ParkedDispatchWaitDecision::ContinueEnclosed(wait) => {
+                    enclosed_wait = Some(wait);
+                }
+                ParkedDispatchWaitDecision::NoWait => {}
             }
             // A kernel job has no hosted Reply to leave at the root, so it cannot take the
             // yield above. Its own retained activation owns the same stop when the parked
@@ -1534,6 +1587,10 @@ pub(super) unsafe fn receive(
         let execution = match owner_result {
             Ok(execution) => execution,
             Err(_) => {
+                if let Some(wait) = &enclosed_wait {
+                    trace_enclosed_physical_receive(
+                        b"owner-refused", wait, ch, route, false, 0, 0);
+                }
                 crate::print_str(b"[pump-ingress] receive owner failed\n");
                 return PumpMessage::transport_wall();
             }
@@ -1549,14 +1606,36 @@ pub(super) unsafe fn receive(
             crate::driver_launch::trace_port_connect_outer_probe(45, ch, 0);
         }
         let blocking = serviced_scheduler_yield || !timer_checkpoint;
+        if let Some(wait) = &enclosed_wait {
+            trace_enclosed_physical_receive(b"preflight", wait, ch, route, blocking, 0, 0);
+        }
         if blocking && !crate::arm_nested_registry_retry_before_receive() {
+            if let Some(wait) = &enclosed_wait {
+                trace_enclosed_physical_receive(
+                    b"timer-refused", wait, ch, route, blocking, 0, 0);
+            }
             crate::print_str(b"[pump-ingress] registry retry timer unavailable\n");
             return PumpMessage::transport_wall();
         }
         trace_nested_registry_wake_gap(ch, route, blocking, &mut census_clock);
         // The Receive below can block: nothing after it may reuse a reading taken before it.
         census_clock.end_phase();
+        if let Some(wait) = &enclosed_wait {
+            trace_enclosed_physical_receive(b"enter", wait, ch, route, blocking, 0, 0);
+        }
         let arrival = runtime::receive(execution, ch.tcb, blocking);
+        if let Some(wait) = &enclosed_wait {
+            let (stage, arrival_route, arrival_reply) = match &arrival {
+                Ok(runtime::Arrival::Hosted) => (b"arrival-hosted".as_slice(), 0, 0),
+                Ok(runtime::Arrival::Call { route, reply }) =>
+                    (b"arrival-call".as_slice(), route.badge(), *reply),
+                Ok(runtime::Arrival::Notification(message)) =>
+                    (b"arrival-notification".as_slice(), message.badge(), 0),
+                Err(_) => (b"arrival-error".as_slice(), 0, 0),
+            };
+            trace_enclosed_physical_receive(
+                stage, wait, ch, route, blocking, arrival_route, arrival_reply);
+        }
         match arrival {
             Ok(runtime::Arrival::Hosted) => {
                 observe_pump_receive_return(ch, observed_nested_file, file_receive,

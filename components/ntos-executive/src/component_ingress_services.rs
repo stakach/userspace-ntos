@@ -58,6 +58,8 @@ struct Wait {
     semantic_retired: bool,
     /// A bounded root-owned receipt follows a wait admitted under a PnP START receive.
     nested_pnp_trace: bool,
+    /// Follow early waits through the owner's transitions even when PnP START begins later.
+    owner_trace: bool,
 }
 
 impl Wait {
@@ -206,26 +208,21 @@ pub(crate) unsafe fn service_wait_census(
 
 static NESTED_PNP_SERVICE_WAIT_ROWS: AtomicU64 = AtomicU64::new(0);
 const NESTED_PNP_SERVICE_WAIT_LIMIT: u64 = 64;
+static SERVICE_WAIT_OWNER_TRACES: AtomicU64 = AtomicU64::new(0);
+const SERVICE_WAIT_OWNER_TRACE_LIMIT: u64 = 512;
 
-/// Emit only at this wait owner's own transitions. The enclosed pump never reads WAITS
-/// for diagnostic phase information or treats this copied receipt as Reply authority.
-fn trace_nested_pnp_service_wait(stage: &[u8], wait: &Wait) {
-    if !wait.nested_pnp_trace { return; }
-    print_str(b"[nested-pnp-service-wait] stage="); print_str(stage);
-    print_str(b" route/executor/lane/generation/epoch/reply/token=");
-    for value in [wait.route.badge(), wait.route.identity().executor,
-        u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
-        wait.dispatch.epoch(), wait.reply, wait.token] {
-        print_str(b"/"); crate::print_u64(value);
-    }
-    let phase = match wait.phase {
+fn wait_phase_receipt(phase: WaitPhase) -> u64 {
+    match phase {
         WaitPhase::Entering => 0, WaitPhase::Parked => 1,
         WaitPhase::ReplyEntered => 2, WaitPhase::Acknowledged => 3,
         WaitPhase::Resumed => 4, WaitPhase::CompletedAcknowledged => 5,
         WaitPhase::StoppedAcknowledged => 6, WaitPhase::Cancelled => 7,
         WaitPhase::Finished => 8,
-    };
-    let completion = match wait.completion {
+    }
+}
+
+fn wait_completion_receipt(completion: Option<ServiceCompletion>) -> u64 {
+    match completion {
         None => 0, Some(ServiceCompletion::Status(_)) => 1,
         Some(ServiceCompletion::SubjectAssign(_)) => 11,
         Some(ServiceCompletion::FileObjectDeviceName { .. }) => 12,
@@ -240,9 +237,46 @@ fn trace_nested_pnp_service_wait(stage: &[u8], wait: &Wait) {
         Some(ServiceCompletion::SectionMap { .. }) => 8,
         Some(ServiceCompletion::Win32kSectionMap { .. }) => 10,
         Some(ServiceCompletion::GdiImage { .. }) => 9,
-    };
+    }
+}
+
+/// Log only from the ledger's own transitions. This copied receipt cannot resume a wait.
+fn trace_service_wait_owner(
+    stage: &[u8], wait: &Wait, caller: Option<&core::panic::Location<'_>>,
+) {
+    if !wait.owner_trace { return; }
+    print_str(b"[service-wait-owner] stage="); print_str(stage);
+    print_str(b" route/executor/lane/generation/epoch/reply/token/phase/kind/completion=");
+    for value in [wait.route.badge(), wait.route.identity().executor,
+        u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+        wait.dispatch.epoch(), wait.reply, wait.token,
+        wait_phase_receipt(wait.phase),
+        u64::from(wait.kind == WaitKind::RetainedSemantic),
+        wait_completion_receipt(wait.completion)] {
+        print_str(b"/"); crate::print_u64(value);
+    }
+    if let Some(caller) = caller {
+        print_str(b" caller="); print_str(caller.file().as_bytes());
+        print_str(b":"); crate::print_u64(u64::from(caller.line()));
+    }
+    print_str(b"\n");
+}
+
+/// Emit only at this wait owner's own transitions. The enclosed pump never reads WAITS
+/// for diagnostic phase information or treats this copied receipt as Reply authority.
+fn trace_nested_pnp_service_wait(stage: &[u8], wait: &Wait) {
+    if !wait.nested_pnp_trace { return; }
+    print_str(b"[nested-pnp-service-wait] stage="); print_str(stage);
+    print_str(b" route/executor/lane/generation/epoch/reply/token=");
+    for value in [wait.route.badge(), wait.route.identity().executor,
+        u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+        wait.dispatch.epoch(), wait.reply, wait.token] {
+        print_str(b"/"); crate::print_u64(value);
+    }
     print_str(b" phase/kind/completion/autonomous/retry/retired=");
-    for value in [phase, u64::from(wait.kind == WaitKind::RetainedSemantic), completion,
+    for value in [wait_phase_receipt(wait.phase),
+        u64::from(wait.kind == WaitKind::RetainedSemantic),
+        wait_completion_receipt(wait.completion),
         u64::from(wait.autonomous), wait.resume_retry_at,
         u64::from(wait.semantic_retired)] {
         print_str(b"/"); crate::print_u64(value);
@@ -259,13 +293,7 @@ pub(crate) unsafe fn hosted_forward_wait_probe(
             && wait.reply == reply && wait.token == token
             && matches!(wait.completion, Some(ServiceCompletion::HostedForward { .. }))
     })?.phase;
-    let phase = match phase {
-        WaitPhase::Entering => 0, WaitPhase::Parked => 1,
-        WaitPhase::ReplyEntered => 2, WaitPhase::Acknowledged => 3,
-        WaitPhase::Resumed => 4, WaitPhase::CompletedAcknowledged => 5,
-        WaitPhase::StoppedAcknowledged => 6, WaitPhase::Cancelled => 7,
-        WaitPhase::Finished => 8,
-    };
+    let phase = wait_phase_receipt(phase);
     let resumable = lanes().can_resume_external(route.identity().lane, reply, token)
         .map(u64::from).unwrap_or(2);
     let next_call = next_message(route).map(|message| u64::from(message.is_some()))
@@ -289,10 +317,12 @@ unsafe fn wait_exact(
         })
 }
 
+#[track_caller]
 pub(crate) unsafe fn park_service(route: PeerRoute, token: u64) -> Result<(), Error> {
     park(route, token, WaitKind::Ordinary)
 }
 
+#[track_caller]
 pub(crate) unsafe fn park_retained_service(route: PeerRoute, token: u64) -> Result<(), Error> {
     park(route, token, WaitKind::RetainedSemantic)
 }
@@ -306,6 +336,7 @@ fn service_source_supported(kind: PhysicalSourceKind) -> bool {
     )
 }
 
+#[track_caller]
 unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error> {
     let source = physical_source(route).map_err(|error| {
         print_str(b"[retained-park] physical source lookup failed\n");
@@ -379,6 +410,7 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
             resume_retry_at: 0,
             semantic_retired: false,
             nested_pnp_trace,
+            owner_trace: false,
         });
         waits.len() - 1
     };
@@ -394,6 +426,7 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
         resume_retry_at: 0,
         semantic_retired: false,
         nested_pnp_trace,
+        owner_trace: false,
     };
     if lanes()
         .suspend_running(route.identity().lane, reply, token)
@@ -407,6 +440,13 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
         return Err(Error::Admission);
     }
     waits[index].phase = WaitPhase::Parked;
+    waits[index].owner_trace = SERVICE_WAIT_OWNER_TRACES.fetch_update(
+        Ordering::AcqRel, Ordering::Acquire,
+        |used| (used < SERVICE_WAIT_OWNER_TRACE_LIMIT).then_some(used + 1),
+    ).is_ok();
+    trace_service_wait_owner(
+        b"parked", &waits[index], Some(core::panic::Location::caller()),
+    );
     trace_nested_pnp_service_wait(b"parked", &waits[index]);
     Ok(())
 }
@@ -738,6 +778,7 @@ pub(crate) unsafe fn reconcile_retained_service_reply(
         }
         wait.phase = WaitPhase::Acknowledged;
         wait.resume_retry_at = crate::monotonic_time_100ns();
+        trace_service_wait_owner(b"reconciled-acknowledged", wait, None);
     }
     Ok(acknowledged)
 }
@@ -781,6 +822,7 @@ pub(crate) unsafe fn acknowledge_hosted_forward_source_continuation(
     }
     wait.phase = WaitPhase::Acknowledged;
     wait.resume_retry_at = crate::monotonic_time_100ns();
+    trace_service_wait_owner(b"source-acknowledged", wait, None);
     Ok(())
 }
 
@@ -815,6 +857,7 @@ unsafe fn wake_service_inner(
         }
         wait.completion = Some(completion);
         wait.phase = WaitPhase::ReplyEntered;
+        trace_service_wait_owner(b"reply-entered", wait, None);
         trace_nested_pnp_service_wait(b"reply-entered", wait);
     }
     let (info, [m0, m1, m2, m3]) = completion.words();
@@ -856,6 +899,9 @@ unsafe fn wake_service_inner(
         print_str(b"\n");
     }
     if !matches!(result, Ok(IngressReplyObservation::Acknowledged)) {
+        if let Some(wait) = wait_exact(route, dispatch, reply, token) {
+            trace_service_wait_owner(b"reply-unacknowledged", wait, None);
+        }
         return Err(Error::Reply);
     }
     let wait = wait_exact(route, dispatch, reply, token).ok_or(Error::Retirement)?;
@@ -864,6 +910,7 @@ unsafe fn wake_service_inner(
     }
     wait.phase = WaitPhase::Acknowledged;
     wait.resume_retry_at = crate::monotonic_time_100ns();
+    trace_service_wait_owner(b"acknowledged", wait, None);
     trace_nested_pnp_service_wait(b"acknowledged", wait);
     Ok(())
 }
@@ -1092,6 +1139,7 @@ pub(crate) unsafe fn resume_service_component_wait(
     } else {
         WaitPhase::Finished
     };
+    trace_service_wait_owner(b"component-resumed", wait, None);
     Ok(true)
 }
 
@@ -1124,6 +1172,7 @@ pub(crate) unsafe fn resume_service(route: PeerRoute) -> Result<bool, Error> {
             return Err(Error::Retirement);
         }
         wait.phase = WaitPhase::Resumed;
+        trace_service_wait_owner(b"resumed", wait, None);
     }
     if matches!(source.kind, PhysicalSourceKind::SystemThread { .. }) {
         finish_autonomous(route)?;
@@ -1137,6 +1186,7 @@ pub(crate) unsafe fn resume_service(route: PeerRoute) -> Result<bool, Error> {
     } else {
         WaitPhase::Finished
     };
+    trace_service_wait_owner(b"completed", wait, None);
     Ok(true)
 }
 
@@ -1211,6 +1261,7 @@ pub(crate) unsafe fn cancel_parked_service(route: PeerRoute) -> Result<(), Error
         } else {
             WaitPhase::StoppedAcknowledged
         };
+        trace_service_wait_owner(b"stopped-after-resume", wait, None);
         return Ok(());
     }
     let acknowledged = if kind == WaitKind::RetainedSemantic {
@@ -1252,6 +1303,7 @@ pub(crate) unsafe fn cancel_parked_service(route: PeerRoute) -> Result<(), Error
     } else {
         WaitPhase::Finished
     };
+    trace_service_wait_owner(b"cancelled-or-stopped", wait, None);
     Ok(())
 }
 
@@ -1343,6 +1395,7 @@ pub(crate) unsafe fn acknowledge_retained_service_cancellation(
         })
         .ok_or(Error::Retirement)?;
     wait.phase = WaitPhase::Finished;
+    trace_service_wait_owner(b"cancellation-retired", wait, None);
     Ok(())
 }
 
@@ -1372,6 +1425,7 @@ pub(crate) unsafe fn retire_stopped_acknowledged_retained_service(
         WaitPhase::Finished => {}
         _ => return Err(Error::Retirement),
     }
+    trace_service_wait_owner(b"semantic-retired", wait, None);
     Ok(())
 }
 

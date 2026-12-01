@@ -21,7 +21,7 @@ fn enclosed_wait_traces_exact_parked_reply_and_read_only_receive_candidates() {
         "trace_enclosed_receive_candidates(n)", "TRACED.fetch_add(1"] {
         assert!(trace.contains(required), "missing retained wait evidence: {required}");
     }
-    assert!(trace.contains("if n > 16 && !n.is_power_of_two() { return; }"));
+    assert!(trace.contains("if n > 16 && !n.is_power_of_two()"));
     let candidates = between(PUMP, "fn trace_enclosed_receive_candidates(",
         "static PARKED_DISPATCH_YIELDS:");
     assert!(candidates.contains("ACTIVE_IRP_SNAPSHOTS.iter()"));
