@@ -647,14 +647,14 @@ pub(super) unsafe fn dispatch(selection: Selection, export_rva: u64,
     if row.phase != Phase::Ready || row.route != Some(selection.route)
         || row.owner != selection.owner || row.publication != selection.publication
         || row.executive_shared != selection.executive_shared {
-        return ExportDispatch::Returned(Err(STATUS_INVALID_HANDLE));
+        return ExportDispatch::Refused(STATUS_INVALID_HANDLE);
     }
     let Some(worker) = worker(selection.provider, row.ordinal) else {
-        return ExportDispatch::Returned(Err(STATUS_INVALID_HANDLE));
+        return ExportDispatch::Refused(STATUS_INVALID_HANDLE);
     };
     let ch = match channel(selection.index, worker, crate::spawn_hosts::InitialAction::ReplyRequest) {
         Ok(ch) => ch,
-        Err(status) => return ExportDispatch::Returned(Err(status as i32)),
+        Err(status) => return ExportDispatch::Refused(status as i32),
     };
     let shared = selection.executive_shared;
     write_volatile((shared + SH_REQ_MAJOR) as *mut u64, FSD_DISPATCH_PROVIDER_EXPORT);

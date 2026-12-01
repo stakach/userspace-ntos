@@ -60,7 +60,7 @@ mod hosted_dxg_registration;
 pub(crate) mod hosted_provider_export_lane;
 pub(super) use hosted_dxg_registration::bridge_dxg_registration_entry;
 pub(crate) use hosted_dxg_registration::wddm_bridge::service as service_win32k_wddm_bridge_call;
-pub(crate) use hosted_dxg_registration::wddm_bridge::WddmBridgeStep;
+pub(crate) use hosted_dxg_registration::wddm_bridge::{WddmBridgeProgress, WddmBridgeStep};
 
 #[path = "hosted_wmi.rs"]
 mod hosted_wmi;
@@ -34848,9 +34848,14 @@ unsafe fn service_hosted_provider_export_explicit(
 
 /// One provider-export dispatch as the service that owns its post-dispatch state sees it.
 enum ExportDispatch {
+    /// The worker refused before entering any provider call; no native effect is possible.
+    Refused(i32),
     Returned(Result<u64, i32>),
     /// The export is still running while the calling lane is parked for it (#420).
     Kept(KeptExport),
+    /// The service parked its caller before entering the export. Its own retained row owns
+    /// the unfinished root pump and converts its eventual receipt with `finish`.
+    RootTurn { finish: ExportFinish, turn: component_scheduler::service_continuation::RootTurnPump },
 }
 
 #[must_use = "a kept export is owed its service step"]
@@ -34884,9 +34889,7 @@ unsafe fn export_dispatch(
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
             ExportDispatch::Returned(finish.finish(pr)),
         ServicePump::Kept(kept) => ExportDispatch::Kept(KeptExport { kept, finish }),
-        // An export is a service of a running dependent lane, which the ReplyRequest pump
-        // always parks: there is no root-level export caller.
-        ServicePump::RootTurn(_) => unreachable!("provider export without a calling lane"),
+        ServicePump::RootTurn(turn) => ExportDispatch::RootTurn { finish, turn },
     }
 }
 
@@ -35330,8 +35333,12 @@ where
         _device_dispatch_context, _dependency_lease,
     };
     match dispatched {
+        ExportDispatch::Refused(status) => ProviderExportService::Replied(tail.finish(Err(status))),
         ExportDispatch::Returned(result) => ProviderExportService::Replied(tail.finish(result)),
         ExportDispatch::Kept(kept) => ProviderExportService::Kept(PendingProviderExport { kept, tail }),
+        // The ordinary dependent export runs on the caller lane. A root-turn export belongs
+        // only to a service that already parked and retained its own caller.
+        ExportDispatch::RootTurn { .. } => unreachable!("dependent export without caller lane"),
     }
 }
 

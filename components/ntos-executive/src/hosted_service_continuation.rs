@@ -19,6 +19,7 @@ use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime::nested;
 use nt_component_suspension::{
     Completion, PumpProgress, ServiceContinuations, ServiceReservation, SettledParent,
+    TailCompletion,
 };
 
 /// X's true reply. The intercepted envelope supplies its Reply object and, unless the step
@@ -130,10 +131,9 @@ impl ServiceStep {
             Self::ProviderExport(step) => ServiceReply::status(step.complete(result) as u32 as i32),
             Self::ProviderCallback(step) =>
                 ServiceReply { info: None, words: [step.complete(result), 0, 0, 0] },
-            Self::WddmBridge(step) => {
-                let (status, value) = step.complete(result);
-                ServiceReply { info: None, words: [status as u32 as u64, value, 0, 0] }
-            }
+            // WDDM is driven by the retained row, which may retry or fence its post-provider
+            // tail. Calling the synchronous completion path would lose that owner.
+            Self::WddmBridge(_) => unreachable!("WDDM requires retained service completion"),
         }
     }
 }
@@ -148,6 +148,9 @@ static mut SERVICES: Services = ServiceContinuations::new();
 /// retryable one to the end of its dispatch, so its lanes and rows are released; nothing is
 /// replayed, and a non-retryable one stays fenced with every resource.
 static mut FENCED: Vec<HostedPumpRestore> = Vec::new();
+/// A parked service whose reserved tail could not be registered remains an exact physical
+/// fence. No reply or provider retry is possible from this sidecar.
+static mut FENCED_TAILS: Vec<(nested::ParkedParentHandle, ServiceStep)> = Vec::new();
 
 fn services() -> &'static mut Services {
     unsafe { &mut *core::ptr::addr_of_mut!(SERVICES) }
@@ -177,6 +180,39 @@ pub(crate) unsafe fn reserve_slot() -> Result<ServiceSlot, i32> {
     let _durable = crate::allocator::enter_durable();
     services().reserve().map(|reservation| ServiceSlot(Some(reservation)))
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+}
+
+/// Register a service already parked before its first provider effect. The reserved row owns
+/// the exact parent and tail before the outer Reply can be intercepted. A refused transition
+/// returns both move-only owners; it never authorizes a synthetic terminal reply.
+pub(crate) unsafe fn register_parked_tail(
+    mut slot: ServiceSlot, parent: nested::ParkedParentHandle, step: ServiceStep,
+) -> Result<(), (nested::ParkedParentHandle, ServiceStep)> {
+    if nested::await_service(&parent).is_err() { return Err((parent, step)); }
+    let Some(reservation) = slot.take() else { return Err((parent, step)); };
+    let ticket = parent.ticket();
+    match services().register_tail_reserved(reservation, ticket, parent, step) {
+        Ok(()) => {
+            trace(b"tail-registered", ticket);
+            Ok(())
+        }
+        Err(refused) => Err((refused.parent, refused.step)),
+    }
+}
+
+/// Preserve a parked caller and its move-only service state after an impossible duplicate
+/// registration or uncertain service-await transition. Even allocation refusal cannot allow
+/// the caller or target to be reused: the final fallback intentionally leaks both owners.
+pub(crate) unsafe fn fence_unregistered_tail(
+    parent: nested::ParkedParentHandle, step: ServiceStep,
+) {
+    let _durable = crate::allocator::enter_durable();
+    let fenced = &mut *core::ptr::addr_of_mut!(FENCED_TAILS);
+    if fenced.try_reserve(1).is_err() {
+        core::mem::forget((parent, step));
+        return;
+    }
+    fenced.push((parent, step));
 }
 
 /// The service step currently running at a root boundary. A pump its tail enters that stops
@@ -252,6 +288,10 @@ pub(crate) enum RootTurnProgress {
 }
 
 impl RootTurnPump {
+    /// Transfer an unfinished root pump into an already registered service row. The caller
+    /// must retain its exact parent and Reply envelope before taking this move-only value.
+    pub(crate) fn into_retained_pump(self) -> HostedPumpRestore { self.pump }
+
     /// Continue the pump once from a root turn; a frame that may block waits for it here.
     pub(crate) unsafe fn resume(self) -> RootTurnProgress {
         if crate::service_sec_image::root_wait_may_block() {
@@ -464,6 +504,16 @@ unsafe fn settle_parentless(unfinished: HostedPumpRestore) -> ServicePump {
 }
 
 impl KeptPump {
+    /// Transfer an unfinished pump into the tail row already driving this exact service.
+    /// A parent from another lane or row is never authority for this transition.
+    pub(crate) unsafe fn into_continuing_pump(self) -> Result<HostedPumpRestore, Self> {
+        let Self { pump, parent } = self;
+        match parent {
+            KeptParent::Continuing(key) if continuing() == Some(key) => Ok(pump),
+            parent => Err(Self { pump, parent }),
+        }
+    }
+
     /// Keep `step` instead of replying. X's pump intercepts its next reply and yields the
     /// parent; the step replies once the pump finishes. A refusal fences the pump and hands
     /// back the step with the uncertain result, so the service still runs its own tail.
@@ -662,6 +712,9 @@ pub(super) unsafe fn settle_without_step(pump: HostedPumpRestore) -> crate::spaw
 
 /// Drive one kept pump once. Only a proven no-effect retry stays unfinished.
 unsafe fn retry(pump: HostedPumpRestore) -> PumpProgress<HostedPumpRestore, crate::spawn_hosts::PumpResult> {
+    // A parked child waiting for its own wake is not a refused retry. Preserve the pump
+    // unchanged until that physical wake arrives; entering it early could fence the row.
+    if pump.awaiting_own_wake() { return PumpProgress::Unfinished(pump); }
     if !pump.retryable_continuation() { return PumpProgress::Fenced(pump); }
     match component_scheduler::retry_child_work(pump) {
         HostedPumpRestore::Restored(result) | HostedPumpRestore::Unattributed(result) =>
@@ -717,6 +770,23 @@ unsafe fn drive_unguarded() -> usize {
                 &mut (), |_| services(), key,
                 |pump| retry(pump),
                 |step, result| {
+                    if let ServiceStep::WddmBridge(step) = step {
+                        let scope = ContinuingScope::enter(key);
+                        let progress = step.finish_pump(result);
+                        drop(scope);
+                        return match progress {
+                            crate::driver_launch::WddmBridgeProgress::Reply((status, value)) =>
+                                Completion::Reply(ServiceAnswer::Reply(ServiceReply {
+                                    info: None, words: [status as u32 as u64, value, 0, 0],
+                                })),
+                            crate::driver_launch::WddmBridgeProgress::Retry(step) =>
+                                Completion::RetryTail(ServiceStep::WddmBridge(step)),
+                            crate::driver_launch::WddmBridgeProgress::Fence(step) =>
+                                Completion::FenceTail(ServiceStep::WddmBridge(step)),
+                            crate::driver_launch::WddmBridgeProgress::Again(step, pump) =>
+                                Completion::Again(ServiceStep::WddmBridge(step), pump),
+                        };
+                    }
                     let scope = ContinuingScope::enter(key);
                     let reply = step.answer(result);
                     drop(scope);
@@ -737,6 +807,43 @@ unsafe fn drive_unguarded() -> usize {
                 trace(b"release-refused", key);
             } else {
                 trace(b"settled", key);
+            }
+        }
+    }
+    if services().drivable_tails().next().is_some() {
+        let mut keys = Vec::new();
+        if keys.try_reserve(services().drivable_tails().count()).is_err() { return finished; }
+        keys.extend(services().drivable_tails());
+        for key in keys {
+            let settled = nt_component_suspension::drive_tail_one(
+                &mut (), |_| services(), key,
+                |step| {
+                    let ServiceStep::WddmBridge(step) = step else {
+                        return TailCompletion::Fence(step);
+                    };
+                    let scope = ContinuingScope::enter(key);
+                    let progress = step.drive_without_pump();
+                    drop(scope);
+                    match progress {
+                        crate::driver_launch::WddmBridgeProgress::Reply((status, value)) =>
+                            TailCompletion::Reply(ServiceAnswer::Reply(ServiceReply {
+                                info: None, words: [status as u32 as u64, value, 0, 0],
+                            })),
+                        crate::driver_launch::WddmBridgeProgress::Retry(step) =>
+                            TailCompletion::Retry(ServiceStep::WddmBridge(step)),
+                        crate::driver_launch::WddmBridgeProgress::Fence(step) =>
+                            TailCompletion::Fence(ServiceStep::WddmBridge(step)),
+                        crate::driver_launch::WddmBridgeProgress::Again(step, pump) =>
+                            TailCompletion::Again(ServiceStep::WddmBridge(step), pump),
+                    }
+                },
+            );
+            let Some(SettledParent { key, parent }) = settled else { continue };
+            finished += 1;
+            if nested::finish_service_await(parent).is_err() {
+                trace(b"tail-release-refused", key);
+            } else {
+                trace(b"tail-settled", key);
             }
         }
     }

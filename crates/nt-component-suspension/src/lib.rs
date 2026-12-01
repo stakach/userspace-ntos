@@ -163,8 +163,9 @@ mod kept_tail_chain;
 pub use kept_tail_chain::{run_tails, ChainEnd, TailRun};
 mod service_continuation;
 pub use service_continuation::{
-    drive_one, Completion, PumpProgress, RegistrationRefusal, RegistrationRefused,
-    ServiceContinuations, ServiceReservation, SettledParent,
+    drive_one, drive_tail_one, Completion, PumpProgress, RegistrationRefusal,
+    RegistrationRefused, ServiceContinuations, ServiceReservation, SettledParent,
+    TailCompletion,
 };
 pub use resume_pass::ResumePass;
 mod resume_wake;

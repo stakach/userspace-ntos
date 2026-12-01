@@ -184,59 +184,59 @@ pub(crate) unsafe fn service(
     badge: u64,
     mi: u64,
     [slot, entry_rsp, spare0, spare1]: [u64; 4],
-) -> (i32, u64) {
+) -> Option<(i32, u64)> {
     let expected_mi = (crate::win32k_subsystem::W32_WDDM_BRIDGE_LABEL << 12) | 4;
     let (route, dispatch, caller) = match crate::service_sec_image::
         authenticate_win32k_service_request(ch, reply_cap, badge, mi, expected_mi)
     {
         Ok(authenticated) => authenticated,
-        Err(status) => return reject(b"authentication", slot, status as i32),
+        Err(status) => return Some(reject(b"authentication", slot, status as i32)),
     };
     if crate::provider_service_ingress::physical_win32k_provider(ch, route, dispatch).is_err() {
-        return reject(b"physical-lane", slot, STATUS_INVALID_HANDLE);
+        return Some(reject(b"physical-lane", slot, STATUS_INVALID_HANDLE));
     }
     if spare0 != 0 || spare1 != 0 {
-        return reject(b"spare", slot, STATUS_INVALID_PARAMETER);
+        return Some(reject(b"spare", slot, STATUS_INVALID_PARAMETER));
     }
     // Hold the continuation row before anything is entered (#420).
     let service_slot = match crate::driver_launch::reserve_service_slot() {
         Ok(service_slot) => service_slot,
-        Err(status) => return reject(b"service-slot", slot, status),
+        Err(status) => return Some(reject(b"service-slot", slot, status)),
     };
     let Some(win32k) = caller_identity(route) else {
-        return reject(b"caller", slot, STATUS_INVALID_HANDLE);
+        return Some(reject(b"caller", slot, STATUS_INVALID_HANDLE));
     };
     let Ok(slot_index) = usize::try_from(slot) else {
-        return reject(b"slot", slot, STATUS_INVALID_PARAMETER);
+        return Some(reject(b"slot", slot, STATUS_INVALID_PARAMETER));
     };
     let not_connected = nt_status::NtStatus::DEVICE_NOT_CONNECTED.raw();
     let target = match bindings().resolve(win32k, slot_index,
         |provider| live_singleton(provider).is_some())
     {
         Ok(target) => target,
-        Err(BridgeResolveError::NoBinding) => return reject(b"binding", slot, not_connected),
-        Err(BridgeResolveError::ProviderRetired) => return reject(b"retired", slot, not_connected),
-        Err(BridgeResolveError::Unrouted) => return reject(b"unrouted", slot, STATUS_NOT_SUPPORTED),
+        Err(BridgeResolveError::NoBinding) => return Some(reject(b"binding", slot, not_connected)),
+        Err(BridgeResolveError::ProviderRetired) => return Some(reject(b"retired", slot, not_connected)),
+        Err(BridgeResolveError::Unrouted) => return Some(reject(b"unrouted", slot, STATUS_NOT_SUPPORTED)),
         Err(BridgeResolveError::AbsentSlot) => {
-            return reject(b"absent", slot, STATUS_INVALID_PARAMETER)
+            return Some(reject(b"absent", slot, STATUS_INVALID_PARAMETER))
         }
     };
     let policy = match slot_index {
         WDDM_BRIDGE_SEND_IOCTL_SLOT => hosted_wddm_bridge_send_ioctl_marshal_policy(),
-        _ => return reject(b"policy-slot", slot, STATUS_NOT_SUPPORTED),
+        _ => return Some(reject(b"policy-slot", slot, STATUS_NOT_SUPPORTED)),
     };
     let Some(singleton) = live_singleton(target.provider) else {
-        return reject(b"singleton", slot, not_connected);
+        return Some(reject(b"singleton", slot, not_connected));
     };
     if !matches!(
         plan_hosted_provider_import_binding(Some(hosted_provider_domain_descriptor(singleton)),
             target.provider_rva),
         Ok(HostedProviderImportBinding::ProviderDomainCall(_))
     ) {
-        return reject(b"provider-domain", slot, STATUS_DEVICE_NOT_READY);
+        return Some(reject(b"provider-domain", slot, STATUS_DEVICE_NOT_READY));
     }
     let Some(provider_inst) = instance(singleton.instance) else {
-        return reject(b"provider-instance", slot, STATUS_DEVICE_NOT_READY);
+        return Some(reject(b"provider-instance", slot, STATUS_DEVICE_NOT_READY));
     };
 
     // Every argument is in the caller frame: the entry spilled rcx/rdx/r8/r9 into its home space.
@@ -244,7 +244,7 @@ pub(crate) unsafe fn service(
     let Some(frame) = entry_rsp.checked_add(8).and_then(|frame| {
         crate::win32k_glue::win32k_stack_alias_for_route(route, frame, argument_bytes)
     }) else {
-        return reject(b"frame", slot, STATUS_ACCESS_VIOLATION);
+        return Some(reject(b"frame", slot, STATUS_ACCESS_VIOLATION));
     };
     let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
     for (index, arg) in args.iter_mut().take(policy.argument_count as usize).enumerate() {
@@ -252,111 +252,210 @@ pub(crate) unsafe fn service(
     }
     let classified = match classify_hosted_caller_arguments(policy, &args) {
         Ok(classified) => classified,
-        Err(_) => return reject(b"policy", slot, STATUS_NOT_SUPPORTED),
+        Err(_) => return Some(reject(b"policy", slot, STATUS_NOT_SUPPORTED)),
     };
 
     let Some(owner) = HostedProviderObjectOwner::new(
         singleton.owner_domain.domain_id.raw(), singleton.owner_domain.cookie,
         win32k.domain, win32k.generation)
     else {
-        return reject(b"owner", slot, STATUS_INVALID_HANDLE);
+        return Some(reject(b"owner", slot, STATUS_INVALID_HANDLE));
     };
     let dependent = hosted_provider_export_lane::Dependent::Win32k(
         nt_provider_wait::ProviderDomainIdentity { domain: win32k.domain, generation: win32k.generation });
     if let Err(status) = hosted_provider_export_lane::prepare(
         singleton.instance, dependent, owner, singleton.provider_publication_cookie)
     {
-        return reject(b"worker-prepare", slot, status.raw());
+        return Some(reject(b"worker-prepare", slot, status.raw()));
     }
     let Some(selection) = hosted_provider_export_lane::select(
         singleton.instance, dependent, owner, singleton.provider_publication_cookie)
     else {
-        return reject(b"worker-select", slot, nt_status::NtStatus::DEVICE_BUSY.raw());
+        return Some(reject(b"worker-select", slot, nt_status::NtStatus::DEVICE_BUSY.raw()));
     };
     let Some(window) = HostedProviderMarshalWindow::new(
         selection.component_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE).unwrap_or(0),
         selection.executive_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE).unwrap_or(0),
         SH_PROVIDER_EXPORT_MARSHAL_BYTES,
     ) else {
-        return reject(b"window", slot, STATUS_INVALID_PARAMETER);
+        return Some(reject(b"window", slot, STATUS_INVALID_PARAMETER));
     };
 
-    // Stage caller ranges. A write-back target is captured with its exact backing and must still
-    // be that backing after the call.
-    let mut state = ProviderMarshalState::empty();
-    let mut targets: [Option<(super::hosted_kernel_win32k_source_ioctl::Target, u64)>;
-        HOSTED_PROVIDER_EXPORT_ARG_CAP] = Default::default();
-    let caller_args = args;
-    for (index, argument) in classified.iter().enumerate() {
-        args[index] = match *argument {
-            HostedCallerArgument::Scalar(value) => value,
-            HostedCallerArgument::Null => 0,
-            // A non-NULL empty range: the provider receives a non-NULL address it may not touch.
-            HostedCallerArgument::Buffer { bytes: 0, .. } => window.component_base,
-            HostedCallerArgument::Buffer { address, bytes, copy_in, copy_out } => {
-                let Some(target) =
-                    super::hosted_kernel_win32k_source_ioctl::Target::capture(route, address, bytes)
-                else {
-                    return reject(b"caller-range", slot, STATUS_ACCESS_VIOLATION);
-                };
-                let Some(caller_exec) = target.address_if_live(route).filter(|va| *va != 0) else {
-                    return reject(b"caller-range-live", slot, STATUS_ACCESS_VIOLATION);
-                };
-                let Some((provider_component, provider_exec)) =
-                    provider_marshal_alloc(&mut state, window, bytes)
-                else {
-                    return reject(b"window-capacity", slot, STATUS_INSUFFICIENT_RESOURCES);
-                };
-                if copy_in {
-                    copy_bytes(provider_exec, caller_exec, bytes);
-                }
-                if copy_out {
-                    if provider_marshal_add_copyout(&mut state, caller_exec, provider_exec, bytes)
-                        .is_none()
-                    {
-                        return reject(b"copyouts", slot, STATUS_INSUFFICIENT_RESOURCES);
-                    }
-                    targets[index] = Some((target, caller_exec));
-                }
-                provider_component
-            }
-        };
-    }
-
-    let argument_count = policy.argument_count as usize;
-    trace(b"enter", slot, target.provider_rva, &caller_args[..argument_count], 0);
-    let dispatched = hosted_provider_export_lane::dispatch(
-        selection, target.provider_rva, &args, entry_rsp, caller);
-    let tail = BridgeTail {
-        targets, route, policy, state, singleton, provider_inst, slot,
-        provider_rva: target.provider_rva, caller_args, argument_count,
+    // Register the exact caller and Reply before capturing any pool-backed range. A component
+    // holding that pool can only run after this lane is parked; the tail retries admission at
+    // a root boundary without ever replaying an entered provider export.
+    let step = ServiceStep::WddmBridge(WddmBridgeStep::Admission(WddmAdmission {
+        route, selection, provider_rva: target.provider_rva, entry_rsp, caller,
+        policy, args, classified, window, singleton, provider_inst, slot,
+    }));
+    use runtime::nested::ServiceParkOutcome;
+    let parked = match runtime::nested::park_current_service() {
+        ServiceParkOutcome::Parked(parent) => parent,
+        ServiceParkOutcome::NoRunningLane =>
+            return Some(reject(b"no-running-lane", slot, STATUS_INVALID_HANDLE)),
+        ServiceParkOutcome::RefusedNoEffect(_) =>
+            return Some(reject(b"park-refused", slot, STATUS_INSUFFICIENT_RESOURCES)),
+        // The physical park owns the original Call and Reply. Its uncertain effect is fenced;
+        // sending any status here would misrepresent that ownership.
+        ServiceParkOutcome::Retained(_) => return None,
     };
-    let kept = match dispatched {
-        ExportDispatch::Returned(result) => return tail.finish(result),
-        ExportDispatch::Kept(kept) => kept,
-    };
-    // The provider is still running while win32k's lane stays parked. The step owns the
-    // captured caller ranges and the marshal state, and replies the true result.
-    let KeptExport { kept, finish } = kept;
-    match kept.register(service_slot, ServiceStep::WddmBridge(WddmBridgeStep { finish, tail })) {
-        // The reply this returns is intercepted and never sent.
-        Ok(()) => (nt_status::NtStatus::PENDING.raw(), 0),
-        Err((uncertain, step)) => {
-            let reply = step.complete(uncertain);
-            (reply.words[0] as u32 as i32, reply.words[1])
+    match component_scheduler::service_continuation::register_parked_tail(
+        service_slot, parked, step,
+    ) {
+        Ok(()) => Some((nt_status::NtStatus::PENDING.raw(), 0)),
+        Err((parent, step)) => {
+            component_scheduler::service_continuation::fence_unregistered_tail(parent, step);
+            None
         }
     }
 }
 
-/// The service step of a bridge call whose provider export had not finished (#420).
-pub(crate) struct WddmBridgeStep {
-    finish: ExportFinish,
-    tail: BridgeTail,
+/// Exact WDDM service state: capture before entry, await one entered export, then write back
+/// its returned result. Every transition stays in the parked caller's single continuation row.
+pub(crate) enum WddmBridgeStep {
+    Admission(WddmAdmission),
+    Awaiting { finish: ExportFinish, tail: BridgeTail },
+    Returned { result: Result<u64, i32>, tail: BridgeTail },
+}
+
+pub(crate) enum WddmBridgeProgress {
+    Reply((i32, u64)),
+    Retry(WddmBridgeStep),
+    Fence(WddmBridgeStep),
+    Again(WddmBridgeStep, component_scheduler::HostedPumpRestore),
+}
+
+struct WddmAdmission {
+    route: PeerRoute,
+    selection: hosted_provider_export_lane::Selection,
+    provider_rva: u64,
+    entry_rsp: u64,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    policy: HostedProviderExportMarshalPolicy,
+    args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    classified: [HostedCallerArgument; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    window: HostedProviderMarshalWindow,
+    singleton: HostedProviderSingleton,
+    provider_inst: DriverInstance,
+    slot: u64,
 }
 
 impl WddmBridgeStep {
-    pub(crate) unsafe fn complete(self, pump: crate::spawn_hosts::PumpResult) -> (i32, u64) {
-        self.tail.finish(self.finish.finish(pump))
+    pub(crate) unsafe fn drive_without_pump(self) -> WddmBridgeProgress {
+        match self {
+            Self::Admission(admission) => admission.enter(),
+            Self::Returned { result, tail } => tail.try_finish(result),
+            Self::Awaiting { .. } => WddmBridgeProgress::Fence(self),
+        }
+    }
+
+    pub(crate) unsafe fn finish_pump(self, pump: crate::spawn_hosts::PumpResult)
+        -> WddmBridgeProgress
+    {
+        match self {
+            Self::Awaiting { finish, tail } => tail.try_finish(finish.finish(pump)),
+            _ => WddmBridgeProgress::Fence(self),
+        }
+    }
+}
+
+impl WddmAdmission {
+    unsafe fn enter(self) -> WddmBridgeProgress {
+        use crate::win32k_subsystem::RootPoolError;
+        use super::hosted_kernel_win32k_source_ioctl::Target;
+        let mut captured: [Option<(Target, u64)>; HOSTED_PROVIDER_EXPORT_ARG_CAP] =
+            Default::default();
+        // Capture and check all caller ranges before copying into the worker window. A Busy
+        // refusal leaves the whole admission intact, with no provider entry or reply.
+        for (index, argument) in self.classified.iter().enumerate() {
+            let HostedCallerArgument::Buffer { address, bytes, .. } = *argument else { continue };
+            if bytes == 0 { continue; }
+            let target = match Target::try_capture(self.route, address, bytes) {
+                Ok(Some(target)) => target,
+                Ok(None) | Err(RootPoolError::InvalidIdentity) =>
+                    return WddmBridgeProgress::Reply(reject(b"caller-range", self.slot,
+                        STATUS_ACCESS_VIOLATION)),
+                Err(RootPoolError::InsufficientResources) =>
+                    return WddmBridgeProgress::Reply(reject(b"caller-range", self.slot,
+                        STATUS_INSUFFICIENT_RESOURCES)),
+                Err(RootPoolError::BusyNoEffect) =>
+                    return WddmBridgeProgress::Retry(WddmBridgeStep::Admission(self)),
+                Err(RootPoolError::Indeterminate) =>
+                    return WddmBridgeProgress::Fence(WddmBridgeStep::Admission(self)),
+            };
+            let caller_exec = match target.try_address_if_live(self.route) {
+                Ok(Some(address)) if address != 0 => address,
+                Ok(_) | Err(RootPoolError::InvalidIdentity) =>
+                    return WddmBridgeProgress::Reply(reject(b"caller-range-live", self.slot,
+                        STATUS_ACCESS_VIOLATION)),
+                Err(RootPoolError::InsufficientResources) =>
+                    return WddmBridgeProgress::Reply(reject(b"caller-range-live", self.slot,
+                        STATUS_INSUFFICIENT_RESOURCES)),
+                Err(RootPoolError::BusyNoEffect) =>
+                    return WddmBridgeProgress::Retry(WddmBridgeStep::Admission(self)),
+                Err(RootPoolError::Indeterminate) =>
+                    return WddmBridgeProgress::Fence(WddmBridgeStep::Admission(self)),
+            };
+            captured[index] = Some((target, caller_exec));
+        }
+        let Self { route, selection, provider_rva, entry_rsp, caller, policy,
+            mut args, classified, window, singleton, provider_inst, slot } = self;
+        let caller_args = args;
+        let mut state = ProviderMarshalState::empty();
+        let mut targets: [Option<(Target, u64)>; HOSTED_PROVIDER_EXPORT_ARG_CAP] =
+            Default::default();
+        for (index, argument) in classified.iter().enumerate() {
+            args[index] = match *argument {
+                HostedCallerArgument::Scalar(value) => value,
+                HostedCallerArgument::Null => 0,
+                HostedCallerArgument::Buffer { bytes: 0, .. } => window.component_base,
+                HostedCallerArgument::Buffer { bytes, copy_in, copy_out, .. } => {
+                    let Some((target, caller_exec)) = captured[index].take() else {
+                        return WddmBridgeProgress::Reply(reject(b"capture-lost", slot,
+                            STATUS_ACCESS_VIOLATION));
+                    };
+                    let Some((provider_component, provider_exec)) =
+                        provider_marshal_alloc(&mut state, window, bytes)
+                    else {
+                        return WddmBridgeProgress::Reply(reject(b"window-capacity", slot,
+                            STATUS_INSUFFICIENT_RESOURCES));
+                    };
+                    if copy_in { copy_bytes(provider_exec, caller_exec, bytes); }
+                    if copy_out {
+                        if provider_marshal_add_copyout(&mut state, caller_exec, provider_exec,
+                            bytes).is_none()
+                        {
+                            return WddmBridgeProgress::Reply(reject(b"copyouts", slot,
+                                STATUS_INSUFFICIENT_RESOURCES));
+                        }
+                        targets[index] = Some((target, caller_exec));
+                    }
+                    provider_component
+                }
+            };
+        }
+        let argument_count = policy.argument_count as usize;
+        trace(b"enter", slot, provider_rva, &caller_args[..argument_count], 0);
+        let tail = BridgeTail { targets, route, policy, state, singleton, provider_inst, slot,
+            provider_rva, caller_args, argument_count };
+        match hosted_provider_export_lane::dispatch(selection, provider_rva, &args, entry_rsp, caller) {
+            ExportDispatch::Refused(status) =>
+                WddmBridgeProgress::Reply(reject(b"dispatch-refused", slot, status)),
+            ExportDispatch::Returned(result) => tail.try_finish(result),
+            ExportDispatch::RootTurn { finish, turn } =>
+                WddmBridgeProgress::Again(WddmBridgeStep::Awaiting { finish, tail },
+                    turn.into_retained_pump()),
+            ExportDispatch::Kept(KeptExport { kept, finish }) => {
+                let step = WddmBridgeStep::Awaiting { finish, tail };
+                match kept.into_continuing_pump() {
+                    Ok(pump) => WddmBridgeProgress::Again(step, pump),
+                    Err(kept) => {
+                        let _ = kept.fence();
+                        WddmBridgeProgress::Fence(step)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -376,21 +475,32 @@ struct BridgeTail {
 }
 
 impl BridgeTail {
-    unsafe fn finish(self, dispatched: Result<u64, i32>) -> (i32, u64) {
-        let Self { targets, route, policy, state, singleton, provider_inst, slot, provider_rva,
-            caller_args, argument_count } = self;
+    unsafe fn try_finish(self, dispatched: Result<u64, i32>) -> WddmBridgeProgress {
+        use crate::win32k_subsystem::RootPoolError;
         let mut result = match dispatched {
             Ok(result) => result,
-            // The provider may have run. Nothing is copied back and the call is never
-            // replayed; the worker stays retained as uncertain.
-            Err(status) => return reject(b"dispatch", slot, status),
+            // A failed guarded call can have native effects. The worker remains uncertain;
+            // this exact caller, result and targets must remain fenced without a false Reply.
+            Err(_) => return WddmBridgeProgress::Fence(WddmBridgeStep::Returned {
+                result: dispatched, tail: self,
+            }),
         };
-        if targets.iter().flatten().any(|(target, exec)| target.address_if_live(route) != Some(*exec)) {
-            return reject(b"caller-range-retired", slot, STATUS_ACCESS_VIOLATION);
+        for (target, exec) in self.targets.iter().flatten() {
+            match target.try_address_if_live(self.route) {
+                Ok(Some(live)) if live == *exec => {}
+                Err(RootPoolError::BusyNoEffect) =>
+                    return WddmBridgeProgress::Retry(WddmBridgeStep::Returned {
+                        result: dispatched, tail: self,
+                    }),
+                _ => return WddmBridgeProgress::Fence(WddmBridgeStep::Returned {
+                    result: dispatched, tail: self,
+                }),
+            }
         }
-        complete_provider_export_marshal(policy, &state, singleton.instance, provider_inst,
-            provider_rva, &mut result, false);
-        trace(b"done", slot, provider_rva, &caller_args[..argument_count], result);
-        (STATUS_SUCCESS, result)
+        complete_provider_export_marshal(self.policy, &self.state, self.singleton.instance,
+            self.provider_inst, self.provider_rva, &mut result, false);
+        trace(b"done", self.slot, self.provider_rva,
+            &self.caller_args[..self.argument_count], result);
+        WddmBridgeProgress::Reply((STATUS_SUCCESS, result))
     }
 }

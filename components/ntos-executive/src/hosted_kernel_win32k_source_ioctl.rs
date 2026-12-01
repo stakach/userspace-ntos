@@ -279,18 +279,6 @@ pub(super) enum Target {
 }
 
 impl Target {
-    /// Keep the existing synchronous contract for callers that have not yet moved their
-    /// retained packet into a one-attempt admission step.
-    pub(super) unsafe fn capture(route: Route, va: u64, len: u64) -> Option<Self> {
-        loop {
-            match Self::try_capture(route, va, len) {
-                Ok(target) => return target,
-                Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => crate::yield_now(),
-                Err(_) => return None,
-            }
-        }
-    }
-
     pub(super) unsafe fn try_capture(
         route: Route,
         va: u64,
@@ -320,10 +308,6 @@ impl Target {
         }
     }
 
-    /// The WDDM bridge has not yet moved its post-provider tail to a retained retry owner.
-    pub(super) unsafe fn address_if_live(&self, route: Route) -> Option<u64> {
-        self.try_address_if_live(route).ok().flatten()
-    }
 }
 
 pub(super) struct CanonicalEvent {

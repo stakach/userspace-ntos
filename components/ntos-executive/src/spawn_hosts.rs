@@ -4685,16 +4685,24 @@ unsafe fn component_pump_loop(
         {
             // A routed WDDM bridge slot runs the provider synchronously, like a hosted
             // provider export: the win32k Call stays held until the provider returns.
-            let (status, result) = if shared_pump::authenticated_badge(ch, msg.badge) {
+            let reply = if shared_pump::authenticated_badge(ch, msg.badge) {
                 unsafe {
                     crate::driver_launch::service_win32k_wddm_bridge_call(
                         ch, *reply_cap, msg.badge, msg.mi, [msg.m0, msg.m1, msg.m2, msg.m3],
                     )
                 }
             } else {
-                (nt_process::STATUS_INVALID_PARAMETER as i32, 0)
+                Some((nt_process::STATUS_INVALID_PARAMETER as i32, 0))
             };
-            pump_reply_recv4_into!(ch, *reply_cap, msg, 4, status as u32 as u64, result, 0, 0);
+            if let Some((status, result)) = reply {
+                pump_reply_recv4_into!(ch, *reply_cap, msg, 4,
+                    status as u32 as u64, result, 0, 0);
+            } else if shared_pump::service_wait_yields(ch) {
+                outcome.provider_wait_suspended = true;
+                break;
+            } else {
+                msg = pump_recv(ch, *reply_cap);
+            }
             continue;
         } else if label == crate::win32k_subsystem::W32_USER_OBJECT_LABEL
             && ch.caps.kind == ReqKind::Syscall

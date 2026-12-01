@@ -84,6 +84,15 @@ pub(crate) enum RootParkOutcome {
     Retained(Error),
 }
 
+/// A service caller's park result. Only a no-effect refusal permits a terminal reply;
+/// an uncertain attempt still owns the physical parent and must not be replayed.
+pub(crate) enum ServiceParkOutcome {
+    NoRunningLane,
+    Parked(ParkedParentHandle),
+    RefusedNoEffect(Error),
+    Retained(Error),
+}
+
 enum ParkAttemptOutcome {
     NoRunningLane(Option<SourceIoctlParent>),
     Parked(ParkedParentHandle),
@@ -338,6 +347,18 @@ pub(crate) unsafe fn park_current() -> Result<Option<ParkedParentHandle>, Error>
         ParkAttemptOutcome::RefusedNoEffect(error, _) | ParkAttemptOutcome::Retained(error) => {
             Err(error)
         }
+    }
+}
+
+/// Park a service's current lane before its first provider effect. Keep no-effect refusal
+/// separate from a physically retained or uncertain attempt so the caller cannot fabricate a
+/// reply after the latter.
+pub(crate) unsafe fn park_current_service() -> ServiceParkOutcome {
+    match park_current_attempt(None, None) {
+        ParkAttemptOutcome::NoRunningLane(_) => ServiceParkOutcome::NoRunningLane,
+        ParkAttemptOutcome::Parked(handle) => ServiceParkOutcome::Parked(handle),
+        ParkAttemptOutcome::RefusedNoEffect(error, _) => ServiceParkOutcome::RefusedNoEffect(error),
+        ParkAttemptOutcome::Retained(error) => ServiceParkOutcome::Retained(error),
     }
 }
 
