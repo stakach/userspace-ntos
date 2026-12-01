@@ -71,6 +71,22 @@ pub struct SourceIrpUseTicket {
     epoch: NonZeroU64,
 }
 
+/// Root-owned lifetime observation for an ETHREAD attached to one current IRP header use.
+/// The number alone is never authority; admission also checks the exact registration and body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceIrpRequestorWitnessId(NonZeroU64);
+
+impl SourceIrpRequestorWitnessId {
+    pub fn new(id: u64) -> Option<Self> { NonZeroU64::new(id).map(Self) }
+    pub fn get(self) -> u64 { self.0.get() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestorWitness {
+    thread_body: u64,
+    id: SourceIrpRequestorWitnessId,
+}
+
 impl SourceIrpUseTicket {
     pub fn new(registration: SourceIrpTicket, epoch: NonZeroU64) -> Option<Self> {
         (registration.domain.domain_id != HostedDomainId::NULL
@@ -118,6 +134,7 @@ struct Row {
     free_requested: bool,
     current_scsi_epoch: NonZeroU64,
     scsi_epoch_used: bool,
+    requestor_witness: Option<RequestorWitness>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,8 +205,69 @@ impl SourceIrpLedger {
             free_requested: false,
             current_scsi_epoch: NonZeroU64::new(1).unwrap(),
             scsi_epoch_used: false,
+            requestor_witness: None,
         });
         Ok(ticket)
+    }
+
+    /// Bind only a root-validated thread lifetime to the current exact source registration.
+    /// Repeating the same binding is harmless; a different body or witness requires header reuse.
+    pub fn bind_requestor_witness(
+        &mut self,
+        ticket: SourceIrpTicket,
+        allocation: SourceIrpAllocation,
+        thread_body: u64,
+        id: SourceIrpRequestorWitnessId,
+    ) -> Result<(), SourceIrpLedgerError> {
+        if thread_body == 0 { return Err(SourceIrpLedgerError::WrongIdentity); }
+        let row = self.rows.iter_mut().find(|row| {
+            row.ticket == ticket && row.allocation == allocation
+        }).ok_or(SourceIrpLedgerError::WrongIdentity)?;
+        if row.retirement_started || row.free_requested {
+            return Err(SourceIrpLedgerError::RetirementStarted);
+        }
+        let witness = RequestorWitness { thread_body, id };
+        match row.requestor_witness {
+            Some(existing) if existing != witness => Err(SourceIrpLedgerError::WrongIdentity),
+            _ => { row.requestor_witness = Some(witness); Ok(()) }
+        }
+    }
+
+    /// A zero Tail.Overlay.Thread is always threadless. A nonzero body must match the
+    /// previously bound root witness; the caller cannot mint authority from the body alone.
+    pub fn requestor_witness(
+        &self,
+        ticket: SourceIrpTicket,
+        allocation: SourceIrpAllocation,
+        thread_body: u64,
+        observed: Option<SourceIrpRequestorWitnessId>,
+    ) -> Result<Option<SourceIrpRequestorWitnessId>, SourceIrpLedgerError> {
+        let row = self.rows.iter().find(|row| {
+            row.ticket == ticket && row.allocation == allocation
+        }).ok_or(SourceIrpLedgerError::WrongIdentity)?;
+        if thread_body == 0 { return Ok(None); }
+        let witness = row.requestor_witness.ok_or(SourceIrpLedgerError::WrongIdentity)?;
+        if witness.thread_body != thread_body || observed != Some(witness.id) {
+            return Err(SourceIrpLedgerError::WrongIdentity);
+        }
+        Ok(Some(witness.id))
+    }
+
+    /// Called only after exact native IoInitializeIrp/IoReuseIrp admission succeeds.
+    /// Older in-flight uses retain their own thread/process reference through terminal ACK.
+    pub fn clear_requestor_witness(
+        &mut self,
+        ticket: SourceIrpTicket,
+        allocation: SourceIrpAllocation,
+    ) -> Result<(), SourceIrpLedgerError> {
+        let row = self.rows.iter_mut().find(|row| {
+            row.ticket == ticket && row.allocation == allocation
+        }).ok_or(SourceIrpLedgerError::WrongIdentity)?;
+        if row.retirement_started || row.free_requested {
+            return Err(SourceIrpLedgerError::RetirementStarted);
+        }
+        row.requestor_witness = None;
+        Ok(())
     }
 
     /// Claim the current IRP header use without conflating it with another
@@ -859,6 +937,111 @@ mod tests {
             owner: SourceIrpOwner::HostedCaller(3),
             ..allocation(address, cookie)
         }
+    }
+
+    fn requestor_witness(id: u64) -> SourceIrpRequestorWitnessId {
+        SourceIrpRequestorWitnessId::new(id).unwrap()
+    }
+
+    #[test]
+    fn source_irp_zero_requestor_stays_threadless() {
+        let mut ledger = SourceIrpLedger::new();
+        let source = allocation(0x2000, 11);
+        let ticket = ledger.register(source).unwrap();
+        assert!(SourceIrpRequestorWitnessId::new(0).is_none());
+        assert_eq!(ledger.requestor_witness(ticket, source, 0, None), Ok(None));
+
+        let witness = requestor_witness(7);
+        ledger.bind_requestor_witness(ticket, source, 0x5000, witness).unwrap();
+        assert_eq!(ledger.requestor_witness(ticket, source, 0, None), Ok(None));
+        assert_eq!(
+            ledger.bind_requestor_witness(ticket, source, 0, witness),
+            Err(SourceIrpLedgerError::WrongIdentity),
+        );
+    }
+
+    #[test]
+    fn source_irp_requestor_requires_exact_ticket_pool_body_and_witness() {
+        let mut ledger = SourceIrpLedger::new();
+        let source = allocation(0x2000, 11);
+        let ticket = ledger.register(source).unwrap();
+        let witness = requestor_witness(7);
+        let recycled_witness = requestor_witness(8);
+        let body = 0x5000;
+
+        assert_eq!(
+            ledger.requestor_witness(ticket, source, body, Some(witness)),
+            Err(SourceIrpLedgerError::WrongIdentity),
+            "a raw IRP thread pointer cannot create its own witness",
+        );
+        ledger.bind_requestor_witness(ticket, source, body, witness).unwrap();
+        assert_eq!(ledger.requestor_witness(ticket, source, body, Some(witness)), Ok(Some(witness)));
+
+        let wrong_ticket = SourceIrpTicket::new(
+            source.domain, ticket.id.get(), ticket.generation.get() + 1,
+        ).unwrap();
+        let wrong_pool = SourceIrpAllocation { pool_generation: 2, ..source };
+        for (observed_ticket, observed_allocation) in [
+            (wrong_ticket, source),
+            (ticket, wrong_pool),
+        ] {
+            assert_eq!(
+                ledger.requestor_witness(observed_ticket, observed_allocation, body, Some(witness)),
+                Err(SourceIrpLedgerError::WrongIdentity),
+            );
+            assert_eq!(
+                ledger.bind_requestor_witness(observed_ticket, observed_allocation, body, witness),
+                Err(SourceIrpLedgerError::WrongIdentity),
+            );
+        }
+        assert_eq!(
+            ledger.requestor_witness(ticket, source, body + 0x1000, Some(witness)),
+            Err(SourceIrpLedgerError::WrongIdentity),
+        );
+        assert_eq!(
+            ledger.requestor_witness(ticket, source, body, None),
+            Err(SourceIrpLedgerError::WrongIdentity),
+        );
+        assert_eq!(
+            ledger.requestor_witness(ticket, source, body, Some(recycled_witness)),
+            Err(SourceIrpLedgerError::WrongIdentity),
+            "a recycled ETHREAD body has a different root-owned lifetime witness",
+        );
+    }
+
+    #[test]
+    fn source_irp_reuse_clears_requestor_witness_before_rebinding() {
+        let mut ledger = SourceIrpLedger::new();
+        let source = allocation(0x2000, 11);
+        let ticket = ledger.register(source).unwrap();
+        let witness = requestor_witness(7);
+        let reused_witness = requestor_witness(8);
+        let body = 0x5000;
+        ledger.bind_requestor_witness(ticket, source, body, witness).unwrap();
+
+        let stale_pool = SourceIrpAllocation { pool_generation: source.pool_generation + 1, ..source };
+        assert_eq!(
+            ledger.clear_requestor_witness(ticket, stale_pool),
+            Err(SourceIrpLedgerError::WrongIdentity),
+        );
+        assert_eq!(ledger.requestor_witness(ticket, source, body, Some(witness)), Ok(Some(witness)));
+
+        // Called after exact IoInitializeIrp/IoReuseIrp admission, before the new use is visible.
+        ledger.clear_requestor_witness(ticket, source).unwrap();
+        assert_eq!(ledger.requestor_witness(ticket, source, 0, None), Ok(None));
+        assert_eq!(
+            ledger.requestor_witness(ticket, source, body, Some(witness)),
+            Err(SourceIrpLedgerError::WrongIdentity),
+        );
+        ledger.bind_requestor_witness(ticket, source, body, reused_witness).unwrap();
+        assert_eq!(
+            ledger.requestor_witness(ticket, source, body, Some(reused_witness)),
+            Ok(Some(reused_witness)),
+        );
+        assert_eq!(
+            ledger.requestor_witness(ticket, source, body, Some(witness)),
+            Err(SourceIrpLedgerError::WrongIdentity),
+        );
     }
 
     #[test]
