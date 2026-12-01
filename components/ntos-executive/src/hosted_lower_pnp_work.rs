@@ -46,6 +46,76 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<(usize, DriverInstance, u64)> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 
+/// A retained START may cause a lower request in another driver's domain. The START identity
+/// here is context, not proof that this Work belongs to it. No guest memory is dereferenced.
+fn trace_owner(stage: &[u8], sample: u64, start_ticket: u64, start_irp: u64, slot: usize, work: &Work) {
+    let source = work.source.source_ticket();
+    let provider_irp = work.prepared.as_ref().map(PreparedLowerPnpForward::provider_irp)
+        .or_else(|| work.retained.as_ref().map(RetainedLowerPnpForward::provider_irp))
+        .or_else(|| work.terminal.as_ref().map(TerminalLowerPnpForward::provider_irp));
+    let phase = if work.ack.is_some() { 6 } else if work.reply_entered { 5 }
+        else if work.terminal.is_some() { 4 } else if work.retained.is_some() { 3 }
+        else if work.discarded.is_some() { 2 } else if work.prepared.is_some() { 1 }
+        else { 0 };
+    print_str(b"[lower-pnp-owner] stage="); print_str(stage);
+    print_str(b" sample/start-ticket/start-irp/slot/source-domain/source-cookie/source-ticket/source-gen/source-irp/target/provider-irp/phase/route/route-domain/route-gen/executor/lane/lane-gen/epoch/reply/token/status/reply-entered/source-released/cancel=");
+    for value in [sample, start_ticket, start_irp, slot as u64,
+        work.source_instance.hosted_domain_id, work.source_instance.hosted_domain_cookie,
+        source.id.get(), source.generation.get(), work.source.source_irp_address(),
+        work.source.target_device_address(), provider_irp.map_or(0, |irp| irp.raw()),
+        phase, work.route.badge(), work.route.identity().domain,
+        work.route.identity().domain_generation, work.route.identity().executor,
+        u64::from(work.dispatch.lane().index), work.dispatch.lane().generation,
+        work.dispatch.epoch(), work.reply, work.token,
+        work.initial_status.unwrap_or(0) as u32 as u64,
+        u64::from(work.reply_entered), u64::from(work.source_released),
+        u64::from(work.cancel_requested)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+/// Called only by the bounded kept-START census. Inspect all live Work rows, since a nested PCI
+/// request has a different source domain from its E1000 parent. Executing rows lack a Work
+/// snapshot, so report their source identities separately rather than guessing a route or Reply.
+pub(super) unsafe fn trace_lower_pnp_owners_for_start(
+    sample: u64, start_ticket: u64, start_irp: u64, domain: u64, cookie: u64,
+) {
+    let rows = &*core::ptr::addr_of!(WORK);
+    let total = rows.iter().filter(|row| row.is_some()).count() as u64;
+    let mut captured = 0u64;
+    // Prefer entered or acknowledged forwards when the bounded receipt must truncate.
+    for priority in [true, false] {
+        for (slot, row) in rows.iter().enumerate() {
+            let Some(work) = row.as_ref() else { continue; };
+            let entered = work.ack.is_some() || work.retained.is_some()
+                || work.terminal.is_some() || work.prepared.is_some();
+            if entered != priority || captured == 16 { continue; }
+            trace_owner(b"start-context", sample, start_ticket, start_irp, slot, work);
+            captured += 1;
+        }
+    }
+    let mut executing = 0u64;
+    for (slot, instance, source_irp) in &*core::ptr::addr_of!(EXECUTING) {
+        executing += 1;
+        if executing <= 16 {
+            print_str(b"[lower-pnp-executing] sample/start-ticket/start-irp/slot/source-domain/source-cookie/source-irp=");
+            for value in [sample, start_ticket, start_irp, *slot as u64,
+                instance.hosted_domain_id, instance.hosted_domain_cookie, *source_irp] {
+                print_str(b"/"); print_u64(value);
+            }
+            print_str(b"\n");
+        }
+    }
+    print_str(b"[lower-pnp-owner-census] sample/start-ticket/start-irp/start-domain/start-cookie/total/captured/truncated/executing/executing-captured/executing-truncated=");
+    for value in [sample, start_ticket, start_irp, domain, cookie, total, captured,
+        total.saturating_sub(captured), executing, executing.min(16),
+        executing.saturating_sub(16)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 
 fn status_for_capture(error: hosted_lower_pnp_capture::CaptureError) -> i32 {
     use hosted_lower_pnp_capture::CaptureError;
@@ -375,7 +445,7 @@ impl Work {
             })
     }
 
-    unsafe fn dispatch_provider(&mut self, handler: *mut ExecNtHandler) {
+    unsafe fn dispatch_provider(&mut self, handler: *mut ExecNtHandler, slot: usize) {
         assert!(self.prepared.is_none() && self.retained.is_none() && self.terminal.is_none());
         if let Err(status) = self.actor.validate(&(*handler).pm) {
             self.initial_status = Some(status as i32);
@@ -408,10 +478,10 @@ impl Work {
                 return;
             }
         };
-        self.dispatch_prepared(prepared);
+        self.dispatch_prepared(prepared, slot);
     }
 
-    unsafe fn dispatch_prepared(&mut self, prepared: PreparedLowerPnpForward) {
+    unsafe fn dispatch_prepared(&mut self, prepared: PreparedLowerPnpForward, slot: usize) {
         let identity = prepared.identity();
         let result = prepared.dispatch(
             hosted_pnp_manager_mut(),
@@ -432,6 +502,13 @@ impl Work {
             LowerPnpForwardResult::NotEntered { error, prepared } => {
                 self.initial_status = Some(status_for_forward(error));
                 self.prepared = Some(prepared);
+                if self.initial_status == Some(STATUS_DEVICE_BUSY_LOCAL) {
+                    static BUSY_SAMPLES: AtomicU64 = AtomicU64::new(0);
+                    let sample = BUSY_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if sample <= 16 || sample.is_power_of_two() {
+                        trace_owner(b"not-entered-busy", sample, 0, 0, slot, self);
+                    }
+                }
             }
             LowerPnpForwardResult::Rejected { retained, .. } => {
                 self.initial_status = Some(STATUS_INVALID_DEVICE_REQUEST_LOCAL);
@@ -617,7 +694,7 @@ impl Work {
         true
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, slot: usize) -> bool {
         if self.ack.is_some() {
             return self.advance_ack();
         }
@@ -651,11 +728,11 @@ impl Work {
             if !self.provider_dispatch_ready() {
                 return false;
             }
-            self.dispatch_provider(handler);
+            self.dispatch_provider(handler, slot);
         }
         if self.prepared.is_some() && self.provider_dispatch_ready() {
             let prepared = self.prepared.take().unwrap();
-            self.dispatch_prepared(prepared);
+            self.dispatch_prepared(prepared, slot);
         }
         if self.prepared.is_some() {
             return false;
@@ -730,7 +807,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         work.source.source_irp_address(),
     ));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
-    let done = work.advance(handler);
+    let done = work.advance(handler, index);
     if !done {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
     }

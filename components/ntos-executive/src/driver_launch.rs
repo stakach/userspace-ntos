@@ -58645,6 +58645,11 @@ pub(crate) fn print_hosted_pnp_relation_census() {
         print_str(b"updating");
     }
     print_str(b"\n");
+    // A phase-5 lifecycle can hold its START with a suspended lane and idle root CPU.
+    // Its canonical IRP is an observation only; this bounded census does not admit work.
+    if gate_stable && gate[2] & 4 != 0 && gate[7] == 5 && gate[5] != 0 {
+        hosted_backend_pumps::trace_start_owners_for_lifecycle_irp(gate[5]);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

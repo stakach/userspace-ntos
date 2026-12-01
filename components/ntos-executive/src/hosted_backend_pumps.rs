@@ -123,6 +123,8 @@ pub(super) fn retained_file_route_snapshot(
 struct StartOwnerReceipt {
     ticket: u64,
     irp_id: u64,
+    driver_domain: u64,
+    driver_cookie: u64,
     route: Option<nt_component_suspension::peer_registry::PeerRoute>,
     dispatch_epoch: u64,
     child_ready: bool,
@@ -138,52 +140,88 @@ pub(super) fn trace_start_owners_for_running_route(
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
     let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
     if sample > 16 && !sample.is_power_of_two() { return false; }
+    trace_start_owners(sample, Some(running_route), None)
+}
 
+/// The lifecycle census also reaches a suspended, idle lane. Filter by its exact canonical IRP
+/// so this diagnostic cannot accidentally attribute another driver's START to that lifecycle.
+pub(super) fn trace_start_owners_for_lifecycle_irp(irp_id: u64) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample <= 16 || sample.is_power_of_two() {
+        let _ = trace_start_owners(sample, None, Some(irp_id));
+    }
+}
+
+fn trace_start_owners(
+    sample: u64,
+    running_route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+    lifecycle_irp: Option<u64>,
+) -> bool {
     let mut receipts = [None; 8];
     let mut total = 0u64;
     let mut captured = 0usize;
     kept().inspect_kept(|ticket, row| {
         let Some(irp_id) = row.start_irp_id else { return; };
+        if lifecycle_irp.is_some_and(|wanted| wanted != irp_id) { return; }
         total = total.saturating_add(1);
         if captured == receipts.len() { return; }
-        let (route, dispatch_epoch, child_ready, retryable, awaiting_wake, physical) =
+        let (driver_domain, driver_cookie, route, dispatch_epoch, child_ready, retryable, awaiting_wake, physical) =
             match &row.continuation {
                 Continuation::File(continuation) => (
+                    continuation.d.hosted_domain_id, continuation.d.hosted_domain_cookie,
                     Some(continuation.ingress_route), continuation.epoch(),
                     continuation.child_work_ready(), continuation.retry_without_new_child(),
                     continuation.awaiting_own_wake(), continuation.pump.as_ref()
                         .and_then(component_scheduler::HostedPumpRestore::child_work_identity),
                 ),
-                Continuation::VideoFindAdapter(_) => (None, 0, false, false, false, None),
+                Continuation::VideoFindAdapter(_) => (0, 0, None, 0, false, false, false, None),
             };
         receipts[captured] = Some(StartOwnerReceipt {
-            ticket, irp_id, route, dispatch_epoch, child_ready, retryable,
+            ticket, irp_id, driver_domain, driver_cookie, route, dispatch_epoch, child_ready, retryable,
             awaiting_wake, refused_epoch: row.refused_child_epoch, physical,
         });
         captured += 1;
     });
 
-    print_str(b"[kept-start-owner-census] sample/total/captured/running-route=");
-    for value in [sample, total, captured as u64, running_route.badge()] {
+    print_str(b"[kept-start-owner-census] sample/total/captured/running-route/lifecycle-irp=");
+    for value in [sample, total, captured as u64,
+        running_route.map_or(0, |route| route.badge()), lifecycle_irp.unwrap_or(0)] {
         print_str(b"/"); print_u64(value);
     }
     print_str(b"\n");
+    if total == 0 {
+        if let Some(irp_id) = lifecycle_irp {
+            unsafe {
+                super::hosted_lower_pnp_work::trace_lower_pnp_owners_for_start(
+                    sample, 0, irp_id, 0, 0,
+                );
+            }
+        }
+    }
     for receipt in receipts.into_iter().flatten() {
         let route = receipt.route;
-        print_str(b"[kept-start-owner] sample/ticket/irp/route/domain/domain-gen/lane/lane-gen/executor/epoch/route-match/child-ready/retryable/awaiting-wake/refused-epoch=");
+        print_str(b"[kept-start-owner] sample/ticket/irp/driver-domain/driver-cookie/route/domain/domain-gen/lane/lane-gen/executor/epoch/route-match/child-ready/retryable/awaiting-wake/refused-epoch=");
         for value in [sample, receipt.ticket, receipt.irp_id,
+            receipt.driver_domain, receipt.driver_cookie,
             route.map_or(0, |route| route.badge()),
             route.map_or(0, |route| route.identity().domain),
             route.map_or(0, |route| route.identity().domain_generation),
             route.map_or(0, |route| u64::from(route.identity().lane.index)),
             route.map_or(0, |route| route.identity().lane.generation),
             route.map_or(0, |route| route.identity().executor), receipt.dispatch_epoch,
-            u64::from(route == Some(running_route)), u64::from(receipt.child_ready),
+            u64::from(running_route.is_some() && route == running_route), u64::from(receipt.child_ready),
             u64::from(receipt.retryable), u64::from(receipt.awaiting_wake),
             receipt.refused_epoch.unwrap_or(0)] {
             print_str(b"/"); print_u64(value);
         }
         print_str(b"\n");
+        unsafe {
+            super::hosted_lower_pnp_work::trace_lower_pnp_owners_for_start(
+                sample, receipt.ticket, receipt.irp_id,
+                receipt.driver_domain, receipt.driver_cookie,
+            );
+        }
         let physical = receipt.physical;
         print_str(b"[kept-start-physical] sample/ticket/present/route/domain/domain-gen/lane/lane-gen/epoch/reply/tcb=");
         for value in [sample, receipt.ticket, u64::from(physical.is_some()),
