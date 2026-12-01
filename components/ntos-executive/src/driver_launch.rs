@@ -56653,7 +56653,6 @@ fn hosted_pnp_physical_provider(
         if !route.add_device_ready()
             || route.dependent_driver_id != driver_id.raw()
             || route.dependent_domain != dependent_domain
-            || !storage.ready
             || instance_domain_identity(storage) != Some(route.provider_domain)
             || io_manager_mut().hosted_domain_identity(route.provider_domain.domain_id)
                 != Some(route.provider_domain)
@@ -56691,11 +56690,13 @@ fn hosted_pnp_physical_provider_current(provider: HostedPnpPhysicalProvider) -> 
             && inst.driver_id == provider.dependent_driver_id.raw()
             && instance_domain_identity(inst) == Some(provider.dependent_domain)
     });
-    let storage_live = instance(provider.storage_instance).is_some_and(|inst| {
-        inst.ready && instance_domain_identity(inst) == Some(provider.storage_domain)
-    });
+    // A provider-only service can publish a live route without owning a canonical device.
+    // Device readiness belongs to the dependent; provider authority is its exact domain and
+    // publication, checked below against the retained cookie.
+    let storage_identity_current = instance(provider.storage_instance)
+        .is_some_and(|inst| instance_domain_identity(inst) == Some(provider.storage_domain));
     if !dependent_live
-        || !storage_live
+        || !storage_identity_current
         || io_manager_mut().hosted_domain_identity(provider.dependent_domain.domain_id)
             != Some(provider.dependent_domain)
         || io_manager_mut().hosted_domain_identity(provider.storage_domain.domain_id)
