@@ -27,7 +27,7 @@ fn fixture_source() -> String {
     let validation = between(ROOT, "unsafe fn validate_packet_range(",
         "unsafe fn capture_packet_preflight(");
     let pool_effects = between(ROOT, "pub(crate) unsafe fn try_allocate_root_provider_pool_allocation(",
-        "pub(crate) unsafe fn allocate_root_provider_pool_allocation(");
+        "/// Root catalog admission precedes");
     let rows = between(OWNERS, "struct Row {", "/// Establish a durable owner");
     let prepare = between(OWNERS, "unsafe fn prepare_inner(",
         "pub(super) unsafe fn pointer_reference_count(");

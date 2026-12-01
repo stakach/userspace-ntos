@@ -123,8 +123,7 @@ fn assert_root_admission_before_shared_access(function: &syn::ItemFn) {
 
 #[test]
 fn root_pool_entries_refuse_unadmitted_gui_before_shared_metadata() {
-    for name in ["allocate_root_provider_pool_allocation", "try_allocate_root_provider_pool_allocation_with",
-        "validate_packet_range", "retire_root_provider_pool_allocation"] {
+    for name in ["try_allocate_root_provider_pool_allocation_with", "validate_packet_range"] {
         assert_root_admission_before_shared_access(&root_api(name));
     }
     // Packet capture/publication/retirement share the same guarded validation boundary.

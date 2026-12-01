@@ -27,9 +27,6 @@ fn fixture_source() -> String {
         "struct ProviderPoolLockGuard(");
     let lock = between(POOL, "struct ProviderPoolLockGuard(",
         "unsafe fn provider_metadata_pool_lock()");
-    let pinned_retire = between(POOL,
-        "pub(crate) unsafe fn retire_pinned_root_provider_pool_packet(",
-        "mod root_pool;");
     let root_types = between(ROOT,
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) enum RootPoolError",
         "unsafe fn validate_packet_range(");
@@ -37,17 +34,14 @@ fn fixture_source() -> String {
         "unsafe fn capture_packet_preflight(");
     let try_retire = between(ROOT,
         "pub(crate) unsafe fn try_retire_root_provider_pool_allocation(",
-        "pub(crate) unsafe fn allocate_root_provider_pool_allocation(");
-    let legacy_retire = between(ROOT,
-        "pub(crate) unsafe fn retire_root_provider_pool_allocation(",
         "/// Root catalog admission precedes");
     let retire = CONSUMER[CONSUMER.find(
         "pub(crate) unsafe fn retire_quiescent_projections()")
         .expect("retained consumer retirement")..].to_owned();
     format!(
         "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n\
-         {MOCKS}\n{memory}\n{lock}\n{pinned_retire}\n{root_types}\n{validation}\n\
-         {try_retire}\n{legacy_retire}\nmod consumer {{ use super::*; {retire} }}\n{CASE}",
+         {MOCKS}\n{memory}\n{lock}\n{root_types}\n{validation}\n\
+         {try_retire}\nmod consumer {{ use super::*; {retire} }}\n{CASE}",
         shared_pool, hosted_lock,
     )
 }
@@ -203,7 +197,7 @@ mod win32k_device_interfaces {
 }
 mod win32k_subsystem {
     pub(crate) use crate::{RootPoolError, RootProviderPoolAllocation,
-        retire_root_provider_pool_allocation, try_retire_root_provider_pool_allocation};
+        try_retire_root_provider_pool_allocation};
 }
 "#;
 

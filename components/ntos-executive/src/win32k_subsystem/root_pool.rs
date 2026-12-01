@@ -318,59 +318,6 @@ pub(crate) unsafe fn try_retire_root_provider_pool_allocation(
     }
 }
 
-pub(crate) unsafe fn allocate_root_provider_pool_allocation(
-    length: u64,
-) -> Option<RootProviderPoolAllocation> {
-    let length = usize::try_from(length).ok()?;
-    if length == 0 {
-        return None;
-    }
-    let provider = crate::current_win32k_provider_domain()?;
-    if registered_provider_wait_domain() != Some(provider) {
-        return None;
-    }
-    let _pool = provider_pool_lock()?;
-    let mut memory = ProviderPoolMemory;
-    let allocation = shared_pool::allocate(&mut memory, length as u64, true).ok()?;
-    let native = match shared_pool::pin_exclusive(&mut memory, allocation.identity) {
-        Ok(pin) => pin,
-        Err(_) => {
-            if shared_pool::free(&mut memory, allocation.payload_offset).is_err() {
-                crate::provider_bugcheck::report(
-                    0xc4,
-                    [allocation.payload_offset, length as u64, 0, 114],
-                );
-            }
-            return None;
-        }
-    };
-    Some(RootProviderPoolAllocation {
-        packet: ProviderPoolPacketLease {
-            pointer: WIN32K_POOL_VADDR + allocation.payload_offset,
-            length,
-            provider,
-            allocation: allocation.identity,
-            capacity: allocation.capacity,
-        },
-        pin: SharedPoolPin {
-            provider,
-            allocation: allocation.identity,
-            native,
-        },
-    })
-}
-
-/// The caller must retire canonical object, reference, and Event owners before this native effect.
-/// A refusal leaves the exact receipt held; an address alone never authorizes freeing a replacement.
-pub(crate) unsafe fn retire_root_provider_pool_allocation(
-    allocation: RootProviderPoolAllocation,
-) -> bool {
-    if crate::current_win32k_provider_domain() != Some(allocation.packet.provider) {
-        return false;
-    }
-    retire_pinned_root_provider_pool_packet(allocation.packet, allocation.pin)
-}
-
 /// Root catalog admission precedes any read of the optional shared GUI arena.
 pub(crate) fn root_provider_pool_census() -> Option<ProviderPoolCensus> {
     let provider = crate::current_win32k_provider_domain()?;
