@@ -626,7 +626,8 @@ class ContinuationTests(unittest.TestCase):
              patch.object(disk, "replace_esp_file", side_effect=lambda _image, _offset, name, path:
                           candidate_files.__setitem__(name, path.read_bytes())), \
              patch.object(disk, "region_digest", return_value="same"):
-            changes = disk.patch_migration_esp(candidate, source, self.current)
+            changes = disk.patch_migration_esp(
+                candidate, source, self.current, "production")
         self.assertEqual(changes["Windows/system32/nt-seh-linkage.dll"], {
             "source_sha256": sha(b"old helper"), "target_sha256": sha(b"new helper"),
         })
@@ -679,14 +680,144 @@ class ContinuationTests(unittest.TestCase):
                           candidate_files.__setitem__(name, path.read_bytes())), \
              patch.object(disk, "region_digest", return_value="same"):
             # The unchanged source-built fixture is allowed to remain on the disk.
-            disk.patch_migration_esp(candidate, source, self.current)
+            disk.patch_migration_esp(
+                candidate, source, self.current, "processor-probe")
             source_probe = b"stale processor probe"
             with self.assertRaisesRegex(disk.ContinuationError, "processor_probe.exe"):
-                disk.patch_migration_esp(candidate, source, self.current)
+                disk.patch_migration_esp(
+                    candidate, source, self.current, "processor-probe")
             source_probe = b"verified processor probe"
             generated_probe = b"corrupt generated probe"
             with self.assertRaisesRegex(disk.ContinuationError, "processor_probe.exe"):
-                disk.patch_migration_esp(candidate, source, self.current)
+                disk.patch_migration_esp(
+                    candidate, source, self.current, "processor-probe")
+
+    def prepare_class_output_migration(self):
+        """An accepted production source has no isolated class-output executable."""
+        probe = "Windows/system32/class_output_probe.exe"
+        self.current["image_profile"] = "class-output-probe"
+        self.current["ref"] = "refs/heads/main"
+        self.run["head_sha"] = "1" * 40
+        self.run["head_branch"] = "main"
+        self.manifest["source_head_sha"] = self.run["head_sha"]
+        self.manifest["source_ref"] = self.current["ref"]
+        self.manifest["image_profile"] = "production"
+        self.manifest["generated_hive_sha256"] = sha(b"generated hive")
+        (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
+
+        staged = self.root / "rust-micro/.tmp/simpleboot-esp"
+        staged_probe = b"verified source-built class output probe"
+        for name in (*disk.MIGRATED_FILES, "simpleboot.cfg", probe):
+            target = staged / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(staged_probe if name == probe else b"new " + name.encode())
+        manifest = self.root / "rust-micro/vendor/libernt/manifest.txt"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("acpi_sha256=" + sha(b"released acpi") + "\n")
+
+        source = self.paths["IN"] / "disk.img"
+        candidate = self.paths["MIGRATION_CANDIDATE"]
+        source_files = {name: b"old " + name.encode() for name in disk.MIGRATED_FILES}
+        candidate_files = source_files.copy()
+        generated = {probe: staged_probe}
+
+        def read_file(image, _offset, name):
+            if name == disk.RELEASED_ACPI:
+                return b"released acpi"
+            if name == "simpleboot.cfg":
+                return (staged / name).read_bytes()
+            if image == self.paths["DISK"]:
+                return generated[name] if name == probe else (staged / name).read_bytes()
+            files = source_files if image == source else candidate_files if image == candidate else None
+            if files is None:
+                raise AssertionError(image)
+            if name not in files:
+                raise disk.ContinuationError(f"cannot read ESP file {name}")
+            return files[name]
+
+        def replace_file(image, _offset, name, path):
+            self.assertEqual(image, candidate)
+            candidate_files[name] = path.read_bytes()
+            contents = image.read_bytes()
+            image.write_bytes(contents[:4] + b"M" + contents[5:])
+
+        def directory_names(image, _offset, directory):
+            self.assertEqual(image, source)
+            self.assertEqual(directory, "Windows/system32")
+            return {Path(name).name.casefold() for name in source_files
+                    if name.startswith("Windows/system32/")}
+
+        self.enterContext(patch.object(disk, "expected_build", return_value=self.current))
+        self.enterContext(patch.object(disk, "ROOT", self.root))
+        self.enterContext(patch.object(disk, "api_run", return_value=self.run))
+        self.enterContext(patch.object(disk, "source_is_ancestor", return_value=True))
+        self.enterContext(patch.object(disk, "verify_hive_provenance"))
+        self.enterContext(patch.object(disk, "no_qemu_owner"))
+        self.enterContext(patch.object(disk, "esp_geometry", return_value=(4, 8)))
+        self.enterContext(patch.object(disk, "esp_file", side_effect=read_file))
+        self.enterContext(patch.object(disk, "esp_directory_names",
+                                       side_effect=directory_names))
+        self.enterContext(patch.object(disk, "driver_inventory", return_value={"acpi.sys"}))
+        self.enterContext(patch.object(disk, "replace_esp_file", side_effect=replace_file))
+        self.enterContext(patch.object(disk, "region_digest", return_value="same"))
+        return probe, staged, source, source_files, candidate_files, generated
+
+    def test_accepted_production_disk_is_copied_to_verified_class_output_probe(self):
+        probe, staged, source, source_files, candidate_files, _ = \
+            self.prepare_class_output_migration()
+        source_hash = sha(source.read_bytes())
+
+        disk.migrate(101, 2, "test-token")
+
+        self.assertEqual(sha(source.read_bytes()), source_hash)
+        self.assertNotIn(probe, source_files)
+        self.assertEqual(candidate_files[probe], (staged / probe).read_bytes())
+        self.assertEqual(self.paths["BACKUP"].read_bytes(), self.baseline)
+        self.assertNotEqual(self.paths["DISK"].read_bytes(), source.read_bytes())
+        receipt = json.loads(self.paths["RECEIPT"].read_text())
+        self.assertEqual(receipt["source_image_profile"], "production")
+        self.assertEqual(receipt["image_profile"], "class-output-probe")
+        self.assertEqual(receipt["source_disk_sha256"], source_hash)
+        self.assertEqual(receipt["esp_file_changes"][probe]["target_sha256"],
+                         sha((staged / probe).read_bytes()))
+
+    def test_class_output_migration_refuses_missing_or_mismatched_probe(self):
+        probe, staged, source, source_files, _, generated = \
+            self.prepare_class_output_migration()
+        source_hash = sha(source.read_bytes())
+        for problem in ("missing staged", "generated mismatch", "source contains probe"):
+            with self.subTest(problem=problem):
+                if problem == "missing staged":
+                    (staged / probe).unlink()
+                elif problem == "generated mismatch":
+                    generated[probe] = b"different generated executable"
+                else:
+                    source_files[probe] = b"unexpected source executable"
+                with self.assertRaisesRegex(disk.ContinuationError, "class_output_probe.exe"):
+                    disk.migrate(101, 2, "test-token")
+                self.assertEqual(sha(source.read_bytes()), source_hash)
+                self.assertEqual(self.paths["DISK"].read_bytes(), self.baseline)
+                self.assertFalse(self.paths["BACKUP"].exists())
+                self.assertFalse(self.paths["RECEIPT"].exists())
+                if problem == "missing staged":
+                    (staged / probe).write_bytes(b"verified source-built class output probe")
+                elif problem == "generated mismatch":
+                    generated[probe] = b"verified source-built class output probe"
+                else:
+                    del source_files[probe]
+
+    def test_class_output_migration_requires_an_authenticated_production_source(self):
+        self.prepare_class_output_migration()
+        self.manifest["image_profile"] = "processor-probe"
+        (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
+        source = self.paths["IN"] / "disk.img"
+        source_hash = sha(source.read_bytes())
+        with self.assertRaisesRegex(disk.ContinuationError, "image_profile"):
+            disk.migrate(101, 2, "test-token")
+        self.assertEqual(sha(source.read_bytes()), source_hash)
+        self.assertEqual(self.paths["DISK"].read_bytes(), self.baseline)
+        self.assertFalse(self.paths["MIGRATION_CANDIDATE"].exists())
+        self.assertFalse(self.paths["RECEIPT"].exists())
 
     def test_migration_refuses_source_only_ancestor_driver(self):
         manifest = self.root / "rust-micro/vendor/libernt/manifest.txt"
@@ -704,7 +835,8 @@ class ContinuationTests(unittest.TestCase):
              patch.object(disk, "driver_inventory", side_effect=inventory), \
              self.assertRaisesRegex(disk.ContinuationError, "driver inventory"):
             disk.patch_migration_esp(self.paths["MIGRATION_CANDIDATE"],
-                                     self.paths["IN"] / "disk.img", self.current)
+                                     self.paths["IN"] / "disk.img", self.current,
+                                     "production")
 
     def test_migration_transaction_preserves_source_and_generated_baseline(self):
         prior = "1" * 40
@@ -712,7 +844,8 @@ class ContinuationTests(unittest.TestCase):
         self.manifest["source_head_sha"] = prior
         self.paths["IN"].joinpath("manifest.json").write_text(json.dumps(self.manifest))
 
-        def patch_candidate(candidate, source, current):
+        def patch_candidate(candidate, source, current, source_profile):
+            self.assertEqual(source_profile, "production")
             self.assertEqual(candidate.read_bytes(), self.advanced)
             self.assertEqual(source.read_bytes(), self.advanced)
             candidate.write_bytes(b"M" + self.advanced[1:])
@@ -772,7 +905,8 @@ class ContinuationTests(unittest.TestCase):
         prefix, old_slot0, old_slot1, wal, source, target_size = \
             self.prepare_expanding_migration()
 
-        def patch_candidate(candidate, original, current):
+        def patch_candidate(candidate, original, current, source_profile):
+            self.assertEqual(source_profile, "production")
             self.assertEqual(original, source)
             # Stand in only for the independent ESP code overlay. The tail migration
             # must preserve every other source byte and create the larger slots.
@@ -837,7 +971,8 @@ class ContinuationTests(unittest.TestCase):
         for offset, reason in ((32 * 1024 * 1024, "snapshot slot copy"),
                                (40 * 1024 * 1024, "snapshot slot slack")):
             with self.subTest(reason=reason):
-                def corrupt_candidate(candidate, original, current):
+                def corrupt_candidate(candidate, original, current, source_profile):
+                    self.assertEqual(source_profile, "production")
                     self.assertEqual(original, source)
                     with candidate.open("r+b") as image:
                         image.seek(len(prefix) + offset)

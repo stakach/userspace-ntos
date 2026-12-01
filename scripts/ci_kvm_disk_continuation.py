@@ -58,6 +58,7 @@ MIGRATED_FILES = {
     "IMPORTS.BIN": "IMPORTS.BIN",
 }
 RELEASED_ACPI = "Windows/system32/drivers/acpi.sys"
+CLASS_OUTPUT_PROBE = "Windows/system32/class_output_probe.exe"
 
 
 class ContinuationError(RuntimeError):
@@ -364,20 +365,26 @@ def verify_migration_run(run: dict, run_id: int, attempt: int, current: dict) ->
         raise ContinuationError("migration source is not an earlier ancestor tree of this head")
 
 
+def migration_profile_contract(source: object, target: object) -> str:
+    """Choose the one supported disk profile transition before touching its image."""
+    if source == target and target in ("production", "processor-probe"):
+        return "same-profile"
+    if source == "production" and target == "class-output-probe":
+        return "class-output-copy"
+    if target not in ("production", "processor-probe", "class-output-probe"):
+        raise ContinuationError("cross-commit migration has no contract for this image profile")
+    raise ContinuationError("migration image_profile differs from supported source profile")
+
+
 def verify_migration_manifest(value: dict, run_id: int, attempt: int,
                               current: dict, run: dict) -> None:
-    # Only these profiles have a complete code and staged-fixture migration contract.
-    # The exact profile match below still rejects cross-profile migration.
-    if current["image_profile"] not in ("production", "processor-probe"):
-        raise ContinuationError("cross-commit migration has no contract for this image profile")
+    migration_profile_contract(value.get("image_profile"), current["image_profile"])
     expected = {
         "source_run_id": run_id, "source_run_attempt": attempt,
         "source_head_sha": run["head_sha"], "source_ref": migration_source_ref(run),
         "source_repo": current["repo"], "workflow": WORKFLOW,
     }
-    expected.update({key: current[key] for key in (
-        "libernt_manifest_sha256", "image_profile",
-    )})
+    expected["libernt_manifest_sha256"] = current["libernt_manifest_sha256"]
     for key, target in expected.items():
         if value.get(key) != target:
             raise ContinuationError(f"migration {key} differs from source or current build")
@@ -513,20 +520,29 @@ def replace_esp_file(image: Path, offset: int, name: str, source: Path) -> None:
         raise ContinuationError(f"cannot replace ESP file {name}") from error
 
 
-def driver_inventory(image: Path, offset: int) -> set[str]:
+def esp_directory_names(image: Path, offset: int, directory: str) -> set[str]:
+    """Read one FAT directory and reject names whose case-folded identity is ambiguous."""
     command = ["mdir", "-a", "-b", "-i", f"{image}@@{offset}",
-               "::/Windows/system32/drivers"]
+               f"::/{directory}"]
     try:
         result = subprocess.run(command, check=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, errors="surrogateescape")
     except (OSError, subprocess.CalledProcessError) as error:
-        raise ContinuationError("cannot list ESP driver directory") from error
+        raise ContinuationError(f"cannot list ESP directory {directory}") from error
     names = [Path(line.strip().replace("\\", "/")).name.casefold()
              for line in result.stdout.splitlines()
-             if line.strip().casefold().endswith(".sys")]
-    if len(names) != len(set(names)) or "acpi.sys" not in names:
-        raise ContinuationError("ambiguous ESP driver inventory")
+             if line.strip()]
+    if len(names) != len(set(names)):
+        raise ContinuationError(f"ambiguous ESP directory {directory}")
     return set(names)
+
+
+def driver_inventory(image: Path, offset: int) -> set[str]:
+    names = {name for name in esp_directory_names(
+        image, offset, "Windows/system32/drivers") if name.endswith(".sys")}
+    if "acpi.sys" not in names:
+        raise ContinuationError("ambiguous ESP driver inventory")
+    return names
 
 
 def region_digest(image: Path, start: int, length: int) -> str:
@@ -562,7 +578,9 @@ def verify_hive_provenance(manifest: dict, source: Path) -> None:
         raise ContinuationError("older source has an advanced hive without base provenance")
 
 
-def patch_migration_esp(candidate: Path, source: Path, current: dict) -> dict:
+def patch_migration_esp(candidate: Path, source: Path, current: dict,
+                        source_profile: str) -> dict:
+    contract = migration_profile_contract(source_profile, current["image_profile"])
     source_geometry = esp_geometry(source)
     if esp_geometry(candidate) != source_geometry or esp_geometry(DISK) != source_geometry:
         raise ContinuationError("migration ESP geometry differs from current image")
@@ -618,6 +636,24 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict) -> dict:
         replace_esp_file(candidate, offset, name, staged_file)
         if esp_file(candidate, offset, name) != target_bytes:
             raise ContinuationError(f"migrated {name} failed ESP readback")
+    if contract == "class-output-copy":
+        staged_probe = staged / CLASS_OUTPUT_PROBE
+        require_regular(staged_probe)
+        probe_bytes = staged_probe.read_bytes()
+        if not probe_bytes or esp_file(DISK, offset, CLASS_OUTPUT_PROBE) != probe_bytes:
+            raise ContinuationError(
+                f"current staged {CLASS_OUTPUT_PROBE} differs from generated image")
+        if Path(CLASS_OUTPUT_PROBE).name.casefold() in esp_directory_names(
+            source, offset, "Windows/system32"):
+            raise ContinuationError(
+                f"source production disk already contains {CLASS_OUTPUT_PROBE}")
+        replace_esp_file(candidate, offset, CLASS_OUTPUT_PROBE, staged_probe)
+        if esp_file(candidate, offset, CLASS_OUTPUT_PROBE) != probe_bytes:
+            raise ContinuationError(f"migrated {CLASS_OUTPUT_PROBE} failed ESP readback")
+        changes[CLASS_OUTPUT_PROBE] = {
+            "source_absent": True,
+            "target_sha256": hashlib.sha256(probe_bytes).hexdigest(),
+        }
     if hashlib.sha256(esp_file(candidate, offset, RELEASED_ACPI)).hexdigest() != acpi_hash:
         raise ContinuationError("migration changed released acpi.sys")
     if driver_inventory(candidate, offset) != source_drivers:
@@ -759,7 +795,8 @@ def migrate(run_id: int, attempt: int, token: str) -> None:
         shutil.copyfile(incoming, candidate)
         if base is not None:
             extend_snapshot_tail(candidate, incoming, base, current["disk_size_bytes"])
-        changes = patch_migration_esp(candidate, incoming, current)
+        changes = patch_migration_esp(
+            candidate, incoming, current, manifest["image_profile"])
         if require_regular(candidate, MAX_DISK_BYTES) != current["disk_size_bytes"]:
             raise ContinuationError("migration changed disk length")
         if base is not None:
@@ -779,6 +816,7 @@ def migrate(run_id: int, attempt: int, token: str) -> None:
             "generated_hive_sha256": digest(ROOT / "rust-micro/.tmp/hive.dat"),
             "submodule_sha": current["submodule_sha"],
             "source_submodule_sha": manifest["submodule_sha"],
+            "source_image_profile": manifest["image_profile"],
             "image_profile": current["image_profile"],
             "esp_file_changes": changes,
         }
