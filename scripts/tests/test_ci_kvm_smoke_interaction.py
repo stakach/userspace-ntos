@@ -77,7 +77,8 @@ class ParseScriptTests(unittest.TestCase):
                 self.assertEqual(search.actions, (("type", "command"),))
                 self.assertEqual(search.readiness_poll_seconds, 2.0)
                 self.assertEqual(launch.name, "command-prompt")
-                self.assertEqual(launch.actions, (("key", ("ret",)),))
+                self.assertEqual(launch.actions,
+                                 (("verified_click", (100, 690)), ("key", ("ret",))))
                 self.assertEqual(launch.readiness_poll_seconds, 4.0)
 
     def test_default_script_parses(self):
@@ -101,7 +102,8 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual(script.steps[3].actions,
                          (("verified_click_if_needed", (100, 690)),))
         self.assertEqual(script.steps[4].actions, (("type", "command"),))
-        self.assertEqual(script.steps[5].actions, (("key", ("ret",)),))
+        self.assertEqual(script.steps[5].actions,
+                         (("verified_click", (100, 690)), ("key", ("ret",))))
         self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
 
     def test_removed_search_retry_option_is_rejected(self):
@@ -122,24 +124,24 @@ class ParseScriptTests(unittest.TestCase):
 
     def test_arm_mode_selects_seal_or_sealed_idle(self):
         self.assertEqual(parse_script({**DOCUMENT, "arm": "idle"}).arm, "idle")
-        self.assertEqual(load_script(DEFAULT_SCRIPT).arm, "idle")
+        self.assertEqual(load_script(DEFAULT_SCRIPT).arm, "seal")
         for bad in ("later", "", 1, None):
             with self.subTest(bad), self.assertRaises(ValueError):
                 parse_script({**DOCUMENT, "arm": bad})
 
-    def test_production_script_waits_for_sealed_desktop_idle(self):
+    def test_production_script_arms_on_seal_while_installation_continues(self):
         script = load_script(DEFAULT_SCRIPT)
-        # LiberNT's Run\AppLauncher opens a /c console after Explorer paints.
-        # Starting the search at seal let that console steal Enter before the
-        # interactive Command Prompt shortcut could launch (KVM 45468676396).
-        self.assertEqual(script.arm, "idle")
+        # KVM 46740216664 sealed a real Explorer desktop at 385 s, but an
+        # installer child kept the disk busy through the 600 s deadline. Waiting
+        # for whole-guest idle prevented all seven interaction steps from running.
+        self.assertEqual(script.arm, "seal")
         self.assertEqual(script.settle_seconds, 10)
-        # The processor route exercises the same Start search and Return action.
+        # All three desktop profiles share the seal gate and focus gesture.
         # KVM 46251335393 caught a startup console painting between those steps
-        # because this profile alone still armed at the earlier desktop seal.
+        # when the processor route alone armed at the earlier desktop seal.
         processor_route = (Path(__file__).resolve().parents[1]
                            / "kvm_processor_route_interaction_steps.json")
-        self.assertEqual(load_script(processor_route).arm, "idle")
+        self.assertEqual(load_script(processor_route).arm, "seal")
         with tempfile.TemporaryDirectory() as directory:
             serial = Path(directory) / "serial.log"
             serial.write_bytes(
@@ -157,6 +159,18 @@ class ParseScriptTests(unittest.TestCase):
             now[0] = 110.0
             interaction.advance(now[0])
             self.assertEqual(screenshots, ["native-kvm-interact-01-baseline.ppm"])
+
+    def test_seal_armed_launch_reestablishes_focus_after_late_console(self):
+        # KVM 45468676396 showed LiberNT's Run\AppLauncher console stealing
+        # Enter after Explorer sealed. KVM 46740216664 still had that console
+        # foreground on an otherwise usable desktop. Clicking the visible
+        # search edit immediately before Enter reestablishes its keyboard focus.
+        script = load_script(DEFAULT_SCRIPT)
+        launch = next(step for step in script.steps if step.name == "command-prompt")
+        self.assertEqual(script.arm, "seal")
+        self.assertEqual(launch.actions,
+                         (("verified_click", (100, 690)), ("key", ("ret",))),
+                         "a late foreground console can consume an unbound Enter")
 
     def test_invalid_documents_fail_before_boot(self):
         def mutate(change):
