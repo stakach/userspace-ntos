@@ -15028,6 +15028,17 @@ unsafe fn running_lane_gate(
     if gate == nt_user_host::component_pump::RunningLaneGate::Undriven {
         if let Some(running) = runtime::hold_snapshot().running {
             crate::nested_restore_owner::trace_running_lane_owner(&running);
+            if let Some(route) = running.route {
+                if crate::driver_launch::trace_kept_start_owners_for_running_route(route) {
+                    print_str(b"[kept-start-add-device] owner=");
+                    if let Some(owner) = add_device {
+                        print_root_add_device_owner(handler, owner);
+                    } else {
+                        print_str(b"none");
+                    }
+                    print_str(b"\n");
+                }
+            }
             print_str(b"[running-lane-gate] undriven lane/gen/route=");
             print_u64(running.lane.index as u64);
             print_str(b"/");

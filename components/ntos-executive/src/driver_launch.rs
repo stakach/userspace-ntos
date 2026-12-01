@@ -358,6 +358,13 @@ pub(crate) fn pending_start_parent_retryable() -> bool {
     hosted_backend_pumps::start_child_probe(hosted_admission_epoch()).3 != 0
 }
 
+/// Copy bounded kept START identities only after the root finds an undriven running lane.
+pub(crate) fn trace_kept_start_owners_for_running_route(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> bool {
+    hosted_backend_pumps::trace_start_owners_for_running_route(route)
+}
+
 /// Whether an exact retained START has a child the root can claim in this admission epoch.
 pub(crate) fn pending_start_child_ready() -> bool {
     hosted_backend_pumps::start_child_ready(hosted_admission_epoch())

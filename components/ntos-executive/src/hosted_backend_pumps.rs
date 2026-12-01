@@ -117,6 +117,91 @@ pub(super) fn retained_file_route_snapshot(
     })
 }
 
+/// Copy the kept START owners before an undriven root gate prints them. A ticket is a selector,
+/// and the physical identity is an observation only; neither grants permission to redrive it.
+#[derive(Clone, Copy)]
+struct StartOwnerReceipt {
+    ticket: u64,
+    irp_id: u64,
+    route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+    dispatch_epoch: u64,
+    child_ready: bool,
+    retryable: bool,
+    awaiting_wake: bool,
+    refused_epoch: Option<u64>,
+    physical: Option<component_scheduler::ChildWorkPhysicalIdentity>,
+}
+
+pub(super) fn trace_start_owners_for_running_route(
+    running_route: nt_component_suspension::peer_registry::PeerRoute,
+) -> bool {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return false; }
+
+    let mut receipts = [None; 8];
+    let mut total = 0u64;
+    let mut captured = 0usize;
+    kept().inspect_kept(|ticket, row| {
+        let Some(irp_id) = row.start_irp_id else { return; };
+        total = total.saturating_add(1);
+        if captured == receipts.len() { return; }
+        let (route, dispatch_epoch, child_ready, retryable, awaiting_wake, physical) =
+            match &row.continuation {
+                Continuation::File(continuation) => (
+                    Some(continuation.ingress_route), continuation.epoch(),
+                    continuation.child_work_ready(), continuation.retry_without_new_child(),
+                    continuation.awaiting_own_wake(), continuation.pump.as_ref()
+                        .and_then(component_scheduler::HostedPumpRestore::child_work_identity),
+                ),
+                Continuation::VideoFindAdapter(_) => (None, 0, false, false, false, None),
+            };
+        receipts[captured] = Some(StartOwnerReceipt {
+            ticket, irp_id, route, dispatch_epoch, child_ready, retryable,
+            awaiting_wake, refused_epoch: row.refused_child_epoch, physical,
+        });
+        captured += 1;
+    });
+
+    print_str(b"[kept-start-owner-census] sample/total/captured/running-route=");
+    for value in [sample, total, captured as u64, running_route.badge()] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+    for receipt in receipts.into_iter().flatten() {
+        let route = receipt.route;
+        print_str(b"[kept-start-owner] sample/ticket/irp/route/domain/domain-gen/lane/lane-gen/executor/epoch/route-match/child-ready/retryable/awaiting-wake/refused-epoch=");
+        for value in [sample, receipt.ticket, receipt.irp_id,
+            route.map_or(0, |route| route.badge()),
+            route.map_or(0, |route| route.identity().domain),
+            route.map_or(0, |route| route.identity().domain_generation),
+            route.map_or(0, |route| u64::from(route.identity().lane.index)),
+            route.map_or(0, |route| route.identity().lane.generation),
+            route.map_or(0, |route| route.identity().executor), receipt.dispatch_epoch,
+            u64::from(route == Some(running_route)), u64::from(receipt.child_ready),
+            u64::from(receipt.retryable), u64::from(receipt.awaiting_wake),
+            receipt.refused_epoch.unwrap_or(0)] {
+            print_str(b"/"); print_u64(value);
+        }
+        print_str(b"\n");
+        let physical = receipt.physical;
+        print_str(b"[kept-start-physical] sample/ticket/present/route/domain/domain-gen/lane/lane-gen/epoch/reply/tcb=");
+        for value in [sample, receipt.ticket, u64::from(physical.is_some()),
+            physical.map_or(0, |physical| physical.route.badge()),
+            physical.map_or(0, |physical| physical.route.identity().domain),
+            physical.map_or(0, |physical| physical.route.identity().domain_generation),
+            physical.map_or(0, |physical| u64::from(physical.dispatch.lane().index)),
+            physical.map_or(0, |physical| physical.dispatch.lane().generation),
+            physical.map_or(0, |physical| physical.dispatch.epoch()),
+            physical.map_or(0, |physical| physical.reply_cap),
+            physical.map_or(0, |physical| physical.tcb)] {
+            print_str(b"/"); print_u64(value);
+        }
+        print_str(b"\n");
+    }
+    true
+}
+
 /// Read-only census of exact retained STARTs before any root turn can return early.
 pub(super) fn start_child_probe(epoch: u64) -> (u64, u64, u64, u64) {
     let (mut retained, mut ready, mut refused, mut retryable) = (0, 0, 0, 0);
