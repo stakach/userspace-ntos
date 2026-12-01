@@ -18,7 +18,7 @@ pub(super) enum PortConnectPhase {
     Prepared,
     Entered,
     Rejected(nt_status::NtStatus),
-    /// Native provider has not returned; root must run one child and resume this exact pump.
+    /// Native provider has not returned; resume this exact pump after its child or own yield.
     PumpSuspended(nt_io_manager::IrpId, ExternalFileIrpPumpKey),
     /// The boxed Work owns one claimed outer child pass before any child enters.
     PumpStepClaimed(nt_io_manager::IrpId, ExternalFileIrpPumpKey),
@@ -140,16 +140,27 @@ impl PortLocalConnect {
     pub(super) fn restore_retryable_selector(
         &self,
     ) -> Option<(nt_io_manager::IrpId, ExternalFileIrpPumpKey)> {
-        let PortConnectPhase::PumpRestoreRetry(irp, key) = self.phase else { return None; };
+        let (irp, key) = match self.phase {
+            PortConnectPhase::PumpSuspended(irp, key) if self.child_steps.is_empty() => {
+                if hosted_file_owners::suspended_pump_child_ready(irp, key) {
+                    return None;
+                }
+                (irp, key)
+            }
+            PortConnectPhase::PumpRestoreRetry(irp, key) => (irp, key),
+            _ => return None,
+        };
         hosted_file_owners::suspended_pump_restore_retryable(irp, key).then_some((irp, key))
     }
 
-    /// Consume no new root event here. The child step was retained before this method starts;
-    /// a refused native restore keeps both the File owner and its one-use certificate.
+    /// Consume no new root event here. A child step, if needed, was retained before this method
+    /// starts; a refused native restore keeps both the File owner and its one-use certificate.
     pub(super) unsafe fn resume_pump_after_child(&mut self) -> PortConnectPhase {
         let (irp, key, first_restore) = match self.phase {
             PortConnectPhase::PumpStepClaimed(irp, key) => (irp, key, true),
             PortConnectPhase::PumpRestoreRetry(irp, key) => (irp, key, false),
+            PortConnectPhase::PumpSuspended(irp, key)
+                if self.restore_retryable_selector() == Some((irp, key)) => (irp, key, false),
             _ => return self.phase,
         };
         if first_restore {

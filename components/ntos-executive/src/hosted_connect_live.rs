@@ -704,8 +704,8 @@ pub(crate) enum PortConnectPumpProgress {
     Blocked,
 }
 
-/// Retry a physical restore that already owns its earlier child receipt. This does not select
-/// or run another child, and it never reissues the original provider entry.
+/// Resume an exact retained pump after its own scheduler yield or a recorded child step. This
+/// does not run another child or reissue the original provider entry.
 pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress {
     for work in rows().iter_mut().flatten() {
         if work.blocked || work.port.restore_retryable_selector().is_none() {

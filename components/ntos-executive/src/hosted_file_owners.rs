@@ -1286,7 +1286,7 @@ pub(super) fn suspended_pump_restore_retryable(
     key: ExternalFileIrpPumpKey,
 ) -> bool {
     let Some(id) = find(irp_id) else { return false; };
-    if row(id).flight != Flight::PumpSuspended { return false; }
+    if row(id).flight != Flight::PumpSuspended || !live_route(id) { return false; }
     matches!(row(id).payload.as_ref(), Some(Payload::PumpSuspended(owner))
         if owner.invocation.key() == key
             && owner.continuation.retry_without_new_child())
