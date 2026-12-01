@@ -1624,20 +1624,12 @@ pub(super) unsafe fn receive(
             trace_enclosed_physical_receive(b"enter", wait, ch, route, blocking, 0, 0);
         }
         let arrival = runtime::receive(execution, ch.tcb, blocking);
-        if let Some(wait) = &enclosed_wait {
-            let (stage, arrival_route, arrival_reply) = match &arrival {
-                Ok(runtime::Arrival::Hosted) => (b"arrival-hosted".as_slice(), 0, 0),
-                Ok(runtime::Arrival::Call { route, reply }) =>
-                    (b"arrival-call".as_slice(), route.badge(), *reply),
-                Ok(runtime::Arrival::Notification(message)) =>
-                    (b"arrival-notification".as_slice(), message.badge(), 0),
-                Err(_) => (b"arrival-error".as_slice(), 0, 0),
-            };
-            trace_enclosed_physical_receive(
-                stage, wait, ch, route, blocking, arrival_route, arrival_reply);
-        }
         match arrival {
             Ok(runtime::Arrival::Hosted) => {
+                if let Some(wait) = &enclosed_wait {
+                    trace_enclosed_physical_receive(
+                        b"arrival-hosted", wait, ch, route, blocking, 0, 0);
+                }
                 observe_pump_receive_return(ch, observed_nested_file, file_receive,
                     receive_started, &FILE_RECEIVE_HOSTED, true);
                 record_active_syscall_transition(
@@ -1648,6 +1640,10 @@ pub(super) unsafe fn receive(
                 trace_ps_create_event(b"hosted-arrival", route, 0, 0);
             }
             Ok(runtime::Arrival::Call { route: sender, reply }) => {
+                if let Some(wait) = &enclosed_wait {
+                    trace_enclosed_physical_receive(
+                        b"arrival-call", wait, ch, route, blocking, sender.badge(), reply);
+                }
                 observe_pump_receive_return(ch, observed_nested_file, file_receive,
                     receive_started, &FILE_RECEIVE_CALL, true);
                 record_active_syscall_transition(
@@ -1664,6 +1660,11 @@ pub(super) unsafe fn receive(
                 // this invocation's stored arrival on the next pass.
             }
             Ok(runtime::Arrival::Notification(message)) => {
+                if let Some(wait) = &enclosed_wait {
+                    trace_enclosed_physical_receive(
+                        b"arrival-notification", wait, ch, route, blocking,
+                        message.badge(), 0);
+                }
                 let counter = if crate::badge_has_delay_timer(message.badge()) {
                     &FILE_RECEIVE_TIMER
                 } else {
@@ -1732,6 +1733,10 @@ pub(super) unsafe fn receive(
                 }
             }
             Err(_) => {
+                if let Some(wait) = &enclosed_wait {
+                    trace_enclosed_physical_receive(
+                        b"arrival-error", wait, ch, route, blocking, 0, 0);
+                }
                 observe_pump_receive_return(ch, observed_nested_file, file_receive,
                     receive_started, &FILE_RECEIVE_ERROR, false);
                 crate::print_str(b"[pump-ingress] physical receive failed\n");
