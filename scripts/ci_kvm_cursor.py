@@ -27,6 +27,10 @@ CORRIDOR_RADIUS = 32
 CORRIDOR_STEP = 40
 CORRIDOR_ARROW_FOOTPRINT = (11, 21)
 CORRIDOR_ARROW_ACHROMATIC_PIXELS = 100
+TEXT_IBEAM_DIFFERENCE_THRESHOLD = 30
+TEXT_IBEAM_SEARCH_RADIUS = 24
+TEXT_IBEAM_FOOTPRINT = (7, 16)
+TEXT_IBEAM_CAP = frozenset((0, 1, 2, 4, 5, 6))
 
 
 @dataclass(frozen=True)
@@ -149,3 +153,66 @@ def prove_cursor_position(before, after, target, neutral=None):
     return CursorProof(position, after.name,
                        hashlib.sha256(after.read_bytes()).hexdigest(),
                        footprint, achromatic_pixels)
+
+
+def _text_ibeam_mask(width, height, baseline, frame, target):
+    """Find the narrow, achromatic text cursor in one bounded edit region."""
+    left = max(0, target[0] - TEXT_IBEAM_SEARCH_RADIUS)
+    top = max(0, target[1] - TEXT_IBEAM_SEARCH_RADIUS)
+    right = min(width, target[0] + TEXT_IBEAM_SEARCH_RADIUS + 1)
+    bottom = min(height, target[1] + TEXT_IBEAM_SEARCH_RADIUS + 1)
+    changed = set()
+    for y in range(top, bottom):
+        for x in range(left, right):
+            offset = (y * width + x) * 3
+            if sum(abs(baseline[offset + channel] - frame[offset + channel])
+                   for channel in range(3)) <= TEXT_IBEAM_DIFFERENCE_THRESHOLD:
+                continue
+            pixel = frame[offset:offset + 3]
+            if max(pixel) - min(pixel) >= 40:
+                return None
+            changed.add((x, y))
+    if not 30 <= len(changed) <= 45:
+        return None
+    x0 = min(x for x, _ in changed)
+    y0 = min(y for _, y in changed)
+    if (max(x for x, _ in changed) - x0 + 1,
+            max(y for _, y in changed) - y0 + 1) != TEXT_IBEAM_FOOTPRINT:
+        return None
+    # A vertical stem and split caps distinguish the I-beam from a blinking
+    # insertion caret and from an unrelated thin patch of Start menu artwork.
+    required = ({(x0 + x, y0) for x in TEXT_IBEAM_CAP}
+                | {(x0 + x, y0 + 15) for x in TEXT_IBEAM_CAP}
+                | {(x0 + 3, y0 + y) for y in range(1, 15)})
+    if not required <= changed:
+        return None
+    if not cursor_is_at_target((x0 + 3, y0 + 7), target):
+        return None
+    return changed
+
+
+def prove_text_cursor_position(before, first, second, target):
+    """Prove a stable I-beam in a text edit; generic arrow proof stays separate.
+
+    Both settled aim frames must show the same narrow achromatic shape against
+    the neutral pre-move frame. A blinking caret elsewhere in the Start edit is
+    excluded by the target-local search. The caller owns the prior mouse motion.
+    """
+    before, first, second = map(Path, (before, first, second))
+    width, height, old = read_ppm(before)
+    first_width, first_height, first_pixels = read_ppm(first)
+    second_width, second_height, second_pixels = read_ppm(second)
+    if ((width, height) != (first_width, first_height)
+            or (width, height) != (second_width, second_height)):
+        raise ValueError("cursor frame dimensions differ")
+    first_mask = _text_ibeam_mask(width, height, old, first_pixels, target)
+    second_mask = _text_ibeam_mask(width, height, old, second_pixels, target)
+    position = None
+    if first_mask is not None and first_mask == second_mask:
+        x0 = min(x for x, _ in second_mask)
+        y0 = min(y for _, y in second_mask)
+        position = (x0 + 3, y0 + 7)
+    return CursorProof(position, second.name,
+                       hashlib.sha256(second.read_bytes()).hexdigest(),
+                       TEXT_IBEAM_FOOTPRINT if position is not None else None,
+                       len(second_mask) if position is not None else 0)

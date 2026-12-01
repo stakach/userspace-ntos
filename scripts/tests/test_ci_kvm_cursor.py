@@ -26,6 +26,7 @@ OUTSIDE_RADIUS = Path(__file__).with_name("fixtures") / "cursor_45233851099"
 ACCELERATED_OVERSHOOT = Path(__file__).with_name("fixtures") / "cursor_46031955425"
 CHANGING_ARTWORK = Path(__file__).with_name("fixtures") / "cursor_46207536394"
 ANIMATED_BUSY = Path(__file__).with_name("fixtures") / "cursor_46210878658"
+SEARCH_IBEAM = Path(__file__).with_name("fixtures")
 ICON_SELECTION = Path(__file__).with_name("fixtures") / "icon_selection_45196431411"
 LOW_GAIN = Path(__file__).with_name("fixtures") / "cursor_46217025324"
 LOW_GAIN_SHA256 = {
@@ -38,6 +39,68 @@ ORIGIN = (32, 430)
 
 
 class CursorProofTests(unittest.TestCase):
+    def test_recorded_search_ibeam_requires_stable_achromatic_shape(self):
+        # KVM 46747425432: precheck5 was taken before the pointer reached the
+        # Start search edit. Aim 2 and aim 3 show the same small I-beam at the
+        # requested local hotspot (90,15), while a separate caret blinks.
+        digests = {
+            "precheck5": "48331e66f01798e24758e8f8445a24bf58a2893d9284ac15682bbcce1c6b9ad5",
+            "aim2": "1558886e605ad8d476b96119fa61f37891f96152b08536fa4b5238e1cc957b76",
+            "aim3": "2bf34ada8247786ae67c6cbf1c848e209ef74b2f95e8ac18b5750b50e1d28253",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            pixels = {}
+            for name, digest in digests.items():
+                raw = gzip.decompress(
+                    (SEARCH_IBEAM / f"search_focus_{name}_46747425432.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+                frame = Path(directory) / f"{name}.ppm"
+                frame.write_bytes(raw)
+                width, height, pixels[name] = read_ppm(frame)
+                self.assertEqual((width, height), (120, 35))
+                frames[name] = frame
+
+            for name in ("aim2", "aim3"):
+                changed = []
+                for y in range(8, 24):
+                    for x in range(87, 94):
+                        offset = (y * 120 + x) * 3
+                        old = pixels["precheck5"]
+                        new = pixels[name]
+                        if sum(abs(old[offset + channel] - new[offset + channel])
+                               for channel in range(3)) > 30:
+                            self.assertLess(max(new[offset:offset + 3])
+                                            - min(new[offset:offset + 3]), 40)
+                            changed.append((x, y))
+                self.assertEqual(len(changed), 35)
+                self.assertEqual((min(x for x, _ in changed),
+                                  min(y for _, y in changed),
+                                  max(x for x, _ in changed),
+                                  max(y for _, y in changed)), (87, 8, 93, 23))
+
+            # The text-edit-specific proof must use both settled frames. It
+            # must not lower the generic pointing-arrow threshold.
+            from ci_kvm_cursor import prove_text_cursor_position
+            proof = prove_text_cursor_position(
+                frames["precheck5"], frames["aim2"], frames["aim3"], (90, 15))
+            self.assertEqual(proof.position, (90, 15))
+            self.assertEqual(proof.footprint, (7, 16))
+            self.assertEqual(proof.achromatic_pixels, 35)
+            self.assertTrue(cursor_is_at_target(proof.position, (90, 15)))
+
+    def test_text_cursor_proof_refuses_unchanged_and_blue_busy_frames(self):
+        from ci_kvm_cursor import prove_text_cursor_position
+        with tempfile.TemporaryDirectory() as directory:
+            neutral = Path(directory) / "neutral.ppm"
+            neutral.write_bytes(gzip.decompress(
+                (SEARCH_IBEAM / "search_focus_precheck5_46747425432.ppm.gz").read_bytes()))
+            self.assertIsNone(prove_text_cursor_position(
+                neutral, neutral, neutral, (90, 15)).position)
+        self.assertIsNone(prove_text_cursor_position(
+            ANIMATED_BUSY / "baseline.ppm", ANIMATED_BUSY / "busy.ppm",
+            ANIMATED_BUSY / "busy.ppm", (25, 30)).position)
+
     def test_recorded_low_gain_arrow_is_acquired_before_correction(self):
         # KVM 46217025324 pinned the cursor at (0,767), then requested
         # (925,100). The guest settled at (195,626), outside target-local

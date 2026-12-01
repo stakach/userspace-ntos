@@ -49,6 +49,26 @@ def keys(batches):
 
 
 class ParseScriptTests(unittest.TestCase):
+    def test_production_profiles_require_measured_search_click_and_caret_checkpoint(self):
+        # The recorded 46747425432 I-beam must authorize a measured button
+        # before typing. The next step may run only after a captured caret
+        # passes the search-focus visual readiness checkpoint.
+        for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
+                     "kvm_processor_route_interaction_steps.json",
+                     "kvm_class_output_interaction_steps.json"):
+            with self.subTest(profile=name):
+                script = load_script(Path(__file__).resolve().parents[1] / name)
+                names = [step.name for step in script.steps]
+                self.assertIn("search-focus", names)
+                index = names.index("search-focus")
+                self.assertEqual(names[index - 1], "start-menu")
+                self.assertEqual(names[index + 1], "command-prompt-search")
+                focus = script.steps[index]
+                self.assertEqual(focus.actions, (("verified_text_click", (100, 690)),))
+                self.assertIsNotNone(focus.readiness_poll_seconds,
+                                     "post-click caret proof must precede typing")
+                self.assertGreater(focus.wait_seconds, focus.readiness_poll_seconds)
+
     def test_processor_route_uses_direct_ntdll_caller(self):
         script = load_script(Path(__file__).resolve().parents[1]
                              / "kvm_processor_route_interaction_steps.json")
@@ -56,9 +76,8 @@ class ParseScriptTests(unittest.TestCase):
         self.assertEqual(step.actions, (("type", "processor_probe.exe\n"),))
 
     def test_desktop_profiles_prove_search_before_entering_command_prompt(self):
-        # KVM 46756249696 showed the Start menu but a click in its search edit
-        # left the placeholder unchanged. Type directly while the menu is open,
-        # prove the query and result, then measure the pointer before launch.
+        # Search focus needs a text-specific measured pointer and a captured
+        # insertion caret before the exact query/result and measured launch.
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json"):
@@ -67,8 +86,12 @@ class ParseScriptTests(unittest.TestCase):
                 script = load_script(profile)
                 names = [step.name for step in script.steps]
                 start_index = names.index("start-menu")
-                search = script.steps[start_index + 1]
-                launch = script.steps[start_index + 2]
+                focus = script.steps[start_index + 1]
+                search = script.steps[start_index + 2]
+                launch = script.steps[start_index + 3]
+                self.assertEqual(focus.name, "search-focus")
+                self.assertEqual(focus.actions, (("verified_text_click", (100, 690)),))
+                self.assertEqual(focus.readiness_poll_seconds, 1.5)
                 self.assertEqual(search.name, "command-prompt-search")
                 self.assertEqual(search.actions, (("type", "command"),))
                 self.assertEqual(search.readiness_poll_seconds, 2.0)
@@ -89,14 +112,16 @@ class ParseScriptTests(unittest.TestCase):
         # still absent; 45425894277 had a visible menu after a 60 s settle.
         self.assertEqual(script.steps[2].wait_seconds, 60.0)
         self.assertEqual([step.readiness_poll_seconds for step in script.steps],
-                         [None, None, 2.0, 2.0, 4.0, None])
+                         [None, None, 2.0, 1.5, 2.0, 4.0, None])
         # A ready console screenshot is required after the measured click.
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",
-                          "command-prompt-search", "command-prompt", "ver"])
-        self.assertEqual(script.steps[3].actions, (("type", "command"),))
-        self.assertEqual(script.steps[4].actions, (("verified_click", (100, 261)),))
-        self.assertEqual(script.steps[5].actions, (("type", "ver\n"),))
+                          "search-focus", "command-prompt-search",
+                          "command-prompt", "ver"])
+        self.assertEqual(script.steps[3].actions, (("verified_text_click", (100, 690)),))
+        self.assertEqual(script.steps[4].actions, (("type", "command"),))
+        self.assertEqual(script.steps[5].actions, (("verified_click", (100, 261)),))
+        self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
 
     def test_removed_search_retry_option_is_rejected(self):
         profile = json.loads(DEFAULT_SCRIPT.read_text())
@@ -182,8 +207,9 @@ class ParseScriptTests(unittest.TestCase):
                                                      origin=(10, 675)))
 
         script = load_script(DEFAULT_SCRIPT)
-        self.assertNotIn("search-focus", [step.name for step in script.steps],
-                         "the old I-beam path must not block keyboard search")
+        focus = next(step for step in script.steps if step.name == "search-focus")
+        self.assertEqual(focus.actions, (("verified_text_click", (100, 690)),))
+        self.assertEqual(focus.readiness_poll_seconds, 1.5)
         launch = next(step for step in script.steps if step.name == "command-prompt")
         self.assertEqual(launch.actions, (("verified_click", (100, 261)),))
         self.assertEqual(launch.readiness_poll_seconds, 4.0)
@@ -1144,6 +1170,65 @@ class InteractionRunnerTests(unittest.TestCase):
                             for batches in self.performed[:-1]))
         self.assertEqual([events[0]["data"]["down"]
                           for events, _pause in self.performed[-1]], [True, False])
+
+    def test_verified_text_click_waits_for_two_ibeam_frames_and_post_click_caret(self):
+        target = (100, 690)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": list(target)}],
+                                    "wait_seconds": 2, "readiness_poll_seconds": 1},
+                                   {"name": "command-prompt-search", "actions": [
+                                       {"type": "command"}], "wait_seconds": 0}]})
+        events = []
+
+        def capture(name):
+            events.append(("capture", name))
+
+        def perform(batches):
+            if any(event["type"] == "btn" for batch, _ in batches for event in batch):
+                events.append(("button", batches))
+            elif any(event["type"] == "key" for batch, _ in batches for event in batch):
+                events.append(("typing", batches))
+
+        def text_probe(_baseline, previous, current, _target):
+            events.append(("text-probe", previous, current))
+            if previous.endswith("aim-2.ppm") and current.endswith("aim-3.ppm"):
+                return CursorProof(target, current, "stable-ibeam-sha", (7, 16), 35)
+            return CursorProof(None, current, "unsettled-sha")
+
+        def caret(name):
+            events.append(("caret", name))
+            return VisualProof(True, image_name=name, image_sha256="post-click-caret-sha")
+
+        runner = InteractionRunner(
+            script, perform, capture, self.log, self.clock,
+            checks={"search-focus": caret},
+            cursor_probe=lambda _base, name, _target: CursorProof(
+                (100, 691) if name.endswith("aim-1.ppm") else None,
+                name, "arrow-sha", (10, 19) if name.endswith("aim-1.ppm") else None,
+                78 if name.endswith("aim-1.ppm") else 0),
+            text_cursor_probe=text_probe)
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0)
+        self.assertEqual([entry[0] for entry in events].count("button"), 1)
+        button_index = next(i for i, entry in enumerate(events) if entry[0] == "button")
+        self.assertEqual(events[button_index - 1][0:2],
+                         ("text-probe", "native-kvm-interact-02-search-focus-aim-2.ppm"))
+        self.assertEqual(events[button_index - 1][2],
+                         "native-kvm-interact-02-search-focus-aim-3.ppm")
+        self.assertEqual([batch[0][0]["data"]["down"]
+                          for batch in events[button_index][1]], [True, False])
+        self.assertFalse(any(entry[0] == "typing" for entry in events))
+        self.clock.now = 1
+        runner.advance(1)
+        caret_index = next(i for i, entry in enumerate(events) if entry[0] == "caret")
+        typing_index = next(i for i, entry in enumerate(events) if entry[0] == "typing")
+        self.assertLess(button_index, caret_index)
+        self.assertLess(caret_index, typing_index)
+        self.assertTrue(runner.checkpoints["search-focus"].passed)
 
     def test_verified_click_settles_recorded_lag_and_busy_animation_before_click(self):
         # KVM 46210878658 produced these first seven observations in 3.24s.

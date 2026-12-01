@@ -37,6 +37,7 @@ CLICK_HOLD = 0.15  # a lone click holds long enough for the guest to read the pr
 KEY_PAUSE = 0.05
 POINTER_ACTIONS = ("move", "click", "double_click")
 VERIFIED_POINTER_ACTION = "verified_click"
+VERIFIED_TEXT_POINTER_ACTION = "verified_text_click"
 CONDITIONAL_POINTER_ACTION = "verified_click_if_needed"
 # A moving guest may emit many framebuffer frames before one physical correction
 # has settled. Keep motion and observation budgets independent.
@@ -134,7 +135,8 @@ def _action(value, screen, field):
     if not isinstance(value, dict) or len(value) != 1:
         raise ValueError(f"{field} must be an object with exactly one action")
     (kind, argument), = value.items()
-    if kind in (*POINTER_ACTIONS, VERIFIED_POINTER_ACTION, CONDITIONAL_POINTER_ACTION):
+    if kind in (*POINTER_ACTIONS, VERIFIED_POINTER_ACTION,
+                VERIFIED_TEXT_POINTER_ACTION, CONDITIONAL_POINTER_ACTION):
         return kind, _point(argument, screen, f"{field}.{kind}")
     if kind == "key":
         if (not isinstance(argument, list) or not argument
@@ -256,7 +258,8 @@ def chord_batches(codes):
 def action_batches(action, screen):
     """Expand one parsed action into (QMP input events, pause seconds) batches."""
     kind, argument = action
-    if kind in (VERIFIED_POINTER_ACTION, CONDITIONAL_POINTER_ACTION):
+    if kind in (VERIFIED_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION,
+                CONDITIONAL_POINTER_ACTION):
         raise ValueError("verified click needs a framebuffer checkpoint")
     if kind in POINTER_ACTIONS:
         batches = pointer_batches(argument, screen)
@@ -351,7 +354,7 @@ class InteractionRunner:
     """
 
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
-                 checks=None, cursor_probe=None, serial_offset=None):
+                 checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -368,6 +371,7 @@ class InteractionRunner:
         self.checks = checks or {}
         self.checkpoints = {}
         self.cursor_probe = cursor_probe
+        self.text_cursor_probe = text_cursor_probe
         self.serial_offset = serial_offset
         self.cursor_receipts = []
         self.last_capture = None
@@ -490,9 +494,11 @@ class InteractionRunner:
     def _act(self, step):
         for number, action in enumerate(step.actions, 1):
             try:
-                if action[0] in (VERIFIED_POINTER_ACTION, CONDITIONAL_POINTER_ACTION):
+                if action[0] in (VERIFIED_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION,
+                                 CONDITIONAL_POINTER_ACTION):
                     button_sent = self._verified_click(
-                        step, action[1], skip_if_ready=action[0] == CONDITIONAL_POINTER_ACTION)
+                        step, action[1], skip_if_ready=action[0] == CONDITIONAL_POINTER_ACTION,
+                        text_edit=action[0] == VERIFIED_TEXT_POINTER_ACTION)
                     if self.halted:
                         return
                     self._record({"event": "action", "step": self.index + 1,
@@ -511,9 +517,11 @@ class InteractionRunner:
                 self.halted = True
                 return
 
-    def _verified_click(self, step, target, *, skip_if_ready=False):
+    def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
+        if text_edit and self.text_cursor_probe is None:
+            raise RuntimeError("verified text click requires a text cursor probe")
         # The prior frame can contain the old cursor inside the target's search region
         # (Start button and search edit are close together). Move without clicking and
         # capture a baseline with the old cursor safely outside that region.
@@ -558,6 +566,7 @@ class InteractionRunner:
         reference_footprint = None
         low_gain = None
         busy_wait = False
+        previous_aim = None
         for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
             if attempt > MAX_CURSOR_SAMPLES and not busy_wait:
                 raise RuntimeError("guest cursor did not settle within bounded samples")
@@ -566,16 +575,23 @@ class InteractionRunner:
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
             proof = self.cursor_probe(baseline, name, target)
+            text_proof = (self.text_cursor_probe(baseline, previous_aim, name, target)
+                          if text_edit and previous_aim is not None else None)
+            previous_aim = name
+            text_verified = text_proof is not None and text_proof.position is not None
+            if text_verified:
+                proof = text_proof
             # The recorded arrow has an achromatic outline/fill, while every
             # measured blue busy-animation frame has none. A black I-beam also
             # supplies achromatic ink. Footprint dimensions alone cannot tell
             # a tall busy frame from a pointing cursor.
             pointing = (proof.position is not None and proof.footprint is not None
                         and proof.achromatic_pixels >= MIN_CURSOR_ACHROMATIC_PIXELS)
-            stable = (pointing and candidate is not None
-                      and candidate[1] == proof.footprint
-                      and all(abs(new - old) <= CURSOR_JITTER_PIXELS
-                              for old, new in zip(candidate[0], proof.position)))
+            stable = (pointing and (text_verified
+                      or (candidate is not None
+                          and candidate[1] == proof.footprint
+                          and all(abs(new - old) <= CURSOR_JITTER_PIXELS
+                                  for old, new in zip(candidate[0], proof.position)))))
             shape_changed = (reference_footprint is not None
                              and proof.footprint != reference_footprint)
             if (not busy_wait and reference_footprint == CORRIDOR_ARROW_FOOTPRINT
@@ -604,7 +620,8 @@ class InteractionRunner:
                 receipt["shape_adopted"] = True
             self.cursor_receipts.append(receipt)
             self._record(receipt)
-            if busy_wait and pointing and proof.footprint != reference_footprint:
+            if (busy_wait and pointing and not text_verified
+                    and proof.footprint != reference_footprint):
                 raise RuntimeError("busy cursor recovered with a different pointing shape")
             if not pointing or not stable:
                 # A QMP movement ACK is not proof that the guest consumed every
@@ -620,7 +637,7 @@ class InteractionRunner:
                                              proof.footprint, proof.achromatic_pixels)
                 if low_gain is not None:
                     settle_deadline = aim_started_at + LOW_GAIN_SETTLE_SECONDS
-            if low_gain is not None and shape_changed:
+            if low_gain is not None and shape_changed and not text_verified:
                 raise RuntimeError("low-gain cursor shape changed before click")
             if shape_changed:
                 calibration = None

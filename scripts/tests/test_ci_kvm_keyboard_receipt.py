@@ -54,7 +54,8 @@ class KeyboardClassReceiptTests(unittest.TestCase):
             script = load_script(Path(__file__).parents[1] / name)
             qcodes = [event["data"]["key"]["data"]
                       for step in script.steps for action in step.actions
-                      if action[0] not in ("verified_click", "verified_click_if_needed")
+                      if action[0] not in ("verified_click", "verified_text_click",
+                                           "verified_click_if_needed")
                       for events, _pause in action_batches(action, script.screen)
                       for event in events if event["type"] == "key"]
             self.assertTrue(set(qcodes) <= SCAN_CODES.keys())
