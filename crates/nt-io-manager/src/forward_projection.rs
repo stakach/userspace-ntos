@@ -4,7 +4,7 @@
 //! component addresses here are lookup keys inside the source domain's registered packet,
 //! never authority of their own.
 
-use nt_kernel_abi::{IoStackLocation, Irp};
+use nt_kernel_abi::{GuestAddr, IoStackLocation, Irp};
 use nt_status::NtStatus;
 
 use crate::source_irp_ledger::{SourceIrpAllocation, SourceIrpLedger};
@@ -67,6 +67,16 @@ impl CallDriverRefusal {
     }
 }
 
+/// Raw requestor fields from a registered IRP. The pointer is an observation until the caller
+/// validates and references the exact live ETHREAD and process for the dispatch lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallDriverRequestorObservation {
+    /// `None` is a threadless IRP. A nonnull pointer still needs an exact live ETHREAD reference.
+    pub thread: Option<GuestAddr>,
+    pub mode: i8,
+    pub apc_environment: i8,
+}
+
 /// A source IRP admitted for a cross-domain `IofCallDriver`. Observation only: it neither pins
 /// the IRP nor references the target, and authorizes nothing after the ledger lock is released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +86,8 @@ pub struct CallDriverAdmission {
     pub target_domain: HostedDomainIdentity,
     /// The next stack location's MajorFunction.
     pub major: u8,
+    /// Raw requestor fields from the registered IRP; not lifetime or execution authority.
+    pub requestor: CallDriverRequestorObservation,
 }
 
 /// Admit `IofCallDriver(device, irp)` from hosted instance `instance` of `source`.
@@ -100,9 +112,8 @@ pub fn admit_call_driver<P>(
     let target = io
         .hosted_device_pointer_registration(source, device)
         .ok_or(CallDriverRefusal::ForeignDevice)?;
-    let next = memory
-        .irp(irp)
-        .and_then(|packet| next_stack_location(allocation, &packet))
+    let packet = memory.irp(irp).ok_or(CallDriverRefusal::StackMismatch)?;
+    let next = next_stack_location(allocation, &packet)
         .and_then(|next| memory.stack_location(next))
         .ok_or(CallDriverRefusal::StackMismatch)?;
     if next.device_object.0 != device {
@@ -113,7 +124,17 @@ pub fn admit_call_driver<P>(
     if target_domain == source {
         return Err(CallDriverRefusal::LocalTarget);
     }
-    Ok(CallDriverAdmission { allocation, target, target_domain, major: next.major_function })
+    Ok(CallDriverAdmission {
+        allocation,
+        target,
+        target_domain,
+        major: next.major_function,
+        requestor: CallDriverRequestorObservation {
+            thread: packet.requestor_thread(),
+            mode: packet.requestor_mode,
+            apc_environment: packet.apc_environment,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -251,6 +272,18 @@ mod tests {
             Packet { address: allocation.component_address, irp, next }
         }
 
+        fn packet_with_requestor(
+            allocation: SourceIrpAllocation,
+            thread: u64,
+            mode: i8,
+        ) -> Packet {
+            let mut memory = packet(allocation, DEVICE);
+            // x64 IRP.Tail.Overlay.Thread is at +0x98, 32 bytes into `_tail_pre`.
+            memory.irp._tail_pre[32..40].copy_from_slice(&thread.to_le_bytes());
+            memory.irp.requestor_mode = mode;
+            memory
+        }
+
         fn admit(fixture: &Fixture, instance: usize, irp: u64, device: u64, memory: &Packet)
             -> Result<CallDriverAdmission, CallDriverRefusal>
         {
@@ -271,6 +304,52 @@ mod tests {
             assert_eq!(admission.target.device_id(), fixture.device);
             assert_eq!(admission.target_domain, fixture.target);
             assert_eq!(admission.major, 3);
+            assert_eq!(admission.requestor, CallDriverRequestorObservation {
+                thread: None, mode: 0, apc_environment: 0,
+            });
+        }
+
+        #[test]
+        fn admission_distinguishes_threadless_irp_from_unrelated_lane_thread() {
+            let fixture = fixture();
+            let unrelated_lane_thread = 0x70_1000;
+            let threadless = packet_with_requestor(fixture.allocation, 0, 0);
+            let with_lane_thread = packet_with_requestor(
+                fixture.allocation, unrelated_lane_thread, 0,
+            );
+            let threadless = admit(&fixture, SOURCE, PACKET, DEVICE, &threadless).unwrap();
+            let with_lane_thread = admit(&fixture, SOURCE, PACKET, DEVICE, &with_lane_thread)
+                .unwrap();
+            assert_eq!(threadless.requestor.thread, None);
+            assert_eq!(with_lane_thread.requestor.thread, Some(GuestAddr(unrelated_lane_thread)));
+            assert_ne!(threadless, with_lane_thread,
+                "a NULL Tail.Overlay.Thread must remain distinguishable from the DPC lane thread");
+        }
+
+        #[test]
+        fn admission_preserves_the_exact_requestor_thread_and_mode() {
+            let fixture = fixture();
+            let thread_a = packet_with_requestor(fixture.allocation, 0x70_1000, 0);
+            let thread_b = packet_with_requestor(fixture.allocation, 0x70_2000, 0);
+            let user_mode = packet_with_requestor(fixture.allocation, 0x70_1000, 1);
+            let mut apc_environment = packet_with_requestor(fixture.allocation, 0x70_1000, 0);
+            apc_environment.irp.apc_environment = 2;
+            let thread_a = admit(&fixture, SOURCE, PACKET, DEVICE, &thread_a).unwrap();
+            let thread_b = admit(&fixture, SOURCE, PACKET, DEVICE, &thread_b).unwrap();
+            let user_mode = admit(&fixture, SOURCE, PACKET, DEVICE, &user_mode).unwrap();
+            let apc_environment = admit(&fixture, SOURCE, PACKET, DEVICE, &apc_environment)
+                .unwrap();
+            assert_eq!(thread_a.requestor.thread, Some(GuestAddr(0x70_1000)));
+            assert_eq!(thread_b.requestor.thread, Some(GuestAddr(0x70_2000)));
+            assert_eq!(thread_a.requestor.mode, 0);
+            assert_eq!(user_mode.requestor.mode, 1);
+            assert_eq!(apc_environment.requestor.apc_environment, 2);
+            assert_ne!(thread_a, thread_b,
+                "a different ETHREAD body must not inherit this requestor's identity");
+            assert_ne!(thread_a, user_mode,
+                "RequestorMode must come from the registered source IRP");
+            assert_ne!(thread_a, apc_environment,
+                "APC environment must come from the registered source IRP");
         }
 
         #[test]

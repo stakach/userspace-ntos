@@ -176,4 +176,16 @@ mod tests {
         let base = &irp as *const _ as usize;
         assert_eq!(&irp.current_stack_location as *const _ as usize - base, 184);
     }
+
+    #[test]
+    fn irp_tail_overlay_thread_decodes_the_x64_requestor_field() {
+        let mut bytes = [0u8; core::mem::size_of::<Irp>()];
+        let thread = GuestAddr(0x7010_2000);
+        bytes[0x98..0xa0].copy_from_slice(&thread.0.to_le_bytes());
+        let irp = bytemuck::pod_read_unaligned::<Irp>(&bytes);
+        assert_eq!(irp.requestor_thread(), Some(thread));
+        bytes[0x98..0xa0].fill(0);
+        let threadless = bytemuck::pod_read_unaligned::<Irp>(&bytes);
+        assert_eq!(threadless.requestor_thread(), None);
+    }
 }

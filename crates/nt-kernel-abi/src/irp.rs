@@ -60,6 +60,17 @@ pub struct Irp {
     pub _tail_post: [u8; 16],
 }
 
+impl Irp {
+    /// `Tail.Overlay.Thread`, the requestor recorded in this IRP. A null pointer means the
+    /// IRP is threadless; this ABI read does not validate or reference a nonnull ETHREAD.
+    pub fn requestor_thread(&self) -> Option<GuestAddr> {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&self._tail_pre[32..40]);
+        let thread = GuestAddr(u64::from_le_bytes(bytes));
+        (thread.0 != 0).then_some(thread)
+    }
+}
+
 /// The `Parameters.DeviceIoControl` view of an `IO_STACK_LOCATION` (x64, 32 bytes).
 /// The `POINTER_ALIGNMENT` on the lengths pads them to 8-byte slots.
 #[repr(C)]
@@ -135,6 +146,7 @@ const _: () = {
     assert!(offset_of!(Irp, io_status) == 48);
     assert!(offset_of!(Irp, cancel_routine) == 104);
     assert!(offset_of!(Irp, user_buffer) == 112);
+    assert!(offset_of!(Irp, _tail_pre) + 32 == 0x98);
     assert!(offset_of!(Irp, current_stack_location) == 184);
 
     assert!(size_of::<IoStackLocation>() == 72);
