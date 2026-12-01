@@ -437,21 +437,114 @@ pub(crate) unsafe fn result(ticket: RootMaintenanceTicket) -> Option<RootMainten
     row.post_pump.map(|owned| owned.result)
 }
 
+static STORE_RESULT_REFUSAL_TRACES: AtomicU64 = AtomicU64::new(0);
+
+fn returned_kind(result: RootMaintenancePumpCompletion) -> &'static [u8] {
+    use ProviderWaitPumpCompletion as Provider;
+    use RootMaintenancePumpCompletion as Pump;
+    match result {
+        Pump::Restored(Provider::NestedSourceDeferred) => b"nested-source-deferred",
+        Pump::Restored(Provider::Completed(_)) => b"completed",
+        Pump::Restored(Provider::Reparked(_)) => b"provider-reparked",
+        Pump::Restored(Provider::LpcReparked(_)) => b"lpc-reparked",
+        Pump::Restored(Provider::ReceiveReparked(_)) => b"nested-receive-reparked",
+        Pump::Restored(Provider::ServiceReparked(_)) => b"nested-service-reparked",
+        Pump::Restored(Provider::UserCallbackSuspended) => b"callback-suspended",
+        Pump::Restored(Provider::CaptureRefused(_, _, _)) => b"capture-refused",
+        Pump::Restored(Provider::RetainedFailure(_, _)) => b"provider-retained",
+        Pump::Restored(Provider::Failed(_)) => b"failed",
+        Pump::ServiceReparked(_) => b"service-reparked",
+        Pump::ReceiveReparked(_) => b"receive-reparked",
+        Pump::MaintenanceReparked(_) => b"maintenance-reparked",
+        Pump::CaptureRefused(_, _, _) => b"root-capture-refused",
+        Pump::RetainedFailure(_) => b"root-retained",
+    }
+}
+
+/// Read-only diagnostic after the receive half has returned. It neither changes ownership nor
+/// authorizes retry; the typed refusal is returned to the caller unchanged.
+unsafe fn refused_store_result(
+    ticket: RootMaintenanceTicket, returned: RootMaintenancePumpReturn, guard: &'static [u8],
+) -> RootMaintenancePumpReturn {
+    if STORE_RESULT_REFUSAL_TRACES.fetch_add(1, Ordering::Relaxed) >= 8 { return returned; }
+    let lanes = &*core::ptr::addr_of!(super::COMPONENT_SUSPENSIONS);
+    let lane = ticket.dispatch.lane();
+    let root_key = key(ticket);
+    let return_validation: &'static [u8] =
+        if matches!(returned.completion, RootMaintenancePumpCompletion::Restored(_)) {
+            match root_key.map(|key| lanes.validate_root_maintenance_return_reply(
+                ticket.route, ticket.dispatch, key, ticket.owner, returned.reply_cap)) {
+                Some(Ok(())) => b"ok",
+                Some(Err(nt_component_suspension::LaneError::InvalidPhase)) => b"invalid-phase",
+                Some(Err(nt_component_suspension::LaneError::InvalidIdentity)) => b"invalid-identity",
+                Some(Err(nt_component_suspension::LaneError::WrongBinding)) => b"wrong-binding",
+                Some(Err(nt_component_suspension::LaneError::Busy)) => b"busy",
+                Some(Err(_)) => b"other-lane-error",
+                None => b"missing-key",
+            }
+        } else { b"not-restored" };
+    let top = lanes.top(lane).ok().flatten();
+    let phase = match lanes.phase(lane) {
+        Ok(nt_component_suspension::LanePhase::Running) => 1,
+        Ok(nt_component_suspension::LanePhase::Suspended) => 2,
+        Ok(nt_component_suspension::LanePhase::NestedExecution(_)) => 3,
+        Ok(_) => 4,
+        Err(_) => 0,
+    };
+    crate::print_str(b"[root-store-result-refusal] guard="); crate::print_str(guard);
+    crate::print_str(b" kind="); crate::print_str(returned_kind(returned.completion));
+    crate::print_str(b" return-validation="); crate::print_str(return_validation);
+    crate::print_str(b" ticket="); crate::print_u64(ticket.index as u64);
+    crate::print_str(b"/"); crate::print_u64(ticket.generation);
+    crate::print_str(b" old-reply="); crate::print_u64(ticket.reply);
+    crate::print_str(b" origin-reply="); crate::print_u64(ticket.origin_reply);
+    crate::print_str(b" root-reply="); crate::print_u64(ticket.root_reply);
+    crate::print_str(b" returned-reply="); crate::print_u64(returned.reply_cap);
+    crate::print_str(b" binding-reply="); crate::print_u64(lanes.binding(lane)
+        .ok().map_or(0, |binding| binding.reply_object));
+    crate::print_str(b" lane-phase="); crate::print_u64(phase);
+    crate::print_str(b" depth="); crate::print_u64(lanes.suspension_count(lane)
+        .ok().map_or(0, |depth| depth as u64));
+    crate::print_str(b" root-key="); crate::print_u64(root_key.map_or(0, |key| key.id));
+    crate::print_str(b" top-key="); crate::print_u64(top.map_or(0, |frame| frame.key.id));
+    crate::print_str(b" top-is-root="); crate::print_u64(top.is_some_and(|frame|
+        root_key == Some(frame.key)) as u64);
+    crate::print_str(b" external-top="); crate::print_u64(lanes.external_top(lane)
+        .ok().flatten().unwrap_or(0));
+    crate::print_str(b"\n");
+    returned
+}
+
 pub(crate) unsafe fn store_result(
     ticket: RootMaintenanceTicket,
     returned: RootMaintenancePumpReturn,
 ) -> Result<RootMaintenanceTicket, RootMaintenancePumpReturn> {
-    let Some(row) = row(ticket) else { return Err(returned); };
-    if row.state != State::Resuming || row.post_pump.is_some() || returned.reply_cap == 0 {
-        return Err(returned);
+    let Some(row) = row(ticket) else {
+        return Err(refused_store_result(ticket, returned, b"row-identity"));
+    };
+    if row.state != State::Resuming {
+        return Err(refused_store_result(ticket, returned, b"state"));
     }
-    let Some(key) = row.key else { return Err(returned); };
+    if row.post_pump.is_some() {
+        return Err(refused_store_result(ticket, returned, b"already-stored"));
+    }
+    if returned.reply_cap == 0 {
+        return Err(refused_store_result(ticket, returned, b"zero-reply"));
+    }
+    let Some(key) = row.key else {
+        return Err(refused_store_result(ticket, returned, b"missing-key"));
+    };
     let lanes = &*core::ptr::addr_of!(super::COMPONENT_SUSPENSIONS);
     let lane = ticket.dispatch.lane();
-    if lanes.active_dispatch_identity(lane) != Ok(Some(ticket.dispatch))
-        || !lanes.peer_route(lane).is_ok_and(|route| route == Some(ticket.route))
-        || !lanes.binding(lane).is_ok_and(|binding| binding.reply_object == returned.reply_cap)
-    { return Err(returned); }
+    if lanes.active_dispatch_identity(lane) != Ok(Some(ticket.dispatch)) {
+        return Err(refused_store_result(ticket, returned, b"dispatch"));
+    }
+    if !lanes.peer_route(lane).is_ok_and(|route| route == Some(ticket.route)) {
+        return Err(refused_store_result(ticket, returned, b"route"));
+    }
+    if !lanes.binding(lane).is_ok_and(|binding| binding.reply_object == returned.reply_cap) {
+        return Err(refused_store_result(ticket, returned, b"binding-reply"));
+    }
     let exact = match returned.completion {
         RootMaintenancePumpCompletion::Restored(_)
         | RootMaintenancePumpCompletion::MaintenanceReparked(_)
@@ -472,10 +565,12 @@ pub(crate) unsafe fn store_result(
                 && next.yielded.owner == ticket.owner
                 && next.snapshot.pump.reply_cap == returned.reply_cap,
     };
-    if !exact { return Err(returned); }
+    if !exact { return Err(refused_store_result(ticket, returned, b"completion")); }
     // The captured continuation and its original Reply remain immutable provenance. Publish
     // the authenticated current Reply and returned result in one no-effect owner transition.
-    let Some(row) = row_mut(ticket) else { return Err(returned); };
+    let Some(row) = row_mut(ticket) else {
+        return Err(refused_store_result(ticket, returned, b"row-recheck"));
+    };
     row.active_reply = returned.reply_cap;
     row.post_pump = Some(PostPump { result: returned.completion,
         phase: RootMaintenanceTransferPhase::Returned });

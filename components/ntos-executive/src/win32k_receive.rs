@@ -1200,6 +1200,46 @@ pub(crate) unsafe fn resume_suspended_root_maintenance_component(
     };
     settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
         b"maintenance-resume");
+    // A nested service may intercept the resumed receive and park its lane
+    // without publishing a service_wait_yield. Record the raw returned shape
+    // before classification so an owner-store refusal can distinguish it.
+    static ROOT_RETURN_SHAPE_TRACES: AtomicU64 = AtomicU64::new(0);
+    let provider_suspended = pump.provider_wait_suspended();
+    let provider_request = pump.provider_wait_request.is_some();
+    let lane_not_running = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .phase(pending.yielded.dispatch.lane())
+        != Ok(nt_component_suspension::LanePhase::Running);
+    if (provider_suspended || pump.service_wait_yield.is_some()
+            || pump.nested_restore_yield.is_some() || lane_not_running)
+        && ROOT_RETURN_SHAPE_TRACES.fetch_add(1, Ordering::Relaxed) < 32
+    {
+        print_str(b"[root-pump-return-shape] old-reply="); print_u64(original_reply);
+        print_str(b" returned-reply="); print_u64(pump.reply_cap);
+        print_str(b" provider-suspended="); print_u64(provider_suspended as u64);
+        print_str(b" provider-request="); print_u64(provider_request as u64);
+        print_str(b" service-deferred=");
+        print_u64((provider_suspended && !provider_request) as u64);
+        print_str(b" service-wait-yield=");
+        print_u64(pump.service_wait_yield.is_some() as u64);
+        print_str(b" service-token=");
+        print_u64(pump.service_wait_yield.map_or(0, |yielded| yielded.token));
+        print_str(b" nested-acknowledged-wait=");
+        print_u64(pump.nested_acknowledged_wait_yield as u64);
+        print_str(b" nested-restore-yield=");
+        print_u64(pump.nested_restore_yield.is_some() as u64);
+        print_str(b" nested-ticket-seq=");
+        print_u64(pump.nested_restore_yield.map_or(0, |ticket| ticket.identity().sequence()));
+        print_str(b" nested-ticket-route=");
+        print_u64(pump.nested_restore_yield.map_or(0,
+            |ticket| ticket.identity().route().badge()));
+        print_str(b" nested-ticket-epoch=");
+        print_u64(pump.nested_restore_yield.map_or(0,
+            |ticket| ticket.identity().dispatch().epoch()));
+        print_str(b" lane-not-running="); print_u64(lane_not_running as u64);
+        print_str(b" completed="); print_u64(pump.completed as u64);
+        print_str(b" status="); print_u64(pump.status as u32 as u64);
+        print_str(b"\n");
+    }
     let reply_cap = pump.reply_cap;
     if pump.provider_wait_capture_refusal.is_some() {
         return RootMaintenancePumpReturn { reply_cap, completion:

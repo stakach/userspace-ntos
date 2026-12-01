@@ -648,3 +648,43 @@ fn root_maintenance_return_uses_the_acknowledged_interim_reply() {
     assert!(lanes.retain_shared_root_maintenance_terminal_running(route, dispatch, lane,
         incoming, key, owner, ()).is_ok());
 }
+
+#[test]
+fn root_maintenance_interim_reply_can_be_parked_behind_a_service_tail() {
+    // KVM 46766430634: the receive half entered with Reply 79514; an
+    // intercepted service tail adopted 79606 and parked the same lane before
+    // the root maintenance owner tried to store the typed returned pump.
+    let (mut lanes, mut peers, route, dispatch, mut receiver) = setup(true);
+    let lane = route.identity().lane;
+    let original = 40;
+    let adopted = 41;
+    let service_token = 52;
+    let key = SuspensionKey::root_maintenance(77);
+    let owner = SuspensionOwner {
+        provider_domain: 1,
+        provider_generation: 2,
+        dispatch_id: dispatch.epoch(),
+        caller: SuspensionCaller::Kernel { lane },
+    };
+    lanes.admit_root_maintenance_owned(lane, original, dispatch, key, 1, owner, 8, 0x111).unwrap();
+    lanes.mark_root_maintenance_pass(lane, original, dispatch, key, owner, 9).unwrap();
+    lanes.begin_root_maintenance_resume(lane, original, dispatch, key, owner).unwrap();
+    let mut pending = None;
+    receiver.adopt_interim_call(route, dispatch, adopted, &mut lanes, &mut peers,
+                                &mut pending, proof).unwrap();
+    lanes.suspend_running(lane, adopted, service_token).unwrap();
+
+    assert_eq!(pending.as_ref().map(|call| call.reply()), Some(original));
+    assert_eq!(lanes.binding(lane).unwrap().reply_object, adopted);
+    assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::Suspended));
+    assert_eq!(lanes.external_top(lane), Ok(Some(service_token)));
+    assert_eq!(lanes.suspension_count(lane), Ok(1));
+    let frame = lanes.frame(lane, key).unwrap().unwrap();
+    assert_eq!(frame.owner, owner);
+    assert!(matches!(frame.phase, crate::SuspensionPhase::MaintenanceResuming { .. }));
+    assert_eq!(lanes.validate_root_maintenance_return_reply(
+        route, dispatch, key, owner, adopted), Err(LaneError::InvalidPhase));
+    assert!(lanes.validate_root_maintenance_return_reply(
+        route, dispatch, key, owner, original).is_err());
+}
