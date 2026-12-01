@@ -231,9 +231,7 @@ pub(crate) unsafe fn settle_nested_restore_result(
                     snapshot: SuspendedPumpSnapshot {
                         pump,
                         callback_token: None,
-                        shared_resume: capture_shared_resume_snapshot(
-                            snapshot.dispatch, snapshot.client,
-                        ),
+                        shared_resume: snapshot.shared_resume,
                         ..snapshot
                     },
                 });
