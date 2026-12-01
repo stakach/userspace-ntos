@@ -107,6 +107,10 @@ jobs:
             echo 'executor_timer_worker_probe requires executor_processor_number_route=true' >&2
             exit 1
           fi
+          if [ -n "$PROCESSOR_ROUTE" ] && [ "$IMAGE_PROFILE" != processor-probe ]; then
+            echo 'executor_processor_number_route requires the isolated processor-probe image for its checked syscall proof' >&2
+            exit 1
+          fi
           if [ "$INTERACTION_PROFILE" = processor-route ] && [ -z "$INTERACT" ]; then
             echo 'processor-route interaction profile requires interact=true' >&2
             exit 1
