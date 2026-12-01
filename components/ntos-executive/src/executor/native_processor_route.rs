@@ -5,6 +5,7 @@
 //! ReplyRecv sends the result and rearms the same private Reply on the same endpoint.
 
 use super::*;
+use super::private_transport;
 use nt_component_suspension::{
     ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorResume, ExecutorRun, ExecutorState,
     ExecutorYield, HostedIngressClaim, IngressReplyObservation,
@@ -172,27 +173,6 @@ pub(crate) unsafe fn park_current_processor_number(
     };
     unsafe { park_processor_query(caller.binding(), placement, reply) }
         .map_err(|_| ProcessorDispatch::RetainedFailure)
-}
-
-fn private_call(endpoint: u64, reply: u64, nonce: u64) -> (u64, u64, u64) {
-    let info: u64;
-    let result: u64;
-    let echoed: u64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inout("rdx") SYS_CALL as u64 => _,
-            inout("rdi") endpoint => _,
-            inout("rsi") ((PROCESSOR_QUERY_LABEL << 12) | 1) => info,
-            inout("r10") nonce => result,
-            inout("r8") 0u64 => echoed,
-            inout("r9") 0u64 => _, inout("r15") 0u64 => _,
-            in("r12") reply, in("r13") 0u64,
-            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-    }
-    (info, result, echoed)
 }
 
 impl NativeWorkerProbe {
@@ -774,10 +754,13 @@ impl NativeWorkerProbe {
         entry_args.processor_route.store(route_ptr, Ordering::Release);
         entry_args.processor_nonce.store(job.nonce(), Ordering::Release);
         trace_processor_probe(b"private-call-entry", self, [job.nonce(), 0, 0]);
-        let (info, result, echoed) = private_call(endpoint, reply, job.nonce());
+        let (info, result, echoed) = private_transport::call(
+            endpoint, reply, (PROCESSOR_QUERY_LABEL << 12) | 1, job.nonce(),
+        );
         trace_processor_probe(b"private-call-return", self, [info, result, echoed]);
-        let exact = info == 2 && result <= u32::MAX as u64 && echoed == job.nonce()
-            && unsafe { sel4_rt::reply_binding::query_exact_offer(tcb, reply, endpoint) } == Ok(true);
+        let exact = private_transport::checked_reoffer(
+            info, result, echoed, 2, job.nonce(), tcb, reply, endpoint,
+        );
         self.processor_call.as_mut().expect("owner").private_result_exact = exact;
         trace_processor_probe(b"private-result-check", self, [u64::from(exact), info, echoed]);
         let terminal = if exact {
@@ -817,53 +800,18 @@ impl NativeWorkerProbe {
 
 pub(super) const PROCESSOR_QUERY_LABEL: u64 = 0x383;
 
-fn private_receive(args: &WorkerEntryArgs) -> (u64, u64) {
-    let info: u64;
-    let word: u64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rdx") SYS_RECV as u64,
-            inout("rdi") args.endpoint => _,
-            in("r12") args.reply,
-            in("r13") 0u64,
-            lateout("rsi") info,
-            lateout("r10") word,
-            lateout("r8") _, lateout("r9") _, lateout("r15") _,
-            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-    }
-    (info, word)
-}
-
 fn private_reply_receive(args: &WorkerEntryArgs, label: u64, result: u32, nonce: u64) -> (u64, u64) {
-    let info: u64;
-    let word: u64;
     trace_processor_worker(b"reply-receive-entry", args, [label, result as u64, nonce]);
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rdx") SYS_NB_SEND_RECV as u64,
-            inout("rdi") args.endpoint => _,
-            inout("rsi") label => info,
-            inout("r10") result as u64 => word,
-            inout("r8") nonce => _,
-            inout("r9") 0u64 => _,
-            inout("r15") 0u64 => _,
-            in("r12") args.reply,
-            in("r13") args.reply,
-            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-    }
+    let (info, word) = private_transport::reply_receive(
+        args.endpoint, args.reply, label, result, nonce,
+    );
     trace_processor_worker(b"reply-receive-next", args, [info, word, nonce]);
     (info, word)
 }
 
 pub(super) fn worker_loop(args: &WorkerEntryArgs) -> ! {
     trace_processor_worker(b"receive-entry", args, [0; 3]);
-    let mut request = private_receive(args);
+    let mut request = private_transport::receive(args.endpoint, args.reply);
     loop {
         trace_processor_worker(b"receive-return", args, [request.0, request.1, 0]);
         if request.0 != ((PROCESSOR_QUERY_LABEL << 12) | 1) {

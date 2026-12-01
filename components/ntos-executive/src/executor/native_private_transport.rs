@@ -1,0 +1,94 @@
+//! Physical private worker transport shared by routed syscall owners.
+//!
+//! A caller must record its job and Call entry before `call`. A returned tuple does not settle
+//! the worker or the hosted Reply. Only a matching result and an exact offered Reply prove the
+//! worker rearmed its next receive; the route then checks its own job and terminal state.
+
+use crate::*;
+
+pub(super) fn call(endpoint: u64, reply: u64, request_info: u64, nonce: u64) -> (u64, u64, u64) {
+    let info: u64;
+    let result: u64;
+    let echoed: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rdx") SYS_CALL as u64 => _,
+            inout("rdi") endpoint => _,
+            inout("rsi") request_info => info,
+            inout("r10") nonce => result,
+            inout("r8") 0u64 => echoed,
+            inout("r9") 0u64 => _, inout("r15") 0u64 => _,
+            in("r12") reply, in("r13") 0u64,
+            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (info, result, echoed)
+}
+
+/// This observation is scoped to the same physical TCB, Reply, endpoint, and job nonce.
+/// A false or uncertain result leaves the routed owner retained; it does not permit a retry.
+pub(super) fn checked_reoffer(
+    info: u64,
+    result: u64,
+    echoed: u64,
+    expected_info: u64,
+    expected_nonce: u64,
+    tcb: u64,
+    reply: u64,
+    endpoint: u64,
+) -> bool {
+    info == expected_info
+        && result <= u32::MAX as u64
+        && echoed == expected_nonce
+        && unsafe { sel4_rt::reply_binding::query_exact_offer(tcb, reply, endpoint) } == Ok(true)
+}
+
+pub(super) fn receive(endpoint: u64, reply: u64) -> (u64, u64) {
+    let info: u64;
+    let word: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("rdx") SYS_RECV as u64,
+            inout("rdi") endpoint => _,
+            in("r12") reply,
+            in("r13") 0u64,
+            lateout("rsi") info,
+            lateout("r10") word,
+            lateout("r8") _, lateout("r9") _, lateout("r15") _,
+            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (info, word)
+}
+
+pub(super) fn reply_receive(
+    endpoint: u64,
+    reply: u64,
+    label: u64,
+    result: u32,
+    nonce: u64,
+) -> (u64, u64) {
+    let info: u64;
+    let word: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("rdx") SYS_NB_SEND_RECV as u64,
+            inout("rdi") endpoint => _,
+            inout("rsi") label => info,
+            inout("r10") result as u64 => word,
+            inout("r8") nonce => _,
+            inout("r9") 0u64 => _,
+            inout("r15") 0u64 => _,
+            in("r12") reply,
+            in("r13") reply,
+            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (info, word)
+}

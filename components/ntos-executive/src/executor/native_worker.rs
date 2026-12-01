@@ -32,6 +32,9 @@ use super::{local, ExecutorLocal};
 use crate::*;
 
 #[cfg(feature = "executor-processor-number-route")]
+#[path = "native_private_transport.rs"]
+mod private_transport;
+#[cfg(feature = "executor-processor-number-route")]
 #[path = "native_processor_route.rs"]
 mod processor_route;
 #[cfg(feature = "executor-processor-number-route")]
