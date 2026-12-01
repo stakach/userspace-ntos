@@ -2293,6 +2293,24 @@ impl GuiCopyoutPending {
             && channel.tcb == self.physical_source.tcb
             && self.reply_cap != 0 && self.generation != 0
     }
+
+    /// The captured packet's Reply belongs to the newly received Call, not the immutable
+    /// parent Reply that resumed this lane. Recheck its exact physical source and active
+    /// dispatch before retaining a certified no-effect copyout refusal.
+    pub(crate) unsafe fn matches_current(
+        self, channel: &PumpChannel,
+        route: nt_component_suspension::peer_registry::PeerRoute,
+        dispatch: nt_component_suspension::LaneDispatchIdentity,
+    ) -> bool {
+        use shared_ingress::owner::runtime;
+        self.matches_channel(channel)
+            && self.route == route
+            && self.dispatch == dispatch
+            && runtime::channel_route(channel).ok().flatten() == Some(route)
+            && runtime::physical_source(route).ok() == Some(self.physical_source)
+            && runtime::dispatch(route).ok() == Some(dispatch)
+            && runtime::current_reply(route).ok() == Some(self.reply_cap)
+    }
 }
 
 /// Retry only a certified no-effect provider service. A ready status is stored on the same
@@ -3272,6 +3290,12 @@ pub(crate) struct GuiCopyoutReplyClaim {
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     reply_cap: u64,
     seh: Option<hosted_seh_pump::SehLease>,
+}
+
+impl GuiCopyoutReplyClaim {
+    /// The Reply certified by this pre-effect physical claim. A nested owner may compare it
+    /// with its returned GUI packet without treating the old parent Reply as current.
+    pub(crate) const fn reply_cap(&self) -> u64 { self.reply_cap }
 }
 
 impl Drop for GuiCopyoutReplyClaim {

@@ -68,6 +68,56 @@ fn exact(row: &Row, ticket: NestedRestoreOwnerTicket) -> bool {
     row.generation == ticket.generation && row.frame.key() == ticket.key
 }
 
+static OWNER_STATE_TRACE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic receipt for a nested receive or transition into quarantine. A receive can
+/// send its old Reply and adopt a new one before GUI copyout; show both identities and
+/// the returned pump so a later refusal is not mistaken for a failed physical Reply.
+#[track_caller]
+unsafe fn trace_owner_state(
+    stage: &[u8], row: &Row, index: usize, key: NestedRestoreKey,
+    pump: Option<&crate::spawn_hosts::PumpResult>,
+    before: NestedRestorePhase, accepted: bool,
+) {
+    let sample = OWNER_STATE_TRACE_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 256 && !sample.is_power_of_two() { return; }
+    let pump = pump.or(row.quarantined_parent_pump.as_ref())
+        .or(row.pending_gui_copyout.as_ref());
+    let pending = pump.and_then(|pump| pump.gui_copyout_pending);
+    let ready = pump.and_then(|pump| pump.gui_copyout_reply);
+    let pending_state = pending.map_or(0, |pending| match pending.capture_state {
+        crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect => 1,
+        crate::spawn_hosts::GuiCopyoutCaptureState::Stale => 2,
+        crate::spawn_hosts::GuiCopyoutCaptureState::Indeterminate => 3,
+    });
+    let current = runtime::current_reply(key.scope().route()).ok().unwrap_or(0);
+    print_str(b"[nested-restore-owner-state] stage/sample/site/row/gen/route/epoch/before/after/accepted/parent-reply/current-reply/pump-reply/gui-pending/state/pending-reply/gui-ready/ready-reply=");
+    print_str(stage);
+    print_str(b"/");
+    for value in [sample, core::panic::Location::caller().line() as u64,
+        index as u64, row.generation, key.scope().route().badge(),
+        key.scope().dispatch().epoch(), before as u64, row.frame.phase() as u64,
+        u64::from(accepted), key.parent_reply(), current,
+        pump.map_or(0, |pump| pump.reply_cap), u64::from(pending.is_some()),
+        pending_state, pending.map_or(0, |pending| pending.reply_cap),
+        u64::from(ready.is_some()), ready.map_or(0, |ready| ready.reply_cap())] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
+#[track_caller]
+unsafe fn quarantine_receive_traced(
+    row: &mut Row, index: usize, key: NestedRestoreKey,
+    pump: Option<&crate::spawn_hosts::PumpResult>,
+) -> Result<(), nt_component_suspension::NestedRestoreFrameError> {
+    let before = row.frame.phase();
+    let result = row.frame.quarantine_receive(key);
+    trace_owner_state(b"quarantine", row, index, key, pump, before, result.is_ok());
+    result
+}
+
 // Restore failures remain visible after the first completed child transitions.
 static GUI_CHILD_FINISH_TRACES: AtomicU64 = AtomicU64::new(0);
 static GUI_CHILD_FINISH_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
@@ -429,7 +479,7 @@ pub(crate) unsafe fn capture_displaced_shared_resume(
         if row.shared_leases.len() > 1 { return Some(Err(())); }
         if pending.snapshot.dispatch.dispatch_id != active.dispatch_id { continue }
         if pending.snapshot.dispatch != active {
-            let _ = row.frame.quarantine_receive(key);
+            let _ = quarantine_receive_traced(row, index, key, None);
             return Some(Err(()));
         }
         let ticket = NestedRestoreOwnerTicket { index, generation: row.generation, key };
@@ -440,17 +490,17 @@ pub(crate) unsafe fn capture_displaced_shared_resume(
         let Some(snapshot) = win32k_glue::try_capture_exact_shared_resume_snapshot(
             active, pending.snapshot.client,
         ) else {
-            let _ = row.frame.quarantine_receive(key);
+            let _ = quarantine_receive_traced(row, index, key, None);
             return Some(Err(()));
         };
         let Some(page) = snapshot.lease_snapshot(pending.snapshot.client) else {
-            let _ = row.frame.quarantine_receive(key);
+            let _ = quarantine_receive_traced(row, index, key, None);
             return Some(Err(()));
         };
         if row.shared_leases.begin(identity).is_err()
             || row.shared_leases.displace(identity, page).is_err()
         {
-            let _ = row.frame.quarantine_receive(key);
+            let _ = quarantine_receive_traced(row, index, key, None);
             return Some(Err(()));
         }
         // #419: the parent yields the page to its nested child.
@@ -485,7 +535,7 @@ pub(crate) unsafe fn quarantine_displaced_child(ticket: NestedRestoreOwnerTicket
     if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving {
         return false;
     }
-    row.frame.quarantine_receive(ticket.key).is_ok()
+    quarantine_receive_traced(row, ticket.index, ticket.key, None).is_ok()
 }
 
 /// The new dispatch refused before its first shared write. The old publication remains owned
@@ -499,11 +549,11 @@ pub(crate) unsafe fn abort_displaced_shared_resume(
         return false;
     }
     let Some(parent) = row.frame.continuation_ref(ticket.key).ok().copied() else {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return false;
     };
     let Some(snapshot) = row.displaced_shared_resume else {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return false;
     };
     let identity = nt_user_callback::SharedPageLeaseIdentity {
@@ -511,7 +561,7 @@ pub(crate) unsafe fn abort_displaced_shared_resume(
         client: win32k_glue::shared_page_client_identity(parent.snapshot.client),
     };
     let Some(page) = snapshot.lease_snapshot(parent.snapshot.client) else {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return false;
     };
     if !win32k_glue::select_and_restore_shared_resume_snapshot(
@@ -521,13 +571,13 @@ pub(crate) unsafe fn abort_displaced_shared_resume(
         let _ = row.shared_leases.acknowledge_restore(
             identity, nt_user_callback::SharedPageRestoreEffect::Uncertain,
         );
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return false;
     }
     if row.shared_leases.acknowledge_restore(
         identity, nt_user_callback::SharedPageRestoreEffect::Applied(page),
     ).is_err() || row.shared_leases.finish(identity, Some(page)).is_err() {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return false;
     }
     row.displaced_shared_resume = None;
@@ -582,15 +632,15 @@ unsafe fn finish_displacing_child_inner(
             .is_some_and(|page| row.shared_leases.finish(child, Some(page)).is_ok()))
     } else { false };
     if !finished {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return (false, b"child-lease-refused");
     }
     let Some(parent_snapshot) = row.displaced_shared_resume else {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return (false, b"missing-parent-snapshot");
     };
     let Some(parent) = row.frame.continuation_ref(ticket.key).ok().copied() else {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return (false, b"missing-parent-continuation");
     };
     let identity = nt_user_callback::SharedPageLeaseIdentity {
@@ -598,7 +648,7 @@ unsafe fn finish_displacing_child_inner(
         client: win32k_glue::shared_page_client_identity(parent.snapshot.client),
     };
     let Some(page) = parent_snapshot.lease_snapshot(parent.snapshot.client) else {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return (false, b"invalid-parent-page");
     };
     let (selected, restored) = win32k_glue::select_and_restore_shared_resume_snapshot(
@@ -608,7 +658,7 @@ unsafe fn finish_displacing_child_inner(
         let _ = row.shared_leases.acknowledge_restore(
             identity, nt_user_callback::SharedPageRestoreEffect::Uncertain,
         );
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         // The restore API reports only a boolean here; its refused/no-write and uncertain
         // physical effects both pin this row as Uncertain, without authorizing another write.
         let effect: &'static [u8] = if selected {
@@ -621,7 +671,7 @@ unsafe fn finish_displacing_child_inner(
     if row.shared_leases.acknowledge_restore(
         identity, nt_user_callback::SharedPageRestoreEffect::Applied(page),
     ).is_err() || row.shared_leases.finish(identity, Some(page)).is_err() {
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return (false, b"applied-row-refused");
     }
     (true, b"applied")
@@ -732,7 +782,10 @@ pub(crate) unsafe fn run_one(
                 return NestedRestorePassOutcome::Refused;
             }
             Ok(crate::spawn_hosts::NestedParentRestoreOutcome::Quarantined) | Err(_) => {
-                let _ = row.frame.quarantine(ticket.key);
+                let before = row.frame.phase();
+                let accepted = row.frame.quarantine(ticket.key).is_ok();
+                trace_owner_state(b"restore-quarantine", row, ticket.index, ticket.key,
+                    None, before, accepted);
                 return NestedRestorePassOutcome::Quarantined;
             }
         }
@@ -788,7 +841,7 @@ pub(crate) unsafe fn run_one(
             Some(Err(_)) => {
                 row.quarantined_parent_pump = Some(retained);
                 row.pending_gui_copyout = None;
-                let _ = row.frame.quarantine_receive(ticket.key);
+                let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
                 return NestedRestorePassOutcome::Quarantined;
             }
             Some(Ok(true)) | None => {}
@@ -796,7 +849,7 @@ pub(crate) unsafe fn run_one(
         if retained.gui_copyout_reply.is_none() {
             row.quarantined_parent_pump = Some(retained);
             row.pending_gui_copyout = None;
-            let _ = row.frame.quarantine_receive(ticket.key);
+            let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
             return NestedRestorePassOutcome::Quarantined;
         }
         row.pending_gui_copyout = None;
@@ -827,6 +880,13 @@ pub(crate) unsafe fn run_one(
         let row = (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut);
         let Some(row) = row else { return NestedRestorePassOutcome::Quarantined; };
+        if result.is_err() || row.frame.phase() != NestedRestorePhase::Receiving
+            || result.as_ref().ok().is_some_and(|pump|
+                pump.gui_copyout_pending.is_some() || pump.gui_copyout_reply.is_some())
+        {
+            trace_owner_state(b"post-receive", row, ticket.index, ticket.key,
+                result.as_ref().ok(), row.frame.phase(), false);
+        }
         if !exact(row, ticket) { return NestedRestorePassOutcome::Quarantined; }
         if row.frame.phase() != NestedRestorePhase::Receiving {
             row.quarantined_parent_pump = result.ok();
@@ -836,7 +896,7 @@ pub(crate) unsafe fn run_one(
             Ok(pump) => pump,
             Err(_) => {
                 // An entered receive may have mapping effects; it is never replayed.
-                let _ = row.frame.quarantine_receive(ticket.key);
+                let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
                 return NestedRestorePassOutcome::Quarantined;
             }
         }
@@ -849,16 +909,18 @@ pub(crate) unsafe fn run_one(
             copyout.capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect)
         {
             row.quarantined_parent_pump = Some(pump);
-            let _ = row.frame.quarantine_receive(ticket.key);
+            let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
             return NestedRestorePassOutcome::Quarantined;
         }
         if !exact(row, ticket) || row.frame.phase() != NestedRestorePhase::Receiving
             || !pump.gui_copyout_pending.is_some_and(|copyout|
-                copyout.matches_channel(&pending.snapshot.channel)
-                    && copyout.reply_cap == ticket.key.parent_reply())
+                pump.reply_cap == copyout.reply_cap && copyout.matches_current(
+                    &pending.snapshot.channel, ticket.key.scope().route(),
+                    ticket.key.scope().dispatch(),
+                ))
         {
             row.quarantined_parent_pump = Some(pump);
-            let _ = row.frame.quarantine_receive(ticket.key);
+            let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
             return NestedRestorePassOutcome::Quarantined;
         }
         row.pending_gui_copyout = Some(pump);
@@ -914,7 +976,7 @@ pub(crate) unsafe fn run_one(
                 row.pending_gui_copyout = None;
                 row.quarantined_parent_pump = Some(pump);
                 row.gui_copyout_in_flight = false;
-                let _ = row.frame.quarantine_receive(ticket.key);
+                let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
                 return NestedRestorePassOutcome::Quarantined;
             }
         };
@@ -931,12 +993,11 @@ pub(crate) unsafe fn run_one(
             }
             row.pending_gui_copyout = None;
             row.quarantined_parent_pump = Some(pump);
-            if !reply.matches_channel(&pending.snapshot.channel)
-                || reply.route() != Some(ticket.key.scope().route())
-                || reply.reply_cap() != ticket.key.parent_reply()
+            if reply.route() != Some(ticket.key.scope().route())
+                || reply.reply_cap() != claim.reply_cap()
             {
                 row.gui_copyout_in_flight = false;
-                let _ = row.frame.quarantine_receive(ticket.key);
+                let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
                 return NestedRestorePassOutcome::Quarantined;
             }
         }
@@ -970,7 +1031,7 @@ pub(crate) unsafe fn run_one(
             Err(_) => {
                 // The effect is not certified as absent, so retain and fence its one-shot Reply.
                 row.gui_copyout_in_flight = false;
-                let _ = row.frame.quarantine_receive(ticket.key);
+                let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
                 return NestedRestorePassOutcome::Quarantined;
             }
         }
@@ -1001,7 +1062,7 @@ pub(crate) unsafe fn run_one(
     let Some(shared_resume) = shared_resume else {
         row.quarantined_parent_pump = Some(pump);
         row.gui_copyout_in_flight = false;
-        let _ = row.frame.quarantine_receive(ticket.key);
+        let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
         return NestedRestorePassOutcome::Quarantined;
     };
     next.snapshot.shared_resume = shared_resume;
