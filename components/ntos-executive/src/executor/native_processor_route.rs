@@ -7,7 +7,7 @@
 use super::*;
 use super::private_transport;
 use nt_component_suspension::{
-    ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorResume, ExecutorRun, ExecutorState,
+    ExecutorError, ExecutorFaultBinding, ExecutorResume, ExecutorRun, ExecutorState,
     ExecutorYield, HostedIngressClaim, IngressReplyObservation,
     LiveHostedReplySettlementObservation, LiveJobId, LiveJobNoEffect, LiveJobSettlement,
     LiveNormalTerminal, RootReplyIdentity, RootReplySlotState,
@@ -758,19 +758,12 @@ impl NativeWorkerProbe {
             endpoint, reply, (PROCESSOR_QUERY_LABEL << 12) | 1, job.nonce(),
         );
         trace_processor_probe(b"private-call-return", self, [info, result, echoed]);
-        let exact = private_transport::checked_reoffer(
-            info, result, echoed, 2, job.nonce(), tcb, reply, endpoint,
-        );
+        let (exact, terminal) = unsafe { private_transport::checked_normal_terminal(
+            executor, job, endpoint_claim, private_reply, tcb, reply, endpoint,
+            (info, result, echoed), 2,
+        ) };
         self.processor_call.as_mut().expect("owner").private_result_exact = exact;
         trace_processor_probe(b"private-result-check", self, [u64::from(exact), info, echoed]);
-        let terminal = if exact {
-            unsafe { ExactPassiveReceiveProof::after_checked_query(executor, endpoint_claim, private_reply) }
-                .and_then(|rearm| unsafe { LiveNormalTerminal::acknowledged(
-                    job, result as u32, private_reply, rearm,
-                ) })
-        } else {
-            unsafe { LiveNormalTerminal::uncertain(job, private_reply) }
-        };
         let Some(terminal) = terminal else {
             trace_processor_probe(b"private-terminal-unavailable", self, [0; 3]);
             return attempted;

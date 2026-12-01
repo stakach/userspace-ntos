@@ -5,6 +5,10 @@
 //! worker rearmed its next receive; the route then checks its own job and terminal state.
 
 use crate::*;
+use nt_component_suspension::{
+    ExactPassiveReceiveProof, ExecutorHandle, LiveJobId, LiveNormalTerminal, RootReplyIdentity,
+};
+use nt_component_suspension::executor_local::PhysicalWorkerEndpointClaim;
 
 pub(super) fn call(endpoint: u64, reply: u64, request_info: u64, nonce: u64) -> (u64, u64, u64) {
     let info: u64;
@@ -43,6 +47,36 @@ pub(super) fn checked_reoffer(
         && result <= u32::MAX as u64
         && echoed == expected_nonce
         && unsafe { sel4_rt::reply_binding::query_exact_offer(tcb, reply, endpoint) } == Ok(true)
+}
+
+/// Convert one private Call result into the table's exact terminal owner. The worker's
+/// reoffered Reply is checked against the same physical TCB and endpoint used for the Call.
+/// An uncertain result is represented explicitly and must retain the live job; it cannot
+/// authorize a hosted Reply or a retry of this private Call.
+pub(super) unsafe fn checked_normal_terminal(
+    executor: ExecutorHandle,
+    job: LiveJobId,
+    endpoint_claim: &PhysicalWorkerEndpointClaim,
+    private_reply: RootReplyIdentity,
+    tcb: u64,
+    reply: u64,
+    endpoint: u64,
+    returned: (u64, u64, u64),
+    expected_info: u64,
+) -> (bool, Option<LiveNormalTerminal>) {
+    let (info, result, echoed) = returned;
+    let exact = checked_reoffer(
+        info, result, echoed, expected_info, job.nonce(), tcb, reply, endpoint,
+    );
+    let terminal = if exact {
+        unsafe { ExactPassiveReceiveProof::after_checked_query(executor, endpoint_claim, private_reply) }
+            .and_then(|rearm| unsafe {
+                LiveNormalTerminal::acknowledged(job, result as u32, private_reply, rearm)
+            })
+    } else {
+        unsafe { LiveNormalTerminal::uncertain(job, private_reply) }
+    };
+    (exact, terminal)
 }
 
 pub(super) fn receive(endpoint: u64, reply: u64) -> (u64, u64) {

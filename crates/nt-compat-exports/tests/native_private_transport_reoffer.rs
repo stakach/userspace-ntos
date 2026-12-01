@@ -31,6 +31,35 @@ fn reoffer_requires_exact_result_nonce_and_physical_reply() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static OFFERED: AtomicBool = AtomicBool::new(true);
         static QUERY_ERROR: AtomicBool = AtomicBool::new(false);
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        struct ExecutorHandle(u64);
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        struct LiveJobId(u64);
+        impl LiveJobId { fn nonce(self) -> u64 { self.0 } }
+        struct PhysicalWorkerEndpointClaim(u64);
+        type RootReplyIdentity = u64;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        struct ExactPassiveReceiveProof;
+        impl ExactPassiveReceiveProof {
+            unsafe fn after_checked_query(executor: ExecutorHandle,
+                endpoint: &PhysicalWorkerEndpointClaim, reply: RootReplyIdentity,
+            ) -> Option<Self> {
+                (executor == ExecutorHandle(1) && endpoint.0 == 13 && reply == 12)
+                    .then_some(Self)
+            }
+        }
+        #[derive(Debug, Eq, PartialEq)]
+        struct LiveNormalTerminal { job: LiveJobId, result: Option<u32> }
+        impl LiveNormalTerminal {
+            unsafe fn acknowledged(job: LiveJobId, result: u32,
+                reply: RootReplyIdentity, _: ExactPassiveReceiveProof,
+            ) -> Option<Self> {
+                (reply == 12).then_some(Self { job, result: Some(result) })
+            }
+            unsafe fn uncertain(job: LiveJobId, reply: RootReplyIdentity) -> Option<Self> {
+                (reply == 12).then_some(Self { job, result: None })
+            }
+        }
         mod sel4_rt {
             pub mod reply_binding {
                 use super::super::{Ordering, OFFERED, QUERY_ERROR};
@@ -45,8 +74,9 @@ fn reoffer_requires_exact_result_nonce_and_physical_reply() {
         }
         "#,
     );
-    source.push_str("mod native_private_transport { use super::sel4_rt; ");
+    source.push_str("mod native_private_transport { use super::*; ");
     source.push_str(&function(NATIVE, "pub(super) fn checked_reoffer("));
+    source.push_str(&function(NATIVE, "pub(super) unsafe fn checked_normal_terminal("));
     source.push_str(" } ");
     source.push_str(
         r#"
@@ -66,6 +96,33 @@ fn reoffer_requires_exact_result_nonce_and_physical_reply() {
             OFFERED.store(true, Ordering::Relaxed);
             QUERY_ERROR.store(true, Ordering::Relaxed);
             assert!(!check(2, 0, 41));
+        }
+        #[test]
+        fn terminal_requires_physical_reoffer_and_exact_job() {
+            QUERY_ERROR.store(false, Ordering::Relaxed);
+            OFFERED.store(true, Ordering::Relaxed);
+            let endpoint = PhysicalWorkerEndpointClaim(13);
+            let job = LiveJobId(41);
+            let checked = unsafe { native_private_transport::checked_normal_terminal(
+                ExecutorHandle(1), job, &endpoint, 12, 11, 12, 13,
+                (2, 0, 41), 2,
+            ) };
+            assert!(checked.0);
+            assert_eq!(checked.1, Some(LiveNormalTerminal { job, result: Some(0) }));
+            OFFERED.store(false, Ordering::Relaxed);
+            let uncertain = unsafe { native_private_transport::checked_normal_terminal(
+                ExecutorHandle(1), job, &endpoint, 12, 11, 12, 13,
+                (2, 0, 41), 2,
+            ) };
+            assert!(!uncertain.0);
+            assert_eq!(uncertain.1, Some(LiveNormalTerminal { job, result: None }));
+            OFFERED.store(true, Ordering::Relaxed);
+            assert!(unsafe { native_private_transport::checked_normal_terminal(
+                ExecutorHandle(2), job, &endpoint, 12, 11, 12, 13,
+                (2, 0, 41), 2,
+            ) }.1.is_none(), "a foreign worker cannot mint a checked terminal");
+            QUERY_ERROR.store(false, Ordering::Relaxed);
+            OFFERED.store(true, Ordering::Relaxed);
         }
         "#,
     );
@@ -88,7 +145,7 @@ fn reoffer_requires_exact_result_nonce_and_physical_reply() {
         "production reoffer fixture compile:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let result = Command::new(&binary).output().unwrap();
+    let result = Command::new(&binary).arg("--test-threads=1").output().unwrap();
     let _ = std::fs::remove_dir_all(&directory);
     assert!(
         result.status.success(),
