@@ -20555,6 +20555,49 @@ unsafe fn hosted_pci_device_function() -> (u32, u32, u32) {
 const HOSTED_PCI_CONFIG_OP_READ: u64 = 0;
 const HOSTED_PCI_CONFIG_OP_WRITE: u64 = 1;
 static HOSTED_PCI_CONFIG_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOSTED_PCI_FAILED_READ_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOSTED_PCI_PROVIDER_READ_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOSTED_PCI_ROOT_REFUSAL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+// Keep failure receipts and provider-worker reads separate from the successful bus enumeration
+// census. The late read cannot consume a budget spent by PCI discovery on a primary lane.
+fn trace_hosted_pci_hal_read(
+    stage: u64, bus_data_type: u32, bus: u32, slot: u32, buffer: u64,
+    offset: u32, length: u32, status: i32, transferred: u64, irq_lane: bool,
+    reply_label: u64, first_dword: u32,
+) {
+    if offset != 0 || length != 0x100 { return; }
+    let completed_read = stage == 3 && status == STATUS_SUCCESS && transferred != 0;
+    let provider_worker = completed_read
+        && hosted_provider_export_lane::current_component_bank().is_some();
+    if completed_read && !provider_worker { return; }
+    let counter = if provider_worker { &HOSTED_PCI_PROVIDER_READ_TRACE_COUNT }
+        else { &HOSTED_PCI_FAILED_READ_TRACE_COUNT };
+    if counter.fetch_add(1, Ordering::Relaxed) >= 256 { return; }
+    print_str(b"[pci-hal-call] stage/type/bus/slot/buffer-present/offset/length/status/transferred/irq-lane/reply-label/provider-worker/first-dword=");
+    for value in [stage, bus_data_type as u64, bus as u64, slot as u64,
+        u64::from(buffer != 0), offset as u64, length as u64, status as u32 as u64,
+        transferred, u64::from(irq_lane), reply_label, u64::from(provider_worker),
+        first_dword as u64] {
+        print_hex_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
+fn trace_hosted_pci_root_refusal(
+    stage: u64, instance: usize, bus_slot: u64, range: u64, op: u64, status: i32,
+) {
+    if op != HOSTED_PCI_CONFIG_OP_READ || range as u32 != 0 || (range >> 32) != 0x100
+        || HOSTED_PCI_ROOT_REFUSAL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 256 { return; }
+    print_str(b"[pci-root-refusal] stage/instance/bus/slot/offset/length/status=");
+    for value in [stage, instance as u64, bus_slot as u32 as u64,
+        bus_slot >> 32, range as u32 as u64, range >> 32, status as u32 as u64] {
+        print_hex_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
 
 fn trace_hosted_pci_config(
     stage: u64, instance: usize, bus: u32, slot: u32, offset: u32, length: u32,
@@ -20580,9 +20623,17 @@ fn hosted_pci_config_call(
     length: u32,
 ) -> u32 {
     if buffer == 0 || length == 0 {
+        if op == HOSTED_PCI_CONFIG_OP_READ {
+            trace_hosted_pci_hal_read(1, BUS_DATA_TYPE_PCI_CONFIGURATION, bus_number,
+                slot_number, buffer, offset, length, STATUS_INVALID_PARAMETER, 0, false, 0, 0);
+        }
         return 0;
     }
     if nt_pnp::validate_pci_config_access(bus_number, slot_number, offset, length).is_err() {
+        if op == HOSTED_PCI_CONFIG_OP_READ {
+            trace_hosted_pci_hal_read(2, BUS_DATA_TYPE_PCI_CONFIGURATION, bus_number,
+                slot_number, buffer, offset, length, STATUS_INVALID_PARAMETER, 0, false, 0, 0);
+        }
         return 0;
     }
     let bus_slot = bus_number as u64 | ((slot_number as u64) << 32);
@@ -20593,16 +20644,26 @@ fn hosted_pci_config_call(
         FSD_SERVICE_PCI_CONFIG_LABEL,
         &[bus_slot, buffer, range, op],
     ) };
-    let (status, transferred) = match lane {
-        Some(result) if result.value_count == 1 => (result.status as u32 as u64, result.values[0]),
+    let irq_lane = lane.is_some();
+    let (status, transferred, reply_label) = match lane {
+        Some(result) if result.value_count == 1 =>
+            (result.status as u32 as u64, result.values[0], 0),
         Some(_) => hosted_irq_lane_protocol_fault(buffer),
         None => {
-            let (_label, status, transferred, _, _) = unsafe {
+            let (label, status, transferred, _, _) = unsafe {
                 call_on4((FSD_SERVICE_PCI_CONFIG_LABEL << 12) | 4, bus_slot, buffer, range, op)
             };
-            (status, transferred)
+            (status, transferred, label)
         }
     };
+    if op == HOSTED_PCI_CONFIG_OP_READ {
+        let first_dword = if status as u32 as i32 == STATUS_SUCCESS && transferred >= 4 {
+            unsafe { core::ptr::read_unaligned(buffer as *const u32) }
+        } else { 0 };
+        trace_hosted_pci_hal_read(3, BUS_DATA_TYPE_PCI_CONFIGURATION, bus_number,
+            slot_number, buffer, offset, length, status as u32 as i32, transferred,
+            irq_lane, reply_label, first_dword);
+    }
     if status as u32 as i32 == STATUS_SUCCESS {
         transferred.min(length as u64) as u32
     } else {
@@ -20619,6 +20680,8 @@ extern "win64" fn s_hal_get_bus_data_by_offset(
     length: u32,
 ) -> u32 {
     if bus_data_type != BUS_DATA_TYPE_PCI_CONFIGURATION {
+        trace_hosted_pci_hal_read(0, bus_data_type, bus_number, slot_number, buffer,
+            offset, length, STATUS_INVALID_PARAMETER, 0, false, 0, 0);
         return 0;
     }
     hosted_pci_config_call(
@@ -69517,9 +69580,11 @@ pub(crate) fn service_hosted_driver_pci_config(
     active_reply_cap: u64,
 ) -> (i32, u64) {
     let Some((instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
+        trace_hosted_pci_root_refusal(0, usize::MAX, bus_slot, range, op, STATUS_ACCESS_DENIED);
         return (STATUS_ACCESS_DENIED, 0);
     };
     let Some(caller) = hosted_driver_caller(instance, inst, caller_badge) else {
+        trace_hosted_pci_root_refusal(1, instance, bus_slot, range, op, STATUS_ACCESS_DENIED);
         return (STATUS_ACCESS_DENIED, 0);
     };
     pci_config_for(instance, inst, caller.runtime, bus_slot, component_buffer, range, op)
@@ -69547,6 +69612,8 @@ pub(crate) fn pci_config_for(
         Ok(access) if access.length != 0 => access,
         _ => {
             if op == HOSTED_PCI_CONFIG_OP_READ {
+                trace_hosted_pci_root_refusal(2, instance, bus_slot, range, op,
+                    STATUS_INVALID_PARAMETER);
                 trace_hosted_pci_config(1, instance, bus_number, slot_number, offset, length,
                     STATUS_INVALID_PARAMETER, 0, 0);
             }
@@ -69566,6 +69633,8 @@ pub(crate) fn pci_config_for(
             })
     else {
         if op == HOSTED_PCI_CONFIG_OP_READ {
+            trace_hosted_pci_root_refusal(3, instance, bus_slot, range, op,
+                STATUS_INVALID_PARAMETER);
             trace_hosted_pci_config(2, instance, bus_number, slot_number, offset, length,
                 STATUS_INVALID_PARAMETER, 0, 0);
         }
@@ -69595,6 +69664,7 @@ pub(crate) fn pci_config_for(
         }
         Err(status) => {
             if op == HOSTED_PCI_CONFIG_OP_READ {
+                trace_hosted_pci_root_refusal(4, instance, bus_slot, range, op, status.raw());
                 trace_hosted_pci_config(4, instance, bus_number, slot_number, offset, length,
                     status.raw(), 0, 0);
             }
