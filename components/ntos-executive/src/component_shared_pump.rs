@@ -1455,10 +1455,13 @@ pub(super) unsafe fn receive(
             let _stage = StageScope::enter(ch, Stage::RouteResume);
             runtime::resume_service(route)
         };
-        if resumed.is_err() {
-            crate::print_str(b"[pump-ingress] route resume failed\n");
-            return PumpMessage::transport_wall();
-        }
+        let resumed = match resumed {
+            Ok(resumed) => resumed,
+            Err(_) => {
+                crate::print_str(b"[pump-ingress] route resume failed\n");
+                return PumpMessage::transport_wall();
+            }
+        };
         trace_ps_create_receive(ch, b"route-next", Some(route));
         if observed_nested_file {
             trace_hook_nested_receive(50, ch, 1);
@@ -1482,6 +1485,26 @@ pub(super) unsafe fn receive(
             }
             trace_ps_create_event(b"parent-message", route, reply, message.info());
             let completion = message.info() >> 12 == ch.dispatch_label;
+            if !completion && !resumed
+                && matches!(runtime::select_interim_call(route, reply),
+                    Ok(nt_component_suspension::InterimCallSelection::Defer))
+            {
+                // The old service Call is ACKed, but an enclosing lane still owns execution.
+                // Keep both Calls and transfer this exact receive half to the File owner.
+                let wait = runtime::dispatch(route).ok().and_then(|dispatch| {
+                    runtime::acknowledged_service_wait_identity(route, dispatch)
+                        .ok().flatten().map(|(old_reply, token)|
+                            crate::win32k_glue::ServiceWaitYield {
+                                route, dispatch, reply: old_reply, token,
+                            })
+                });
+                let Some(wait) = wait.filter(|_| ch.caps.nested_acknowledged_wait_yield)
+                else {
+                    crate::print_str(b"[pump-ingress] nested ACKed wait has no retained owner\n");
+                    return PumpMessage::transport_wall();
+                };
+                return PumpMessage::hosted_nested_acknowledged_wait_yield(wait);
+            }
             {
                 let _stage = StageScope::enter(ch, Stage::CallAdoption);
                 if !completion && runtime::adopt(route, reply).is_err() {

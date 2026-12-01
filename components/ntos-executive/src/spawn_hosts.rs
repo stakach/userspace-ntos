@@ -153,6 +153,9 @@ pub(crate) struct HostCaps {
     /// An ordinary IRP dispatch entered at root level whose File owner keeps its continuation:
     /// a service wait it parks on its own lane yields to the root loop (#420, #427 A).
     pub parked_dispatch_yield: bool,
+    /// A File owner retained this nested IRP invocation and its enclosing parent. An ACKed
+    /// service wait may hand its receive half to that owner until the outer lane parks.
+    pub nested_acknowledged_wait_yield: bool,
     /// win32k: carry wide (>4) stack args through caller RSP or explicit `SH_REQ_A4..` staging.
     // Capability-surface documentation (§2.3) — see `usermode_callback`; not read by the pump.
     #[allow(dead_code)]
@@ -1782,6 +1785,7 @@ struct PumpMessage {
     scheduler_yield: bool,
     ingress_yield: Option<PumpIngressYield>,
     service_wait_yield: Option<crate::win32k_glue::ServiceWaitYield>,
+    nested_acknowledged_wait_yield: bool,
     maintenance_yield: Option<crate::win32k_glue::RootMaintenanceYield>,
     nested_restore_yield: Option<shared_ingress::owner::runtime::nested::NestedRestoreTicket>,
     nested_child_work: Option<NestedChildWorkState>,
@@ -1816,7 +1820,7 @@ impl PumpMessage {
             received: Some(received),
             scheduler_yield: false,
             ingress_yield: None,
-            service_wait_yield: None,
+            service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -1851,7 +1855,7 @@ impl PumpMessage {
             m4: 0,
             scheduler_yield: false,
             ingress_yield: None,
-            service_wait_yield: None,
+            service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -1874,7 +1878,7 @@ impl PumpMessage {
             m4: 0,
             scheduler_yield: false,
             ingress_yield: None,
-            service_wait_yield: None,
+            service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -1897,7 +1901,7 @@ impl PumpMessage {
             m4: 0,
             scheduler_yield: true,
             ingress_yield: None,
-            service_wait_yield: None,
+            service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -1910,7 +1914,7 @@ impl PumpMessage {
             shared_reply: None, service_finished: false, received: None,
             badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0, m4: 0,
             scheduler_yield: false, ingress_yield: Some(PumpIngressYield::Receive(yielded)),
-            service_wait_yield: None,
+            service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -1931,6 +1935,7 @@ impl PumpMessage {
             badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0, m4: 0,
             scheduler_yield: false, ingress_yield: None,
             service_wait_yield: Some(yielded),
+            nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -1938,12 +1943,23 @@ impl PumpMessage {
         }
     }
 
+    fn hosted_nested_acknowledged_wait_yield(
+        yielded: crate::win32k_glue::ServiceWaitYield,
+    ) -> Self {
+        let mut message = Self::hosted_service_wait_yield(yielded);
+        message.nested_acknowledged_wait_yield = true;
+        // The ingress ledger authenticated this as the canonical Reply. Refresh the pump's
+        // result snapshot even if its entry channel predates an intervening shared Call.
+        message.shared_reply = Some(yielded.reply);
+        message
+    }
+
     fn hosted_root_maintenance_yield(yielded: crate::win32k_glue::RootMaintenanceYield) -> Self {
         Self {
             shared_reply: None, service_finished: false, received: None,
             badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0, m4: 0,
             scheduler_yield: false, ingress_yield: None,
-            service_wait_yield: None, maintenance_yield: Some(yielded),
+            service_wait_yield: None, nested_acknowledged_wait_yield: false, maintenance_yield: Some(yielded),
             nested_restore_yield: None,
             nested_child_work: None,
             nested_restore_quarantined: None,
@@ -2060,6 +2076,7 @@ struct PumpLoopOutcome {
     scheduler_yielded: bool,
     ingress_yield: Option<PumpIngressYield>,
     service_wait_yield: Option<crate::win32k_glue::ServiceWaitYield>,
+    nested_acknowledged_wait_yield: bool,
     maintenance_yield: Option<crate::win32k_glue::RootMaintenanceYield>,
     nested_restore_yield: Option<shared_ingress::owner::runtime::nested::NestedRestoreTicket>,
     nested_child_work: Option<NestedChildWorkState>,
@@ -2099,7 +2116,7 @@ impl PumpLoopOutcome {
             lpc_wait_suspended: false,
             scheduler_yielded: false,
             ingress_yield: None,
-            service_wait_yield: None,
+            service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -2602,6 +2619,7 @@ pub(crate) struct PumpResult {
     pub scheduler_yielded: bool,
     ingress_yield: Option<PumpIngressYield>,
     pub service_wait_yield: Option<crate::win32k_glue::ServiceWaitYield>,
+    pub nested_acknowledged_wait_yield: bool,
     pub maintenance_yield: Option<crate::win32k_glue::RootMaintenanceYield>,
     /// Exact parked-parent selector; the physical owner retains the Reply and restoration state.
     pub nested_restore_yield: Option<shared_ingress::owner::runtime::nested::NestedRestoreTicket>,
@@ -2702,7 +2720,7 @@ impl PumpResult {
             lpc_wait_suspended: false,
             scheduler_yielded: false,
             ingress_yield: None,
-            service_wait_yield: None,
+            service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
             nested_child_work: None,
@@ -2742,6 +2760,7 @@ impl PumpResult {
     pub(crate) fn is_service_wait_yield(&self) -> bool {
         self.reply_cap != 0
             && self.service_wait_yield.is_some()
+            && !self.nested_acknowledged_wait_yield
             && self.receive_yield().is_none()
             && self.root_ingress_yield().is_none()
             && self.maintenance_yield.is_none()
@@ -2753,6 +2772,12 @@ impl PumpResult {
             && !self.callback_suspended
             && !self.provider_wait_suspended()
             && !self.lpc_wait_suspended
+    }
+
+    pub(crate) fn is_nested_acknowledged_wait_yield(&self) -> bool {
+        let mut ordinary = *self;
+        ordinary.nested_acknowledged_wait_yield = false;
+        self.nested_acknowledged_wait_yield && ordinary.is_service_wait_yield()
     }
 }
 
@@ -3122,6 +3147,35 @@ pub(crate) unsafe fn component_pump_continue_dispatch_wait(
     });
     if !previous.is_service_wait_yield() || ch.kernel_caller.is_some()
         || ch.caps.kind != ReqKind::Irp || !ch.caps.parked_dispatch_yield || !current
+    {
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    }
+    component_pump_continue_receive_half(ch, previous, false, false, false)
+}
+
+/// Continue a nested File owner's ACKed service wait after its enclosing parent has parked.
+/// The saved Call was already replied; this entry performs only the receive half. This is a
+/// different authority from a root File's parked-dispatch yield.
+pub(crate) unsafe fn component_pump_continue_nested_acknowledged_wait(
+    ch: &PumpChannel,
+    previous: &PumpResult,
+) -> Result<PumpResult, u32> {
+    use shared_ingress::owner::runtime;
+    let current = previous.service_wait_yield.is_some_and(|wait| {
+        previous.reply_cap == wait.reply
+            && ch.reply_cap == wait.reply
+            && wait.route.identity().lane == wait.dispatch.lane()
+            && runtime::channel_route(ch).ok().flatten() == Some(wait.route)
+            && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
+            && runtime::current_reply(wait.route).ok() == Some(wait.reply)
+            && runtime::service_wait_resumed_for_receive_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token,
+            ).ok() == Some(true)
+    });
+    if !previous.is_nested_acknowledged_wait_yield()
+        || !ch.caps.nested_acknowledged_wait_yield
+        || ch.kernel_caller.is_some()
+        || ch.caps.kind != ReqKind::Irp || !current
     {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
@@ -3921,6 +3975,7 @@ unsafe fn component_pump_loop(
         if let Some(yielded) = msg.service_wait_yield {
             assert!(!seh.retained(), "retained exception cannot yield a service wait");
             outcome.service_wait_yield = Some(yielded);
+            outcome.nested_acknowledged_wait_yield = msg.nested_acknowledged_wait_yield;
             break;
         }
         if let Some(yielded) = msg.maintenance_yield {
@@ -7382,6 +7437,7 @@ unsafe fn pump_result_from_outcome(
         scheduler_yielded: outcome.scheduler_yielded,
         ingress_yield: outcome.ingress_yield,
         service_wait_yield: outcome.service_wait_yield,
+        nested_acknowledged_wait_yield: outcome.nested_acknowledged_wait_yield,
         maintenance_yield: outcome.maintenance_yield,
         nested_restore_yield: outcome.nested_restore_yield,
         nested_child_work: outcome.nested_child_work,

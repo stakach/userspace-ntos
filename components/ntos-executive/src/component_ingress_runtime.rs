@@ -5,7 +5,7 @@ use crate::print_str;
 use crate::service_sec_image::{ComponentLanes, COMPONENT_SUSPENSIONS};
 use nt_io_manager::HostedDomainIdentity;
 use nt_component_suspension::{
-    IngressReplyObservation, LaneDispatchIdentity, PeerAdmissionFence, PeerInstallationPhase,
+    IngressReplyObservation, InterimCallSelection, LaneDispatchIdentity, PeerAdmissionFence, PeerInstallationPhase,
     PeerRetirementEffect,
 };
 
@@ -27,10 +27,13 @@ pub(crate) use services::{
     acknowledge_hosted_forward_source_continuation, acknowledge_retained_service_cancellation,
     cancel_parked_service, finish_autonomous,
     next_service_wait_token, park_retained_service, park_service, reconcile_retained_service_reply,
-    resume_acknowledged_retained_services, resume_service, retained_service_resume_ready, retained_service_cancelled,
+    resume_acknowledged_retained_services, resume_service, resume_service_exact,
+    retained_service_resume_ready, retained_service_cancelled,
     parked_service_wait_identity, primary_dispatch_acknowledged_wait,
+    acknowledged_service_wait_identity,
     primary_dispatch_parked, service_wait_census,
     service_wait_resume_ready_exact,
+    service_wait_resumed_for_receive_exact,
     service_wait_resume_completed_exact,
     resume_service_component_wait,
     retained_service_owner_stopped, retained_service_owner_stopped_at_broker,
@@ -1325,6 +1328,21 @@ pub(crate) unsafe fn receive_owner(route: PeerRoute) -> Result<IngressExecutionO
     } else {
         Err(Error::Admission)
     }
+}
+
+/// Advisory, read-only classification. Final adoption repeats the full logical and physical
+/// preflight, so this decision cannot transfer either Call or Reply by itself.
+pub(crate) unsafe fn select_interim_call(
+    route: PeerRoute, incoming: u64,
+) -> Result<InterimCallSelection, Error> {
+    let dispatch = dispatch(route)?;
+    let owner = owner();
+    owner.receiver.as_ref().ok_or(Error::Initialization)?
+        .select_interim_call(
+            route, dispatch, incoming, lanes(),
+            owner.peers.as_ref().ok_or(Error::Initialization)?,
+        )
+        .map_err(|_| Error::Admission)
 }
 
 pub(crate) unsafe fn adopt(route: PeerRoute, incoming: u64) -> Result<(), Error> {

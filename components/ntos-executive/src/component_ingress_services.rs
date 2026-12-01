@@ -1016,6 +1016,32 @@ pub(crate) unsafe fn parked_service_wait_identity(
     Ok(Some((wait.reply, wait.token)))
 }
 
+/// The exact ACKed wait still owns the old Call while a later Call is held. This observation
+/// does not resume the lane: a nested outer dispatch may still hold the execution token.
+pub(crate) unsafe fn acknowledged_service_wait_identity(
+    route: PeerRoute,
+    expected_dispatch: LaneDispatchIdentity,
+) -> Result<Option<(u64, u64)>, Error> {
+    if dispatch(route)? != expected_dispatch
+        || lanes().phase(route.identity().lane) != Ok(nt_component_suspension::LanePhase::Suspended)
+    {
+        return Ok(None);
+    }
+    let mut waits = (&*core::ptr::addr_of!(WAITS)).iter().filter(|wait| {
+        wait.route == route && wait.dispatch == expected_dispatch
+            && wait.phase == WaitPhase::Acknowledged
+    });
+    let Some(wait) = waits.next() else { return Ok(None) };
+    if waits.next().is_some()
+        || current_reply(route)? != wait.reply
+        || lanes().external_top(route.identity().lane).map_err(|_| Error::Admission)?
+            != Some(wait.token)
+    {
+        return Err(Error::Admission);
+    }
+    Ok(Some((wait.reply, wait.token)))
+}
+
 /// The route's lane is parked in its own current dispatch's service wait (#427). A waiter of a
 /// system thread or DPC on the same route is not.
 pub(crate) unsafe fn primary_dispatch_parked(route: PeerRoute) -> bool {
@@ -1088,6 +1114,25 @@ pub(crate) unsafe fn service_wait_resume_ready_exact(
     Ok(next_message(route)?.is_some())
 }
 
+/// Post-resume proof for a receive-only nested File continuation. `resume_service` has retired
+/// this token, but the same dispatch and canonical Reply must still own the next held Call.
+pub(crate) unsafe fn service_wait_resumed_for_receive_exact(
+    route: PeerRoute,
+    expected_dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> Result<bool, Error> {
+    if dispatch(route)? != expected_dispatch || current_reply(route)? != reply {
+        return Err(Error::Admission);
+    }
+    Ok(lanes().running() == Some(route.identity().lane)
+        && lanes().external_top(route.identity().lane).map_err(|_| Error::Admission)? != Some(token)
+        && wait_exact(route, expected_dispatch, reply, token).is_some_and(|wait| {
+            matches!(wait.phase, WaitPhase::Finished | WaitPhase::CompletedAcknowledged)
+        })
+        && next_message(route)?.is_some())
+}
+
 /// The acknowledged external token was transferred to the typed continuation. The wait row may
 /// already be reused, so the exact resuming frame is the durable authority for the receive half.
 pub(crate) unsafe fn service_wait_resume_completed_exact(
@@ -1144,7 +1189,6 @@ pub(crate) unsafe fn resume_service_component_wait(
 }
 
 pub(crate) unsafe fn resume_service(route: PeerRoute) -> Result<bool, Error> {
-    let source = physical_source(route)?;
     let Some((dispatch, reply, token, phase)) = (&*core::ptr::addr_of!(WAITS))
         .iter()
         .find(|row| {
@@ -1154,6 +1198,37 @@ pub(crate) unsafe fn resume_service(route: PeerRoute) -> Result<bool, Error> {
     else {
         return Ok(false);
     };
+    resume_service_identified(route, dispatch, reply, token, phase)
+}
+
+/// Resume only the wait owned by an exact retained receive continuation. Route-only lookup
+/// may find an older Resumed row first; that row cannot authorize this receive.
+pub(crate) unsafe fn resume_service_exact(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> Result<bool, Error> {
+    if current_reply(route)? != reply || self::dispatch(route)? != dispatch {
+        return Err(Error::Admission);
+    }
+    let Some(phase) = wait_exact(route, dispatch, reply, token).map(|wait| wait.phase) else {
+        return Ok(false);
+    };
+    if phase != WaitPhase::Acknowledged {
+        return Ok(false);
+    }
+    resume_service_identified(route, dispatch, reply, token, phase)
+}
+
+unsafe fn resume_service_identified(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    phase: WaitPhase,
+) -> Result<bool, Error> {
+    let source = physical_source(route)?;
     if phase == WaitPhase::Acknowledged {
         if !lanes()
             .can_resume_external(route.identity().lane, reply, token)

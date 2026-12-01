@@ -463,7 +463,9 @@ pub(in crate::driver_launch) unsafe fn settle_for_file_owner(
     // A pump parked in its own wait is kept even where root could block: the root progress
     // loop delivers no hosted syscall, and its wake may need one (#420, #427 A).
     if unfinished && nt_component_suspension::settle_unfinished(
-        matches!(pump, HostedPumpRestore::ParkedDispatchWait(_)),
+        matches!(pump, HostedPumpRestore::ParkedDispatchWait(_))
+            || matches!(pump, HostedPumpRestore::NestedAcknowledgedWait(ref pending)
+                if pending.retryable),
         pump.has_outer_parent(),
         continuing().is_some(),
         component_scheduler::is_active(),

@@ -79128,6 +79128,7 @@ impl FileIrpPumpContinuation {
     pub(super) fn pump_kind_for_census(&self) -> u64 {
         match self.pump.as_ref() {
             Some(component_scheduler::HostedPumpRestore::ParkedDispatchWait(_)) => 1,
+            Some(component_scheduler::HostedPumpRestore::NestedAcknowledgedWait(_)) => 7,
             Some(component_scheduler::HostedPumpRestore::SchedulerYieldRetained(_)) => 2,
             Some(component_scheduler::HostedPumpRestore::ChildWorkPending(_)) => 3,
             Some(component_scheduler::HostedPumpRestore::ChildWorkReady { .. }) => 4,

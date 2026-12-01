@@ -406,6 +406,75 @@ fn acknowledged_parked_call_defers_held_next_call_until_exact_dispatch_resumes()
 }
 
 #[test]
+fn nested_acknowledged_wait_keeps_both_calls_while_outer_lane_runs() {
+    let (mut lanes, mut peers, route, dispatch, mut receiver) = setup(false);
+    let lane = route.identity().lane;
+    let mut pending = None;
+    lanes.suspend_running(lane, 40, 77).unwrap();
+    assert_eq!(
+        receiver.reply_parked_stored(route, dispatch, 77, &lanes, &peers, bound, |_| {
+            IngressReplyObservation::Acknowledged
+        }),
+        Ok(IngressReplyObservation::Acknowledged)
+    );
+
+    // A nested receive can run for another lane while the provider's next Call is held.
+    // Neither that execution token nor a Free old Reply belongs to the suspended dispatch.
+    let outer = lanes.allocate(LaneBinding {
+        executor_id: 11,
+        receive_endpoint: 60,
+        reply_object: 70,
+    }).unwrap();
+    lanes.begin_dispatch(outer, 70).unwrap();
+    assert_eq!(lanes.running(), Some(outer));
+    assert_eq!(
+        receiver.select_interim_call(route, dispatch, 41, &lanes, &peers),
+        Ok(InterimCallSelection::Defer)
+    );
+    assert_eq!(lanes.resume_external(lane, 40, 77), Err(LaneError::Busy));
+    assert_eq!(
+        receiver.adopt_interim_call(
+            route, dispatch, 41, &mut lanes, &mut peers, &mut pending, no_query
+        ),
+        Err(InterimAdoptionError::WrongOwner)
+    );
+    assert_eq!(lanes.running(), Some(outer));
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::Suspended));
+    assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
+    assert_eq!(lanes.binding(lane).unwrap().reply_object, 40);
+    assert_eq!(lanes.external_top(lane), Ok(Some(77)));
+    assert!(receiver.stored_reply_acknowledged(route, dispatch, 40).unwrap());
+    assert!(receiver.store.stored_reply(route, 41).unwrap().is_held());
+    assert_eq!(peers.state(route).unwrap().1, 2);
+    assert!(pending.is_none());
+
+    // Once the enclosing lane parks, only the exact saved token permits the receive half.
+    lanes.suspend_running(outer, 70, 99).unwrap();
+    assert_eq!(lanes.resume_external(lane, 40, 78), Err(LaneError::InvalidPhase));
+    assert_eq!(lanes.running(), None);
+    assert_eq!(
+        receiver.select_interim_call(route, dispatch, 41, &lanes, &peers),
+        Ok(InterimCallSelection::Defer)
+    );
+    lanes.resume_external(lane, 40, 77).unwrap();
+    lanes.retire_external_running(lane, 40, 77).unwrap();
+    assert_eq!(
+        receiver.select_interim_call(route, dispatch, 41, &lanes, &peers),
+        Ok(InterimCallSelection::Adopt)
+    );
+    assert_eq!(
+        receiver.adopt_interim_call(
+            route, dispatch, 41, &mut lanes, &mut peers, &mut pending, proof
+        ),
+        Ok(100)
+    );
+    assert_eq!(lanes.binding(lane).unwrap().reply_object, 41);
+    assert_eq!(pending.as_ref().unwrap().reply(), 40);
+    assert_eq!(lanes.phase(outer), Ok(LanePhase::Suspended));
+    assert_eq!(lanes.external_top(outer), Ok(Some(99)));
+}
+
+#[test]
 fn resumed_external_callback_keeps_exact_token_through_handoff() {
     let (mut lanes, mut peers, route, dispatch, mut receiver) = setup(true);
     let lane = route.identity().lane;

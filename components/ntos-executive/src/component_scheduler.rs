@@ -278,6 +278,10 @@ pub(super) enum HostedPumpRestore {
     /// An ordinary File dispatch whose provider parked a service wait inside it (#420, #427 A).
     /// Its owner resumes it with [`resume_dispatch_wait`] once that wait's wake is acknowledged.
     ParkedDispatchWait(PendingDispatchWait),
+    /// A File owner keeps the ACKed wait and any parked entry parent until the other running
+    /// lane parks; only the exact wait may then resume before the held next Call is adopted.
+    /// An invalid identity is retained with `retryable = false` for File-row quarantine.
+    NestedAcknowledgedWait(PendingNestedAcknowledgedWait),
 }
 
 /// Read-only witness of the physical source held by a typed child-work continuation.
@@ -317,6 +321,7 @@ impl HostedPumpRestore {
             Self::ChildWorkPending(pending) => pending.retryable(),
             Self::SchedulerYieldRetained(pending) => pending.retryable(),
             Self::ParkedDispatchWait(pending) => pending.ready(),
+            Self::NestedAcknowledgedWait(pending) => pending.ready(),
             _ => false,
         }
     }
@@ -324,6 +329,7 @@ impl HostedPumpRestore {
     /// The pump stopped in its own parked service wait: live, not uncertain, until its wake.
     pub(super) fn awaiting_own_wake(&self) -> bool {
         matches!(self, Self::ParkedDispatchWait(pending) if !pending.ready())
+            || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable && !pending.ready())
     }
 
     /// The retained pump stopped at a scheduler yield while its lane still runs: only its own
@@ -352,6 +358,7 @@ impl HostedPumpRestore {
             Self::ChildWorkPending(pending) => pending.parent.is_some(),
             Self::SchedulerYieldRetained(pending) => pending.entered.parent.is_some(),
             Self::ParkedDispatchWait(pending) => pending.entered.parent.is_some(),
+            Self::NestedAcknowledgedWait(pending) => pending.entered.parent.is_some(),
             Self::Restored(_) | Self::Unattributed(_) | Self::Retained { .. } => false,
         }
     }
@@ -369,6 +376,7 @@ impl HostedPumpRestore {
             }
             Self::SchedulerYieldRetained(pending) => pending.entered.parent.take(),
             Self::ParkedDispatchWait(pending) => pending.entered.parent.take(),
+            Self::NestedAcknowledgedWait(pending) => pending.entered.parent.take(),
             Self::Restored(_) | Self::Unattributed(_) | Self::Retained { .. } => None,
         }
     }
@@ -381,6 +389,7 @@ impl HostedPumpRestore {
             Self::ChildWorkPending(pending) => pending.result,
             Self::SchedulerYieldRetained(pending) => pending.entered.result,
             Self::ParkedDispatchWait(pending) => pending.entered.result,
+            Self::NestedAcknowledgedWait(pending) => pending.entered.result,
         }
     }
 }
@@ -539,8 +548,12 @@ unsafe fn hosted_component_pump_inner(
     }
     // Only a File dispatch entered at root level may leave a parked wait at the root: a
     // parked outer parent or a continuing service step is held by this very pump (#420).
-    channel.caps.parked_dispatch_yield &= parent.is_none()
-        && !service_continuation::continuing_service();
+    // The File row owns this invocation even when it entered at root: later inline work may
+    // enclose its receive under another running lane. Keep that proof before narrowing the
+    // root-only parked-wait capability.
+    channel.caps.nested_acknowledged_wait_yield = channel.caps.parked_dispatch_yield;
+    let nested_owner = parent.is_some() || service_continuation::continuing_service();
+    channel.caps.parked_dispatch_yield &= !nested_owner;
     let channel = &mut channel;
     // From here the dispatch is admitted but the component has not been entered. A refusal
     // leaves that dispatch fenced on its lane; its request is never published or replayed.
@@ -784,6 +797,37 @@ unsafe fn drive_entered_pump(
         entered;
     let (startup_ordinal, class_startup_ordinal) = ordinals;
     let channel = &mut channel;
+    if result.nested_acknowledged_wait_yield {
+        let Some(wait) = result.service_wait_yield else {
+            refusal::retain_uncertain(refusal::Invariant::YieldedReceiveContinuation,
+                channel, &mut result, parent.is_some());
+            return HostedPumpRestore::ChildWorkQuarantined {
+                result, parent, channel: *channel, caller,
+            };
+        };
+        let exact = result.is_nested_acknowledged_wait_yield()
+            && channel.caps.nested_acknowledged_wait_yield
+            && route == Some(wait.route)
+            && wait.reply == result.reply_cap
+            && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
+            && runtime::current_reply(wait.route).ok() == Some(wait.reply)
+            && runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
+                .ok().flatten() == Some((wait.reply, wait.token));
+        if exact { channel.reply_cap = wait.reply; }
+        let pending = PendingNestedAcknowledgedWait {
+            entered: EnteredPump {
+                channel: *channel, route, caller, parent, result, step,
+                resume: ReceiveResume::SchedulerService, ordinals,
+            },
+            wait,
+            retryable: exact,
+        };
+        return if exact {
+            HostedPumpRestore::NestedAcknowledgedWait(pending)
+        } else {
+            fence_nested_acknowledged_wait(pending)
+        };
+    }
     // A semantic service can park the worker's exact Call before shared receive sees the wait.
     // The File owner already retains this invocation; attach the authenticated wait to its
     // receive-only continuation instead of treating the unfinished result as a fault wall.
@@ -1036,6 +1080,42 @@ pub(super) struct PendingDispatchWait {
     wait: crate::win32k_glue::ServiceWaitYield,
 }
 
+/// An ACKed service wait reached within nested File receive work. Unlike a root parked
+/// dispatch, this keeps the File owner's exact receive half and any parked entry parent.
+#[must_use = "keep the exact wait and enclosing parent until the receive can resume"]
+pub(super) struct PendingNestedAcknowledgedWait {
+    entered: EnteredPump,
+    wait: crate::win32k_glue::ServiceWaitYield,
+    retryable: bool,
+}
+
+impl PendingNestedAcknowledgedWait {
+    fn ready(&self) -> bool {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let wait = self.wait;
+        self.retryable && unsafe {
+            runtime::running_lane().is_none()
+                && matches!(runtime::service_wait_resume_ready_exact(
+                    wait.route, wait.dispatch, wait.reply, wait.token), Ok(true))
+        }
+    }
+}
+
+/// An identity refusal cannot become ready on a later wake. Keep the entered pump and its
+/// physical parent in the retained owner; its File row fences on redrive, while a backend
+/// ticket remains parked and is never selected for another effect.
+unsafe fn fence_nested_acknowledged_wait(
+    mut pending: PendingNestedAcknowledgedWait,
+) -> HostedPumpRestore {
+    pending.retryable = false;
+    pending.entered.result.service_wait_yield = None;
+    pending.entered.result.nested_acknowledged_wait_yield = false;
+    refusal::retain_uncertain(refusal::Invariant::YieldedReceiveContinuation,
+        &pending.entered.channel, &mut pending.entered.result,
+        pending.entered.parent.is_some());
+    HostedPumpRestore::NestedAcknowledgedWait(pending)
+}
+
 impl PendingDispatchWait {
     /// Read-only: the wake acknowledged the exact parked Call and the provider's next Call is
     /// retained, at a boundary where no lane runs.
@@ -1084,6 +1164,50 @@ pub(super) unsafe fn resume_dispatch_wait(pending: PendingDispatchWait) -> Hoste
         result
     };
     trace_dispatch_wait_resume(wait, authentic);
+    entered.step = SchedulerYieldStep::Service;
+    drive_entered_pump(&scope, entered, None, None)
+}
+
+/// Any entry parent remains parked here. Resume the exact ACKed service token first; only then
+/// enter the saved receive half, which may adopt the already held next Call.
+pub(super) unsafe fn resume_nested_acknowledged_wait(
+    pending: PendingNestedAcknowledgedWait,
+) -> HostedPumpRestore {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if !pending.ready() {
+        return HostedPumpRestore::NestedAcknowledgedWait(pending);
+    }
+    let PendingNestedAcknowledgedWait { mut entered, wait, retryable: _ } = pending;
+    let authentic = runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
+        && entered.caller.is_none_or(|caller| crate::provider_registry_caller::resolve_retained(
+            wait.route, wait.dispatch, entered.channel.pml4).ok() == Some(caller))
+        && crate::driver_launch::driver_thread_projection::enter(
+            &entered.channel, entered.caller).is_ok();
+    if !authentic {
+        return fence_nested_acknowledged_wait(PendingNestedAcknowledgedWait {
+            entered, wait, retryable: false,
+        });
+    }
+    entered.channel.reply_cap = wait.reply;
+    if !matches!(runtime::resume_service_exact(
+        wait.route, wait.dispatch, wait.reply, wait.token), Ok(true))
+        || !matches!(runtime::service_wait_resumed_for_receive_exact(
+            wait.route, wait.dispatch, wait.reply, wait.token), Ok(true))
+    {
+        return fence_nested_acknowledged_wait(PendingNestedAcknowledgedWait {
+            entered, wait, retryable: false,
+        });
+    }
+    let previous = entered.result;
+    entered.result = match crate::spawn_hosts::component_pump_continue_nested_acknowledged_wait(
+        &entered.channel, &previous,
+    ) {
+        Ok(continued) => continued,
+        Err(_) => return fence_nested_acknowledged_wait(PendingNestedAcknowledgedWait {
+            entered, wait, retryable: false,
+        }),
+    };
+    let scope = ComponentSchedulerScope::enter();
     entered.step = SchedulerYieldStep::Service;
     drive_entered_pump(&scope, entered, None, None)
 }
@@ -1186,6 +1310,8 @@ pub(super) unsafe fn retry_child_work(pump: HostedPumpRestore) -> HostedPumpRest
             resume_scheduler_yield(pending),
         HostedPumpRestore::ParkedDispatchWait(pending) if pending.ready() =>
             resume_dispatch_wait(pending),
+        HostedPumpRestore::NestedAcknowledgedWait(pending) if pending.ready() =>
+            resume_nested_acknowledged_wait(pending),
         other => other,
     }
 }
