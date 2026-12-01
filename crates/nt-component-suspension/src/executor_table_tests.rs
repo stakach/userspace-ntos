@@ -115,7 +115,7 @@ impl Root {
     }
 }
 
-use ExecutorResume::{RouteRetired, Routed, Unrouted};
+use ExecutorResume::{RouteRetired, Routed, Unrouted, UnroutedTo};
 use ExecutorYield::{Done, Idle, Parked};
 
 #[test]
@@ -445,6 +445,42 @@ fn another_tables_token_is_refused_and_cannot_run_a_second_executor() {
     // The refused token is intact for its own table.
     let only = unsafe { other.register(&foreign) }.unwrap();
     assert_eq!(other.resume(foreign, Unrouted).unwrap().executor(), only);
+}
+
+#[test]
+fn exact_idle_selection_runs_the_timer_slot_while_processor_slot_is_idle() {
+    let mut root = Root::new(3, 3);
+    let processor = root.executors[1];
+    let timer = root.executors[2];
+
+    assert_eq!(root.state(processor), ExecutorState::Idle);
+    assert_eq!(root.turn(UnroutedTo(timer), Idle), timer);
+    assert_eq!(root.state(processor), ExecutorState::Idle);
+    assert_eq!(root.turn(UnroutedTo(processor), Idle), processor);
+}
+
+#[test]
+fn exact_idle_selection_refuses_foreign_stale_and_occupied_workers_without_losing_token() {
+    let mut routes = Routes::new();
+    let mut root = Root::new(3, 3);
+    let foreign = Root::new(1, 1).executors[0];
+    let processor = root.executors[1];
+    let timer = root.executors[2];
+
+    assert_eq!(root.refused(UnroutedTo(foreign)), ExecutorError::WrongTable);
+    assert_eq!(root.turn(UnroutedTo(timer), Parked(wait(routes.route(), 1))), timer);
+    assert_eq!(root.refused(UnroutedTo(timer)), ExecutorError::NoIdleExecutor);
+    assert_eq!(root.turn(UnroutedTo(processor), Idle), processor);
+
+    // Retire and reuse this exact slot, then prove its old generation cannot select the new one.
+    let parked = root.state(timer);
+    let ExecutorState::Parked(waiter) = parked else { panic!("timer must be parked") };
+    assert_eq!(root.turn(Routed(waiter), Done), timer);
+    let replacement = root.register().unwrap();
+    assert_eq!(replacement.index(), timer.index());
+    assert_ne!(replacement.generation(), timer.generation());
+    assert_eq!(root.refused(UnroutedTo(timer)), ExecutorError::StaleGeneration);
+    assert_eq!(root.turn(UnroutedTo(replacement), Idle), replacement);
 }
 
 #[test]

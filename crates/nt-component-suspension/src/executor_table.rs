@@ -144,6 +144,9 @@ pub enum ExecutorState {
 pub enum ExecutorResume {
     /// Work outside any job in progress (hosted syscall, IRQ, timer): an executor at loop-top.
     Unrouted,
+    /// Unrouted work assigned to this exact idle physical worker incarnation. An earlier idle
+    /// sibling must not intercept work whose native owner is bound to another endpoint.
+    UnroutedTo(ExecutorHandle),
     /// An arrival for the job in progress on this exact route: only its parked waiter.
     Routed(ExecutorWait),
     /// The delay queue has selected this exact entry and activation for a due wake.
@@ -950,6 +953,12 @@ impl ExecutorTable {
             ExecutorResume::Unrouted => self
                 .position(|state| state == ExecutorState::Idle)
                 .ok_or(ExecutorError::NoIdleExecutor),
+            ExecutorResume::UnroutedTo(executor) => {
+                if self.state(executor)? != ExecutorState::Idle {
+                    return Err(ExecutorError::NoIdleExecutor);
+                }
+                Ok(executor.index as usize)
+            }
             ExecutorResume::Routed(arrival) => match self.waiter(arrival.route) {
                 Some((index, wait)) if wait == arrival => Ok(index),
                 Some(_) => Err(ExecutorError::WrongDispatch),
