@@ -114,6 +114,35 @@ pub struct TimerDueJob<R> {
     job: LiveJobId,
 }
 
+/// A waiting timer row whose exact cancellation has entered. CALLS retains this owner while
+/// native Stop or Reply cancellation is refused or uncertain; it cannot be selected for a due
+/// worker. Teardown remains requested after a pre-effect refusal, so no reoffer to Waiting is
+/// valid. A later attempt may redo only proven pre-effect checks, never an uncertain Stop.
+#[must_use = "retain through positive Stop and cancelled Call acknowledgement"]
+pub struct TimerCancelJob<R> {
+    parked: ParkedTimerCall<R>,
+    claim: CancelClaim<TimerCallId<R>>,
+}
+
+/// Native has positively stopped and cancelled this exact CALLS admission. A copied timer ID
+/// cannot mint this receipt; the unsafe constructor is called only from the physical owner.
+#[must_use = "consume with the exact retained timer cancellation job"]
+pub struct TimerCancelReceipt<R> {
+    id: TimerCallId<R>,
+}
+
+impl<R: Copy> TimerCancelReceipt<R> {
+    /// # Safety
+    /// `stopped` and `cancelled` must be positive effects for this exact retained CALLS row,
+    /// its physical TCB, Reply generation, and admission sequence. Neither an uncertain Stop
+    /// nor a merely requested cancellation may issue this receipt.
+    pub unsafe fn after_checked_native_stop_and_cancel(
+        id: TimerCallId<R>, stopped: bool, cancelled: bool,
+    ) -> Option<Self> {
+        (stopped && cancelled).then_some(Self { id })
+    }
+}
+
 impl<R: Copy + Eq> PreparedTimerCall<R> {
     /// Prepare all fallible storage before the native root Reply park. This is only a memory
     /// reservation; the caller must publish this move-only value in CALLS before that effect.
@@ -285,6 +314,30 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
         .then_some(claim)
     }
 
+    /// Enter only this exact waiting executor row. The returned owner remains in CALLS until
+    /// a positive Stop and cancelled Call receipt settles it. A due-entered or foreign row is
+    /// left with its original owner; this path cannot invalidate an active due claim.
+    pub fn begin_cancel_waiting_exact(
+        self,
+        queue: &mut Queue<TimerCallId<R>>,
+        replies: &RootReplySlotTable,
+        observed: TimerCallObservation<R>,
+    ) -> Result<TimerCancelJob<R>, (TimerCallError, Self)> {
+        if !self.matches_retained_fields(replies, observed)
+            || observed.binding != ReplyBindingObservation::BoundToTarget
+            || queue.waiting_by_sequence(self.waiter.sequence) != Some(self.waiter)
+        {
+            return Err((TimerCallError::Queue, self));
+        }
+        let Some(identity) = queue.identity() else {
+            return Err((TimerCallError::Queue, self));
+        };
+        let Some(claim) = queue.begin_executor_cancel_waiting_exact(identity, self.waiter) else {
+            return Err((TimerCallError::Queue, self));
+        };
+        Ok(TimerCancelJob { parked: self, claim })
+    }
+
     /// Bind the exact entered queue claim to a live job already bound by the executor table
     /// to this CALLS row's hosted Reply and physical worker endpoint.
     ///
@@ -319,6 +372,34 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
             claim,
             job,
         })
+    }
+}
+
+impl<R: Copy + Eq> TimerCancelJob<R> {
+    pub const fn id(&self) -> TimerCallId<R> {
+        self.parked.id
+    }
+
+    /// Retire the queue row only after a positive native Stop and cancelled Call for the exact
+    /// admission. A foreign receipt or stale queue claim returns both owners to CALLS.
+    pub fn finish_after_cancel_ack(
+        self,
+        queue: &mut Queue<TimerCallId<R>>,
+        receipt: TimerCancelReceipt<R>,
+    ) -> Result<(TimerCallId<R>, Waiter<TimerCallId<R>>),
+        (TimerCallError, Self, TimerCancelReceipt<R>)> {
+        if receipt.id != self.parked.id {
+            return Err((TimerCallError::WrongSettlement, self, receipt));
+        }
+        if !queue.cancel_claim_is_current(self.claim)
+            || self.claim.waiter() != self.parked.waiter
+        {
+            return Err((TimerCallError::Queue, self, receipt));
+        }
+        let Some(waiter) = queue.finish_cancel_exact(self.claim, true) else {
+            return Err((TimerCallError::Queue, self, receipt));
+        };
+        Ok((self.parked.id, waiter))
     }
 }
 
@@ -982,5 +1063,70 @@ mod tests {
         assert_eq!(error, TimerCallError::Queue);
         assert!(queue.cancel_claim_is_current(cancel));
         assert!(!queue.due_claim_is_current(claim));
+    }
+
+    #[test]
+    fn timer_cancel_requires_waiting_row_and_exact_positive_native_ack() {
+        let mut replies = RootReplySlotTable::new(2).unwrap();
+        let first_reply = replies.insert_used(0x150).unwrap();
+        let second_reply = replies.insert_used(0x151).unwrap();
+        let mut queue = Queue::new();
+        let first = park(
+            prepare(&mut queue, &replies, first_reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let second = park(
+            prepare(&mut queue, &replies, second_reply, caller(20), 2, 21),
+            &mut queue, &replies,
+        );
+        let first_waiter = first.waiter();
+        let second_waiter = second.waiter();
+        let first_observed = observed(first.id());
+        let first = first.begin_cancel_waiting_exact(
+            &mut queue, &replies, first_observed,
+        ).ok().unwrap();
+        let second_due = queue.begin_executor_due(now()).expect("unrelated row can become due");
+        assert_eq!(second_due.waiter(), second_waiter,
+            "entered cancellation stays unavailable even when native Stop has no effect");
+        assert!(unsafe { TimerCancelReceipt::after_checked_native_stop_and_cancel(
+            first.id(), false, true,
+        ) }.is_none(), "a refused Stop cannot settle the cancellation");
+        assert!(unsafe { TimerCancelReceipt::after_checked_native_stop_and_cancel(
+            first.id(), true, false,
+        ) }.is_none(), "an uncertain Reply cancellation cannot settle the row");
+        let foreign = unsafe { TimerCancelReceipt::after_checked_native_stop_and_cancel(
+            second.id(), true, true,
+        ) }.unwrap();
+        let (error, first, _foreign) = first.finish_after_cancel_ack(&mut queue, foreign)
+            .err().expect("foreign Stop/cancel must not retire this timer row");
+        assert_eq!(error, TimerCallError::WrongSettlement);
+        assert!(queue.waiting_by_sequence(first_waiter.sequence).is_none());
+        assert!(queue.due_claim_is_current(second_due));
+        let receipt = unsafe { TimerCancelReceipt::after_checked_native_stop_and_cancel(
+            first.id(), true, true,
+        ) }.unwrap();
+        let (id, retired) = first.finish_after_cancel_ack(&mut queue, receipt).ok().unwrap();
+        assert_eq!(id.reply(), first_reply);
+        assert_eq!(retired, first_waiter);
+        assert!(queue.due_claim_is_current(second_due));
+    }
+
+    #[test]
+    fn due_entered_timer_cannot_be_cancelled_as_a_waiting_row() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let due = queue.begin_executor_due(now()).unwrap();
+        let parked_observed = observed(parked.id());
+        let (error, parked) = parked.begin_cancel_waiting_exact(
+            &mut queue, &replies, parked_observed,
+        ).err().expect("entered due must retain its exact worker path");
+        assert_eq!(error, TimerCallError::Queue);
+        assert!(queue.due_claim_is_current(due));
+        assert_eq!(parked.waiter(), due.waiter());
     }
 }
