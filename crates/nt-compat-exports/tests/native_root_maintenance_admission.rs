@@ -175,8 +175,13 @@ fn entered_receive_keeps_its_owner_row_until_the_return_is_stored() {
     let store = OWNER.split("pub(crate) unsafe fn store_result(").nth(1)
         .expect("returned result is written into that owner")
         .split("fn result_kind(").next().unwrap();
-    assert!(store.contains("row.state != State::Resuming || row.post_pump.is_some()"));
-    assert!(store.contains("row.post_pump = Some(PostPump { result"));
+    let state_guard = store.find("if row.state != State::Resuming")
+        .expect("only a resuming owner accepts a returned receive");
+    let duplicate_guard = store.find("if row.post_pump.is_some()")
+        .expect("an already stored return cannot be replaced");
+    let stored = store.find("row.post_pump = Some(PostPump { result")
+        .expect("the first authenticated return is retained");
+    assert!(state_guard < stored && duplicate_guard < stored);
     let retire = OWNER.split("pub(crate) unsafe fn can_retire(").nth(1)
         .expect("retirement gate after native return")
         .split("pub(crate) unsafe fn ").next().unwrap();
