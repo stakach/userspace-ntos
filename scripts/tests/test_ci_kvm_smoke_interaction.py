@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from scripts.ci_kvm_interaction import (
-    DEFAULT_SCRIPT, InteractionRunner, action_batches, chord_batches,
+    DEFAULT_SCRIPT, InteractionRunner, Script, action_batches, chord_batches,
     held_click_batches, load_script,
     measured_low_gain, parse_script, pointer_batches, relative_deltas,
     screenshot_name, text_chords,
@@ -21,7 +21,9 @@ from scripts.ci_kvm_cursor import (CursorProof, cursor_is_at_target,
                                    measure_cursor_hotspot, prove_cursor_position,
                                    prove_text_cursor_position)
 from scripts.ci_kvm_visual_proof import (VisualProof, contains_search_focus_caret,
-                                         prove_search_focus)
+                                         prove_search_focus,
+                                         prove_same_start_search_surface,
+                                         prove_start_menu_search_box)
 
 
 OCCLUSION_CROP_SHA256 = {
@@ -44,6 +46,44 @@ def recorded_occlusion_frames(root):
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
+    def test_query_delivery_after_recorded_first_char_latency_still_gets_visual_gate(self):
+        # In KVM 46919891478 only the first Explorer WM_CHAR appeared near
+        # the old ten-second deadline. A later exact visual query must still
+        # pass promptly, while the timeout remains bounded.
+        fixture = (Path(__file__).parent / "fixtures" / "search_focus_loss_46911454368"
+                   / "focused.ppm.gz")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frame = gzip.decompress(fixture.read_bytes())
+            clock = [0.0]
+            def capture(name):
+                (root / name).write_bytes(frame)
+            def proof(name, passed):
+                return VisualProof(passed, image_name=name,
+                                   image_sha256=hashlib.sha256((root / name).read_bytes()).hexdigest())
+            loaded = load_script(DEFAULT_SCRIPT)
+            script = Script(loaded.screen, loaded.settle_seconds, loaded.steps[:5], loaded.arm)
+            runner = InteractionRunner(script, lambda _batches: None, capture,
+                                       root / "interaction.jsonl", clock=lambda: clock[0],
+                                       checks={"command-prompt-search":
+                                               lambda name: proof(name, clock[0] >= 20.0),
+                                               "search-focus": lambda name: prove_search_focus(root / name)})
+            runner.arm(0.0)
+            runner.index = next(i for i, step in enumerate(script.steps)
+                                if step.name == "command-prompt-search")
+            runner.next_at = 0.0
+            for _ in range(8):
+                if runner.finished:
+                    break
+                clock[0] = runner.next_at
+                runner.advance(clock[0])
+            self.assertFalse(runner.halted, (root / "interaction.jsonl").read_text())
+            self.assertTrue(runner.finished)
+            self.assertEqual(runner.index, len(script.steps))
+            self.assertTrue(runner.checkpoints["command-prompt-search"].passed)
+            receipts = [json.loads(line) for line in (root / "interaction.jsonl").read_text().splitlines()]
+            self.assertGreater(sum(r["event"] == "checkpoint" for r in receipts), 3)
+
     def test_late_foreground_window_rearms_only_after_repeated_focus_loss(self):
         # KVM 46911454368: the exact search caret was present before typing,
         # then absent in all query probes while a delayed cmd window appeared.
@@ -64,6 +104,9 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             self.assertTrue(prove_search_focus(frames["focused"]).passed)
             self.assertFalse(prove_search_focus(frames["query_early"]).passed)
             self.assertFalse(prove_search_focus(frames["query_late"]).passed)
+            self.assertFalse(prove_start_menu_search_box(frames["query_late"]).passed)
+            self.assertTrue(prove_same_start_search_surface(
+                frames["focused"], digests["focused"], frames["query_late"]).passed)
 
             clock = [0.0]
             actions = []
@@ -79,34 +122,39 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             def focus_proof(name):
                 return prove_search_focus(root / name)
             def menu_proof(name):
-                data = (root / name).read_bytes()
-                return VisualProof(True, image_name=name,
-                                   image_sha256=hashlib.sha256(data).hexdigest())
+                return prove_start_menu_search_box(root / name)
 
             script = load_script(DEFAULT_SCRIPT)
             runner = InteractionRunner(script, perform, capture, root / "interaction.jsonl",
                                        clock=lambda: clock[0],
                                        checks={"command-prompt-search": query_proof,
                                                "search-focus": focus_proof,
-                                               "start-menu": menu_proof})
+                                               "start-menu": menu_proof},
+                                       search_surface=lambda before, digest, after:
+                                           prove_same_start_search_surface(
+                                               root / before, digest, root / after))
             runner.arm(0.0)
+            runner.checkpoints["search-focus"] = prove_search_focus(frames["focused"])
             runner.index = next(i for i, step in enumerate(script.steps)
                                 if step.name == "command-prompt-search")
             runner.next_at = 0.0
             runner.last_capture = frames["focused"].name
-            for when in (0.0, 2.0, 4.0, 8.0, 10.0):
-                clock[0] = when
-                runner.advance(when)
+            for _ in range(12):
+                if runner.halted or runner.index != 4:
+                    break
+                clock[0] = runner.next_at
+                runner.advance(clock[0])
 
             self.assertFalse(runner.halted)
             self.assertEqual(script.steps[runner.index].name, "search-focus")
             receipts = [json.loads(line) for line in (root / "interaction.jsonl").read_text().splitlines()]
-            self.assertEqual([r["passed"] for r in receipts if r["event"] == "query-focus"],
-                             [False, False, False, False])
+            focus_receipts = [r["passed"] for r in receipts if r["event"] == "query-focus"]
+            self.assertGreaterEqual(len(focus_receipts), 2)
+            self.assertFalse(any(focus_receipts))
             self.assertEqual([r["reason"] for r in receipts if r["event"] == "rearm"],
                              ["search focus lost after query input"])
-            self.assertEqual(runner.checkpoints["start-menu"].image_sha256,
-                             digests["query_late"])
+            self.assertEqual([r["image_sha256"] for r in receipts
+                              if r["event"] == "query-menu"], [digests["query_late"]])
             self.assertTrue(any(event.get("type") == "key" for event in actions))
 
     def test_missing_query_with_preserved_caret_fails_without_rearm(self):
@@ -131,9 +179,11 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             runner.index = next(i for i, step in enumerate(script.steps)
                                 if step.name == "command-prompt-search")
             runner.next_at = 0.0
-            for when in (0.0, 2.0, 4.0, 8.0, 10.0):
-                clock[0] = when
-                runner.advance(when)
+            for _ in range(12):
+                if runner.halted:
+                    break
+                clock[0] = runner.next_at
+                runner.advance(clock[0])
             self.assertTrue(runner.halted)
             self.assertEqual(runner.failures, 1)
             self.assertEqual(runner.search_result_rearms, 0)

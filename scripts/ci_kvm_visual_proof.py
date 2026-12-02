@@ -506,6 +506,39 @@ def prove_search_focus(image):
                        image_name=image.name, image_sha256=digest)
 
 
+# Static Start panel and search-box border pixels. They are outside the text,
+# insertion caret and cursor, so a late foreground window can cover the shell
+# without making OCR of the whole menu a prerequisite for a safe focus retry.
+SEARCH_SURFACE_ANCHORS = ((2, 650), (12, 690), (240, 690), (263, 690),
+                          (410, 690), (20, 710), (200, 710), (420, 710))
+
+
+def prove_same_start_search_surface(before, expected_before_sha256, image):
+    """Require the same visible Start search panel as a proven focused frame."""
+    before, image = Path(before), Path(image)
+    try:
+        before_bytes, after_bytes = before.read_bytes(), image.read_bytes()
+        before_digest = hashlib.sha256(before_bytes).hexdigest()
+        digest = hashlib.sha256(after_bytes).hexdigest()
+        before_width, before_height, before_pixels = read_ppm(before)
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"search surface unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    if (before_digest != expected_before_sha256 or
+            (before_width, before_height) != (1024, 768) or
+            (width, height) != (1024, 768)):
+        return VisualProof(False, error="search surface frame identity or dimensions changed",
+                           image_name=image.name, image_sha256=digest, fatal=True)
+    same = all(
+        before_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+        == pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+        for x, y in SEARCH_SURFACE_ANCHORS
+    )
+    return VisualProof(same, error="" if same else "Start search panel changed or was covered",
+                       image_name=image.name, image_sha256=digest)
+
+
 def prove_command_prompt_search_result(image):
     """Require the visible result and exact typed query in the original frame."""
     result = _prove_image(image, contains_command_prompt_search_result,

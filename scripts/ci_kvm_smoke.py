@@ -29,7 +29,8 @@ if __package__:
                                       prove_basicproof_directory,
                                       prove_command_prompt_search_result,
                                       prove_readonly_attribute, prove_ready_prompt,
-                                      prove_search_focus, prove_start_menu_search_box,
+                                      prove_search_focus, prove_same_start_search_surface,
+                                      prove_start_menu_search_box,
                                       prove_ver_result)
 else:
     from ci_kvm_busy_pointer_probe import BusyPointerObservation
@@ -48,7 +49,8 @@ else:
                                     prove_basicproof_directory,
                                     prove_command_prompt_search_result,
                                     prove_readonly_attribute, prove_ready_prompt,
-                                    prove_search_focus, prove_start_menu_search_box,
+                                    prove_search_focus, prove_same_start_search_surface,
+                                    prove_start_menu_search_box,
                                     prove_ver_result)
 
 
@@ -1192,6 +1194,8 @@ def main():
                 interaction_script, send_input_batches,
                 lambda name: capture_framebuffer(ROOT / name), INTERACTION_LOG,
                 checks=checks,
+                search_surface=lambda before, digest, after:
+                    prove_same_start_search_surface(ROOT / before, digest, ROOT / after),
                 serial_offset=lambda: LOG.stat().st_size,
                 cursor_probe=lambda before, after, target: prove_cursor_position(
                     ROOT / before, ROOT / after, target,

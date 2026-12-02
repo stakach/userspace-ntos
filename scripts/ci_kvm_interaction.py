@@ -361,7 +361,8 @@ class InteractionRunner:
     """
 
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
-                 checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None):
+                 checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
+                 search_surface=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -379,6 +380,7 @@ class InteractionRunner:
         self.checkpoints = {}
         self.cursor_probe = cursor_probe
         self.text_cursor_probe = text_cursor_probe
+        self.search_surface = search_surface
         self.serial_offset = serial_offset
         self.cursor_receipts = []
         self.last_capture = None
@@ -607,10 +609,10 @@ class InteractionRunner:
         if (step.name != "command-prompt-search" or self.query_focus_absent < 2
                 or self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS):
             return False
-        check = self.checks.get("start-menu")
-        if check is None:
+        focused = self.checkpoints.get("search-focus")
+        if self.search_surface is None or focused is None or not focused.passed:
             return False
-        menu = check(frame)
+        menu = self.search_surface(focused.image_name, focused.image_sha256, frame)
         if (menu.fatal or menu.image_name != frame or not menu.image_sha256.strip()
                 or menu.image_sha256 != query_proof.image_sha256):
             raise RuntimeError("search menu proof does not identify the captured frame")
@@ -624,7 +626,6 @@ class InteractionRunner:
         # launcher click or acceptance result is inferred from the prior input.
         self._rearm_search_sequence(frame, "search-focus",
                                     "search focus lost after query input", close_menu=False)
-        self.checkpoints["start-menu"] = menu
         return True
 
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False):
