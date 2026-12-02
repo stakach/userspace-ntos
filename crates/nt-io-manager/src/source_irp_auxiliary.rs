@@ -310,7 +310,9 @@ impl SourceIrpAuxiliaryLedger {
             let system_buffer = row.auxiliary.system_buffer.is_some_and(|child| {
                 child.component_address == component_address
             });
-            if row.system_buffer_free == SystemBufferFreeState::Attempted && system_buffer {
+            // BeginCompletion precedes component copyback and the root-owned
+            // physical free. Keep op3 fenced throughout that interval.
+            if system_buffer && row.system_buffer_free != SystemBufferFreeState::Freed {
                 return true;
             }
             row.phase == SourceIrpAuxiliaryPhase::Protected
@@ -458,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn child_address_is_protected_until_provider_begins_terminal_completion() {
+    fn system_buffer_stays_protected_until_its_physical_free() {
         let mut ledger = SourceIrpAuxiliaryLedger::new();
         let auxiliary = auxiliary();
         ledger.register(auxiliary).unwrap();
@@ -470,6 +472,17 @@ mod tests {
         ledger
             .begin_completion(auxiliary.ticket, auxiliary.source)
             .unwrap();
+        assert!(ledger.protected_pool_child(
+            auxiliary.source.owner,
+            auxiliary.source.domain,
+            auxiliary.system_buffer.unwrap().component_address,
+        ));
+        ledger.free_system_buffer_once(
+            auxiliary.ticket,
+            auxiliary.source,
+            auxiliary.system_buffer.unwrap(),
+            |_| true,
+        ).unwrap();
         assert!(!ledger.protected_pool_child(
             auxiliary.source.owner,
             auxiliary.source.domain,
