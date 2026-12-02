@@ -5,12 +5,33 @@ use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_process::{native_handle::NativeHandleCaller, STATUS_INVALID_HANDLE};
 use nt_user_host::provider_thread_projection::{
-    ProjectionHoldReservation, ProjectionOwners, ThreadProjection,
+    ProjectionEntryDiagnostic, ProjectionHoldReservation, ProjectionOwners, ThreadProjection,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) type HoldReservation = ProjectionHoldReservation<PeerRoute, LaneDispatchIdentity>;
 
 static mut OWNERS: ProjectionOwners<PeerRoute, LaneDispatchIdentity> = ProjectionOwners::new();
+static ENTRY_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+fn trace_entry_refusal(stage: u64, status: u32, route: Option<PeerRoute>,
+    dispatch: Option<LaneDispatchIdentity>,
+    diagnostic: Option<ProjectionEntryDiagnostic<LaneDispatchIdentity>>) {
+    let count = ENTRY_REFUSALS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if count > 64 && !count.is_power_of_two() { return; }
+    print_str(b"[projection-entry-refusal] n/stage/status/route/epoch/owner-epoch/reason/phase/caller-equal/projection-equal/route-rows=");
+    print_u64(count); print_str(b"/"); print_u64(stage); print_str(b"/");
+    print_hex(status); print_str(b"/");
+    print_u64(route.map_or(0, PeerRoute::badge)); print_str(b"/");
+    print_u64(dispatch.map_or(0, LaneDispatchIdentity::epoch)); print_str(b"/");
+    print_u64(diagnostic.and_then(|value| value.owner_dispatch)
+        .map_or(0, LaneDispatchIdentity::epoch)); print_str(b"/");
+    print_u64(diagnostic.map_or(0, |value| value.reason as u64)); print_str(b"/");
+    print_u64(diagnostic.map_or(0, |value| value.phase as u64)); print_str(b"/");
+    print_u64(diagnostic.is_some_and(|value| value.caller_equal) as u64); print_str(b"/");
+    print_u64(diagnostic.is_some_and(|value| value.projection_equal) as u64); print_str(b"/");
+    print_u64(diagnostic.map_or(0, |value| value.route_rows as u64)); print_str(b"\n");
+}
 
 unsafe fn primary(route: PeerRoute) -> Result<Option<(usize, DriverInstance)>, u32> {
     let source = runtime::physical_source(route).map_err(|_| STATUS_INVALID_HANDLE)?;
@@ -53,29 +74,57 @@ pub(crate) unsafe fn bootstrap(route: PeerRoute, caller: NativeHandleCaller) -> 
 /// Admission owns the exact blocked Call; no driver code runs before the pump releases it.
 pub(crate) unsafe fn enter(channel: &crate::spawn_hosts::PumpChannel,
     caller: Option<NativeHandleCaller>) -> Result<(), u32> {
-    let route = runtime::channel_route(channel).map_err(|_| STATUS_INVALID_HANDLE)?;
-    let Some(route) = route else { return Ok(()); };
-    if primary(route)?.is_none() { return Ok(()); }
-    let caller = match caller { Some(caller) => caller,
-        None => crate::provider_registry_caller::resolve(channel)? };
-    let dispatch = runtime::dispatch(route).map_err(|_| STATUS_INVALID_HANDLE)?;
-    let _durable = crate::allocator::enter_durable();
-    let projection = projection(route, caller)?.ok_or(STATUS_INVALID_HANDLE)?;
-    let initialized = crate::service_sec_image::with_provider_process_manager(|pm| {
-        let owners = &mut *core::ptr::addr_of_mut!(OWNERS);
-        if owners.contains_dispatch(route, dispatch) || owners.has_bootstrap(route) {
-            owners.bind(pm, route, dispatch, caller, projection)?;
-            Ok(false)
-        } else {
-            if channel.initial != crate::spawn_hosts::InitialAction::ReplyRequest {
-                return Err(STATUS_INVALID_HANDLE);
+    let mut stage = 1u64;
+    let mut receipt_route = None;
+    let mut receipt_dispatch = None;
+    let mut diagnostic = None;
+    let result = (|| {
+        let route = runtime::channel_route(channel).map_err(|_| STATUS_INVALID_HANDLE)?;
+        let Some(route) = route else { return Ok(()); };
+        receipt_route = Some(route);
+        stage = 2;
+        if primary(route)?.is_none() { return Ok(()); }
+        stage = 3;
+        let caller = match caller { Some(caller) => caller,
+            None => crate::provider_registry_caller::resolve(channel)? };
+        stage = 4;
+        let dispatch = runtime::dispatch(route).map_err(|_| STATUS_INVALID_HANDLE)?;
+        receipt_dispatch = Some(dispatch);
+        let _durable = crate::allocator::enter_durable();
+        stage = 5;
+        let projection = projection(route, caller)?.ok_or(STATUS_INVALID_HANDLE)?;
+        let initialized = crate::service_sec_image::with_provider_process_manager(|pm| {
+            let owners = &mut *core::ptr::addr_of_mut!(OWNERS);
+            if owners.contains_dispatch(route, dispatch) || owners.has_bootstrap(route) {
+                stage = 6;
+                let result = owners.bind(pm, route, dispatch, caller, projection);
+                if result.is_err() {
+                    diagnostic = Some(owners.diagnose_bind(pm, route, dispatch, caller, projection));
+                }
+                result?;
+                Ok(false)
+            } else {
+                stage = 7;
+                if channel.initial != crate::spawn_hosts::InitialAction::ReplyRequest {
+                    return Err(STATUS_INVALID_HANDLE);
+                }
+                stage = 8;
+                let result = owners.capture(pm, route, Some(dispatch), caller, projection);
+                if result.is_err() {
+                    diagnostic = Some(owners.diagnose_capture(pm, route, Some(dispatch),
+                        caller, projection));
+                }
+                result?;
+                Ok(true)
             }
-            owners.capture(pm, route, Some(dispatch), caller, projection)?;
-            Ok(true)
-        }
-    })?;
-    if initialized { write(projection); }
-    Ok(())
+        })?;
+        if initialized { write(projection); }
+        Ok(())
+    })();
+    if let Err(status) = result {
+        trace_entry_refusal(stage, status, receipt_route, receipt_dispatch, diagnostic);
+    }
+    result
 }
 
 /// Reserve the exact projection before the physical hold can enter the microkernel.

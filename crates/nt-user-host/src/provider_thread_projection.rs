@@ -16,6 +16,57 @@ pub struct ThreadProjection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Running, HoldReserved(u64), Held, ReleaseEntered }
 
+/// Read-only refusal evidence. The numbers are stable in native serial receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProjectionEntryReason {
+    Unclassified = 0,
+    NoOwner = 1,
+    DifferentDispatch = 2,
+    DifferentCaller = 3,
+    DifferentProjection = 4,
+    OwnerNotRunning = 5,
+    ReferenceInvalid = 6,
+    CallerInvalid = 7,
+    InvalidProjection = 8,
+    RouteOccupied = 9,
+    ExecutorOccupied = 10,
+    ExecutiveKpcrOccupied = 11,
+    ComponentKpcrOccupied = 12,
+    ThreadBodyMismatch = 13,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProjectionEntryPhase {
+    Missing = 0,
+    Running = 1,
+    HoldReserved = 2,
+    Held = 3,
+    ReleaseEntered = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectionEntryDiagnostic<D> {
+    pub reason: ProjectionEntryReason,
+    pub phase: ProjectionEntryPhase,
+    pub owner_dispatch: Option<D>,
+    pub caller_equal: bool,
+    pub projection_equal: bool,
+    pub route_rows: usize,
+}
+
+impl Phase {
+    fn diagnostic(self) -> ProjectionEntryPhase {
+        match self {
+            Self::Running => ProjectionEntryPhase::Running,
+            Self::HoldReserved(_) => ProjectionEntryPhase::HoldReserved,
+            Self::Held => ProjectionEntryPhase::Held,
+            Self::ReleaseEntered => ProjectionEntryPhase::ReleaseEntered,
+        }
+    }
+}
+
 /// Move-only claim that the exact projection row has storage before entering a native hold.
 /// The owner must settle it through acknowledged hold or a certified no-effect refusal.
 #[derive(Debug)]
@@ -58,29 +109,101 @@ impl<R: Copy + Eq, D: Copy + Eq> ProjectionOwners<R, D> {
         self.entries.iter().any(|entry| entry.route == route && entry.dispatch.is_none())
     }
 
+    /// Snapshot the same row selection and checks as `bind`, without changing ownership.
+    /// Intended only after an admission error, while the caller still holds the manager lock.
+    pub fn diagnose_bind(&self, pm: &ProcessManager, route: R, dispatch: D,
+        caller: NativeHandleCaller, projection: ThreadProjection) -> ProjectionEntryDiagnostic<D> {
+        let exact = self.entries.iter().find(|entry| entry.route == route
+            && entry.dispatch == Some(dispatch));
+        let bootstrap = self.entries.iter().find(|entry| entry.route == route
+            && entry.dispatch.is_none());
+        let selected = exact.or(bootstrap);
+        let shown = selected.or_else(|| self.entries.iter().find(|entry| entry.route == route));
+        let mut diagnostic = self.diagnostic_for(shown, route, caller, projection);
+        diagnostic.reason = match selected {
+            None if shown.is_some() => ProjectionEntryReason::DifferentDispatch,
+            None => ProjectionEntryReason::NoOwner,
+            Some(entry) if entry.dispatch.is_some_and(|held| held != dispatch) =>
+                ProjectionEntryReason::DifferentDispatch,
+            Some(entry) if entry.caller != caller => ProjectionEntryReason::DifferentCaller,
+            Some(entry) if entry.projection != projection =>
+                ProjectionEntryReason::DifferentProjection,
+            Some(entry) if entry.phase != Phase::Running =>
+                ProjectionEntryReason::OwnerNotRunning,
+            Some(entry) if entry.reference.validate(pm).is_err() =>
+                ProjectionEntryReason::ReferenceInvalid,
+            Some(_) if pm.validate_native_handle_caller(caller).is_err() =>
+                ProjectionEntryReason::CallerInvalid,
+            Some(_) => ProjectionEntryReason::Unclassified,
+        };
+        diagnostic
+    }
+
+    /// Identify a capture refusal, including which retained physical projection collided.
+    pub fn diagnose_capture(&self, pm: &ProcessManager, route: R, dispatch: Option<D>,
+        caller: NativeHandleCaller, projection: ThreadProjection) -> ProjectionEntryDiagnostic<D> {
+        if projection.executor == 0 || projection.address_space == 0
+            || projection.component_kpcr == 0 || projection.executive_kpcr == 0
+            || projection.thread_body == 0 {
+            let mut diagnostic = self.diagnostic_for(None, route, caller, projection);
+            diagnostic.reason = ProjectionEntryReason::InvalidProjection;
+            return diagnostic;
+        }
+        if let Some((entry, reason)) = self.capture_collision(route, dispatch, projection) {
+            let mut diagnostic = self.diagnostic_for(Some(entry), route, caller, projection);
+            diagnostic.reason = reason;
+            return diagnostic;
+        }
+        let mut diagnostic = self.diagnostic_for(None, route, caller, projection);
+        diagnostic.reason = if pm.thread_kernel_object(caller.original_thread().thread_id())
+            != Some(projection.thread_body) { ProjectionEntryReason::ThreadBodyMismatch }
+            else if pm.validate_native_handle_caller(caller).is_err() {
+                ProjectionEntryReason::CallerInvalid
+            } else { ProjectionEntryReason::Unclassified };
+        diagnostic
+    }
+
+    fn capture_collision(&self, route: R, dispatch: Option<D>, projection: ThreadProjection)
+        -> Option<(&Entry<R, D>, ProjectionEntryReason)> {
+        self.entries.iter().find_map(|entry| {
+            let same_executor = entry.projection.executor == projection.executor;
+            let same_executive_kpcr =
+                entry.projection.executive_kpcr == projection.executive_kpcr;
+            let same_component_kpcr =
+                entry.projection.address_space == projection.address_space
+                    && entry.projection.component_kpcr == projection.component_kpcr;
+            let nested_held = entry.route == route && entry.dispatch.is_some()
+                && dispatch.is_some() && entry.dispatch != dispatch
+                && entry.phase == Phase::Held && same_executor
+                && same_executive_kpcr && same_component_kpcr;
+            if nested_held { return None; }
+            let reason = if entry.route == route { ProjectionEntryReason::RouteOccupied }
+                else if same_executor { ProjectionEntryReason::ExecutorOccupied }
+                else if same_executive_kpcr { ProjectionEntryReason::ExecutiveKpcrOccupied }
+                else if same_component_kpcr { ProjectionEntryReason::ComponentKpcrOccupied }
+                else { return None };
+            Some((entry, reason))
+        })
+    }
+
+    fn diagnostic_for(&self, entry: Option<&Entry<R, D>>, route: R,
+        caller: NativeHandleCaller, projection: ThreadProjection) -> ProjectionEntryDiagnostic<D> {
+        ProjectionEntryDiagnostic {
+            reason: ProjectionEntryReason::Unclassified,
+            phase: entry.map_or(ProjectionEntryPhase::Missing, |entry| entry.phase.diagnostic()),
+            owner_dispatch: entry.and_then(|entry| entry.dispatch),
+            caller_equal: entry.is_some_and(|entry| entry.caller == caller),
+            projection_equal: entry.is_some_and(|entry| entry.projection == projection),
+            route_rows: self.entries.iter().filter(|entry| entry.route == route).count(),
+        }
+    }
+
     pub fn capture(&mut self, pm: &mut ProcessManager, route: R, dispatch: Option<D>,
         caller: NativeHandleCaller, projection: ThreadProjection) -> Result<(), u32> {
         if projection.executor == 0 || projection.address_space == 0
             || projection.component_kpcr == 0 || projection.executive_kpcr == 0
             || projection.thread_body == 0
-            || self.entries.iter().any(|entry| {
-                let same_executor = entry.projection.executor == projection.executor;
-                let same_executive_kpcr =
-                    entry.projection.executive_kpcr == projection.executive_kpcr;
-                let same_component_kpcr =
-                    entry.projection.address_space == projection.address_space
-                        && entry.projection.component_kpcr == projection.component_kpcr;
-                let nested_held = entry.route == route
-                    && entry.dispatch.is_some()
-                    && dispatch.is_some()
-                    && entry.dispatch != dispatch
-                    && entry.phase == Phase::Held
-                    && same_executor
-                    && same_executive_kpcr
-                    && same_component_kpcr;
-                (entry.route == route || same_executor || same_executive_kpcr
-                    || same_component_kpcr) && !nested_held
-            })
+            || self.capture_collision(route, dispatch, projection).is_some()
             || pm.thread_kernel_object(caller.original_thread().thread_id())
                 != Some(projection.thread_body)
         { return Err(STATUS_INVALID_HANDLE); }

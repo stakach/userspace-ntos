@@ -19,6 +19,60 @@ fn acknowledge_hold(owners: &mut ProjectionOwners<u64, u64>, route: u64, dispatc
 }
 
 #[test]
+fn bind_refusal_diagnostic_distinguishes_projection_dispatch_and_owner_phase() {
+    let (mut parts, caller, projection) = fixture();
+    let mut owners = ProjectionOwners::new();
+    owners.capture(&mut parts.pm, 1u64, Some(10u64), caller, projection).unwrap();
+
+    let changed = ThreadProjection { thread_body: projection.thread_body + 1, ..projection };
+    assert!(owners.bind(&parts.pm, 1, 10, caller, changed).is_err());
+    let mismatch = owners.diagnose_bind(&parts.pm, 1, 10, caller, changed);
+    assert_eq!(mismatch.reason, ProjectionEntryReason::DifferentProjection);
+    assert_eq!(mismatch.phase, ProjectionEntryPhase::Running);
+    assert_eq!(mismatch.owner_dispatch, Some(10));
+    assert!(mismatch.caller_equal);
+    assert!(!mismatch.projection_equal);
+    assert_eq!(mismatch.route_rows, 1);
+
+    acknowledge_hold(&mut owners, 1, 10);
+    assert!(owners.bind(&parts.pm, 1, 10, caller, projection).is_err());
+    let held = owners.diagnose_bind(&parts.pm, 1, 10, caller, projection);
+    assert_eq!(held.reason, ProjectionEntryReason::OwnerNotRunning);
+    assert_eq!(held.phase, ProjectionEntryPhase::Held);
+    assert!(held.caller_equal && held.projection_equal);
+
+    assert!(owners.bind(&parts.pm, 1, 11, caller, projection).is_err());
+    let different = owners.diagnose_bind(&parts.pm, 1, 11, caller, projection);
+    assert_eq!(different.reason, ProjectionEntryReason::DifferentDispatch);
+    assert_eq!(different.phase, ProjectionEntryPhase::Held);
+    assert_eq!(different.owner_dispatch, Some(10));
+}
+
+#[test]
+fn capture_refusal_diagnostic_identifies_colliding_retained_row() {
+    let (mut parts, caller, projection) = fixture();
+    let mut owners = ProjectionOwners::new();
+    owners.capture(&mut parts.pm, 1u64, Some(10u64), caller, projection).unwrap();
+
+    assert!(owners.capture(&mut parts.pm, 1, Some(11), caller, projection).is_err());
+    let occupied = owners.diagnose_capture(&parts.pm, 1, Some(11), caller, projection);
+    assert_eq!(occupied.reason, ProjectionEntryReason::RouteOccupied);
+    assert_eq!(occupied.phase, ProjectionEntryPhase::Running);
+    assert_eq!(occupied.owner_dispatch, Some(10));
+    assert!(occupied.caller_equal && occupied.projection_equal);
+    assert_eq!(occupied.route_rows, 1);
+
+    acknowledge_hold(&mut owners, 1, 10);
+    let changed = ThreadProjection { executor: projection.executor + 1, ..projection };
+    assert!(owners.capture(&mut parts.pm, 1, Some(11), caller, changed).is_err());
+    let held = owners.diagnose_capture(&parts.pm, 1, Some(11), caller, changed);
+    assert_eq!(held.reason, ProjectionEntryReason::RouteOccupied);
+    assert_eq!(held.phase, ProjectionEntryPhase::Held);
+    assert!(held.caller_equal);
+    assert!(!held.projection_equal);
+}
+
+#[test]
 fn bootstrap_binds_once_and_only_exact_completion_releases() {
     let (mut parts, caller, projection) = fixture();
     let mut owners = ProjectionOwners::new();
