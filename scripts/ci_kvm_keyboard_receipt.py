@@ -14,7 +14,7 @@ import time
 # Set 1 make codes reported in KEYBOARD_INPUT_DATA by ReactOS i8042prt.
 # Only qcodes emitted by the maintained desktop scripts are admitted.
 SCAN_CODES = {
-    "2": 0x03, "3": 0x04,
+    "esc": 0x01, "2": 0x03, "3": 0x04,
     "a": 0x1e, "b": 0x30, "c": 0x2e, "d": 0x20, "e": 0x12,
     "f": 0x21, "g": 0x22, "h": 0x23, "i": 0x17, "k": 0x25, "l": 0x26,
     "m": 0x32, "n": 0x31, "o": 0x18, "p": 0x19, "r": 0x13,

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.ci_kvm_interaction import action_batches, load_script
+from scripts.ci_kvm_interaction import InteractionRunner, action_batches, load_script
 from scripts.ci_kvm_keyboard_receipt import KeyboardClassReceipt, SCAN_CODES
 
 
@@ -47,6 +47,35 @@ class KeyboardClassReceiptTests(unittest.TestCase):
         self.append(1, 0x32, 0, index=1, batch=2, consumed=1)
         with self.assertRaisesRegex(RuntimeError, "class receipt invalid"):
             self.receipt.wait_for(event, 0.01)
+
+    def test_search_rearm_escape_waits_for_exact_class_make_and_break(self):
+        # KVM 46864233113 reached the step-6 rearm, then refused its first Esc
+        # before any result click because the runtime qcode lacked a receipt map.
+        script = load_script(Path(__file__).parents[1] / "kvm_interaction_steps.json")
+        receipts = []
+
+        def perform(batches):
+            for events, _pause in batches:
+                for event in events:
+                    self.assertEqual(event["type"], "key")
+                    self.assertEqual(event["data"]["key"]["data"], "esc")
+                    flags = 0 if event["data"]["down"] else 1
+                    sequence = len(receipts) + 1
+                    # ReactOS kbd101/kbdus places VK_ESCAPE at scan code 01.
+                    self.append(sequence, 0x01, flags)
+                    self.assertEqual(self.receipt.wait_for(event, 0.01), sequence)
+                    receipts.append((event["data"]["down"], flags))
+
+        runner = InteractionRunner(
+            script, perform, lambda _name: None,
+            self.serial.parent / "interaction.jsonl", clock=lambda: 0.0)
+        runner.index = next(index for index, step in enumerate(script.steps)
+                            if step.name == "command-prompt")
+        runner._rearm_command_prompt_search("step-6-neutral.ppm")
+
+        self.assertEqual(receipts, [(True, 0), (False, 1)])
+        self.assertEqual(script.steps[runner.index].name, "start-menu")
+        self.assertEqual(runner.search_result_rearms, 1)
 
     def test_both_desktop_scripts_use_mapped_keyboard_qcodes(self):
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
