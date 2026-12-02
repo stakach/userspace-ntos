@@ -3459,26 +3459,48 @@ pub(crate) unsafe fn component_pump_continue_nested_child_work_receive(
         Ok(Some(route)) => route,
         _ => return Err((nt_process::STATUS_INVALID_PARAMETER, restored)),
     };
-    let parent_matches = match (yielded.parent, restored.as_ref()) {
-        (None, None) => true,
-        (Some(ticket), Some(receipt)) => ticket == receipt.ticket()
-            && ticket.identity().route() == route
-            && ticket.identity().dispatch() == match runtime::dispatch(route) {
-                Ok(dispatch) => dispatch,
-                Err(_) => return Err((nt_process::STATUS_INVALID_PARAMETER, restored)),
-            },
-        _ => false,
-    };
-    if !parent_matches || previous.reply_cap == 0 || previous.reply_cap != ch.reply_cap
-        || runtime::current_reply(route).ok() != Some(previous.reply_cap)
-        || previous.completed || previous.callback_suspended
-        || previous.provider_wait_suspended() || previous.lpc_wait_suspended
-        || previous.scheduler_yielded || previous.receive_yield().is_some()
-        || previous.root_ingress_yield().is_some()
-        || previous.service_wait_yield.is_some() || previous.maintenance_yield.is_some()
-        || previous.nested_restore_yield.is_some()
-        || previous.nested_restore_quarantined.is_some()
-    {
+    // A refused receive has no replay authority. Keep each preflight fact distinct so a
+    // retained child can be diagnosed without guessing from its later Reply ACK.
+    let (parent_shape, parent_ticket, parent_route, parent_dispatch) =
+        match (yielded.parent, restored.as_ref()) {
+            (None, None) => (false, false, false, false),
+            (Some(ticket), Some(receipt)) => (
+                false,
+                ticket != receipt.ticket(),
+                ticket.identity().route() != route,
+                runtime::dispatch(route).ok() != Some(ticket.identity().dispatch()),
+            ),
+            _ => (true, false, false, false),
+        };
+    let refused = [
+        parent_shape, parent_ticket, parent_route, parent_dispatch,
+        previous.reply_cap == 0, previous.reply_cap != ch.reply_cap,
+        runtime::current_reply(route).ok() != Some(previous.reply_cap),
+        previous.completed, previous.callback_suspended,
+        previous.provider_wait_suspended(), previous.lpc_wait_suspended,
+        previous.scheduler_yielded, previous.receive_yield().is_some(),
+        previous.root_ingress_yield().is_some(), previous.service_wait_yield.is_some(),
+        previous.maintenance_yield.is_some(), previous.nested_restore_yield.is_some(),
+        previous.nested_restore_quarantined.is_some(),
+    ];
+    let refusal_bits = refused.into_iter().enumerate().fold(0u64, |bits, (bit, refusal)| {
+        bits | (u64::from(refusal) << bit)
+    });
+    if refusal_bits != 0 {
+        static REFUSALS: AtomicU64 = AtomicU64::new(0);
+        if REFUSALS.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::print_str(b"[nested-child-receive-refusal] route/dispatch/lane/gen/reply/channel-reply/bits/parent-ticket/receipt-ticket=");
+            for value in [route.badge(),
+                runtime::dispatch(route).ok().map_or(0, |dispatch| dispatch.epoch()),
+                u64::from(route.identity().lane.index), route.identity().lane.generation,
+                previous.reply_cap, ch.reply_cap, refusal_bits,
+                yielded.parent.map_or(0, |ticket| ticket.trace_selector().0 as u64),
+                restored.as_ref().map_or(0, |receipt| receipt.ticket().trace_selector().0 as u64)] {
+                crate::print_u64(value);
+                crate::print_str(b"/");
+            }
+            crate::print_str(b"\n");
+        }
         return Err((nt_process::STATUS_INVALID_PARAMETER, restored));
     }
     component_pump_continue_receive_half(
