@@ -54,6 +54,23 @@ fn calls(file: &syn::File, name: &str) -> Vec<String> {
 }
 
 #[test]
+fn amd64_process_connect_uses_the_full_0x240_slot_for_stage_and_copyout() {
+    // The 0x124 ReactOS sizeof assertion is x86-only. KVM 46822997415
+    // observed the installed AMD64 user32 passing Size=0x240.
+    assert_eq!(nt_user_callback::USERCONNECT_BYTES, 0x240);
+    assert_eq!(nt_user_callback::USERCONNECT_SLOT_BYTES, 0x240);
+    let staging = between(ROUTE, "let (mut d_a1, blen) = if has_buf {", "let msg_syscall");
+    assert!(staging.contains("size == nt_user_callback::USERCONNECT_BYTES as u64"));
+    assert!(staging.contains("capacity: n as u32"));
+    assert!(staging.contains("RC_ARG_CAPTURE_SLOT as usize"));
+    let direct = between(ROUTE,
+        "if has_buf && ok && st == 0 && !sc.redirected_user_callback {",
+        "// Use the request's sampling decision");
+    assert!(direct.contains("blen as usize == bytes.len()"));
+    assert!(direct.contains("complete_ntuser_process_connect_copyout("));
+}
+
+#[test]
 fn process_connect_reserves_a_private_slot_and_passes_its_stage_to_the_provider() {
     let staging = between(ROUTE, "let (mut d_a1, blen) = if has_buf {", "let msg_syscall");
     assert!(staging.contains("arg_capture.reserve_slot()"),

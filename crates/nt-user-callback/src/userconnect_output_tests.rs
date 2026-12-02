@@ -68,6 +68,28 @@ fn winlogon_text_in_shared_page() -> [u8; USERCONNECT_BYTES] {
     bytes
 }
 
+#[test]
+fn amd64_userconnect_captures_the_full_slot_including_its_pointer_sized_tail() {
+    // ReactOS's 0x124 assertion is guarded by _M_IX86. The installed AMD64
+    // user32 passes sizeof(USERCONNECT) == 0x240, as KVM 46822997415 showed.
+    // A truncated but otherwise authentic prefix must not be published.
+    assert_eq!(USERCONNECT_BYTES, 0x240);
+    assert_eq!(USERCONNECT_SLOT_BYTES as usize, USERCONNECT_BYTES);
+
+    let mut slots = ArgSlotPool::<1>::new();
+    let process_connect = owner(3186, PROCESS_CONNECT, 7);
+    let lease = slots.reserve(process_connect).unwrap();
+    slots.enter(process_connect, entered(process_connect)).unwrap();
+    let mut expected = [0u8; USERCONNECT_BYTES];
+    expected[0x10..0x18].copy_from_slice(&0x9a96_1010u64.to_le_bytes());
+    expected[0x18..0x20].copy_from_slice(&0x9a96_2000u64.to_le_bytes());
+    expected[0x28..0x30].copy_from_slice(&0xff0b_2000_00u64.to_le_bytes());
+    expected[0x238..0x240].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+    let physical = [(CAPTURE_BASE + lease.slot() as u64 * USERCONNECT_SLOT_BYTES, expected)];
+    let captured = capture(&slots, claim(process_connect, lease), &physical).unwrap();
+    assert_eq!(captured, expected, "the last AMD64 USERCONNECT word must survive capture");
+}
+
 /// Read each physical stand-in by provider VA, as the native adapter must.
 /// Supplying arbitrary bytes alongside a claimed VA would not test provenance.
 fn capture<const N: usize>(

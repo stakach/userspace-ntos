@@ -3,8 +3,9 @@
 use crate::{ArgSlotLease, ArgSlotPool, DispatchReturn, SharedPageLeaseIdentity,
             SharedPageProvisionalIdentity};
 
-/// ReactOS USERCONNECT fits in one provider ARG capture slot.
-pub const USERCONNECT_BYTES: usize = 0x124;
+/// AMD64 USERCONNECT, including its pointer-sized SHAREDINFO and WNDMSG tail.
+/// ReactOS's 0x124 sizeof assertion applies only to x86.
+pub const USERCONNECT_BYTES: usize = 0x240;
 pub const USERCONNECT_SLOT_BYTES: u64 = 0x240;
 
 /// The provider-visible output address and exact entered dispatch that owns it.
