@@ -1123,6 +1123,46 @@ class InteractionRunnerTests(unittest.TestCase):
                          [[37, 446], [37, 446], [37, 458], [37, 458],
                           [37, 470], [37, 470]])
 
+    def test_hover_repaint_needs_second_fresh_arrow_receipt_before_click(self):
+        # KVM 46812112335 first measured an arrow at the result, then hover
+        # highlighted the row and broad-frame differencing lost the pointer.
+        target = (100, 261)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "command-prompt", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        observed = []
+        def probe(_before, after, _target):
+            observed.append(after)
+            if len(observed) == 1:
+                return CursorProof(target, after, "first-aim-sha", (11, 20), 105)
+            return CursorProof(None, after, f"hover-{len(observed)}-sha")
+
+        def hover(_baseline, prior_aim, after, _target, prior_proof):
+            self.assertEqual(prior_aim, observed[0])
+            self.assertEqual(prior_proof.image_name, observed[0])
+            self.assertEqual(after, observed[1])
+            return CursorProof(target, after, "second-fresh-sha", (11, 20), 105)
+
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock, cursor_probe=probe)
+        with mock.patch("scripts.ci_kvm_interaction.prove_stable_hover_arrow",
+                        side_effect=hover) as hover_probe:
+            runner.arm(0)
+            runner.advance(0)
+        self.assertTrue(runner.finished)
+        self.assertEqual(runner.failures, 0)
+        self.assertEqual(len(observed), 2, "two distinct aim frames are required")
+        self.assertEqual(hover_probe.call_count, 1)
+        self.assertEqual([receipt["image_sha256"] for receipt in runner.cursor_receipts],
+                         ["first-aim-sha", "second-fresh-sha"])
+        self.assertTrue(all(not any(event["type"] == "btn"
+                                    for events, _pause in batches for event in events)
+                            for batches in self.performed[:-1]))
+        self.assertEqual([events[0]["data"]["down"]
+                          for events, _pause in self.performed[-1]], [True, False])
+
     def test_search_focus_uses_neutral_frame_before_measuring_cursor(self):
         # KVM 46188636535 left the old cursor at Start inside the search-focus
         # probe region. Comparing that frame with the aim image merges both

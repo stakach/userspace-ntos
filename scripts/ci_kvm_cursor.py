@@ -27,6 +27,11 @@ CORRIDOR_RADIUS = 32
 CORRIDOR_STEP = 40
 CORRIDOR_ARROW_FOOTPRINT = (11, 21)
 CORRIDOR_ARROW_ACHROMATIC_PIXELS = 100
+# KVM 46812112335 measured this arrow before the result-row hover repaint.
+HOVER_ARROW_FOOTPRINT = (11, 20)
+HOVER_ARROW_SEARCH_RADIUS = 24
+HOVER_ARROW_MIN_WHITE_INK = 30
+HOVER_ARROW_MAX_WHITE_INK = 45
 TEXT_IBEAM_DIFFERENCE_THRESHOLD = 30
 TEXT_IBEAM_SEARCH_RADIUS = 24
 TEXT_IBEAM_FOOTPRINT = (7, 16)
@@ -153,6 +158,65 @@ def prove_cursor_position(before, after, target, neutral=None):
     return CursorProof(position, after.name,
                        hashlib.sha256(after.read_bytes()).hexdigest(),
                        footprint, achromatic_pixels)
+
+
+def prove_stable_hover_arrow(baseline, prior_aim, after, target, prior_proof):
+    """Retain an already measured target arrow through a local hover repaint.
+
+    Only the arrow's exact white ink is compared. The broad neutral-to-current
+    difference can include the highlighted row and cease to be cursor-shaped.
+    A second matching white shape in the local region makes the result ambiguous.
+    """
+    after = Path(after)
+    prior_aim = Path(prior_aim)
+    digest = hashlib.sha256(after.read_bytes()).hexdigest()
+    refused = CursorProof(None, after.name, digest)
+    if (prior_aim == after or prior_proof.position is None
+            or prior_proof.image_name != prior_aim.name
+            or prior_proof.image_sha256 != hashlib.sha256(prior_aim.read_bytes()).hexdigest()
+            or prior_proof.footprint != HOVER_ARROW_FOOTPRINT
+            or prior_proof.achromatic_pixels < CORRIDOR_ARROW_ACHROMATIC_PIXELS
+            or not cursor_is_at_target(prior_proof.position, target)):
+        return refused
+    width, height, neutral = read_ppm(baseline)
+    old_width, old_height, prior = read_ppm(prior_aim)
+    new_width, new_height, current = read_ppm(after)
+    if (width, height) != (old_width, old_height) or (width, height) != (new_width, new_height):
+        raise ValueError("hover cursor frame dimensions differ")
+    x0, y0 = prior_proof.position
+    arrow_width, arrow_height = HOVER_ARROW_FOOTPRINT
+    if x0 < 0 or y0 < 0 or x0 + arrow_width > width or y0 + arrow_height > height:
+        return refused
+
+    def white_at(frame, x, y):
+        offset = (y * width + x) * 3
+        return frame[offset:offset + 3] == b"\xff\xff\xff"
+
+    # The first aim was independently measured as an 11×20 pointing arrow.
+    # Recover only its white pixels that were absent in the neutral capture;
+    # unchanged white text or chrome does not become cursor authority.
+    ink = [(x - x0, y - y0)
+           for y in range(y0, y0 + arrow_height)
+           for x in range(x0, x0 + arrow_width)
+           if white_at(prior, x, y) and not white_at(neutral, x, y)]
+    if not HOVER_ARROW_MIN_WHITE_INK <= len(ink) <= HOVER_ARROW_MAX_WHITE_INK:
+        return refused
+    if not all(white_at(current, x0 + dx, y0 + dy) for dx, dy in ink):
+        return refused
+
+    left = max(0, x0 - HOVER_ARROW_SEARCH_RADIUS)
+    top = max(0, y0 - HOVER_ARROW_SEARCH_RADIUS)
+    right = min(width - arrow_width, x0 + HOVER_ARROW_SEARCH_RADIUS)
+    bottom = min(height - arrow_height, y0 + HOVER_ARROW_SEARCH_RADIUS)
+    for candidate_y in range(top, bottom + 1):
+        for candidate_x in range(left, right + 1):
+            if (candidate_x, candidate_y) == (x0, y0):
+                continue
+            if all(white_at(current, candidate_x + dx, candidate_y + dy)
+                   for dx, dy in ink):
+                return refused
+    return CursorProof(prior_proof.position, after.name, digest,
+                       HOVER_ARROW_FOOTPRINT, len(ink))
 
 
 def _text_ibeam_mask(width, height, baseline, frame, target):

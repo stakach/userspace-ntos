@@ -17,12 +17,14 @@ import time
 
 try:
     from .ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
-                                CORRIDOR_ARROW_FOOTPRINT, SEARCH_RADIUS,
-                                cursor_is_at_target)
+                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
+                                SEARCH_RADIUS,
+                                cursor_is_at_target, prove_stable_hover_arrow)
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
-                               CORRIDOR_ARROW_FOOTPRINT, SEARCH_RADIUS,
-                               cursor_is_at_target)
+                               CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
+                               SEARCH_RADIUS,
+                               cursor_is_at_target, prove_stable_hover_arrow)
 
 
 DEFAULT_SCRIPT = Path(__file__).with_name("kvm_interaction_steps.json")
@@ -571,6 +573,7 @@ class InteractionRunner:
         low_gain = None
         busy_wait = False
         previous_aim = None
+        measured_arrow = None
         for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
             if attempt > MAX_CURSOR_SAMPLES and not busy_wait:
                 raise RuntimeError("guest cursor did not settle within bounded samples")
@@ -579,6 +582,15 @@ class InteractionRunner:
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
             proof = self.cursor_probe(baseline, name, target)
+            hover_arrow = False
+            if (not text_edit and proof.position is None
+                    and measured_arrow is not None):
+                prior_name, prior_proof = measured_arrow
+                hover_proof = prove_stable_hover_arrow(
+                    baseline, prior_name, name, target, prior_proof)
+                if hover_proof.position is not None:
+                    proof = hover_proof
+                    hover_arrow = True
             text_proof = (self.text_cursor_probe(baseline, previous_aim, name, target)
                           if text_edit and previous_aim is not None else None)
             previous_aim = name
@@ -591,6 +603,11 @@ class InteractionRunner:
             # a tall busy frame from a pointing cursor.
             pointing = (proof.position is not None and proof.footprint is not None
                         and proof.achromatic_pixels >= MIN_CURSOR_ACHROMATIC_PIXELS)
+            if (pointing and not hover_arrow
+                    and proof.footprint == HOVER_ARROW_FOOTPRINT):
+                measured_arrow = (name, proof)
+            elif not pointing:
+                measured_arrow = None
             stable = (pointing and (text_verified
                       or (candidate is not None
                           and candidate[1] == proof.footprint
@@ -615,6 +632,8 @@ class InteractionRunner:
                 receipt["non_pointing_shape"] = True
             if shape_changed:
                 receipt["shape_changed"] = True
+            if hover_arrow:
+                receipt["hover_arrow"] = True
             if busy_wait and not pointing:
                 receipt["busy_wait"] = True
                 # No movement can be calibrated across an interval where the
