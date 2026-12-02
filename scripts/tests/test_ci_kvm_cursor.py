@@ -27,6 +27,7 @@ ACCELERATED_OVERSHOOT = Path(__file__).with_name("fixtures") / "cursor_460319554
 CHANGING_ARTWORK = Path(__file__).with_name("fixtures") / "cursor_46207536394"
 ANIMATED_BUSY = Path(__file__).with_name("fixtures") / "cursor_46210878658"
 SEARCH_IBEAM = Path(__file__).with_name("fixtures")
+LOW_CONTRAST_SEARCH_IBEAM = SEARCH_IBEAM / "search_ibeam_46775189670"
 ICON_SELECTION = Path(__file__).with_name("fixtures") / "icon_selection_45196431411"
 LOW_GAIN = Path(__file__).with_name("fixtures") / "cursor_46217025324"
 LOW_GAIN_SHA256 = {
@@ -39,6 +40,32 @@ ORIGIN = (32, 430)
 
 
 class CursorProofTests(unittest.TestCase):
+    def test_recorded_low_contrast_search_ibeam_is_measured_without_placeholder_noise(self):
+        # KVM 46775189670: the black I-beam changes an RGB(30,30,30) search
+        # background by exactly 30 per channel. Its two settled frames agree,
+        # although placeholder glyphs elsewhere in the edit change too.
+        digests = {
+            "neutral": "493ca449a0acf6a585316470d8ec9af353b1ceab23a7490a34db169ae157f190",
+            "aim1": "ce632936f1e154d5070cfa8c7df35e432da8ec43e15aa21586dda707d39c9e30",
+            "aim2": "5d8f00587bbf3f1b1ba782391bb3fcbc77106d56b4af1f13c0a3e7a32908c5c1",
+            "aim3": "5d8f00587bbf3f1b1ba782391bb3fcbc77106d56b4af1f13c0a3e7a32908c5c1",
+        }
+        from ci_kvm_cursor import prove_text_cursor_position
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for name, digest in digests.items():
+                raw = gzip.decompress((LOW_CONTRAST_SEARCH_IBEAM / f"{name}.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+                frame = Path(directory) / f"{name}.ppm"
+                frame.write_bytes(raw)
+                frames[name] = frame
+            proof = prove_text_cursor_position(
+                frames["neutral"], frames["aim2"], frames["aim3"], (24, 24))
+            self.assertEqual(proof.position, (24, 24))
+            self.assertEqual(proof.footprint, (7, 16))
+            self.assertIsNone(prove_text_cursor_position(
+                frames["neutral"], frames["aim1"], frames["aim1"], (24, 24)).position)
+
     def test_recorded_search_ibeam_requires_stable_achromatic_shape(self):
         # KVM 46747425432: precheck5 was taken before the pointer reached the
         # Start search edit. Aim 2 and aim 3 show the same small I-beam at the

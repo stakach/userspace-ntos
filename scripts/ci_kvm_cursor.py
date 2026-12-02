@@ -191,6 +191,35 @@ def _text_ibeam_mask(width, height, baseline, frame, target):
     return changed
 
 
+def _text_ibeam_target_mask(width, height, baseline, frame, target):
+    """Match the exact dark I-beam at the target despite changing edit text.
+
+    A search placeholder can redraw within the surrounding 49-pixel region.
+    Requiring a changed vertical stem and split caps at the pointer location
+    retains cursor proof without treating the whole edit as one shape.
+    """
+    for center_y in range(target[1] - TARGET_TOLERANCE,
+                          target[1] + TARGET_TOLERANCE + 1):
+        for center_x in range(target[0] - TARGET_TOLERANCE,
+                              target[0] + TARGET_TOLERANCE + 1):
+            x0, y0 = center_x - 3, center_y - 7
+            if x0 < 0 or y0 < 0 or x0 + 7 > width or y0 + 16 > height:
+                continue
+            required = ({(x0 + x, y0) for x in TEXT_IBEAM_CAP}
+                        | {(x0 + x, y0 + 15) for x in TEXT_IBEAM_CAP}
+                        | {(x0 + 3, y0 + y) for y in range(1, 15)})
+            for x, y in required:
+                offset = (y * width + x) * 3
+                old = baseline[offset:offset + 3]
+                new = frame[offset:offset + 3]
+                if (max(new) > 32 or max(new) - min(new) >= 40
+                        or sum(abs(a - b) for a, b in zip(old, new)) < 60):
+                    break
+            else:
+                return required
+    return None
+
+
 def prove_text_cursor_position(before, first, second, target):
     """Prove a stable I-beam in a text edit; generic arrow proof stays separate.
 
@@ -207,6 +236,9 @@ def prove_text_cursor_position(before, first, second, target):
         raise ValueError("cursor frame dimensions differ")
     first_mask = _text_ibeam_mask(width, height, old, first_pixels, target)
     second_mask = _text_ibeam_mask(width, height, old, second_pixels, target)
+    if first_mask is None or second_mask is None:
+        first_mask = _text_ibeam_target_mask(width, height, old, first_pixels, target)
+        second_mask = _text_ibeam_target_mask(width, height, old, second_pixels, target)
     position = None
     if first_mask is not None and first_mask == second_mask:
         x0 = min(x for x, _ in second_mask)
