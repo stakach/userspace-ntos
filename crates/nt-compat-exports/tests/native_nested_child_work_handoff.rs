@@ -113,8 +113,7 @@ fn child_work_continuation_uses_exact_receive_only_authority() {
         .expect("intentional child receive continuation").1
         .split_once("unsafe fn component_pump_continue_receive_half(")
         .expect("receive boundary").0;
-    for proof in ["NestedChildWorkState::Ready", "runtime::channel_route(ch)",
-        "runtime::dispatch(route)", "runtime::current_reply(route)",
+    for proof in ["nested_child_receive_preflight_bits(",
         "component_pump_continue_receive_half("] {
         assert!(body.contains(proof), "missing exact continuation proof: {proof}");
     }
