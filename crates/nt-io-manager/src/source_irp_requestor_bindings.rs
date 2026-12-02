@@ -147,6 +147,38 @@ impl<R> SourceIrpRequestorBindings<R> {
         Ok(())
     }
 
+    /// Observe the current header's retained PM owner without moving or releasing it.
+    /// A zero Thread is authentic only when this exact live registration has no current
+    /// binding. An older quarantined owner or a reused address never supplies authority.
+    pub fn checked_current(
+        &self,
+        ledger: &SourceIrpLedger,
+        source: SourceIrpForwardIdentity,
+        header_thread_body: u64,
+    ) -> Result<Option<&R>, SourceIrpLedgerError> {
+        self.preflight_current(ledger, source)?;
+        if !ledger.admits_forward(source.ticket(), source.allocation()) {
+            return Err(SourceIrpLedgerError::RetirementStarted);
+        }
+        let current = self.rows.iter().find_map(|row| match row {
+            RequestorBindingSlot::Active(current) if current.source == source => Some(current),
+            _ => None,
+        });
+        match current {
+            Some(row) if header_thread_body != 0
+                && header_thread_body == row.thread_body
+                && ledger.requestor_witness(
+                    source.ticket(), source.allocation(), header_thread_body, Some(row.witness),
+                ) == Ok(Some(row.witness)) => Ok(Some(&row.reference)),
+            Some(_) => Err(SourceIrpLedgerError::WrongIdentity),
+            None if header_thread_body == 0
+                && ledger.requestor_witness(
+                    source.ticket(), source.allocation(), 0, None,
+                ) == Ok(None) => Ok(None),
+            None => Err(SourceIrpLedgerError::WrongIdentity),
+        }
+    }
+
     /// Called only after the packet mutation committed its bytes. A refused clear keeps
     /// both the ledger witness and reference owned by the current row.
     pub fn clear_current(
@@ -345,6 +377,106 @@ mod tests {
             .unwrap().unwrap();
         assert_eq!(fresh_owner.0, 42);
         assert!(bindings.finish_release(&mut fresh_release));
+    }
+
+    #[test]
+    fn checked_current_requires_the_live_registration_and_header_thread() {
+        #[derive(Debug)]
+        struct Owner(u64);
+        let mut ledger = SourceIrpLedger::new();
+        let allocation = allocation(0x2000, 11);
+        let ticket = ledger.register(allocation).unwrap();
+        let source = SourceIrpForwardIdentity::new(ticket, allocation).unwrap();
+        let mut bindings = SourceIrpRequestorBindings::new();
+        assert!(matches!(bindings.checked_current(&ledger, source, 0), Ok(None)));
+        assert!(matches!(bindings.checked_current(&ledger, source, 0x5000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+
+        let mut reservation = bindings.reserve_slot().unwrap();
+        bindings.bind_reserved(&mut ledger, &mut reservation, source, 0x5000,
+            requestor_witness(7), Owner(41)).unwrap();
+        assert_eq!(bindings.checked_current(&ledger, source, 0x5000)
+            .unwrap().map(|owner| owner.0), Some(41));
+        assert!(matches!(bindings.checked_current(&ledger, source, 0),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+        assert!(matches!(bindings.checked_current(&ledger, source, 0x6000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+        let stale_pool = SourceIrpForwardIdentity::new(ticket, SourceIrpAllocation {
+            pool_generation: allocation.pool_generation + 1, ..allocation
+        }).unwrap();
+        assert!(matches!(bindings.checked_current(&ledger, stale_pool, 0x5000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+        let stale_ticket = SourceIrpForwardIdentity::new(
+            crate::retained_query_path_forward::SourceIrpTicket::new(
+                allocation.domain, ticket.id.get(), ticket.generation.get() + 1,
+            ).unwrap(), allocation,
+        ).unwrap();
+        assert!(matches!(bindings.checked_current(&ledger, stale_ticket, 0x5000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+
+        let (owner, mut release) = bindings.clear_current(&mut ledger, source)
+            .unwrap().unwrap();
+        assert_eq!(owner.0, 41);
+        bindings.quarantine_release(&mut release, owner).unwrap();
+        assert!(matches!(bindings.checked_current(&ledger, source, 0), Ok(None)),
+            "a quarantined prior owner cannot impersonate a current header");
+        assert!(matches!(bindings.checked_current(&ledger, source, 0x5000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+    }
+
+    #[test]
+    fn checked_current_cannot_use_a_retired_generation_after_address_reuse() {
+        #[derive(Debug)]
+        struct Owner(u64);
+        let mut ledger = SourceIrpLedger::new();
+        let old = allocation(0x2000, 11);
+        let old_ticket = ledger.register(old).unwrap();
+        let old_source = SourceIrpForwardIdentity::new(old_ticket, old).unwrap();
+        let mut bindings = SourceIrpRequestorBindings::new();
+        let mut reservation = bindings.reserve_slot().unwrap();
+        bindings.bind_reserved(&mut ledger, &mut reservation, old_source, 0x5000,
+            requestor_witness(7), Owner(41)).unwrap();
+        ledger.retire(old_ticket, old).unwrap();
+        assert!(matches!(bindings.checked_current(&ledger, old_source, 0x5000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+
+        let fresh = SourceIrpAllocation { pool_generation: 2, ..old };
+        let fresh_ticket = ledger.register(fresh).unwrap();
+        let fresh_source = SourceIrpForwardIdentity::new(fresh_ticket, fresh).unwrap();
+        assert!(matches!(bindings.checked_current(&ledger, fresh_source, 0), Ok(None)));
+        assert!(matches!(bindings.checked_current(&ledger, fresh_source, 0x5000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+        let mut fresh_reservation = bindings.reserve_slot().unwrap();
+        bindings.bind_reserved(&mut ledger, &mut fresh_reservation, fresh_source, 0x5000,
+            requestor_witness(8), Owner(42)).unwrap();
+        assert_eq!(bindings.checked_current(&ledger, fresh_source, 0x5000)
+            .unwrap().map(|owner| owner.0), Some(42));
+        assert!(matches!(bindings.checked_current(&ledger, old_source, 0x5000),
+            Err(SourceIrpLedgerError::WrongIdentity)));
+    }
+
+    #[test]
+    fn checked_current_refuses_a_closed_caller_projection_without_moving_its_owner() {
+        #[derive(Debug)]
+        struct Owner(u64);
+        let mut ledger = SourceIrpLedger::new();
+        let allocation = SourceIrpAllocation {
+            owner: SourceIrpOwner::HostedCaller(3), ..allocation(0x2000, 11)
+        };
+        let ticket = ledger.register(allocation).unwrap();
+        let source = SourceIrpForwardIdentity::new(ticket, allocation).unwrap();
+        let mut bindings = SourceIrpRequestorBindings::new();
+        let mut reservation = bindings.reserve_slot().unwrap();
+        bindings.bind_reserved(&mut ledger, &mut reservation, source, 0x5000,
+            requestor_witness(7), Owner(41)).unwrap();
+        assert_eq!(bindings.checked_current(&ledger, source, 0x5000)
+            .unwrap().map(|owner| owner.0), Some(41));
+        ledger.begin_hosted_caller_retirement(ticket, allocation).unwrap();
+        assert!(matches!(bindings.checked_current(&ledger, source, 0x5000),
+            Err(SourceIrpLedgerError::RetirementStarted)));
+        assert_eq!(bindings.rows.len(), 1);
+        assert!(matches!(&bindings.rows[0], RequestorBindingSlot::Active(current)
+            if current.reference.0 == 41));
     }
 
 }
