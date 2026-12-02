@@ -385,6 +385,7 @@ class InteractionRunner:
         self.halted = False
         self.last_failure = None
         self.search_result_rearms = 0
+        self.query_focus_absent = 0
         self._rearmed = False
 
     @property
@@ -483,10 +484,16 @@ class InteractionRunner:
                                            file=name)
                         self._record(receipt)
                         if not proof.passed:
+                            if step.name == "command-prompt-search" and not proof.fatal:
+                                self._observe_query_focus(name, proof.image_sha256)
                             if (not polling or proof.fatal
                                     or completed_at >= self.step_deadline):
-                                self.failures += 1
-                                self.halted = True
+                                if not self._rearm_lost_search_focus(step, name, proof):
+                                    self.failures += 1
+                                    self.halted = True
+                                else:
+                                    self._rearmed = False
+                                    break
                             else:
                                 interval = min(8, step.readiness_poll_seconds
                                                * 2 ** (self.poll_attempt - 1))
@@ -548,22 +555,32 @@ class InteractionRunner:
         return proof.passed
 
     def _rearm_command_prompt_search(self, frame):
+        self._rearm_search_sequence(frame, "start-menu",
+                                    "search result occluded before measured click",
+                                    close_menu=True)
+
+    def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu):
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
             raise RuntimeError("Command Prompt search result disappeared after bounded rearm")
         start = next((index for index, step in enumerate(self.script.steps)
-                      if step.name == "start-menu"), None)
+                      if step.name == restart_at), None)
         if start is None or start >= self.index:
-            raise RuntimeError("search result has no earlier Start menu step to rearm")
-        # Close any partly visible Start menu first. Its following ordinary
-        # click, focus and exact-query checkpoints must all pass again.
-        self.perform(chord_batches(("esc",)))
+            raise RuntimeError(f"search result has no earlier {restart_at} step to rearm")
+        if close_menu:
+            # The result was occluded before its click. Close any partly visible
+            # menu and repeat all ordinary visual gates from the Start button.
+            self.perform(chord_batches(("esc",)))
         self.search_result_rearms += 1
         self._record({"event": "rearm", "step": self.index + 1,
                       "from": self.script.steps[self.index].name,
                       "to": self.script.steps[start].name, "file": frame,
-                      "reason": "search result occluded before measured click"})
-        for name in ("start-menu", "search-focus", "command-prompt-search", "command-prompt"):
+                      "reason": reason})
+        stale = ("start-menu", "search-focus", "command-prompt-search", "command-prompt")
+        if restart_at == "search-focus":
+            stale = stale[1:]
+        for name in stale:
             self.checkpoints.pop(name, None)
+        self.query_focus_absent = 0
         self.index = start
         self.acted = False
         self.step_started_at = None
@@ -572,6 +589,43 @@ class InteractionRunner:
         self.last_capture = None
         self.next_at = self.clock() + SEARCH_RESULT_REARM_PAUSE
         self._rearmed = True
+
+    def _observe_query_focus(self, frame, query_digest):
+        check = self.checks.get("search-focus")
+        if check is None:
+            return
+        proof = check(frame)
+        if (proof.fatal or proof.image_name != frame or not proof.image_sha256.strip()
+                or proof.image_sha256 != query_digest):
+            raise RuntimeError("query focus proof does not identify the captured frame")
+        self.query_focus_absent = self.query_focus_absent + 1 if not proof.passed else 0
+        self._record({"event": "query-focus", "step": self.index + 1,
+                      "file": frame, "passed": proof.passed,
+                      "image_sha256": proof.image_sha256})
+
+    def _rearm_lost_search_focus(self, step, frame, query_proof):
+        if (step.name != "command-prompt-search" or self.query_focus_absent < 2
+                or self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS):
+            return False
+        check = self.checks.get("start-menu")
+        if check is None:
+            return False
+        menu = check(frame)
+        if (menu.fatal or menu.image_name != frame or not menu.image_sha256.strip()
+                or menu.image_sha256 != query_proof.image_sha256):
+            raise RuntimeError("search menu proof does not identify the captured frame")
+        self._record({"event": "query-menu", "step": self.index + 1,
+                      "file": frame, "passed": menu.passed,
+                      "image_sha256": menu.image_sha256})
+        if not menu.passed:
+            return False
+        # The query was never visibly entered and the Start menu remains open.
+        # Repeat only the measured focus click and exact-query checkpoints; no
+        # launcher click or acceptance result is inferred from the prior input.
+        self._rearm_search_sequence(frame, "search-focus",
+                                    "search focus lost after query input", close_menu=False)
+        self.checkpoints["start-menu"] = menu
+        return True
 
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False):
         if self.last_capture is None or self.cursor_probe is None:
