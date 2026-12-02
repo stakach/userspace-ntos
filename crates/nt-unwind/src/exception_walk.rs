@@ -424,6 +424,14 @@ impl ExceptionWalk {
         self
     }
 
+    /// Control PC that the next step will classify. A collided unwind resumes
+    /// from its saved dispatcher rather than the outer frame's control PC.
+    pub fn next_control_pc(&self) -> u64 {
+        self.pending_collision
+            .as_ref()
+            .map_or(self.state.control_pc, |dispatcher| dispatcher.control_pc)
+    }
+
     /// Unwind at most one frame, or suspend before calling its language handler.
     pub fn step(
         mut self,

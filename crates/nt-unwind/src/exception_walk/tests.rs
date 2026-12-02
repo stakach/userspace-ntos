@@ -487,6 +487,7 @@ fn collided_unwind_reinvokes_saved_handler_without_advancing_outer_frame() {
         let mut first = invoke(fixture.walk(mode).step(&fixture, &fixture).unwrap());
         first.collision = Some(saved_dispatcher(&first));
         let walk = continued(first.returned(3).unwrap());
+        assert_eq!(walk.next_control_pc(), BASE + 0x110);
         let second = invoke(walk.step(&fixture, &fixture).unwrap());
         assert_eq!(second.control_pc, BASE + 0x110);
         assert_eq!(second.establisher_frame, LOW);
@@ -529,6 +530,9 @@ fn collision_rejects_untrusted_image_function_handler_frame_and_scope() {
         }
         invocation.collision = Some(saved);
         let walk = continued(invocation.returned(3).unwrap());
+        if mutation == 0 {
+            assert_eq!(walk.next_control_pc(), BASE + 0x4000);
+        }
         let error = walk.step(&fixture, &fixture).unwrap_err();
         assert!(matches!(
             error,
@@ -1047,6 +1051,26 @@ fn returned_pc_is_classified_before_reading_next_stack_frame() {
         WalkError::ImageLookup(ExceptionImageError::UnknownImage)
     );
     assert_eq!(fixture.stack_reads.get(), reads);
+}
+
+#[test]
+fn later_image_refusal_preserves_the_exact_control_pc_and_subtype() {
+    let mut fixture = Fixture::new(0);
+    fixture.stack.insert(LOW + 0x18, 0xdead_beef);
+    let walk = continued(
+        fixture
+            .walk(WalkMode::Unwind {
+                target_frame: None,
+                target_ip: 0,
+                return_value: 0,
+            })
+            .step(&fixture, &fixture)
+            .unwrap(),
+    );
+    let failed_pc = walk.next_control_pc();
+    let error = walk.step(&fixture, &fixture).unwrap_err();
+    assert_eq!(failed_pc, 0xdead_beef);
+    assert_eq!(error, WalkError::ImageLookup(ExceptionImageError::UnknownImage));
 }
 
 #[test]

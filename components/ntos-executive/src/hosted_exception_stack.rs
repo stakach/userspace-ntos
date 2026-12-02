@@ -383,6 +383,22 @@ fn with_catalog<R>(
     }
 }
 
+/// Read-only identity of the driver's sealed catalog on this exact physical
+/// ingress. Failure to reauthenticate is diagnostic uncertainty, not authority
+/// to continue an unwind.
+pub(crate) fn driver_catalog_owner(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+) -> Option<(usize, HostedDomainIdentity)> {
+    if channel.caps.kind != crate::spawn_hosts::ReqKind::Irp {
+        return None;
+    }
+    let (instance, inst) = instance_for_pump_channel(channel, reply_cap)?;
+    let domain = instance_domain_identity(inst)?;
+    super::hosted_exception_images::with_catalog(instance, domain, |_| ())?;
+    Some((instance, domain))
+}
+
 pub(crate) fn fault_source_identity(
     channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
@@ -542,7 +558,11 @@ pub(crate) enum UnwindCaptureError {
     Target,
     Record,
     Context(RawContextCaptureError),
-    Walk(WalkError),
+    Walk {
+        error: WalkError,
+        control_pc: u64,
+        catalog_images: usize,
+    },
 }
 
 /// Writes can have an uncertain effect after the first word. The caller must wall the physical
@@ -818,6 +838,8 @@ pub(crate) fn capture_unwind_first_step(
                     information,
                 }
             };
+            let catalog_images = catalog.image_count();
+            let initial_control_pc = raw.rip();
             let mut walk = ExceptionWalk::new(
                 WalkMode::Unwind {
                     target_frame: (target_frame != 0).then_some(target_frame),
@@ -830,7 +852,11 @@ pub(crate) fn capture_unwind_first_step(
                 high,
                 64,
             )
-            .map_err(UnwindCaptureError::Walk)?
+            .map_err(|error| UnwindCaptureError::Walk {
+                error,
+                control_pc: initial_control_pc,
+                catalog_images,
+            })?
             .with_foreign_boundary(
                 linkage.image_base,
                 (linkage.foreign_call2_va - linkage.image_base) as u32,
@@ -840,9 +866,14 @@ pub(crate) fn capture_unwind_first_step(
                 (linkage.foreign_call16_va - linkage.image_base) as u32,
             );
             let step = loop {
+                let control_pc = walk.next_control_pc();
                 match walk
                     .step(catalog, reader)
-                    .map_err(UnwindCaptureError::Walk)?
+                    .map_err(|error| UnwindCaptureError::Walk {
+                        error,
+                        control_pc,
+                        catalog_images,
+                    })?
                 {
                     WalkStep::Continue(next) => walk = next,
                     WalkStep::Invoke(handler) => break FirstRaiseStep::Invoke(handler),

@@ -321,6 +321,15 @@ pub(crate) fn linkage(
     authenticated(channel, reply).map(|(_, state)| state.linkage)
 }
 
+/// The sealed catalog's exact provider generation for a still-authenticated
+/// physical lane. A PML4 or image count alone is not a catalog identity.
+pub(crate) fn catalog_owner(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply: u64,
+) -> Option<nt_provider_wait::ProviderDomainIdentity> {
+    authenticated(channel, reply).map(|(_, state)| state.provider)
+}
+
 pub(crate) fn with_catalog<R>(
     channel: &crate::spawn_hosts::PumpChannel,
     reply: u64,

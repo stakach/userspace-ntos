@@ -460,29 +460,80 @@ impl SehPump {
             )? {
                 Ok(first) => first,
                 Err(error) => {
-                    let reason = match error {
-                        stack::UnwindCaptureError::Packet => b"packet" as &[u8],
-                        stack::UnwindCaptureError::Sidecar => b"sidecar",
-                        stack::UnwindCaptureError::Caller => b"caller",
-                        stack::UnwindCaptureError::Target => b"target",
-                        stack::UnwindCaptureError::Record => b"record",
-                        stack::UnwindCaptureError::Context(_) => b"context",
-                        stack::UnwindCaptureError::Walk(error) => match error {
-                            nt_unwind::exception_walk::WalkError::BadStack => {
-                                b"walk-bad-stack" as &[u8]
-                            }
-                            nt_unwind::exception_walk::WalkError::UnwindData => b"walk-unwind-data",
-                            nt_unwind::exception_walk::WalkError::StackRead => b"walk-stack-read",
-                            nt_unwind::exception_walk::WalkError::BadFunctionTable => {
-                                b"walk-function-table"
-                            }
-                            nt_unwind::exception_walk::WalkError::ImageLookup(_) => b"walk-image",
-                            nt_unwind::exception_walk::WalkError::FrameLimit => b"walk-frame-limit",
-                            _ => b"walk-other",
-                        },
+                    use nt_unwind::exception_walk::{ExceptionImageError, WalkError};
+                    let (reason, walk_site): (&[u8], Option<(u64, usize)>) = match error {
+                        stack::UnwindCaptureError::Packet => (b"packet" as &[u8], None),
+                        stack::UnwindCaptureError::Sidecar => (b"sidecar", None),
+                        stack::UnwindCaptureError::Caller => (b"caller", None),
+                        stack::UnwindCaptureError::Target => (b"target", None),
+                        stack::UnwindCaptureError::Record => (b"record", None),
+                        stack::UnwindCaptureError::Context(_) => (b"context", None),
+                        stack::UnwindCaptureError::Walk {
+                            error, control_pc, catalog_images,
+                        } => {
+                            let reason: &[u8] = match error {
+                                WalkError::BadStack => b"walk-bad-stack" as &[u8],
+                                WalkError::UnwindData => b"walk-unwind-data",
+                                WalkError::StackRead => b"walk-stack-read",
+                                WalkError::BadFunctionTable => b"walk-function-table",
+                                WalkError::ImageLookup(ExceptionImageError::UnknownImage) =>
+                                    b"walk-unknown-image",
+                                WalkError::ImageLookup(ExceptionImageError::UnreadableImage) =>
+                                    b"walk-unreadable-image",
+                                WalkError::ImageLookup(ExceptionImageError::CorruptFunctionTable) =>
+                                    b"walk-corrupt-function-table",
+                                WalkError::FrameLimit => b"walk-frame-limit",
+                                _ => b"walk-other",
+                            };
+                            (reason, Some((control_pc, catalog_images)))
+                        }
                     };
                     crate::print_str(b"[fsd-seh] unwind capture refused: ");
                     crate::print_str(reason);
+                    if let Some((control_pc, catalog_images)) = walk_site {
+                        crate::print_str(b" pc=");
+                        crate::print_hex((control_pc >> 32) as u32);
+                        crate::print_hex(control_pc as u32);
+                        crate::print_str(b" tcb=");
+                        crate::print_u64(channel.tcb);
+                        crate::print_str(b" pml4=");
+                        crate::print_hex((channel.pml4 >> 32) as u32);
+                        crate::print_hex(channel.pml4 as u32);
+                        crate::print_str(b" reply=");
+                        crate::print_u64(reply);
+                        crate::print_str(b" badge=");
+                        crate::print_u64(badge);
+                        crate::print_str(b" images=");
+                        crate::print_u64(catalog_images as u64);
+                        match channel.caps.kind {
+                            crate::spawn_hosts::ReqKind::Syscall => {
+                                if let Some(owner) =
+                                    crate::win32k_seh_image::catalog_owner(channel, reply)
+                                {
+                                    crate::print_str(b" catalog=win32k domain/gen=");
+                                    crate::print_u64(owner.domain);
+                                    crate::print_str(b"/");
+                                    crate::print_u64(owner.generation);
+                                } else {
+                                    crate::print_str(b" catalog=unavailable");
+                                }
+                            }
+                            crate::spawn_hosts::ReqKind::Irp => {
+                                if let Some((instance, domain)) =
+                                    stack::driver_catalog_owner(channel, reply)
+                                {
+                                    crate::print_str(b" catalog=driver instance/domain/cookie=");
+                                    crate::print_u64(instance as u64);
+                                    crate::print_str(b"/");
+                                    crate::print_u64(domain.domain_id.raw());
+                                    crate::print_str(b"/");
+                                    crate::print_u64(domain.cookie);
+                                } else {
+                                    crate::print_str(b" catalog=unavailable");
+                                }
+                            }
+                        }
+                    }
                     crate::print_str(b"\n");
                     return None;
                 }
