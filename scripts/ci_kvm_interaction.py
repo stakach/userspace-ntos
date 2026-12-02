@@ -194,6 +194,9 @@ def parse_script(document):
         if (any(action[0] == CONDITIONAL_POINTER_ACTION for action in parsed_actions)
                 and poll is None):
             raise ValueError(f"{field} conditional click requires a readiness poll")
+        if (any(action[0] == VERIFIED_TEXT_POINTER_ACTION for action in parsed_actions)
+                and poll is None):
+            raise ValueError(f"{field} verified text click requires a readiness poll")
         steps.append(Step(name, parsed_actions, wait, poll))
     return Script(screen, settle, tuple(steps), arm)
 
@@ -497,7 +500,8 @@ class InteractionRunner:
                 if action[0] in (VERIFIED_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION,
                                  CONDITIONAL_POINTER_ACTION):
                     button_sent = self._verified_click(
-                        step, action[1], skip_if_ready=action[0] == CONDITIONAL_POINTER_ACTION,
+                        step, action[1], skip_if_ready=action[0] in (
+                            CONDITIONAL_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION),
                         text_edit=action[0] == VERIFIED_TEXT_POINTER_ACTION)
                     if self.halted:
                         return

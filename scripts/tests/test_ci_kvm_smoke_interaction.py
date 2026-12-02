@@ -132,6 +132,15 @@ class ParseScriptTests(unittest.TestCase):
             parse_script({"screen": profile["screen"], "settle_seconds": 0,
                           "steps": [search]})
 
+    def test_verified_text_click_requires_post_step_readiness_poll(self):
+        # A positive pre-click caret can skip a button, but typing still needs
+        # a separate fresh-frame focus checkpoint after the action.
+        focus = {"name": "search-focus", "actions": [
+            {"verified_text_click": [100, 690]}], "wait_seconds": 12}
+        with self.assertRaisesRegex(ValueError, "verified text click requires a readiness poll"):
+            parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                          "steps": [focus]})
+
     def test_document_parses_to_ordered_steps(self):
         script = parse_script(DOCUMENT)
         self.assertEqual([step.name for step in script.steps], ["baseline", "start-menu", "ver"])
@@ -476,6 +485,61 @@ class InteractionRunnerTests(unittest.TestCase):
                           if receipt["event"] == "focus-precheck"], [False, True])
         self.assertEqual([receipt["button_sent"] for receipt in receipts
                           if receipt.get("kind") == "verified_click_if_needed"], [False])
+
+    def test_recorded_prefocused_search_edit_skips_verified_text_click(self):
+        # KVM 46792194842: the neutral frame already showed the insertion caret.
+        # The production text-click action nevertheless forced a button, after
+        # which two identical frames had no caret and the seven-step gate stopped.
+        # The recorded earlier blink pair exercises the same physical focus
+        # evidence and requires a second positive frame before typing.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": [100, 690]}],
+                                    "wait_seconds": 30, "readiness_poll_seconds": 1.5},
+                                   {"name": "command-prompt-search", "actions": [
+                                       {"type": "command"}], "wait_seconds": 0}]})
+        fixtures = Path(__file__).parent / "fixtures"
+        frames = iter(("search_focus_aim35_46254068625.ppm.gz",
+                       "search_focus_neutral_46254068625.ppm.gz",
+                       "search_focus_aim35_46254068625.ppm.gz",
+                       "search_focus_neutral_46254068625.ppm.gz"))
+
+        def prove(name):
+            crop = gzip.decompress((fixtures / next(frames)).read_bytes())
+            _, _, _, pixels = crop.split(b"\n", 3)
+            return VisualProof(contains_search_focus_caret(
+                12, 23, pixels, origin=(12, 678)), image_name=name,
+                image_sha256=hashlib.sha256(crop).hexdigest())
+
+        runner = InteractionRunner(
+            script, self.performed.append, self.captured.append, self.log, self.clock,
+            checks={"search-focus": prove},
+            cursor_probe=lambda *_args: self.fail("focused edit must not aim or click"),
+            text_cursor_probe=lambda *_args: self.fail("focused edit needs no text pointer"))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.index, 1)
+        self.assertFalse(any(event["type"] in ("btn", "key") for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.clock.now = 2
+        runner.advance(2)
+        self.assertFalse(any(event["type"] == "key" for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.clock.now = 4
+        runner.advance(4)
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.finished)
+        self.assertFalse(any(event["type"] == "btn" for batch in self.performed
+                             for events, _ in batch for event in events))
+        self.assertEqual(sum(event["type"] == "key" for batch in self.performed
+                             for events, _ in batch for event in events), 14)
+        receipts = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([receipt["passed"] for receipt in receipts
+                          if receipt["event"] == "focus-precheck"], [False, True])
+        self.assertEqual([receipt["button_sent"] for receipt in receipts
+                          if receipt.get("kind") == "verified_text_click"], [False])
 
     def test_low_gain_requires_matching_axes_and_pointing_arrow(self):
         neutral, target = (0, 767), (925, 100)
@@ -1200,7 +1264,13 @@ class InteractionRunnerTests(unittest.TestCase):
 
         def caret(name):
             events.append(("caret", name))
-            return VisualProof(True, image_name=name, image_sha256="post-click-caret-sha")
+            # This fixture begins unfocused. The neutral/precheck frames must
+            # fail so the measured I-beam still authorizes one click; only the
+            # later readiness frame may pass focus to the typing step.
+            focused = not (name.endswith("-neutral.ppm")
+                           or "-focus-precheck-" in name)
+            return VisualProof(focused, image_name=name,
+                               image_sha256="post-click-caret-sha")
 
         runner = InteractionRunner(
             script, perform, capture, self.log, self.clock,
@@ -1224,7 +1294,10 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertFalse(any(entry[0] == "typing" for entry in events))
         self.clock.now = 1
         runner.advance(1)
-        caret_index = next(i for i, entry in enumerate(events) if entry[0] == "caret")
+        caret_index = next(i for i, entry in enumerate(events)
+                           if entry[0] == "caret" and not (
+                               entry[1].endswith("-neutral.ppm")
+                               or "-focus-precheck-" in entry[1]))
         typing_index = next(i for i, entry in enumerate(events) if entry[0] == "typing")
         self.assertLess(button_index, caret_index)
         self.assertLess(caret_index, typing_index)
