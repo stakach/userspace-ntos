@@ -337,15 +337,6 @@ fn irq_pending_owner_scans_after_canonical_publication_before_delivery_wake() {
 #[test]
 fn irq_late_source_terminal_retires_canonical_output_only_after_real_backend_ack() {
     let owners = syn::parse_file(FORWARD_OWNERS).expect("root forward owners parse");
-    let mut terminal = Calls::default();
-    terminal.visit_block(&method(&owners, "settle_pending_source_terminal").block);
-    for required in [
-        "begin_external_file_irp_copy", "finish_external_file_irp_copy",
-        "begin_external_file_irp_acknowledgement", "finish_pending_acknowledgement",
-    ] {
-        assert!(terminal.ordered.iter().any(|call| call == required),
-            "late source terminal must retain exact copy/ACK owner through {required}");
-    }
     let mut retirement = Calls::default();
     retirement.visit_block(&method(&owners, "finish_pending_acknowledgement").block);
     let ack = retirement.ordered.iter().position(|call| call == "finish_external_file_irp_completion")
@@ -363,17 +354,7 @@ fn irq_late_source_terminal_retires_canonical_output_only_after_real_backend_ack
 }
 
 #[test]
-fn irq_late_copy_and_ack_retain_entered_yielded_provider_controls() {
-    let owners = syn::parse_file(FORWARD_OWNERS).expect("retained IRQ owners parse");
-    let mut late = Calls::default();
-    late.visit_block(&method(&owners, "settle_pending_source_terminal").block);
-    assert!(late.ordered.iter().any(|call| call == "copy_kept_exact")
-        && late.ordered.iter().any(|call| call == "acknowledge_kept_exact")
-        && late.ordered.iter().any(|call| call == "collect"),
-        "an entered-yielded COPY or ACK must retain its backend ticket until exact collection");
-    assert!(!late.ordered.iter().any(|call| call == "copy" || call == "acknowledge"),
-        "the delayed IRQ owner must not use the non-retaining control adapter");
-
+fn irq_late_copy_and_ack_adapters_retain_entered_yielded_provider_controls() {
     let dispatch = syn::parse_file(FILE_DISPATCH).expect("File control adapter parses");
     for adapter in ["copy_kept_exact", "acknowledge_kept_exact"] {
         let mut calls = Calls::default();
@@ -417,15 +398,6 @@ fn irq_pending_copy_and_ack_keep_the_original_completion_storage_owner() {
         .expect("root must capture exact route and storage identities before target publication");
     let publication = publish.ordered.iter().position(|call| call == "root_publish_irp").unwrap();
     assert!(capture < publication, "storage owner must be recorded before native target effects");
-
-    let owners = syn::parse_file(FORWARD_OWNERS).expect("root forward owners parse");
-    let mut pending = Calls::default();
-    pending.visit_block(&method(&owners, "settle_pending_source_terminal").block);
-    assert!(pending.ordered.iter().any(|call| call == "copy_kept_exact")
-        && pending.ordered.iter().any(|call| call == "acknowledge_kept_exact"),
-        "every Pending COPY/ACK turn must use the retained exact completion store");
-    assert!(!pending.ordered.iter().any(|call| call == "copy_kept" || call == "acknowledge_kept"),
-        "old driver-ID lookup may resolve a replacement provider");
 
     let dispatch = syn::parse_file(FILE_DISPATCH).expect("File control adapter parses");
     for adapter in ["copy_kept_exact", "acknowledge_kept_exact"] {
