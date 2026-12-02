@@ -1317,19 +1317,37 @@ pub(crate) unsafe fn trace_autonomous_candidates() {
     }
 }
 
-pub(crate) unsafe fn receive_owner(route: PeerRoute) -> Result<IngressExecutionOwner, Error> {
+/// Read-only receive preflight for a retained continuation. `None` means another execution
+/// owner still fences the route; the caller keeps its exact Reply and retries after that owner
+/// parks. A bad physical route or same-lane dispatch identity is a refusal, not a busy wait.
+pub(crate) unsafe fn receive_owner_for_retry(
+    route: PeerRoute,
+) -> Result<Option<IngressExecutionOwner>, Error> {
     if resolve(route, false).is_none() {
         return Err(Error::PhysicalIdentity);
     }
     if lanes().running() == Some(route.identity().lane) {
-        let result = dispatch(route).map(IngressExecutionOwner::Dispatch);
-        if result.is_err() { trace_receive_owner_refusal(route, b"same-lane-dispatch"); }
-        result
+        dispatch(route).map(|dispatch| Some(IngressExecutionOwner::Dispatch(dispatch)))
     } else if !lanes().execution_busy() {
-        Ok(IngressExecutionOwner::Idle)
+        Ok(Some(IngressExecutionOwner::Idle))
     } else {
-        trace_receive_owner_refusal(route, b"other-execution");
-        Err(Error::Admission)
+        Ok(None)
+    }
+}
+
+pub(crate) unsafe fn receive_owner(route: PeerRoute) -> Result<IngressExecutionOwner, Error> {
+    match receive_owner_for_retry(route) {
+        Ok(Some(owner)) => Ok(owner),
+        Ok(None) => {
+            trace_receive_owner_refusal(route, b"other-execution");
+            Err(Error::Admission)
+        }
+        Err(error) => {
+            if lanes().running() == Some(route.identity().lane) {
+                trace_receive_owner_refusal(route, b"same-lane-dispatch");
+            }
+            Err(error)
+        }
     }
 }
 

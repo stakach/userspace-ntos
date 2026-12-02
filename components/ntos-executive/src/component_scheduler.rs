@@ -1498,6 +1498,26 @@ fn trace_connect_child_result(stage: u64, result: &crate::spawn_hosts::PumpResul
 
 static CONNECT_CHILD_YIELD_PROBE_REPLY: AtomicU64 = AtomicU64::new(0);
 
+fn trace_nested_child_receive_defer(
+    pending: &PendingChildWorkRestore,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    let running = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime::hold_snapshot().running };
+    let inner = pending.inner_ticket.map(|ticket| ticket.identity());
+    print_str(b"[nested-child-receive-defer] outer-route/outer-epoch/inner-route/inner-epoch/running-lane/running-gen/reply=");
+    for value in [route.badge(), pending.dispatch.epoch(),
+        inner.map_or(0, |identity| identity.route().badge()),
+        inner.map_or(0, |identity| identity.dispatch().epoch()),
+        running.map_or(0, |owner| u64::from(owner.lane.index)),
+        running.map_or(0, |owner| owner.lane.generation),
+        pending.result.reply_cap] {
+        print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 /// Only copied scalar state is read inside the isolated receive. The retained Reply selects
 /// the exact child whose repeated scheduler yields were observed after Hook completion.
 pub(crate) fn trace_connect_child_receive_yield(
@@ -1582,6 +1602,42 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             return HostedPumpRestore::ChildWorkPending(pending);
         }
     }
+    if pending.mode == PendingReceiveMode::ChildWork {
+        let bits = match crate::spawn_hosts::nested_child_receive_preflight_bits(
+            route, pending.dispatch, &pending.channel, &pending.result,
+            pending.inner_receipt.as_ref(),
+        ) {
+            Some(bits) => bits,
+            None => {
+                pending.retryable = false;
+                trace_connect_child_restore(8, &pending);
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+        };
+        let another_execution_owner = match runtime::receive_owner_for_retry(route) {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => {
+                pending.retryable = false;
+                trace_connect_child_restore(8, &pending);
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+        };
+        match nt_component_suspension::nested_child_receive_disposition(
+            bits, another_execution_owner,
+        ) {
+            nt_component_suspension::NestedChildReceiveDisposition::Receive => {}
+            nt_component_suspension::NestedChildReceiveDisposition::Defer => {
+                trace_nested_child_receive_defer(&pending, route);
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+            nt_component_suspension::NestedChildReceiveDisposition::Refuse(_) => {
+                pending.retryable = false;
+                trace_connect_child_restore(8, &pending);
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+        }
+    }
     // Nested tickets may be restored while a different owner still holds the
     // same provider's physical projection. This is a known wait, not a stale
     // identity: retain the exact Reply and continuation until that owner restores.
@@ -1600,7 +1656,8 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
     let receive = match pending.mode {
         PendingReceiveMode::ChildWork =>
             crate::spawn_hosts::component_pump_continue_nested_child_work_receive(
-                &pending.channel, &pending.result, pending.inner_receipt.take(),
+                route, pending.dispatch, &pending.channel, &pending.result,
+                pending.inner_receipt.take(),
             ),
         PendingReceiveMode::NestedRestore =>
             crate::spawn_hosts::component_pump_continue_nested_restore_receive(

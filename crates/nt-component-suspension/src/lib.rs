@@ -47,6 +47,7 @@ mod message;
 mod service_wait;
 mod primary_wait;
 mod primary_child_work;
+mod nested_child_receive;
 mod no_entry_admission_wait;
 pub use no_entry_admission_wait::{
     NoEntryAdmissionOutcome, NoEntryAdmissionSource, NoEntryAdmissionWait,
@@ -63,6 +64,10 @@ pub use nested_child_redrive::{
 pub use primary_wait::{primary_dispatch_parked, primary_dispatch_suspended_with_wait};
 pub use primary_child_work::{
     primary_child_work_divertible, PrimaryChildWorkObservation, RetainedChildWorkParent,
+};
+pub use nested_child_receive::{
+    nested_child_receive_disposition, nested_child_receive_refusal_bits,
+    NestedChildReceiveDisposition, NestedChildReceiveFlags, NestedChildReceiveObservation,
 };
 mod resume_refusal;
 pub use resume_refusal::RefusedClientDelivery;

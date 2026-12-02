@@ -3443,10 +3443,55 @@ pub(crate) unsafe fn component_pump_continue_claimed_gui_copyout_reply(
     )
 }
 
+/// Value-only check shared by the scheduler's pre-entry gate and the receive half's final
+/// revalidation. The inner parent is authenticated by its exact ticket/receipt, independently of
+/// the outer channel's route. This check neither sends a Reply nor receives a Call.
+pub(crate) unsafe fn nested_child_receive_preflight_bits(
+    expected_route: nt_component_suspension::peer_registry::PeerRoute,
+    expected_dispatch: nt_component_suspension::LaneDispatchIdentity,
+    ch: &PumpChannel,
+    previous: &PumpResult,
+    restored: Option<&shared_ingress::owner::runtime::nested::ChildWorkParentRestored>,
+) -> Option<u64> {
+    use shared_ingress::owner::runtime;
+    let Some(NestedChildWorkState::Ready(yielded)) = previous.nested_child_work else { return None };
+    let observed_route = runtime::channel_route(ch).ok().flatten();
+    let observed_dispatch = observed_route.and_then(|route| runtime::dispatch(route).ok());
+    // A refused receive has no replay authority. Keep each preflight fact distinct so a
+    // retained child can be diagnosed without guessing from its later Reply ACK.
+    Some(nt_component_suspension::nested_child_receive_refusal_bits(
+        nt_component_suspension::NestedChildReceiveObservation {
+            parent: yielded.parent,
+            restored: restored.map(|receipt| receipt.ticket()),
+            expected_outer_route: expected_route,
+            observed_outer_route: observed_route,
+            expected_outer_dispatch: expected_dispatch,
+            observed_outer_dispatch: observed_dispatch,
+            previous_reply: previous.reply_cap, channel_reply: ch.reply_cap,
+            current_reply: runtime::current_reply(expected_route).ok(),
+            flags: nt_component_suspension::NestedChildReceiveFlags {
+                completed: previous.completed,
+                callback_suspended: previous.callback_suspended,
+                provider_wait_suspended: previous.provider_wait_suspended(),
+                lpc_wait_suspended: previous.lpc_wait_suspended,
+                scheduler_yielded: previous.scheduler_yielded,
+                receive_yielded: previous.receive_yield().is_some(),
+                root_ingress_yielded: previous.root_ingress_yield().is_some(),
+                service_wait_yielded: previous.service_wait_yield.is_some(),
+                maintenance_yielded: previous.maintenance_yield.is_some(),
+                nested_restore_yielded: previous.nested_restore_yield.is_some(),
+                nested_restore_quarantined: previous.nested_restore_quarantined.is_some(),
+            },
+        },
+    ))
+}
+
 /// Continue only the receive half of an intentional child-work handoff. The outer owner must
 /// first run one child and physically restore the exact inner parent. A refusal returns the
 /// positive restore receipt to that owner, so it can retry without replaying ReplyRequest.
 pub(crate) unsafe fn component_pump_continue_nested_child_work_receive(
+    expected_route: nt_component_suspension::peer_registry::PeerRoute,
+    expected_dispatch: nt_component_suspension::LaneDispatchIdentity,
     ch: &PumpChannel,
     previous: &PumpResult,
     restored: Option<shared_ingress::owner::runtime::nested::ChildWorkParentRestored>,
@@ -3455,40 +3500,16 @@ pub(crate) unsafe fn component_pump_continue_nested_child_work_receive(
     let Some(NestedChildWorkState::Ready(yielded)) = previous.nested_child_work else {
         return Err((nt_process::STATUS_INVALID_PARAMETER, restored));
     };
-    let route = match runtime::channel_route(ch) {
-        Ok(Some(route)) => route,
-        _ => return Err((nt_process::STATUS_INVALID_PARAMETER, restored)),
+    let refusal_bits = match nested_child_receive_preflight_bits(
+        expected_route, expected_dispatch, ch, previous, restored.as_ref(),
+    ) {
+        Some(bits) => bits,
+        None => return Err((nt_process::STATUS_INVALID_PARAMETER, restored)),
     };
-    // A refused receive has no replay authority. Keep each preflight fact distinct so a
-    // retained child can be diagnosed without guessing from its later Reply ACK.
-    let (parent_shape, parent_ticket, parent_route, parent_dispatch) =
-        match (yielded.parent, restored.as_ref()) {
-            (None, None) => (false, false, false, false),
-            (Some(ticket), Some(receipt)) => (
-                false,
-                ticket != receipt.ticket(),
-                ticket.identity().route() != route,
-                runtime::dispatch(route).ok() != Some(ticket.identity().dispatch()),
-            ),
-            _ => (true, false, false, false),
-        };
-    let refused = [
-        parent_shape, parent_ticket, parent_route, parent_dispatch,
-        previous.reply_cap == 0, previous.reply_cap != ch.reply_cap,
-        runtime::current_reply(route).ok() != Some(previous.reply_cap),
-        previous.completed, previous.callback_suspended,
-        previous.provider_wait_suspended(), previous.lpc_wait_suspended,
-        previous.scheduler_yielded, previous.receive_yield().is_some(),
-        previous.root_ingress_yield().is_some(), previous.service_wait_yield.is_some(),
-        previous.maintenance_yield.is_some(), previous.nested_restore_yield.is_some(),
-        previous.nested_restore_quarantined.is_some(),
-    ];
-    let refusal_bits = refused.into_iter().enumerate().fold(0u64, |bits, (bit, refusal)| {
-        bits | (u64::from(refusal) << bit)
-    });
     if refusal_bits != 0 {
         static REFUSALS: AtomicU64 = AtomicU64::new(0);
         if REFUSALS.fetch_add(1, Ordering::Relaxed) < 32 {
+            let route = expected_route;
             crate::print_str(b"[nested-child-receive-refusal] route/dispatch/lane/gen/reply/channel-reply/bits/parent-ticket/receipt-ticket=");
             for value in [route.badge(),
                 runtime::dispatch(route).ok().map_or(0, |dispatch| dispatch.epoch()),
