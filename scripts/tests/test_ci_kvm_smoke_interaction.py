@@ -46,9 +46,41 @@ def recorded_occlusion_frames(root):
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
-    def test_query_delivery_after_recorded_first_char_latency_still_gets_visual_gate(self):
-        # In KVM 46919891478 only the first Explorer WM_CHAR appeared near
-        # the old ten-second deadline. A later exact visual query must still
+    def test_focus_readiness_outlives_recorded_late_button_delivery(self):
+        # KVM 46926723388 published the search click's button-up near the old
+        # 12-second caret deadline. Keep polling for a genuine caret after it.
+        fixture = Path(__file__).parent / "fixtures" / "search_focus_loss_46911454368"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            absent = gzip.decompress((fixture / "query_late.ppm.gz").read_bytes())
+            focused = gzip.decompress((fixture / "focused.ppm.gz").read_bytes())
+            clock = [0.0]
+            def capture(name):
+                (root / name).write_bytes(focused if clock[0] >= 20.0 else absent)
+            loaded = load_script(DEFAULT_SCRIPT)
+            script = Script(loaded.screen, loaded.settle_seconds, loaded.steps[:4], loaded.arm)
+            runner = InteractionRunner(script, lambda _batches: None, capture,
+                                       root / "interaction.jsonl", clock=lambda: clock[0],
+                                       checks={"search-focus":
+                                               lambda name: prove_search_focus(root / name)})
+            runner.arm(0.0)
+            runner.index = next(i for i, step in enumerate(script.steps)
+                                if step.name == "search-focus")
+            runner.acted = True  # The verified click has already been sent.
+            runner.step_started_at = 0.0
+            runner.step_deadline = script.steps[runner.index].wait_seconds
+            runner.next_at = script.steps[runner.index].readiness_poll_seconds
+            for _ in range(12):
+                if runner.halted or runner.index != 3:
+                    break
+                clock[0] = runner.next_at
+                runner.advance(clock[0])
+            self.assertFalse(runner.halted, (root / "interaction.jsonl").read_text())
+            self.assertTrue(runner.checkpoints["search-focus"].passed)
+
+    def test_query_delivery_after_recorded_char_latency_still_gets_visual_gate(self):
+        # In KVM 46919891478 a sampled Explorer WM_CHAR appeared near the old
+        # ten-second deadline. A later exact visual query must still
         # pass promptly, while the timeout remains bounded.
         fixture = (Path(__file__).parent / "fixtures" / "search_focus_loss_46911454368"
                    / "focused.ppm.gz")

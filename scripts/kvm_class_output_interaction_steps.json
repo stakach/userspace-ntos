@@ -6,7 +6,7 @@
     {"name": "baseline", "actions": [], "wait_seconds": 0},
     {"name": "desktop-pointer", "actions": [{"verified_click": [925, 100]}], "wait_seconds": 0},
     {"name": "start-menu", "actions": [{"click": [28, 743]}], "wait_seconds": 60, "readiness_poll_seconds": 2},
-    {"name": "search-focus", "actions": [{"verified_text_click": [100, 690]}], "wait_seconds": 12, "readiness_poll_seconds": 1.5},
+    {"name": "search-focus", "actions": [{"verified_text_click": [100, 690]}], "wait_seconds": 60, "readiness_poll_seconds": 1.5},
     {"name": "command-prompt-search", "actions": [{"type": "command"}], "wait_seconds": 60, "readiness_poll_seconds": 2},
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "class-output-probe", "actions": [{"type": "class_output_probe.exe\n"}], "wait_seconds": 30},

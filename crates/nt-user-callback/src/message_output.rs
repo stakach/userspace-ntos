@@ -7,6 +7,10 @@ use crate::{
 
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_NCLBUTTONDOWN: u32 = 0x00a1;
+const WM_NCLBUTTONUP: u32 = 0x00a2;
+const WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
 
 /// One fully published mouse message returned to a USER message loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +63,9 @@ pub fn published_left_button_message(
         return None;
     }
     let message = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    if !matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+    if !matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+        | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK)
+    {
         return None;
     }
     Some(PublishedMouseMessage {
@@ -155,6 +161,21 @@ mod tests {
         assert_eq!(published_left_button_message(
             NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
         ).map(|message| message.message), Some(WM_LBUTTONUP));
+    }
+
+    #[test]
+    fn mouse_receipt_observes_transformed_left_button_down() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x300feu64.to_le_bytes());
+        bytes[0x24..0x28].copy_from_slice(&100i32.to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&690i32.to_le_bytes());
+        for message in [0x0203u32, 0x00a1, 0x00a2, 0x00a3] {
+            bytes[8..12].copy_from_slice(&message.to_le_bytes());
+            assert_eq!(published_left_button_message(
+                NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+            ).map(|observed| (observed.hwnd, observed.message, observed.x, observed.y)),
+                       Some((0x300fe, message, 100, 690)));
+        }
     }
 
     #[test]
