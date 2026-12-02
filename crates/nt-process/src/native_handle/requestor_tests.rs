@@ -291,3 +291,90 @@ fn retained_pair_validation_survives_manager_move_and_bootstrap_root_release() {
     owner.release(&mut moved).unwrap();
     assert_eq!(counts(&moved, caller), (0, 0));
 }
+
+#[test]
+fn irp_requestor_retains_original_thread_and_both_apc_processes_until_separate_release() {
+    let (mut pm, caller) = fixture();
+    let attached_pid = pm.create_process("attached", None, None);
+    assert!(pm.publish_process_kernel_object(attached_pid, 0x5000));
+    let attached = pm.attach_native_handle_caller(caller, attached_pid).unwrap();
+    let mut owner = pm.reference_native_irp_requestor(attached).unwrap();
+    assert_eq!(owner.thread_body(), Some(0x4000));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 0), Ok(Some(0x3000)));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 1), Ok(Some(0x5000)));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 2), Ok(None));
+    assert_eq!(counts(&pm, caller), (1, 1));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 1);
+    assert_eq!(owner.validate(&pm), Ok(()));
+
+    // The caller can detach or exit after capture; both identities stay owned by this IRP.
+    pm.terminate_thread(caller.original_thread().thread_id(), 0).unwrap();
+    assert_eq!(owner.validate(&pm), Ok(()));
+    assert!(!pm.can_reclaim_thread(caller.original_thread().thread_id()));
+    assert_eq!(pm.process_object_delete_blockers(attached_pid).unwrap()
+        .process_kernel_pointer_references, 1);
+    owner.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (0, 0));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 0);
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 1), Err(STATUS_INVALID_HANDLE));
+}
+
+#[test]
+fn irp_requestor_attached_identity_is_generation_checked_and_release_is_atomic() {
+    let (mut pm, caller) = fixture();
+    let attached_pid = pm.create_process("attached", None, None);
+    assert!(pm.publish_process_kernel_object(attached_pid, 0x5000));
+    let attached = pm.attach_native_handle_caller(caller, attached_pid).unwrap();
+    let mut owner = pm.reference_native_irp_requestor(attached).unwrap();
+    let original_counts = counts(&pm, caller);
+    pm.processes.get_mut(&attached_pid).unwrap().creation_sequence += 1;
+    assert_eq!(owner.validate(&pm), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 1), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(owner.release(&mut pm), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(counts(&pm, caller), original_counts);
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 1);
+    pm.processes.get_mut(&attached_pid).unwrap().creation_sequence -= 1;
+    owner.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (0, 0));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 0);
+}
+
+#[test]
+fn irp_requestor_same_process_attachment_shares_its_retained_process() {
+    let (mut pm, caller) = fixture();
+    let same = pm.attach_native_handle_caller(caller, caller.effective_process()).unwrap();
+    let mut owner = pm.reference_native_irp_requestor(same).unwrap();
+    assert_eq!(counts(&pm, caller), (1, 1));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 0), Ok(Some(0x3000)));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 1), Ok(Some(0x3000)));
+    owner.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (0, 0));
+    assert_eq!(owner.release(&mut pm), Err(STATUS_INVALID_HANDLE));
+}
+
+#[test]
+fn irp_requestor_attached_preflight_and_release_never_partially_change_counts() {
+    let (mut pm, caller) = fixture();
+    let attached_pid = pm.create_process("attached", None, None);
+    assert!(pm.publish_process_kernel_object(attached_pid, 0x5000));
+    let attached = pm.attach_native_handle_caller(caller, attached_pid).unwrap();
+    let user = pm.capture_native_handle_caller(caller.original_thread(), AccessMode::UserMode).unwrap();
+    assert_eq!(pm.reference_native_irp_requestor(user).unwrap_err(), STATUS_ACCESS_DENIED);
+    pm.processes.get_mut(&attached_pid).unwrap().kernel_pointer_references = u32::MAX;
+    assert_eq!(pm.reference_native_irp_requestor(attached).unwrap_err(),
+        crate::STATUS_INSUFFICIENT_RESOURCES);
+    assert_eq!(counts(&pm, caller), (0, 0));
+    pm.processes.get_mut(&attached_pid).unwrap().kernel_pointer_references = 0;
+    let mut owner = pm.reference_native_irp_requestor(attached).unwrap();
+    let (mut foreign, _) = fixture();
+    assert_eq!(owner.release(&mut foreign), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(counts(&pm, caller), (1, 1));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 1);
+    pm.processes.get_mut(&attached_pid).unwrap().kernel_pointer_references = 0;
+    assert_eq!(owner.release(&mut pm), Err(STATUS_INVALID_PARAMETER));
+    assert_eq!(counts(&pm, caller), (1, 1));
+    pm.processes.get_mut(&attached_pid).unwrap().kernel_pointer_references = 1;
+    owner.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (0, 0));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 0);
+}

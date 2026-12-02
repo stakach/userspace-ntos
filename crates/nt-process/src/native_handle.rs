@@ -286,6 +286,75 @@ impl NativeThreadProcessReference {
     }
 }
 
+/// An IRP's original ETHREAD and the process selected by its APC environment.
+/// The original process is retained too, because OriginalApcEnvironment remains a valid
+/// query while the IRP is outstanding. A foreign attachment owns one additional EPROCESS
+/// reference; a same-process attachment shares the original process reference.
+#[must_use = "release every IRP requestor reference through its original ProcessManager"]
+#[derive(Debug)]
+pub struct NativeIrpRequestorReference {
+    original: NativeThreadProcessReference,
+    attached: Option<(ProcessId, u64)>,
+    effective: Option<NativeObjectReference>,
+}
+
+impl NativeIrpRequestorReference {
+    pub const fn thread_body(&self) -> Option<u64> { self.original.thread_body() }
+    pub const fn thread_lifetime(&self) -> ThreadLifetime { self.original.thread_lifetime() }
+    pub const fn is_held(&self) -> bool { self.original.is_held() }
+
+    /// Resolve the process body only after validating the retained physical identities and
+    /// captured attachment generation against the canonical manager.
+    pub fn checked_process_body_for_apc_environment(
+        &self,
+        pm: &ProcessManager,
+        environment: u8,
+    ) -> Result<Option<u64>, u32> {
+        self.validate(pm)?;
+        Ok(match environment {
+            0 => self.original.process_body(),
+            1 => match &self.effective {
+                Some(process) => Some(process.body()),
+                None => self.original.process_body(),
+            },
+            _ => None,
+        })
+    }
+
+    /// Validate the captured attachment generation without requiring the original caller
+    /// or attached process to remain runnable after the IRP was built.
+    pub fn validate(&self, pm: &ProcessManager) -> Result<(), u32> {
+        self.original.validate(pm)?;
+        if let Some((pid, generation)) = self.attached {
+            if pm.processes.get(&pid).map(|p| p.creation_sequence) != Some(generation) {
+                return Err(STATUS_INVALID_HANDLE);
+            }
+        }
+        if let Some(effective) = &self.effective {
+            effective.validate(pm)?;
+            let HandleObject::Process(pid) = effective.object else { return Err(STATUS_INVALID_HANDLE); };
+            if self.attached.map(|(attached, _)| attached) != Some(pid)
+                || pm.processes.get(&pid).ok_or(STATUS_INVALID_HANDLE)?.kernel_pointer_references
+                    <= pm.initial_system_process_reference_floor(pid)
+            { return Err(STATUS_INVALID_PARAMETER); }
+        }
+        Ok(())
+    }
+
+    /// All three reference floors and exact generations are checked before any decrement.
+    /// On failure this move-only owner remains intact for a later explicit retry.
+    pub fn release(&mut self, pm: &mut ProcessManager) -> Result<(), u32> {
+        self.validate(pm)?;
+        self.original.release(pm)?;
+        if let Some(effective) = &mut self.effective {
+            let HandleObject::Process(pid) = effective.object else { unreachable!() };
+            pm.processes.get_mut(&pid).unwrap().kernel_pointer_references -= 1;
+            effective.held = false;
+        }
+        Ok(())
+    }
+}
+
 impl NativeObjectReference {
     pub const fn body(&self) -> u64 {
         self.body
@@ -792,6 +861,39 @@ impl ProcessManager {
             return Err(STATUS_ACCESS_DENIED);
         }
         self.reference_original_native_requestor(caller)
+    }
+
+    /// Acquire the IRP's original thread/process plus its attached effective process, if
+    /// distinct. Every fallible preflight occurs before the original pair changes a count.
+    pub fn reference_native_irp_requestor(
+        &mut self,
+        caller: NativeHandleCaller,
+    ) -> Result<NativeIrpRequestorReference, u32> {
+        self.validate_native_handle_caller(caller)?;
+        if caller.mode != AccessMode::KernelMode { return Err(STATUS_ACCESS_DENIED); }
+        let attached = caller.attached_sequence.map(|generation| (caller.effective_process, generation));
+        let effective = if caller.effective_process != caller.original_thread.process_id() {
+            let pid = caller.effective_process;
+            let process = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?;
+            let body = process.kernel_process_object.filter(|body| *body != 0)
+                .ok_or(STATUS_INVALID_HANDLE)?;
+            process.kernel_pointer_references.checked_add(1)
+                .ok_or(crate::STATUS_INSUFFICIENT_RESOURCES)?;
+            Some((pid, body))
+        } else { None };
+        let original = self.reference_original_native_requestor(caller)?;
+        let effective = effective.map(|(pid, body)| {
+            self.processes.get_mut(&pid).unwrap().kernel_pointer_references += 1;
+            NativeObjectReference {
+                system: caller.system,
+                object: HandleObject::Process(pid),
+                thread: None,
+                body,
+                information: NativeHandleInformation { attributes: 0, granted_access: None },
+                held: true,
+            }
+        });
+        Ok(NativeIrpRequestorReference { original, attached, effective })
     }
 
     fn reference_original_native_requestor(
