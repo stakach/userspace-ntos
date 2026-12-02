@@ -67856,6 +67856,37 @@ fn trace_ordinary_irp_lane(instance: usize, major: u64, irp: u64, stage: u64,
     print_u64(worker); print_str(b"\n");
 }
 
+/// Bounded #601 evidence at the two no-entry Busy gates shared by SYSTEM File work and
+/// mounted CREATE. This observes the exact route; it does not admit or wake a dispatch.
+fn trace_provider_irp_admission_busy(
+    stage: &[u8], route: nt_component_suspension::peer_registry::PeerRoute,
+    irp: u64, provider: usize, major: u64, routed_provider: bool,
+) {
+    static INGRESS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    static TRANSFER: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let counters = if stage == b"ingress" { &INGRESS } else { &TRANSFER };
+    let Some(counter) = counters.get(provider) else { return; };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let parent = unsafe {
+        crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_census(route)
+    };
+    print_str(b"[provider-irp-admission-busy] n/stage/provider/routed/major/irp/route/executor/dispatch/reply/parents/exact/phase/parent-reply/flags=");
+    print_u64(n); print_str(b"/"); print_str(stage); print_str(b"/");
+    print_u64(provider as u64); print_str(b"/"); print_u64(u64::from(routed_provider));
+    print_str(b"/"); print_hex_u64(major); print_str(b"/0x"); print_hex_u64(irp);
+    print_str(b"/"); print_u64(route.badge());
+    print_str(b"/"); print_u64(route.identity().executor);
+    print_str(b"/"); print_u64(parent.current_dispatch.map_or(0, |dispatch| dispatch.epoch()));
+    print_str(b"/0x"); print_hex_u64(parent.current_reply.unwrap_or(0));
+    print_str(b"/"); print_u64(parent.route_parent_count as u64);
+    print_str(b"/"); print_u64(parent.exact_parent_count as u64);
+    print_str(b"/"); print_u64(parent.parent_phase);
+    print_str(b"/0x"); print_hex_u64(parent.parent_reply);
+    print_str(b"/0x"); print_hex_u64(parent.flags);
+    print_str(b"\n");
+}
+
 /// Bounded evidence when worker preparation returns ready but the exact primary owner changed
 /// before admission. The census is diagnostic only; it never relaxes the final gate.
 fn trace_ordinary_primary_transition(
@@ -79715,6 +79746,10 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     if !crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(ingress_route)
         .ok()?
     {
+        trace_provider_irp_admission_busy(
+            b"ingress", ingress_route, canonical_irp_id, dispatch_index, major,
+            provider_route.is_some(),
+        );
         return Some(HostedIrpTransportResult::NotDispatched {
             status: nt_status::NtStatus::DEVICE_BUSY,
         });
@@ -79764,6 +79799,12 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     ) {
         Ok(guard) => guard,
         Err(status) => {
+            if status == nt_status::NtStatus::DEVICE_BUSY {
+                trace_provider_irp_admission_busy(
+                    b"transfer", ingress_route, canonical_irp_id, dispatch_index, major,
+                    provider_route.is_some(),
+                );
+            }
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     };
