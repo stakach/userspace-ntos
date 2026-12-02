@@ -28,7 +28,8 @@ pub use dispatch_return::{DispatchReturn, DispatchReturnError, DispatchReturnRec
 mod windowproc;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
-    message_dispatch_returned_message, published_left_button_message, PublishedMouseMessage,
+    message_dispatch_returned_message, published_left_button_message,
+    staged_dispatch_char_message, PublishedMouseMessage, StagedCharMessage,
 };
 pub use windowproc::windowproc_lparam_span;
 

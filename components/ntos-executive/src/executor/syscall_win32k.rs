@@ -553,6 +553,7 @@ pub(super) unsafe fn syscall_win32k_route(
             || lp.msg.m0 == nt_user_callback::NTUSER_PEEK_MESSAGE_SSN);
     let mut message_output_stage = None;
     let mut message_output_stage_failed = false;
+    let mut dispatch_char_input = None;
     if msg_syscall {
         let arg = win32k_subsystem::WIN32K_ARG_VADDR;
         if msg_returns_to_client {
@@ -580,6 +581,11 @@ pub(super) unsafe fn syscall_win32k_route(
                 )
             }) {
                 d_a0 = arg;
+                if explorer_gui_client {
+                    let copied = core::slice::from_raw_parts(arg as *const u8, WIN32K_MSG_BYTES);
+                    dispatch_char_input =
+                        nt_user_callback::staged_dispatch_char_message(lp.msg.m0, copied);
+                }
             } else {
                 let failures = WIN32K_MSG_COPY_FAILURES.fetch_add(1, Ordering::Relaxed);
                 if failures < 8 {
@@ -592,6 +598,20 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     }
+    // #610: distinguish a published GetMessage WM_CHAR from the exact MSG later
+    // copied into DispatchMessage. The character itself is never printed.
+    let dispatch_char_sequence = dispatch_char_input.map(|input| {
+        let n = local().explorer_char_dispatch_traces.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 64 || n.is_power_of_two() {
+            print_str(b"[explorer-char-dispatch] phase=input n/pi/tid/badge/hwnd/time=");
+            for value in [n, pi as u64, current_tid, lp.msg.badge, input.hwnd,
+                u64::from(input.time)] {
+                print_str(b"/"); print_hex_u64(value);
+            }
+            print_str(b"\n");
+        }
+        n
+    });
     // Serial output is synchronous under TCG. Sample the generic dispatch stream rather
     // than maintaining a list of currently hot SSNs; exact per-client/per-SSN counters
     // remain available in the census, and every provider wall still prints below.
@@ -4409,6 +4429,18 @@ pub(super) unsafe fn syscall_win32k_route(
             for value in [n, lp.msg.m0, pi as u64, current_tid, lp.msg.badge,
                 a0, a1, a2, a3, st, u64::from(ok), u64::from(callback_suspended),
                 u64::from(sc.component_suspension_park_request), monotonic_time_100ns()] {
+                print_str(b"/"); print_hex_u64(value);
+            }
+            print_str(b"\n");
+        }
+    }
+    if let (Some(input), Some(n)) = (dispatch_char_input, dispatch_char_sequence) {
+        if n <= 64 || n.is_power_of_two() {
+            print_str(b"[explorer-char-dispatch] phase=route n/pi/tid/badge/hwnd/time/dispatch/status/ok/callback/park=");
+            for value in [n, pi as u64, current_tid, lp.msg.badge, input.hwnd,
+                u64::from(input.time), dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id),
+                st, u64::from(ok), u64::from(callback_suspended),
+                u64::from(sc.component_suspension_park_request)] {
                 print_str(b"/"); print_hex_u64(value);
             }
             print_str(b"\n");

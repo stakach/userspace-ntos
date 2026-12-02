@@ -1,7 +1,8 @@
 //! Provider-published output ownership for USER Get/Peek message dispatches.
 
 use crate::{
-    DISPATCH_MESSAGE_OUTPUT_BYTES, NTUSER_GET_MESSAGE_SSN, NTUSER_PEEK_MESSAGE_SSN, WM_QUIT,
+    DISPATCH_MESSAGE_OUTPUT_BYTES, NTUSER_DISPATCH_MESSAGE_SSN, NTUSER_GET_MESSAGE_SSN,
+    NTUSER_PEEK_MESSAGE_SSN, WM_CHAR, WM_QUIT,
 };
 
 const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -17,6 +18,30 @@ pub struct PublishedMouseMessage {
     pub time: u32,
     pub x: i32,
     pub y: i32,
+}
+
+/// Identity of a copied `WM_CHAR` input to `NtUserDispatchMessage`.
+/// The character value is deliberately omitted from diagnostic receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedCharMessage {
+    pub hwnd: u64,
+    pub time: u32,
+}
+
+/// Inspect only an exact x64 `MSG` that the executive has already copied from
+/// the authenticated GUI client. A returned Get/Peek message is not proof that
+/// the client called DispatchMessage with the same window and timestamp.
+pub fn staged_dispatch_char_message(ssn: u64, bytes: &[u8]) -> Option<StagedCharMessage> {
+    if ssn != NTUSER_DISPATCH_MESSAGE_SSN || bytes.len() != DISPATCH_MESSAGE_OUTPUT_BYTES as usize {
+        return None;
+    }
+    if u32::from_le_bytes(bytes[8..12].try_into().ok()?) != WM_CHAR {
+        return None;
+    }
+    Some(StagedCharMessage {
+        hwnd: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+        time: u32::from_le_bytes(bytes[0x20..0x24].try_into().ok()?),
+    })
 }
 
 /// Observe a left-button message only after Get/Peek published an entire x64 `MSG`.
@@ -130,6 +155,23 @@ mod tests {
         assert_eq!(published_left_button_message(
             NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
         ).map(|message| message.message), Some(WM_LBUTTONUP));
+    }
+
+    #[test]
+    fn dispatch_char_observation_requires_exact_copied_input_and_omits_text() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x300feu64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&crate::WM_CHAR.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&(b'c' as u64).to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&1056620u32.to_le_bytes());
+        assert_eq!(
+            staged_dispatch_char_message(NTUSER_DISPATCH_MESSAGE_SSN, &bytes),
+            Some(StagedCharMessage { hwnd: 0x300fe, time: 1056620 }),
+        );
+        assert_eq!(staged_dispatch_char_message(NTUSER_GET_MESSAGE_SSN, &bytes), None);
+        assert_eq!(staged_dispatch_char_message(NTUSER_DISPATCH_MESSAGE_SSN, &bytes[..47]), None);
+        bytes[8..12].copy_from_slice(&WM_LBUTTONUP.to_le_bytes());
+        assert_eq!(staged_dispatch_char_message(NTUSER_DISPATCH_MESSAGE_SSN, &bytes), None);
     }
 
     #[test]
