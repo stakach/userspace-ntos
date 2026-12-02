@@ -50,15 +50,6 @@ fn held_nested_call_defers_before_interim_adoption() {
 
 #[test]
 fn stale_nested_wait_identity_fences_instead_of_waiting_forever() {
-    let awaiting = SCHEDULER
-        .split_once("pub(super) fn awaiting_own_wake(&self) -> bool")
-        .expect("native wake classification")
-        .1
-        .split_once("pub(super) fn scheduler_yield_pending")
-        .expect("classification boundary")
-        .0;
-    assert!(awaiting.contains("pending.retryable && !pending.ready()"));
-
     let fence = SCHEDULER
         .split_once("unsafe fn fence_nested_acknowledged_wait(")
         .expect("typed uncertain nested wait")

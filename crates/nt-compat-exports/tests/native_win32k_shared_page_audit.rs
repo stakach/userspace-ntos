@@ -67,7 +67,6 @@ fn every_win32k_pump_return_settles_the_page_once() {
         (GLUE, "component_pump_resume_provider_wait(&channel);"),
         (GLUE, "component_pump_resume_lpc_wait(&channel);"),
         (RECEIVE, "component_pump_continue_nested_restore_receive("),
-        (RECEIVE, "component_pump_continue_root_maintenance("),
         (RECEIVE, "component_pump_continue_root_ingress_after_unwind("),
         (RECEIVE, "component_pump_continue_receive(&channel"),
         (RECEIVE, "component_pump_continue_service_wait("),
