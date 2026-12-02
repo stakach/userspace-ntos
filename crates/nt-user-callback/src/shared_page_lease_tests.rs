@@ -38,6 +38,50 @@ fn snapshot(owner: SharedPageLeaseIdentity, marker: u64) -> SharedPageSnapshot {
     }
 }
 
+#[test]
+fn audit_identifies_the_exact_active_holder_and_its_last_transition() {
+    use SharedPageActiveTransitionKind as Kind;
+    let parent = identity(93, 1);
+    let child = identity(30365, 2);
+    let child_reserved = provisional(child, 0);
+    let mut page = SharedPageAuthority::<2>::new();
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::None);
+
+    page.enter(parent, ()).unwrap();
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Active(parent));
+    assert_eq!(page.audit_state().last_active_transition,
+        Some(SharedPageActiveTransition { kind: Kind::Enter, owner: parent }));
+    page.settle(parent, SharedPagePumpSettlement::Retained).unwrap();
+    assert_eq!(page.audit_state().last_active_transition,
+        Some(SharedPageActiveTransition { kind: Kind::Retained, owner: parent }));
+    page.capture_and_park(parent, snapshot(parent, 1)).unwrap();
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::None);
+    assert_eq!(page.audit_state().last_active_transition, None);
+
+    page.reserve(child_reserved, ()).unwrap();
+    assert_eq!(page.audit_state().holder,
+        SharedPageCurrentHolder::Reserved(child_reserved));
+    page.promote(child_reserved, child).unwrap();
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Active(child));
+    assert_eq!(page.audit_state().last_active_transition,
+        Some(SharedPageActiveTransition { kind: Kind::Promote, owner: child }));
+    assert_eq!(page.reacquire(parent), Err(SharedPageLeaseError::NotTop));
+    assert_eq!(page.audit_state().last_active_transition,
+        Some(SharedPageActiveTransition { kind: Kind::Promote, owner: child }),
+        "a refused parent reacquire must not change the child's active receipt");
+
+    page.finish_active(child).unwrap();
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::None);
+    page.reacquire(parent).unwrap();
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Restoring(parent));
+    page.acknowledge_restore(parent, SharedPageRestoreEffect::Applied(snapshot(parent, 1))).unwrap();
+    assert_eq!(page.audit_state().last_active_transition,
+        Some(SharedPageActiveTransition { kind: Kind::Restore, owner: parent }));
+    page.audit_force_active(child);
+    assert_eq!(page.audit_state().last_active_transition,
+        Some(SharedPageActiveTransition { kind: Kind::AuditRepair, owner: child }));
+}
+
 fn with_dispatch_return(
     mut page: SharedPageSnapshot,
     receipt: DispatchReturnReceipt,

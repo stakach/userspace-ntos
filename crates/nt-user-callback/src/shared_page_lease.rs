@@ -307,17 +307,51 @@ enum PageAuthorityState {
     UncertainReservation(SharedPageProvisionalIdentity),
 }
 
+/// Read-only physical holder identity, without the private saved page contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedPageCurrentHolder {
+    None,
+    Reserved(SharedPageProvisionalIdentity),
+    Active(SharedPageLeaseIdentity),
+    Restoring(SharedPageLeaseIdentity),
+    Uncertain(SharedPageLeaseIdentity),
+    UncertainReservation(SharedPageProvisionalIdentity),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedPageActiveTransitionKind {
+    Enter,
+    Promote,
+    Restore,
+    Retained,
+    AuditRepair,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedPageActiveTransition {
+    pub kind: SharedPageActiveTransitionKind,
+    pub owner: SharedPageLeaseIdentity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedPageAuthorityAudit {
+    pub holder: SharedPageCurrentHolder,
+    /// The last transition of the current active holder; none when the page is not active.
+    pub last_active_transition: Option<SharedPageActiveTransition>,
+}
+
 /// The singleton physical page has at most one writer. A parked dispatch retains its checked
 /// publication until it reacquires the page; another dispatch may enter only after that park.
 /// Native code must retain Replies and continuations separately before entering an effect.
 pub struct SharedPageAuthority<const N: usize> {
     current: Option<PageAuthorityState>,
     parked: [Option<(SharedPageLeaseIdentity, SharedPageSnapshot)>; N],
+    last_active_transition: Option<SharedPageActiveTransition>,
 }
 
 impl<const N: usize> SharedPageAuthority<N> {
     pub const fn new() -> Self {
-        Self { current: None, parked: [None; N] }
+        Self { current: None, parked: [None; N], last_active_transition: None }
     }
 
     /// Reserve the physical page before selecting a client or granting its Ps bodies.
@@ -336,6 +370,7 @@ impl<const N: usize> SharedPageAuthority<N> {
             return Err((SharedPageLeaseError::Duplicate, reply));
         }
         self.current = Some(PageAuthorityState::Reserved(identity));
+        self.last_active_transition = None;
         Ok(reply)
     }
 
@@ -347,10 +382,12 @@ impl<const N: usize> SharedPageAuthority<N> {
             Some(PageAuthorityState::Reserved(owner)) if owner == identity => match effect {
                 SharedPageReservationEffect::NoEffect => {
                     self.current = None;
+                    self.last_active_transition = None;
                     Ok(())
                 }
                 SharedPageReservationEffect::Applied | SharedPageReservationEffect::Uncertain => {
                     self.current = Some(PageAuthorityState::UncertainReservation(identity));
+                    self.last_active_transition = None;
                     Err(SharedPageLeaseError::Uncertain)
                 }
             },
@@ -375,6 +412,9 @@ impl<const N: usize> SharedPageAuthority<N> {
                     return Err(SharedPageLeaseError::InvalidIdentity);
                 }
                 self.current = Some(PageAuthorityState::Active(admitted));
+                self.last_active_transition = Some(SharedPageActiveTransition {
+                    kind: SharedPageActiveTransitionKind::Promote, owner: admitted,
+                });
                 Ok(())
             }
             Some(PageAuthorityState::Uncertain(..)
@@ -401,6 +441,9 @@ impl<const N: usize> SharedPageAuthority<N> {
             return Err((SharedPageLeaseError::Duplicate, reply));
         }
         self.current = Some(PageAuthorityState::Active(identity));
+        self.last_active_transition = Some(SharedPageActiveTransition {
+            kind: SharedPageActiveTransitionKind::Enter, owner: identity,
+        });
         Ok(reply)
     }
 
@@ -422,6 +465,7 @@ impl<const N: usize> SharedPageAuthority<N> {
         };
         *slot = Some((identity, snapshot));
         self.current = None;
+        self.last_active_transition = None;
         Ok(())
     }
 
@@ -433,6 +477,7 @@ impl<const N: usize> SharedPageAuthority<N> {
         match self.current {
             Some(PageAuthorityState::Active(owner)) if owner == identity => {
                 self.current = Some(PageAuthorityState::Uncertain(identity, None));
+                self.last_active_transition = None;
                 Ok(())
             }
             Some(PageAuthorityState::Uncertain(..)
@@ -458,6 +503,7 @@ impl<const N: usize> SharedPageAuthority<N> {
         ) else { return Err(SharedPageLeaseError::Empty) };
         let (_, snapshot) = slot.take().expect("exact parked entry was found");
         self.current = Some(PageAuthorityState::Restoring(identity, snapshot));
+        self.last_active_transition = None;
         Ok(snapshot)
     }
 
@@ -478,15 +524,20 @@ impl<const N: usize> SharedPageAuthority<N> {
             SharedPageRestoreEffect::Applied(restored) if restored == saved
                 && restored.matches(identity) => {
                 self.current = Some(PageAuthorityState::Active(identity));
+                self.last_active_transition = Some(SharedPageActiveTransition {
+                    kind: SharedPageActiveTransitionKind::Restore, owner: identity,
+                });
                 Ok(())
             }
             SharedPageRestoreEffect::Applied(_) => {
                 self.current = Some(PageAuthorityState::Uncertain(identity, Some(saved)));
+                self.last_active_transition = None;
                 Err(SharedPageLeaseError::WrongSnapshot)
             }
             SharedPageRestoreEffect::NoEffect => Err(SharedPageLeaseError::RestoreNotApplied),
             SharedPageRestoreEffect::Uncertain => {
                 self.current = Some(PageAuthorityState::Uncertain(identity, Some(saved)));
+                self.last_active_transition = None;
                 Err(SharedPageLeaseError::Uncertain)
             }
         }
@@ -499,6 +550,7 @@ impl<const N: usize> SharedPageAuthority<N> {
         match self.current {
             Some(PageAuthorityState::Active(owner)) if owner == identity => {
                 self.current = None;
+                self.last_active_transition = None;
                 Ok(())
             }
             Some(PageAuthorityState::Uncertain(..)
@@ -598,7 +650,12 @@ impl<const N: usize> SharedPageAuthority<N> {
             }
             SharedPagePumpSettlement::Completed => self.finish_active(identity),
             SharedPagePumpSettlement::Retained => match self.current {
-                Some(PageAuthorityState::Active(owner)) if owner == identity => Ok(()),
+                Some(PageAuthorityState::Active(owner)) if owner == identity => {
+                    self.last_active_transition = Some(SharedPageActiveTransition {
+                        kind: SharedPageActiveTransitionKind::Retained, owner: identity,
+                    });
+                    Ok(())
+                }
                 Some(PageAuthorityState::Uncertain(..)
                     | PageAuthorityState::UncertainReservation(..)) => Err(SharedPageLeaseError::Uncertain),
                 Some(_) => Err(SharedPageLeaseError::NotTop),
@@ -619,6 +676,23 @@ pub enum SharedPageAuditHolder {
 }
 
 impl<const N: usize> SharedPageAuthority<N> {
+    /// One atomic value snapshot for native diagnostics; it grants no page or Reply authority.
+    pub fn audit_state(&self) -> SharedPageAuthorityAudit {
+        let holder = match self.current {
+            None => SharedPageCurrentHolder::None,
+            Some(PageAuthorityState::Reserved(owner)) => SharedPageCurrentHolder::Reserved(owner),
+            Some(PageAuthorityState::Active(owner)) => SharedPageCurrentHolder::Active(owner),
+            Some(PageAuthorityState::Restoring(owner, _)) => SharedPageCurrentHolder::Restoring(owner),
+            Some(PageAuthorityState::Uncertain(owner, _)) => SharedPageCurrentHolder::Uncertain(owner),
+            Some(PageAuthorityState::UncertainReservation(owner)) =>
+                SharedPageCurrentHolder::UncertainReservation(owner),
+        };
+        SharedPageAuthorityAudit {
+            holder,
+            last_active_transition: self.last_active_transition,
+        }
+    }
+
     /// Memory-only authority check for the exact current writer. A caller must also verify the
     /// physical publication before treating a Reply as safe to send.
     pub fn is_exact_active(&self, identity: SharedPageLeaseIdentity) -> bool {
@@ -643,19 +717,19 @@ impl<const N: usize> SharedPageAuthority<N> {
 
     /// The dispatch currently holding the page, for audit reports.
     pub fn audit_holder(&self) -> SharedPageAuditHolder {
-        match self.current {
-            None => SharedPageAuditHolder::None,
-            Some(PageAuthorityState::Reserved(owner))
-            | Some(PageAuthorityState::UncertainReservation(owner)) => {
+        match self.audit_state().holder {
+            SharedPageCurrentHolder::None => SharedPageAuditHolder::None,
+            SharedPageCurrentHolder::Reserved(owner)
+            | SharedPageCurrentHolder::UncertainReservation(owner) => {
                 SharedPageAuditHolder::Reserved(owner.dispatch_id)
             }
-            Some(PageAuthorityState::Active(owner)) => {
+            SharedPageCurrentHolder::Active(owner) => {
                 SharedPageAuditHolder::Active(owner.dispatch.dispatch_id)
             }
-            Some(PageAuthorityState::Restoring(owner, _)) => {
+            SharedPageCurrentHolder::Restoring(owner) => {
                 SharedPageAuditHolder::Restoring(owner.dispatch.dispatch_id)
             }
-            Some(PageAuthorityState::Uncertain(owner, _)) => {
+            SharedPageCurrentHolder::Uncertain(owner) => {
                 SharedPageAuditHolder::Uncertain(owner.dispatch.dispatch_id)
             }
         }
@@ -666,6 +740,9 @@ impl<const N: usize> SharedPageAuthority<N> {
     pub fn audit_force_active(&mut self, identity: SharedPageLeaseIdentity) {
         self.audit_drop_parked(identity.dispatch.dispatch_id);
         self.current = Some(PageAuthorityState::Active(identity));
+        self.last_active_transition = Some(SharedPageActiveTransition {
+            kind: SharedPageActiveTransitionKind::AuditRepair, owner: identity,
+        });
     }
 
     /// Audit-mode repair after a refused reacquire: `identity` restores `saved` exclusively, so
@@ -673,6 +750,7 @@ impl<const N: usize> SharedPageAuthority<N> {
     pub fn audit_force_restoring(&mut self, identity: SharedPageLeaseIdentity, saved: SharedPageSnapshot) {
         self.audit_drop_parked(identity.dispatch.dispatch_id);
         self.current = Some(PageAuthorityState::Restoring(identity, saved));
+        self.last_active_transition = None;
     }
 
     /// Audit-mode repair: `identity` is parked (replacing any parked entry of its dispatch) and
@@ -685,12 +763,14 @@ impl<const N: usize> SharedPageAuthority<N> {
         };
         self.parked[slot] = Some((identity, snapshot));
         self.current = None;
+        self.last_active_transition = None;
     }
 
     /// Audit-mode repair: the page has no writer, and `dispatch_id` holds no parked entry.
     pub fn audit_force_clear(&mut self, dispatch_id: u64) {
         self.audit_drop_parked(dispatch_id);
         self.current = None;
+        self.last_active_transition = None;
     }
 
     fn audit_drop_parked(&mut self, dispatch_id: u64) {

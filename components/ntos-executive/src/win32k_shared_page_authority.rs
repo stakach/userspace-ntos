@@ -171,7 +171,7 @@ fn error_name(error: SharedPageLeaseError) -> &'static [u8] {
 }
 
 fn report(site: &[u8], op: &[u8], error: &[u8], dispatch_id: u64, client: nt_user_callback::SharedPageClientIdentity) {
-    let holder = transition(|authority| authority.audit_holder());
+    let holder = transition(|authority| authority.audit_state());
     let total = VIOLATIONS.fetch_add(1, Ordering::Relaxed) + 1;
     if total > 64 && !total.is_power_of_two() {
         return;
@@ -193,6 +193,7 @@ fn report(site: &[u8], op: &[u8], error: &[u8], dispatch_id: u64, client: nt_use
     crate::print_str(b" holder=");
     print_holder(holder);
     crate::print_str(b"\n");
+    print_holder_detail(holder);
 }
 
 static ROOT_INGRESS_BUSY_TRACES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -210,7 +211,7 @@ pub(crate) fn trace_root_ingress_busy(
 ) {
     let sample = ROOT_INGRESS_BUSY_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
     if sample > 16 && !sample.is_power_of_two() { return; }
-    let holder = transition(|authority| authority.audit_holder());
+    let holder = transition(|authority| authority.audit_state());
     crate::print_str(b"[w32k-page-authority] root ingress busy sample=");
     crate::print_u64(sample);
     crate::print_str(b" dispatch=");
@@ -230,19 +231,65 @@ pub(crate) fn trace_root_ingress_busy(
     crate::print_str(b" holder=");
     print_holder(holder);
     crate::print_str(b"\n");
+    print_holder_detail(holder);
 }
 
-fn print_holder(holder: nt_user_callback::SharedPageAuditHolder) {
+fn print_holder(holder: nt_user_callback::SharedPageAuthorityAudit) {
+    use nt_user_callback::SharedPageCurrentHolder as Current;
     let (kind, id): (&[u8], u64) = match holder {
-        nt_user_callback::SharedPageAuditHolder::None => (b"none", 0),
-        nt_user_callback::SharedPageAuditHolder::Reserved(id) => (b"reserved", id),
-        nt_user_callback::SharedPageAuditHolder::Active(id) => (b"active", id),
-        nt_user_callback::SharedPageAuditHolder::Restoring(id) => (b"restoring", id),
-        nt_user_callback::SharedPageAuditHolder::Uncertain(id) => (b"uncertain", id),
+        nt_user_callback::SharedPageAuthorityAudit { holder: Current::None, .. } => (b"none", 0),
+        nt_user_callback::SharedPageAuthorityAudit { holder: Current::Reserved(owner)
+            | Current::UncertainReservation(owner), .. } => (b"reserved", owner.dispatch_id),
+        nt_user_callback::SharedPageAuthorityAudit { holder: Current::Active(owner), .. } =>
+            (b"active", owner.dispatch.dispatch_id),
+        nt_user_callback::SharedPageAuthorityAudit { holder: Current::Restoring(owner), .. } =>
+            (b"restoring", owner.dispatch.dispatch_id),
+        nt_user_callback::SharedPageAuthorityAudit { holder: Current::Uncertain(owner), .. } =>
+            (b"uncertain", owner.dispatch.dispatch_id),
     };
     crate::print_str(kind);
     crate::print_str(b":");
     crate::print_u64(id);
+}
+
+/// This one value snapshot names the physical holder and its last active transition. It grants
+/// no authority to restore the page, send a Reply, or redrive a selected Receive child.
+fn print_holder_detail(audit: nt_user_callback::SharedPageAuthorityAudit) {
+    use nt_user_callback::{SharedPageActiveTransitionKind as Transition,
+        SharedPageCurrentHolder as Current};
+    let (state, dispatch, ssn, lane, generation, client):
+        (&[u8], u64, u64, u64, u64, nt_user_callback::SharedPageClientIdentity) =
+        match audit.holder {
+            Current::None => return,
+            Current::Reserved(owner) | Current::UncertainReservation(owner) =>
+                (b"reserved", owner.dispatch_id, owner.request_ssn, 0, 0, owner.client),
+            Current::Active(owner) => (b"active", owner.dispatch.dispatch_id,
+                owner.dispatch.ssn, u64::from(owner.dispatch.lane.index),
+                owner.dispatch.lane.generation, owner.client),
+            Current::Restoring(owner) => (b"restoring", owner.dispatch.dispatch_id,
+                owner.dispatch.ssn, u64::from(owner.dispatch.lane.index),
+                owner.dispatch.lane.generation, owner.client),
+            Current::Uncertain(owner) => (b"uncertain", owner.dispatch.dispatch_id,
+                owner.dispatch.ssn, u64::from(owner.dispatch.lane.index),
+                owner.dispatch.lane.generation, owner.client),
+        };
+    let transition: &[u8] = match audit.last_active_transition.map(|last| last.kind) {
+        Some(Transition::Enter) => b"enter",
+        Some(Transition::Promote) => b"promote",
+        Some(Transition::Restore) => b"restore",
+        Some(Transition::Retained) => b"retained",
+        Some(Transition::AuditRepair) => b"audit-repair",
+        None => b"none",
+    };
+    crate::print_str(b"[w32k-page-holder-detail] state="); crate::print_str(state);
+    crate::print_str(b" dispatch/ssn/lane/gen/pi/pid/pgen/tid/badge/tcb=");
+    for value in [dispatch, ssn, lane, generation, u64::from(client.pi), client.pid,
+        client.generation, client.tid, client.badge, client.tcb] {
+        crate::print_u64(value);
+        crate::print_str(b"/");
+    }
+    crate::print_str(b" transition="); crate::print_str(transition);
+    crate::print_str(b"\n");
 }
 
 /// One pump return (or a lend of the page) settles its dispatch's hold exactly once.

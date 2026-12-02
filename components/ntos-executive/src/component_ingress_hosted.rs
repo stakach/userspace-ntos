@@ -380,6 +380,27 @@ fn trace_busy_win32k_retention(stage: &[u8], call: &ExternalIngress<ReceivedMess
     }
 }
 
+/// A refused root handback must identify which physical precondition failed. A selected
+/// Receive child can have no ordinary preentry ticket, so the error enum alone cannot tell
+/// whether its Reply changed or its canonical binding disappeared.
+fn trace_defer_physical_refusal(
+    reason: &[u8], reply: u64, badge: u64, row_tcb: u64, sequence: u64,
+    observed_tcb: u64, busy_win32k: bool,
+) {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    let count = REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 16 && !count.is_power_of_two() { return; }
+    print_str(b"[hosted-defer-physical-refusal] reason="); print_str(reason);
+    print_str(b" count/reply/main/badge/row-tcb/sequence/observed-tcb/receive-pending/page-busy=");
+    for value in [count, reply, crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed), badge,
+        row_tcb, sequence, observed_tcb, unsafe { receive_child_pending() as u64 },
+        busy_win32k as u64] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 /// The native syscall transport carries the original shadow-table number in MR0. Classify
 /// before staging mutable fault-frame or shared-page words, using the retained Call message.
 pub(crate) fn is_win32k_native_call(info: u64, ssn: u64) -> bool {
@@ -1246,9 +1267,11 @@ unsafe fn defer_hosted_delivery_inner(
     parked_parent: Option<ParkedRootParentProof<'_>>,
 ) -> Result<DeferredParkedIngress, Error> {
     if parked_parent.as_ref().is_some_and(|proof| !proof.is_exact()) {
+        trace_defer_physical_refusal(b"parent-proof", reply, badge, 0, 0, 0, false);
         return Err(Error::PhysicalIdentity);
     }
     if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != reply {
+        trace_defer_physical_refusal(b"root-reply", reply, badge, 0, 0, 0, false);
         return Err(Error::PhysicalIdentity);
     }
     let index = (&*core::ptr::addr_of!(CALLS))
@@ -1289,9 +1312,15 @@ unsafe fn defer_hosted_delivery_inner(
         && !busy_win32k
         && parked_parent.is_none()
     {
+        trace_defer_physical_refusal(b"no-handback-owner", reply, badge,
+            binding.tcb, admission_sequence, 0, busy_win32k);
         return Err(Error::PhysicalIdentity);
     }
-    if crate::service_sec_image::hosted_ingress_binding(badge) != Some(binding) {
+    let observed_binding = crate::service_sec_image::hosted_ingress_binding(badge);
+    if observed_binding != Some(binding) {
+        trace_defer_physical_refusal(b"canonical-binding", reply, badge,
+            binding.tcb, admission_sequence, observed_binding.map_or(0, |row| row.tcb),
+            busy_win32k);
         return Err(Error::PhysicalIdentity);
     }
     {

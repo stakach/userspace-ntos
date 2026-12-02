@@ -21,7 +21,9 @@ pub use shared_page_lease::{
     SharedPageTerminalContract,
     SharedPageClientIdentity, SharedPageLeaseError, SharedPageLeaseIdentity,
     SharedPageProvisionalIdentity, SharedPageReservationEffect,
-    SharedPageAuditHolder, SharedPageAuthority, SharedPageLeaseStack, SharedPagePumpSettlement,
+    SharedPageActiveTransition, SharedPageActiveTransitionKind, SharedPageAuditHolder,
+    SharedPageAuthority, SharedPageAuthorityAudit, SharedPageCurrentHolder,
+    SharedPageLeaseStack, SharedPagePumpSettlement,
     SharedPageRestoreEffect, SharedPageSnapshot,
 };
 pub use dispatch_return::{DispatchReturn, DispatchReturnError, DispatchReturnReceipt};
