@@ -10,7 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: crate-specs-${{ github.event.pull_request.number || github.ref }}
+  # A delayed push for an older main commit must not cancel an exact-head run.
+  # Keep superseded pull-request runs cancelable by PR number.
+  group: crate-specs-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
