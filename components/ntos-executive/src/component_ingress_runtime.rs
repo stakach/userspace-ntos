@@ -1322,12 +1322,53 @@ pub(crate) unsafe fn receive_owner(route: PeerRoute) -> Result<IngressExecutionO
         return Err(Error::PhysicalIdentity);
     }
     if lanes().running() == Some(route.identity().lane) {
-        Ok(IngressExecutionOwner::Dispatch(dispatch(route)?))
+        let result = dispatch(route).map(IngressExecutionOwner::Dispatch);
+        if result.is_err() { trace_receive_owner_refusal(route, b"same-lane-dispatch"); }
+        result
     } else if !lanes().execution_busy() {
         Ok(IngressExecutionOwner::Idle)
     } else {
+        trace_receive_owner_refusal(route, b"other-execution");
         Err(Error::Admission)
     }
+}
+
+/// #609: an acknowledged service Reply is not permission to receive on its old lane.
+/// Observe the exact live execution fence after the failed admission, without adopting
+/// another Call, releasing a Reply or changing the scheduler's decision.
+unsafe fn trace_receive_owner_refusal(route: PeerRoute, reason: &[u8]) {
+    static REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let n = REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let table = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let lane = route.identity().lane;
+    let running = table.running();
+    let phase = match table.phase(lane).ok() {
+        Some(nt_component_suspension::LanePhase::Running) => 1,
+        Some(nt_component_suspension::LanePhase::Suspended) => 2,
+        Some(nt_component_suspension::LanePhase::NestedExecution(_)) => 3,
+        Some(nt_component_suspension::LanePhase::Terminal) => 4,
+        Some(nt_component_suspension::LanePhase::Idle) => 5,
+        Some(_) => 6,
+        None => 0,
+    };
+    let (dispatch_state, epoch) = match table.active_dispatch_identity(lane) {
+        Ok(Some(identity)) => (1, identity.epoch()),
+        Ok(None) => (2, 0),
+        Err(_) => (3, 0),
+    };
+    crate::print_str(b"[receive-owner-refused] reason="); crate::print_str(reason);
+    crate::print_str(b" n/route/tcb/lane/gen/running-lane/running-gen/phase/dispatch/epoch/busy/terminal-busy/reply=");
+    for value in [n, route.badge(), route.identity().executor,
+        u64::from(lane.index), lane.generation,
+        running.map_or(0, |owner| u64::from(owner.index)),
+        running.map_or(0, |owner| owner.generation), phase, dispatch_state, epoch,
+        u64::from(table.execution_busy()),
+        u64::from(running.is_none() && table.execution_busy()),
+        table.binding(lane).map_or(0, |binding| binding.reply_object)] {
+        crate::print_str(b"/"); crate::print_u64(value);
+    }
+    crate::print_str(b"\n");
 }
 
 /// Advisory, read-only classification. Final adoption repeats the full logical and physical
