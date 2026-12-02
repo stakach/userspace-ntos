@@ -1,0 +1,74 @@
+{
+  "crop_box_xyxy": [
+    800,
+    0,
+    1024,
+    250
+  ],
+  "frames": {
+    "busy_early": {
+      "source_name": "native-kvm-interact-02-desktop-pointer-aim-2.ppm",
+      "source_sha256": "b6e7493f360801223d367368b754d2ac5180eb3adbc7b5a791e9615cbdb47601"
+    },
+    "busy_late": {
+      "source_name": "native-kvm-interact-02-desktop-pointer-aim-35.ppm",
+      "source_sha256": "de0a25ec77cfa1746ed0733f2b23aea02329193c948056dde1aa4be87b921816"
+    },
+    "neutral": {
+      "source_name": "native-kvm-interact-02-desktop-pointer-neutral.ppm",
+      "source_sha256": "f0c190f05f97cd1190129c49bd1056ab37fd303c3630292bd21ba0adef7c2d08"
+    }
+  },
+  "receipts": [
+    {
+      "achromatic_pixels": 0,
+      "attempt": 2,
+      "elapsed_seconds": 23.17,
+      "event": "cursor-aim",
+      "footprint": [
+        21,
+        16
+      ],
+      "position": [
+        915,
+        89
+      ],
+      "serial_bytes": 5966513,
+      "step": 2
+    },
+    {
+      "achromatic_pixels": 0,
+      "attempt": 35,
+      "elapsed_seconds": 51.86,
+      "event": "cursor-aim",
+      "footprint": [
+        15,
+        21
+      ],
+      "position": [
+        921,
+        90
+      ],
+      "serial_bytes": 6360475,
+      "step": 2
+    },
+    {
+      "elapsed_seconds": 52.66,
+      "error": "guest cursor did not settle within bounded time",
+      "event": "error",
+      "serial_bytes": 6370157,
+      "step": 2
+    }
+  ],
+  "screen": [
+    1024,
+    768
+  ],
+  "source_artifact": "native-kvm-smoke-evidence",
+  "source_commit": "a854e2e22282ba451d2b52f08a2370fb5e4a0550",
+  "source_run": 46848652232,
+  "target_full": [
+    925,
+    100
+  ]
+}

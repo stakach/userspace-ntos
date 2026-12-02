@@ -13,6 +13,7 @@ import threading
 import time
 
 if __package__:
+    from .ci_kvm_busy_pointer_probe import BusyPointerObservation
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -31,6 +32,7 @@ if __package__:
                                       prove_search_focus, prove_start_menu_search_box,
                                       prove_ver_result)
 else:
+    from ci_kvm_busy_pointer_probe import BusyPointerObservation
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -1167,7 +1169,7 @@ def main():
         quiesce_fence = None
         stationary_reason = None
         previous_sample = None
-        interaction = seal_detector = None
+        interaction = seal_detector = busy_pointer_probe = None
         desktop_sealed = False
         if interaction_script is not None:
             checks = {
@@ -1213,6 +1215,22 @@ def main():
                 print(f"QMP {reason} framebuffer captured: {SCREENSHOT.name}", flush=True)
             except (OSError, RuntimeError, ValueError) as error:
                 print(f"QMP {reason} framebuffer capture failed: {error}", flush=True)
+        def sample_busy_pointer_owner():
+            """Retain a fresh QMP and host-owner census for the passive probe."""
+            state = read_cpu_state()
+            try:
+                host = read_host_state(process.pid)
+            except (OSError, ValueError) as error:
+                host = {"error": str(error)}
+            try:
+                serial_bytes = LOG.stat().st_size
+            except OSError:
+                serial_bytes = None
+            return {"sampled_at_seconds": round(time.monotonic() - started, 3),
+                    "qemu_pid": process.pid, "qemu_alive": process.poll() is None,
+                    "serial_bytes": serial_bytes, "state": state,
+                    "vcpu_host": read_vcpu_host_state(process.pid, state.get("cpus")),
+                    "host": host}
         bound_stop = threading.Event()
         def signal_guest(sig):
             bound_stop.set()
@@ -1307,9 +1325,26 @@ def main():
                     if interaction.finished:
                         print(f"Interaction finished: {interaction.summary()}", flush=True)
                     if interaction.halted:
+                        remaining = max(0, deadline - time.monotonic() - 20)
+                        busy_pointer_probe = BusyPointerObservation.from_failed_interaction(
+                            interaction, lambda name: capture_framebuffer(ROOT / name),
+                            sample_busy_pointer_owner, INTERACTION_LOG,
+                            max_seconds=min(90, remaining))
+                        if busy_pointer_probe is not None:
+                            print("Guest step-2 busy cursor refused; observing without input "
+                                  "for at most 90s", flush=True)
+                        else:
+                            terminal_reason = "interaction checkpoint failed"
+                            print("Guest interaction checkpoint failed; stopping bounded boot",
+                                  flush=True)
+                            capture_terminal_evidence(terminal_reason)
+                            break
+                if busy_pointer_probe is not None and QMP_SOCKET.exists():
+                    busy_pointer_probe.advance(time.monotonic())
+                    if busy_pointer_probe.finished:
                         terminal_reason = "interaction checkpoint failed"
-                        print("Guest interaction checkpoint failed; stopping bounded boot",
-                              flush=True)
+                        print("Guest passive busy-cursor observation finished; "
+                              "stopping bounded boot", flush=True)
                         capture_terminal_evidence(terminal_reason)
                         break
                 if time.monotonic() >= next_blockstats and QMP_SOCKET.exists():
@@ -1325,7 +1360,9 @@ def main():
                 # A scripted interaction holds the idle stop until its last screenshot; the
                 # guest is expected to be quiet between steps. The script is finite, so the
                 # ordinary idle rule (and its post-setup disk evidence) applies afterwards.
-                idle_reason = (None if interaction is not None and interaction.in_progress
+                idle_reason = (None if (interaction is not None and interaction.in_progress)
+                               or (busy_pointer_probe is not None
+                                   and not busy_pointer_probe.finished)
                                else progress_watchdog.idle_reason(time.monotonic()))
                 if idle_reason and QMP_SOCKET.exists():
                     # A scheduled sample can fall just before the idle boundary while disk

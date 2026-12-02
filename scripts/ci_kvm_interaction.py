@@ -68,6 +68,8 @@ LOW_GAIN_SETTLE_SECONDS = 65
 CURSOR_JITTER_PIXELS = 1
 CURSOR_SHAPE_SETTLE = 0.8  # observe still frames while queued motion or busy artwork settles
 MIN_CURSOR_ACHROMATIC_PIXELS = 8  # enough outline/fill pixels to reject blue busy animation
+MAX_SEARCH_RESULT_REARMS = 1  # a scene change may invalidate the result once per boot
+SEARCH_RESULT_REARM_PAUSE = 0.3
 # The Start search caret blinks. Sample the neutral, pre-click framebuffer for
 # a short finite interval before attempting a cursor measurement over its edit.
 SEARCH_FOCUS_PRECHECK_SAMPLES = 5
@@ -381,6 +383,9 @@ class InteractionRunner:
         self.cursor_receipts = []
         self.last_capture = None
         self.halted = False
+        self.last_failure = None
+        self.search_result_rearms = 0
+        self._rearmed = False
 
     @property
     def armed(self):
@@ -413,6 +418,9 @@ class InteractionRunner:
                     break
                 prior_failures = self.failures
                 self._act(step)
+                if self._rearmed:
+                    self._rearmed = False
+                    break
                 if self.halted or (step.readiness_poll_seconds is not None
                                    and self.failures != prior_failures):
                     self.halted = True
@@ -505,6 +513,8 @@ class InteractionRunner:
                         step, action[1], skip_if_ready=action[0] in (
                             CONDITIONAL_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION),
                         text_edit=action[0] == VERIFIED_TEXT_POINTER_ACTION)
+                    if self._rearmed:
+                        return
                     if self.halted:
                         return
                     self._record({"event": "action", "step": self.index + 1,
@@ -523,6 +533,46 @@ class InteractionRunner:
                 self.halted = True
                 return
 
+    def _search_result_visible(self, frame):
+        check = self.checks.get("command-prompt-search")
+        if check is None:
+            raise RuntimeError("verified result click has no search-result check")
+        proof = check(frame)
+        if proof.image_name != frame or not proof.image_sha256.strip():
+            raise RuntimeError("search-result proof has no exact frame identity")
+        self._record({"event": "target-visibility", "step": self.index + 1,
+                      "file": frame, "passed": proof.passed,
+                      "image_sha256": proof.image_sha256, "error": proof.error})
+        if proof.fatal:
+            raise RuntimeError(proof.error or "search-result proof failed")
+        return proof.passed
+
+    def _rearm_command_prompt_search(self, frame):
+        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
+            raise RuntimeError("Command Prompt search result disappeared after bounded rearm")
+        start = next((index for index, step in enumerate(self.script.steps)
+                      if step.name == "start-menu"), None)
+        if start is None or start >= self.index:
+            raise RuntimeError("search result has no earlier Start menu step to rearm")
+        # Close any partly visible Start menu first. Its following ordinary
+        # click, focus and exact-query checkpoints must all pass again.
+        self.perform(chord_batches(("esc",)))
+        self.search_result_rearms += 1
+        self._record({"event": "rearm", "step": self.index + 1,
+                      "from": self.script.steps[self.index].name,
+                      "to": self.script.steps[start].name, "file": frame,
+                      "reason": "search result occluded before measured click"})
+        for name in ("start-menu", "search-focus", "command-prompt-search", "command-prompt"):
+            self.checkpoints.pop(name, None)
+        self.index = start
+        self.acted = False
+        self.step_started_at = None
+        self.step_deadline = None
+        self.poll_attempt = 0
+        self.last_capture = None
+        self.next_at = self.clock() + SEARCH_RESULT_REARM_PAUSE
+        self._rearmed = True
+
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
@@ -536,6 +586,9 @@ class InteractionRunner:
         prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
         baseline = prefix + "-neutral.ppm"
         self.capture(baseline)
+        if step.name == "command-prompt" and not self._search_result_visible(baseline):
+            self._rearm_command_prompt_search(baseline)
+            return None
         if skip_if_ready:
             if step.name not in self.checks:
                 raise RuntimeError("conditional click requires a visual readiness check")
@@ -581,6 +634,9 @@ class InteractionRunner:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
+            if step.name == "command-prompt" and not self._search_result_visible(name):
+                self._rearm_command_prompt_search(name)
+                return None
             proof = self.cursor_probe(baseline, name, target)
             hover_arrow = False
             if (not text_edit and proof.position is None
@@ -724,6 +780,8 @@ class InteractionRunner:
 
     def _fail(self, step, what, error):
         self.failures += 1
+        self.last_failure = {"step": self.index + 1, "name": step.name,
+                             "what": what, "error": str(error)}
         self._record({"event": "error", "step": self.index + 1, "name": step.name,
                       "what": what, "error": str(error)})
 
