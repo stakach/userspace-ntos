@@ -109,6 +109,13 @@ impl<R: Copy + Eq, D: Copy + Eq> ProjectionOwners<R, D> {
         self.entries.iter().any(|entry| entry.route == route && entry.dispatch.is_none())
     }
 
+    /// A retained physical hold prevents this exact dispatch from receiving again until its
+    /// owner has completed the restore. A different or missing dispatch is not a wait witness.
+    pub fn exact_projection_blocked(&self, route: R, dispatch: D) -> bool {
+        self.entries.iter().any(|entry| entry.route == route
+            && entry.dispatch == Some(dispatch) && entry.phase != Phase::Running)
+    }
+
     /// Snapshot the same row selection and checks as `bind`, without changing ownership.
     /// Intended only after an admission error, while the caller still holds the manager lock.
     pub fn diagnose_bind(&self, pm: &ProcessManager, route: R, dispatch: D,

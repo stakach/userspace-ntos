@@ -134,6 +134,14 @@ pub(crate) unsafe fn prepare_hold(route: PeerRoute, dispatch: LaneDispatchIdenti
     (&mut *core::ptr::addr_of_mut!(OWNERS)).prepare_hold(route, dispatch)
 }
 
+/// Read-only scheduling witness. The exact parent retains its physical hold and Reply;
+/// another continuation must wait for its owner to finish restoration before binding.
+pub(crate) unsafe fn exact_projection_blocked(
+    route: PeerRoute, dispatch: LaneDispatchIdentity,
+) -> bool {
+    (&*core::ptr::addr_of!(OWNERS)).exact_projection_blocked(route, dispatch)
+}
+
 /// Publish only after seL4 acknowledges the hold; retain a refused lease with its owner.
 pub(crate) unsafe fn acknowledge_hold(reservation: HoldReservation)
     -> Result<(), (u32, HoldReservation)> {

@@ -127,6 +127,7 @@ struct EnteredPump {
 }
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
+    waiting_for_projection: bool,
 }
 enum HostedPumpRestore { SchedulerYieldRetained(PendingSchedulerYield), Uncertain(EnteredPump) }
 struct ComponentSchedulerScope;

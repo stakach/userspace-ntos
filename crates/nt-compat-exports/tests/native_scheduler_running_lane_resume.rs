@@ -71,6 +71,7 @@ static RUNNING: AtomicU64 = AtomicU64::new(0);
 static RUNNING_TCB: AtomicU64 = AtomicU64::new(240_101);
 static SERVICE_RECEIVES: AtomicUsize = AtomicUsize::new(0);
 static UNCERTAIN: AtomicBool = AtomicBool::new(false);
+static EXACT_PARENT_HELD: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Route(u64);
@@ -115,6 +116,7 @@ struct EnteredPump {
 }
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
+    waiting_for_projection: bool,
 }
 enum HostedPumpRestore {
     SchedulerYieldRetained(PendingSchedulerYield),
@@ -171,7 +173,15 @@ mod driver_launch {
         pub fn enter(channel: &Channel, _: Option<u64>) -> Result<(), ()> {
             assert_eq!(channel.tcb, 240_101);
             assert_eq!(channel.reply_cap, REPLY);
+            if EXACT_PARENT_HELD.load(Ordering::SeqCst) {
+                return Err(());
+            }
             Ok(())
+        }
+        pub fn exact_projection_blocked(route: Route, dispatch: Dispatch) -> bool {
+            assert_eq!(route, ROUTE);
+            assert_eq!(dispatch, DISPATCH);
+            EXACT_PARENT_HELD.load(Ordering::SeqCst)
         }
     }
 }
@@ -189,7 +199,7 @@ unsafe fn drive_entered_pump(
     assert_eq!(entered.channel.tcb, 240_101);
     assert_eq!(entered.channel.reply_cap, REPLY);
     assert_eq!(entered.parent, Some(PARENT));
-    assert_eq!(entered.step, SchedulerYieldStep::Service);
+    assert!(matches!(entered.step, SchedulerYieldStep::Service | SchedulerYieldStep::Receive));
     assert!(entered.result.scheduler_yielded);
     SERVICE_RECEIVES.fetch_add(1, Ordering::SeqCst);
     HostedPumpRestore::Restored(PumpResult {
@@ -213,6 +223,7 @@ fn pending(post_receive: bool) -> PendingSchedulerYield {
         dispatch: Some(DISPATCH),
         origin: if post_receive { SchedulerYieldOrigin::PostReceive }
             else { SchedulerYieldOrigin::ServiceRefused },
+        waiting_for_projection: false,
     }
 }
 
@@ -221,6 +232,7 @@ fn reset(lane: u64) {
     RUNNING_TCB.store(SOURCE.tcb, Ordering::SeqCst);
     SERVICE_RECEIVES.store(0, Ordering::SeqCst);
     UNCERTAIN.store(false, Ordering::SeqCst);
+    EXACT_PARENT_HELD.store(false, Ordering::SeqCst);
 }
 
 #[test]
@@ -271,5 +283,49 @@ fn changed_physical_executor_cannot_resume_the_retained_start() {
     assert_eq!(retained.entered.parent, Some(PARENT));
     assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 0);
     assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn exact_parked_parent_defers_scheduler_receive_until_its_projection_is_restored() {
+    reset(0);
+    EXACT_PARENT_HELD.store(true, Ordering::SeqCst);
+    let HostedPumpRestore::SchedulerYieldRetained(retained) =
+        (unsafe { native::resume_scheduler_yield(pending(false)) }) else {
+            panic!("the held physical parent must retain its receive continuation")
+        };
+    assert_eq!(retained.dispatch, Some(DISPATCH));
+    assert_eq!(retained.entered.parent, Some(PARENT));
+    assert!(retained.waiting_for_projection);
+    assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 0);
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
+
+    EXACT_PARENT_HELD.store(false, Ordering::SeqCst);
+    let result = unsafe { native::resume_scheduler_yield(retained) };
+    assert!(matches!(result, HostedPumpRestore::Restored(PumpResult {
+        scheduler_yielded: false, reply_cap: REPLY, ..
+    })), "only the restored exact projection may continue the receive");
+    assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 1);
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn already_serviced_receive_keeps_its_retry_authority_while_projection_is_held() {
+    reset(0);
+    EXACT_PARENT_HELD.store(true, Ordering::SeqCst);
+    let mut continuation = pending(false);
+    continuation.entered.step = SchedulerYieldStep::Receive;
+    let HostedPumpRestore::SchedulerYieldRetained(retained) =
+        (unsafe { native::resume_scheduler_yield(continuation) }) else {
+            panic!("a serviced receive still waits for its exact physical parent")
+        };
+    assert_eq!(retained.entered.step, SchedulerYieldStep::Receive);
+    assert!(retained.waiting_for_projection,
+        "physical hold, not a fresh scheduler service, owns the next retry");
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
+
+    EXACT_PARENT_HELD.store(false, Ordering::SeqCst);
+    assert!(matches!(unsafe { native::resume_scheduler_yield(retained) },
+        HostedPumpRestore::Restored(_)));
+    assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 1);
 }
 "#;

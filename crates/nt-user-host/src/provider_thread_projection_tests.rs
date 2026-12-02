@@ -49,6 +49,25 @@ fn bind_refusal_diagnostic_distinguishes_projection_dispatch_and_owner_phase() {
 }
 
 #[test]
+fn exact_projection_blocks_receive_until_its_hold_is_restored() {
+    let (mut parts, caller, projection) = fixture();
+    let mut owners = ProjectionOwners::new();
+    owners.capture(&mut parts.pm, 1u64, Some(10u64), caller, projection).unwrap();
+    assert!(!owners.exact_projection_blocked(1, 10));
+    assert!(!owners.exact_projection_blocked(1, 11));
+
+    let reservation = owners.prepare_hold(1, 10).unwrap().unwrap();
+    assert!(owners.exact_projection_blocked(1, 10));
+    assert!(!owners.exact_projection_blocked(1, 11));
+    owners.acknowledge_hold(reservation).unwrap();
+    assert!(owners.exact_projection_blocked(1, 10));
+    assert_eq!(owners.begin_restore(&parts.pm, 1, 10), Ok(Some(projection)));
+    assert!(owners.exact_projection_blocked(1, 10));
+    owners.restored(1, 10).unwrap();
+    assert!(!owners.exact_projection_blocked(1, 10));
+}
+
+#[test]
 fn capture_refusal_diagnostic_identifies_colliding_retained_row() {
     let (mut parts, caller, projection) = fixture();
     let mut owners = ProjectionOwners::new();

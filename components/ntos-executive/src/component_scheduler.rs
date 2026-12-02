@@ -642,6 +642,7 @@ pub(super) struct PendingSchedulerYield {
     entered: EnteredPump,
     dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
     origin: SchedulerYieldOrigin,
+    waiting_for_projection: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -660,8 +661,11 @@ pub(super) enum PendingSchedulerProgress {
 }
 
 impl PendingSchedulerYield {
-    pub(super) const fn retryable(&self) -> bool { self.entered.step.retryable() }
+    pub(super) const fn retryable(&self) -> bool {
+        self.entered.step.retryable() || self.waiting_for_projection
+    }
     pub(super) fn retry_progress(&self) -> Option<PendingSchedulerProgress> {
+        if self.waiting_for_projection { return None; }
         match self.entered.step {
             SchedulerYieldStep::Service => Some(PendingSchedulerProgress::Service),
             SchedulerYieldStep::Restore(ticket) => Some(PendingSchedulerProgress::Restore(ticket)),
@@ -671,6 +675,7 @@ impl PendingSchedulerYield {
     /// The park was refused, so the lane was never held and still executes.
     const fn lane_running(&self) -> bool {
         matches!(self.entered.step, SchedulerYieldStep::Service)
+            && !self.waiting_for_projection
     }
 }
 
@@ -716,6 +721,7 @@ unsafe fn drive_scheduler_receive_once(
                 },
                 dispatch,
                 origin: SchedulerYieldOrigin::ServiceRefused,
+                waiting_for_projection: false,
             });
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 3, Some(result));
@@ -785,6 +791,7 @@ unsafe fn drive_entered_pump(
                 entered.channel.reply_cap = entered.result.reply_cap;
                 return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
                     entered, dispatch, origin: SchedulerYieldOrigin::PostReceive,
+                    waiting_for_projection: false,
                 });
             }
             SchedulerReceiveIteration::Continue => {}
@@ -941,6 +948,7 @@ unsafe fn drive_entered_pump(
             },
             dispatch,
             origin: SchedulerYieldOrigin::NestedRestore,
+            waiting_for_projection: false,
         });
     }
     if result.completed {
@@ -1032,7 +1040,15 @@ pub(super) unsafe fn resume_scheduler_yield(mut pending: PendingSchedulerYield) 
     if !matches!(pending.entered.step, SchedulerYieldStep::Service | SchedulerYieldStep::Receive) {
         return HostedPumpRestore::SchedulerYieldRetained(pending);
     }
-    let PendingSchedulerYield { mut entered, dispatch, origin: _ } = pending;
+    // A separate nested owner may still hold this exact provider's physical projection.
+    // Its restore, not a second bind attempt, grants this receive continuation authority.
+    if let (Some(route), Some(dispatch)) = (pending.entered.route, pending.dispatch) {
+        if crate::driver_launch::driver_thread_projection::exact_projection_blocked(route, dispatch) {
+            pending.waiting_for_projection = true;
+            return HostedPumpRestore::SchedulerYieldRetained(pending);
+        }
+    }
+    let PendingSchedulerYield { mut entered, dispatch, origin: _, waiting_for_projection: _ } = pending;
     // The lane runs again. It must still be the exact dispatch, caller and projection that
     // stopped; otherwise the receive is never taken and the result stays uncertain.
     let authentic = match entered.route {
@@ -1366,6 +1382,7 @@ pub(crate) unsafe fn retain_root_nested_service(
             ordinals: (None, None),
         },
         dispatch: Some(dispatch), origin: SchedulerYieldOrigin::NestedRestore,
+        waiting_for_projection: false,
     }))
 }
 
