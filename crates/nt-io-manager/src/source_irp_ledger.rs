@@ -87,6 +87,73 @@ struct RequestorWitness {
     id: SourceIrpRequestorWitnessId,
 }
 
+/// A move-only requestor reference for one forwarded use. The current IRP header may be
+/// initialized or reused while this owner and its exact terminal acknowledgement remain live.
+#[must_use = "retain the requestor reference through the exact forward acknowledgement"]
+pub struct SourceIrpRequestorUse<R> {
+    source: SourceIrpForwardIdentity,
+    witness: SourceIrpRequestorWitnessId,
+    ack_token: NonZeroU64,
+    reference: R,
+}
+
+/// Proof supplied only after the native owner has authenticated and completed the physical
+/// acknowledgement. A copied token or pointer cannot construct this proof safely.
+pub struct SourceIrpRequestorAck {
+    source: SourceIrpForwardIdentity,
+    witness: SourceIrpRequestorWitnessId,
+    token: NonZeroU64,
+}
+
+impl SourceIrpRequestorAck {
+    /// The caller must have checked the exact source, witness, token, and native ACK effect.
+    /// An uncertain ACK is never sufficient to release the retained reference.
+    pub unsafe fn after_checked_native_ack(
+        source: SourceIrpForwardIdentity,
+        witness: SourceIrpRequestorWitnessId,
+        token: u64,
+    ) -> Option<Self> {
+        Some(Self { source, witness, token: NonZeroU64::new(token)? })
+    }
+}
+
+impl<R> SourceIrpRequestorUse<R> {
+    /// Move a separately acquired reference into the exact current header's forward owner.
+    /// A refusal returns the reference to its caller; the ledger never drops PM authority.
+    pub fn capture(
+        ledger: &SourceIrpLedger,
+        source: SourceIrpForwardIdentity,
+        thread_body: u64,
+        witness: SourceIrpRequestorWitnessId,
+        ack_token: u64,
+        reference: R,
+    ) -> Result<Self, (SourceIrpLedgerError, R)> {
+        let Some(ack_token) = NonZeroU64::new(ack_token) else {
+            return Err((SourceIrpLedgerError::WrongIdentity, reference));
+        };
+        if !ledger.admits_forward(source.ticket(), source.allocation()) {
+            return Err((SourceIrpLedgerError::WrongIdentity, reference));
+        }
+        match ledger.requestor_witness(
+            source.ticket(), source.allocation(), thread_body, Some(witness),
+        ) {
+            Ok(Some(id)) if id == witness => Ok(Self {
+                source, witness, ack_token, reference,
+            }),
+            _ => Err((SourceIrpLedgerError::WrongIdentity, reference)),
+        }
+    }
+
+    /// Release authority only against the checked ACK for this exact use. On mismatch, the
+    /// owner is returned intact so the native caller can quarantine or retry reconciliation.
+    pub fn into_reference_after_ack(self, ack: SourceIrpRequestorAck) -> Result<R, Self> {
+        if ack.source != self.source || ack.witness != self.witness
+            || ack.token != self.ack_token
+        { return Err(self); }
+        Ok(self.reference)
+    }
+}
+
 impl SourceIrpUseTicket {
     pub fn new(registration: SourceIrpTicket, epoch: NonZeroU64) -> Option<Self> {
         (registration.domain.domain_id != HostedDomainId::NULL
@@ -1042,6 +1109,97 @@ mod tests {
             ledger.requestor_witness(ticket, source, body, Some(witness)),
             Err(SourceIrpLedgerError::WrongIdentity),
         );
+    }
+
+    #[test]
+    fn in_flight_requestor_survives_header_reuse_until_exact_forward_ack() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+
+        // This mock is deliberately move-only, like NativeThreadProcessReference. The
+        // production owner must keep it after the current IRP header is reused.
+        #[derive(Debug)]
+        struct MockRequestorReference(Rc<Cell<u32>>);
+        impl Drop for MockRequestorReference {
+            fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+        }
+
+        let mut ledger = SourceIrpLedger::new();
+        let allocation = allocation(0x2000, 11);
+        let ticket = ledger.register(allocation).unwrap();
+        let source = SourceIrpForwardIdentity::new(ticket, allocation).unwrap();
+        let old_witness = requestor_witness(7);
+        let new_witness = requestor_witness(8);
+        let thread_body = 0x5000;
+        let releases = Rc::new(Cell::new(0));
+        ledger.bind_requestor_witness(ticket, allocation, thread_body, old_witness).unwrap();
+
+        // capture must check the current ticket, pool generation, ETHREAD body, and
+        // witness before accepting the pair and the forward's nonzero ACK token.
+        let old = SourceIrpRequestorUse::capture(
+            &ledger, source, thread_body, old_witness, 41,
+            MockRequestorReference(Rc::clone(&releases)),
+        ).expect("exact old requestor is admitted");
+
+        // IoReuseIrp clears only the new header's current witness. The old use
+        // still owns its pair; a recycled ETHREAD address gets a new witness.
+        ledger.clear_requestor_witness(ticket, allocation).unwrap();
+        ledger.bind_requestor_witness(ticket, allocation, thread_body, new_witness).unwrap();
+        let new = SourceIrpRequestorUse::capture(
+            &ledger, source, thread_body, new_witness, 42,
+            MockRequestorReference(Rc::clone(&releases)),
+        ).expect("reused header gets an independent requestor owner");
+        assert_eq!(releases.get(), 0);
+        assert_eq!(ledger.requestor_witness(ticket, allocation, thread_body, Some(old_witness)),
+            Err(SourceIrpLedgerError::WrongIdentity));
+        let stale = SourceIrpRequestorUse::capture(
+            &ledger, source, thread_body, old_witness, 43,
+            MockRequestorReference(Rc::clone(&releases)),
+        ).err().expect("reused header cannot recapture its old witness");
+        assert_eq!(stale.0, SourceIrpLedgerError::WrongIdentity);
+        assert_eq!(releases.get(), 0, "failed capture must return the held reference");
+        drop(stale.1);
+        assert_eq!(releases.get(), 1);
+
+        // These receipts stand for root observations *after* a physical terminal
+        // ACK. A copied token or a different source/witness cannot retire old.
+        let wrong_token = unsafe {
+            SourceIrpRequestorAck::after_checked_native_ack(source, old_witness, 42).unwrap()
+        };
+        let old = match old.into_reference_after_ack(wrong_token) {
+            Ok(_) => panic!("new use's ACK retired the old requestor"),
+            Err(old) => old,
+        };
+        let wrong_witness = unsafe {
+            SourceIrpRequestorAck::after_checked_native_ack(source, new_witness, 41).unwrap()
+        };
+        let old = match old.into_reference_after_ack(wrong_witness) {
+            Ok(_) => panic!("recycled ETHREAD witness retired the old requestor"),
+            Err(old) => old,
+        };
+        let foreign_allocation = SourceIrpAllocation { pool_generation: 2, ..allocation };
+        let foreign_source = SourceIrpForwardIdentity::new(ticket, foreign_allocation).unwrap();
+        let foreign_ack = unsafe {
+            SourceIrpRequestorAck::after_checked_native_ack(foreign_source, old_witness, 41).unwrap()
+        };
+        let old = match old.into_reference_after_ack(foreign_ack) {
+            Ok(_) => panic!("foreign pool generation retired the old requestor"),
+            Err(old) => old,
+        };
+        assert_eq!(releases.get(), 1);
+
+        let exact_old_ack = unsafe {
+            SourceIrpRequestorAck::after_checked_native_ack(source, old_witness, 41).unwrap()
+        };
+        drop(old.into_reference_after_ack(exact_old_ack).ok()
+            .expect("exact old ACK releases its move-only pair"));
+        assert_eq!(releases.get(), 2);
+        let exact_new_ack = unsafe {
+            SourceIrpRequestorAck::after_checked_native_ack(source, new_witness, 42).unwrap()
+        };
+        drop(new.into_reference_after_ack(exact_new_ack).ok()
+            .expect("new requestor remains owned until its own ACK"));
+        assert_eq!(releases.get(), 3);
     }
 
     #[test]
