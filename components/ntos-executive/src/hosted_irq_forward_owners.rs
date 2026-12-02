@@ -11,6 +11,7 @@ use nt_io_manager::retained_read_forward::{
     PreparedReadForward, ReadCompletion, ReadForwardOutcome, ReadForwardResult,
     RetainedReadForward,
 };
+use core::ops::{Deref, DerefMut};
 
 /// Prepublication ownership. The target has no dispatch token while this value exists, so each
 /// refusal can be reconciled without inventing a target completion or a source ACK.
@@ -153,6 +154,11 @@ enum PendingCanonical {
     },
 }
 
+enum PendingPhaseAdvance {
+    Prepared,
+    Completed(bool),
+}
+
 pub(super) struct ForwardedIrpOwners {
     pub source: hosted_read_capture::CapturedSourceRead,
     pub bank: nt_hosted_runtime::HostedIrqIrpBank<hosted_irq_irp_pool::TargetIrpPoolPin>,
@@ -177,6 +183,40 @@ pub(super) struct ForwardedIrpOwners {
     pub source_released: bool,
     pub input_retired: bool,
     pub output_retired: bool,
+}
+
+/// Keep the large move-only owner at a stable heap address while its small
+/// retained-row header crosses nested callbacks. Reserve before the target
+/// dispatch page is published so an allocation refusal is still no-effect.
+pub(super) struct DurableForwardedOwners(Vec<ForwardedIrpOwners>);
+
+impl DurableForwardedOwners {
+    pub(super) fn try_new(owners: ForwardedIrpOwners) -> Result<Self, ForwardedIrpOwners> {
+        let mut storage = Vec::new();
+        if storage.try_reserve_exact(1).is_err() {
+            return Err(owners);
+        }
+        storage.push(owners);
+        Ok(Self(storage))
+    }
+
+    pub(super) fn into_inner(mut self) -> ForwardedIrpOwners {
+        self.0.pop().expect("durable forwarded owner has one row")
+    }
+}
+
+impl Deref for DurableForwardedOwners {
+    type Target = ForwardedIrpOwners;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl DerefMut for DurableForwardedOwners {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
 }
 
 impl ForwardedIrpOwners {
@@ -274,6 +314,7 @@ impl ForwardedIrpOwners {
     /// The normal provider pump has published the canonical completion. Move its
     /// retained Pending owner into a completion invocation exactly once, and keep
     /// that invocation in the same durable row until output/ACK can be settled.
+    #[inline(never)]
     pub(super) fn prepare_pending_terminal(
         &mut self, status: u32, information: u64,
     ) -> Result<(), nt_status::NtStatus> {
@@ -313,6 +354,7 @@ impl ForwardedIrpOwners {
     /// Advance at most one copy chunk or one backend ACK per root pump. Every
     /// returned transport owner is kept in this row on refusal; only a real
     /// acknowledged canonical terminal may publish bytes to the source.
+    #[inline(never)]
     pub(super) unsafe fn settle_pending_source_terminal(
         &mut self,
     ) -> Result<bool, nt_status::NtStatus> {
@@ -325,94 +367,161 @@ impl ForwardedIrpOwners {
         if !self.completion_store.current() {
             return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
         }
+        match self.advance_pending_phase()? {
+            PendingPhaseAdvance::Completed(progress) => Ok(progress),
+            PendingPhaseAdvance::Prepared => {
+                let pending = self.canonical_pending.take();
+                match pending {
+                    Some(PendingCanonical::Prepared(completion)) =>
+                        self.settle_prepared_completion(completion),
+                    other => {
+                        self.canonical_pending = other;
+                        Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Select one retained canonical phase, replacing the large value in its
+    /// durable owner before returning. The prepared copy/ACK phase runs only
+    /// after this selector's stack frame has been released.
+    #[inline(never)]
+    unsafe fn advance_pending_phase(&mut self) -> Result<PendingPhaseAdvance, nt_status::NtStatus> {
         let Some(pending) = self.canonical_pending.take() else {
             return Err(nt_status::NtStatus::INVALID_HANDLE);
         };
-        let completion = match pending {
+        match pending {
             PendingCanonical::Waiting(retained) => {
                 self.canonical_pending = Some(PendingCanonical::Waiting(retained));
                 return Err(nt_status::NtStatus::PENDING);
             }
-            PendingCanonical::Copy(returned) => {
-                if matches!(returned.outcome(),
-                    nt_io_manager::detached_file_irp::ExternalFileIrpCopyOutcome::Indeterminate { .. })
-                {
-                    self.canonical_pending = Some(PendingCanonical::Copy(returned));
-                    return Err(nt_status::NtStatus::DEVICE_BUSY);
-                }
-                let copy = match hosted_file_dispatch::copy_kept_exact(
-                    returned.retry(), self.completion_store) {
-                    hosted_file_dispatch::KeptControl::Returned(copy) => copy,
-                    hosted_file_dispatch::KeptControl::Pending { invocation, ticket } => {
-                        self.canonical_pending = Some(PendingCanonical::CopyRunning {
-                            invocation, ticket,
-                        });
-                        return Err(nt_status::NtStatus::PENDING);
-                    }
-                };
-                match io_manager_mut().finish_external_file_irp_copy(copy) {
-                    Ok(completion) => completion,
-                    Err(rejection) => {
-                        let (_, returned) = rejection.into_parts();
-                        self.canonical_pending = Some(PendingCanonical::Copy(returned));
-                        return Err(nt_status::NtStatus::PENDING);
-                    }
-                }
+            PendingCanonical::Copy(returned) => self.retry_pending_copy(returned),
+            PendingCanonical::CopyRunning { invocation, ticket } =>
+                self.collect_pending_copy(invocation, ticket),
+            PendingCanonical::Prepared(completion) => {
+                self.canonical_pending = Some(PendingCanonical::Prepared(completion));
+                Ok(PendingPhaseAdvance::Prepared)
             }
-            PendingCanonical::CopyRunning { invocation, ticket } => {
-                let copy = match hosted_backend_pumps::collect(ticket) {
-                    hosted_backend_pumps::BackendCollected::Pending(ticket) => {
-                        self.canonical_pending = Some(PendingCanonical::CopyRunning {
-                            invocation, ticket,
-                        });
-                        return Err(nt_status::NtStatus::PENDING);
-                    }
-                    hosted_backend_pumps::BackendCollected::Collected(result, output) =>
-                        hosted_file_dispatch::copy_collected(invocation, result, &output),
-                };
-                match io_manager_mut().finish_external_file_irp_copy(copy) {
-                    Ok(completion) => completion,
-                    Err(rejection) => {
-                        let (_, returned) = rejection.into_parts();
-                        let uncertain = matches!(returned.outcome(),
-                            nt_io_manager::detached_file_irp::ExternalFileIrpCopyOutcome::Indeterminate { .. });
-                        self.canonical_pending = Some(PendingCanonical::Copy(returned));
-                        return Err(if uncertain { nt_status::NtStatus::DEVICE_BUSY }
-                            else { nt_status::NtStatus::PENDING });
-                    }
-                }
-            }
-            PendingCanonical::Prepared(completion) => completion,
-            PendingCanonical::Acknowledgement(returned) => {
-                let acknowledgement = match returned.retry() {
-                    Ok(invocation) => match hosted_file_dispatch::acknowledge_kept_exact(
-                        invocation, self.completion_store) {
-                        hosted_file_dispatch::KeptControl::Returned(returned) => returned,
-                        hosted_file_dispatch::KeptControl::Pending { invocation, ticket } => {
-                            self.canonical_pending = Some(PendingCanonical::AcknowledgementRunning {
-                                invocation, ticket,
-                            });
-                            return Err(nt_status::NtStatus::PENDING);
-                        }
-                    },
-                    Err(returned) => return self.finish_pending_acknowledgement(returned),
-                };
-                return self.finish_pending_acknowledgement(acknowledgement);
-            }
-            PendingCanonical::AcknowledgementRunning { invocation, ticket } => {
-                let acknowledgement = match hosted_backend_pumps::collect(ticket) {
-                    hosted_backend_pumps::BackendCollected::Pending(ticket) => {
-                        self.canonical_pending = Some(PendingCanonical::AcknowledgementRunning {
-                            invocation, ticket,
-                        });
-                        return Err(nt_status::NtStatus::PENDING);
-                    }
-                    hosted_backend_pumps::BackendCollected::Collected(result, output) =>
-                        hosted_file_dispatch::acknowledge_collected(invocation, result, &output),
-                };
-                return self.finish_pending_acknowledgement(acknowledgement);
+            PendingCanonical::Acknowledgement(returned) => self.retry_pending_ack(returned),
+            PendingCanonical::AcknowledgementRunning { invocation, ticket } =>
+                self.collect_pending_ack(invocation, ticket),
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn retry_pending_copy(
+        &mut self,
+        returned: nt_io_manager::detached_file_irp::ExternalFileIrpCopyReturn,
+    ) -> Result<PendingPhaseAdvance, nt_status::NtStatus> {
+        if matches!(returned.outcome(),
+            nt_io_manager::detached_file_irp::ExternalFileIrpCopyOutcome::Indeterminate { .. })
+        {
+            self.canonical_pending = Some(PendingCanonical::Copy(returned));
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
+        let copy = match hosted_file_dispatch::copy_kept_exact(
+            returned.retry(), self.completion_store) {
+            hosted_file_dispatch::KeptControl::Returned(copy) => copy,
+            hosted_file_dispatch::KeptControl::Pending { invocation, ticket } => {
+                self.canonical_pending = Some(PendingCanonical::CopyRunning { invocation, ticket });
+                return Err(nt_status::NtStatus::PENDING);
             }
         };
+        match io_manager_mut().finish_external_file_irp_copy(copy) {
+            Ok(completion) => {
+                self.canonical_pending = Some(PendingCanonical::Prepared(completion));
+                Ok(PendingPhaseAdvance::Prepared)
+            }
+            Err(rejection) => {
+                let (_, returned) = rejection.into_parts();
+                self.canonical_pending = Some(PendingCanonical::Copy(returned));
+                Err(nt_status::NtStatus::PENDING)
+            }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn collect_pending_copy(
+        &mut self,
+        invocation: nt_io_manager::detached_file_irp::ExternalFileIrpCopyInvocation,
+        ticket: nt_hosted_runtime::BackendTicket,
+    ) -> Result<PendingPhaseAdvance, nt_status::NtStatus> {
+        let copy = match hosted_backend_pumps::collect(ticket) {
+            hosted_backend_pumps::BackendCollected::Pending(ticket) => {
+                self.canonical_pending = Some(PendingCanonical::CopyRunning { invocation, ticket });
+                return Err(nt_status::NtStatus::PENDING);
+            }
+            hosted_backend_pumps::BackendCollected::Collected(result, output) =>
+                hosted_file_dispatch::copy_collected(invocation, result, &output),
+        };
+        match io_manager_mut().finish_external_file_irp_copy(copy) {
+            Ok(completion) => {
+                self.canonical_pending = Some(PendingCanonical::Prepared(completion));
+                Ok(PendingPhaseAdvance::Prepared)
+            }
+            Err(rejection) => {
+                let (_, returned) = rejection.into_parts();
+                let uncertain = matches!(returned.outcome(),
+                    nt_io_manager::detached_file_irp::ExternalFileIrpCopyOutcome::Indeterminate { .. });
+                self.canonical_pending = Some(PendingCanonical::Copy(returned));
+                Err(if uncertain { nt_status::NtStatus::DEVICE_BUSY }
+                    else { nt_status::NtStatus::PENDING })
+            }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn retry_pending_ack(
+        &mut self,
+        returned: nt_io_manager::detached_file_irp::ExternalFileIrpCompletionReturn,
+    ) -> Result<PendingPhaseAdvance, nt_status::NtStatus> {
+        let acknowledgement = match returned.retry() {
+            Ok(invocation) => match hosted_file_dispatch::acknowledge_kept_exact(
+                invocation, self.completion_store) {
+                hosted_file_dispatch::KeptControl::Returned(returned) => returned,
+                hosted_file_dispatch::KeptControl::Pending { invocation, ticket } => {
+                    self.canonical_pending = Some(PendingCanonical::AcknowledgementRunning {
+                        invocation, ticket,
+                    });
+                    return Err(nt_status::NtStatus::PENDING);
+                }
+            },
+            Err(returned) => return self.finish_pending_acknowledgement(returned)
+                .map(PendingPhaseAdvance::Completed),
+        };
+        self.finish_pending_acknowledgement(acknowledgement)
+            .map(PendingPhaseAdvance::Completed)
+    }
+
+    #[inline(never)]
+    unsafe fn collect_pending_ack(
+        &mut self,
+        invocation: nt_io_manager::detached_file_irp::ExternalFileIrpAckInvocation,
+        ticket: nt_hosted_runtime::BackendTicket,
+    ) -> Result<PendingPhaseAdvance, nt_status::NtStatus> {
+        let acknowledgement = match hosted_backend_pumps::collect(ticket) {
+            hosted_backend_pumps::BackendCollected::Pending(ticket) => {
+                self.canonical_pending = Some(PendingCanonical::AcknowledgementRunning {
+                    invocation, ticket,
+                });
+                return Err(nt_status::NtStatus::PENDING);
+            }
+            hosted_backend_pumps::BackendCollected::Collected(result, output) =>
+                hosted_file_dispatch::acknowledge_collected(invocation, result, &output),
+        };
+        self.finish_pending_acknowledgement(acknowledgement)
+            .map(PendingPhaseAdvance::Completed)
+    }
+
+    /// Copy or ACK one prepared canonical completion after the retained phase
+    /// has been selected. Keep its large invocation locals out of the phase
+    /// selector's root stack frame.
+    #[inline(never)]
+    unsafe fn settle_prepared_completion(
+        &mut self,
+        completion: nt_io_manager::detached_file_irp::ExternalFileIrpCompletionInvocation,
+    ) -> Result<bool, nt_status::NtStatus> {
         let information = completion.completion().information;
         if information > u64::from(self.source.read().length())
             || usize::try_from(information).ok() != Some(completion.capture_len())
@@ -421,36 +530,50 @@ impl ForwardedIrpOwners {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
         if !completion.capture_complete() {
-            let copy = match io_manager_mut().begin_external_file_irp_copy(completion, 4096) {
-                Ok(copy) => copy,
-                Err(rejection) => {
-                    let (error, completion) = rejection.into_parts();
-                    self.canonical_pending = Some(PendingCanonical::Prepared(completion));
-                    return Err(error);
-                }
-            };
-            let returned = match hosted_file_dispatch::copy_kept_exact(
-                copy, self.completion_store) {
-                hosted_file_dispatch::KeptControl::Returned(returned) => returned,
-                hosted_file_dispatch::KeptControl::Pending { invocation, ticket } => {
-                    self.canonical_pending = Some(PendingCanonical::CopyRunning {
-                        invocation, ticket,
-                    });
-                    return Err(nt_status::NtStatus::PENDING);
-                }
-            };
-            match io_manager_mut().finish_external_file_irp_copy(returned) {
-                Ok(completion) => {
-                    self.canonical_pending = Some(PendingCanonical::Prepared(completion));
-                    return Ok(false);
-                }
-                Err(rejection) => {
-                    let (_, returned) = rejection.into_parts();
-                    self.canonical_pending = Some(PendingCanonical::Copy(returned));
-                    return Err(nt_status::NtStatus::PENDING);
-                }
+            return self.start_prepared_copy(completion);
+        }
+        self.start_prepared_ack(completion)
+    }
+
+    #[inline(never)]
+    unsafe fn start_prepared_copy(
+        &mut self,
+        completion: nt_io_manager::detached_file_irp::ExternalFileIrpCompletionInvocation,
+    ) -> Result<bool, nt_status::NtStatus> {
+        let copy = match io_manager_mut().begin_external_file_irp_copy(completion, 4096) {
+            Ok(copy) => copy,
+            Err(rejection) => {
+                let (error, completion) = rejection.into_parts();
+                self.canonical_pending = Some(PendingCanonical::Prepared(completion));
+                return Err(error);
+            }
+        };
+        let returned = match hosted_file_dispatch::copy_kept_exact(
+            copy, self.completion_store) {
+            hosted_file_dispatch::KeptControl::Returned(returned) => returned,
+            hosted_file_dispatch::KeptControl::Pending { invocation, ticket } => {
+                self.canonical_pending = Some(PendingCanonical::CopyRunning { invocation, ticket });
+                return Err(nt_status::NtStatus::PENDING);
+            }
+        };
+        match io_manager_mut().finish_external_file_irp_copy(returned) {
+            Ok(completion) => {
+                self.canonical_pending = Some(PendingCanonical::Prepared(completion));
+                Ok(false)
+            }
+            Err(rejection) => {
+                let (_, returned) = rejection.into_parts();
+                self.canonical_pending = Some(PendingCanonical::Copy(returned));
+                Err(nt_status::NtStatus::PENDING)
             }
         }
+    }
+
+    #[inline(never)]
+    unsafe fn start_prepared_ack(
+        &mut self,
+        completion: nt_io_manager::detached_file_irp::ExternalFileIrpCompletionInvocation,
+    ) -> Result<bool, nt_status::NtStatus> {
         let invocation = match io_manager_mut()
             .begin_external_file_irp_acknowledgement(completion)
         {
@@ -512,6 +635,7 @@ impl ForwardedIrpOwners {
     /// its exact native completion command in a separate worker and retain that
     /// worker's continuation across a suspended or yielded callback. The command
     /// is recorded before any native unwind effect can occur.
+    #[inline(never)]
     pub(super) unsafe fn drive_pending_source_completion(
         &mut self, token: u64,
     ) -> hosted_source_completion_lane::SourceCompletionDispatch {
@@ -808,8 +932,8 @@ impl ForwardedIrpOwners {
     }
 }
 
-type Row = nt_hosted_runtime::HostedIrqRetainedIrp<ForwardedIrpOwners>;
-type RowSlot = nt_hosted_runtime::HostedIrqRetainedIrpSlot<ForwardedIrpOwners>;
+type Row = nt_hosted_runtime::HostedIrqRetainedIrp<DurableForwardedOwners>;
+type RowSlot = nt_hosted_runtime::HostedIrqRetainedIrpSlot<DurableForwardedOwners>;
 
 static mut ROWS: Vec<RowSlot> = Vec::new();
 static mut PENDING_SCAN: nt_hosted_runtime::HostedIrqPendingScanCursor =
@@ -1044,14 +1168,14 @@ pub(super) fn restore(slot: usize, row: Row) -> Result<(), Row> {
     }
 }
 
-pub(super) fn retire(slot: usize, row: Row) -> Result<ForwardedIrpOwners, Row> {
+pub(super) fn retire(slot: usize, row: Row) -> Result<DurableForwardedOwners, Row> {
     match rows().get_mut(slot) {
         Some(entry) => entry.retire(row),
         None => Err(row),
     }
 }
 
-pub(super) fn retire_no_entry(slot: usize, row: Row) -> Result<ForwardedIrpOwners, Row> {
+pub(super) fn retire_no_entry(slot: usize, row: Row) -> Result<DurableForwardedOwners, Row> {
     match rows().get_mut(slot) {
         Some(entry) => entry.retire_no_entry(row),
         None => Err(row),

@@ -2203,7 +2203,7 @@ impl HostedIrqRootSession {
                 return self.refuse_unpublished_read(unpublished, Some(target), status);
             }
         };
-        let mut owners = match unpublished.into_forwarded(
+        let owners = match unpublished.into_forwarded(
             invocation, target_index, target_inst, target_lane.identity, target_transaction,
         ) {
             Ok(owners) => owners,
@@ -2252,9 +2252,14 @@ impl HostedIrqRootSession {
             grant, argument_count: 0,
             arguments: [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
         };
+        let mut owners = match forwarded_irps::DurableForwardedOwners::try_new(owners) {
+            Ok(owners) => owners,
+            Err(owners) => return self.refuse_unpublished_begun_read(
+                owners, target, nt_status::NtStatus::INSUFFICIENT_RESOURCES),
+        };
         let pin = match owners.source.take_admitted_publication_pin() {
             Ok(pin) => pin,
-            Err(error) => return self.refuse_unpublished_begun_read(owners, target,
+            Err(error) => return self.refuse_unpublished_begun_read(owners.into_inner(), target,
                 nt_status::NtStatus(hosted_read_capture::CapturedSourceRead::refusal_status(error))),
         };
         let publication = pin.publish(|identity| {
@@ -2285,7 +2290,7 @@ impl HostedIrqRootSession {
                     return fatal_service_result(STATUS_INVALID_HANDLE);
                 }
                 owners.source_released = true;
-                return self.refuse_unpublished_begun_read(owners, target, status);
+                return self.refuse_unpublished_begun_read(owners.into_inner(), target, status);
             }
             HostedForwardPublicationOutcome::Uncertain(status, pin)
             | HostedForwardPublicationOutcome::RollbackFailed(status, pin, _) => {
