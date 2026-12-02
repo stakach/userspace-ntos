@@ -5,8 +5,11 @@ mod dispatch_return;
 mod deferred_completion;
 pub use deferred_completion::{decide_completed_callback, CompletedCallbackAction, CompletedEffect};
 mod arg_slot_pool;
+mod userconnect_output;
 mod gdi_batch_flush;
 pub use arg_slot_pool::{ArgSlotError, ArgSlotLease, ArgSlotPool};
+pub use userconnect_output::{capture_userconnect_output, UserconnectOutputClaim,
+                             USERCONNECT_BYTES, USERCONNECT_SLOT_BYTES};
 pub use gdi_batch_flush::{CallbackFlushLedger, DispatchFlushScope, GdiBatchFlushReceipt};
 mod private_arg_stage;
 mod shared_page_lease;
@@ -40,6 +43,10 @@ mod private_arg_stage_tests;
 #[cfg(test)]
 #[path = "arg_slot_pool_tests.rs"]
 mod arg_slot_pool_tests;
+
+#[cfg(test)]
+#[path = "userconnect_output_tests.rs"]
+mod userconnect_output_tests;
 
 #[cfg(test)]
 #[path = "deferred_completion_tests.rs"]

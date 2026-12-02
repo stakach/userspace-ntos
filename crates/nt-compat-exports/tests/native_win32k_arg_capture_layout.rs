@@ -34,9 +34,8 @@ fn full_general_marshal_writes_end_before_exact_capture_leases_begin() {
         "RC_ARG_CAPTURE_SLOT*RC_ARG_CAPTURE_SLOTS<=win32k_subsystem::WIN32K_ARG_CAPTURE_FRAMES*0x1000"
     ));
 
-    // These six native sites historically clear the whole general marshal arena.
-    // Preserve their existing accepted lengths while moving the capture leases.
-    assert!(route.contains("win32k_subsystem::WIN32K_ARG_GENERAL_BYTESasusize,"));
+    // The remaining broad marshal writers stay within the general pages.
+    // ProcessConnect now uses an exact capture slot and no longer clears them.
     assert!(route.contains("WIN32K_CREATE_BITMAP_STAGE_BYTES,"));
     assert!(route.matches("WIN32K_TEXT_EXTENT_STAGE_BYTES,").count() >= 2);
     assert!(route.contains("WIN32K_CHAR_WIDTH_STAGE_BYTES,"));

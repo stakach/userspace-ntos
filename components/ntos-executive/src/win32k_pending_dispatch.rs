@@ -1033,15 +1033,12 @@ pub(super) unsafe fn capture_lpc_wait_repark(
 
 pub(super) unsafe fn capture_initial_arg_snapshot(
     ssn: u64,
-    completion_args: [u64; 4],
+    _completion_args: [u64; 4],
 ) -> (u32, [u8; COMPLETED_ARG_SNAPSHOT_BYTES]) {
     let mut arg_snapshot = [0u8; COMPLETED_ARG_SNAPSHOT_BYTES];
     let arg_snapshot_len = match ssn {
         nt_user_callback::NTUSER_DISPATCH_MESSAGE_SSN => {
             nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES as usize
-        }
-        win32k_subsystem::SSN_NT_USER_INITIALIZE => {
-            (completion_args[2] as usize).min(COMPLETED_ARG_SNAPSHOT_BYTES)
         }
         _ => 0,
     };

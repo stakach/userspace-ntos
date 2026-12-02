@@ -36,8 +36,10 @@ fn resumed_userconnect_captures_completed_provider_output_before_releasing_stage
     }
     let mut calls = Calls::default();
     calls.visit_block(&function(&file, "capture_resumed_userconnect_snapshot").block);
-    for required in ["staged_userconnect_has_sharedinfo", "capture_arg_snapshot", "set_arg_snapshot"] {
+    for required in ["capture_userconnect_output", "set_arg_snapshot"] {
         assert!(calls.0.iter().any(|call| call == required),
-            "resumed USERCONNECT must validate output and preserve a retained snapshot: {required}");
+            "resumed USERCONNECT must read the exact leased provider output: {required}");
     }
+    assert!(!calls.0.iter().any(|call| call == "capture_arg_snapshot"),
+        "the reusable global ARG page cannot authenticate USERCONNECT output");
 }

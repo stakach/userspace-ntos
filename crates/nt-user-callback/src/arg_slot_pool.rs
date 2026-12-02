@@ -121,6 +121,28 @@ impl<const N: usize> ArgSlotPool<N> {
         }
     }
 
+    /// Recover the generation-bearing lease only for this exact entered provider lane.
+    /// Native output capture uses this under its pool lock, so a reused slot or a
+    /// different client cannot authorize bytes from a matching numeric address.
+    pub fn entered_lease(
+        &self,
+        owner: SharedPageProvisionalIdentity,
+        exact: SharedPageLeaseIdentity,
+        index: usize,
+    ) -> Option<ArgSlotLease> {
+        match self.slots.get(index)? {
+            Slot::Entered {
+                generation,
+                owner: stored_owner,
+                exact: stored_exact,
+            } if *stored_owner == owner && *stored_exact == exact => Some(ArgSlotLease {
+                slot: index,
+                generation: *generation,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether a dispatch still owns any reserved or entered slot. The native
     /// terminal uses this to distinguish a no-slot call from a lost physical
     /// handler-return receipt without inventing a completion token.

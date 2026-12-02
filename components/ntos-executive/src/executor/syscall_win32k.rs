@@ -483,23 +483,34 @@ pub(super) unsafe fn syscall_win32k_route(
         a0
     };
     let mut userconnect_capture_status = 0u32;
+    let mut userconnect_output_stage = None;
     let (mut d_a1, blen) = if has_buf {
-        let arg = win32k_subsystem::WIN32K_ARG_VADDR;
         let size = completion_args[2];
-        let n = if size <= win32k_subsystem::WIN32K_ARG_GENERAL_BYTES {
+        // ReactOS requires exactly sizeof(USERCONNECT). This output must survive
+        // nested callbacks and other clients' global ARG-page marshaling.
+        let n = if size == nt_user_callback::USERCONNECT_BYTES as u64 {
             size
         } else {
             userconnect_capture_status = nt_process::STATUS_INVALID_PARAMETER;
             0
         };
-        core::ptr::write_bytes(
-            arg as *mut u8,
-            0,
-            win32k_subsystem::WIN32K_ARG_GENERAL_BYTES as usize,
-        );
-        let input = core::slice::from_raw_parts_mut(arg as *mut u8, n as usize);
-        if userconnect_capture_status == 0
-            && !nt_handler.capture_process_identity(pi).is_some_and(|process| {
+        let arg = if userconnect_capture_status == 0 {
+            arg_capture.reserve_slot()
+                .map(|slot| rc_arg_slot_base(slot as u64))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if arg != 0 {
+            core::ptr::write_bytes(arg as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
+            userconnect_output_stage = Some(nt_user_callback::DispatchOutputStage {
+                provider_pointer: arg,
+                capacity: n as u32,
+            });
+        }
+        if arg != 0 && userconnect_capture_status == 0 {
+            let input = core::slice::from_raw_parts_mut(arg as *mut u8, n as usize);
+            if !nt_handler.capture_process_identity(pi).is_some_and(|process| {
                 img_spawn::client_copyin_process_mapped_for(
                     pi as u64,
                     process,
@@ -507,9 +518,9 @@ pub(super) unsafe fn syscall_win32k_route(
                     input,
                     scratch_base,
                 )
-            })
-        {
-            userconnect_capture_status = nt_address_space::STATUS_ACCESS_VIOLATION;
+            }) {
+                userconnect_capture_status = nt_address_space::STATUS_ACCESS_VIOLATION;
+            }
         }
         if userconnect_capture_status != 0 {
             let failures = USERCONNECT_COPY_FAILURES.fetch_add(1, Ordering::Relaxed);
@@ -3334,7 +3345,7 @@ pub(super) unsafe fn syscall_win32k_route(
             print_u64(error as u64);
             print_str(b"\n");
         }
-        (0, true)
+        (if has_buf { u64::from(nt_process::STATUS_INSUFFICIENT_RESOURCES) } else { 0 }, true)
     } else if message_output_stage_failed {
         (0xC000_009A, true)
     } else if paint_output_stage_failed {
@@ -3884,7 +3895,7 @@ pub(super) unsafe fn syscall_win32k_route(
             dispatch_sp,
             dispatch_stack_args,
             completion_args,
-            message_output_stage.or(paint_output_stage),
+            userconnect_output_stage.or(message_output_stage).or(paint_output_stage),
             paint_output_claim,
             client,
             &mut dispatch_return,
@@ -4573,21 +4584,30 @@ pub(super) unsafe fn syscall_win32k_route(
         }
     }
     if has_buf && ok && st == 0 && !sc.redirected_user_callback {
-        let userconnect = core::slice::from_raw_parts_mut(
-            win32k_subsystem::WIN32K_ARG_VADDR as *mut u8,
-            blen as usize,
+        let authenticated = dispatch_context.and_then(|context|
+            crate::win32k_arg_capture::capture_userconnect_output(
+                context,
+                win32k_glue::shared_page_client_identity(dispatch_client),
+                dispatch_return,
+                st,
+            )
         );
-        if complete_ntuser_process_connect_copyout(
-            &mut nt_handler,
-            pi,
-            pml4,
-            a1,
-            userconnect,
-            scratch_base,
-        ) {
-            // NtUserProcessConnect (0x10FA) returned STATUS_SUCCESS for this GUI client
-            // and its USERCONNECT was copied back to the caller.
-            W32_CONNECTED_MASK.fetch_or(1u64 << pi, Ordering::Relaxed);
+        if let Some(mut userconnect) = authenticated.filter(|bytes| blen as usize == bytes.len()) {
+            if complete_ntuser_process_connect_copyout(
+                &mut nt_handler,
+                pi,
+                pml4,
+                a1,
+                &mut userconnect,
+                scratch_base,
+            ) {
+                // NtUserProcessConnect (0x10FA) returned STATUS_SUCCESS for this GUI client
+                // and its USERCONNECT was copied back to the caller.
+                W32_CONNECTED_MASK.fetch_or(1u64 << pi, Ordering::Relaxed);
+            } else {
+                ok = false;
+                st = 0xC000_0001;
+            }
         } else {
             ok = false;
             st = 0xC000_0001;

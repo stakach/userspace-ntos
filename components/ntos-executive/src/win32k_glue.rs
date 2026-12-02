@@ -1533,10 +1533,6 @@ impl CompletedWin32kDispatch {
         })
     }
 
-    pub(crate) unsafe fn capture_arg_snapshot(&mut self, len: u64) -> bool {
-        self.capture_arg_snapshot_from(win32k_subsystem::WIN32K_ARG_VADDR, len)
-    }
-
     pub(crate) unsafe fn capture_arg_snapshot_from(&mut self, source: u64, len: u64) -> bool {
         if len == 0 || len as usize > COMPLETED_ARG_SNAPSHOT_BYTES {
             self.arg_snapshot_len = 0;
@@ -1695,6 +1691,11 @@ pub(crate) unsafe fn published_win32k_output_length(
 }
 
 unsafe fn release_dispatch_output_stage(context: nt_user_callback::DispatchContext) {
+    // ProcessConnect uses an ARG capture lease, not a message-stage lease. Its
+    // slot retires only after the caller's USERCONNECT copyout settles.
+    if context.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE {
+        return;
+    }
     if let Some(stage) = context.output_stage {
         if context.paint_output.is_some() {
             let _ = release_win32k_paint_stage(stage);
@@ -3122,18 +3123,6 @@ unsafe fn remember_active_dispatch(request: &nt_user_callback::CallbackHeader) -
     active.record_shared_publication(correlation, publication).is_ok()
 }
 
-fn staged_userconnect_u64(offset: u64) -> u64 {
-    unsafe {
-        core::ptr::read_unaligned((win32k_subsystem::WIN32K_ARG_VADDR + offset) as *const u64)
-    }
-}
-
-fn staged_userconnect_has_sharedinfo(len: u64) -> bool {
-    len >= win32k_subsystem::UC_SI_DELTA + 8
-        && staged_userconnect_u64(win32k_subsystem::UC_SI_PSI) != 0
-        && staged_userconnect_u64(win32k_subsystem::UC_SI_AHELIST) != 0
-}
-
 /// The callback may yield Receive before win32k fills USERCONNECT. The resumed pump owns the
 /// original dispatch lane; capture its output only after that pump reports successful completion.
 unsafe fn capture_resumed_userconnect_snapshot(
@@ -3141,18 +3130,26 @@ unsafe fn capture_resumed_userconnect_snapshot(
     retained_len: u32,
     retained: &[u8; COMPLETED_ARG_SNAPSHOT_BYTES],
 ) -> bool {
+    if completed.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE {
+        if completed.status != 0 {
+            return true;
+        }
+        let (Some(context), Some(client)) = (completed.dispatch_context, completed.arg_client)
+        else {
+            return false;
+        };
+        let Some(output) = crate::win32k_arg_capture::capture_userconnect_output(
+            context, client, completed.dispatch_return, completed.status,
+        ) else {
+            return false;
+        };
+        return completed.set_arg_snapshot(&output);
+    }
     if retained_len != 0 {
         let len = retained_len as usize;
         return len <= retained.len() && completed.set_arg_snapshot(&retained[..len]);
     }
-    if completed.ssn != win32k_subsystem::SSN_NT_USER_INITIALIZE || completed.status != 0 {
-        return true;
-    }
-    let len = completed.args[2];
-    len != 0
-        && len as usize <= COMPLETED_ARG_SNAPSHOT_BYTES
-        && staged_userconnect_has_sharedinfo(len)
-        && completed.capture_arg_snapshot(len)
+    true
 }
 
 /// If the dispatch currently parked behind this callback has materialized arguments in the shared
@@ -3163,7 +3160,6 @@ unsafe fn remember_active_dispatch_arg_snapshot(
 ) -> bool {
     let context = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
     let len = match context.ssn {
-        win32k_subsystem::SSN_NT_USER_INITIALIZE => context.args[2],
         nt_user_callback::NTUSER_DISPATCH_MESSAGE_SSN => {
             u64::from(nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES)
         }
@@ -3172,11 +3168,6 @@ unsafe fn remember_active_dispatch_arg_snapshot(
     .min(win32k_subsystem::WIN32K_ARG_GENERAL_BYTES);
     if len == 0 || len as usize > nt_user_callback::DISPATCH_ARG_SNAPSHOT_BYTES {
         return false;
-    }
-    if context.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE
-        && !staged_userconnect_has_sharedinfo(len)
-    {
-        return true;
     }
     let snapshot = core::slice::from_raw_parts(
         win32k_subsystem::WIN32K_ARG_VADDR as *const u8,
@@ -6532,13 +6523,11 @@ pub(crate) unsafe fn complete_controlled_user_callback(
     } else if dispatch_context.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE
         && component.result == 0
     {
-        let frame_snapshot_len = completed_frame.arg_snapshot_len() as usize;
-        if frame_snapshot_len != 0 {
-            let snapshot = &completed_frame.arg_snapshot()[..frame_snapshot_len];
-            let _ = outer_dispatch.set_arg_snapshot(snapshot);
-        } else {
-            let _ = outer_dispatch.capture_arg_snapshot(dispatch_context.args[2]);
-        }
+        let _ = capture_resumed_userconnect_snapshot(
+            &mut outer_dispatch,
+            completed_frame.arg_snapshot_len(),
+            completed_frame.arg_snapshot(),
+        );
     } else {
         release_dispatch_output_stage(dispatch_context);
     }

@@ -10614,7 +10614,7 @@ unsafe fn observe_completed_dialog_modal_dispatch(
 /// Capture region in dedicated shared win32k ARG pages, after the four general marshal pages.
 /// Each slot has an exact dispatch owner until the authenticated provider return and its caller
 /// outputs settle; nested callbacks cannot overwrite a parked capture.
-const RC_ARG_CAPTURE_SLOT: u64 = 0x0240;
+pub(crate) const RC_ARG_CAPTURE_SLOT: u64 = 0x0240;
 const RC_ARG_CAPTURE_SLOTS: u64 = crate::win32k_arg_capture::SLOT_COUNT as u64;
 const _: () = assert!(
     RC_ARG_CAPTURE_SLOT * RC_ARG_CAPTURE_SLOTS

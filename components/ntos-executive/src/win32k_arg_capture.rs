@@ -7,11 +7,14 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use nt_user_callback::{
-    ArgSlotError, ArgSlotLease, ArgSlotPool, DispatchReturn, SharedPageLeaseIdentity,
-    SharedPageProvisionalIdentity,
+    ArgSlotError, ArgSlotLease, ArgSlotPool, DispatchContext, DispatchReturn,
+    SharedPageClientIdentity, SharedPageLeaseIdentity, SharedPageProvisionalIdentity,
+    UserconnectOutputClaim, USERCONNECT_BYTES, USERCONNECT_SLOT_BYTES,
 };
 
 pub(crate) const SLOT_COUNT: usize = 16;
+
+const _: () = assert!(USERCONNECT_SLOT_BYTES == crate::service_sec_image::RC_ARG_CAPTURE_SLOT);
 
 static POOL_BUSY: AtomicBool = AtomicBool::new(false);
 static mut POOL: ArgSlotPool<SLOT_COUNT> = ArgSlotPool::new();
@@ -157,5 +160,58 @@ pub(crate) fn can_complete_dispatch(
         }
         let returned = returned.ok_or(ArgSlotError::UnmatchedReturn)?;
         pool.can_complete(exact, returned, handler_result, true)
+    })
+}
+
+/// Read a successful ProcessConnect result only from the generation-bearing slot
+/// entered by this exact provider dispatch. The physical return receipt must
+/// already have been authenticated by the native pump; the pure policy checks
+/// it again before any byte is read. An uncertain completion retains the slot.
+pub(crate) unsafe fn capture_userconnect_output(
+    context: DispatchContext,
+    client: SharedPageClientIdentity,
+    returned: Option<DispatchReturn>,
+    status: u64,
+) -> Option<[u8; USERCONNECT_BYTES]> {
+    let stage = context.output_stage?;
+    if context.ssn != crate::win32k_subsystem::SSN_NT_USER_INITIALIZE
+        || u64::from(stage.capacity) != USERCONNECT_BYTES as u64
+    {
+        return None;
+    }
+    let base = crate::win32k_subsystem::WIN32K_ARG_CAPTURE_BASE;
+    let offset = stage.provider_pointer.checked_sub(base)?;
+    if offset % USERCONNECT_SLOT_BYTES != 0 {
+        return None;
+    }
+    let index = usize::try_from(offset / USERCONNECT_SLOT_BYTES).ok()?;
+    if index >= SLOT_COUNT {
+        return None;
+    }
+    let owner = SharedPageProvisionalIdentity {
+        dispatch_id: context.dispatch_id,
+        client,
+        request_ssn: context.ssn,
+        request_kind: crate::win32k_subsystem::WIN32K_REQUEST_SSDT,
+    };
+    let exact = SharedPageLeaseIdentity { dispatch: context, client };
+    transition(|pool| {
+        let lease = pool.entered_lease(owner, exact, index)?;
+        nt_user_callback::capture_userconnect_output(
+            pool,
+            UserconnectOutputClaim {
+                owner,
+                exact,
+                lease,
+                capture_base: base,
+                provider_va: stage.provider_pointer,
+                returned,
+                status,
+            },
+            |address, bytes| {
+                unsafe { core::ptr::copy_nonoverlapping(address as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+                true
+            },
+        )
     })
 }
