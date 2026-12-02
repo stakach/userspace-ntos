@@ -79388,7 +79388,7 @@ impl FileIrpPumpContinuation {
         self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::scheduler_yield_pending)
     }
 
-    /// The provider parked a wait inside this dispatch and its wake has not come (#420).
+    /// This dispatch retains a live owner wait, including an exact physical projection hold.
     pub(super) fn awaiting_own_wake(&self) -> bool {
         self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::awaiting_own_wake)
     }

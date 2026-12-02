@@ -232,13 +232,29 @@ enum PendingReceiveMode {
 }
 
 impl PendingChildWorkRestore {
-    pub(super) const fn retryable(&self) -> bool { self.retryable }
+    fn waiting_on_projection(&self) -> bool {
+        if !self.retryable || !self.inner_restored || !self.outer_restored {
+            return false;
+        }
+        // Parent tickets must restore first. Once restored, the physical projection's
+        // owner alone may make this exact route/dispatch runnable again. Keep this
+        // child out of the ready queue meanwhile, without consuming its Reply.
+        self.channel.ingress_route.is_some_and(|route| unsafe {
+            crate::driver_launch::driver_thread_projection::exact_projection_blocked(
+                route, self.dispatch,
+            )
+        })
+    }
+
+    pub(super) fn retryable(&self) -> bool {
+        self.retryable && !self.waiting_on_projection()
+    }
 
     /// The child's receive yielded for scheduler work while its lane keeps running. Only this
     /// continuation's own receive may collect that lane's next message: the root must drive it
     /// again and must never take an idle receive in its place.
     pub(super) fn scheduler_yield_pending(&self) -> bool {
-        self.retryable && self.mode == PendingReceiveMode::SchedulerYield
+        self.retryable() && self.mode == PendingReceiveMode::SchedulerYield
     }
 }
 
@@ -326,10 +342,12 @@ impl HostedPumpRestore {
         }
     }
 
-    /// The pump stopped in its own parked service wait: live, not uncertain, until its wake.
+    /// A parked service or an exact physical projection hold is a live owner wait. Neither
+    /// can become a File-row fence merely because this continuation cannot run yet.
     pub(crate) fn awaiting_own_wake(&self) -> bool {
         matches!(self, Self::ParkedDispatchWait(pending) if !pending.ready())
             || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable && !pending.ready())
+            || matches!(self, Self::ChildWorkPending(pending) if pending.waiting_on_projection())
     }
 
     /// The retained pump stopped at a scheduler yield while its lane still runs: only its own
@@ -1563,6 +1581,14 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             trace_connect_child_restore(6, &pending);
             return HostedPumpRestore::ChildWorkPending(pending);
         }
+    }
+    // Nested tickets may be restored while a different owner still holds the
+    // same provider's physical projection. This is a known wait, not a stale
+    // identity: retain the exact Reply and continuation until that owner restores.
+    if crate::driver_launch::driver_thread_projection::exact_projection_blocked(
+        route, pending.dispatch,
+    ) {
+        return HostedPumpRestore::ChildWorkPending(pending);
     }
     if crate::driver_launch::driver_thread_projection::enter(&pending.channel, pending.caller).is_err() {
         pending.retryable = false;
