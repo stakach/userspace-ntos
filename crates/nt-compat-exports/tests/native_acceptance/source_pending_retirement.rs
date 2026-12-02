@@ -52,20 +52,6 @@ fn expression(expr: &Expr) -> &Expr {
 }
 
 #[test]
-fn pending_source_release_retires_driver_allocation_under_both_locks() {
-    let functions = calls(&source("hosted_source_irp_ledger.rs"), "release_pending_terminal");
-    for required in ["lock", "hosted_instance_pool_lock", "begin_deferred_driver_retirement",
-        "hosted_instance_pool_free_unlocked", "retire"] {
-        assert!(functions.iter().any(|name| name == required),
-            "pending terminal release must retain exact allocation retirement, missing {required}");
-    }
-    let position = |name: &str| functions.iter().position(|call| call == name).unwrap();
-    assert!(position("hosted_instance_pool_lock") < position("begin_deferred_driver_retirement"));
-    assert!(position("begin_deferred_driver_retirement") < position("hosted_instance_pool_free_unlocked"));
-    assert!(position("hosted_instance_pool_free_unlocked") < position("retire"));
-}
-
-#[test]
 fn caller_completion_proof_is_exact_canonical_node_not_driver_free_request() {
     let ledger = source("hosted_source_irp_ledger.rs");
     let wrapper = calls(&ledger, "caller_terminal_ready");

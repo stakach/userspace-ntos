@@ -1560,16 +1560,12 @@ fn retire_allocation_inner(
                 *post_commit_fault = true;
             } else {
                 match auxiliary().retire(ticket, owner) {
-                    Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {}
-                    Err(_) => unsafe {
-                        crate::provider_bugcheck::report(
-                            0xc4,
-                            [FSD_SERVICE_SOURCE_IRP_LABEL, 6, component_address, ticket.id.get()],
-                        );
-                    },
-                }
-                match take_retired_requestor(ticket, owner) {
-                    Ok(current) => *release = current,
+                    Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {
+                        match take_retired_requestor(ticket, owner) {
+                            Ok(current) => *release = current,
+                            Err(_) => *post_commit_fault = true,
+                        }
+                    }
                     Err(_) => *post_commit_fault = true,
                 }
             }

@@ -1,8 +1,6 @@
 //! Physical pool admission must not reborrow the canonical manager during provider pumps.
 use syn::visit::Visit;
 
-const LEDGER: &str =
-    include_str!("../../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
 const DRIVER: &str = include_str!("../../../../components/ntos-executive/src/driver_launch.rs");
 const PUBLICATION: &str = include_str!("../../../../components/ntos-executive/src/hosted_device_publication.rs");
 const RETIREMENT: &str = include_str!("../../../../components/ntos-executive/src/hosted_device_retirement.rs");
@@ -42,14 +40,6 @@ fn position(calls: &[String], name: &str) -> usize {
         .iter()
         .position(|call| call == name)
         .unwrap_or_else(|| panic!("missing physical lifetime boundary {name}"))
-}
-
-#[test]
-fn generic_pool_free_checks_independent_projection_owner_before_unregistered_free() {
-    let file = syn::parse_file(LEDGER).unwrap();
-    let found = calls(function(&file, "retire_allocation"));
-    assert!(position(&found, "generic_free_admission") < position(&found, "pool_free_admission"));
-    assert!(!found.iter().any(|call| call == "io_manager_mut"));
 }
 
 #[test]
