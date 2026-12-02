@@ -1779,7 +1779,8 @@ pub(super) fn recorded_suspended_generic_file_pump_after(
                     Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked))
             || !matches!(owner.payload.as_ref(), Some(Payload::PumpSuspended(pump))
                 if pump.invocation.key() == identity.current_key
-                    && pump.continuation.retry_without_new_child())
+                    && pump.continuation.retry_without_new_child()
+                    && !pump.continuation.awaiting_own_wake())
         { return None; }
         Some(GenericFilePumpSelector {
             row_id: owner.id, irp_id: owner.irp_id?, key: identity.current_key,
@@ -1809,6 +1810,7 @@ pub(super) unsafe fn redrive_retryable_generic_file_pump_after(
             || !matches!(owner.payload.as_ref(), Some(Payload::PumpSuspended(pump))
                 if pump.invocation.key() == identity.current_key
                     && pump.continuation.retry_without_new_child()
+                    && !pump.continuation.awaiting_own_wake()
                     && !pump.continuation.child_work_ready())
         { return None; }
         Some((index, GenericFilePumpSelector {
@@ -2466,7 +2468,8 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
         let key = owner.plain_pump.as_ref()?.resume_key(pump.invocation.key())?;
         let retryable = owner.flight == Flight::PumpSuspended
             && (pump.continuation.retry_without_new_child()
-                || pump.continuation.child_work_ready());
+                || pump.continuation.child_work_ready())
+            && !pump.continuation.awaiting_own_wake();
         if retryable { Some((owner.id, owner.irp_id?, key, owner.proof_scope)) } else { None }
     }));
     // The newest File parent encloses older retained work. Its child must be observed first;

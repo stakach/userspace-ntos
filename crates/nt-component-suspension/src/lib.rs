@@ -67,6 +67,7 @@ pub use primary_child_work::{
 };
 pub use nested_child_receive::{
     nested_child_receive_disposition, nested_child_receive_refusal_bits,
+    nested_child_scheduler_turn, NestedChildSchedulerPhase, NestedChildSchedulerTurn,
     NestedChildReceiveDisposition, NestedChildReceiveFlags, NestedChildReceiveObservation,
 };
 mod resume_refusal;

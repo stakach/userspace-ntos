@@ -172,6 +172,10 @@ impl AddDevicePumpContinuation {
                 Some(component_scheduler::HostedPumpRestore::Retained { retryable: true, .. }))
     }
 
+    pub(super) fn awaiting_own_wake(&self) -> bool {
+        self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::awaiting_own_wake)
+    }
+
     pub(super) fn record_child_step(
         &mut self,
         step: crate::service_sec_image::NestedChildStep,
@@ -651,6 +655,12 @@ impl HostedAddDeviceContinuation {
                 || owners.commit_retry.is_some()
                 || owners.pump.as_ref()
                     .is_some_and(AddDevicePumpContinuation::retry_without_new_child))
+    }
+
+    pub(crate) fn awaiting_own_wake(&self) -> bool {
+        self.retained.owners(self.retained.key()).ok()
+            .and_then(|owners| owners.pump.as_ref())
+            .is_some_and(AddDevicePumpContinuation::awaiting_own_wake)
     }
 
     unsafe fn settle_terminal(mut self) -> HostedAddDeviceProgress {

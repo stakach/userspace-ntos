@@ -143,6 +143,10 @@ impl UpperFilterAttachContinuation {
                 | ActivePhase::Finalized(_))))
     }
 
+    pub(crate) fn awaiting_own_wake(&self) -> bool {
+        self.pump().is_some_and(AddDevicePumpContinuation::awaiting_own_wake)
+    }
+
     pub(crate) fn physical_identity(
         &self,
     ) -> Option<component_scheduler::ChildWorkPhysicalIdentity> {

@@ -232,6 +232,18 @@ enum PendingReceiveMode {
 }
 
 impl PendingChildWorkRestore {
+    fn waiting_on_execution(&self) -> bool {
+        if !self.retryable || !self.inner_restored || !self.outer_restored {
+            return false;
+        }
+        self.channel.ingress_route.is_some_and(|route| unsafe {
+            matches!(
+                crate::spawn_hosts::shared_ingress::owner::runtime::receive_owner_for_retry(route),
+                Ok(None)
+            )
+        })
+    }
+
     fn waiting_on_projection(&self) -> bool {
         if !self.retryable || !self.inner_restored || !self.outer_restored {
             return false;
@@ -247,14 +259,15 @@ impl PendingChildWorkRestore {
     }
 
     pub(super) fn retryable(&self) -> bool {
-        self.retryable && !self.waiting_on_projection()
+        self.retryable
     }
 
     /// The child's receive yielded for scheduler work while its lane keeps running. Only this
     /// continuation's own receive may collect that lane's next message: the root must drive it
     /// again and must never take an idle receive in its place.
     pub(super) fn scheduler_yield_pending(&self) -> bool {
-        self.retryable() && self.mode == PendingReceiveMode::SchedulerYield
+        self.retryable && !self.waiting_on_projection() && !self.waiting_on_execution()
+            && self.mode == PendingReceiveMode::SchedulerYield
     }
 }
 
@@ -347,7 +360,8 @@ impl HostedPumpRestore {
     pub(crate) fn awaiting_own_wake(&self) -> bool {
         matches!(self, Self::ParkedDispatchWait(pending) if !pending.ready())
             || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable && !pending.ready())
-            || matches!(self, Self::ChildWorkPending(pending) if pending.waiting_on_projection())
+            || matches!(self, Self::ChildWorkPending(pending)
+                if pending.waiting_on_projection() || pending.waiting_on_execution())
     }
 
     /// The retained pump stopped at a scheduler yield while its lane still runs: only its own
@@ -1602,6 +1616,17 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             return HostedPumpRestore::ChildWorkPending(pending);
         }
     }
+    // A retained child can yield more than once. Every return to its receive half, including
+    // SchedulerYield and SchedulerServiced, must wait for another running lane to park first.
+    let another_execution_owner = match runtime::receive_owner_for_retry(route) {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(_) => {
+            pending.retryable = false;
+            trace_connect_child_restore(8, &pending);
+            return HostedPumpRestore::ChildWorkPending(pending);
+        }
+    };
     if pending.mode == PendingReceiveMode::ChildWork {
         let bits = match crate::spawn_hosts::nested_child_receive_preflight_bits(
             route, pending.dispatch, &pending.channel, &pending.result,
@@ -1609,15 +1634,6 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         ) {
             Some(bits) => bits,
             None => {
-                pending.retryable = false;
-                trace_connect_child_restore(8, &pending);
-                return HostedPumpRestore::ChildWorkPending(pending);
-            }
-        };
-        let another_execution_owner = match runtime::receive_owner_for_retry(route) {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(_) => {
                 pending.retryable = false;
                 trace_connect_child_restore(8, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
@@ -1636,6 +1652,25 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 trace_connect_child_restore(8, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
+        }
+    } else {
+        use nt_component_suspension::{nested_child_scheduler_turn, NestedChildSchedulerPhase as Phase,
+            NestedChildSchedulerTurn as Turn};
+        let phase = if pending.mode == PendingReceiveMode::SchedulerServiced {
+            Phase::ReceiveOwed
+        } else {
+            Phase::ServiceOwed
+        };
+        match nested_child_scheduler_turn(phase, another_execution_owner, false) {
+            Turn::Defer(_) => {
+                trace_nested_child_receive_defer(&pending, route);
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+            Turn::Refuse => {
+                pending.retryable = false;
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+            Turn::ServiceScheduler | Turn::Receive => {}
         }
     }
     // Nested tickets may be restored while a different owner still holds the
@@ -1662,7 +1697,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         PendingReceiveMode::NestedRestore =>
             crate::spawn_hosts::component_pump_continue_nested_restore_receive(
                 &pending.channel, &pending.result,
-            ).map_err(|status| (status, None)),
+            ).map_err(|status| (crate::spawn_hosts::ReceiveContinueError::Refused(status), None)),
         PendingReceiveMode::SchedulerYield | PendingReceiveMode::SchedulerServiced =>
             Ok(pending.result),
     };
@@ -1670,9 +1705,11 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
     trace_connect_child_restore(22, &pending);
     let mut result = match receive {
         Ok(result) => result,
-        Err((status, receipt)) => {
+        Err((error, receipt)) => {
             pending.inner_receipt = receipt;
-            pending.retryable = status == nt_process::STATUS_INSUFFICIENT_RESOURCES;
+            pending.retryable = matches!(error,
+                crate::spawn_hosts::ReceiveContinueError::BusyNoEffect
+                | crate::spawn_hosts::ReceiveContinueError::Refused(nt_process::STATUS_INSUFFICIENT_RESOURCES));
             if !pending.retryable { trace_connect_child_restore(8, &pending); }
             return HostedPumpRestore::ChildWorkPending(pending);
         }
@@ -1703,6 +1740,24 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             }
             trace_connect_child_result(2, &result);
         }
+        // IRQ work can make a different lane runnable after the earlier preflight. A Busy
+        // refusal is pre-effect for this receive: keep its Reply and remember that the
+        // scheduler service already ran, so a later attempt cannot replay that service.
+        match runtime::receive_owner_for_retry(route) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                pending.mode = PendingReceiveMode::SchedulerServiced;
+                pending.result = result;
+                pending.channel = channel;
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+            Err(_) => return retain_uncertain_receive(pending, result, channel, 17),
+        }
+        if runtime::dispatch(route).ok() != Some(pending.dispatch)
+            || runtime::current_reply(route).ok() != Some(result.reply_cap)
+        {
+            return retain_uncertain_receive(pending, result, channel, 17);
+        }
         let _ = handoff_exact_component_once(channel.tcb);
         let reply = match runtime::current_reply(route) {
             Ok(reply) if reply != 0 => reply,
@@ -1710,11 +1765,28 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         };
         channel.reply_cap = reply;
         trace_connect_child_result(3, &result);
-        result = match crate::spawn_hosts::component_pump_continue_receive_after_scheduler_service(
+        result = match crate::spawn_hosts::component_pump_continue_retained_scheduler_receive(
             &channel, &result,
         ) {
             Ok(result) => result,
-            Err(_) => return retain_uncertain_receive(pending, result, channel, 10),
+            Err(crate::spawn_hosts::ReceiveContinueError::BusyNoEffect) => {
+                pending.mode = PendingReceiveMode::SchedulerServiced;
+                pending.result = result;
+                pending.channel = channel;
+                pending.retryable = true;
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+            Err(crate::spawn_hosts::ReceiveContinueError::Refused(
+                nt_process::STATUS_INSUFFICIENT_RESOURCES,
+            )) => {
+                pending.mode = PendingReceiveMode::SchedulerServiced;
+                pending.result = result;
+                pending.channel = channel;
+                pending.retryable = true;
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+            Err(crate::spawn_hosts::ReceiveContinueError::Refused(_)) =>
+                return retain_uncertain_receive(pending, result, channel, 10),
         };
         trace_connect_child_result(4, &result);
     }

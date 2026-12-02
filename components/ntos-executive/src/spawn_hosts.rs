@@ -1772,6 +1772,9 @@ pub(crate) enum NestedChildWorkState {
 }
 
 struct PumpMessage {
+    /// Final physical receive admission refused because another lane was executing. Only a
+    /// retained receive-only continuation may observe this; no Reply or Call was consumed.
+    receive_owner_busy: bool,
     shared_reply: Option<u64>,
     service_finished: bool,
     received: Option<nt_component_suspension::ReceivedMessage>,
@@ -1808,6 +1811,7 @@ impl PumpMessage {
         );
         let [m0, m1, m2, m3] = received.registers();
         Self {
+            receive_owner_busy: false,
             shared_reply: None,
             service_finished: false,
             badge: received.badge(),
@@ -1843,6 +1847,7 @@ impl PumpMessage {
     #[inline]
     const fn deadman_wall() -> Self {
         Self {
+            receive_owner_busy: false,
             shared_reply: None,
             service_finished: false,
             received: None,
@@ -1866,6 +1871,7 @@ impl PumpMessage {
     #[inline]
     const fn transport_wall() -> Self {
         Self {
+            receive_owner_busy: false,
             shared_reply: None,
             service_finished: false,
             received: None,
@@ -1887,8 +1893,16 @@ impl PumpMessage {
     }
 
     #[inline]
+    const fn receive_owner_busy() -> Self {
+        let mut message = Self::transport_wall();
+        message.receive_owner_busy = true;
+        message
+    }
+
+    #[inline]
     const fn scheduler_yield() -> Self {
         Self {
+            receive_owner_busy: false,
             shared_reply: None,
             service_finished: false,
             received: None,
@@ -1911,6 +1925,7 @@ impl PumpMessage {
 
     fn hosted_receive_yield(yielded: crate::win32k_glue::ReceiveYield) -> Self {
         Self {
+            receive_owner_busy: false,
             shared_reply: None, service_finished: false, received: None,
             badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0, m4: 0,
             scheduler_yield: false, ingress_yield: Some(PumpIngressYield::Receive(yielded)),
@@ -1931,6 +1946,7 @@ impl PumpMessage {
 
     fn hosted_service_wait_yield(yielded: crate::win32k_glue::ServiceWaitYield) -> Self {
         Self {
+            receive_owner_busy: false,
             shared_reply: None, service_finished: false, received: None,
             badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0, m4: 0,
             scheduler_yield: false, ingress_yield: None,
@@ -1956,6 +1972,7 @@ impl PumpMessage {
 
     fn hosted_root_maintenance_yield(yielded: crate::win32k_glue::RootMaintenanceYield) -> Self {
         Self {
+            receive_owner_busy: false,
             shared_reply: None, service_finished: false, received: None,
             badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0, m4: 0,
             scheduler_yield: false, ingress_yield: None,
@@ -2150,20 +2167,20 @@ impl PumpLoopOutcome {
 #[inline(never)]
 #[track_caller]
 unsafe fn pump_recv(ch: &PumpChannel, _reply_cap: u64) -> PumpMessage {
-    pump_recv_with_scheduler_checkpoint(ch, false)
+    pump_recv_with_scheduler_checkpoint(ch, false, false)
 }
 
 /// Scheduler work has already run for this retained receive half. A blocking receive gives
 /// lower-priority component workers a chance to publish READY even if timer demand renews.
 #[track_caller]
 unsafe fn pump_recv_with_scheduler_checkpoint(
-    ch: &PumpChannel, serviced_scheduler_yield: bool,
+    ch: &PumpChannel, serviced_scheduler_yield: bool, retain_busy: bool,
 ) -> PumpMessage {
     let caller_line = core::panic::Location::caller().line() as u64;
     trace_connect_pump_receive(0, caller_line, ch, 0);
     let started = file_pump_diagnostic::start(ch);
     let result = match shared_ingress::owner::runtime::channel_route(ch) {
-        Ok(Some(route)) => shared_pump::receive(ch, route, false, serviced_scheduler_yield),
+        Ok(Some(route)) => shared_pump::receive(ch, route, false, serviced_scheduler_yield, retain_busy),
         Err(_) | Ok(None) => {
             crate::print_str(b"[pump-ingress] channel route unavailable\n");
             PumpMessage::transport_wall()
@@ -2190,7 +2207,7 @@ fn trace_connect_pump_receive(stage: u64, caller_line: u64, ch: &PumpChannel, la
 /// Continue receiving on the exact route until that exchange reaches a restore or a fault wall.
 unsafe fn pump_recv_retained_seh(ch: &PumpChannel) -> PumpMessage {
     match shared_ingress::owner::runtime::channel_route(ch) {
-        Ok(Some(route)) => shared_pump::receive(ch, route, true, false),
+        Ok(Some(route)) => shared_pump::receive(ch, route, true, false, false),
         Err(_) | Ok(None) => {
             crate::print_str(b"[pump-ingress] retained SEH route unavailable\n");
             PumpMessage::transport_wall()
@@ -3083,6 +3100,34 @@ pub(crate) unsafe fn component_pump_continue_receive_after_scheduler_service(
     component_pump_continue_receive_half(ch, previous, true, false, false)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiveContinueError {
+    BusyNoEffect,
+    Refused(u32),
+}
+
+impl ReceiveContinueError {
+    const fn status(self) -> u32 {
+        match self {
+            Self::BusyNoEffect => nt_process::STATUS_INSUFFICIENT_RESOURCES,
+            Self::Refused(status) => status,
+        }
+    }
+}
+
+/// Only the retained child owner can retry a final physical-admission Busy. The scheduler
+/// service is already consumed, so this entry continues its receive without replaying service.
+pub(crate) unsafe fn component_pump_continue_retained_scheduler_receive(
+    ch: &PumpChannel, previous: &PumpResult,
+) -> Result<PumpResult, ReceiveContinueError> {
+    if !previous.scheduler_yielded || !receive_continuation_authorized(ch, previous) {
+        return Err(ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER));
+    }
+    component_pump_continue_receive_half_scoped(
+        ch, previous, true, false, true, None, false, None, true,
+    )
+}
+
 unsafe fn receive_continuation_authorized(ch: &PumpChannel, previous: &PumpResult) -> bool {
     previous.is_receive_yield()
         && (ch.caps.kind == ReqKind::Irp || ch.caps.kernel_irq_yield
@@ -3318,8 +3363,8 @@ pub(crate) unsafe fn component_pump_continue_nested_restore_receive(
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
     component_pump_continue_receive_half_scoped(
-        ch, previous, false, previous.nested_restore_seh_retained, true, None, true, None,
-    )
+        ch, previous, false, previous.nested_restore_seh_retained, true, None, true, None, false,
+    ).map_err(ReceiveContinueError::status)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3439,8 +3484,8 @@ pub(crate) unsafe fn component_pump_continue_claimed_gui_copyout_reply(
     }
     let seh = claim.seh.take().ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
     component_pump_continue_receive_half_scoped(
-        ch, previous, false, false, true, Some(reply), retain_for_nested_parent, Some(seh),
-    )
+        ch, previous, false, false, true, Some(reply), retain_for_nested_parent, Some(seh), false,
+    ).map_err(ReceiveContinueError::status)
 }
 
 /// Value-only check shared by the scheduler's pre-entry gate and the receive half's final
@@ -3495,16 +3540,16 @@ pub(crate) unsafe fn component_pump_continue_nested_child_work_receive(
     ch: &PumpChannel,
     previous: &PumpResult,
     restored: Option<shared_ingress::owner::runtime::nested::ChildWorkParentRestored>,
-) -> Result<PumpResult, (u32, Option<shared_ingress::owner::runtime::nested::ChildWorkParentRestored>)> {
+) -> Result<PumpResult, (ReceiveContinueError, Option<shared_ingress::owner::runtime::nested::ChildWorkParentRestored>)> {
     use shared_ingress::owner::runtime;
     let Some(NestedChildWorkState::Ready(yielded)) = previous.nested_child_work else {
-        return Err((nt_process::STATUS_INVALID_PARAMETER, restored));
+        return Err((ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER), restored));
     };
     let refusal_bits = match nested_child_receive_preflight_bits(
         expected_route, expected_dispatch, ch, previous, restored.as_ref(),
     ) {
         Some(bits) => bits,
-        None => return Err((nt_process::STATUS_INVALID_PARAMETER, restored)),
+        None => return Err((ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER), restored)),
     };
     if refusal_bits != 0 {
         static REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -3522,10 +3567,11 @@ pub(crate) unsafe fn component_pump_continue_nested_child_work_receive(
             }
             crate::print_str(b"\n");
         }
-        return Err((nt_process::STATUS_INVALID_PARAMETER, restored));
+        return Err((ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER), restored));
     }
-    component_pump_continue_receive_half(
+    component_pump_continue_receive_half_scoped(
         ch, previous, false, previous.nested_restore_seh_retained, true,
+        None, false, None, true,
     ).map_err(|status| (status, restored))
 }
 
@@ -3538,8 +3584,8 @@ unsafe fn component_pump_continue_receive_half(
 ) -> Result<PumpResult, u32> {
     component_pump_continue_receive_half_scoped(
         ch, previous, serviced_scheduler_yield, resume_retained_seh,
-        return_on_seh_refusal, None, false, None,
-    )
+        return_on_seh_refusal, None, false, None, false,
+    ).map_err(ReceiveContinueError::status)
 }
 
 static NESTED_SERVICE_REPLY_SAMPLES: AtomicU64 = AtomicU64::new(0);
@@ -3612,7 +3658,8 @@ unsafe fn component_pump_continue_receive_half_scoped(
     gui_reply: Option<GuiCopyoutReply>,
     retain_gui_copyout_for_nested_parent: bool,
     claimed_seh: Option<hosted_seh_pump::SehLease>,
-) -> Result<PumpResult, u32> {
+    retain_busy: bool,
+) -> Result<PumpResult, ReceiveContinueError> {
     if let Some(yielded) = previous.receive_yield() {
         crate::win32k_glue::trace_receive_phase(
             b"resume-enter", yielded.parent, yielded.child, yielded.owner,
@@ -3623,7 +3670,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
     let Some(mut seh) = claimed_seh.or_else(||
         hosted_seh_pump::SehLease::claim(ch, reply_cap, resume_retained_seh)) else {
         if return_on_seh_refusal {
-            return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
+            return Err(ReceiveContinueError::Refused(nt_process::STATUS_INSUFFICIENT_RESOURCES));
         }
         let mut outcome = PumpLoopOutcome::new();
         outcome.accounting = previous.accounting;
@@ -3634,6 +3681,10 @@ unsafe fn component_pump_continue_receive_half_scoped(
         crate::win32k_glue::trace_receive_phase(
             b"resume-before-recv", yielded.parent, yielded.child, yielded.owner,
         );
+    }
+    if retain_busy && (gui_reply.is_some() || previous.nested_restore_yield.is_some()) {
+        let _ = seh.finish(ch, reply_cap, true);
+        return Err(ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER));
     }
     // A reply deferred behind this restore is sent first; it is the receive's own request.
     use crate::driver_launch::ServiceDelivery;
@@ -3663,8 +3714,16 @@ unsafe fn component_pump_continue_receive_half_scoped(
             None if shared_pump::service_wait_yields(ch) => None,
             None => Some(pump_recv(ch, reply_cap)),
         },
-        None => Some(pump_recv_with_scheduler_checkpoint(ch, serviced_scheduler_yield)),
+        None => Some(pump_recv_with_scheduler_checkpoint(ch, serviced_scheduler_yield, retain_busy)),
     }};
+    if first.as_ref().is_some_and(|message| message.receive_owner_busy) {
+        // The physical receive has not run. Release only this local SEH lease; the exact
+        // PumpResult, Reply and scheduler-service phase remain with the caller.
+        if !seh.finish(ch, reply_cap, true) {
+            return Err(ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER));
+        }
+        return Err(ReceiveContinueError::BusyNoEffect);
+    }
     if let Some(yielded) = previous.receive_yield() {
         crate::win32k_glue::trace_receive_phase(
             b"resume-after-recv", yielded.parent, yielded.child, yielded.owner,

@@ -569,12 +569,14 @@ impl OwnedHostedPnpStartBatch {
                 && pending.quarantined_child_step.is_none()
                 && pending.devnode_index == self.coordinator.next_devnode()
                 && pending.continuation.retry_without_new_child()
+                && !pending.continuation.awaiting_own_wake()
         })
             || self.pending_upper_filter.as_ref().is_some_and(|pending| {
                 !pending.blocked && !pending.child_step_recorded
                     && pending.quarantined_child_step.is_none()
                     && pending.devnode_index == self.coordinator.next_devnode()
                     && pending.continuation.retry_without_new_child()
+                    && !pending.continuation.awaiting_own_wake()
             })
     }
 
@@ -1008,6 +1010,7 @@ impl OwnedHostedPnpStartBatch {
                 // A CONNECT child can itself suspend. Its inner physical parent must settle
                 // before this AddDevice parent resumes; neither path may replay AddDevice.
                 if pending.blocked || pending.quarantined_child_step.is_some()
+                    || pending.continuation.awaiting_own_wake()
                     || driver_launch::unsettled_suspended_connect_pump()
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()
@@ -1048,6 +1051,7 @@ impl OwnedHostedPnpStartBatch {
                     return OwnedHostedPnpStartProgress::AwaitingCompletion;
                 }
                 if pending.blocked || pending.quarantined_child_step.is_some()
+                    || pending.continuation.awaiting_own_wake()
                     || driver_launch::unsettled_suspended_connect_pump()
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()

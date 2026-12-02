@@ -1142,6 +1142,7 @@ fn trace_parked_dispatch_yield(yielded: crate::win32k_glue::ServiceWaitYield) {
 
 pub(super) unsafe fn receive(
     ch: &PumpChannel, route: PeerRoute, retained_seh: bool, serviced_scheduler_yield: bool,
+    retain_busy: bool,
 ) -> PumpMessage {
     let census_scope = ReceiveCensusScope::enter(ch, route, retained_seh);
     let _receive_scope = PumpReceiveScope::enter(ch, route);
@@ -1603,28 +1604,9 @@ pub(super) unsafe fn receive(
             continue;
         }
         drop(timer_irq_stage);
-        let owner_result = {
-            let _stage = StageScope::enter(ch, Stage::ReceiveOwner);
-            runtime::receive_owner(route)
-        };
-        let execution = match owner_result {
-            Ok(execution) => execution,
-            Err(_) => {
-                if let Some(wait) = &enclosed_wait {
-                    trace_enclosed_physical_receive(
-                        b"owner-refused", wait, ch, route, false, 0, 0);
-                }
-                crate::print_str(b"[pump-ingress] receive owner failed\n");
-                return PumpMessage::transport_wall();
-            }
-        };
-        trace_ps_create_receive(ch, b"physical-receive", Some(route));
         let file_receive = crate::driver_launch::file_rpc_pump_for_diagnostic(ch);
         let receive_started = if file_receive { crate::disk_census_ticks() } else { 0 };
         census_clock.end_phase();
-        record_active_syscall_physical_owner(&census_scope, route, ch.tcb, &mut census_clock);
-        record_active_syscall_transition(
-            &census_scope, SYSCALL_PHASE_PHYSICAL_WAIT, &mut census_clock);
         if observed_nested_file {
             crate::driver_launch::trace_port_connect_outer_probe(45, ch, 0);
         }
@@ -1646,6 +1628,33 @@ pub(super) unsafe fn receive(
         if let Some(wait) = &enclosed_wait {
             trace_enclosed_physical_receive(b"enter", wait, ch, route, blocking, 0, 0);
         }
+        // This is the final admission before the physical Receive. Pump bookkeeping and
+        // registry retry arming can run another lane after the scheduler's earlier preflight.
+        let owner_result = {
+            let _stage = StageScope::enter(ch, Stage::ReceiveOwner);
+            runtime::receive_owner_for_retry(route)
+        };
+        use nt_component_suspension::{nested_child_scheduler_turn,
+            NestedChildSchedulerPhase as Phase, NestedChildSchedulerTurn as Turn};
+        let admission = nested_child_scheduler_turn(
+            Phase::ReceiveOwed, matches!(&owner_result, Ok(None)), owner_result.is_err());
+        let execution = match (admission, owner_result) {
+            (Turn::Receive, Ok(Some(execution))) => execution,
+            (Turn::Defer(Phase::ReceiveOwed), Ok(None)) if retain_busy =>
+                return PumpMessage::receive_owner_busy(),
+            _ => {
+                if let Some(wait) = &enclosed_wait {
+                    trace_enclosed_physical_receive(
+                        b"owner-refused", wait, ch, route, false, 0, 0);
+                }
+                crate::print_str(b"[pump-ingress] receive owner failed\n");
+                return PumpMessage::transport_wall();
+            }
+        };
+        trace_ps_create_receive(ch, b"physical-receive", Some(route));
+        record_active_syscall_physical_owner(&census_scope, route, ch.tcb, &mut census_clock);
+        record_active_syscall_transition(
+            &census_scope, SYSCALL_PHASE_PHYSICAL_WAIT, &mut census_clock);
         let arrival = runtime::receive(execution, ch.tcb, blocking);
         match arrival {
             Ok(runtime::Arrival::Hosted) => {

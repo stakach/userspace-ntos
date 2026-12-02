@@ -70,6 +70,36 @@ pub enum NestedChildReceiveDisposition {
     Refuse(u64),
 }
 
+/// The retained receive has one scheduler-service obligation. A busy physical owner does not
+/// consume it; once serviced, a retry is receive-only and must not service the IRQ twice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedChildSchedulerPhase { ServiceOwed, ReceiveOwed }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedChildSchedulerTurn {
+    Defer(NestedChildSchedulerPhase),
+    ServiceScheduler,
+    Receive,
+    Refuse,
+}
+
+pub const fn nested_child_scheduler_turn(
+    phase: NestedChildSchedulerPhase,
+    another_execution_owner: bool,
+    invalid_identity: bool,
+) -> NestedChildSchedulerTurn {
+    if invalid_identity {
+        NestedChildSchedulerTurn::Refuse
+    } else if another_execution_owner {
+        NestedChildSchedulerTurn::Defer(phase)
+    } else {
+        match phase {
+            NestedChildSchedulerPhase::ServiceOwed => NestedChildSchedulerTurn::ServiceScheduler,
+            NestedChildSchedulerPhase::ReceiveOwed => NestedChildSchedulerTurn::Receive,
+        }
+    }
+}
+
 /// A restored inner parent is not permission to receive while another lane still executes.
 /// The native adapter must authenticate the current execution owner before using this policy.
 pub fn nested_child_receive_disposition(
@@ -173,5 +203,33 @@ mod tests {
         assert_eq!(nested_child_receive_refusal_bits(NestedChildReceiveObservation {
             observed_outer_route: None, observed_outer_dispatch: None, ..exact()
         }), (1 << 2) | (1 << 3));
+    }
+
+    #[test]
+    fn scheduler_child_waits_for_exact_owner_without_replaying_service() {
+        use NestedChildSchedulerPhase as Phase;
+        use NestedChildSchedulerTurn as Turn;
+
+        // Boot 2 of KVM 46991860899 kept lane 39's START Reply while lane 1 ran.
+        // The first Busy is before scheduler work; the second is after that work.
+        assert_eq!(nested_child_scheduler_turn(Phase::ServiceOwed, true, false),
+            Turn::Defer(Phase::ServiceOwed));
+        assert_eq!(nested_child_scheduler_turn(Phase::ServiceOwed, false, false),
+            Turn::ServiceScheduler);
+        assert_eq!(nested_child_scheduler_turn(Phase::ReceiveOwed, true, false),
+            Turn::Defer(Phase::ReceiveOwed));
+        assert_eq!(nested_child_scheduler_turn(Phase::ReceiveOwed, false, false),
+            Turn::Receive);
+        assert_eq!(nested_child_scheduler_turn(Phase::ReceiveOwed, false, true),
+            Turn::Refuse);
+        assert_eq!(nested_child_scheduler_turn(Phase::ReceiveOwed, true, true),
+            Turn::Refuse);
+        // The scheduler preflight can pass, but pump bookkeeping can run another lane before
+        // the final physical receive admission. That late Busy has the same receive-only phase.
+        let phase_after_pump_work = Phase::ReceiveOwed;
+        assert_eq!(nested_child_scheduler_turn(phase_after_pump_work, true, false),
+            Turn::Defer(Phase::ReceiveOwed));
+        assert_eq!(nested_child_scheduler_turn(phase_after_pump_work, false, false),
+            Turn::Receive);
     }
 }
