@@ -406,3 +406,99 @@ fn irp_requestor_attached_preflight_and_release_never_partially_change_counts() 
     assert_eq!(counts(&pm, caller), (0, 0));
     assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 0);
 }
+
+#[test]
+fn duplicate_irp_requestor_preserves_user_identity_without_kernel_authority() {
+    let (mut pm, kernel) = fixture();
+    let user = pm.capture_native_handle_caller(
+        kernel.original_thread(), AccessMode::UserMode,
+    ).unwrap();
+    assert_eq!(pm.reference_native_requestor(user).unwrap_err(), STATUS_ACCESS_DENIED);
+    let mut source = pm.reference_native_irp_requestor(user).unwrap();
+    let mut target = pm.duplicate_native_irp_requestor(&source).unwrap();
+    assert_eq!(target.thread_lifetime(), source.thread_lifetime());
+    assert_eq!(target.thread_body(), source.thread_body());
+    assert_eq!(target.apc_environment(), 0);
+    assert_eq!(target.checked_process_body_for_apc_environment(&pm, 0), Ok(Some(0x3000)));
+    assert_eq!(target.checked_process_body_for_apc_environment(&pm, 1), Ok(Some(0x3000)));
+    assert_eq!(counts(&pm, user), (2, 2));
+    source.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, user), (1, 1));
+    assert_eq!(target.validate(&pm), Ok(()));
+    target.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, user), (0, 0));
+}
+
+#[test]
+fn duplicate_irp_requestor_owns_both_attached_processes_independently() {
+    let (mut pm, caller) = fixture();
+    let attached_pid = pm.create_process("attached", None, None);
+    assert!(pm.publish_process_kernel_object(attached_pid, 0x5000));
+    let attached = pm.attach_native_handle_caller(caller, attached_pid).unwrap();
+    let mut source = pm.reference_native_irp_requestor(attached).unwrap();
+    let mut target = pm.duplicate_native_irp_requestor(&source)
+        .expect("a target IRP acquires its own reference from the retained source");
+    assert_eq!(target.thread_lifetime(), source.thread_lifetime());
+    assert_eq!(target.thread_body(), source.thread_body());
+    assert_eq!(target.apc_environment(), 1);
+    assert_eq!(target.checked_process_body_for_apc_environment(&pm, 0), Ok(Some(0x3000)));
+    assert_eq!(target.checked_process_body_for_apc_environment(&pm, 1), Ok(Some(0x5000)));
+    assert_eq!(counts(&pm, caller), (2, 2));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 2);
+
+    source.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (1, 1));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 1);
+    assert_eq!(target.validate(&pm), Ok(()));
+    target.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (0, 0));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 0);
+}
+
+#[test]
+fn duplicate_irp_requestor_can_forward_after_original_thread_exits_while_source_is_held() {
+    let (mut pm, caller) = fixture();
+    let mut source = pm.reference_native_irp_requestor(caller).unwrap();
+    pm.terminate_thread(caller.original_thread().thread_id(), 0).unwrap();
+    assert_eq!(source.validate(&pm), Ok(()));
+    let mut target = pm.duplicate_native_irp_requestor(&source)
+        .expect("a pending IRP keeps its original requestor across thread exit");
+    assert_eq!(target.thread_lifetime(), source.thread_lifetime());
+    assert_eq!(counts(&pm, caller), (2, 2));
+    source.release(&mut pm).unwrap();
+    assert_eq!(target.validate(&pm), Ok(()));
+    target.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (0, 0));
+}
+
+#[test]
+fn duplicate_irp_requestor_refuses_foreign_stale_and_released_sources_without_partial_counts() {
+    let (mut pm, caller) = fixture();
+    let attached_pid = pm.create_process("attached", None, None);
+    assert!(pm.publish_process_kernel_object(attached_pid, 0x5000));
+    let attached = pm.attach_native_handle_caller(caller, attached_pid).unwrap();
+    let mut source = pm.reference_native_irp_requestor(attached).unwrap();
+    let (mut foreign, foreign_caller) = fixture();
+    assert_eq!(foreign.duplicate_native_irp_requestor(&source).unwrap_err(), STATUS_INVALID_HANDLE);
+    assert_eq!(counts(&foreign, foreign_caller), (0, 0));
+    assert_eq!(counts(&pm, caller), (1, 1));
+
+    pm.processes.get_mut(&attached_pid).unwrap().creation_sequence += 1;
+    assert_eq!(pm.duplicate_native_irp_requestor(&source).unwrap_err(), STATUS_INVALID_HANDLE);
+    assert_eq!(counts(&pm, caller), (1, 1));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 1);
+    pm.processes.get_mut(&attached_pid).unwrap().creation_sequence -= 1;
+
+    pm.processes.get_mut(&attached_pid).unwrap().kernel_pointer_references = u32::MAX;
+    assert_eq!(pm.duplicate_native_irp_requestor(&source).unwrap_err(),
+        crate::STATUS_INSUFFICIENT_RESOURCES);
+    assert_eq!(counts(&pm, caller), (1, 1));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, u32::MAX);
+    pm.processes.get_mut(&attached_pid).unwrap().kernel_pointer_references = 1;
+
+    source.release(&mut pm).unwrap();
+    pm.terminate_thread(caller.original_thread().thread_id(), 0).unwrap();
+    assert_eq!(pm.duplicate_native_irp_requestor(&source).unwrap_err(), STATUS_INVALID_HANDLE);
+    assert_eq!(counts(&pm, caller), (0, 0));
+    assert_eq!(pm.process(attached_pid).unwrap().kernel_pointer_references, 0);
+}

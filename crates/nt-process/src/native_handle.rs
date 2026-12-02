@@ -899,6 +899,62 @@ impl ProcessManager {
         Ok(NativeIrpRequestorReference { original, attached, effective })
     }
 
+    /// Give a forwarded IRP an independent owner of the exact requestor identities already
+    /// retained by its source IRP. The source, not a DPC's current thread or a raw ETHREAD
+    /// address, supplies authority. A held source remains valid after its thread exits.
+    /// Preflight every count before changing any of them; the returned owner must be released
+    /// separately through this manager.
+    pub fn duplicate_native_irp_requestor(
+        &mut self,
+        source: &NativeIrpRequestorReference,
+    ) -> Result<NativeIrpRequestorReference, u32> {
+        source.validate(self)?;
+        let lifetime = source.thread_lifetime();
+        let pid = lifetime.process_id();
+        let tid = lifetime.thread_id();
+        let process_count = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?
+            .kernel_pointer_references.checked_add(1)
+            .ok_or(crate::STATUS_INSUFFICIENT_RESOURCES)?;
+        let thread_count = self.thread(tid).ok_or(STATUS_INVALID_HANDLE)?
+            .kernel_pointer_references.checked_add(1)
+            .ok_or(crate::STATUS_INSUFFICIENT_RESOURCES)?;
+        let effective_count = match source.effective.as_ref() {
+            Some(effective) => {
+                let HandleObject::Process(effective_pid) = effective.object
+                else { return Err(STATUS_INVALID_HANDLE); };
+                if effective_pid == pid { return Err(STATUS_INVALID_HANDLE); }
+                let count = self.process(effective_pid).ok_or(STATUS_INVALID_HANDLE)?
+                    .kernel_pointer_references.checked_add(1)
+                    .ok_or(crate::STATUS_INSUFFICIENT_RESOURCES)?;
+                Some((effective_pid, count))
+            }
+            None => None,
+        };
+
+        let copy = |reference: &NativeObjectReference| NativeObjectReference {
+            system: reference.system,
+            object: reference.object,
+            thread: reference.thread,
+            body: reference.body,
+            information: reference.information,
+            held: true,
+        };
+        let duplicate = NativeIrpRequestorReference {
+            original: NativeThreadProcessReference {
+                process: copy(&source.original.process),
+                thread: copy(&source.original.thread),
+            },
+            attached: source.attached,
+            effective: source.effective.as_ref().map(copy),
+        };
+        self.processes.get_mut(&pid).unwrap().kernel_pointer_references = process_count;
+        self.threads.get_mut(&tid).unwrap().kernel_pointer_references = thread_count;
+        if let Some((effective_pid, count)) = effective_count {
+            self.processes.get_mut(&effective_pid).unwrap().kernel_pointer_references = count;
+        }
+        Ok(duplicate)
+    }
+
     fn reference_original_native_requestor(
         &mut self,
         caller: NativeHandleCaller,
