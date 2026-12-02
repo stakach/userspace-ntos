@@ -66,8 +66,10 @@ fn inline_driver_free_uses_claim_derived_completion_owner() {
         "only a ticketless driver-local terminal completion may reclaim its IRP");
     assert!(typed.iter().any(|name| name == "release_pending_irp_completion_claim"),
         "canonical caller completion must release the exact pending claim");
-    assert!(calls(&file, "finish_driver_local_irp").iter().any(|name| name == "s_io_free_irp"),
-        "driver-local completion must still reclaim its own IRP");
+    assert!(calls(&file, "finish_driver_local_irp").iter().any(|name| name == "free_irp_with_disposition"),
+        "driver-local completion must retire its IRP through the shared disposition helper");
+    assert!(calls(&file, "free_irp_with_disposition").iter().any(|name| name == "retire"),
+        "the disposition helper must still reach exact source retirement");
     assert!(calls(&file, "complete_hosted_irp").iter().any(|name| name == "complete_hosted_irp_with_owner"),
         "legacy outcome wrapper must share the same authoritative walk");
 }

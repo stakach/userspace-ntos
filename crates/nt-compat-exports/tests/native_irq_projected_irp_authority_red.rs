@@ -443,7 +443,8 @@ fn irq_mpr_later_native_terminal_is_marked_after_local_finish_and_scanned_exactl
     let driver = syn::parse_file(DRIVER).expect("native driver parses");
     let mut local = Calls::default();
     local.visit_block(&function(&driver, "finish_driver_local_irp").block);
-    let free = local.ordered.iter().position(|call| call == "s_io_free_irp").unwrap();
+    let free = local.ordered.iter().position(|call| call == "free_irp_with_disposition")
+        .expect("local finish must learn whether the exact source free was deferred");
     let marker = local.ordered.iter().position(|call| call == "publish_driver_local_terminal")
         .expect("a later MPR terminal needs a post-finish native receipt");
     assert!(free < marker, "callback IoFreeIrp before MPR cannot mint a terminal receipt");

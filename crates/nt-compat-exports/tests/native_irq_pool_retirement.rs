@@ -239,17 +239,24 @@ fn pool_and_irp_free_exports_use_common_retirement_with_exact_operations() {
     }
     for (name, operation) in [("s_ex_free_pool", 3), ("s_io_free_irp", 2)] {
         let body = function(&source, name);
+        let retirement = if name == "s_io_free_irp" {
+            let mut boundary = Boundary::default();
+            boundary.visit_block(body);
+            assert!(boundary.calls.iter().any(|call| call == "free_irp_with_disposition"),
+                "IoFreeIrp must use the same exact retirement helper as local completion");
+            function(&source, "free_irp_with_disposition")
+        } else { body };
         let mut call = RetirementCall {
             operation,
             found: false,
         };
-        call.visit_block(body);
+        call.visit_block(retirement);
         assert!(
             call.found,
             "{name} must route through common exact IRQ-aware retirement"
         );
         let mut boundary = Boundary::default();
-        boundary.visit_block(body);
+        boundary.visit_block(retirement);
         assert!(
             !boundary
                 .calls
