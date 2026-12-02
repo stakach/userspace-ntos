@@ -47,6 +47,8 @@ pub(super) const BIND_REQUESTOR: u64 = 17;
 pub(super) const QUERY_REQUESTOR_PROCESS: u64 = 18;
 pub(super) const FINISH_LOCAL_COMPLETION: u64 =
     SourceIrpLifecycleOperation::FinishLocalCompletion.wire();
+pub(super) const FREE_COMPLETED_SYSTEM_BUFFER: u64 =
+    SourceIrpLifecycleOperation::FreeCompletedSystemBuffer.wire();
 static REQUESTOR_LOCK: AtomicU64 = AtomicU64::new(0);
 static NEXT_REQUESTOR_WITNESS: AtomicU64 = AtomicU64::new(1);
 static mut REQUESTOR_BINDINGS: SourceIrpRequestorBindings<NativeIrpRequestorReference> =
@@ -1611,6 +1613,11 @@ fn retire_allocation_inner(
     {
         return (STATUS_INVALID_HANDLE, 0, 0);
     }
+    let Some((ticket, registered)) = ledger().registered(owner.owner, domain, component_address)
+    else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    if registered != owner || !auxiliary_retirement_ready(ticket, owner) {
+        return (STATUS_INVALID_HANDLE, 0, 0);
+    }
     match ledger().prepare_driver_free(instance_index, domain, component_address) {
         Ok(SourceIrpRetirement::Retired(ticket)) => {
             if !unsafe { hosted_instance_pool_free_unlocked(inst, component_address) } {
@@ -1641,6 +1648,11 @@ fn retire_allocation_inner(
         Err(SourceIrpLedgerError::Pinned) => (nt_status::NtStatus::DELETE_PENDING.raw(), 0, 0),
         Err(_) => (STATUS_INVALID_HANDLE, 0, 0),
     }
+}
+
+fn auxiliary_retirement_ready(ticket: SourceIrpTicket, source: SourceIrpAllocation) -> bool {
+    matches!(auxiliary().retirement_ready(ticket, source),
+        Ok(()) | Err(SourceIrpAuxiliaryError::NotFound))
 }
 
 fn begin_local_completion(
@@ -1692,6 +1704,71 @@ pub(super) fn begin_irq_local_completion(
         return (STATUS_ACCESS_DENIED, 0, 0);
     }
     begin_local_completion(instance_index, inst, domain, component_address)
+}
+
+/// The local completion stack has finished its copyback. Root validates the
+/// published source and exact child generation, then performs the physical free
+/// and records its receipt under the same source and pool locks.
+fn free_completed_system_buffer(
+    instance_index: usize,
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    irp: u64,
+    system_buffer: u64,
+    pool_generation: u64,
+) -> (i32, u64, u64) {
+    if irp == 0 || system_buffer == 0 || pool_generation == 0 {
+        return (STATUS_INVALID_PARAMETER, 0, 0);
+    }
+    let _guard = lock();
+    let Ok(_projection_guard) = hosted_device_allocations::generic_free_admission(inst, system_buffer)
+    else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) })
+    else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    let Some((ticket, source)) = ledger().registered(
+        SourceIrpOwner::HostedDriver(instance_index), domain, irp,
+    ) else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    let Ok((captured_auxiliary, phase)) = auxiliary().snapshot(ticket, source)
+    else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    let Some(expected) = captured_auxiliary.system_buffer else {
+        return (STATUS_INVALID_HANDLE, 0, 0);
+    };
+    let Some(exec_irp) = (unsafe { hosted_pool_allocation_exec_va(
+        inst.exec_pool_va, irp, source.bytes,
+    ) }) else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    if phase != SourceIrpAuxiliaryPhase::Completing
+        || !unsafe { auxiliary_matches_unlocked(instance_index, inst, captured_auxiliary, phase) }
+        || unsafe { read_unaligned((exec_irp + 0x10) as *const u32) } & IRP_DEALLOCATE_BUFFER == 0
+        || expected.component_address != system_buffer
+        || expected.pool_generation != pool_generation
+        || unsafe { exact_pool_identity_unlocked(inst, system_buffer, 1) } != Some(expected)
+    {
+        return (STATUS_INVALID_HANDLE, 0, 0);
+    }
+    match auxiliary().free_system_buffer_once(ticket, source, expected, |buffer| unsafe {
+        hosted_instance_pool_free_unlocked(inst, buffer.component_address)
+    }) {
+        Ok(receipt) => (
+            STATUS_SUCCESS, receipt.ticket().id.get(), receipt.ticket().generation.get(),
+        ),
+        Err(_) => (STATUS_INVALID_HANDLE, 0, 0),
+    }
+}
+
+pub(super) fn free_irq_completed_system_buffer(
+    instance_index: usize,
+    domain_id: u64,
+    domain_cookie: u64,
+    irp: u64,
+    system_buffer: u64,
+    pool_generation: u64,
+) -> (i32, u64, u64) {
+    let Some(inst) = instance(instance_index) else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    let Some(domain) = instance_domain_identity(inst) else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    if domain.domain_id.raw() != domain_id || domain.cookie != domain_cookie {
+        return (STATUS_ACCESS_DENIED, 0, 0);
+    }
+    free_completed_system_buffer(instance_index, inst, domain, irp, system_buffer, pool_generation)
 }
 
 /// Called only after the native driver-local completion stack returned Terminal
@@ -2997,6 +3074,17 @@ pub(super) fn service(
             };
             begin_local_completion(instance_index, inst, domain, component_address)
         }
+        FREE_COMPLETED_SYSTEM_BUFFER if bytes != 0 && stack_count != 0 => {
+            let Some(domain) = instance_domain_identity(inst) else {
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            };
+            if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            }
+            free_completed_system_buffer(
+                instance_index, inst, domain, component_address, bytes, stack_count,
+            )
+        }
         2 | 3 if bytes == 0 && stack_count == 0 => {
             let Some(domain) = instance_domain_identity(inst) else {
                 return (STATUS_INVALID_HANDLE, 0, 0);
@@ -4274,6 +4362,7 @@ fn release_pending_terminal_inner(
         if !unsafe { caller_terminal_ready_unlocked(ticket, allocation) } { return false; }
         return ledger().release_hosted_caller_terminal_pin(ticket, allocation).is_ok();
     }
+    if !auxiliary_retirement_ready(ticket, allocation) { return false; }
     match auxiliary().snapshot(ticket, allocation) {
         Ok((owner, phase)) if unsafe { auxiliary_matches_unlocked(index, inst, owner, phase) } => {}
         Err(SourceIrpAuxiliaryError::NotFound) => {}
@@ -4355,6 +4444,7 @@ fn release_pending_scsi_terminal_inner(
         return false;
     };
     if !unsafe { scsi_registered_pool_matches_unlocked(inst, allocation) } { return false; }
+    if !auxiliary_retirement_ready(ticket, allocation) { return false; }
     match auxiliary().snapshot(ticket, allocation) {
         Ok((owner, phase)) if unsafe { auxiliary_matches_unlocked(index, inst, owner, phase) } => {}
         Err(SourceIrpAuxiliaryError::NotFound) => {}

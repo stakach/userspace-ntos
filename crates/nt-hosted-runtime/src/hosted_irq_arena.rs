@@ -204,6 +204,9 @@ pub enum HostedIrqServiceKind {
     /// completion stack and local free request. The raw IRP is only a claim;
     /// root rederives the exact registered allocation and ticket.
     FinishLocalIrpCompletion = 33,
+    /// After local copyback, root atomically checks and frees the exact source
+    /// SystemBuffer. Arguments are `(IRP, SystemBuffer, pool generation)`.
+    FreeCompletedSystemBuffer = 34,
 }
 
 impl HostedIrqServiceKind {
@@ -242,6 +245,7 @@ impl HostedIrqServiceKind {
             31 => Some(Self::BindProjectedIrp),
             32 => Some(Self::ProjectedIrpGraphControl),
             33 => Some(Self::FinishLocalIrpCompletion),
+            34 => Some(Self::FreeCompletedSystemBuffer),
             _ => None,
         }
     }
@@ -666,6 +670,12 @@ impl HostedIrqServiceCommand {
                         && self.argument_count == 1
                         && self.arguments[0] != 0
                         && self.arguments[1..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::FreeCompletedSystemBuffer => {
+                    self.authority_cookie == 0
+                        && self.argument_count == 3
+                        && self.arguments[..3].iter().all(|argument| *argument != 0)
+                        && self.arguments[3..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::HalMakeBeep => {
                     self.authority_cookie == 0
@@ -2862,7 +2872,9 @@ mod tests {
             Some(HostedIrqServiceKind::ProjectedIrpGraphControl));
         assert_eq!(HostedIrqServiceKind::from_raw(33),
             Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
-        assert_eq!(HostedIrqServiceKind::from_raw(34), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(34),
+            Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
+        assert_eq!(HostedIrqServiceKind::from_raw(35), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
         assert!(!HostedIrqServiceKind::ProviderImport.may_request_nested_dispatch());
@@ -3365,7 +3377,9 @@ mod tests {
             Some(HostedIrqServiceKind::ProjectedIrpGraphControl));
         assert_eq!(HostedIrqServiceKind::from_raw(33),
             Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
-        assert_eq!(HostedIrqServiceKind::from_raw(34), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(34),
+            Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
+        assert_eq!(HostedIrqServiceKind::from_raw(35), None);
         assert!(!HostedIrqServiceKind::ProjectedIrpGraphControl.may_request_nested_dispatch());
         let mut control = service();
         control.kind = HostedIrqServiceKind::ProjectedIrpGraphControl;
@@ -3410,6 +3424,32 @@ mod tests {
         begin.arguments[0] = 0x24000;
         begin.arguments[1] = 1;
         assert!(!begin.valid());
+    }
+
+    #[test]
+    fn irq_completed_system_buffer_free_carries_only_exact_claims() {
+        let mut free = service();
+        free.kind = HostedIrqServiceKind::FreeCompletedSystemBuffer;
+        free.authority_cookie = 0;
+        free.argument_count = 3;
+        free.arguments = [0; HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+        free.arguments[..3].copy_from_slice(&[0x24000, 0x30000, 7]);
+        assert!(free.valid());
+        assert!(!free.kind.may_request_nested_dispatch());
+        for index in 0..3 {
+            let saved = free.arguments[index];
+            free.arguments[index] = 0;
+            assert!(!free.valid());
+            free.arguments[index] = saved;
+        }
+        free.arguments[3] = 1;
+        assert!(!free.valid());
+        free.arguments[3] = 0;
+        free.argument_count = 2;
+        assert!(!free.valid());
+        free.argument_count = 3;
+        free.authority_cookie = 1;
+        assert!(!free.valid());
     }
 
     #[test]

@@ -145,12 +145,38 @@ pub enum SourceIrpAuxiliaryError {
     WrongIdentity,
     AlreadyCompleting,
     NoCapacity,
+    NotCompleting,
+    NoSystemBuffer,
+    SystemBufferAlreadyFreed,
+    PhysicalFreeFailed,
+}
+
+/// A checked observation of the exact SystemBuffer pool free for one source IRP.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SourceSystemBufferFreeReceipt {
+    ticket: SourceIrpTicket,
+    source: SourceIrpAllocation,
+    system_buffer: SourcePoolAllocationIdentity,
+}
+
+impl SourceSystemBufferFreeReceipt {
+    pub fn ticket(&self) -> SourceIrpTicket { self.ticket }
+    pub fn source(&self) -> SourceIrpAllocation { self.source }
+    pub fn system_buffer(&self) -> SourcePoolAllocationIdentity { self.system_buffer }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
     auxiliary: SourceIrpAuxiliary,
     phase: SourceIrpAuxiliaryPhase,
+    system_buffer_free: SystemBufferFreeState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemBufferFreeState {
+    Live,
+    Attempted,
+    Freed,
 }
 
 pub struct SourceIrpAuxiliaryLedger {
@@ -188,6 +214,7 @@ impl SourceIrpAuxiliaryLedger {
         self.rows.push(Row {
             auxiliary,
             phase: SourceIrpAuxiliaryPhase::Protected,
+            system_buffer_free: SystemBufferFreeState::Live,
         });
         Ok(())
     }
@@ -206,6 +233,48 @@ impl SourceIrpAuxiliaryLedger {
             return Err(SourceIrpAuxiliaryError::WrongIdentity);
         }
         Ok((row.auxiliary, row.phase))
+    }
+
+    /// Run one physical free under the caller's allocator lock and record its
+    /// exact result. A failed or uncertain effect is retained and never replayed.
+    pub fn free_system_buffer_once(
+        &mut self,
+        ticket: SourceIrpTicket,
+        source: SourceIrpAllocation,
+        system_buffer: SourcePoolAllocationIdentity,
+        free: impl FnOnce(SourcePoolAllocationIdentity) -> bool,
+    ) -> Result<SourceSystemBufferFreeReceipt, SourceIrpAuxiliaryError> {
+        let row = self
+            .rows
+            .iter_mut()
+            .find(|row| row.auxiliary.ticket == ticket)
+            .ok_or(SourceIrpAuxiliaryError::NotFound)?;
+        if row.auxiliary.source != source {
+            return Err(SourceIrpAuxiliaryError::WrongIdentity);
+        }
+        if row.phase != SourceIrpAuxiliaryPhase::Completing {
+            return Err(SourceIrpAuxiliaryError::NotCompleting);
+        }
+        let captured = row
+            .auxiliary
+            .system_buffer
+            .ok_or(SourceIrpAuxiliaryError::NoSystemBuffer)?;
+        if captured != system_buffer {
+            return Err(SourceIrpAuxiliaryError::WrongIdentity);
+        }
+        if row.system_buffer_free != SystemBufferFreeState::Live {
+            return Err(SourceIrpAuxiliaryError::SystemBufferAlreadyFreed);
+        }
+        row.system_buffer_free = SystemBufferFreeState::Attempted;
+        if !free(captured) {
+            return Err(SourceIrpAuxiliaryError::PhysicalFreeFailed);
+        }
+        row.system_buffer_free = SystemBufferFreeState::Freed;
+        Ok(SourceSystemBufferFreeReceipt {
+            ticket,
+            source,
+            system_buffer,
+        })
     }
 
     pub fn begin_completion(
@@ -235,12 +304,17 @@ impl SourceIrpAuxiliaryLedger {
         component_address: u64,
     ) -> bool {
         self.rows.iter().any(|row| {
+            if row.auxiliary.source.owner != owner || row.auxiliary.source.domain != domain {
+                return false;
+            }
+            let system_buffer = row.auxiliary.system_buffer.is_some_and(|child| {
+                child.component_address == component_address
+            });
+            if row.system_buffer_free == SystemBufferFreeState::Attempted && system_buffer {
+                return true;
+            }
             row.phase == SourceIrpAuxiliaryPhase::Protected
-                && row.auxiliary.source.owner == owner
-                && row.auxiliary.source.domain == domain
-                && (row.auxiliary.system_buffer.is_some_and(|child| {
-                    child.component_address == component_address
-                }) || row.auxiliary.mdl.is_some_and(|child| {
+                && (system_buffer || row.auxiliary.mdl.is_some_and(|child| {
                     child.pool.component_address == component_address
                 }) || row.auxiliary.transfer_buffer
                     .and_then(SourceMemoryIdentity::pool_address)
@@ -268,6 +342,23 @@ impl SourceIrpAuxiliaryLedger {
         })
     }
 
+    /// Preflight IRP storage retirement before any native pool mutation.
+    pub fn retirement_ready(
+        &self,
+        ticket: SourceIrpTicket,
+        source: SourceIrpAllocation,
+    ) -> Result<(), SourceIrpAuxiliaryError> {
+        let row = self.rows.iter().find(|row| row.auxiliary.ticket == ticket)
+            .ok_or(SourceIrpAuxiliaryError::NotFound)?;
+        if row.auxiliary.source != source {
+            return Err(SourceIrpAuxiliaryError::WrongIdentity);
+        }
+        if row.system_buffer_free == SystemBufferFreeState::Attempted {
+            return Err(SourceIrpAuxiliaryError::PhysicalFreeFailed);
+        }
+        Ok(())
+    }
+
     pub fn retire(
         &mut self,
         ticket: SourceIrpTicket,
@@ -278,9 +369,7 @@ impl SourceIrpAuxiliaryLedger {
             .iter()
             .position(|row| row.auxiliary.ticket == ticket)
             .ok_or(SourceIrpAuxiliaryError::NotFound)?;
-        if self.rows[index].auxiliary.source != source {
-            return Err(SourceIrpAuxiliaryError::WrongIdentity);
-        }
+        self.retirement_ready(ticket, source)?;
         Ok(self.rows.swap_remove(index).auxiliary)
     }
 }
@@ -430,6 +519,84 @@ mod tests {
         };
         assert_ne!(published.system_buffer, Some(reused));
         assert_eq!(phase, SourceIrpAuxiliaryPhase::Protected);
+    }
+
+    #[test]
+    fn physical_system_buffer_free_is_exact_once_only_and_generation_checked() {
+        let mut ledger = SourceIrpAuxiliaryLedger::new();
+        let first = auxiliary();
+        let first_buffer = first.system_buffer.unwrap();
+        let mut physical_frees = 0;
+        ledger.register(first).unwrap();
+
+        assert_eq!(ledger.free_system_buffer_once(first.ticket, first.source, first_buffer,
+            |_| { physical_frees += 1; true }),
+            Err(SourceIrpAuxiliaryError::NotCompleting));
+        ledger.begin_completion(first.ticket, first.source).unwrap();
+
+        let stale_source = SourceIrpAllocation {
+            pool_generation: first.source.pool_generation + 1, ..first.source
+        };
+        assert_eq!(ledger.free_system_buffer_once(first.ticket, stale_source, first_buffer,
+            |_| { physical_frees += 1; true }),
+            Err(SourceIrpAuxiliaryError::WrongIdentity));
+        let reused_buffer = SourcePoolAllocationIdentity {
+            pool_generation: first_buffer.pool_generation + 1, ..first_buffer
+        };
+        assert_eq!(ledger.free_system_buffer_once(first.ticket, first.source, reused_buffer,
+            |_| { physical_frees += 1; true }),
+            Err(SourceIrpAuxiliaryError::WrongIdentity));
+
+        assert_eq!(ledger.free_system_buffer_once(first.ticket, first.source, first_buffer,
+            |identity| { assert_eq!(identity, first_buffer); physical_frees += 1; true }),
+            Ok(SourceSystemBufferFreeReceipt {
+                ticket: first.ticket, source: first.source, system_buffer: first_buffer,
+            }));
+        assert_eq!(physical_frees, 1);
+        assert_eq!(ledger.free_system_buffer_once(first.ticket, first.source, first_buffer,
+            |_| { physical_frees += 1; true }),
+            Err(SourceIrpAuxiliaryError::SystemBufferAlreadyFreed));
+
+        ledger.retire(first.ticket, first.source).unwrap();
+        let mut next = first;
+        next.ticket = SourceIrpTicket::new(first.source.domain, 6, 7).unwrap();
+        next.source.pool_generation += 1;
+        next.system_buffer = Some(reused_buffer);
+        ledger.register(next).unwrap();
+        ledger.begin_completion(next.ticket, next.source).unwrap();
+        assert_eq!(ledger.free_system_buffer_once(first.ticket, first.source, first_buffer,
+            |_| { physical_frees += 1; true }),
+            Err(SourceIrpAuxiliaryError::NotFound));
+        assert_eq!(ledger.free_system_buffer_once(next.ticket, next.source, first_buffer,
+            |_| { physical_frees += 1; true }),
+            Err(SourceIrpAuxiliaryError::WrongIdentity));
+        assert_eq!(ledger.free_system_buffer_once(next.ticket, next.source, reused_buffer,
+            |identity| { assert_eq!(identity, reused_buffer); physical_frees += 1; true }),
+            Ok(SourceSystemBufferFreeReceipt {
+                ticket: next.ticket, source: next.source, system_buffer: reused_buffer,
+            }));
+        assert_eq!(physical_frees, 2);
+    }
+
+    #[test]
+    fn failed_physical_free_retains_attempt_without_replaying_it() {
+        let mut ledger = SourceIrpAuxiliaryLedger::new();
+        let owner = auxiliary();
+        let buffer = owner.system_buffer.unwrap();
+        ledger.register(owner).unwrap();
+        ledger.begin_completion(owner.ticket, owner.source).unwrap();
+        let mut attempts = 0;
+        assert_eq!(ledger.free_system_buffer_once(owner.ticket, owner.source, buffer,
+            |_| { attempts += 1; false }), Err(SourceIrpAuxiliaryError::PhysicalFreeFailed));
+        assert_eq!(ledger.free_system_buffer_once(owner.ticket, owner.source, buffer,
+            |_| { attempts += 1; true }), Err(SourceIrpAuxiliaryError::SystemBufferAlreadyFreed));
+        assert_eq!(attempts, 1);
+        assert!(ledger.protected_pool_child(owner.source.owner, owner.source.domain,
+            buffer.component_address));
+        assert_eq!(ledger.retirement_ready(owner.ticket, owner.source),
+            Err(SourceIrpAuxiliaryError::PhysicalFreeFailed));
+        assert_eq!(ledger.retire(owner.ticket, owner.source),
+            Err(SourceIrpAuxiliaryError::PhysicalFreeFailed));
     }
 
     #[test]

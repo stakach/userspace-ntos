@@ -9,6 +9,7 @@ pub enum SourceIrpLifecycleOperation {
     Initialize = 15,
     Reuse = 16,
     FinishLocalCompletion = 19,
+    FreeCompletedSystemBuffer = 20,
 }
 
 impl SourceIrpLifecycleOperation {
@@ -23,6 +24,8 @@ impl SourceIrpLifecycleOperation {
             Some(Self::Reuse)
         } else if word == Self::FinishLocalCompletion.wire() {
             Some(Self::FinishLocalCompletion)
+        } else if word == Self::FreeCompletedSystemBuffer.wire() {
+            Some(Self::FreeCompletedSystemBuffer)
         } else {
             None
         }
@@ -35,11 +38,13 @@ mod tests {
 
     #[test]
     fn packet_mutation_and_post_finish_receipt_have_distinct_wire_values() {
-        for operation in [Operation::Initialize, Operation::Reuse, Operation::FinishLocalCompletion] {
+        for operation in [Operation::Initialize, Operation::Reuse,
+            Operation::FinishLocalCompletion, Operation::FreeCompletedSystemBuffer] {
             assert_eq!(Operation::from_wire(operation.wire()), Some(operation));
         }
         assert_ne!(Operation::Initialize.wire(), Operation::FinishLocalCompletion.wire());
         assert_ne!(Operation::Reuse.wire(), Operation::FinishLocalCompletion.wire());
+        assert_ne!(Operation::FinishLocalCompletion.wire(), Operation::FreeCompletedSystemBuffer.wire());
         assert_eq!(Operation::from_wire(0), None);
         assert_eq!(Operation::from_wire(18), None);
     }

@@ -15115,11 +15115,56 @@ unsafe fn finish_driver_local_irp(irp: u64) {
             );
         }
     }
-    if flags & IRP_DEALLOCATE_BUFFER != 0
-        && system_buffer != 0
-        && component_pool_allocation_capacity(system_buffer).is_some()
-    {
-        pool_free(system_buffer);
+    if flags & IRP_DEALLOCATE_BUFFER != 0 && system_buffer != 0 {
+        let Some(pool_generation) = component_pool_allocation_generation(system_buffer) else {
+            crate::provider_bugcheck::report(0xc4,
+                [FSD_SERVICE_SOURCE_IRP_LABEL,
+                    hosted_source_irp_ledger::FREE_COMPLETED_SYSTEM_BUFFER, irp, system_buffer]);
+        };
+        if begin_status == STATUS_SUCCESS {
+            let free_status = if let Some((_, identity, _, _, grant)) = hosted_irq_lane_context() {
+                let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+                arguments[0] = irp;
+                arguments[1] = system_buffer;
+                arguments[2] = pool_generation;
+                let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
+                    kind: nt_hosted_runtime::HostedIrqServiceKind::FreeCompletedSystemBuffer,
+                    service_id: FSD_SERVICE_SOURCE_IRP_LABEL,
+                    target_domain_id: identity.domain_id,
+                    target_domain_cookie: identity.domain_cookie,
+                    authority_cookie: 0,
+                    grant,
+                    argument_count: 3,
+                    arguments,
+                });
+                if result.faulted || result.value_count != 0 {
+                    hosted_irq_lane_protocol_fault(irp);
+                }
+                result.status
+            } else {
+                let (label, status, _, _, _) = call_on4(
+                    (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+                    hosted_source_irp_ledger::FREE_COMPLETED_SYSTEM_BUFFER,
+                    irp, system_buffer, pool_generation,
+                );
+                if label != 0 {
+                    crate::provider_bugcheck::report(0xc4,
+                        [FSD_SERVICE_SOURCE_IRP_LABEL,
+                            hosted_source_irp_ledger::FREE_COMPLETED_SYSTEM_BUFFER, irp, label]);
+                }
+                status as u32 as i32
+            };
+            if free_status != STATUS_SUCCESS {
+                crate::provider_bugcheck::report(0xc4,
+                    [FSD_SERVICE_SOURCE_IRP_LABEL,
+                        hosted_source_irp_ledger::FREE_COMPLETED_SYSTEM_BUFFER,
+                        irp, free_status as u32 as u64]);
+            }
+        } else if !pool_free_exact(system_buffer, pool_generation) {
+            crate::provider_bugcheck::report(0xc4,
+                [FSD_SERVICE_SOURCE_IRP_LABEL,
+                    hosted_source_irp_ledger::FREE_COMPLETED_SYSTEM_BUFFER, irp, system_buffer]);
+        }
     }
     if mdl != 0 && component_pool_allocation_capacity(mdl).is_some() {
         let mdl_flags = read_unaligned((mdl + nt_mdl::MDL_OFF_FLAGS) as *const i16);

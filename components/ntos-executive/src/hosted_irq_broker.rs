@@ -2779,6 +2779,41 @@ impl HostedIrqRootSession {
         }
     }
 
+    unsafe fn free_completed_system_buffer_service(
+        &mut self,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let Ok(lane) = self.lane(lane_index) else {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        };
+        if command.service_id != FSD_SERVICE_SOURCE_IRP_LABEL
+            || command.target_domain_id != lane.identity.domain_id
+            || command.target_domain_cookie != lane.identity.domain_cookie
+            || command.authority_cookie != 0
+            || command.argument_count != 3
+            || command.arguments[..3].iter().any(|argument| *argument == 0)
+            || command.arguments[3..].iter().any(|argument| *argument != 0)
+            || (!self.has_dpc_dispatch_grant(lane, command.grant)
+                && !lane_has_service_grant(lane, command.grant))
+        {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let (status, _, _) = hosted_source_irp_ledger::free_irq_completed_system_buffer(
+            lane.projection_instance,
+            lane.identity.domain_id,
+            lane.identity.domain_cookie,
+            command.arguments[0],
+            command.arguments[1],
+            command.arguments[2],
+        );
+        if status == STATUS_SUCCESS {
+            service_result(status, None)
+        } else {
+            fatal_service_result(status)
+        }
+    }
+
     unsafe fn timer_service(
         &mut self,
         lane_index: usize,
@@ -2989,6 +3024,9 @@ impl HostedIrqRootSession {
             }
             nt_hosted_runtime::HostedIrqServiceKind::FinishLocalIrpCompletion => {
                 self.finish_local_irp_completion_service(lane_index, command)
+            }
+            nt_hosted_runtime::HostedIrqServiceKind::FreeCompletedSystemBuffer => {
+                self.free_completed_system_buffer_service(lane_index, command)
             }
             nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest => {
                 self.class_callback_service(lane_index, service, command)
