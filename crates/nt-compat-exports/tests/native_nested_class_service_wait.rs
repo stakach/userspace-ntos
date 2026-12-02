@@ -30,8 +30,8 @@ fn class_child_deferred_service_gets_exact_wait_owner() {
     // selection. The fixture supplies only physical identity and outcome types.
     let child_arms = section(
         DRIVER,
-        "        (Some(FilePumpMode::ChildWork), owner, Some(caller)) => {",
-        "        (Some(FilePumpMode::Retained), owner, Some(caller)) => {",
+        "        (Some(FilePumpMode::ChildWork), owner) => {",
+        "        (Some(FilePumpMode::Retained), owner) => {",
     );
     let wait_selection = section(
         SCHEDULER,
@@ -50,8 +50,8 @@ fn class_child_deferred_service_gets_exact_wait_owner() {
     );
     let fixture = format!(
         "{SUPPORT}\nimpl PumpResult {{\n{promotion}\n{service_wait_authority}\n}}\n\
-         fn file_child(mode: Option<FilePumpMode>, owner: Option<Owner>, caller: Option<Caller>, ch: Channel) -> HostedPumpRestore {{\n\
-             match (mode, owner.as_ref(), caller) {{\n{child_arms}\n\
+         fn file_child(mode: Option<FilePumpMode>, owner: Option<Owner>, caller: Caller, ch: Channel) -> HostedPumpRestore {{\n\
+             match (mode, owner.as_ref()) {{\n{child_arms}\n\
                  _ => panic!(\"unexpected File mode\")\n}}\n}}\n\
          fn drive(channel: &mut Channel, mut result: PumpResult, parent: Option<Parent>, route: Option<Route>) -> HostedPumpRestore {{\n\
              let caller = None::<()>; let step = (); let ordinals = (None::<u64>, None::<u64>);\n\
@@ -88,8 +88,8 @@ fn class_child_deferred_service_gets_exact_wait_owner() {
 }
 
 const SUPPORT: &str = r#"
-#[derive(Clone, Copy)]
-struct Caller;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Caller(u64);
 struct Owner;
 #[derive(Clone, Copy)]
 enum FilePumpMode { ChildWork, Retained }
@@ -171,13 +171,15 @@ enum HostedPumpRestore {
 mod component_scheduler {
     use super::*;
     pub fn hosted_component_pump_observed_child_work(
-        ch: &Channel, _: Option<Caller>, _: &Owner,
+        ch: &Channel, caller: Option<Caller>, _: &Owner,
     ) -> HostedPumpRestore {
+        assert_eq!(caller, Some(Caller(42)), "the File owner keeps the original caller");
         HostedPumpRestore::ObservedCaps(ch.caps.parked_dispatch_yield)
     }
     pub fn hosted_component_pump_with_caller_child_work(
-        ch: &Channel, _: Caller,
+        ch: &Channel, caller: Caller,
     ) -> HostedPumpRestore {
+        assert_eq!(caller, Caller(42), "the unobserved pump keeps the original caller");
         HostedPumpRestore::ObservedCaps(ch.caps.parked_dispatch_yield)
     }
 }
@@ -235,9 +237,14 @@ fn deferred(reply: u64) -> PumpResult {
 #[test]
 fn file_child_work_grants_the_wait_continuation_capability() {
     let HostedPumpRestore::ObservedCaps(enabled) =
-        file_child(Some(FilePumpMode::ChildWork), Some(Owner), Some(Caller), channel(78782))
+        file_child(Some(FilePumpMode::ChildWork), Some(Owner), Caller(42), channel(78782))
     else { panic!("File ChildWork did not enter its owned native pump") };
     assert!(enabled, "the File row already retains this child's native invocation");
+
+    let HostedPumpRestore::ObservedCaps(enabled) =
+        file_child(Some(FilePumpMode::ChildWork), None, Caller(42), channel(78782))
+    else { panic!("File ChildWork did not enter its caller-owned native pump") };
+    assert!(enabled, "the unobserved child keeps the parked wait capability");
 }
 
 #[test]

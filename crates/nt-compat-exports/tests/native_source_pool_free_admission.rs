@@ -85,7 +85,7 @@ fn caller_op7_and_op8_keep_separate_close_and_physical_acknowledgement() {
     let source = syn::parse_file(LEDGER).unwrap();
     struct CallerRetirement {
         found: bool,
-        receipt_ack_found: bool,
+        ack_dispatch_found: bool,
     }
     impl<'ast> Visit<'ast> for CallerRetirement {
         fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
@@ -97,10 +97,10 @@ fn caller_op7_and_op8_keep_separate_close_and_physical_acknowledgement() {
                         if matches!(integer.base10_parse::<u64>(), Ok(13)))))
             {
                 let ack = facts(&branch.then_branch);
-                if contains(&ack.methods, "swap_remove") {
-                    assert!(contains(&ack.fields, "terminal_finished"));
-                    assert!(contains(&ack.calls, "caller_acks"));
-                    self.receipt_ack_found = true;
+                if contains(&ack.calls, "consume_hosted_caller_ack") {
+                    assert!(!contains(&ack.methods, "swap_remove"),
+                        "op13 must use the single retained ACK transaction");
+                    self.ack_dispatch_found = true;
                 }
             }
             if matches!(&*branch.cond, syn::Expr::Binary(binary)
@@ -143,7 +143,7 @@ fn caller_op7_and_op8_keep_separate_close_and_physical_acknowledgement() {
     }
     let mut caller = CallerRetirement {
         found: false,
-        receipt_ack_found: false,
+        ack_dispatch_found: false,
     };
     caller.visit_block(function(&source, "service"));
     assert!(
@@ -151,7 +151,19 @@ fn caller_op7_and_op8_keep_separate_close_and_physical_acknowledgement() {
         "retain canonical caller retirement/acknowledgement protocol"
     );
     assert!(
-        caller.receipt_ack_found,
-        "keep the finished caller projection until exact receipt acknowledgement"
+        caller.ack_dispatch_found,
+        "route op13 through the exact caller ACK transaction"
     );
+    let ack = facts(function(&source, "consume_hosted_caller_ack"));
+    assert!(contains(&ack.fields, "terminal_finished"),
+        "the caller row remains until terminal retirement completes");
+    assert!(contains(&ack.calls, "caller_acks"));
+    assert!(contains(&ack.methods, "consume"),
+        "the exact owner/node/ticket receipt must be consumed");
+    assert!(contains(&ack.calls, "take_retired_requestor"),
+        "requestor ownership moves only after verified source retirement");
+    assert!(contains(&ack.methods, "swap_remove"),
+        "remove the finished projection only after its exact ACK");
+    assert!(contains(&ack.calls, "release_current_requestor"),
+        "release the retained requestor outside the source lock");
 }
