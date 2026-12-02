@@ -69,6 +69,8 @@ pub(crate) struct ExecutorLocal {
     pub(crate) fatal_dialog_text_receipts: AtomicU64,
     /// Bounded Explorer mouse messages that win32k published to a GUI message loop.
     pub(crate) explorer_mouse_message_traces: AtomicU64,
+    /// Bounded Explorer focus and caret syscall observations for this executor.
+    pub(crate) explorer_focus_call_traces: AtomicU64,
     /// Index of the hosted process whose event this executor is serving. Client copy-in and
     /// copy-out resolve user addresses against this process. The service loop sets it, with
     /// [`Self::scratch_base`], at the top of each iteration. A redrive that completes another
@@ -111,6 +113,7 @@ impl ExecutorLocal {
             hotkey_registration_traces: AtomicU64::new(0),
             fatal_dialog_text_receipts: AtomicU64::new(0),
             explorer_mouse_message_traces: AtomicU64::new(0),
+            explorer_focus_call_traces: AtomicU64::new(0),
             // Before the first event is admitted, boot work addresses the first hosted process.
             client_pi: AtomicU64::new(0),
             scratch_base: AtomicU64::new(crate::SMSS_SCRATCH_BASE),

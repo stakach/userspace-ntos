@@ -4403,8 +4403,7 @@ pub(super) unsafe fn syscall_win32k_route(
     // boundary. A mouse class receipt alone cannot say whether the visible search edit
     // acquired focus. This is bounded evidence, never an input or return-value override.
     if explorer_gui_client && matches!(lp.msg.m0, 0x1050 | 0x1031 | 0x1024 | 0x1048) {
-        static FOCUS_CALL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
-        let n = FOCUS_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let n = local().explorer_focus_call_traces.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 128 || n.is_power_of_two() {
             print_str(b"[explorer-focus-svc] n/ssn/pi/tid/badge/a0/a1/a2/a3/result/ok/callback/park/now=");
             for value in [n, lp.msg.m0, pi as u64, current_tid, lp.msg.badge,
