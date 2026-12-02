@@ -25,6 +25,7 @@ pub use shared_page_lease::{
     SharedPageAuthority, SharedPageAuthorityAudit, SharedPageCurrentHolder,
     SharedPageLeaseStack, SharedPagePumpSettlement,
     SharedPageRestoreEffect, SharedPageSnapshot,
+    SharedPageReacquireReadiness,
 };
 pub use dispatch_return::{DispatchReturn, DispatchReturnError, DispatchReturnReceipt};
 mod windowproc;

@@ -39,6 +39,43 @@ fn snapshot(owner: SharedPageLeaseIdentity, marker: u64) -> SharedPageSnapshot {
 }
 
 #[test]
+fn receive_restore_readiness_defers_exact_parked_parent_until_foreign_holder_finishes() {
+    let parent = identity(93, 1);
+    let holder = identity(30365, 2);
+    let saved = snapshot(parent, 0x612);
+    let mut page = SharedPageAuthority::<2>::new();
+    page.enter(parent, ReplyToken(core::cell::Cell::new(93))).unwrap();
+    page.capture_and_park(parent, saved).unwrap();
+    page.enter(holder, ReplyToken(core::cell::Cell::new(30365))).unwrap();
+
+    assert_eq!(page.reacquire_readiness(parent),
+        Ok(SharedPageReacquireReadiness::Busy(SharedPageCurrentHolder::Active(holder))));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Active(holder));
+    assert_eq!(page.parked_count(), 1);
+    page.finish_active(holder).unwrap();
+    assert_eq!(page.reacquire_readiness(parent),
+        Ok(SharedPageReacquireReadiness::Ready));
+    assert_eq!(page.reacquire(parent), Ok(saved));
+}
+
+#[test]
+fn receive_restore_readiness_refuses_stale_parent_and_uncertain_holder() {
+    let parent = identity(93, 1);
+    let holder = identity(30365, 2);
+    let mut stale = parent;
+    stale.dispatch.lane.generation = 2;
+    let mut page = SharedPageAuthority::<2>::new();
+    page.enter(parent, ()).unwrap();
+    page.capture_and_park(parent, snapshot(parent, 0x612)).unwrap();
+    page.enter(holder, ()).unwrap();
+
+    assert_eq!(page.reacquire_readiness(stale), Err(SharedPageLeaseError::Empty));
+    page.quarantine_active(holder).unwrap();
+    assert_eq!(page.reacquire_readiness(parent), Err(SharedPageLeaseError::Uncertain));
+    assert_eq!(page.parked_count(), 1);
+}
+
+#[test]
 fn audit_identifies_the_exact_active_holder_and_its_last_transition() {
     use SharedPageActiveTransitionKind as Kind;
     let parent = identity(93, 1);

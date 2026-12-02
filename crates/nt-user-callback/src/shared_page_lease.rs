@@ -318,6 +318,14 @@ pub enum SharedPageCurrentHolder {
     UncertainReservation(SharedPageProvisionalIdentity),
 }
 
+/// Read-only scheduling result for an exact parked dispatch. Busy does not grant authority to
+/// restore the parent or write the page; the owner must still call `reacquire` at that boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedPageReacquireReadiness {
+    Ready,
+    Busy(SharedPageCurrentHolder),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SharedPageActiveTransitionKind {
     Enter,
@@ -484,6 +492,26 @@ impl<const N: usize> SharedPageAuthority<N> {
                 | PageAuthorityState::UncertainReservation(..)) => Err(SharedPageLeaseError::Uncertain),
             Some(_) => Err(SharedPageLeaseError::NotTop),
             None => Err(SharedPageLeaseError::Empty),
+        }
+    }
+
+    /// Check an exact parked publication before consuming a Receive restoration permit or
+    /// applying physical parent effects. This is only a scheduling hint: a later `reacquire`
+    /// must revalidate exclusive authority immediately before any shared-page write.
+    pub fn reacquire_readiness(
+        &self, identity: SharedPageLeaseIdentity,
+    ) -> Result<SharedPageReacquireReadiness, SharedPageLeaseError> {
+        if !identity.is_valid() { return Err(SharedPageLeaseError::InvalidIdentity); }
+        if !self.parked.iter().flatten().any(|(owner, _)| *owner == identity) {
+            return Err(SharedPageLeaseError::Empty);
+        }
+        match self.audit_state().holder {
+            SharedPageCurrentHolder::None => Ok(SharedPageReacquireReadiness::Ready),
+            SharedPageCurrentHolder::Uncertain(..)
+            | SharedPageCurrentHolder::UncertainReservation(..) => {
+                Err(SharedPageLeaseError::Uncertain)
+            }
+            holder => Ok(SharedPageReacquireReadiness::Busy(holder)),
         }
     }
 
