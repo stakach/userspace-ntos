@@ -3488,7 +3488,15 @@ pub(super) fn caller_completion_publishable(
 /// Driver free is local under both locks; any failure after the final claim is nonreplayable.
 pub(super) fn release_pending_terminal(ticket: SourceIrpTicket, allocation: SourceIrpAllocation) -> bool {
     let mut release = None;
-    let completed = release_pending_terminal_inner(ticket, allocation, &mut release);
+    let mut post_commit_fault = None;
+    let completed = release_pending_terminal_inner(
+        ticket, allocation, &mut release, &mut post_commit_fault,
+    );
+    if let Some(operation) = post_commit_fault {
+        unsafe { crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, operation,
+             allocation.component_address, ticket.id.get()]); }
+    }
     if let Some(owner) = release {
         release_current_requestor(allocation.component_address, owner);
     }
@@ -3499,6 +3507,7 @@ fn release_pending_terminal_inner(
     ticket: SourceIrpTicket,
     allocation: SourceIrpAllocation,
     release: &mut Option<RequestorRelease>,
+    post_commit_fault: &mut Option<u64>,
 ) -> bool {
     let _guard = lock();
     let index = match allocation.owner {
@@ -3532,20 +3541,22 @@ fn release_pending_terminal_inner(
     let retired = unsafe { hosted_instance_pool_free_unlocked(inst, allocation.component_address) }
         && ledger().retire(ticket, allocation).is_ok();
     if !retired {
-        unsafe { crate::provider_bugcheck::report(0xc4,
-            [FSD_SERVICE_SOURCE_IRP_LABEL, 2, allocation.component_address, ticket.id.get()]); }
-    } else {
-        match take_retired_requestor(ticket, allocation) {
-            Ok(current) => *release = current,
-            Err(_) => unsafe { crate::provider_bugcheck::report(0xc4,
-                [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR,
-                 allocation.component_address, ticket.id.get()]); },
-        }
+        *post_commit_fault = Some(2);
+        return false;
     }
     match auxiliary().retire(ticket, allocation) {
         Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {}
-        Err(_) => unsafe { crate::provider_bugcheck::report(0xc4,
-            [FSD_SERVICE_SOURCE_IRP_LABEL, 6, allocation.component_address, ticket.id.get()]); },
+        Err(_) => {
+            *post_commit_fault = Some(6);
+            return false;
+        }
+    }
+    match take_retired_requestor(ticket, allocation) {
+        Ok(current) => *release = current,
+        Err(_) => {
+            *post_commit_fault = Some(BIND_REQUESTOR);
+            return false;
+        }
     }
     true
 }
@@ -3557,7 +3568,15 @@ pub(super) fn release_pending_scsi_terminal(
     use_ticket: SourceIrpUseTicket, allocation: SourceIrpAllocation,
 ) -> bool {
     let mut release = None;
-    let completed = release_pending_scsi_terminal_inner(use_ticket, allocation, &mut release);
+    let mut post_commit_fault = None;
+    let completed = release_pending_scsi_terminal_inner(
+        use_ticket, allocation, &mut release, &mut post_commit_fault,
+    );
+    if let Some(operation) = post_commit_fault {
+        unsafe { crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, operation,
+             allocation.component_address, use_ticket.registration().id.get()]); }
+    }
     if let Some(owner) = release {
         release_current_requestor(allocation.component_address, owner);
     }
@@ -3568,6 +3587,7 @@ fn release_pending_scsi_terminal_inner(
     use_ticket: SourceIrpUseTicket,
     allocation: SourceIrpAllocation,
     release: &mut Option<RequestorRelease>,
+    post_commit_fault: &mut Option<u64>,
 ) -> bool {
     let SourceIrpOwner::HostedDriver(index) = allocation.owner else { return false; };
     let ticket = use_ticket.registration();
@@ -3594,20 +3614,22 @@ fn release_pending_scsi_terminal_inner(
     let retired = unsafe { hosted_instance_pool_free_unlocked(inst, allocation.component_address) }
         && ledger().retire(ticket, allocation).is_ok();
     if !retired {
-        unsafe { crate::provider_bugcheck::report(0xc4,
-            [FSD_SERVICE_SOURCE_IRP_LABEL, 2, allocation.component_address, ticket.id.get()]); }
-    } else {
-        match take_retired_requestor(ticket, allocation) {
-            Ok(current) => *release = current,
-            Err(_) => unsafe { crate::provider_bugcheck::report(0xc4,
-                [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR,
-                 allocation.component_address, ticket.id.get()]); },
-        }
+        *post_commit_fault = Some(2);
+        return false;
     }
     match auxiliary().retire(ticket, allocation) {
         Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {}
-        Err(_) => unsafe { crate::provider_bugcheck::report(0xc4,
-            [FSD_SERVICE_SOURCE_IRP_LABEL, 6, allocation.component_address, ticket.id.get()]); },
+        Err(_) => {
+            *post_commit_fault = Some(6);
+            return false;
+        }
+    }
+    match take_retired_requestor(ticket, allocation) {
+        Ok(current) => *release = current,
+        Err(_) => {
+            *post_commit_fault = Some(BIND_REQUESTOR);
+            return false;
+        }
     }
     true
 }

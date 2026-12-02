@@ -169,3 +169,31 @@ fn refused_requestor_release_cannot_replay_a_committed_irp_mutation() {
         && retirement.contains("provider_bugcheck::report"),
         "a failed witness extraction after native free must be terminal outside source/pool locks");
 }
+
+#[test]
+fn deferred_retirement_keeps_requestor_owned_until_all_fallible_teardown_finishes() {
+    for (outer_name, inner_name) in [
+        ("release_pending_terminal", "release_pending_terminal_inner"),
+        ("release_pending_scsi_terminal", "release_pending_scsi_terminal_inner"),
+    ] {
+        let outer = root_function(outer_name);
+        let outer_calls = calls_in_block(&outer.block);
+        let inner_at = outer_calls.iter().position(|call| call == inner_name)
+            .unwrap_or_else(|| panic!("{outer_name} must execute its guarded inner transition"));
+        let report_at = outer_calls.iter().position(|call| call == "report")
+            .unwrap_or_else(|| panic!("{outer_name} must report a committed refusal after its guards drop"));
+        assert!(inner_at < report_at,
+            "{outer_name} must report only after its guarded inner transition returns");
+
+        let inner = root_function(inner_name);
+        let inner_calls = calls_in_block(&inner.block);
+        assert!(!inner_calls.iter().any(|call| call == "report"),
+            "{inner_name} must never enter a nonreturning report while holding source/pool locks");
+        let auxiliary_at = inner_calls.iter().rposition(|call| call == "retire")
+            .unwrap_or_else(|| panic!("{inner_name} must retire auxiliary ownership"));
+        let requestor_at = inner_calls.iter().position(|call| call == "take_retired_requestor")
+            .unwrap_or_else(|| panic!("{inner_name} must extract the requestor reference"));
+        assert!(auxiliary_at < requestor_at,
+            "{inner_name} must keep the PM owner in its table slot until auxiliary retirement succeeds");
+    }
+}
