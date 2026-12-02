@@ -9721,7 +9721,9 @@ extern "win64" fn s_io_build_device_io_control_request(
     event: u64,
     io_status_block: u64,
 ) -> u64 {
-    if device_object == 0 {
+    // The synchronous builder may queue to a requestor thread and can enter the
+    // primary source-IRP owner only through APC_LEVEL.
+    if device_object == 0 || unsafe { hosted_current_irql() } > APC_LEVEL {
         return 0;
     }
     let stack_size = unsafe {
@@ -9850,9 +9852,33 @@ extern "win64" fn s_io_build_device_io_control_request(
         write_unaligned((irp + 0x48) as *mut u64, io_status_block);
         write_unaligned((irp + 0x50) as *mut u64, event);
         write_unaligned((irp + 0x70) as *mut u64, user_buffer);
-        write_unaligned((irp + 0x98) as *mut u64, s_current_thread());
+        let thread = s_current_thread();
+        write_unaligned((irp + 0x98) as *mut u64, thread);
+        let (label, status, _, _, _) = if thread != 0 {
+            call_on4(
+                (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+                hosted_source_irp_ledger::BIND_REQUESTOR, irp, thread, 0,
+            )
+        } else {
+            (0, STATUS_INVALID_HANDLE as u32 as u64, 0, 0, 0)
+        };
+        if label == 0 && status as u32 as i32 == STATUS_SUCCESS { return irp; }
+        if label == 0 && matches!(status as u32 as i32,
+            STATUS_INVALID_HANDLE | STATUS_INVALID_PARAMETER
+                | STATUS_INSUFFICIENT_RESOURCES | STATUS_ACCESS_DENIED)
+        {
+            if mdl != 0 { s_io_free_mdl(mdl); }
+            if system_buffer != 0 { pool_free(system_buffer); }
+            s_io_free_irp(irp);
+            return 0;
+        }
+        // The root may have published the binding before an ambiguous reply. Keep every
+        // allocation live; neither the packet nor its buffers can be recycled here.
+        crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL,
+             hosted_source_irp_ledger::BIND_REQUESTOR, irp, status]);
     }
-    irp
+    0
 }
 
 /// `BOOLEAN IoCancelIrp(PIRP)`.

@@ -20,10 +20,14 @@ use nt_io_manager::source_irp_auxiliary_buffer::{
 use nt_io_manager::source_irp_caller_ack::CallerTerminalAcks;
 use nt_io_manager::source_irp_ledger::{
     SourceIrpAllocation, SourceIrpForwardIdentity, SourceIrpLedger, SourceIrpLedgerError,
-    SourceIrpUseTicket,
+    SourceIrpRequestorWitnessId, SourceIrpUseTicket,
     SourceIrpOwner, SourceIrpRetirement,
     SourcePoolFreeAdmission,
 };
+use nt_io_manager::source_irp_requestor_bindings::{
+    SourceIrpRequestorBindings, SourceIrpRequestorRelease, SourceIrpRequestorReservation,
+};
+use nt_process::native_handle::NativeIrpRequestorReference;
 use nt_io_manager::start_io_native_owner::{
     PendingStartIoNodeIdentity, PendingStartIoQueueIdentity, StartIoAdmission,
 };
@@ -37,6 +41,103 @@ static IOREUSE_SCSI_SUCCESS_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static SCSI_AFTER_CALLBACK_REFUSAL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static mut CALLER_PROJECTIONS: Option<Vec<CallerProjection>> = None;
 static mut CALLER_ACKS: CallerTerminalAcks = CallerTerminalAcks::new();
+pub(super) const BIND_REQUESTOR: u64 = 17;
+static REQUESTOR_LOCK: AtomicU64 = AtomicU64::new(0);
+static NEXT_REQUESTOR_WITNESS: AtomicU64 = AtomicU64::new(1);
+static mut REQUESTOR_BINDINGS: SourceIrpRequestorBindings<NativeIrpRequestorReference> =
+    SourceIrpRequestorBindings::new();
+
+struct RequestorGuard;
+impl Drop for RequestorGuard {
+    fn drop(&mut self) { REQUESTOR_LOCK.store(0, Ordering::Release); }
+}
+
+fn requestor_lock() -> RequestorGuard {
+    while REQUESTOR_LOCK.compare_exchange_weak(
+        0, 1, Ordering::Acquire, Ordering::Relaxed,
+    ).is_err() { crate::yield_now(); }
+    RequestorGuard
+}
+
+fn requestor_bindings() -> &'static mut SourceIrpRequestorBindings<NativeIrpRequestorReference> {
+    // Serialized independently for pre-lock reservation and below source/pool for publication.
+    unsafe { &mut *core::ptr::addr_of_mut!(REQUESTOR_BINDINGS) }
+}
+
+fn next_requestor_witness() -> Option<SourceIrpRequestorWitnessId> {
+    let mut next = NEXT_REQUESTOR_WITNESS.load(Ordering::Relaxed);
+    loop {
+        let following = next.checked_add(1)?;
+        match NEXT_REQUESTOR_WITNESS.compare_exchange_weak(
+            next, following, Ordering::AcqRel, Ordering::Relaxed,
+        ) {
+            Ok(_) => return SourceIrpRequestorWitnessId::new(next),
+            Err(current) => next = current,
+        }
+    }
+}
+
+type RequestorRelease = (NativeIrpRequestorReference, SourceIrpRequestorRelease);
+
+/// The packet bytes and witness have already changed under source/pool locks. A failed PM
+/// release stays in the table's reserved slot, and must not cause a replay of that mutation.
+fn release_current_requestor(
+    irp: u64,
+    (mut reference, mut release): RequestorRelease,
+) {
+    let result = unsafe { crate::service_sec_image::with_provider_process_manager(|pm| {
+        reference.release(pm)
+    }) };
+    let diagnostic = {
+        let _guard = requestor_lock();
+        match result {
+            Ok(()) if requestor_bindings().finish_release(&mut release) => None,
+            Ok(()) => Some(0),
+            Err(status) => {
+                if let Err(reference) = requestor_bindings()
+                    .quarantine_release(&mut release, reference)
+                { core::mem::forget(reference); }
+                Some(status as u64)
+            }
+        }
+    };
+    if let Some(detail) = diagnostic {
+        unsafe { crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, detail]); }
+    }
+}
+
+/// Called only under source→pool locks, after the packet's successful byte commit.
+fn clear_current_requestor(
+    ticket: SourceIrpTicket,
+    source: SourceIrpAllocation,
+) -> Result<Option<RequestorRelease>, SourceIrpLedgerError> {
+    let identity = SourceIrpForwardIdentity::new(ticket, source)
+        .ok_or(SourceIrpLedgerError::WrongIdentity)?;
+    let _guard = requestor_lock();
+    requestor_bindings().clear_current(ledger(), identity)
+}
+
+fn preflight_current_requestor(
+    ticket: SourceIrpTicket,
+    source: SourceIrpAllocation,
+) -> Result<(), SourceIrpLedgerError> {
+    let identity = SourceIrpForwardIdentity::new(ticket, source)
+        .ok_or(SourceIrpLedgerError::WrongIdentity)?;
+    let _guard = requestor_lock();
+    requestor_bindings().preflight_current(ledger(), identity)
+}
+
+/// Native free and exact ledger retirement already completed under source/pool locks.
+fn take_retired_requestor(
+    ticket: SourceIrpTicket,
+    source: SourceIrpAllocation,
+) -> Result<Option<RequestorRelease>, SourceIrpLedgerError> {
+    let identity = SourceIrpForwardIdentity::new(ticket, source)
+        .ok_or(SourceIrpLedgerError::WrongIdentity)?;
+    let _guard = requestor_lock();
+    unsafe { requestor_bindings().take_after_verified_retirement(ledger(), identity) }
+}
 
 fn caller_acks() -> &'static mut CallerTerminalAcks {
     // Serialized by the source-IRP ownership lock alongside the caller projections.
@@ -1342,6 +1443,33 @@ pub(super) fn retire_allocation(
     op: u64,
     component_address: u64,
 ) -> (i32, u64, u64) {
+    let mut release = None;
+    let mut post_commit_fault = false;
+    let result = retire_allocation_inner(
+        instance_index, inst, domain, op, component_address, &mut release,
+        &mut post_commit_fault,
+    );
+    if post_commit_fault {
+        unsafe { crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, op, component_address, 0]); }
+    }
+    if let Some(owner) = release {
+        // Native free and ledger retirement already committed. A PM refusal keeps its
+        // reference quarantined and reports the fault; it cannot authorize free replay.
+        release_current_requestor(component_address, owner);
+    }
+    result
+}
+
+fn retire_allocation_inner(
+    instance_index: usize,
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    op: u64,
+    component_address: u64,
+    release: &mut Option<RequestorRelease>,
+    post_commit_fault: &mut bool,
+) -> (i32, u64, u64) {
     if !matches!(op, 2 | 3)
         || component_address == 0
         || !inst.used
@@ -1429,21 +1557,21 @@ pub(super) fn retire_allocation(
                 hosted_driver_guarded_mutex::pool_freed(domain, pool);
             }
             if ledger().retire(ticket, owner).is_err() {
-                unsafe {
-                    crate::provider_bugcheck::report(
-                        0xc4,
-                        [FSD_SERVICE_SOURCE_IRP_LABEL, op, component_address, ticket.id.get()],
-                    );
+                *post_commit_fault = true;
+            } else {
+                match auxiliary().retire(ticket, owner) {
+                    Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {}
+                    Err(_) => unsafe {
+                        crate::provider_bugcheck::report(
+                            0xc4,
+                            [FSD_SERVICE_SOURCE_IRP_LABEL, 6, component_address, ticket.id.get()],
+                        );
+                    },
                 }
-            }
-            match auxiliary().retire(ticket, owner) {
-                Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {}
-                Err(_) => unsafe {
-                    crate::provider_bugcheck::report(
-                        0xc4,
-                        [FSD_SERVICE_SOURCE_IRP_LABEL, 6, component_address, ticket.id.get()],
-                    );
-                },
+                match take_retired_requestor(ticket, owner) {
+                    Ok(current) => *release = current,
+                    Err(_) => *post_commit_fault = true,
+                }
             }
             (STATUS_SUCCESS, ticket.id.get(), ticket.generation.get())
         }
@@ -1556,9 +1684,21 @@ fn mutate_local_irp_packet(
     flags: u64,
 ) -> (i32, u64, u64) {
     let mut diagnostic = IrpMutationDiagnostic::default();
+    let mut release = None;
+    let mut post_commit_fault = false;
     let result = mutate_local_irp_packet_inner(
-        instance_index, inst, operation, irp, argument, flags, &mut diagnostic,
+        instance_index, inst, operation, irp, argument, flags, &mut diagnostic, &mut release,
+        &mut post_commit_fault,
     );
+    if post_commit_fault {
+        unsafe { crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, operation, irp, 0]); }
+    }
+    if let Some(owner) = release {
+        // The packet bytes are already committed. The table retains a refused PM release;
+        // reporting it must not invite IoReuseIrp/IoInitializeIrp to replay those bytes.
+        release_current_requestor(irp, owner);
+    }
     if operation == hosted_irp_lifecycle_exports::REUSE && result.0 == STATUS_INVALID_HANDLE {
         trace_ioreuse_refusal(instance_index, irp, &diagnostic);
     } else if operation == hosted_irp_lifecycle_exports::REUSE
@@ -1586,6 +1726,8 @@ fn mutate_local_irp_packet_inner(
     argument: u64,
     flags: u64,
     diagnostic: &mut IrpMutationDiagnostic,
+    release: &mut Option<RequestorRelease>,
+    post_commit_fault: &mut bool,
 ) -> (i32, u64, u64) {
     diagnostic.stage = b"shape";
     let initialize = operation == hosted_irp_lifecycle_exports::INITIALIZE;
@@ -1647,6 +1789,7 @@ fn mutate_local_irp_packet_inner(
     }
     diagnostic.stage = b"ledger-admission";
     let mut scsi_reuse = None;
+    let mut current_requestor = None;
     match ledger().pool_free_admission(instance_index, domain, irp) {
         Ok(SourcePoolFreeAdmission::Unregistered) => {},
         Ok(SourcePoolFreeAdmission::DriverOwned(owner)) => {
@@ -1693,6 +1836,7 @@ fn mutate_local_irp_packet_inner(
             } else if mutation.is_err() {
                 return (STATUS_INVALID_HANDLE, 0, 0);
             }
+            current_requestor = Some((ticket, owner));
         }
         Ok(SourcePoolFreeAdmission::Protected(owner)) => {
             diagnostic.stage = b"protected-owner";
@@ -1714,6 +1858,11 @@ fn mutate_local_irp_packet_inner(
         return (STATUS_INVALID_PARAMETER, 0, 0);
     };
     let packet = unsafe { core::slice::from_raw_parts_mut(exec as *mut u8, usize::from(packet_size)) };
+    if let Some((ticket, source)) = current_requestor {
+        if preflight_current_requestor(ticket, source).is_err() {
+            return (STATUS_INVALID_HANDLE, 0, 0);
+        }
+    }
     if let Some((ticket, owner)) = scsi_reuse {
         // Validate the fallible packet transformation before consuming the
         // next exact-use epoch. Commit the bytes only after the ledger admits
@@ -1737,6 +1886,12 @@ fn mutate_local_irp_packet_inner(
         };
         diagnostic.scsi_use_epoch = use_ticket.epoch().get();
         packet.copy_from_slice(&staged);
+        if let Some((ticket, source)) = current_requestor {
+            match clear_current_requestor(ticket, source) {
+                Ok(owner) => *release = owner,
+                Err(_) => *post_commit_fault = true,
+            }
+        }
         return (STATUS_SUCCESS, 0, 0);
     }
     let result = if initialize {
@@ -1749,7 +1904,15 @@ fn mutate_local_irp_packet_inner(
         )
     };
     match result {
-        Ok(()) => (STATUS_SUCCESS, 0, 0),
+        Ok(()) => {
+            if let Some((ticket, source)) = current_requestor {
+                match clear_current_requestor(ticket, source) {
+                    Ok(owner) => *release = owner,
+                    Err(_) => *post_commit_fault = true,
+                }
+            }
+            (STATUS_SUCCESS, 0, 0)
+        }
         Err(_) => (STATUS_INVALID_PARAMETER, 0, 0),
     }
 }
@@ -1867,6 +2030,126 @@ pub(super) fn register_for(
     }
 }
 
+/// Bind the exact thread written by IoBuildDeviceIoControlRequest. Projection may grant
+/// provider mappings and therefore runs before source/pool locks. The reserved table slot
+/// makes the later witness publication allocation-free while those locks are held.
+fn bind_current_requestor(
+    ch: &crate::spawn_hosts::PumpChannel,
+    instance_index: usize,
+    inst: DriverInstance,
+    irp: u64,
+    observed_thread: u64,
+) -> (i32, u64, u64) {
+    let caller = match unsafe { crate::provider_registry_caller::resolve(ch) } {
+        Ok(caller) => caller,
+        Err(status) => return (status as i32, 0, 0),
+    };
+    let expected_thread = match unsafe { driver_ps_context::project(inst, caller) } {
+        Ok((_, _, _, thread, _)) if thread != 0 && thread == observed_thread => thread,
+        _ => return (STATUS_INVALID_HANDLE, 0, 0),
+    };
+    let mut reservation = {
+        let _guard = requestor_lock();
+        match requestor_bindings().reserve_slot() {
+            Ok(reservation) => reservation,
+            Err(_) => return (STATUS_INSUFFICIENT_RESOURCES, 0, 0),
+        }
+    };
+    let reference = match unsafe {
+        crate::service_sec_image::with_provider_process_manager(|pm| {
+            pm.reference_native_irp_requestor(caller)
+        })
+    } {
+        Ok(reference) => reference,
+        Err(status) => {
+            let cancelled = {
+                let _guard = requestor_lock();
+                requestor_bindings().cancel_reservation(&mut reservation)
+            };
+            if !cancelled {
+                unsafe { crate::provider_bugcheck::report(0xc4,
+                    [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, status as u64]); }
+            }
+            return (status as i32, 0, 0);
+        }
+    };
+    match bind_current_requestor_locked(
+        instance_index, inst, irp, expected_thread, &mut reservation, reference,
+    ) {
+        Ok(()) => (STATUS_SUCCESS, 0, 0),
+        Err((error, mut reference)) => {
+            let released = unsafe {
+                crate::service_sec_image::with_provider_process_manager(|pm| {
+                    reference.release(pm)
+                })
+            };
+            if let Err(status) = released {
+                // No allocation or source reuse can consume this reserved slot. Preserve
+                // the PM owner for diagnosis/retry after a surprising release refusal.
+                {
+                    let _guard = requestor_lock();
+                    if let Err(reference) = requestor_bindings()
+                        .quarantine_reservation(&mut reservation, reference)
+                    { core::mem::forget(reference); }
+                }
+                unsafe { crate::provider_bugcheck::report(0xc4,
+                    [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, status as u64]); }
+                return (nt_status::NtStatus::UNSUCCESSFUL.raw(), 0, 0);
+            }
+            let cancelled = {
+                let _guard = requestor_lock();
+                requestor_bindings().cancel_reservation(&mut reservation)
+            };
+            if !cancelled {
+                unsafe { crate::provider_bugcheck::report(0xc4,
+                    [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, 0]); }
+                return (nt_status::NtStatus::UNSUCCESSFUL.raw(), 0, 0);
+            }
+            let status = match error {
+                SourceIrpLedgerError::Exhausted => STATUS_INSUFFICIENT_RESOURCES,
+                _ => STATUS_INVALID_HANDLE,
+            };
+            (status, 0, 0)
+        }
+    }
+}
+
+fn bind_current_requestor_locked(
+    instance_index: usize,
+    inst: DriverInstance,
+    irp: u64,
+    expected_thread: u64,
+    reservation: &mut SourceIrpRequestorReservation,
+    reference: NativeIrpRequestorReference,
+) -> Result<(), (SourceIrpLedgerError, NativeIrpRequestorReference)> {
+    let error = SourceIrpLedgerError::WrongIdentity;
+    let Some(domain) = instance_domain_identity(inst) else { return Err((error, reference)); };
+    let _source_guard = lock();
+    let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }) else {
+        return Err((error, reference));
+    };
+    let Some((ticket, source)) = ledger().registered(
+        SourceIrpOwner::HostedDriver(instance_index), domain, irp,
+    ) else { return Err((error, reference)); };
+    if allocation_unlocked(instance_index, inst, irp, source.bytes, source.stack_count)
+        != Some(source) { return Err((error, reference)); }
+    let Some(exec) = (unsafe {
+        hosted_pool_allocation_exec_va(inst.exec_pool_va, irp, WDM_X64_IRP_SIZE as u64)
+    }) else { return Err((error, reference)); };
+    let actual_thread = unsafe { read_unaligned((exec + 0x98) as *const u64) };
+    if actual_thread != expected_thread { return Err((error, reference)); }
+    let Some(witness) = next_requestor_witness() else {
+        return Err((SourceIrpLedgerError::Exhausted, reference));
+    };
+    let Some(identity) = SourceIrpForwardIdentity::new(ticket, source) else {
+        return Err((error, reference));
+    };
+    let _requestor_guard = requestor_lock();
+    requestor_bindings().bind_reserved(
+        ledger(), reservation, identity, expected_thread, witness, reference,
+    )
+}
+
 /// Admit a DPC's `IofCallDriver(device, irp)` from the lane's authenticated source: the packet
 /// must be a live IRP the instance may forward, and its next stack location must name `device`,
 /// a DEVICE_OBJECT whose canonical registration another domain's provider dispatches.
@@ -1920,6 +2203,12 @@ pub(super) fn service(
         return (STATUS_INVALID_HANDLE, 0, 0);
     }
     match op {
+        BIND_REQUESTOR if stack_count == 0 => {
+            if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            }
+            bind_current_requestor(ch, instance_index, inst, component_address, bytes)
+        }
         14 if stack_count == 0 => {
             if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
                 return (STATUS_INVALID_HANDLE, 0, 0);
@@ -3198,6 +3487,19 @@ pub(super) fn caller_completion_publishable(
 /// The pool lock is acquired before releasing any pin. A lock refusal has no ownership effect.
 /// Driver free is local under both locks; any failure after the final claim is nonreplayable.
 pub(super) fn release_pending_terminal(ticket: SourceIrpTicket, allocation: SourceIrpAllocation) -> bool {
+    let mut release = None;
+    let completed = release_pending_terminal_inner(ticket, allocation, &mut release);
+    if let Some(owner) = release {
+        release_current_requestor(allocation.component_address, owner);
+    }
+    completed
+}
+
+fn release_pending_terminal_inner(
+    ticket: SourceIrpTicket,
+    allocation: SourceIrpAllocation,
+    release: &mut Option<RequestorRelease>,
+) -> bool {
     let _guard = lock();
     let index = match allocation.owner {
         SourceIrpOwner::HostedDriver(index) | SourceIrpOwner::HostedCaller(index) => index,
@@ -3227,11 +3529,18 @@ pub(super) fn release_pending_terminal(ticket: SourceIrpTicket, allocation: Sour
         Ok(SourceIrpRetirement::Retired(exact)) if exact == ticket => {}
         _ => return false,
     }
-    if !unsafe { hosted_instance_pool_free_unlocked(inst, allocation.component_address) }
-        || ledger().retire(ticket, allocation).is_err()
-    {
+    let retired = unsafe { hosted_instance_pool_free_unlocked(inst, allocation.component_address) }
+        && ledger().retire(ticket, allocation).is_ok();
+    if !retired {
         unsafe { crate::provider_bugcheck::report(0xc4,
             [FSD_SERVICE_SOURCE_IRP_LABEL, 2, allocation.component_address, ticket.id.get()]); }
+    } else {
+        match take_retired_requestor(ticket, allocation) {
+            Ok(current) => *release = current,
+            Err(_) => unsafe { crate::provider_bugcheck::report(0xc4,
+                [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR,
+                 allocation.component_address, ticket.id.get()]); },
+        }
     }
     match auxiliary().retire(ticket, allocation) {
         Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {}
@@ -3246,6 +3555,19 @@ pub(super) fn release_pending_terminal(ticket: SourceIrpTicket, allocation: Sour
 /// registered physical allocation.
 pub(super) fn release_pending_scsi_terminal(
     use_ticket: SourceIrpUseTicket, allocation: SourceIrpAllocation,
+) -> bool {
+    let mut release = None;
+    let completed = release_pending_scsi_terminal_inner(use_ticket, allocation, &mut release);
+    if let Some(owner) = release {
+        release_current_requestor(allocation.component_address, owner);
+    }
+    completed
+}
+
+fn release_pending_scsi_terminal_inner(
+    use_ticket: SourceIrpUseTicket,
+    allocation: SourceIrpAllocation,
+    release: &mut Option<RequestorRelease>,
 ) -> bool {
     let SourceIrpOwner::HostedDriver(index) = allocation.owner else { return false; };
     let ticket = use_ticket.registration();
@@ -3269,11 +3591,18 @@ pub(super) fn release_pending_scsi_terminal(
         Ok(SourceIrpRetirement::Retired(exact)) if exact == ticket => {}
         _ => return false,
     }
-    if !unsafe { hosted_instance_pool_free_unlocked(inst, allocation.component_address) }
-        || ledger().retire(ticket, allocation).is_err()
-    {
+    let retired = unsafe { hosted_instance_pool_free_unlocked(inst, allocation.component_address) }
+        && ledger().retire(ticket, allocation).is_ok();
+    if !retired {
         unsafe { crate::provider_bugcheck::report(0xc4,
             [FSD_SERVICE_SOURCE_IRP_LABEL, 2, allocation.component_address, ticket.id.get()]); }
+    } else {
+        match take_retired_requestor(ticket, allocation) {
+            Ok(current) => *release = current,
+            Err(_) => unsafe { crate::provider_bugcheck::report(0xc4,
+                [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR,
+                 allocation.component_address, ticket.id.get()]); },
+        }
     }
     match auxiliary().retire(ticket, allocation) {
         Ok(_) | Err(SourceIrpAuxiliaryError::NotFound) => {}
