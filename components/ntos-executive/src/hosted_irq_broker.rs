@@ -279,6 +279,56 @@ unsafe fn irq_target_irp_route(
     Some((instance_index, inst, device_object, routine))
 }
 
+// A refused DPC CallDriver has not entered the target. Keep this diagnostic bounded and tie it
+// to the admitted source allocation and canonical target registration, not pointer equality.
+static HOSTED_IRQ_CALL_DRIVER_REFUSAL_TRACES: AtomicU64 = AtomicU64::new(0);
+
+fn trace_irq_call_driver_not_connected(
+    stage: &[u8],
+    source: hosted_forward_projection::ForwardSource,
+    source_lane_generation: u64,
+    admission: nt_io_manager::forward_projection::CallDriverAdmission,
+    target_instance: Option<usize>,
+    target_lane_generation: Option<u64>,
+) {
+    if HOSTED_IRQ_CALL_DRIVER_REFUSAL_TRACES.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    print_str(b"[hosted-irq-call-driver-not-connected] stage=");
+    print_str(stage);
+    print_str(b" source=");
+    print_u64(source.domain().domain_id.raw());
+    print_str(b"/");
+    print_u64(source.domain().cookie);
+    print_str(b" instance=");
+    print_u64(source.index() as u64);
+    print_str(b" lane-generation=");
+    print_u64(source_lane_generation);
+    print_str(b" irp=");
+    print_hex64(admission.allocation.component_address);
+    print_str(b" pool-generation=");
+    print_u64(admission.allocation.pool_generation);
+    print_str(b" target-device=");
+    print_u64(admission.target.device_id().raw());
+    print_str(b" target-domain=");
+    print_u64(admission.target_domain.domain_id.raw());
+    print_str(b"/");
+    print_u64(admission.target_domain.cookie);
+    print_str(b" target-instance=");
+    if let Some(index) = target_instance {
+        print_u64(index as u64);
+    } else {
+        print_str(b"none");
+    }
+    print_str(b" target-lane-generation=");
+    if let Some(generation) = target_lane_generation {
+        print_u64(generation);
+    } else {
+        print_str(b"none");
+    }
+    print_str(b"\n");
+}
+
 fn irq_forward_source_identity(
     source: nt_io_manager::source_irp_ledger::SourceIrpForwardIdentity,
 ) -> Option<nt_hosted_runtime::HostedIrqIrpSourceIdentity> {
@@ -2063,6 +2113,7 @@ impl HostedIrqRootSession {
         let Some(source) = hosted_forward_projection::ForwardSource::new(index, inst) else {
             return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
         };
+        let source_lane_generation = self.lanes[lane_index].lane.identity.lane_generation;
         let [device, irp, ..] = command.arguments;
         let admission = match hosted_source_irp_ledger::admit_call_driver(source, irp, device) {
             Ok(admission) => admission,
@@ -2100,13 +2151,23 @@ impl HostedIrqRootSession {
             .target_request(&(), u64::from(requestor_tid)).prepare_irq()
         {
             Ok(prepared) => prepared,
-            Err(status) => return self.refuse_unpublished_read(unpublished, None, status),
+            Err(status) => {
+                if status == nt_status::NtStatus::DEVICE_NOT_CONNECTED {
+                    trace_irq_call_driver_not_connected(
+                        b"prepare-irq", source, source_lane_generation, admission, None, None,
+                    );
+                }
+                return self.refuse_unpublished_read(unpublished, None, status);
+            }
         };
         unpublished.prepared = Some(prepared);
         unpublished.completion_store = hosted_file_dispatch::capture_exact_completion_store(
             unpublished.prepared.as_ref().unwrap().route(),
         );
         if unpublished.completion_store.is_none() {
+            trace_irq_call_driver_not_connected(
+                b"completion-store", source, source_lane_generation, admission, None, None,
+            );
             return self.refuse_unpublished_read(
                 unpublished, None, nt_status::NtStatus::DEVICE_NOT_CONNECTED);
         }
@@ -2125,12 +2186,24 @@ impl HostedIrqRootSession {
                 unpublished, None, nt_status::NtStatus::INVALID_HANDLE);
         }
         let Some(target_generation) = hosted_irq_lane_generation(target_index, target_domain) else {
+            trace_irq_call_driver_not_connected(
+                b"target-lane", source, source_lane_generation, admission,
+                Some(target_index), None,
+            );
             return self.refuse_unpublished_read(
                 unpublished, None, nt_status::NtStatus::DEVICE_NOT_CONNECTED);
         };
         let target_lane = match lane_view_for_domain(target_index, target_domain, target_generation) {
             Ok(lane) => lane,
-            Err(status) => return self.refuse_unpublished_read(unpublished, None, status),
+            Err(status) => {
+                if status == nt_status::NtStatus::DEVICE_NOT_CONNECTED {
+                    trace_irq_call_driver_not_connected(
+                        b"target-lane-view", source, source_lane_generation, admission,
+                        Some(target_index), Some(target_generation),
+                    );
+                }
+                return self.refuse_unpublished_read(unpublished, None, status);
+            }
         };
         let target = match self.prepare_target_lane(
             target_lane, nt_hosted_runtime::HostedIrqTransactionClass::Callback,
