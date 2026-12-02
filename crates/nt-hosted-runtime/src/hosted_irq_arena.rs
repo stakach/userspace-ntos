@@ -188,6 +188,8 @@ pub enum HostedIrqServiceKind {
     CallDriverAcknowledge = 28,
     /// MmMapIoSpace / MmUnmapIoSpace through the exact IRQ or DPC device grant.
     MmioRequest = 29,
+    /// IoGetRequestorProcess(IRP): resolve the exact registered packet and retained requestor.
+    QueryIrpRequestorProcess = 30,
 }
 
 impl HostedIrqServiceKind {
@@ -222,6 +224,7 @@ impl HostedIrqServiceKind {
             27 => Some(Self::CallDriver),
             28 => Some(Self::CallDriverAcknowledge),
             29 => Some(Self::MmioRequest),
+            30 => Some(Self::QueryIrpRequestorProcess),
             _ => None,
         }
     }
@@ -668,6 +671,12 @@ impl HostedIrqServiceCommand {
                         && self.arguments[1] != 0
                         && (1..=32).contains(&self.arguments[2])
                         && self.arguments[3..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::QueryIrpRequestorProcess => {
+                    self.authority_cookie == 0
+                        && self.argument_count == 1
+                        && self.arguments[0] != 0
+                        && self.arguments[1..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::DeferredDereference => {
                     self.authority_cookie == 0
@@ -2770,7 +2779,9 @@ mod tests {
         assert_eq!(HostedIrqServiceKind::from_raw(10), Some(HostedIrqServiceKind::TimerSet));
         assert_eq!(HostedIrqServiceKind::from_raw(11), Some(HostedIrqServiceKind::RemoveDpc));
         assert_eq!(HostedIrqServiceKind::from_raw(29), Some(HostedIrqServiceKind::MmioRequest));
-        assert_eq!(HostedIrqServiceKind::from_raw(30), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(30),
+            Some(HostedIrqServiceKind::QueryIrpRequestorProcess));
+        assert_eq!(HostedIrqServiceKind::from_raw(31), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
         assert!(!HostedIrqServiceKind::ProviderImport.may_request_nested_dispatch());
@@ -3216,6 +3227,25 @@ mod tests {
         allocate.arguments[1] = 0x118;
         allocate.arguments[3] = 1;
         assert!(!allocate.valid());
+    }
+
+    #[test]
+    fn irq_requestor_query_carries_only_one_registered_irp_pointer() {
+        let mut query = service();
+        query.kind = HostedIrqServiceKind::QueryIrpRequestorProcess;
+        query.authority_cookie = 0;
+        query.argument_count = 1;
+        query.arguments = [0; HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+        query.arguments[0] = 0x9000;
+        assert!(query.valid());
+        query.arguments[0] = 0;
+        assert!(!query.valid());
+        query.arguments[0] = 0x9000;
+        query.arguments[1] = 1;
+        assert!(!query.valid());
+        query.arguments[1] = 0;
+        query.authority_cookie = 1;
+        assert!(!query.valid());
     }
 
     #[test]

@@ -482,7 +482,7 @@ fn issue_tail_control(
                     buffer, caller),
                 FilePumpMode::ChildWork => dispatch_irp_for_instance_exact_suspend_aware(
                     storage_instance, operation, 0, 0, irp_id.raw(), 0, 0, 0, 0, None, &[],
-                    buffer, Some(caller)),
+                    buffer, caller),
             }
         }
     };
@@ -840,7 +840,7 @@ pub(super) fn control(
             None,
             &[],
             output,
-            Some(caller),
+            caller,
         )
     }
     .unwrap_or(HostedIrpTransportResult::NotDispatched {
@@ -918,7 +918,7 @@ pub(super) fn control_exact_storage(
             None,
             &[],
             output,
-            Some(crate::initial_system_driver_caller()),
+            crate::initial_system_driver_caller(),
         )
     }
     .unwrap_or(HostedIrpTransportResult::NotDispatched {
@@ -1028,7 +1028,7 @@ fn execute_port_connect_suspend_aware(
             Some(request),
             input,
             output,
-            Some(caller),
+            caller,
         )
     };
     match progress {

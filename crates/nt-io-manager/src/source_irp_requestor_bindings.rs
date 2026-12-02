@@ -2,10 +2,43 @@
 
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
+use nt_types::AccessMode;
 use crate::source_irp_ledger::{
     SourceIrpForwardIdentity, SourceIrpLedger, SourceIrpLedgerError,
     SourceIrpRequestorWitnessId,
 };
+
+/// Header values for a caller-projected packet. A nonzero caller body comes only from a
+/// retained, validated requestor reference; threadless kernel requests are explicit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectedRequestorHeader {
+    thread_body: u64,
+    requestor_mode: u8,
+    apc_environment: u8,
+}
+
+impl ProjectedRequestorHeader {
+    pub fn caller(
+        thread_body: u64, mode: AccessMode, apc_environment: u8,
+    ) -> Result<Self, SourceIrpLedgerError> {
+        if thread_body == 0 || apc_environment > 1 {
+            return Err(SourceIrpLedgerError::WrongIdentity);
+        }
+        Ok(Self {
+            thread_body,
+            requestor_mode: u8::from(mode == AccessMode::UserMode),
+            apc_environment,
+        })
+    }
+
+    pub const fn threadless_kernel() -> Self {
+        Self { thread_body: 0, requestor_mode: 0, apc_environment: 0 }
+    }
+
+    pub const fn thread_body(self) -> u64 { self.thread_body }
+    pub const fn requestor_mode(self) -> u8 { self.requestor_mode }
+    pub const fn apc_environment(self) -> u8 { self.apc_environment }
+}
 
 /// The current header's move-only requestor owner. Forwarded uses capture their own
 /// reference separately and can outlive a later IoReuseIrp on this registration.
@@ -257,6 +290,22 @@ mod tests {
     use super::*;
     use crate::{HostedDomainId, HostedDomainIdentity};
     use crate::source_irp_ledger::{SourceIrpAllocation, SourceIrpOwner};
+    use nt_types::AccessMode;
+
+    #[test]
+    fn projected_user_irp_header_names_its_caller_not_the_provider_thread() {
+        let header = ProjectedRequestorHeader::caller(0x5000, AccessMode::UserMode, 0).unwrap();
+        assert_eq!(header.thread_body(), 0x5000);
+        assert_eq!(header.requestor_mode(), 1);
+        let kernel = ProjectedRequestorHeader::caller(0x6000, AccessMode::KernelMode, 1).unwrap();
+        assert_eq!(kernel.thread_body(), 0x6000);
+        assert_eq!(kernel.requestor_mode(), 0);
+        assert!(ProjectedRequestorHeader::caller(0, AccessMode::UserMode, 0).is_err());
+        assert!(ProjectedRequestorHeader::caller(0x5000, AccessMode::UserMode, 2).is_err());
+        let threadless = ProjectedRequestorHeader::threadless_kernel();
+        assert_eq!(threadless.thread_body(), 0);
+        assert_eq!(threadless.requestor_mode(), 0);
+    }
 
     fn allocation(address: u64, cookie: u64) -> SourceIrpAllocation {
         SourceIrpAllocation {

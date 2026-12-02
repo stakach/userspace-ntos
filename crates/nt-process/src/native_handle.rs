@@ -302,6 +302,9 @@ impl NativeIrpRequestorReference {
     pub const fn thread_body(&self) -> Option<u64> { self.original.thread_body() }
     pub const fn thread_lifetime(&self) -> ThreadLifetime { self.original.thread_lifetime() }
     pub const fn is_held(&self) -> bool { self.original.is_held() }
+    pub const fn apc_environment(&self) -> u8 {
+        if self.attached.is_some() { 1 } else { 0 }
+    }
 
     /// Resolve the process body only after validating the retained physical identities and
     /// captured attachment generation against the canonical manager.
@@ -863,14 +866,14 @@ impl ProcessManager {
         self.reference_original_native_requestor(caller)
     }
 
-    /// Acquire the IRP's original thread/process plus its attached effective process, if
-    /// distinct. Every fallible preflight occurs before the original pair changes a count.
+    /// Acquire an authenticated IRP caller's original thread/process plus its attached
+    /// effective process, if distinct. This is identity retention for either previous mode,
+    /// not kernel-handle access. Every fallible preflight precedes the first count change.
     pub fn reference_native_irp_requestor(
         &mut self,
         caller: NativeHandleCaller,
     ) -> Result<NativeIrpRequestorReference, u32> {
         self.validate_native_handle_caller(caller)?;
-        if caller.mode != AccessMode::KernelMode { return Err(STATUS_ACCESS_DENIED); }
         let attached = caller.attached_sequence.map(|generation| (caller.effective_process, generation));
         let effective = if caller.effective_process != caller.original_thread.process_id() {
             let pid = caller.effective_process;

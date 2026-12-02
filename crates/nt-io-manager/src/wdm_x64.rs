@@ -17,6 +17,56 @@ pub const WDM_X64_FILE_OBJECT_SIZE: usize = 0x100;
 pub const WDM_X64_FILE_OBJECT_EVENT_OFFSET: usize = 0x98;
 pub const WDM_X64_FILE_OBJECT_EVENT_SIGNAL_STATE_OFFSET: usize = 0x9c;
 pub const WDM_X64_IRP_SIZE: usize = core::mem::size_of::<nt_kernel_abi::Irp>();
+pub const WDM_X64_IRP_REQUESTOR_MODE_OFFSET: usize =
+    core::mem::offset_of!(nt_kernel_abi::Irp, requestor_mode);
+pub const WDM_X64_IRP_APC_ENVIRONMENT_OFFSET: usize =
+    core::mem::offset_of!(nt_kernel_abi::Irp, apc_environment);
+pub const WDM_X64_IRP_THREAD_OFFSET: usize = 0x98;
+
+#[cfg(test)]
+mod requestor_header_tests {
+    use super::*;
+
+    #[test]
+    fn requestor_mode_does_not_impersonate_attached_apc_environment() {
+        let mut packet = [0u8; WDM_X64_IRP_SIZE];
+        packet[0x40] = 1; // UserMode
+        packet[0x46] = 0; // OriginalApcEnvironment
+        packet[0x98..0xa0].copy_from_slice(&0x5000u64.to_le_bytes());
+        assert_eq!(read_wdm_irp_requestor(&packet), Ok((0x5000, 0)));
+        packet[0x46] = 1; // AttachedApcEnvironment
+        assert_eq!(read_wdm_irp_requestor(&packet), Ok((0x5000, 1)));
+        assert!(read_wdm_irp_requestor(&packet[..WDM_X64_IRP_SIZE - 1]).is_err());
+        let header = crate::source_irp_requestor_bindings::ProjectedRequestorHeader::caller(
+            0x6000, nt_types::AccessMode::UserMode, 1,
+        ).unwrap();
+        write_wdm_irp_requestor(&mut packet, header).unwrap();
+        assert_eq!(packet[0x40], 1);
+        assert_eq!(packet[0x46], 1, "binding must preserve the captured APC environment");
+        assert_eq!(read_wdm_irp_requestor(&packet), Ok((0x6000, 1)));
+    }
+
+    #[test]
+    fn newly_built_caller_packet_publishes_authenticated_attached_apc_environment() {
+        let mut packet = alloc::vec![0u8; WDM_X64_IRP_SIZE + WDM_X64_IO_STACK_LOCATION_SIZE];
+        let packet_size = packet.len() as u16;
+        write_wdm_irp(&mut packet, WdmIrpInit {
+            packet_size,
+            stack_count: 1,
+            current_location: 2,
+            current_stack_location: 0x9000,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(read_wdm_irp_requestor(&packet), Ok((0, 0)));
+        let header = crate::source_irp_requestor_bindings::ProjectedRequestorHeader::caller(
+            0x6000, nt_types::AccessMode::UserMode, 1,
+        ).unwrap();
+        write_wdm_irp_requestor(&mut packet, header).unwrap();
+        assert_eq!(packet[WDM_X64_IRP_REQUESTOR_MODE_OFFSET], 1);
+        assert_eq!(packet[WDM_X64_IRP_APC_ENVIRONMENT_OFFSET], 1);
+        assert_eq!(read_wdm_irp_requestor(&packet), Ok((0x6000, 1)));
+    }
+}
 pub const WDM_X64_IO_STACK_LOCATION_SIZE: usize = 0x48;
 
 pub const WDM_X64_IO_TYPE_DRIVER: i16 = 4;
@@ -460,6 +510,27 @@ pub fn write_wdm_irp(bytes: &mut [u8], init: WdmIrpInit) -> Result<(), WdmLayout
     put_u64(bytes, 0x98, init.thread);
     put_u64(bytes, 0xa0, init.auxiliary_buffer);
     put_u64(bytes, 0xb8, init.current_stack_location);
+    Ok(())
+}
+
+/// Read only the validated packet's requestor fields. RequestorMode and ApcEnvironment are
+/// distinct bytes in the NT5 x64 IRP; the caller still must authenticate the thread witness.
+pub fn read_wdm_irp_requestor(bytes: &[u8]) -> Result<(u64, u8), WdmLayoutError> {
+    require(bytes, WDM_X64_IRP_SIZE)?;
+    let mut thread = [0u8; 8];
+    thread.copy_from_slice(&bytes[WDM_X64_IRP_THREAD_OFFSET..WDM_X64_IRP_THREAD_OFFSET + 8]);
+    Ok((u64::from_le_bytes(thread), bytes[WDM_X64_IRP_APC_ENVIRONMENT_OFFSET]))
+}
+
+/// Publish only the requestor identity selected by the root before MajorFunction entry.
+pub fn write_wdm_irp_requestor(
+    bytes: &mut [u8],
+    header: crate::source_irp_requestor_bindings::ProjectedRequestorHeader,
+) -> Result<(), WdmLayoutError> {
+    require(bytes, WDM_X64_IRP_SIZE)?;
+    put_u8(bytes, WDM_X64_IRP_REQUESTOR_MODE_OFFSET, header.requestor_mode());
+    put_u8(bytes, WDM_X64_IRP_APC_ENVIRONMENT_OFFSET, header.apc_environment());
+    put_u64(bytes, WDM_X64_IRP_THREAD_OFFSET, header.thread_body());
     Ok(())
 }
 

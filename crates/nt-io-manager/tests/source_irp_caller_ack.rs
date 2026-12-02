@@ -96,6 +96,25 @@ fn an_older_ticket_is_refused_once_its_node_carries_a_newer_caller_irp() {
 }
 
 #[test]
+fn refused_new_projection_preserves_previous_terminal_ack() {
+    let mut acks = CallerTerminalAcks::new();
+    acks.reserve(OWNER, node(0)).unwrap();
+    acks.consume(OWNER, node(0), ticket(1)).unwrap();
+
+    // Reserving capacity for op6 is still a no-effect phase: source registration,
+    // graph capture, or witness binding may refuse before the new IRP is visible.
+    acks.prepare_node(OWNER, node(0)).unwrap();
+    assert!(acks.authenticates(OWNER, ticket(1)));
+    assert!(!acks.authenticates(OWNER, ticket(2)));
+
+    // Only successful publication of the new projection closes the old repeat window.
+    assert!(acks.publish_node(OWNER, node(0)));
+    assert!(!acks.authenticates(OWNER, ticket(1)));
+    acks.consume(OWNER, node(0), ticket(2)).unwrap();
+    assert!(acks.authenticates(OWNER, ticket(2)));
+}
+
+#[test]
 fn a_ticket_that_was_never_consumed_is_refused() {
     let mut acks = CallerTerminalAcks::new();
     assert!(!acks.authenticates(OWNER, ticket(1)));

@@ -1925,6 +1925,24 @@ impl HostedIrqRootSession {
         values_result(status, &[ticket, generation])
     }
 
+    /// Query a DPC's registered source IRP through the same retained requestor owner as the
+    /// primary service. No lane-local IRP or ETHREAD address supplies authority.
+    unsafe fn requestor_process_service(
+        &mut self,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let (index, inst) = match self.lane_driver(lane_index, command, FSD_SERVICE_SOURCE_IRP_LABEL) {
+            Ok(driver) => driver,
+            Err(refused) => return refused,
+        };
+        let (status, process) = hosted_source_irp_ledger::query_checked_requestor_process(
+            index, inst, command.arguments[0],
+        );
+        if status != STATUS_SUCCESS { return fatal_service_result(status); }
+        values_result(status, &[process])
+    }
+
     /// ObfDereferenceObject from the lane's DPC: drop one reference; final deletion is deferred
     /// to a PASSIVE_LEVEL root worker (see `hosted_lane_dereference`).
     unsafe fn deferred_dereference_service(
@@ -2209,6 +2227,9 @@ impl HostedIrqRootSession {
             }
             nt_hosted_runtime::HostedIrqServiceKind::AllocateIrp => {
                 self.allocate_irp_service(lane_index, command)
+            }
+            nt_hosted_runtime::HostedIrqServiceKind::QueryIrpRequestorProcess => {
+                self.requestor_process_service(lane_index, command)
             }
             nt_hosted_runtime::HostedIrqServiceKind::DeferredDereference => {
                 self.deferred_dereference_service(lane_index, service, command)

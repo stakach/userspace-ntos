@@ -357,7 +357,7 @@ pub(super) unsafe fn dispatch_exact_child_work(
     }
     match dispatch_irp_for_instance_exact_suspend_aware(
         inst, major, minor, device_object, canonical_irp_id, canonical_file_id, fsctl, file_id,
-        requestor_tid, dispatch_request, in_data, out, Some(caller),
+        requestor_tid, dispatch_request, in_data, out, caller,
     ) {
         HostedIrpDispatchProgress::Returned(result) =>
             tail.finish(result).map(BackendDispatch::Returned),

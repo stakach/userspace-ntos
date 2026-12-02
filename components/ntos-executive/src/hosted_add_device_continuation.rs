@@ -30,6 +30,7 @@ unsafe fn reserve_add_device_bank(
     let transfer = ActiveHostedIrpTransfer {
         shared_va, secondary_shared_va, transfer_id: id,
         source_instance: instance_index, source_domain: Some(source_domain),
+        requestor_provenance: ProjectedRequestorProvenance::ThreadlessKernel,
         requestor_thread: None, create_subject: None, source_registered: false,
         file_create: None, banks,
         input_cursor: BankedTransferCursor::new(0),

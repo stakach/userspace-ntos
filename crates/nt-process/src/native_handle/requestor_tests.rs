@@ -143,6 +143,30 @@ fn authenticated_user_syscall_retains_exact_requestor_without_kernel_authority()
 }
 
 #[test]
+fn authenticated_user_irp_retains_its_requestor_without_kernel_handle_authority() {
+    let (mut pm, kernel) = fixture();
+    let user = pm.capture_native_handle_caller(
+        kernel.original_thread(), AccessMode::UserMode,
+    ).unwrap();
+    assert_eq!(pm.reference_native_requestor(user).unwrap_err(), STATUS_ACCESS_DENIED);
+    let (mut foreign, _) = fixture();
+    assert_eq!(foreign.reference_native_irp_requestor(user).unwrap_err(), STATUS_INVALID_HANDLE);
+
+    let mut owner = pm.reference_native_irp_requestor(user)
+        .expect("an authenticated user IRP retains its original requestor");
+    assert_eq!(owner.apc_environment(), 0);
+    assert_eq!(owner.thread_body(), Some(0x4000));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 0), Ok(Some(0x3000)));
+    assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 1), Ok(Some(0x3000)));
+    assert_eq!(counts(&pm, user), (1, 1));
+    pm.terminate_thread(user.original_thread().thread_id(), 0).unwrap();
+    assert_eq!(pm.reference_native_irp_requestor(user).unwrap_err(), STATUS_INVALID_HANDLE);
+    assert_eq!(counts(&pm, user), (1, 1));
+    owner.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, user), (0, 0));
+}
+
+#[test]
 fn release_validates_both_bodies_before_changing_either_count() {
     for changed_thread in [false, true] {
         let (mut pm, caller) = fixture();
@@ -299,6 +323,7 @@ fn irp_requestor_retains_original_thread_and_both_apc_processes_until_separate_r
     assert!(pm.publish_process_kernel_object(attached_pid, 0x5000));
     let attached = pm.attach_native_handle_caller(caller, attached_pid).unwrap();
     let mut owner = pm.reference_native_irp_requestor(attached).unwrap();
+    assert_eq!(owner.apc_environment(), 1);
     assert_eq!(owner.thread_body(), Some(0x4000));
     assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 0), Ok(Some(0x3000)));
     assert_eq!(owner.checked_process_body_for_apc_environment(&pm, 1), Ok(Some(0x5000)));
@@ -359,7 +384,10 @@ fn irp_requestor_attached_preflight_and_release_never_partially_change_counts() 
     assert!(pm.publish_process_kernel_object(attached_pid, 0x5000));
     let attached = pm.attach_native_handle_caller(caller, attached_pid).unwrap();
     let user = pm.capture_native_handle_caller(caller.original_thread(), AccessMode::UserMode).unwrap();
-    assert_eq!(pm.reference_native_irp_requestor(user).unwrap_err(), STATUS_ACCESS_DENIED);
+    let mut user_owner = pm.reference_native_irp_requestor(user).unwrap();
+    assert_eq!(counts(&pm, caller), (1, 1));
+    user_owner.release(&mut pm).unwrap();
+    assert_eq!(counts(&pm, caller), (0, 0));
     pm.processes.get_mut(&attached_pid).unwrap().kernel_pointer_references = u32::MAX;
     assert_eq!(pm.reference_native_irp_requestor(attached).unwrap_err(),
         crate::STATUS_INSUFFICIENT_RESOURCES);

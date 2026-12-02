@@ -898,6 +898,33 @@ impl SourceIrpLedger {
         Ok(SourceIrpRetirement::Retired(self.rows[index].ticket))
     }
 
+    /// Cancel a registration that never entered a MajorFunction or published a requestor
+    /// witness. This is for the op6 pre-entry transaction only; completed or pinned rows use
+    /// the normal terminal and acknowledgement lifecycle.
+    pub fn cancel_unentered_hosted_caller_registration(
+        &mut self,
+        ticket: SourceIrpTicket,
+        allocation: SourceIrpAllocation,
+    ) -> Result<(), SourceIrpLedgerError> {
+        if !matches!(allocation.owner, SourceIrpOwner::HostedCaller(_)) {
+            return Err(SourceIrpLedgerError::WrongIdentity);
+        }
+        let index = self.rows.iter().position(|row| {
+            row.ticket == ticket && row.allocation == allocation
+        }).ok_or(SourceIrpLedgerError::WrongIdentity)?;
+        let row = &self.rows[index];
+        if row.pins != 0 || row.requestor_witness.is_some() || row.retirement_started
+            || row.free_requested || row.defer_free_armed
+            || self.scsi_uses.iter().any(|use_row| {
+                use_row.ticket.registration == ticket && use_row.allocation == allocation
+            })
+        {
+            return Err(SourceIrpLedgerError::WrongIdentity);
+        }
+        self.rows.swap_remove(index);
+        Ok(())
+    }
+
     /// Atomically close a caller-owned projection to new pins before native teardown.
     ///
     /// Once this succeeds, an uncertain native free must leave the row closed and retained. The
@@ -1008,6 +1035,40 @@ mod tests {
 
     fn requestor_witness(id: u64) -> SourceIrpRequestorWitnessId {
         SourceIrpRequestorWitnessId::new(id).unwrap()
+    }
+
+    #[test]
+    fn unentered_caller_registration_can_roll_back_only_without_witness_or_pin() {
+        let mut ledger = SourceIrpLedger::new();
+        let source = caller_allocation(0x2000, 11);
+        let ticket = ledger.register(source).unwrap();
+        assert_eq!(ledger.cancel_unentered_hosted_caller_registration(ticket, source), Ok(()));
+        assert_eq!(ledger.registered(source.owner, source.domain, source.component_address), None);
+
+        let ticket = ledger.register(source).unwrap();
+        ledger.bind_requestor_witness(ticket, source, 0x5000, requestor_witness(7)).unwrap();
+        assert_eq!(ledger.cancel_unentered_hosted_caller_registration(ticket, source),
+            Err(SourceIrpLedgerError::WrongIdentity));
+        assert_eq!(ledger.requestor_witness(ticket, source, 0x5000, Some(requestor_witness(7))),
+            Ok(Some(requestor_witness(7))));
+
+        let pinned = caller_allocation(0x3000, 11);
+        let pinned_ticket = ledger.register(pinned).unwrap();
+        ledger.pin_hosted_forward(3, pinned.domain, pinned.component_address).unwrap();
+        assert_eq!(ledger.cancel_unentered_hosted_caller_registration(pinned_ticket, pinned),
+            Err(SourceIrpLedgerError::WrongIdentity));
+        assert_eq!(ledger.registered(pinned.owner, pinned.domain, pinned.component_address),
+            Some((pinned_ticket, pinned)));
+
+        let stale = caller_allocation(0x4000, 11);
+        let stale_ticket = ledger.register(stale).unwrap();
+        ledger.cancel_unentered_hosted_caller_registration(stale_ticket, stale).unwrap();
+        let fresh = SourceIrpAllocation { pool_generation: stale.pool_generation + 1, ..stale };
+        let fresh_ticket = ledger.register(fresh).unwrap();
+        assert_eq!(ledger.cancel_unentered_hosted_caller_registration(stale_ticket, stale),
+            Err(SourceIrpLedgerError::WrongIdentity));
+        assert_eq!(ledger.registered(fresh.owner, fresh.domain, fresh.component_address),
+            Some((fresh_ticket, fresh)));
     }
 
     #[test]

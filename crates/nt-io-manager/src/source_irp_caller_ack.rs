@@ -27,8 +27,9 @@
 //!
 //! # Where allocation can be refused
 //!
-//! [`CallerTerminalAcks::reserve`] makes the row when the caller IRP is projected, where a
-//! refusal fails that one request. [`CallerTerminalAcks::consume`] then finds the row and
+//! [`CallerTerminalAcks::prepare_node`] makes room before projection without changing the
+//! prior receipt. [`CallerTerminalAcks::publish_node`] closes that receipt when the new IRP
+//! is committed. [`CallerTerminalAcks::consume`] then finds the row and
 //! allocates nothing, so the acknowledgement itself cannot run out of memory.
 
 use alloc::vec::Vec;
@@ -87,15 +88,34 @@ impl CallerTerminalAcks {
         Ok(&mut self.rows[index])
     }
 
-    /// `owner` is projecting a caller IRP on its pending node `node`. This makes room for the
-    /// eventual receipt and forgets the ticket last consumed on the node: the provider reused
-    /// the node, so it has finished releasing the IRP that ticket belonged to.
+    /// Make room for a prospective projection without invalidating the previous ticket.
+    /// A later source/witness refusal leaves duplicate ACK authentication unchanged.
+    pub fn prepare_node(
+        &mut self,
+        owner: SourceIrpOwner,
+        node: u64,
+    ) -> Result<(), CallerTerminalAckError> {
+        self.row(owner, node)?;
+        Ok(())
+    }
+
+    /// Commit a successfully published projection. Preparation guarantees this cannot
+    /// allocate; a missing row is a broken transaction and must not be silently repaired.
+    pub fn publish_node(&mut self, owner: SourceIrpOwner, node: u64) -> bool {
+        let Some(row) = self.rows.iter_mut().find(|row| row.owner == owner && row.node == node)
+        else { return false; };
+        row.consumed = None;
+        true
+    }
+
+    /// Convenience for callers that have no fallible step between capacity and publication.
     pub fn reserve(
         &mut self,
         owner: SourceIrpOwner,
         node: u64,
     ) -> Result<(), CallerTerminalAckError> {
-        self.row(owner, node)?.consumed = None;
+        self.prepare_node(owner, node)?;
+        assert!(self.publish_node(owner, node));
         Ok(())
     }
 

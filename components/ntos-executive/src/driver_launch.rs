@@ -19899,20 +19899,35 @@ extern "win64" fn s_io_thread_to_process(thread: u64) -> u64 {
     }
 }
 
+/// The source owner validates the exact packet generation and retained thread/process reference.
+/// An IRQ lane uses its typed arena service; it cannot send the primary source label.
+fn query_checked_requestor_process(irp: u64) -> u64 {
+    unsafe {
+        match hosted_irq_lane_request(
+            nt_hosted_runtime::HostedIrqServiceKind::QueryIrpRequestorProcess,
+            FSD_SERVICE_SOURCE_IRP_LABEL,
+            &[irp],
+        ) {
+            Some(result) if result.value_count == 1 && result.status == STATUS_SUCCESS => {
+                return result.values[0];
+            }
+            Some(_) => hosted_irq_lane_protocol_fault(irp),
+            None => {}
+        }
+        let (label, status, process, _, _) = call_on4(
+            (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+            hosted_source_irp_ledger::QUERY_REQUESTOR_PROCESS, irp, 0, 0,
+        );
+        if label == 0 && status as u32 as i32 == STATUS_SUCCESS { return process; }
+        crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL,
+             hosted_source_irp_ledger::QUERY_REQUESTOR_PROCESS, irp, status]);
+    }
+}
+
 /// Requestor identity belongs to the retained IRP thread, not the thread completing its I/O.
 extern "win64" fn s_io_get_requestor_process(irp: u64) -> u64 {
-    unsafe {
-        let thread = read_unaligned((irp + 0x98) as *const u64);
-        if thread == 0 { return 0; }
-        match read_unaligned((irp + 0x40) as *const u8) {
-            0 => s_io_thread_to_process(thread),
-            1 => read_unaligned(
-                (thread + nt_kernel_abi::ps_hosted_x64::KTHREAD_APC_STATE_PROCESS as u64)
-                    as *const u64,
-            ),
-            _ => 0,
-        }
-    }
+    query_checked_requestor_process(irp)
 }
 
 /// `PVOID IoGetCurrentProcess()` — same as above.
@@ -42631,7 +42646,9 @@ unsafe fn run_irp_with_bank(
             flags: irp_flags | request.irp_flags,
             system_buffer,
             user_buffer,
-            thread: s_current_thread(),
+            // The root publishes the authenticated requestor in op6 before MajorFunction.
+            // The provider's worker thread is never the canonical requestor of this IRP.
+            thread: 0,
             auxiliary_buffer: if major as u8 == major::IRP_MJ_LOCK_CONTROL {
                 aux_data
             } else if matches!(
@@ -67320,6 +67337,7 @@ struct ActiveHostedIrpTransfer {
     transfer_id: u64,
     source_instance: usize,
     source_domain: Option<HostedDomainIdentity>,
+    requestor_provenance: ProjectedRequestorProvenance,
     requestor_thread: Option<nt_process::ThreadLifetime>,
     create_subject: Option<hosted_source_create_security::SourceSecurityIdentity>,
     /// Set only by the root after exact op6 source registration succeeds. The component calls
@@ -67334,6 +67352,12 @@ struct ActiveHostedIrpTransfer {
     bank_ticks: u64,
     measure_bank: bool,
     diagnostic_file_rpc: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ProjectedRequestorProvenance {
+    Caller(nt_process::native_handle::NativeHandleCaller),
+    ThreadlessKernel,
 }
 
 type ActiveHostedIrpTransferTicket =
@@ -67458,6 +67482,7 @@ unsafe fn enter_active_hosted_irp_transfer(
     transfer_id: u64,
     source_instance: usize,
     measure_bank: bool,
+    requestor_provenance: ProjectedRequestorProvenance,
     requestor_thread: Option<nt_process::ThreadLifetime>,
     file_create: Option<(FileId, HostedDomainIdentity)>,
     input: &[u8],
@@ -67476,6 +67501,7 @@ unsafe fn enter_active_hosted_irp_transfer(
         transfer_id,
         source_instance,
         source_domain: instance(source_instance).and_then(instance_domain_identity),
+        requestor_provenance,
         requestor_thread,
         create_subject: None,
         source_registered: false,
@@ -79334,7 +79360,7 @@ unsafe fn dispatch_irp_for_instance_exact(
     dispatch_request: Option<IrpDispatchRequest>,
     in_data: &[u8],
     out: &mut [u8],
-    caller: Option<nt_process::native_handle::NativeHandleCaller>,
+    caller: nt_process::native_handle::NativeHandleCaller,
 ) -> Option<HostedIrpTransportResult> {
     dispatch_irp_for_instance_exact_inner(
         inst, major, minor, device_object, canonical_irp_id, canonical_file_id, fsctl, file_id,
@@ -79362,7 +79388,7 @@ pub(super) unsafe fn dispatch_irp_for_instance_exact_retaining(
     let mut yielded = None;
     let result = dispatch_irp_for_instance_exact_inner(
         inst, major, minor, device_object, canonical_irp_id, canonical_file_id, fsctl, file_id,
-        requestor_tid, dispatch_request, in_data, out, Some(caller),
+        requestor_tid, dispatch_request, in_data, out, caller,
         Some((&mut yielded, FilePumpMode::Retained)),
     );
     match yielded {
@@ -79393,7 +79419,7 @@ pub(super) unsafe fn dispatch_irp_for_instance_exact_suspend_aware(
     dispatch_request: Option<IrpDispatchRequest>,
     in_data: &[u8],
     out: &mut [u8],
-    caller: Option<nt_process::native_handle::NativeHandleCaller>,
+    caller: nt_process::native_handle::NativeHandleCaller,
 ) -> HostedIrpDispatchProgress {
     let mut yielded = None;
     let result = dispatch_irp_for_instance_exact_inner(
@@ -79420,14 +79446,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     mut dispatch_request: Option<IrpDispatchRequest>,
     in_data: &[u8],
     out: &mut [u8],
-    caller: Option<nt_process::native_handle::NativeHandleCaller>,
+    caller: nt_process::native_handle::NativeHandleCaller,
     yielded: Option<(&mut Option<FileIrpPumpContinuation>, FilePumpMode)>,
 ) -> Option<HostedIrpTransportResult> {
-    if yielded.is_some() && caller.is_none() {
-        return Some(HostedIrpTransportResult::NotDispatched {
-            status: nt_status::NtStatus::INVALID_PARAMETER,
-        });
-    }
     if in_data.len() > u32::MAX as usize || out.len() > u32::MAX as usize {
         return Some(HostedIrpTransportResult::NotDispatched {
             status: nt_status::NtStatus(STATUS_INVALID_BUFFER_SIZE as i32),
@@ -79704,12 +79725,10 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     sh = class_selection.as_ref().map_or(sh, |selection| selection.shared);
     let requestor_thread = if major::is_create_major(major as u8) && requestor_tid != 0 {
         match crate::service_sec_image::with_provider_process_manager(|pm| {
-            if let Some(caller) = caller {
-                pm.validate_native_handle_caller(caller)?;
-            }
+            pm.validate_native_handle_caller(caller)?;
             let thread = pm.thread_lifetime(requestor_tid as nt_process::ThreadId)
                 .ok_or(STATUS_INVALID_HANDLE as u32)?;
-            if caller.is_some_and(|caller| caller.original_thread() != thread) {
+            if caller.original_thread() != thread {
                 return Err(STATUS_INVALID_HANDLE as u32);
             }
             Ok(thread)
@@ -79737,6 +79756,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         canonical_irp_id,
         dispatch_index,
         major == major::IRP_MJ_READ as u64 || major == major::IRP_MJ_WRITE as u64,
+        ProjectedRequestorProvenance::Caller(caller),
         requestor_thread,
         file_create,
         in_data,
@@ -80011,16 +80031,16 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             instance: dispatch_index as u64,
             reply_cap: ch.reply_cap,
             tcb: ch.tcb,
-            caller_tid: caller.map_or(0, |caller| caller.original_thread().thread_id() as u64),
-            caller_generation: caller.map_or(0, |caller| caller.original_thread().generation()),
+            caller_tid: caller.original_thread().thread_id() as u64,
+            caller_generation: caller.original_thread().generation(),
             route_badge: ingress_route.badge(),
             route_endpoint: ingress_route.endpoint(),
             entered_ticks: crate::disk_census_ticks(),
         }));
     scsi_srb_pump_timing.enter_pump();
     let mode = yielded.as_ref().map(|(_, mode)| *mode);
-    let pump = match (mode, scsi_srb_pump_owner.as_ref(), caller) {
-        (Some(FilePumpMode::ChildWork), owner, Some(caller)) => {
+    let pump = match (mode, scsi_srb_pump_owner.as_ref()) {
+        (Some(FilePumpMode::ChildWork), owner) => {
             // The File row owns this invocation across root child steps and an exact parked
             // service wait. The scheduler clears this capability under a physical parent.
             let ch = crate::spawn_hosts::PumpChannel {
@@ -80034,7 +80054,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                     &ch, caller),
             }
         }
-        (Some(FilePumpMode::Retained), owner, Some(caller)) => {
+        (Some(FilePumpMode::Retained), owner) => {
             // The File row keeps this pump, so a wait the provider parks inside the dispatch
             // may leave the root loop running (#420, #427 A).
             let ch = crate::spawn_hosts::PumpChannel {
@@ -80048,15 +80068,12 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                     &ch, caller),
             })
         }
-        (None, Some(owner), caller) =>
+        (None, Some(owner)) =>
             component_scheduler::HostedPumpRestore::Restored(
-                component_scheduler::hosted_component_pump_observed(&ch, caller, owner)),
-        (None, None, Some(caller)) =>
+                component_scheduler::hosted_component_pump_observed(&ch, Some(caller), owner)),
+        (None, None) =>
             component_scheduler::HostedPumpRestore::Restored(
                 component_scheduler::hosted_component_pump_with_caller(&ch, caller)),
-        (None, None, None) =>
-            component_scheduler::HostedPumpRestore::Restored(hosted_component_pump(&ch)),
-        (Some(_), _, None) => unreachable!("suspend-aware File dispatch requires a caller"),
     };
     drop(scsi_srb_pump_owner);
     let ready_for_child =
