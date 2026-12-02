@@ -922,13 +922,15 @@ unsafe fn drive_entered_pump(
         if exact_reply { channel.reply_cap = result.reply_cap; }
         let inner_ticket = result.nested_restore_yield.or(result.nested_restore_quarantined);
         crate::driver_launch::trace_port_connect_handoff_probe(52, channel, u64::from(exact_reply));
-        return HostedPumpRestore::ChildWorkPending(PendingChildWorkRestore {
+        let pending = PendingChildWorkRestore {
             mode: PendingReceiveMode::NestedRestore,
             result, channel: *channel, dispatch, caller, inner_ticket,
             inner_restored: false, inner_receipt: None,
             outer_restored: parent.is_none(), parent,
             retryable: exact_reply && result.nested_restore_yield.is_some(),
-        });
+        };
+        if !pending.retryable { trace_connect_child_restore(15, &pending); }
+        return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(ticket) = result.nested_restore_yield.or(result.nested_restore_quarantined) {
         // The shared receive left its parent's restore owed (#333). The pump is unfinished:
@@ -1352,19 +1354,39 @@ fn trace_connect_retained_restore(stage: u64) {
 }
 
 // Nonretryable child restore exits. Reasons 1..8 are pre/at receive;
-// 9..14 are uncertain results after the receive was entered.
+// 9..14 and 16 are uncertain after receive; 15 and 17 classify direct retained yields.
 fn trace_connect_child_restore(reason: u64, pending: &PendingChildWorkRestore) {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    if !crate::driver_launch::hosted_connect_pending_reply_published()
-        || COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
-    print_str(b"[connect-child-restore] reason/mode/inner/outer/retry/result-reply/channel-reply=");
+    static CONNECT_COUNT: AtomicU64 = AtomicU64::new(0);
+    static REFUSAL_COUNT: AtomicU64 = AtomicU64::new(0);
+    let refusal = reason <= 19 && !pending.retryable;
+    if refusal {
+        if REFUSAL_COUNT.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    } else if !crate::driver_launch::hosted_connect_pending_reply_published()
+        || CONNECT_COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    print_str(b"[child-restore] reason/mode/inner/outer/retry/result-reply/channel-reply/route-badge/tcb/dispatch/lane/gen/inner-ticket-index/gen/outer-ticket-index/gen=");
     print_u64(reason); print_str(b"/");
-    print_u64(u64::from(matches!(pending.mode, PendingReceiveMode::NestedRestore)));
+    print_u64(match pending.mode {
+        PendingReceiveMode::ChildWork => 0,
+        PendingReceiveMode::NestedRestore => 1,
+        PendingReceiveMode::SchedulerYield => 2,
+        PendingReceiveMode::SchedulerServiced => 3,
+    });
     print_str(b"/"); print_u64(u64::from(pending.inner_restored));
     print_str(b"/"); print_u64(u64::from(pending.outer_restored));
     print_str(b"/"); print_u64(u64::from(pending.retryable));
     print_str(b"/"); print_hex64(pending.result.reply_cap);
     print_str(b"/"); print_hex64(pending.channel.reply_cap);
+    print_str(b"/"); print_u64(pending.channel.ingress_route.map_or(0, |route| route.badge()));
+    print_str(b"/"); print_u64(pending.channel.tcb);
+    print_str(b"/"); print_u64(pending.dispatch.epoch());
+    print_str(b"/"); print_u64(u64::from(pending.dispatch.lane().index));
+    print_str(b"/"); print_u64(pending.dispatch.lane().generation);
+    let inner = pending.inner_ticket.map(|ticket| ticket.trace_selector());
+    let outer = pending.parent.as_ref().map(|parent| parent.ticket().trace_selector());
+    for selector in [inner, outer] {
+        print_str(b"/"); print_u64(selector.map_or(0, |(index, _)| index as u64));
+        print_str(b"/"); print_u64(selector.map_or(0, |(_, generation)| generation));
+    }
     print_str(b"\n");
 }
 
@@ -1589,6 +1611,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         pending.retryable = exact_reply && result.nested_restore_yield.is_some();
         pending.result = result;
         pending.channel = channel;
+        if !pending.retryable { trace_connect_child_restore(17, &pending); }
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(wait) = result.service_wait_yield {

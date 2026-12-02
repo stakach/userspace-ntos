@@ -120,6 +120,11 @@ pub(crate) struct NestedRestoreTicket {
 impl NestedRestoreTicket {
     /// A selector value for an outer continuation; only the retained row can authenticate it.
     pub(crate) const fn identity(self) -> NestedExecutionIdentity { self.identity }
+
+    /// Diagnostic selector only. The retained row, rather than this pair, owns restoration.
+    pub(crate) const fn trace_selector(self) -> (usize, u64) {
+        (self.index, self.generation)
+    }
 }
 
 /// Ownership rule (#333): a continuation that keeps a refused restore takes it explicitly with

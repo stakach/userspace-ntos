@@ -181,6 +181,7 @@ fn retain_uncertain_receive(
     pending.retryable = false;
     HostedPumpRestore::ChildWorkPending(pending)
 }
+fn trace_connect_child_restore(_: u64, _: &PendingChildWorkRestore) {}
 "#;
 
 const CASES: &str = r#"
