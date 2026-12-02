@@ -310,6 +310,10 @@ pub(crate) unsafe fn run_root_maintenance(
     nt_handler: *mut ExecNtHandler,
     mut ticket: root_maintenance_owner::RootMaintenanceTicket,
 ) -> RootMaintenanceResumeOutcome {
+    if root_maintenance_owner::is_quarantined(ticket) {
+        trace_root_refusal(ticket, b"quarantined-return", 0);
+        return RootMaintenanceResumeOutcome::RetainedFailure;
+    }
     if runtime::nested::source_ioctl_parent_blocks_provider_resume(ticket.owner.dispatch_id) {
         return RootMaintenanceResumeOutcome::DeferredRetry;
     }
@@ -388,8 +392,10 @@ pub(crate) unsafe fn run_root_maintenance(
         let returned = win32k_glue::resume_suspended_root_maintenance_component(pending);
         ticket = match root_maintenance_owner::store_result(ticket, returned) {
             Ok(rebased) => rebased,
-            Err(_) => {
-                trace_root_refusal(ticket, b"store-pump-result", returned.reply_cap);
+            Err(returned) => {
+                let retained = root_maintenance_owner::retain_refused_result(ticket, returned);
+                trace_root_refusal(ticket, if retained { b"store-pump-result" }
+                    else { b"store-result-owner-lost" }, returned.reply_cap);
                 return RootMaintenanceResumeOutcome::RetainedFailure;
             }
         };
@@ -520,6 +526,10 @@ pub(crate) unsafe fn run_root_maintenance(
         }
         win32k_glue::RootMaintenancePumpCompletion::RetainedFailure(status) => {
             trace_root_refusal(ticket, b"pump-retained", status as u64);
+            RootMaintenanceResumeOutcome::RetainedFailure
+        }
+        win32k_glue::RootMaintenancePumpCompletion::Unclassified(_) => {
+            trace_root_refusal(ticket, b"pump-unclassified", 0);
             RootMaintenanceResumeOutcome::RetainedFailure
         }
         win32k_glue::RootMaintenancePumpCompletion::CaptureRefused(_, _, _) => {

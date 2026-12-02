@@ -132,6 +132,9 @@ pub(crate) enum RootMaintenancePumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     ReceiveReparked(PendingReceiveDispatch),
     MaintenanceReparked(PendingRootMaintenanceDispatch),
+    /// An entered receive returned a shape with no authenticated transfer path. Keep its raw
+    /// pump and adopted Reply for quarantine instead of reducing a nested owner to a status.
+    Unclassified(SuspendedPumpSnapshot),
     CaptureRefused(PendingRootMaintenanceDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     RetainedFailure(u32),
 }
@@ -1170,6 +1173,25 @@ pub(crate) unsafe fn root_ingress_unwind_continuation_is_current(
         })
 }
 
+/// Preserve an entered, unsupported return verbatim. The root owner fences this snapshot with
+/// its original and adopted Replies until a separately authenticated transfer is available.
+unsafe fn unclassified_root_maintenance_return(
+    pending: PendingRootMaintenanceDispatch,
+    pump: crate::spawn_hosts::PumpResult,
+    channel: crate::spawn_hosts::PumpChannel,
+) -> RootMaintenancePumpReturn {
+    RootMaintenancePumpReturn {
+        reply_cap: pump.reply_cap,
+        completion: RootMaintenancePumpCompletion::Unclassified(SuspendedPumpSnapshot {
+            pump, channel, callback_token: None,
+            shared_resume: capture_shared_resume_snapshot(
+                pending.snapshot.dispatch, pending.snapshot.client,
+            ),
+            ..pending.snapshot
+        }),
+    }
+}
+
 /// Resume only the receive half after the exact maintenance owner restored its physical hold.
 /// A refusal here is retained by that owner; it is never a completed provider or syscall result.
 pub(crate) unsafe fn resume_suspended_root_maintenance_component(
@@ -1245,6 +1267,23 @@ pub(crate) unsafe fn resume_suspended_root_maintenance_component(
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::CaptureRefused(pending, pump, channel) };
     }
+    let unsupported = pump.nested_restore_yield.is_some()
+        || pump.nested_restore_quarantined.is_some()
+        || pump.nested_child_work.is_some()
+        || pump.root_ingress_yield().is_some()
+        || pump.scheduler_yielded
+        || pump.gui_copyout_reply.is_some()
+        || pump.gui_copyout_pending.is_some()
+        || (pump.provider_wait_suspended() && pump.provider_wait_request.is_none());
+    let unclassified_unfinished = !pump.completed
+        && pump.maintenance_yield.is_none()
+        && pump.receive_yield().is_none()
+        && pump.service_wait_yield.is_none()
+        && pump.provider_wait_request.is_none()
+        && !pump.lpc_wait_suspended && !pump.callback_suspended;
+    if unsupported || unclassified_unfinished {
+        return unclassified_root_maintenance_return(pending, pump, channel);
+    }
     if let Some(yielded) = pump.maintenance_yield {
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::MaintenanceReparked(PendingRootMaintenanceDispatch {
@@ -1282,11 +1321,12 @@ pub(crate) unsafe fn resume_suspended_root_maintenance_component(
             },
         }) };
     }
-    let completion = match classify_returned_win32k_pump(pending.snapshot, pump) {
-        Ok(completion) => RootMaintenancePumpCompletion::Restored(completion),
-        Err(status) => RootMaintenancePumpCompletion::RetainedFailure(status),
-    };
-    RootMaintenancePumpReturn { completion, reply_cap }
+    match classify_returned_win32k_pump(pending.snapshot, pump) {
+        Ok(completion) => RootMaintenancePumpReturn {
+            completion: RootMaintenancePumpCompletion::Restored(completion), reply_cap,
+        },
+        Err((_status, raw)) => unclassified_root_maintenance_return(pending, raw, channel),
+    }
 }
 
 /// Capture the exact returned receive half before a later dispatch can reuse shared output.
@@ -1294,9 +1334,9 @@ pub(crate) unsafe fn resume_suspended_root_maintenance_component(
 unsafe fn classify_returned_win32k_pump(
     snapshot: SuspendedPumpSnapshot,
     mut pump: crate::spawn_hosts::PumpResult,
-) -> Result<ProviderWaitPumpCompletion, u32> {
+) -> Result<ProviderWaitPumpCompletion, (u32, crate::spawn_hosts::PumpResult)> {
     if pump.provider_wait_capture_refusal.is_some() {
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
+        return Err((nt_process::STATUS_INVALID_PARAMETER, pump));
     }
     pump.dispatch_return = capture_win32k_dispatch_return(
         pump.dispatch_return_receipt,
@@ -1322,12 +1362,12 @@ unsafe fn classify_returned_win32k_pump(
             snapshot.arg_snapshot_len, snapshot.arg_snapshot,
         ) {
             Some(next) => ProviderWaitPumpCompletion::LpcReparked(next),
-            None => return Err(0xC000_0001),
+            None => return Err((0xC000_0001, pump)),
         }
     } else if pump.callback_suspended {
         ProviderWaitPumpCompletion::UserCallbackSuspended
     } else if !pump.completed {
-        return Err(pump.status as u32);
+        return Err((pump.status as u32, pump));
     } else {
         complete_resumed_dispatch(
             snapshot.dispatch, snapshot.client, false,
@@ -1377,7 +1417,9 @@ pub(crate) unsafe fn classify_root_ingress_unwind_result(
             },
         }));
     }
-    classify_returned_win32k_pump(snapshot, pump).map(RootIngressUnwindPumpCompletion::Restored)
+    classify_returned_win32k_pump(snapshot, pump)
+        .map(RootIngressUnwindPumpCompletion::Restored)
+        .map_err(|(status, _raw)| status)
 }
 
 /// The parent has been physically restored and its undelivered child cancelled. Restore the

@@ -80,6 +80,9 @@ struct Row {
     continuation: Option<ComponentNativeContinuation>,
     callback: Option<CallbackTransfer>,
     post_pump: Option<PostPump>,
+    /// An effectful return refused by the exact lane gate. This preallocated row owns the
+    /// adopted Reply and complete return while Quarantined; it is never a retry candidate.
+    refused_return: Option<RootMaintenancePumpReturn>,
     callback_token: Option<u64>,
     next_repark: Option<RootMaintenanceTicket>,
     key: Option<SuspensionKey>,
@@ -150,6 +153,7 @@ pub(crate) unsafe fn retain(
         continuation: None,
         callback: None,
         post_pump: None,
+        refused_return: None,
         callback_token: None,
         next_repark: None,
         key: None,
@@ -214,6 +218,7 @@ pub(crate) unsafe fn discard_unentered(ticket: RootMaintenanceTicket) -> bool {
         || held.key.is_some()
         || held.callback.is_some()
         || held.post_pump.is_some()
+        || held.refused_return.is_some()
         || held.callback_token.is_some()
         || held.next_repark.is_some()
     { return false; }
@@ -429,6 +434,26 @@ pub(crate) unsafe fn is_resuming(ticket: RootMaintenanceTicket) -> bool {
     row(ticket).is_some_and(|row| row.state == State::Resuming)
 }
 
+pub(crate) unsafe fn is_quarantined(ticket: RootMaintenanceTicket) -> bool {
+    row(ticket).is_some_and(|row| row.state == State::Quarantined)
+}
+
+/// The receive half has already taken effect, but its returned lane state was refused. Retain
+/// the complete typed return in the row reserved before that effect. The original and root
+/// Replies remain in `pending` and `root_reply`; the adopted Reply stays in `refused_return`.
+/// No selector, retirement gate, or physical restore accepts a quarantined row.
+pub(crate) unsafe fn retain_refused_result(
+    ticket: RootMaintenanceTicket, returned: RootMaintenancePumpReturn,
+) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    // An impossible second native return must still be retained beside the first accepted
+    // result. Quarantine makes both non-actionable; only a third return exhausts this slot.
+    if row.state != State::Resuming || row.refused_return.is_some() { return false; }
+    row.refused_return = Some(returned);
+    row.state = State::Quarantined;
+    true
+}
+
 /// A returned native receive half has already performed its physical effects. Keep the exact
 /// result in its durable owner so terminal and repark refusals cannot cause a second receive.
 pub(crate) unsafe fn result(ticket: RootMaintenanceTicket) -> Option<RootMaintenancePumpCompletion> {
@@ -456,6 +481,7 @@ fn returned_kind(result: RootMaintenancePumpCompletion) -> &'static [u8] {
         Pump::ServiceReparked(_) => b"service-reparked",
         Pump::ReceiveReparked(_) => b"receive-reparked",
         Pump::MaintenanceReparked(_) => b"maintenance-reparked",
+        Pump::Unclassified(_) => b"unclassified-raw",
         Pump::CaptureRefused(_, _, _) => b"root-capture-refused",
         Pump::RetainedFailure(_) => b"root-retained",
     }
@@ -546,6 +572,7 @@ pub(crate) unsafe fn store_result(
         return Err(refused_store_result(ticket, returned, b"binding-reply"));
     }
     let exact = match returned.completion {
+        RootMaintenancePumpCompletion::Unclassified(_) => false,
         RootMaintenancePumpCompletion::Restored(_)
         | RootMaintenancePumpCompletion::MaintenanceReparked(_)
         | RootMaintenancePumpCompletion::CaptureRefused(_, _, _)
@@ -594,7 +621,8 @@ fn result_kind(result: RootMaintenancePumpCompletion) -> Option<RootMaintenanceT
             | Provider::Failed(_) | Provider::RetainedFailure(_, _)
             | Provider::CaptureRefused(_, _, _)
             | Provider::ReceiveReparked(_)
-            | Provider::ServiceReparked(_)) | Pump::RetainedFailure(_) => return None,
+            | Provider::ServiceReparked(_)) | Pump::RetainedFailure(_)
+            | Pump::Unclassified(_) => return None,
     })
 }
 
