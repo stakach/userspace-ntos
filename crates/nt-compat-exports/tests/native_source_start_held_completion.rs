@@ -55,11 +55,17 @@ fn source_ticket_alone_does_not_defer_inline_completion() {
 
     let source = &driver[driver.find("unsafe fn retained_caller_source_pin(").unwrap()..];
     let source = &source[..source.find("unsafe fn claim_pending_irp_completion(").unwrap()];
-    assert!(source.contains("FSD_SERVICE_SOURCE_IRP_LABEL"));
+    assert!(source.contains("projected_graph_control_request("));
     assert!(source.contains("11,"));
     assert!(source.contains("owner_node"));
     assert!(source.contains("canonical_irp_id"));
     assert!(source.contains("irp"));
+    let selector = &driver[driver.find("unsafe fn projected_graph_control_request(").unwrap()..];
+    let selector = &selector[..selector.find("unsafe fn retained_caller_source_pin(").unwrap()];
+    assert!(selector.contains("hosted_irq_lane_context().is_some()")
+        && selector.contains("projected_graph_control_lane(op, first, second, third)")
+        && selector.contains("call_on4_raw((FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4"),
+        "op11 must use the exact active lane, with the ordinary pump only off lane");
 
     let service = include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
     let exact = &service[service.find("11 => {").unwrap()..];

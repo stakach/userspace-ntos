@@ -183,6 +183,12 @@ pub enum SourceIrpRetirement {
     Deferred(SourceIrpTicket),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceIrpForwardTerminalRelease {
+    KeepAllocation,
+    RetireAllocation,
+}
+
 /// Pool-free routing only; driver-owned storage still requires exact retirement admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourcePoolFreeAdmission {
@@ -199,6 +205,7 @@ struct Row {
     retirement_started: bool,
     defer_free_armed: bool,
     free_requested: bool,
+    driver_local_terminal: bool,
     current_scsi_epoch: NonZeroU64,
     scsi_epoch_used: bool,
     requestor_witness: Option<RequestorWitness>,
@@ -270,6 +277,7 @@ impl SourceIrpLedger {
             retirement_started: false,
             defer_free_armed: false,
             free_requested: false,
+            driver_local_terminal: false,
             current_scsi_epoch: NonZeroU64::new(1).unwrap(),
             scsi_epoch_used: false,
             requestor_witness: None,
@@ -734,6 +742,35 @@ impl SourceIrpLedger {
         Ok(SourceIrpRetirement::Retired(ticket))
     }
 
+    pub fn finish_driver_forward_after_terminal(
+        &mut self, ticket: SourceIrpTicket, allocation: SourceIrpAllocation,
+    ) -> Result<SourceIrpForwardTerminalRelease, SourceIrpLedgerError> {
+        if !matches!(allocation.owner, SourceIrpOwner::HostedDriver(_))
+            || !self.driver_local_terminal_completed(ticket, allocation)
+        {
+            return Err(SourceIrpLedgerError::WrongIdentity);
+        }
+        let requested_free = self.rows.iter().find(|row| {
+            row.ticket == ticket && row.allocation == allocation
+        }).is_some_and(|row| row.free_requested);
+        if requested_free {
+            match self.begin_deferred_driver_retirement(ticket, allocation)? {
+                SourceIrpRetirement::Retired(_) =>
+                    Ok(SourceIrpForwardTerminalRelease::RetireAllocation),
+                SourceIrpRetirement::Deferred(_) =>
+                    Ok(SourceIrpForwardTerminalRelease::KeepAllocation),
+            }
+        } else {
+            self.complete_driver_forward_without_free(ticket, allocation)?;
+            if let Some(row) = self.rows.iter_mut().find(|row| {
+                row.ticket == ticket && row.allocation == allocation && !row.defer_free_armed
+            }) {
+                row.driver_local_terminal = false;
+            }
+            Ok(SourceIrpForwardTerminalRelease::KeepAllocation)
+        }
+    }
+
     /// Called only after the native adapter validates the exact canonical terminal node.
     /// This releases forwarding ownership, never the original caller's allocation ownership.
     pub fn release_hosted_caller_terminal_pin(
@@ -774,6 +811,31 @@ impl SourceIrpLedger {
         self.rows
             .iter()
             .any(|row| row.ticket == ticket && row.free_requested)
+    }
+
+    /// The native completion stack's true terminal is a separate receipt from
+    /// an early callback request to free the pinned source IRP.
+    pub fn mark_driver_local_terminal(
+        &mut self, ticket: SourceIrpTicket, allocation: SourceIrpAllocation,
+    ) -> Result<(), SourceIrpLedgerError> {
+        let row = self.rows.iter_mut().find(|row| {
+            row.ticket == ticket && row.allocation == allocation
+        }).ok_or(SourceIrpLedgerError::WrongIdentity)?;
+        if !matches!(allocation.owner, SourceIrpOwner::HostedDriver(_))
+            || row.retirement_started || !row.defer_free_armed
+            || row.pins == 0 || row.driver_local_terminal
+        {
+            return Err(SourceIrpLedgerError::WrongIdentity);
+        }
+        row.driver_local_terminal = true;
+        Ok(())
+    }
+
+    pub fn driver_local_terminal_completed(
+        &self, ticket: SourceIrpTicket, allocation: SourceIrpAllocation,
+    ) -> bool {
+        self.rows.iter().any(|row| row.ticket == ticket && row.allocation == allocation
+            && row.driver_local_terminal && !row.retirement_started)
     }
 
     /// Resolve and pin one IRP that the exact hosted instance is allowed to forward.
@@ -1581,6 +1643,72 @@ mod tests {
         assert!(ledger.matches(owner.owner, owner, ticket));
         ledger.retire(ticket, owner).unwrap();
         assert!(!ledger.deferred_free_requested(ticket));
+    }
+
+    #[test]
+    fn mpr_early_free_is_not_a_later_native_terminal_receipt() {
+        let mut ledger = SourceIrpLedger::new();
+        let source = allocation(0x2400, 19);
+        let ticket = ledger.register(source).unwrap();
+        ledger.pin(source.owner, source.domain, source.component_address).unwrap();
+        ledger.arm_deferred_free(ticket).unwrap();
+        assert!(!ledger.driver_local_terminal_completed(ticket, source));
+        assert_eq!(ledger.prepare_driver_free(3, source.domain, source.component_address),
+            Ok(SourceIrpRetirement::Deferred(ticket)));
+        assert!(ledger.deferred_free_requested(ticket));
+        assert!(!ledger.driver_local_terminal_completed(ticket, source),
+            "a callback can request IoFreeIrp before returning MPR");
+        let stale = SourceIrpTicket::new(source.domain, ticket.id.get(),
+            ticket.generation.get() + 1).unwrap();
+        assert_eq!(ledger.mark_driver_local_terminal(stale, source),
+            Err(SourceIrpLedgerError::WrongIdentity));
+        assert_eq!(ledger.mark_driver_local_terminal(ticket,
+            SourceIrpAllocation { pool_generation: source.pool_generation + 1, ..source }),
+            Err(SourceIrpLedgerError::WrongIdentity));
+        assert!(!ledger.driver_local_terminal_completed(ticket, source));
+        assert_eq!(ledger.mark_driver_local_terminal(ticket, source), Ok(()),
+            "only the post-unwind native service may mint the exact terminal receipt");
+        assert!(ledger.driver_local_terminal_completed(ticket, source));
+        assert_eq!(ledger.mark_driver_local_terminal(ticket, source),
+            Err(SourceIrpLedgerError::WrongIdentity), "terminal receipt is one-shot");
+    }
+
+    #[test]
+    fn phase_two_forward_release_distinguishes_free_reuse_and_caller_pin() {
+        let mut ledger = SourceIrpLedger::new();
+        let freed = allocation(0x2500, 21);
+        let free_ticket = ledger.register(freed).unwrap();
+        ledger.pin_hosted_forward(3, freed.domain, freed.component_address).unwrap();
+        ledger.arm_deferred_free(free_ticket).unwrap();
+        assert_eq!(ledger.prepare_driver_free(3, freed.domain, freed.component_address),
+            Ok(SourceIrpRetirement::Deferred(free_ticket)));
+        assert_eq!(ledger.mark_driver_local_terminal(free_ticket, freed), Ok(()));
+        assert_eq!(ledger.finish_driver_forward_after_terminal(free_ticket, freed),
+            Ok(SourceIrpForwardTerminalRelease::RetireAllocation));
+        ledger.retire(free_ticket, freed).unwrap();
+        assert!(!ledger.matches(freed.owner, freed, free_ticket),
+            "the deferred source ticket must retire with its physical allocation");
+
+        let reused = allocation(0x2600, 21);
+        let reuse_ticket = ledger.register(reused).unwrap();
+        ledger.pin_hosted_forward(3, reused.domain, reused.component_address).unwrap();
+        ledger.arm_deferred_free(reuse_ticket).unwrap();
+        assert_eq!(ledger.mark_driver_local_terminal(reuse_ticket, reused), Ok(()));
+        assert_eq!(ledger.finish_driver_forward_after_terminal(reuse_ticket, reused),
+            Ok(SourceIrpForwardTerminalRelease::KeepAllocation));
+        assert_eq!(ledger.mutation_ready(reuse_ticket, reused), Ok(()),
+            "terminal without free must clear the forward arm before reuse");
+        assert!(!ledger.driver_local_terminal_completed(reuse_ticket, reused),
+            "a reused packet cannot inherit the prior completion marker");
+
+        let caller = caller_allocation(0x2700, 21);
+        let caller_ticket = ledger.register(caller).unwrap();
+        ledger.pin(caller.owner, caller.domain, caller.component_address).unwrap();
+        assert_eq!(ledger.finish_driver_forward_after_terminal(caller_ticket, caller),
+            Err(SourceIrpLedgerError::WrongIdentity));
+        assert_eq!(ledger.release_hosted_caller_terminal_pin(caller_ticket, caller), Ok(()));
+        assert!(ledger.matches(caller.owner, caller, caller_ticket),
+            "caller storage remains with its original owner after the forward pin is released");
     }
 
     #[test]

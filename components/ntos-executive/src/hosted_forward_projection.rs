@@ -7,7 +7,10 @@
 //! the target dispatch runs and how the source learns its disposition is the transport's work.
 
 use super::*;
-use nt_io_manager::detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest};
+use nt_io_manager::detached_file_irp::{
+    ExternalFileIrpBuffers, ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest,
+    PreparedExternalFileIrp,
+};
 
 /// The authenticated driver instance whose source IRP is forwarded.
 #[derive(Clone, Copy)]
@@ -85,6 +88,27 @@ impl ForwardRequest<'_> {
         }
         output.resize(self.output_length, 0);
         hosted_file_owners::dispatch(caller, self.request, self.input, &output, self.policy)
+    }
+
+    /// Prepare the same canonical IRP for a retained IRQ source. The root retains the returned
+    /// move-only owner before calling `begin_prepared_external_file_irp` and entering a target
+    /// lane; no live caller handle is reconstituted from the source's ETHREAD address.
+    pub(super) fn prepare_irq(self) -> Result<PreparedExternalFileIrp, nt_status::NtStatus> {
+        fn copy(bytes: &[u8]) -> Result<Vec<u8>, nt_status::NtStatus> {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(bytes.len())
+                .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+            owned.extend_from_slice(bytes);
+            Ok(owned)
+        }
+        let input = copy(self.input)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(self.output_length)
+            .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+        output.resize(self.output_length, 0);
+        self.policy.prepare(
+            io_manager_mut(), self.request, ExternalFileIrpBuffers::new(input, output),
+        )
     }
 }
 

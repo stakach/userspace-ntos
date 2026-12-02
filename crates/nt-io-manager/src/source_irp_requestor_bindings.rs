@@ -45,7 +45,7 @@ impl ProjectedRequestorHeader {
 struct CurrentRequestorBinding<R> {
     serial: NonZeroU64,
     source: SourceIrpForwardIdentity,
-    thread_body: u64,
+    header: ProjectedRequestorHeader,
     witness: SourceIrpRequestorWitnessId,
     reference: R,
 }
@@ -124,7 +124,7 @@ impl<R> SourceIrpRequestorBindings<R> {
         ledger: &mut SourceIrpLedger,
         reservation: &mut SourceIrpRequestorReservation,
         source: SourceIrpForwardIdentity,
-        thread_body: u64,
+        header: ProjectedRequestorHeader,
         witness: SourceIrpRequestorWitnessId,
         reference: R,
     ) -> Result<(), (SourceIrpLedgerError, R)> {
@@ -136,15 +136,16 @@ impl<R> SourceIrpRequestorBindings<R> {
         }) {
             return Err((SourceIrpLedgerError::WrongIdentity, reference));
         }
+        if header.thread_body() == 0 { return Err((SourceIrpLedgerError::WrongIdentity, reference)); }
         if let Err(error) = ledger.bind_requestor_witness(
-            source.ticket(), source.allocation(), thread_body, witness,
+            source.ticket(), source.allocation(), header.thread_body(), witness,
         ) {
             return Err((error, reference));
         }
         let serial = reservation.serial.unwrap();
         self.rows[index] = RequestorBindingSlot::Active(CurrentRequestorBinding {
             serial,
-            source, thread_body, witness, reference,
+            source, header, witness, reference,
         });
         reservation.serial = None;
         Ok(())
@@ -175,7 +176,7 @@ impl<R> SourceIrpRequestorBindings<R> {
         };
         let RequestorBindingSlot::Active(row) = &self.rows[index] else { unreachable!() };
         ledger.requestor_witness(
-            source.ticket(), source.allocation(), row.thread_body, Some(row.witness),
+            source.ticket(), source.allocation(), row.header.thread_body(), Some(row.witness),
         )?;
         Ok(())
     }
@@ -199,7 +200,7 @@ impl<R> SourceIrpRequestorBindings<R> {
         });
         match current {
             Some(row) if header_thread_body != 0
-                && header_thread_body == row.thread_body
+                && header_thread_body == row.header.thread_body()
                 && ledger.requestor_witness(
                     source.ticket(), source.allocation(), header_thread_body, Some(row.witness),
                 ) == Ok(Some(row.witness)) => Ok(Some(&row.reference)),
@@ -209,6 +210,26 @@ impl<R> SourceIrpRequestorBindings<R> {
                     source.ticket(), source.allocation(), 0, None,
                 ) == Ok(None) => Ok(None),
             None => Err(SourceIrpLedgerError::WrongIdentity),
+        }
+    }
+
+    /// Authenticate the full packet header against the current retained requestor row.
+    /// The source and physical pool are checked by the native caller before it uses this
+    /// reference; no mutable packet byte is itself a process identity.
+    pub fn checked_current_header(
+        &self,
+        ledger: &SourceIrpLedger,
+        source: SourceIrpForwardIdentity,
+        header: ProjectedRequestorHeader,
+    ) -> Result<Option<&R>, SourceIrpLedgerError> {
+        let reference = self.checked_current(ledger, source, header.thread_body())?;
+        match reference {
+            Some(_) if self.rows.iter().any(|row| {
+                matches!(row, RequestorBindingSlot::Active(current)
+                    if current.source == source && current.header == header)
+            }) => Ok(reference),
+            None if header == ProjectedRequestorHeader::threadless_kernel() => Ok(None),
+            _ => Err(SourceIrpLedgerError::WrongIdentity),
         }
     }
 
@@ -319,6 +340,10 @@ mod tests {
         SourceIrpRequestorWitnessId::new(id).unwrap()
     }
 
+    fn kernel_header(thread: u64) -> ProjectedRequestorHeader {
+        ProjectedRequestorHeader::caller(thread, AccessMode::KernelMode, 0).unwrap()
+    }
+
     #[test]
     fn native_requestor_binding_rejects_stale_clear_and_returns_exact_owner() {
         #[derive(Debug)]
@@ -330,7 +355,7 @@ mod tests {
         let witness = requestor_witness(7);
         let mut bindings = SourceIrpRequestorBindings::new();
         let mut reserved = bindings.reserve_slot().unwrap();
-        bindings.bind_reserved(&mut ledger, &mut reserved, identity, 0x5000, witness, Owner(41)).unwrap();
+        bindings.bind_reserved(&mut ledger, &mut reserved, identity, kernel_header(0x5000), witness, Owner(41)).unwrap();
         assert!(!bindings.cancel_reservation(&mut reserved));
         assert_eq!(ledger.requestor_witness(ticket, source, 0x5000, Some(witness)), Ok(Some(witness)));
         let recycled = SourceIrpForwardIdentity::new(ticket, SourceIrpAllocation {
@@ -342,7 +367,7 @@ mod tests {
             SourceIrpLedgerError::WrongIdentity);
         let mut duplicate_slot = bindings.reserve_slot().unwrap();
         let duplicate = bindings.bind_reserved(
-            &mut ledger, &mut duplicate_slot, identity, 0x5000, witness, Owner(42),
+            &mut ledger, &mut duplicate_slot, identity, kernel_header(0x5000), witness, Owner(42),
         );
         assert_eq!(duplicate.err().unwrap().1.0, 42);
         assert!(bindings.cancel_reservation(&mut duplicate_slot));
@@ -371,7 +396,7 @@ mod tests {
         let identity = SourceIrpForwardIdentity::new(ticket, source).unwrap();
         let mut bindings = SourceIrpRequestorBindings::new();
         let mut reservation = bindings.reserve_slot().unwrap();
-        assert!(bindings.bind_reserved(&mut ledger, &mut reservation, identity, 0x5000,
+        assert!(bindings.bind_reserved(&mut ledger, &mut reservation, identity, kernel_header(0x5000),
             requestor_witness(7), Owner(dropped.clone())).is_ok());
         let (owner, mut release) = bindings.clear_current(&mut ledger, identity).unwrap().unwrap();
         assert_eq!(dropped.get(), 0);
@@ -382,7 +407,7 @@ mod tests {
         // The committed reuse cleared only the current header. A later use can take a
         // fresh witness while the refused older PM owner remains retained.
         let mut next = bindings.reserve_slot().unwrap();
-        assert!(bindings.bind_reserved(&mut ledger, &mut next, identity, 0x6000,
+        assert!(bindings.bind_reserved(&mut ledger, &mut next, identity, kernel_header(0x6000),
             requestor_witness(8), Owner(dropped.clone())).is_ok());
         assert_eq!(ledger.requestor_witness(ticket, source, 0x6000,
             Some(requestor_witness(8))), Ok(Some(requestor_witness(8))));
@@ -403,7 +428,7 @@ mod tests {
         let old_identity = SourceIrpForwardIdentity::new(old_ticket, old).unwrap();
         let mut bindings = SourceIrpRequestorBindings::new();
         let mut reservation = bindings.reserve_slot().unwrap();
-        bindings.bind_reserved(&mut ledger, &mut reservation, old_identity, 0x5000,
+        bindings.bind_reserved(&mut ledger, &mut reservation, old_identity, kernel_header(0x5000),
             requestor_witness(7), Owner(41)).unwrap();
         assert!(matches!(unsafe {
             bindings.take_after_verified_retirement(&ledger, old_identity)
@@ -413,7 +438,7 @@ mod tests {
         let fresh_ticket = ledger.register(fresh).unwrap();
         let fresh_identity = SourceIrpForwardIdentity::new(fresh_ticket, fresh).unwrap();
         let mut fresh_reservation = bindings.reserve_slot().unwrap();
-        bindings.bind_reserved(&mut ledger, &mut fresh_reservation, fresh_identity, 0x6000,
+        bindings.bind_reserved(&mut ledger, &mut fresh_reservation, fresh_identity, kernel_header(0x6000),
             requestor_witness(8), Owner(42)).unwrap();
         let (old_owner, mut old_release) = unsafe {
             bindings.take_after_verified_retirement(&ledger, old_identity)
@@ -442,7 +467,7 @@ mod tests {
             Err(SourceIrpLedgerError::WrongIdentity)));
 
         let mut reservation = bindings.reserve_slot().unwrap();
-        bindings.bind_reserved(&mut ledger, &mut reservation, source, 0x5000,
+        bindings.bind_reserved(&mut ledger, &mut reservation, source, kernel_header(0x5000),
             requestor_witness(7), Owner(41)).unwrap();
         assert_eq!(bindings.checked_current(&ledger, source, 0x5000)
             .unwrap().map(|owner| owner.0), Some(41));
@@ -474,6 +499,64 @@ mod tests {
     }
 
     #[test]
+    fn checked_current_header_refuses_mutated_mode_and_apc_environment() {
+        #[derive(Debug)]
+        struct Owner(u64);
+        let mut ledger = SourceIrpLedger::new();
+        let allocation = allocation(0x3000, 11);
+        let ticket = ledger.register(allocation).unwrap();
+        let source = SourceIrpForwardIdentity::new(ticket, allocation).unwrap();
+        let mut bindings = SourceIrpRequestorBindings::new();
+        let kernel = ProjectedRequestorHeader::caller(0x5000, AccessMode::KernelMode, 0).unwrap();
+        assert!(matches!(bindings.checked_current_header(
+            &ledger, source, ProjectedRequestorHeader::threadless_kernel()), Ok(None)));
+        let mut reservation = bindings.reserve_slot().unwrap();
+        bindings.bind_reserved(&mut ledger, &mut reservation, source,
+            kernel, requestor_witness(17), Owner(41)).unwrap();
+        assert_eq!(bindings.checked_current_header(&ledger, source, kernel)
+            .unwrap().map(|owner| owner.0), Some(41));
+        for tampered in [
+            ProjectedRequestorHeader::caller(0x5000, AccessMode::UserMode, 0).unwrap(),
+            ProjectedRequestorHeader::caller(0x5000, AccessMode::KernelMode, 1).unwrap(),
+        ] {
+            assert!(matches!(bindings.checked_current_header(&ledger, source, tampered),
+                Err(SourceIrpLedgerError::WrongIdentity)),
+                "packet mode and APC environment must agree with the authenticated bind");
+        }
+    }
+
+    #[test]
+    fn checked_current_header_keeps_user_and_attached_kernel_provenance_distinct() {
+        let mut ledger = SourceIrpLedger::new();
+        let mut bindings = SourceIrpRequestorBindings::new();
+        for (address, header) in [
+            (0x3000, ProjectedRequestorHeader::caller(
+                0x5000, AccessMode::UserMode, 0).unwrap()),
+            (0x4000, ProjectedRequestorHeader::caller(
+                0x6000, AccessMode::KernelMode, 1).unwrap()),
+        ] {
+            let allocation = allocation(address, 11);
+            let ticket = ledger.register(allocation).unwrap();
+            let source = SourceIrpForwardIdentity::new(ticket, allocation).unwrap();
+            let mut reservation = bindings.reserve_slot().unwrap();
+            bindings.bind_reserved(&mut ledger, &mut reservation, source, header,
+                requestor_witness(address), address).unwrap();
+            assert_eq!(bindings.checked_current_header(&ledger, source, header)
+                .unwrap().copied(), Some(address));
+            let wrong_mode = ProjectedRequestorHeader::caller(header.thread_body(),
+                if header.requestor_mode() == 0 { AccessMode::UserMode }
+                else { AccessMode::KernelMode }, header.apc_environment()).unwrap();
+            let wrong_apc = ProjectedRequestorHeader::caller(header.thread_body(),
+                if header.requestor_mode() == 0 { AccessMode::KernelMode }
+                else { AccessMode::UserMode }, 1 - header.apc_environment()).unwrap();
+            for tampered in [wrong_mode, wrong_apc] {
+                assert!(matches!(bindings.checked_current_header(&ledger, source, tampered),
+                    Err(SourceIrpLedgerError::WrongIdentity)));
+            }
+        }
+    }
+
+    #[test]
     fn checked_current_cannot_use_a_retired_generation_after_address_reuse() {
         #[derive(Debug)]
         struct Owner(u64);
@@ -483,7 +566,7 @@ mod tests {
         let old_source = SourceIrpForwardIdentity::new(old_ticket, old).unwrap();
         let mut bindings = SourceIrpRequestorBindings::new();
         let mut reservation = bindings.reserve_slot().unwrap();
-        bindings.bind_reserved(&mut ledger, &mut reservation, old_source, 0x5000,
+        bindings.bind_reserved(&mut ledger, &mut reservation, old_source, kernel_header(0x5000),
             requestor_witness(7), Owner(41)).unwrap();
         ledger.retire(old_ticket, old).unwrap();
         assert!(matches!(bindings.checked_current(&ledger, old_source, 0x5000),
@@ -496,7 +579,7 @@ mod tests {
         assert!(matches!(bindings.checked_current(&ledger, fresh_source, 0x5000),
             Err(SourceIrpLedgerError::WrongIdentity)));
         let mut fresh_reservation = bindings.reserve_slot().unwrap();
-        bindings.bind_reserved(&mut ledger, &mut fresh_reservation, fresh_source, 0x5000,
+        bindings.bind_reserved(&mut ledger, &mut fresh_reservation, fresh_source, kernel_header(0x5000),
             requestor_witness(8), Owner(42)).unwrap();
         assert_eq!(bindings.checked_current(&ledger, fresh_source, 0x5000)
             .unwrap().map(|owner| owner.0), Some(42));
@@ -516,7 +599,7 @@ mod tests {
         let source = SourceIrpForwardIdentity::new(ticket, allocation).unwrap();
         let mut bindings = SourceIrpRequestorBindings::new();
         let mut reservation = bindings.reserve_slot().unwrap();
-        bindings.bind_reserved(&mut ledger, &mut reservation, source, 0x5000,
+        bindings.bind_reserved(&mut ledger, &mut reservation, source, kernel_header(0x5000),
             requestor_witness(7), Owner(41)).unwrap();
         assert_eq!(bindings.checked_current(&ledger, source, 0x5000)
             .unwrap().map(|owner| owner.0), Some(41));

@@ -10,6 +10,12 @@ use nt_status::NtStatus;
 use crate::source_irp_ledger::{SourceIrpAllocation, SourceIrpLedger};
 use crate::{DeviceId, HostedDevicePointerRegistration, HostedDomainIdentity, IoManager};
 
+mod hosted_publication;
+pub use hosted_publication::{
+    HostedForwardPublicationEffect, HostedForwardPublicationOutcome,
+    HostedForwardSourcePin, PendingHostedForwardPublication,
+};
+
 /// `IO_TYPE_IRP`.
 const IO_TYPE_IRP: i16 = 6;
 const IRP_BYTES: u64 = core::mem::size_of::<Irp>() as u64;

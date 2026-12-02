@@ -33,6 +33,30 @@ impl HostedForwardDispatchReply {
     }
 }
 
+/// The lane's service reply binds an accepted disposition to one root-owned forward token.
+/// A rejected call has no target effect and therefore carries no token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedForwardLaneReply {
+    pub disposition: HostedForwardDispatchReply,
+    pub token: Option<core::num::NonZeroU64>,
+}
+
+impl HostedForwardLaneReply {
+    pub fn decode(status: i32, disposition: u64, token: u64) -> Option<Self> {
+        match HostedForwardDispatchReply::decode(status, disposition)? {
+            HostedForwardDispatchReply::Rejected(status) if token == 0 => Some(Self {
+                disposition: HostedForwardDispatchReply::Rejected(status), token: None,
+            }),
+            accepted @ (HostedForwardDispatchReply::InlineTerminal(_)
+                | HostedForwardDispatchReply::Pending) => Some(Self {
+                disposition: accepted,
+                token: Some(core::num::NonZeroU64::new(token)?),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Source output publication is distinct from the provider's dispatch return.
 /// A genuine Pending dispatch returns before completion without publishing source output.
 pub const fn hosted_forward_dispatch_reply_ready(
@@ -150,6 +174,29 @@ impl HostedForwardInlineHold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_reply_retains_exact_accepted_token_and_rejects_malformed_shapes() {
+        use core::num::NonZeroU64;
+        let pending = nt_status::NtStatus::PENDING.raw();
+        assert_eq!(HostedForwardLaneReply::decode(0, 1, 17), Some(HostedForwardLaneReply {
+            disposition: HostedForwardDispatchReply::InlineTerminal(0),
+            token: NonZeroU64::new(17),
+        }));
+        assert_eq!(HostedForwardLaneReply::decode(pending, 2, 19), Some(HostedForwardLaneReply {
+            disposition: HostedForwardDispatchReply::Pending,
+            token: NonZeroU64::new(19),
+        }));
+        assert_eq!(HostedForwardLaneReply::decode(-1, 0, 0), Some(HostedForwardLaneReply {
+            disposition: HostedForwardDispatchReply::Rejected(-1), token: None,
+        }));
+        for (status, disposition, token) in [
+            (0, 1, 0), (pending, 2, 0), (-1, 0, 17),
+            (pending, 1, 17), (0, 2, 17), (0, 3, 17),
+        ] {
+            assert_eq!(HostedForwardLaneReply::decode(status, disposition, token), None);
+        }
+    }
 
     #[test]
     fn rejection_and_inline_terminal_keep_their_existing_publication_boundaries() {

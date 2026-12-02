@@ -74,6 +74,67 @@ impl IrpTransport for PrimaryPumpIrpTransport {
     }
 }
 
+/// One target IRQ lane's root-staged pool ranges. The root owns both exact physical pins across
+/// this dispatch; the worker only copies between those ranges and its newly built IRP packet.
+pub(super) struct LaneIrpTransport {
+    pub(super) transfer: nt_hosted_runtime::HostedIrqIrpBankTransfer,
+}
+
+impl IrpTransport for LaneIrpTransport {
+    unsafe fn pull_input(&self, irp_id: u64, dst: u64, len: u64) -> bool {
+        if irp_id != self.transfer.irp_id || dst == 0 || len != self.transfer.input_len {
+            return false;
+        }
+        let Ok(len) = usize::try_from(len) else { return false };
+        core::ptr::copy(self.transfer.input_address as *const u8, dst as *mut u8, len);
+        true
+    }
+
+    unsafe fn pull_output(&self, irp_id: u64, dst: u64, len: u64) -> bool {
+        if irp_id != self.transfer.irp_id || dst == 0 || len != self.transfer.output_len {
+            return false;
+        }
+        let Ok(len) = usize::try_from(len) else { return false };
+        core::ptr::copy(self.transfer.output_address as *const u8, dst as *mut u8, len);
+        true
+    }
+
+    unsafe fn bind_packet(&self, owner_node: u64, irp_id: u64, irp: u64) -> Result<PacketBinding, i32> {
+        if owner_node == 0 || irp_id != self.transfer.irp_id || irp == 0 {
+            self.packet_binding_violation(irp, irp_id);
+        }
+        let Some(result) = hosted_irq_lane_request(
+            nt_hosted_runtime::HostedIrqServiceKind::BindProjectedIrp,
+            FSD_SERVICE_SOURCE_IRP_LABEL,
+            &[owner_node, irp_id, irp],
+        ) else {
+            self.packet_binding_violation(irp, owner_node);
+        };
+        match nt_hosted_runtime::HostedIrqProjectedBindReply::decode(result) {
+            nt_hosted_runtime::HostedIrqProjectedBindReply::Refused(status) => Err(status),
+            nt_hosted_runtime::HostedIrqProjectedBindReply::Bound { ticket, generation } => {
+                Ok(PacketBinding { ticket, generation })
+            }
+            nt_hosted_runtime::HostedIrqProjectedBindReply::Malformed => {
+                self.packet_binding_violation(irp, result.value_count as u64)
+            }
+        }
+    }
+
+    unsafe fn packet_binding_violation(&self, irp: u64, detail: u64) -> ! {
+        crate::provider_bugcheck::report(0xc4, [FSD_SERVICE_SOURCE_IRP_LABEL, 31, irp, detail])
+    }
+
+    unsafe fn push_output(&self, irp_id: u64, src: u64, len: u64) -> bool {
+        if irp_id != self.transfer.irp_id || src == 0 || len > self.transfer.output_len {
+            return false;
+        }
+        let Ok(len) = usize::try_from(len) else { return false };
+        core::ptr::copy(src as *const u8, self.transfer.output_address as *mut u8, len);
+        true
+    }
+}
+
 /// Pulls `len` bytes in ARG-window chunks through `service_label` op 3.
 unsafe fn pull_request_bytes(service_label: u64, transfer_id: u64, dst: u64, len: u64) -> bool {
     let arg = hosted_provider_export_lane::current_component_arg()

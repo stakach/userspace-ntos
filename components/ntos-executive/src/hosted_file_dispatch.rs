@@ -16,6 +16,53 @@ use nt_io_manager::detached_file_irp::{
 /// Root's completion-storage selector copies the retained Type3InputBuffer before ACK.
 pub(super) const FSD_DISPATCH_COPY_MUTABLE_INPUT: u64 = super::FSD_DISPATCH_COPY_MUTABLE_INPUT;
 
+/// The canonical IRP's original route and physical completion store. Driver IDs
+/// are consulted once, before target publication; later controls use these exact
+/// instance/domain identities even if registration changes.
+#[derive(Clone, Copy)]
+pub(super) struct CapturedCompletionStore {
+    route_index: usize,
+    route_instance: DriverInstance,
+    route_domain: HostedDomainIdentity,
+    storage_index: usize,
+    storage_instance: DriverInstance,
+    storage_domain: HostedDomainIdentity,
+}
+
+pub(super) fn capture_exact_completion_store(
+    route: nt_io_manager::detached_file_irp::ExternalFileIrpRoute,
+) -> Option<CapturedCompletionStore> {
+    let (route_index, route_instance) = instance_by_driver_id(route.driver_id().raw())?;
+    let route_domain = instance_domain_identity(route_instance)?;
+    let storage_index = hosted_completion_storage_instance(route_index);
+    let storage_instance = instance(storage_index)?;
+    let storage_domain = instance_domain_identity(storage_instance)?;
+    (route_instance.ready && storage_instance.ready
+        && io_manager_mut().hosted_domain_identity(route_domain.domain_id) == Some(route_domain)
+        && io_manager_mut().hosted_domain_identity(storage_domain.domain_id) == Some(storage_domain))
+        .then_some(CapturedCompletionStore {
+            route_index, route_instance, route_domain,
+            storage_index, storage_instance, storage_domain,
+        })
+}
+
+impl CapturedCompletionStore {
+    pub(super) fn current(self) -> bool {
+        let exact = |index: usize, captured: DriverInstance, domain: HostedDomainIdentity| {
+            instance(index).is_some_and(|current| current.ready
+                && current.driver_id == captured.driver_id
+                && current.pml4 == captured.pml4
+                && current.exec_pool_va == captured.exec_pool_va
+                && current.exec_shared_va == captured.exec_shared_va
+                && instance_domain_identity(current) == Some(domain)
+                && io_manager_mut().hosted_domain_identity(domain.domain_id) == Some(domain))
+        };
+        exact(self.route_index, self.route_instance, self.route_domain)
+            && exact(self.storage_index, self.storage_instance, self.storage_domain)
+            && unsafe { hosted_provider_dispatch_route_for_instance(self.storage_index) }.is_none()
+    }
+}
+
 const SCSI_EXECUTE_REFUSAL_STAGES: [&[u8]; 3] =
     [b"prepare", b"reserve-data", b"dispatch-busy"];
 static SCSI_EXECUTE_REFUSALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -644,6 +691,34 @@ pub(super) fn acknowledge(
     invocation.acknowledged(outcome)
 }
 
+pub(super) fn acknowledge_kept_exact(
+    invocation: ExternalFileIrpAckInvocation,
+    store: CapturedCompletionStore,
+)
+    -> KeptControl<ExternalFileIrpAckInvocation, ExternalFileIrpCompletionReturn>
+{
+    match control_kept_exact_storage(store, invocation.irp_id(), FSD_DISPATCH_ACK_COMPLETION,
+        0, &mut []) {
+        hosted_backend_pumps::BackendDispatch::Returned(result) =>
+            KeptControl::Returned(invocation.acknowledged(acknowledgement_result(result))),
+        hosted_backend_pumps::BackendDispatch::Pending(ticket) =>
+            KeptControl::Pending { invocation, ticket },
+    }
+}
+
+pub(super) fn acknowledge_collected(invocation: ExternalFileIrpAckInvocation,
+    result: HostedIrpTransportResult, output: &[u8]) -> ExternalFileIrpCompletionReturn
+{
+    let outcome = if output.is_empty() {
+        acknowledgement_result(result)
+    } else {
+        ExternalFileIrpAcknowledgement::Indeterminate {
+            transport_status: nt_status::NtStatus::INVALID_PARAMETER,
+        }
+    };
+    invocation.acknowledged(outcome)
+}
+
 pub(super) fn cancel(invocation: ExternalFileIrpCancelInvocation) -> ExternalFileIrpCancelReturn {
     let Some((instance_index, _)) = instance_by_driver_id(invocation.route().driver_id().raw())
     else {
@@ -682,28 +757,10 @@ pub(super) fn cancel(invocation: ExternalFileIrpCancelInvocation) -> ExternalFil
     invocation.returned(outcome)
 }
 
-pub(super) fn copy(mut invocation: ExternalFileIrpCopyInvocation) -> ExternalFileIrpCopyReturn {
-    let Some((instance_index, _)) = instance_by_driver_id(invocation.route().driver_id().raw())
-    else {
-        return invocation.returned(ExternalFileIrpCopyOutcome::NotEntered {
-            status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
-        });
-    };
-    let irp_id = invocation.irp_id();
-    let offset = invocation.offset() as u64;
-    let requested_len = invocation.requested_len();
-    let result = control(
-        instance_index,
-        irp_id,
-        if invocation.capture_kind() == ExternalFileIrpOutputCapture::MethodNeitherInput {
-            FSD_DISPATCH_COPY_MUTABLE_INPUT
-        } else {
-            FSD_DISPATCH_COPY_COMPLETION
-        },
-        offset,
-        invocation.staging_mut(),
-    );
-    let outcome = match result {
+fn copy_outcome(result: HostedIrpTransportResult, requested_len: usize)
+    -> ExternalFileIrpCopyOutcome
+{
+    match result {
         HostedIrpTransportResult::NotDispatched { status } => {
             ExternalFileIrpCopyOutcome::NotEntered { status }
         }
@@ -725,8 +782,72 @@ pub(super) fn copy(mut invocation: ExternalFileIrpCopyInvocation) -> ExternalFil
         HostedIrpTransportResult::Returned { .. } => ExternalFileIrpCopyOutcome::Indeterminate {
             transport_status: nt_status::NtStatus::INVALID_PARAMETER,
         },
+    }
+}
+
+fn copy_operation(invocation: &ExternalFileIrpCopyInvocation) -> u64 {
+    if invocation.capture_kind() == ExternalFileIrpOutputCapture::MethodNeitherInput {
+        FSD_DISPATCH_COPY_MUTABLE_INPUT
+    } else {
+        FSD_DISPATCH_COPY_COMPLETION
+    }
+}
+
+pub(super) fn copy(mut invocation: ExternalFileIrpCopyInvocation) -> ExternalFileIrpCopyReturn {
+    let Some((instance_index, _)) = instance_by_driver_id(invocation.route().driver_id().raw())
+    else {
+        return invocation.returned(ExternalFileIrpCopyOutcome::NotEntered {
+            status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
+        });
     };
-    invocation.returned(outcome)
+    let irp_id = invocation.irp_id();
+    let offset = invocation.offset() as u64;
+    let operation = copy_operation(&invocation);
+    let result = control(instance_index, irp_id, operation, offset, invocation.staging_mut());
+    let requested_len = invocation.requested_len();
+    invocation.returned(copy_outcome(result, requested_len))
+}
+
+/// The canonical invocation and its move-only native continuation must stay
+/// together when a completion-storage control enters and then yields.
+#[must_use = "retain the invocation and backend ticket until the exact control returns"]
+pub(super) enum KeptControl<I, R> {
+    Returned(R),
+    Pending { invocation: I, ticket: nt_hosted_runtime::BackendTicket },
+}
+
+pub(super) fn copy_kept_exact(
+    mut invocation: ExternalFileIrpCopyInvocation,
+    store: CapturedCompletionStore,
+)
+    -> KeptControl<ExternalFileIrpCopyInvocation, ExternalFileIrpCopyReturn>
+{
+    let irp_id = invocation.irp_id();
+    let offset = invocation.offset() as u64;
+    let operation = copy_operation(&invocation);
+    let result = control_kept_exact_storage(store, irp_id, operation, offset,
+        invocation.staging_mut());
+    match result {
+        hosted_backend_pumps::BackendDispatch::Returned(result) => {
+            let requested_len = invocation.requested_len();
+            KeptControl::Returned(invocation.returned(copy_outcome(result, requested_len)))
+        }
+        hosted_backend_pumps::BackendDispatch::Pending(ticket) =>
+            KeptControl::Pending { invocation, ticket },
+    }
+}
+
+pub(super) fn copy_collected(mut invocation: ExternalFileIrpCopyInvocation,
+    result: HostedIrpTransportResult, output: &[u8]) -> ExternalFileIrpCopyReturn
+{
+    let requested_len = invocation.requested_len();
+    if output.len() != requested_len {
+        return invocation.returned(ExternalFileIrpCopyOutcome::Indeterminate {
+            transport_status: nt_status::NtStatus::INVALID_PARAMETER,
+        });
+    }
+    invocation.staging_mut().copy_from_slice(output);
+    invocation.returned(copy_outcome(result, requested_len))
 }
 
 pub(super) fn acknowledgement_result(
@@ -872,6 +993,41 @@ pub(super) fn control_kept(
             storage_instance, operation, 0, 0, irp_id.raw(), 0, offset, 0, 0, None, &[], output,
             crate::initial_system_driver_caller(),
             control_tail(instance_index, irp_id, operation),
+        )
+    }
+    .unwrap_or(hosted_backend_pumps::BackendDispatch::Returned(
+        HostedIrpTransportResult::NotDispatched {
+            status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
+        },
+    ))
+}
+
+/// A #426 forwarded READ keeps the original completion store across every
+/// Pending turn. A changed route or recycled storage slot is a no-effect
+/// refusal; an already entered backend ticket remains with its invocation.
+pub(super) fn control_kept_exact_storage(
+    store: CapturedCompletionStore,
+    irp_id: IrpId,
+    operation: u64,
+    offset: u64,
+    output: &mut [u8],
+) -> hosted_backend_pumps::BackendDispatch {
+    if !matches!(operation,
+        FSD_DISPATCH_ACK_COMPLETION | FSD_DISPATCH_COPY_COMPLETION
+            | FSD_DISPATCH_COPY_MUTABLE_INPUT)
+        || irp_id.raw() == 0 || !store.current()
+    {
+        return hosted_backend_pumps::BackendDispatch::Returned(
+            HostedIrpTransportResult::NotDispatched {
+                status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
+            },
+        );
+    }
+    unsafe {
+        hosted_backend_pumps::dispatch_exact(
+            store.storage_index, operation, 0, 0, irp_id.raw(), 0, offset, 0, 0,
+            None, &[], output, crate::initial_system_driver_caller(),
+            control_tail(store.route_index, irp_id, operation),
         )
     }
     .unwrap_or(hosted_backend_pumps::BackendDispatch::Returned(

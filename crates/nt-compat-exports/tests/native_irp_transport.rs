@@ -29,6 +29,13 @@ struct Effects {
 }
 
 impl<'ast> Visit<'ast> for Effects {
+    fn visit_expr_struct(&mut self, value: &'ast syn::ExprStruct) {
+        if let Some(name) = value.path.segments.last() {
+            self.paths.push(name.ident.to_string());
+        }
+        syn::visit::visit_expr_struct(self, value);
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let Expr::Path(path) = &*call.func {
             self.calls.push(path.path.segments.last().unwrap().ident.to_string());
@@ -164,6 +171,45 @@ fn primary_pump_transport_keeps_the_original_labels() {
     let pull = function(&transport, "pull_request_bytes");
     let pull = effects(pull);
     assert!(pull.calls.iter().any(|call| call == "call_on4"));
+}
+
+#[test]
+fn irq_irp_dispatch_uses_exact_bank_transfer_and_typed_packet_bind() {
+    let transport = source("hosted_irp_transport.rs");
+    let lane_impl = transport.items.iter().find_map(|item| match item {
+        Item::Impl(value)
+            if matches!(&*value.self_ty, Type::Path(ty)
+                if ty.path.is_ident("LaneIrpTransport"))
+                && value.trait_.as_ref().is_some_and(|(_, path, _)|
+                    path.is_ident("IrpTransport")) => Some(value),
+        _ => None,
+    }).expect("IRQ worker must have a distinct IrpTransport");
+    let method = |name: &str| {
+        lane_impl.items.iter().find_map(|item| match item {
+            ImplItem::Fn(value) if value.sig.ident == name => {
+                let mut effects = Effects::default();
+                effects.visit_block(&value.block);
+                Some(effects)
+            }
+            _ => None,
+        }).expect("IRQ transport method")
+    };
+    for name in ["pull_input", "pull_output", "push_output"] {
+        let body = method(name);
+        assert!(!body.calls.iter().any(|call|
+            ["pull_request_bytes", "pool_push_request_bytes", "call_on4", "call_on4_raw"]
+                .contains(&call.as_str())), "IRQ {name} cannot cross the primary channel");
+    }
+    let bind = method("bind_packet");
+    assert!(bind.paths.iter().any(|path| path == "BindProjectedIrp"));
+    assert!(bind.calls.iter().any(|call| call == "hosted_irq_lane_request"));
+    assert!(!bind.calls.iter().any(|call| call == "call_on4_raw"));
+
+    let driver = source("driver_launch.rs");
+    let invoke = effects(function(&driver, "hosted_irq_lane_invoke"));
+    assert!(invoke.paths.iter().any(|path| path == "IrpDispatch"));
+    assert!(invoke.paths.iter().any(|path| path == "LaneIrpTransport"));
+    assert!(invoke.calls.iter().any(|call| call == "run_irp_with_bank"));
 }
 
 fn is_dyn_transport(argument: &FnArg) -> bool {

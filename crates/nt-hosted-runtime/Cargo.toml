@@ -17,6 +17,8 @@ nt-user-callback.workspace = true
 nt-io-completion.workspace = true
 nt-status.workspace = true
 nt-pnp-context = { path = "../nt-pnp-context" }
+nt-io-abi.workspace = true
+bytemuck = { version = "1", default-features = false }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

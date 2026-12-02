@@ -440,7 +440,9 @@ dependencies = [
 name = "nt-hosted-runtime"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "nt-hal-abi",
+ "nt-io-abi",
  "nt-io-completion",
  "nt-pnp-context",
  "nt-status",

@@ -644,6 +644,39 @@ pub(super) unsafe fn pin_temporary_pool_range(
     })
 }
 
+/// Allocate and pin one root-owned target IRP buffer under the catalog-to-pool lock order.
+/// The address is never published until its exact physical row and generation are retained.
+pub(super) unsafe fn allocate_temporary_pool_range(
+    inst: DriverInstance,
+    bytes: u64,
+) -> Result<TemporaryPoolPin, nt_status::NtStatus> {
+    if bytes == 0 { return Err(nt_status::NtStatus::INVALID_PARAMETER); }
+    let _durable = crate::allocator::enter_durable();
+    let _guard = lock();
+    let domain = validate_arena(inst)?;
+    temporary_pins().try_reserve(1)
+        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+    let id = unsafe { NEXT_TEMPORARY_PIN_ID };
+    let next = id.checked_add(1).ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+    let _pool = hosted_instance_pool_lock(inst.exec_pool_va)
+        .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+    let address = unsafe { hosted_instance_pool_alloc_unlocked(inst, bytes) }
+        .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+    let exact = match unsafe { allocation(inst, address) } {
+        Ok(exact) if exact.capacity >= bytes => exact,
+        _ => {
+            // The address was never published. Keep it allocated if its newly written pool
+            // header is no longer exact; freeing an uncertain header could recycle live bytes.
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
+    };
+    temporary_pins().push(TemporaryPinRow {
+        id, instance: inst, domain, allocation: exact, uncertain: false,
+    });
+    unsafe { NEXT_TEMPORARY_PIN_ID = next; }
+    Ok(TemporaryPoolPin { id, instance: inst, domain, allocation: exact, held: true })
+}
+
 /// A lost or ambiguous callback effect never permits pool reuse, even if a later address and
 /// contents appear unchanged. Keep this row until a separately proven terminal path exists.
 pub(super) fn retain_temporary_pool_pin_uncertain(pin: &TemporaryPoolPin) -> bool {

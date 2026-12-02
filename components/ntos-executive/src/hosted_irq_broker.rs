@@ -5,6 +5,10 @@
 //! typed Dispatch/Service stack to an exact outer completion.
 
 use super::*;
+use super::hosted_forward_projection::ForwardProjection;
+
+#[path = "hosted_irq_forward_owners.rs"]
+mod forwarded_irps;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HostedIrqRootDispatchOutcome {
@@ -213,6 +217,77 @@ fn fatal_service_result(status: i32) -> nt_hosted_runtime::HostedIrqArenaResult 
         value_count: 0,
         values: [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_RESULT_CAP],
     }
+}
+
+fn rejected_forward_result(status: i32) -> nt_hosted_runtime::HostedIrqArenaResult {
+    use nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply;
+    match HostedForwardDispatchReply::Rejected(status).words() {
+        Some((status, disposition)) => values_result(status, &[disposition, 0]),
+        None => fatal_service_result(STATUS_INVALID_DEVICE_REQUEST),
+    }
+}
+
+fn reject_unmaterialized_source_pin(
+    pin: nt_io_manager::forward_projection::HostedForwardSourcePin,
+    status: i32,
+) -> nt_hosted_runtime::HostedIrqArenaResult {
+    if hosted_source_irp_ledger::rollback_unentered_forward_pin(pin) {
+        rejected_forward_result(status)
+    } else {
+        fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)
+    }
+}
+
+/// Resolve the canonical target device and its driver's MajorFunction from registered, live
+/// target-domain state. The source lane's DEVICE_OBJECT and any command routine are only claims.
+/// A provider-child route whose projected object belongs to another domain is refused here until
+/// its exact provider route can be represented by the same canonical IRP projection.
+unsafe fn irq_target_irp_route(
+    projection: &IrpProjection,
+) -> Option<(usize, DriverInstance, u64, u64)> {
+    let (instance_index, inst, device_object) =
+        hosted_driver_device_route_by_device_id_for_irp(
+            projection.device_id.raw(), Some(projection.irp_id),
+        )?;
+    let domain = instance_domain_identity(inst)?;
+    if !inst.used || !inst.ready || inst.faulted
+        || inst.driver_id != projection.driver_id.raw()
+        || inst.driver_object == 0 || inst.image_frames == 0
+        || io_manager_mut().hosted_device_pointer_registration(domain, device_object)
+            .is_none_or(|registration| registration.device_id() != projection.device_id)
+        || core::ptr::read_volatile((inst.exec_shared_va + SH_DRVOBJ) as *const u64)
+            != inst.driver_object
+    {
+        return None;
+    }
+    let driver_object = hosted_pool_allocation_exec_va(
+        inst.exec_pool_va, inst.driver_object, WDM_X64_DRIVER_OBJECT_SIZE as u64,
+    )?;
+    if !major::is_valid_major(projection.major) {
+        return None;
+    }
+    let major = u64::from(projection.major);
+    let routine = core::ptr::read_unaligned(
+        driver_object.checked_add(WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64)?
+            .checked_add(major.checked_mul(core::mem::size_of::<u64>() as u64)?)?
+            as *const u64,
+    );
+    let code_end = FSD_CODE_VA.checked_add(inst.image_frames.checked_mul(0x1000)?)?;
+    if routine < FSD_CODE_VA || routine >= code_end {
+        return None;
+    }
+    Some((instance_index, inst, device_object, routine))
+}
+
+fn irq_forward_source_identity(
+    source: nt_io_manager::source_irp_ledger::SourceIrpForwardIdentity,
+) -> Option<nt_hosted_runtime::HostedIrqIrpSourceIdentity> {
+    let ticket = source.ticket();
+    let allocation = source.allocation();
+    nt_hosted_runtime::HostedIrqIrpSourceIdentity::new(
+        ticket.domain.domain_id.raw(), ticket.domain.cookie,
+        ticket.id.get(), ticket.generation.get(), allocation.component_address,
+    )
 }
 
 unsafe fn lane_view(
@@ -663,6 +738,73 @@ impl HostedIrqRootSession {
             .map_err(arena_status)?;
         self.lanes.pop();
         Ok(())
+    }
+
+    /// The target page has never been published. Only after every exact preparation and pin has
+    /// been reconciled may the source observe a retryable, no-effect CallDriver refusal.
+    unsafe fn refuse_unpublished_read(
+        &mut self,
+        mut owners: forwarded_irps::UnpublishedRead,
+        target: Option<HostedIrqPreparedTarget>,
+        status: nt_status::NtStatus,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let rollback = owners.rollback();
+        if rollback.is_err() {
+            owners.retain_uncertain();
+            core::mem::forget(owners);
+        }
+        let finish = match target {
+            Some(target) => self.finish_target_lane(target),
+            None => Ok(()),
+        };
+        if rollback.is_err() || finish.is_err() {
+            return fatal_service_result(rollback.err().or_else(|| finish.err())
+                .unwrap_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST).raw());
+        }
+        let Some((status, disposition)) =
+            nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply::Rejected(
+                status.raw(),
+            ).words()
+        else {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        };
+        values_result(status, &[disposition, 0])
+    }
+
+    unsafe fn refuse_unpublished_begun_read(
+        &mut self,
+        mut owners: forwarded_irps::ForwardedIrpOwners,
+        target: HostedIrqPreparedTarget,
+        status: nt_status::NtStatus,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let rollback = owners.rollback_unpublished_read(status);
+        if rollback.is_err() {
+            owners.retain_uncertain();
+            core::mem::forget(owners);
+        }
+        let finish = self.finish_target_lane(target);
+        if rollback.is_err() || finish.is_err() {
+            return fatal_service_result(rollback.err().or_else(|| finish.err())
+                .unwrap_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST).raw());
+        }
+        let Some((status, disposition)) =
+            nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply::Rejected(
+                status.raw(),
+            ).words()
+        else {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        };
+        values_result(status, &[disposition, 0])
+    }
+
+    fn quarantine_forwarded_irp(&self, slot: usize) {
+        if let Some(mut row) = forwarded_irps::take(slot) {
+            row.retain_uncertain();
+            row.owners_mut().retain_uncertain();
+            if let Err(row) = forwarded_irps::restore(slot, row) {
+                core::mem::forget(row);
+            }
+        }
     }
 
     unsafe fn drive_provider_dispatch(
@@ -1788,7 +1930,8 @@ impl HostedIrqRootSession {
             || command.target_domain_cookie != lane.identity.domain_cookie
             || command.authority_cookie != 0
             || (!self.has_dpc_dispatch_grant(lane, command.grant)
-                && !lane_has_service_grant(lane, command.grant))
+                && !lane_has_service_grant(lane, command.grant)
+                && !self.active_forwarded_irp_service(lane_index, command.grant))
         {
             return Err(refused);
         }
@@ -1800,6 +1943,25 @@ impl HostedIrqRootSession {
             return Err(refused);
         }
         Ok((lane.projection_instance, inst))
+    }
+
+    /// Nested services from a target MajorFunction carry the grant minted by its exact active
+    /// root dispatch. The parked service token plus the last call frame form a service cursor;
+    /// only the durable source-backed row can authenticate that cursor and grant together.
+    fn active_forwarded_irp_service(
+        &self,
+        lane_index: usize,
+        grant: nt_hosted_runtime::HostedIrqGrantIdentity,
+    ) -> bool {
+        let Some(state) = self.lanes.get(lane_index) else { return false; };
+        let Some(service) = state.parked_services.last().copied() else { return false; };
+        let Some(frame) = self.call_frames.iter().rev().find(|frame| {
+            frame.target == state.lane.identity && frame.dispatch.depth == service.depth
+        }) else { return false; };
+        let Some(cursor) = nt_hosted_runtime::HostedIrqServiceCursor::new(
+            state.lane.identity, state.transaction, frame.dispatch, service,
+        ) else { return false; };
+        forwarded_irps::permits_target_service(cursor, grant)
     }
 
     /// `HalMakeBeep` from the lane's DPC.
@@ -1890,6 +2052,9 @@ impl HostedIrqRootSession {
         lane_index: usize,
         command: nt_hosted_runtime::HostedIrqServiceCommand,
     ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        use nt_io_manager::forward_projection::{
+            HostedForwardPublicationEffect, HostedForwardPublicationOutcome,
+        };
         use nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply;
         let (index, inst) = match self.lane_driver(lane_index, command, FSD_SERVICE_SOURCE_IRP_LABEL) {
             Ok(driver) => driver,
@@ -1899,14 +2064,543 @@ impl HostedIrqRootSession {
             return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
         };
         let [device, irp, ..] = command.arguments;
-        let status = match hosted_source_irp_ledger::admit_call_driver(source, irp, device) {
-            Ok(_) => STATUS_INVALID_DEVICE_REQUEST,
-            Err(refusal) => refusal.status().raw(),
+        let admission = match hosted_source_irp_ledger::admit_call_driver(source, irp, device) {
+            Ok(admission) => admission,
+            Err(refusal) => return rejected_forward_result(refusal.status().raw()),
         };
-        let (status, disposition) = HostedForwardDispatchReply::Rejected(status)
-            .words()
-            .expect("a refusal is never STATUS_PENDING");
-        values_result(status, &[disposition, 0])
+        if admission.major != major::IRP_MJ_READ {
+            return rejected_forward_result(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let pin = match hosted_source_irp_ledger::pin_admitted_forward(source, admission) {
+            Ok(pin) => pin,
+            Err(refusal) => return rejected_forward_result(refusal.status().raw()),
+        };
+        let captured = match hosted_read_capture::capture_admitted(source, pin, device) {
+            Ok(captured) => captured,
+            Err((error, pin)) => return reject_unmaterialized_source_pin(
+                pin, hosted_read_capture::CapturedSourceRead::refusal_status(error)),
+        };
+        let mut unpublished = forwarded_irps::UnpublishedRead::new(
+            captured, None, nt_types::AccessMode::KernelMode,
+        );
+        let reference = match unpublished.source.as_ref().unwrap().admitted_pin() {
+            Ok(pin) => hosted_source_irp_ledger::duplicate_forward_requestor(pin),
+            Err(error) => Err(hosted_read_capture::CapturedSourceRead::refusal_status(error)),
+        };
+        let (requestor, requestor_mode) = match reference {
+            Ok(reference) => reference,
+            Err(status) => return self.refuse_unpublished_read(
+                unpublished, None, nt_status::NtStatus(status)),
+        };
+        unpublished.requestor = requestor;
+        unpublished.requestor_mode = requestor_mode;
+        let requestor_tid = unpublished.requestor.as_ref()
+            .map_or(0, |reference| reference.thread_lifetime().thread_id());
+        let prepared = match unpublished.source.as_ref().unwrap()
+            .target_request(&(), u64::from(requestor_tid)).prepare_irq()
+        {
+            Ok(prepared) => prepared,
+            Err(status) => return self.refuse_unpublished_read(unpublished, None, status),
+        };
+        unpublished.prepared = Some(prepared);
+        unpublished.completion_store = hosted_file_dispatch::capture_exact_completion_store(
+            unpublished.prepared.as_ref().unwrap().route(),
+        );
+        if unpublished.completion_store.is_none() {
+            return self.refuse_unpublished_read(
+                unpublished, None, nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+        }
+        let Some((target_index, target_inst, device_object, routine)) =
+            irq_target_irp_route(unpublished.prepared.as_ref().unwrap().projection())
+        else {
+            return self.refuse_unpublished_read(
+                unpublished, None, nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        };
+        let Some(target_domain) = instance_domain_identity(target_inst) else {
+            return self.refuse_unpublished_read(
+                unpublished, None, nt_status::NtStatus::INVALID_HANDLE);
+        };
+        if target_domain != admission.target_domain {
+            return self.refuse_unpublished_read(
+                unpublished, None, nt_status::NtStatus::INVALID_HANDLE);
+        }
+        let Some(target_generation) = hosted_irq_lane_generation(target_index, target_domain) else {
+            return self.refuse_unpublished_read(
+                unpublished, None, nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+        };
+        let target_lane = match lane_view_for_domain(target_index, target_domain, target_generation) {
+            Ok(lane) => lane,
+            Err(status) => return self.refuse_unpublished_read(unpublished, None, status),
+        };
+        let target = match self.prepare_target_lane(
+            target_lane, nt_hosted_runtime::HostedIrqTransactionClass::Callback,
+        ) {
+            Ok(target) => target,
+            Err(status) => return self.refuse_unpublished_read(unpublished, None, status),
+        };
+        if let Some(reference) = unpublished.requestor.as_ref() {
+            if let Err(status) = driver_ps_context::project_irp_referenced_caller(target_inst, reference) {
+                return self.refuse_unpublished_read(
+                    unpublished, Some(target), nt_status::NtStatus(status as i32));
+            }
+        }
+        let input_len = unpublished.prepared.as_ref().unwrap().buffers().input().len();
+        let output_len = unpublished.prepared.as_ref().unwrap().buffers().output().len();
+        let request = match hosted_irp_dispatch_request(
+            target_index, unpublished.prepared.as_ref().unwrap().projection(),
+            input_len, output_len,
+        ) {
+            Ok(request) => request,
+            Err(status) => return self.refuse_unpublished_read(unpublished, Some(target), status),
+        };
+        let target_transaction = self.lanes[target.lane_index].transaction;
+        let input = match hosted_irq_irp_pool::TargetIrpPoolPin::allocate_zeroed(
+            target_index, target_inst, target_lane.identity, input_len,
+        ) {
+            Ok(pin) => pin,
+            Err(status) => return self.refuse_unpublished_read(unpublished, Some(target), status),
+        };
+        unpublished.input = Some(input);
+        let output = match hosted_irq_irp_pool::TargetIrpPoolPin::allocate_zeroed(
+            target_index, target_inst, target_lane.identity, output_len,
+        ) {
+            Ok(pin) => pin,
+            Err(status) => return self.refuse_unpublished_read(unpublished, Some(target), status),
+        };
+        unpublished.output = Some(output);
+        if let Err(status) = unpublished.input.as_ref().unwrap()
+            .write(unpublished.prepared.as_ref().unwrap().buffers().input())
+        {
+            return self.refuse_unpublished_read(unpublished, Some(target), status);
+        }
+        let boundary = core::ptr::read_volatile(
+            (target_inst.exec_shared_va + SH_SEH_FOREIGN_CALL2_VA) as *const u64,
+        );
+        let mut mapper = nt_hosted_runtime::HostedIrqRootBankMapper::new(
+            &target_lane.arena().control,
+            &target_lane.arena().dispatch[target.depth as usize], target.depth,
+        );
+        let input = unpublished.input.take().unwrap();
+        let output = unpublished.output.take().unwrap();
+        match nt_hosted_runtime::HostedIrqIrpBank::stage(
+            &mut mapper, target_lane.identity, target_transaction, target.depth,
+            request, device_object, request.file_id, requestor_tid, boundary, input, output,
+        ) {
+            Ok(bank) => unpublished.bank = Some(bank),
+            Err((_, input, output)) => {
+                unpublished.input = Some(input);
+                unpublished.output = Some(output);
+                return self.refuse_unpublished_read(
+                    unpublished, Some(target), nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+            }
+        }
+        let prepared = unpublished.prepared.take().unwrap();
+        let invocation = match io_manager_mut().begin_prepared_external_file_irp(prepared) {
+            Ok(invocation) => invocation,
+            Err(rejection) => {
+                let (status, prepared) = rejection.into_parts();
+                unpublished.prepared = Some(prepared);
+                return self.refuse_unpublished_read(unpublished, Some(target), status);
+            }
+        };
+        let mut owners = match unpublished.into_forwarded(
+            invocation, target_index, target_inst, target_lane.identity, target_transaction,
+        ) {
+            Ok(owners) => owners,
+            Err((unpublished, invocation)) => {
+                core::mem::forget((unpublished, invocation));
+                return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+            }
+        };
+        let Some(source_identity) = irq_forward_source_identity(owners.source.source_identity()) else {
+            owners.retain_uncertain();
+            core::mem::forget(owners);
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        };
+        let canonical_id = owners.canonical.as_ref().unwrap().irp_id().raw();
+        let slot = match forwarded_irps::reserve(source_identity, canonical_id) {
+            Ok(slot) => slot,
+            Err(status) => return self.refuse_unpublished_begun_read(owners, target, status),
+        };
+        let source_lane = match self.lane(lane_index) {
+            Ok(lane) => lane,
+            Err(status) => return self.refuse_unpublished_begun_read(owners, target, status),
+        };
+        let source_irql = match source_lane.arena().control.current_irql(source_lane.identity) {
+            Ok(irql) => irql,
+            Err(error) => return self.refuse_unpublished_begun_read(
+                owners, target, arena_status(error)),
+        };
+        let Some(grant) = nt_hosted_runtime::HostedIrqGrantIdentity::for_lane(
+            target_lane.identity, source_identity.source_ticket_id,
+        ) else {
+            return self.refuse_unpublished_begun_read(
+                owners, target, nt_status::NtStatus::INVALID_HANDLE);
+        };
+        let Some(source_service) = self.lanes[lane_index].parked_services.last().copied() else {
+            return self.refuse_unpublished_begun_read(
+                owners, target, nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        };
+        if let Err(_) = self.call_frames.try_reserve(1) {
+            return self.refuse_unpublished_begun_read(
+                owners, target, nt_status::NtStatus::INSUFFICIENT_RESOURCES);
+        }
+        let dispatch_command = nt_hosted_runtime::HostedIrqDispatchCommand {
+            kind: nt_hosted_runtime::HostedIrqDispatchKind::IrpDispatch,
+            work_id: canonical_id, routine, object: device_object, context: 0,
+            entry_irql: source_irql, synchronize_irql: source_irql,
+            grant, argument_count: 0,
+            arguments: [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
+        };
+        let pin = match owners.source.take_admitted_publication_pin() {
+            Ok(pin) => pin,
+            Err(error) => return self.refuse_unpublished_begun_read(owners, target,
+                nt_status::NtStatus(hosted_read_capture::CapturedSourceRead::refusal_status(error))),
+        };
+        let publication = pin.publish(|identity| {
+            if irq_forward_source_identity(identity) != Some(source_identity) {
+                return HostedForwardPublicationEffect::NoEffect(nt_status::NtStatus::INVALID_HANDLE);
+            }
+            match target_lane.arena().dispatch[target.depth as usize].root_publish_irp(
+                &target_lane.arena().control, target_lane.identity, target_transaction,
+                target.depth, dispatch_command, source_identity, canonical_id, source_irql,
+            ) {
+                Ok(dispatch) => HostedForwardPublicationEffect::Accepted(dispatch),
+                Err(error) => HostedForwardPublicationEffect::NoEffect(arena_status(error)),
+            }
+        });
+        let dispatch_owner = match hosted_source_irp_ledger::reconcile_forward_publication(publication) {
+            HostedForwardPublicationOutcome::Accepted(dispatch_owner, pin) => {
+                if let Err((_, pin)) = owners.source.accept_published_pin(pin) {
+                    owners.retain_uncertain();
+                    core::mem::forget((owners, pin));
+                    return fatal_service_result(STATUS_INVALID_HANDLE);
+                }
+                dispatch_owner
+            }
+            HostedForwardPublicationOutcome::Refused(status) => {
+                if owners.source.accept_no_effect_publication().is_err() {
+                    owners.retain_uncertain();
+                    core::mem::forget(owners);
+                    return fatal_service_result(STATUS_INVALID_HANDLE);
+                }
+                owners.source_released = true;
+                return self.refuse_unpublished_begun_read(owners, target, status);
+            }
+            HostedForwardPublicationOutcome::Uncertain(status, pin)
+            | HostedForwardPublicationOutcome::RollbackFailed(status, pin, _) => {
+                owners.retain_uncertain();
+                core::mem::forget((owners, pin));
+                return fatal_service_result(status.raw());
+            }
+        };
+        let dispatch = dispatch_owner.dispatch();
+        if !owners.bank.bind_dispatch(dispatch) {
+            owners.retain_uncertain();
+            core::mem::forget(owners);
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let token = core::num::NonZeroU64::new(source_identity.source_ticket_id)
+            .expect("source ticket is nonzero");
+        let row = nt_hosted_runtime::HostedIrqRetainedIrp::new(dispatch_owner, token, owners);
+        if let Err(row) = forwarded_irps::retain_forwarded_irp(slot, row) {
+            row.owners().retain_uncertain();
+            core::mem::forget(row);
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let frame = match self.push_call_frame(lane_index, source_service, target.lane_index, dispatch) {
+            Ok(frame) => frame,
+            Err(status) => {
+                self.quarantine_forwarded_irp(slot);
+                return fatal_service_result(status.raw());
+            }
+        };
+        let result = self.drive_dispatch(target.lane_index, dispatch);
+        let popped = self.pop_call_frame(frame);
+        if result.is_err() || popped.is_err() {
+            self.quarantine_forwarded_irp(slot);
+            return fatal_service_result(result.err().or_else(|| popped.err())
+                .unwrap_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST).raw());
+        }
+        if let Err(status) = self.finish_target_lane(target) {
+            self.quarantine_forwarded_irp(slot);
+            return fatal_service_result(status.raw());
+        }
+        let reply = nt_hosted_runtime::HostedIrqIrpTargetReply::decode(result.unwrap());
+        let Some(mut row) = forwarded_irps::take(slot) else {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        };
+        let source = row.dispatch().source();
+        match reply {
+            nt_hosted_runtime::HostedIrqIrpTargetReply::NoEntry { status } => {
+                if !row.observe_target_no_entry(dispatch)
+                    || row.owners_mut().rollback_published_no_entry(
+                        dispatch, nt_status::NtStatus(status)).is_err()
+                {
+                    row.retain_uncertain();
+                    row.owners().retain_uncertain();
+                    if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+                    return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+                }
+                match forwarded_irps::retire_no_entry(slot, row) {
+                    Ok(_owners) => rejected_forward_result(status),
+                    Err(row) => {
+                        if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+                        fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)
+                    }
+                }
+            }
+            nt_hosted_runtime::HostedIrqIrpTargetReply::EnteredTerminal { status, information } => {
+                if !row.observe_target_terminal(dispatch)
+                    || row.owners_mut().settle_inline_read(status as u32, information).is_err()
+                    || !row.publish_source_terminal(source)
+                {
+                    row.retain_uncertain();
+                    row.owners().retain_uncertain();
+                    if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+                    return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+                }
+                if let Err(row) = forwarded_irps::restore(slot, row) {
+                    core::mem::forget(row);
+                    return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+                }
+                let (status, disposition) = HostedForwardDispatchReply::InlineTerminal(status)
+                    .words().expect("typed terminal is not STATUS_PENDING");
+                values_result(status, &[disposition, token.get()])
+            }
+            nt_hosted_runtime::HostedIrqIrpTargetReply::EnteredPending => {
+                if !row.observe_target_pending(dispatch)
+                    || row.owners_mut().settle_pending_read().is_err()
+                {
+                    row.retain_uncertain();
+                    row.owners().retain_uncertain();
+                    if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+                    return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+                }
+                if let Err(row) = forwarded_irps::restore(slot, row) {
+                    core::mem::forget(row);
+                    return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+                }
+                let (status, disposition) = HostedForwardDispatchReply::Pending
+                    .words().expect("typed pending has a reply");
+                values_result(status, &[disposition, token.get()])
+            }
+            nt_hosted_runtime::HostedIrqIrpTargetReply::Uncertain => {
+                row.retain_uncertain();
+                row.owners().retain_uncertain();
+                if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+                fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)
+            }
+        }
+    }
+
+    /// The source lane's exact accepted token is a notification of its local completion phase.
+    /// A raw IRP address alone cannot release the target: the physical source identity, target
+    /// terminal, source publication and retained token must all agree with one root row.
+    unsafe fn acknowledge_forwarded_irp_service(
+        &mut self,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let (index, _) = match self.lane_driver(
+            lane_index, command, FSD_SERVICE_SOURCE_IRP_LABEL,
+        ) {
+            Ok(driver) => driver,
+            Err(refused) => return refused,
+        };
+        let lane = match self.lane(lane_index) {
+            Ok(lane) => lane,
+            Err(status) => return fatal_service_result(status.raw()),
+        };
+        let [irp, token, phase, ..] = command.arguments;
+        let Some(slot) = forwarded_irps::source_row_index(lane.identity, irp, token) else {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        };
+        let Some(mut row) = forwarded_irps::take(slot) else {
+            return if forwarded_irps::in_flight(slot) {
+                service_result(nt_status::NtStatus::DEVICE_BUSY.raw(), None)
+            } else { fatal_service_result(STATUS_INVALID_HANDLE) };
+        };
+        let source = row.dispatch().source();
+        let owners = row.owners_mut();
+        let exact = irq_forward_source_identity(owners.source.source_identity()) == Some(source)
+            && owners.source.validate_source().is_ok()
+            && owners.source.source_identity().allocation().owner
+                == nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedDriver(index)
+            && (phase != 2 || owners.source.completion_finished());
+        let acknowledged = exact && u8::try_from(phase).is_ok_and(|phase| {
+            row.acknowledge_source(source, token, phase)
+        });
+        if !acknowledged {
+            if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        }
+        if phase != 2 {
+            if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row);
+                return fatal_service_result(STATUS_INVALID_HANDLE); }
+            return service_result(STATUS_SUCCESS, None);
+        }
+        if let Err(status) = row.owners_mut().retire_after_ack() {
+            row.retain_uncertain();
+            row.owners_mut().retain_uncertain();
+            if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+            return fatal_service_result(status.raw());
+        }
+        match forwarded_irps::retire(slot, row) {
+            Ok(_owners) => service_result(STATUS_SUCCESS, None),
+            Err(row) => {
+                if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+                fatal_service_result(STATUS_INVALID_HANDLE)
+            }
+        }
+    }
+
+    /// Bind the worker's newly built IRP only against the active root-published target dispatch.
+    /// The command's three words are claims; the row's lane, parent token, canonical IRP and
+    /// retained requestor are authority. No primary pump transfer is consulted on this path.
+    unsafe fn bind_projected_irp_service(
+        &mut self,
+        cursor: nt_hosted_runtime::HostedIrqServiceCursor,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let lane = match self.lane(lane_index) {
+            Ok(lane) => lane,
+            Err(status) => return fatal_service_result(status.raw()),
+        };
+        // A projected IRP's grant belongs to this root-published dispatch, rather than the
+        // connection/DPC grants admitted by lane_driver. The exact cursor and durable row are
+        // checked before the worker's three physical packet claims can have any effect.
+        if cursor.lane() != lane.identity
+            || cursor.transaction() != self.lanes[lane_index].transaction
+            || command.kind != nt_hosted_runtime::HostedIrqServiceKind::BindProjectedIrp
+            || command.service_id != FSD_SERVICE_SOURCE_IRP_LABEL
+            || command.target_domain_id != lane.identity.domain_id
+            || command.target_domain_cookie != lane.identity.domain_cookie
+            || command.authority_cookie != 0
+        {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        }
+        let Some(slot) = forwarded_irps::target_row_index(cursor) else {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        };
+        let index = lane.projection_instance;
+        let Some(inst) = instance(index) else {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        };
+        let Some(mut row) = forwarded_irps::take(slot) else {
+            return if forwarded_irps::in_flight(slot) {
+                service_result(nt_status::NtStatus::DEVICE_BUSY.raw(), None)
+            } else { fatal_service_result(STATUS_INVALID_HANDLE) };
+        };
+        let [node, canonical_irp_id, raw_irp, ..] = command.arguments;
+        let owners = row.owners();
+        let exact_target = row.dispatch().grant() == command.grant
+            && owners.target_instance_index == index
+            && owners.target_instance.pml4 == inst.pml4
+            && owners.target_instance.exec_pool_va == inst.exec_pool_va
+            && instance_domain_identity(inst) == instance_domain_identity(owners.target_instance)
+            && row.dispatch().canonical_irp_id() == canonical_irp_id;
+        let physical = exact_target && hosted_source_irp_ledger::precheck_projected_irq(
+            index, inst, node, canonical_irp_id, raw_irp,
+        );
+        let grant = if physical {
+            row.dispatch_mut().bind_validated_packet(cursor,
+                [node, canonical_irp_id, raw_irp])
+        } else { None };
+        let authorized = grant.is_some_and(|grant| grant.matches(cursor, command));
+        let result = if authorized {
+            hosted_source_irp_ledger::register_projected_irq(
+                index, inst, node, canonical_irp_id, raw_irp,
+                row.owners().requestor.as_ref(), row.owners().requestor_mode,
+            )
+        } else {
+            (STATUS_INVALID_HANDLE, 0, 0)
+        };
+        if result.0 == STATUS_SUCCESS && !row.dispatch_mut().record_projected_packet(
+            cursor, [node, canonical_irp_id, raw_irp], result.1, result.2,
+        ) {
+            row.retain_uncertain();
+            row.owners().retain_uncertain();
+            if let Err(row) = forwarded_irps::restore(slot, row) { core::mem::forget(row); }
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        }
+        if let Err(row) = forwarded_irps::restore(slot, row) {
+            core::mem::forget(row);
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        }
+        if result.0 == STATUS_SUCCESS {
+            values_result(result.0, &[result.1, result.2])
+        } else {
+            service_result(result.0, None)
+        }
+    }
+
+    /// Graph control for the exact root-retained target dispatch. Worker words are
+    /// claims; the active parent cursor and retained row supply authority.
+    unsafe fn projected_irp_graph_control_service(
+        &mut self,
+        cursor: nt_hosted_runtime::HostedIrqServiceCursor,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let lane = match self.lane(lane_index) {
+            Ok(lane) => lane,
+            Err(status) => return fatal_service_result(status.raw()),
+        };
+        if cursor.lane() != lane.identity
+            || cursor.transaction() != self.lanes[lane_index].transaction
+            || command.kind != nt_hosted_runtime::HostedIrqServiceKind::ProjectedIrpGraphControl
+            || command.service_id != FSD_SERVICE_SOURCE_IRP_LABEL
+            || command.target_domain_id != lane.identity.domain_id
+            || command.target_domain_cookie != lane.identity.domain_cookie
+            || command.authority_cookie != 0
+            || command.argument_count != 4
+            || command.arguments[4..].iter().any(|word| *word != 0)
+        {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        }
+        let Some(slot) = forwarded_irps::target_row_index(cursor) else {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        };
+        let index = lane.projection_instance;
+        let Some(inst) = instance(index) else {
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        };
+        let Some(row) = forwarded_irps::take(slot) else {
+            return if forwarded_irps::in_flight(slot) {
+                service_result(nt_status::NtStatus::DEVICE_BUSY.raw(), None)
+            } else { fatal_service_result(STATUS_INVALID_HANDLE) };
+        };
+        let [op, first, second, third, ..] = command.arguments;
+        let owners = row.owners();
+        let exact_target = row.permits_service(cursor, command.grant)
+            && owners.target_instance_index == index
+            && owners.target_instance.pml4 == inst.pml4
+            && owners.target_instance.exec_pool_va == inst.exec_pool_va
+            && instance_domain_identity(inst) == instance_domain_identity(owners.target_instance);
+        let authorized = exact_target && if op == 11 {
+            row.dispatch().permits_projected_pin_query(cursor, command.grant,
+                [first, second, third])
+        } else {
+            row.dispatch().permits_projected_graph_release(cursor, command.grant,
+                first, second)
+        };
+        let result = if authorized {
+            hosted_source_irp_ledger::projected_graph_control_irq(
+                index, inst, op, first, second, third)
+        } else {
+            (STATUS_INVALID_HANDLE, 0, 0)
+        };
+        if let Err(row) = forwarded_irps::restore(slot, row) {
+            core::mem::forget(row);
+            return fatal_service_result(STATUS_INVALID_HANDLE);
+        }
+        if authorized {
+            values_result(result.0, &[result.1, result.2])
+        } else {
+            fatal_service_result(STATUS_INVALID_HANDLE)
+        }
     }
 
     /// IoAllocateIrp from the lane's DPC: register its pool packet in the source IRP ledger.
@@ -2042,6 +2736,39 @@ impl HostedIrqRootSession {
         );
         if status == STATUS_SUCCESS || status == nt_status::NtStatus::OBJECT_NAME_NOT_FOUND.raw() {
             service_result(status, Some(limit))
+        } else {
+            fatal_service_result(status)
+        }
+    }
+
+    unsafe fn finish_local_irp_completion_service(
+        &mut self,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let Ok(lane) = self.lane(lane_index) else {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        };
+        if command.service_id != FSD_SERVICE_SOURCE_IRP_LABEL
+            || command.target_domain_id != lane.identity.domain_id
+            || command.target_domain_cookie != lane.identity.domain_cookie
+            || command.authority_cookie != 0
+            || command.argument_count != 1
+            || command.arguments[0] == 0
+            || command.arguments[1..].iter().any(|argument| *argument != 0)
+            || (!self.has_dpc_dispatch_grant(lane, command.grant)
+                && !lane_has_service_grant(lane, command.grant))
+        {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let (status, _, _) = hosted_source_irp_ledger::finish_irq_local_completion(
+            lane.projection_instance,
+            lane.identity.domain_id,
+            lane.identity.domain_cookie,
+            command.arguments[0],
+        );
+        if status == STATUS_SUCCESS || status == nt_status::NtStatus::OBJECT_NAME_NOT_FOUND.raw() {
+            service_result(status, None)
         } else {
             fatal_service_result(status)
         }
@@ -2255,15 +2982,21 @@ impl HostedIrqRootSession {
             nt_hosted_runtime::HostedIrqServiceKind::BeginLocalIrpCompletion => {
                 self.begin_local_irp_completion_service(lane_index, command)
             }
+            nt_hosted_runtime::HostedIrqServiceKind::FinishLocalIrpCompletion => {
+                self.finish_local_irp_completion_service(lane_index, command)
+            }
             nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest => {
                 self.class_callback_service(lane_index, service, command)
             }
             nt_hosted_runtime::HostedIrqServiceKind::CallDriver => {
                 self.call_driver_service(lane_index, command)
             }
-            // No CallDriver issues a dispatch token yet, so an acknowledgement has no exact
-            // owner: it is a protocol violation of the lane.
             nt_hosted_runtime::HostedIrqServiceKind::CallDriverAcknowledge => {
+                self.acknowledge_forwarded_irp_service(lane_index, command)
+            }
+            // The caller must pass the exact service cursor from `continue_service_step`.
+            nt_hosted_runtime::HostedIrqServiceKind::BindProjectedIrp
+            | nt_hosted_runtime::HostedIrqServiceKind::ProjectedIrpGraphControl => {
                 fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)
             }
         }
@@ -2375,7 +3108,13 @@ impl HostedIrqRootSession {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
         let arena = lane.arena();
-        let result = self.execute_service(step.lane_index, service, command);
+        let result = match command.kind {
+            nt_hosted_runtime::HostedIrqServiceKind::BindProjectedIrp =>
+                self.bind_projected_irp_service(step.cursor, step.lane_index, command),
+            nt_hosted_runtime::HostedIrqServiceKind::ProjectedIrpGraphControl =>
+                self.projected_irp_graph_control_service(step.cursor, step.lane_index, command),
+            _ => self.execute_service(step.lane_index, service, command),
+        };
         let parked = self.lanes[step.lane_index].parked_services.pop();
         if parked != Some(service) {
             self.record_fault(
@@ -3132,4 +3871,10 @@ pub(super) unsafe fn drain_dpcs(owner: HostedDpcOwner) -> Result<u64, nt_status:
         }
     }
     Ok(delivered)
+}
+
+/// Reconcile a bounded snapshot of durable Pending forwards after the ordinary
+/// I/O Manager provider poll. No IRQ session or component channel is needed.
+pub(super) unsafe fn reconcile_pending_forwarded_irps() -> usize {
+    forwarded_irps::reconcile_pending_forwarded_irps()
 }

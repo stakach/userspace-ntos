@@ -642,7 +642,9 @@ pub(crate) mod hosted_source_completion_lane;
 pub(crate) mod hosted_class_irp_lane;
 #[path = "hosted_irp_transport.rs"]
 mod hosted_irp_transport;
-use hosted_irp_transport::{IrpTransport, PrimaryPumpIrpTransport};
+#[path = "hosted_irq_irp_pool.rs"]
+mod hosted_irq_irp_pool;
+use hosted_irp_transport::{IrpTransport, LaneIrpTransport, PrimaryPumpIrpTransport};
 #[path = "hosted_forward_origin.rs"]
 mod hosted_forward_origin;
 #[path = "hosted_forward_projection.rs"]
@@ -2802,14 +2804,39 @@ unsafe fn pending_irp_start_io_identity(
 /// Query the root's exact source ledger after a terminal IoCompleteRequest. The op6 ticket
 /// alone does not imply a retained lower owner; ordinary inline CREATE must return inline.
 /// An uncertain observation keeps the completed graph under READY ownership for retry.
+/// Keep projected graph control on the active target IRQ lane. The ordinary pump
+/// path remains the transport only when no IRQ dispatch owns this thread.
+unsafe fn projected_graph_control_lane(
+    op: u64, first: u64, second: u64, third: u64,
+) -> (u64, u64, u64, u64, u64) {
+    let result = hosted_irq_lane_request(
+        nt_hosted_runtime::HostedIrqServiceKind::ProjectedIrpGraphControl,
+        FSD_SERVICE_SOURCE_IRP_LABEL,
+        &[op, first, second, third],
+    ).unwrap_or_else(|| hosted_irq_lane_protocol_fault(FSD_SERVICE_SOURCE_IRP_LABEL));
+    if result.faulted || result.value_count != 2 {
+        hosted_irq_lane_protocol_fault(FSD_SERVICE_SOURCE_IRP_LABEL);
+    }
+    (3, result.status as u32 as u64, result.values[0], result.values[1], 0)
+}
+
+unsafe fn projected_graph_control_request(
+    op: u64, first: u64, second: u64, third: u64,
+) -> (u64, u64, u64, u64, u64) {
+    if hosted_irq_lane_context().is_some() {
+        return projected_graph_control_lane(op, first, second, third);
+    }
+    call_on4_raw((FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+        op, first, second, third)
+}
+
 unsafe fn retained_caller_source_pin(owner_node: u64, canonical_irp_id: u64, irp: u64) -> bool {
     if pending_irp_start_io_identity(owner_node)
         .is_none_or(|identity| identity.canonical_irp_id != canonical_irp_id || identity.raw_irp != irp)
     {
         return true;
     }
-    let (words, status, pinned, _, _) = call_on4_raw(
-        (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+    let (words, status, pinned, _, _) = projected_graph_control_request(
         11,
         owner_node,
         canonical_irp_id,
@@ -3009,8 +3036,7 @@ unsafe fn tombstone_pending_irp_owner(node: u64, consuming_state: u64) {
 }
 
 unsafe fn source_irp_release_disposition(entry: PendingIrp, member: u64) -> Option<(u64, u64)> {
-    let (words, status, first, second, _) = call_on4_raw(
-        (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+    let (words, status, first, second, _) = projected_graph_control_request(
         12,
         entry.source_ticket_id,
         entry.source_ticket_generation,
@@ -3032,9 +3058,7 @@ unsafe fn release_pending_irp_graph_component(entry: PendingIrp) {
     {
     }
     if entry.source_ticket_id != 0 {
-        let (words, status, mut member_count, mut replacement_address, _) = call_on4_raw(
-            (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-            7,
+        let (words, status, mut member_count, mut replacement_address, _) = projected_graph_control_request(7,
             entry.source_ticket_id,
             entry.source_ticket_generation,
             entry.irp,
@@ -3055,9 +3079,7 @@ unsafe fn release_pending_irp_graph_component(entry: PendingIrp) {
             );
         }
         for index in 0..member_count {
-            let (words, status, _, _, _) = call_on4_raw(
-                (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-                9,
+            let (words, status, _, _, _) = projected_graph_control_request(9,
                 entry.source_ticket_id,
                 entry.source_ticket_generation,
                 index,
@@ -3071,9 +3093,7 @@ unsafe fn release_pending_irp_graph_component(entry: PendingIrp) {
             }
         }
         if replacement_address != 0 {
-            let (words, status, _, _, _) = call_on4_raw(
-                (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-                10,
+            let (words, status, _, _, _) = projected_graph_control_request(10,
                 entry.source_ticket_id,
                 entry.source_ticket_generation,
                 replacement_address,
@@ -3087,9 +3107,7 @@ unsafe fn release_pending_irp_graph_component(entry: PendingIrp) {
                 }
             }
         }
-        let (words, status, _, _, _) = call_on4_raw(
-            (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-            8,
+        let (words, status, _, _, _) = projected_graph_control_request(8,
             entry.source_ticket_id,
             entry.source_ticket_generation,
             entry.irp,
@@ -3101,18 +3119,14 @@ unsafe fn release_pending_irp_graph_component(entry: PendingIrp) {
                 );
             }
         }
-        let (words, status, _, _, _) = call_on4_raw(
-            (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-            13,
+        let (words, status, _, _, _) = projected_graph_control_request(13,
             entry.source_ticket_id,
             entry.source_ticket_generation,
             0,
         );
         if words != 3 || status as u32 as i32 != STATUS_SUCCESS {
             // Receipt disposal is metadata only and idempotent for this exact ticket.
-            let (retry_words, retry_status, _, _, _) = call_on4_raw(
-                (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-                13,
+            let (retry_words, retry_status, _, _, _) = projected_graph_control_request(13,
                 entry.source_ticket_id,
                 entry.source_ticket_generation,
                 0,
@@ -10526,22 +10540,58 @@ impl ForwardProjectionCaller {
 
 /// `IofCallDriver` from a DPC or ISR to a DEVICE_OBJECT with no handler in this domain. The
 /// primary forward protocols wall the IRQ lane, so the lane publishes a typed CallDriver; `None`
-/// off the lane. The root refuses before any dispatch, leaving the IRP untouched for its owner.
-unsafe fn lane_call_driver(device: u64, irp: u64) -> Option<i32> {
-    use nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply;
+/// off the lane. Only an exact accepted reply may advance the source stack. The root retains the
+/// source until this lane acknowledges the accepted token after its local completion phase.
+unsafe fn lane_call_driver(
+    device: u64, irp: u64, next: u64, location_after_forward: u8,
+    entry: &mut ForwardEntry,
+) -> Option<i32> {
+    use nt_io_manager::hosted_forward_progress::{HostedForwardDispatchReply, HostedForwardLaneReply};
     let result = hosted_irq_lane_request(
         nt_hosted_runtime::HostedIrqServiceKind::CallDriver,
         FSD_SERVICE_SOURCE_IRP_LABEL,
         &[device, irp],
     )?;
-    if result.value_count != 2 || result.values[1] != 0 {
+    if result.value_count != 2 || result.values[2..].iter().any(|word| *word != 0) {
         hosted_irq_lane_protocol_fault(irp);
     }
-    match HostedForwardDispatchReply::decode(result.status, result.values[0]) {
-        Some(HostedForwardDispatchReply::Rejected(status)) => Some(status),
-        // The root issues no dispatch token yet.
-        _ => hosted_irq_lane_protocol_fault(irp),
+    let reply = HostedForwardLaneReply::decode(
+        result.status, result.values[0], result.values[1],
+    ).unwrap_or_else(|| hosted_irq_lane_protocol_fault(irp));
+    if let HostedForwardDispatchReply::Rejected(status) = reply.disposition {
+        *entry = ForwardEntry::RejectedBeforeDispatch;
+        return Some(status);
     }
+    let token = reply.token.expect("an accepted lane reply has a root token").get();
+    write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
+        location_after_forward);
+    write_unaligned((irp + 0xb8) as *mut u64, next);
+    write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
+    let phase = match reply.disposition {
+        HostedForwardDispatchReply::Pending => {
+            mark_forwarded_stack_pending_returned(next);
+            3
+        }
+        HostedForwardDispatchReply::InlineTerminal(_) => {
+            if read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const u32)
+                == STATUS_PENDING
+            {
+                hosted_irq_lane_protocol_fault(irp);
+            }
+            let completion = complete_hosted_irp_with_owner(irp);
+            if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired { 4 } else { 2 }
+        }
+        HostedForwardDispatchReply::Rejected(_) => unreachable!(),
+    };
+    let acknowledgement = hosted_irq_lane_request(
+        nt_hosted_runtime::HostedIrqServiceKind::CallDriverAcknowledge,
+        FSD_SERVICE_SOURCE_IRP_LABEL,
+        &[irp, token, phase],
+    ).unwrap_or_else(|| hosted_irq_lane_protocol_fault(irp));
+    if acknowledgement.status != STATUS_SUCCESS || acknowledgement.value_count != 0 {
+        hosted_irq_lane_protocol_fault(irp);
+    }
+    Some(result.status)
 }
 
 /// A lower status does not prove that the IRP entered the lower driver. Only an authenticated
@@ -10583,8 +10633,9 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             );
             if handler == 0 {
                 // No handler in this domain: the target is cross-domain.
-                if let Some(status) = lane_call_driver(device, irp) {
-                    *entry = ForwardEntry::RejectedBeforeDispatch;
+                if let Some(status) = lane_call_driver(
+                    device, irp, next, current_location_after_forward, entry,
+                ) {
                     return status;
                 }
                 if major == major::IRP_MJ_READ as u64
@@ -10647,8 +10698,9 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             return call_hosted_pe(handler, &[device, irp]) as u32 as i32;
         }
         // No DRIVER_OBJECT in this domain: the target is cross-domain.
-        if let Some(status) = lane_call_driver(device, irp) {
-            *entry = ForwardEntry::RejectedBeforeDispatch;
+        if let Some(status) = lane_call_driver(
+            device, irp, next, current_location_after_forward, entry,
+        ) {
             return status;
         }
 
@@ -15071,6 +15123,45 @@ unsafe fn finish_driver_local_irp(irp: u64) {
         trace_hook_source_completion_probe(irp, 3, user_event, status);
     }
     s_io_free_irp(irp);
+    publish_driver_local_terminal(irp);
+}
+
+/// A callback may call IoFreeIrp and then return MPR. Only this post-unwind,
+/// post-local-finish path reports the later native terminal to the exact root
+/// source ledger; an active IRQ lane never falls back to the primary channel.
+unsafe fn publish_driver_local_terminal(irp: u64) {
+    let status = if let Some((_, identity, _, _, grant)) = hosted_irq_lane_context() {
+        let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+        arguments[0] = irp;
+        let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
+            kind: nt_hosted_runtime::HostedIrqServiceKind::FinishLocalIrpCompletion,
+            service_id: FSD_SERVICE_SOURCE_IRP_LABEL,
+            target_domain_id: identity.domain_id,
+            target_domain_cookie: identity.domain_cookie,
+            authority_cookie: 0,
+            grant,
+            argument_count: 1,
+            arguments,
+        });
+        if result.faulted || result.value_count != 0 {
+            hosted_irq_lane_protocol_fault(irp);
+        }
+        result.status
+    } else {
+        let (label, status, _, _, _) = call_on4(
+            (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4, 15, irp, 0, 0);
+        if label != 0 {
+            crate::provider_bugcheck::report(0xc4,
+                [FSD_SERVICE_SOURCE_IRP_LABEL, 15, irp, status]);
+        }
+        status as u32 as i32
+    };
+    if status != STATUS_SUCCESS
+        && status != nt_status::NtStatus::OBJECT_NAME_NOT_FOUND.raw()
+    {
+        crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, 15, irp, status as u32 as u64]);
+    }
 }
 
 /// `void IoCompleteRequest(PIRP, CCHAR)`. Every raw WDM IRP uses the same native completion-stack
@@ -16380,6 +16471,37 @@ unsafe fn hosted_irq_lane_invoke(
                 value_count: 0,
                 values: [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_RESULT_CAP],
             }
+        }
+        nt_hosted_runtime::HostedIrqDispatchKind::IrpDispatch => {
+            let Some((arena, identity, transaction, depth, _)) = hosted_irq_lane_context() else {
+                hosted_irq_lane_protocol_fault(command.work_id);
+            };
+            let Some(offset) = nt_hosted_runtime::HostedIrqArenaLayout::dispatch_marshal_offset(
+                depth as usize) else {
+                hosted_irq_lane_protocol_fault(command.work_id);
+            };
+            let shared = (arena as *const nt_hosted_runtime::HostedIrqArena as u64)
+                .checked_add(offset)
+                .unwrap_or_else(|| hosted_irq_lane_protocol_fault(command.work_id));
+            let request_address = shared + nt_hosted_runtime::IRP_BANK_REQUEST_OFFSET as u64;
+            let request = core::ptr::read_unaligned(request_address as *const IrpDispatchRequest);
+            // The worker has begun this exact dispatch token, so root has finished staging the
+            // depth-private bank and cannot reuse it until completion is acknowledged.
+            let bank = &*(shared as *const
+                [u8; nt_hosted_runtime::HOSTED_IRQ_ARENA_MARSHAL_BYTES]);
+            let transfer = nt_hosted_runtime::HostedIrqIrpBankTransfer::from_staged_for_lane(
+                bank, &request, identity, transaction)
+                .unwrap_or_else(|| hosted_irq_lane_protocol_fault(command.work_id));
+            if command.object == 0
+                || command.object != read_volatile((shared + SH_ACTIVE_DEVICE_OBJECT) as *const u64)
+            {
+                hosted_irq_lane_protocol_fault(command.work_id);
+            }
+            let transport = LaneIrpTransport { transfer };
+            let mut disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::NoEntry;
+            let (status, information) = run_irp_with_bank(&transport, u64::from(request.major),
+                command.routine, shared, request_address, &mut disposition);
+            nt_hosted_runtime::HostedIrqIrpTargetReply::encode(status, information, disposition)
         }
     }
 }
@@ -41583,8 +41705,9 @@ fn trace_port_connect_handler(stage: u64, irp: u64, device: u64, code: u64, hand
 }
 
 unsafe fn run_irp(major: u64, handler: u64) -> (i32, u64) {
+    let mut disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::NoEntry;
     run_irp_with_bank(&PrimaryPumpIrpTransport, major, handler, FSD_SHARED_VADDR,
-        FSD_DATA_VADDR + FSD_DATA_IRP_DISPATCH_REQUEST_OFF)
+        FSD_DATA_VADDR + FSD_DATA_IRP_DISPATCH_REQUEST_OFF, &mut disposition)
 }
 
 unsafe fn run_irp_with_bank(
@@ -41593,7 +41716,9 @@ unsafe fn run_irp_with_bank(
     handler: u64,
     shared: u64,
     request_address: u64,
+    disposition: &mut nt_hosted_runtime::HostedIrqIrpTargetDisposition,
 ) -> (i32, u64) {
+    *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::NoEntry;
     let devobj = read_volatile((shared + SH_ACTIVE_DEVICE_OBJECT) as *const u64);
     let request = read_volatile(
         request_address as *const IrpDispatchRequest,
@@ -41976,11 +42101,16 @@ unsafe fn run_irp_with_bank(
         return (0xC000_0001u32 as i32, 0); // STATUS_UNSUCCESSFUL
     }
     if major == IRP_MJ_DEVICE_CONTROL && uses_file_object && request._reserved0 == 0 {
+        // Fast I/O calls provider code too. Even a FALSE return may have had side effects.
+        *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::Uncertain;
         if let Some(result) = try_fast_io_device_control(
             transport, devobj, fo, canonical_irp_id, fsctl as u32, input_data, inlen,
             if output_is_separate { data } else { 0 }, outlen,
         ) {
             pool_free_request_buffers(data, aux_data, 0);
+            if result.0 as u32 != STATUS_PENDING {
+                *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::EnteredTerminal;
+            }
             return result;
         }
     }
@@ -42907,6 +43037,7 @@ unsafe fn run_irp_with_bank(
     if trace_connect_handler {
         trace_port_connect_handler(1, canonical_irp_id, devobj, fsctl, handler, 0);
     }
+    *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::Uncertain;
     let ret = fsd_guarded_call(handler, devobj, irp, jb, boundary);
     if is_create && fo != 0 {
         // A driver that took FILE_OBJECT.Event with FO_SKIP_SET_EVENT publishes its state now.
@@ -43021,6 +43152,7 @@ unsafe fn run_irp_with_bank(
                 if next_kind == HOSTED_IRP_PENDING {
                     // This release transfers the raw graph to the asynchronous owner. Do not read
                     // any request pointer after it: completion and ACK may now reclaim the graph.
+                    *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::EnteredPending;
                     return (STATUS_PENDING as i32, 0);
                 }
                 break (ret, irp_information, None, Some(next));
@@ -43040,10 +43172,12 @@ unsafe fn run_irp_with_bank(
                 {
                     continue;
                 }
+                *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::EnteredPending;
                 return (STATUS_PENDING as i32, 0);
             }
             HOSTED_IRP_PENDING => {
                 // Completion stopped after the dispatch had already transferred ownership.
+                *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::EnteredPending;
                 return (STATUS_PENDING as i32, 0);
             }
             HOSTED_IRP_COMPLETED_DISPATCH => {
@@ -43065,6 +43199,7 @@ unsafe fn run_irp_with_bank(
                     }
                     // A pending return or an exact retained source transfers the terminal
                     // graph to the ordinary publication/ACK owner.
+                    *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::EnteredPending;
                     return (STATUS_PENDING as i32, 0);
                 }
                 let consuming = hosted_irp_state_with_kind(state, HOSTED_IRP_CONSUMING);
@@ -43103,6 +43238,7 @@ unsafe fn run_irp_with_bank(
                 {
                     continue;
                 }
+                *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::EnteredPending;
                 return (STATUS_PENDING as i32, 0);
             }
             other => panic!("invalid hosted IRP post-dispatch owner state {other}"),
@@ -43250,6 +43386,7 @@ unsafe fn run_irp_with_bank(
             panic!("retained METHOD_NEITHER input lost its synchronous graph owner");
         }
     }
+    *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::EnteredTerminal;
     (st, info)
 }
 
@@ -46418,14 +46555,17 @@ static IO_MANAGER_PUMPS: AtomicU64 = AtomicU64::new(0);
 
 fn pump_io_manager() -> usize {
     IO_MANAGER_PUMPS.fetch_add(1, Ordering::Relaxed);
-    let io = io_manager_mut();
-    hosted_file_capture::redrive(io);
-    let progress = io.pump_with_report().progress;
-    if progress != 0 {
+    let progress = {
+        let io = io_manager_mut();
+        hosted_file_capture::redrive(io);
+        io.pump_with_report().progress
+    };
+    let forwarded = unsafe { hosted_irq_broker::reconcile_pending_forwarded_irps() };
+    if progress != 0 || forwarded != 0 {
         // A nested lookup or File cleanup can complete a peer already visited by the outer pass.
         crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
     }
-    progress
+    progress + forwarded
 }
 
 pub(crate) fn pump_registered_file_lifecycle() -> usize {

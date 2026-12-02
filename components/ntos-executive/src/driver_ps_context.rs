@@ -63,6 +63,44 @@ pub(super) unsafe fn project_irp_effective_process(
     })
 }
 
+/// Map the original and attached Ps bodies retained by an already authenticated source IRP.
+/// A forwarded IRP may outlive its originating thread's runnable caller handle; the held PM
+/// reference and exact published bodies, rather than a reconstructed caller, authorize this map.
+pub(super) unsafe fn project_irp_referenced_caller(
+    inst: DriverInstance,
+    reference: &nt_process::native_handle::NativeIrpRequestorReference,
+) -> Result<(), u32> {
+    let _durable = crate::allocator::enter_durable();
+    let domain = instance_domain_identity(inst).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    let target = crate::ps_object_provider::ProviderRoot::hosted(domain, inst.pml4)?;
+    crate::ps_object_backing::register_provider(target)?;
+    crate::service_sec_image::with_provider_process_manager(|pm| {
+        reference.validate(pm)?;
+        let original = reference.checked_process_body_for_apc_environment(pm, 0)?
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let effective = reference.checked_process_body_for_apc_environment(pm, 1)?
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let thread = reference.thread_body().ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        use nt_kernel_abi::ps_hosted_x64::{EPROCESS_BODY_BYTES, ETHREAD_BODY_BYTES};
+        for (index, body, bytes) in [
+            (0, original, EPROCESS_BODY_BYTES),
+            (1, thread, ETHREAD_BODY_BYTES),
+            (2, effective, EPROCESS_BODY_BYTES),
+        ] {
+            if index == 2 && effective == original { continue; }
+            if driver_ps_pool_alias::contains(body, bytes) {
+                driver_ps_pool_alias::grant(inst, body, bytes)?;
+            } else {
+                crate::ps_object_backing::grant_referenced_body(
+                    pm, body, target,
+                    crate::executor::local().scratch_base.load(Ordering::Relaxed),
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The identity a DPC or ISR on `inst`'s IRQ lane runs under: `KPRCB->IdleThread` of
 /// `processor` in PsIdleProcess, as `(pid, tid, EPROCESS, ETHREAD, TEB)`. Like the initial System
 /// bodies, both live in executive-image pages that every hosted driver's address space maps, so

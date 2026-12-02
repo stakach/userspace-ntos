@@ -119,6 +119,9 @@ pub enum HostedIrqDispatchKind {
     DeferredProcedure = 2,
     ProviderCallback = 3,
     ClassServiceCallback = 4,
+    /// One root-owned target IRP dispatch. Its entry IRQL is copied from the authenticated
+    /// source call (up to DISPATCH_LEVEL), never inferred from the target worker.
+    IrpDispatch = 5,
 }
 
 impl HostedIrqDispatchKind {
@@ -128,6 +131,7 @@ impl HostedIrqDispatchKind {
             2 => Some(Self::DeferredProcedure),
             3 => Some(Self::ProviderCallback),
             4 => Some(Self::ClassServiceCallback),
+            5 => Some(Self::IrpDispatch),
             _ => None,
         }
     }
@@ -190,6 +194,16 @@ pub enum HostedIrqServiceKind {
     MmioRequest = 29,
     /// IoGetRequestorProcess(IRP): resolve the exact registered packet and retained requestor.
     QueryIrpRequestorProcess = 30,
+    /// Bind a target-lane caller packet before MajorFunction. `(pending node, canonical IRP ID,
+    /// packet)` are claims; only the root's active dispatch token can authorize them.
+    BindProjectedIrp = 31,
+    /// Exact target packet graph control while an owned IrpDispatch is active. The operation
+    /// and ticket/node words are claims authenticated against the root's retained target row.
+    ProjectedIrpGraphControl = 32,
+    /// Native IoCompleteRequest finished its driver-local source IRP after the
+    /// completion stack and local free request. The raw IRP is only a claim;
+    /// root rederives the exact registered allocation and ticket.
+    FinishLocalIrpCompletion = 33,
 }
 
 impl HostedIrqServiceKind {
@@ -225,6 +239,9 @@ impl HostedIrqServiceKind {
             28 => Some(Self::CallDriverAcknowledge),
             29 => Some(Self::MmioRequest),
             30 => Some(Self::QueryIrpRequestorProcess),
+            31 => Some(Self::BindProjectedIrp),
+            32 => Some(Self::ProjectedIrpGraphControl),
+            33 => Some(Self::FinishLocalIrpCompletion),
             _ => None,
         }
     }
@@ -472,6 +489,17 @@ impl HostedIrqServiceCursor {
     pub const fn service(self) -> HostedIrqArenaToken { self.service }
 }
 
+mod irp_dispatch;
+mod pending_scan;
+mod irp_bank;
+pub use pending_scan::HostedIrqPendingScanCursor;
+pub use irp_dispatch::{HostedIrqIrpDispatchOwner, HostedIrqIrpSourceIdentity,
+    HostedIrqIrpTargetDisposition, HostedIrqIrpTargetReply, HostedIrqProjectedBindReply,
+    HostedIrqProjectedTargetGrant, HostedIrqRetainedIrp, HostedIrqRetainedIrpSlot};
+pub use irp_bank::{HostedIrqIrpBank, HostedIrqIrpBankError, HostedIrqIrpBankMapper,
+    HostedIrqIrpBankTransfer, HostedIrqIrpPoolPin, HostedIrqRootBankMapper,
+    IRP_BANK_REQUEST_OFFSET};
+
 /// One valid message received from a hosted interrupt lane's private endpoint.
 ///
 /// READY is deliberately distinct from an arena token: it has no transaction or sequence and is
@@ -532,7 +560,8 @@ impl HostedIrqDispatchCommand {
         match self.kind {
             HostedIrqDispatchKind::InterruptService => HostedIrqTransactionClass::Interrupt,
             HostedIrqDispatchKind::DeferredProcedure => HostedIrqTransactionClass::Dpc,
-            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ClassServiceCallback => HostedIrqTransactionClass::Callback,
+            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ClassServiceCallback
+            | HostedIrqDispatchKind::IrpDispatch => HostedIrqTransactionClass::Callback,
         }
     }
 
@@ -540,7 +569,8 @@ impl HostedIrqDispatchCommand {
         match self.kind {
             HostedIrqDispatchKind::InterruptService => self.synchronize_irql,
             HostedIrqDispatchKind::DeferredProcedure | HostedIrqDispatchKind::ProviderCallback
-                | HostedIrqDispatchKind::ClassServiceCallback => {
+                | HostedIrqDispatchKind::ClassServiceCallback
+                | HostedIrqDispatchKind::IrpDispatch => {
                 self.entry_irql
             }
         }
@@ -567,6 +597,12 @@ impl HostedIrqDispatchCommand {
                     && self.arguments[0] != 0 && self.arguments[1] != 0
                     && self.arguments[2] > self.arguments[1] && self.arguments[3] != 0
                     && self.arguments[4..].iter().all(|argument| *argument == 0)
+            }
+            HostedIrqDispatchKind::IrpDispatch => {
+                self.entry_irql <= 2 && self.synchronize_irql == self.entry_irql
+                    && self.object != 0 && self.context == 0
+                    && self.argument_count == 0
+                    && self.arguments.iter().all(|argument| *argument == 0)
             }
         }
     }
@@ -624,7 +660,8 @@ impl HostedIrqServiceCommand {
                 HostedIrqServiceKind::SetEvent
                 | HostedIrqServiceKind::PulseEvent
                 | HostedIrqServiceKind::WmiWriteEvent
-                | HostedIrqServiceKind::BeginLocalIrpCompletion => {
+                | HostedIrqServiceKind::BeginLocalIrpCompletion
+                | HostedIrqServiceKind::FinishLocalIrpCompletion => {
                     self.authority_cookie == 0
                         && self.argument_count == 1
                         && self.arguments[0] != 0
@@ -677,6 +714,26 @@ impl HostedIrqServiceCommand {
                         && self.argument_count == 1
                         && self.arguments[0] != 0
                         && self.arguments[1..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::BindProjectedIrp => {
+                    self.authority_cookie == 0
+                        && self.argument_count == 3
+                        && self.arguments[..3].iter().all(|argument| *argument != 0)
+                        && self.arguments[3..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::ProjectedIrpGraphControl => {
+                    let [operation, first, second, operand, ..] = self.arguments;
+                    self.authority_cookie == 0
+                        && self.argument_count == 4
+                        && first != 0 && second != 0
+                        && self.arguments[4..].iter().all(|argument| *argument == 0)
+                        && match operation {
+                            7 | 8 | 10 | 11 => operand != 0,
+                            9 => operand < 10,
+                            12 => operand <= 12,
+                            13 => operand == 0,
+                            _ => false,
+                        }
                 }
                 HostedIrqServiceKind::DeferredDereference => {
                     self.authority_cookie == 0
@@ -2056,6 +2113,8 @@ impl HostedIrqSlotPage {
                         || (class == HostedIrqTransactionClass::Dpc && token.depth == 0))
                     && (kind != HostedIrqDispatchKind::ClassServiceCallback
                         || class == HostedIrqTransactionClass::Callback)
+                    && (kind != HostedIrqDispatchKind::IrpDispatch
+                        || class == HostedIrqTransactionClass::Callback)
             }
             HostedIrqLaneDirection::Service => {
                 if wire.argument_count > HOSTED_IRQ_ARENA_ARGUMENT_CAP as u32 {
@@ -2272,10 +2331,23 @@ impl HostedIrqDispatchPage {
         depth: u8,
         command: HostedIrqDispatchCommand,
     ) -> Result<HostedIrqArenaToken, HostedIrqArenaError> {
+        self.root_publish_command(control, identity, transaction, depth, command, false)
+    }
+
+    fn root_publish_command(
+        &self,
+        control: &HostedIrqArenaControl,
+        identity: HostedIrqLaneIdentity,
+        transaction: HostedIrqTransaction,
+        depth: u8,
+        command: HostedIrqDispatchCommand,
+        irp_owner_retained: bool,
+    ) -> Result<HostedIrqArenaToken, HostedIrqArenaError> {
         if !command.valid() {
             return Err(HostedIrqArenaError::InvalidCommand);
         }
-        if command.grant.owner_domain_id != identity.domain_id
+        if (command.kind == HostedIrqDispatchKind::IrpDispatch && !irp_owner_retained)
+            || command.grant.owner_domain_id != identity.domain_id
             || command.grant.owner_domain_cookie != identity.domain_cookie
             || command.entry_irql > control.high_irql as u8
             || command.synchronize_irql > control.high_irql as u8
@@ -2284,6 +2356,8 @@ impl HostedIrqDispatchPage {
             || (command.kind == HostedIrqDispatchKind::DeferredProcedure
                 && (transaction.class != HostedIrqTransactionClass::Dpc || depth != 0))
             || (command.kind == HostedIrqDispatchKind::ClassServiceCallback
+                && transaction.class != HostedIrqTransactionClass::Callback)
+            || (command.kind == HostedIrqDispatchKind::IrpDispatch
                 && transaction.class != HostedIrqTransactionClass::Callback)
         {
             return Err(HostedIrqArenaError::InvalidCommand);
@@ -2692,7 +2766,8 @@ mod tests {
             HostedIrqDispatchKind::InterruptService => (5, 7),
             HostedIrqDispatchKind::DeferredProcedure => (2, 2),
             HostedIrqDispatchKind::ProviderCallback
-            | HostedIrqDispatchKind::ClassServiceCallback => (2, 2),
+            | HostedIrqDispatchKind::ClassServiceCallback
+            | HostedIrqDispatchKind::IrpDispatch => (2, 2),
         };
         HostedIrqDispatchCommand {
             kind,
@@ -2781,7 +2856,13 @@ mod tests {
         assert_eq!(HostedIrqServiceKind::from_raw(29), Some(HostedIrqServiceKind::MmioRequest));
         assert_eq!(HostedIrqServiceKind::from_raw(30),
             Some(HostedIrqServiceKind::QueryIrpRequestorProcess));
-        assert_eq!(HostedIrqServiceKind::from_raw(31), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(31),
+            Some(HostedIrqServiceKind::BindProjectedIrp));
+        assert_eq!(HostedIrqServiceKind::from_raw(32),
+            Some(HostedIrqServiceKind::ProjectedIrpGraphControl));
+        assert_eq!(HostedIrqServiceKind::from_raw(33),
+            Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
+        assert_eq!(HostedIrqServiceKind::from_raw(34), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
         assert!(!HostedIrqServiceKind::ProviderImport.may_request_nested_dispatch());
@@ -3246,6 +3327,72 @@ mod tests {
         query.arguments[1] = 0;
         query.authority_cookie = 1;
         assert!(!query.valid());
+    }
+
+    #[test]
+    fn irq_projected_irp_bind_carries_only_three_untrusted_packet_claims() {
+        assert_eq!(HostedIrqServiceKind::from_raw(31),
+            Some(HostedIrqServiceKind::BindProjectedIrp));
+        assert!(!HostedIrqServiceKind::BindProjectedIrp.may_request_nested_dispatch());
+        let mut bind = service();
+        bind.kind = HostedIrqServiceKind::BindProjectedIrp;
+        bind.authority_cookie = 0;
+        bind.argument_count = 3;
+        bind.arguments = [0; HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+        bind.arguments[..3].copy_from_slice(&[0x21000, 0x44, 0x9000]);
+        assert!(bind.valid(), "node, canonical IRP ID and packet are shape-valid claims");
+        for index in 0..3 {
+            let claimed = bind.arguments[index];
+            bind.arguments[index] = 0;
+            assert!(!bind.valid(), "claim {index} must be nonzero");
+            bind.arguments[index] = claimed;
+        }
+        bind.arguments[3] = 1;
+        assert!(!bind.valid(), "a fourth word cannot supply identity or authority");
+        bind.arguments[3] = 0;
+        for count in [0, 1, 2, 4, HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8] {
+            bind.argument_count = count;
+            assert!(!bind.valid(), "argument count {count} must be exactly three");
+        }
+        bind.argument_count = 3;
+        bind.authority_cookie = 1;
+        assert!(!bind.valid(), "component bytes cannot supply an authority cookie");
+    }
+
+    #[test]
+    fn projected_irp_graph_control_shapes_are_exact_and_cannot_nest_dispatch() {
+        assert_eq!(HostedIrqServiceKind::from_raw(32),
+            Some(HostedIrqServiceKind::ProjectedIrpGraphControl));
+        assert_eq!(HostedIrqServiceKind::from_raw(33),
+            Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
+        assert_eq!(HostedIrqServiceKind::from_raw(34), None);
+        assert!(!HostedIrqServiceKind::ProjectedIrpGraphControl.may_request_nested_dispatch());
+        let mut control = service();
+        control.kind = HostedIrqServiceKind::ProjectedIrpGraphControl;
+        control.authority_cookie = 0;
+        control.argument_count = 4;
+        control.arguments = [0; HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+        for (operation, operand) in [
+            (7, 0x9000), (8, 0x9000), (9, 0), (10, 0xa000),
+            (11, 0x9000), (12, 12), (13, 0),
+        ] {
+            control.arguments[..4].copy_from_slice(&[operation, 71, 73, operand]);
+            assert!(control.valid(), "exact graph operation {operation} must be accepted");
+        }
+        for malformed in [
+            [6, 71, 73, 0x9000], [7, 0, 73, 0x9000], [7, 71, 0, 0x9000],
+            [7, 71, 73, 0], [9, 71, 73, 10], [10, 71, 73, 0],
+            [12, 71, 73, 13], [13, 71, 73, 1],
+        ] {
+            control.arguments[..4].copy_from_slice(&malformed);
+            assert!(!control.valid(), "malformed graph claims {malformed:?} refused");
+        }
+        control.arguments[..4].copy_from_slice(&[7, 71, 73, 0x9000]);
+        control.arguments[4] = 1;
+        assert!(!control.valid(), "trailing words cannot carry extra authority");
+        control.arguments[4] = 0;
+        control.authority_cookie = 1;
+        assert!(!control.valid(), "worker bytes cannot mint authority cookie");
     }
 
     #[test]

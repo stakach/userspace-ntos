@@ -17,6 +17,7 @@ use nt_io_manager::{
     source_irp_ledger::{SourceIrpAllocation, SourceIrpForwardIdentity},
     DeviceFlags, HostedDomainIdentity, IoParameters, ReadWriteParameters, StackFlags,
 };
+use nt_io_manager::forward_projection::HostedForwardSourcePin;
 use nt_kernel_abi::{IoStackLocation, Irp};
 use nt_security::ClientMemory;
 
@@ -29,6 +30,8 @@ pub(super) enum CaptureError {
     InvalidTarget,
     UnsupportedBuffer,
 }
+
+enum SourceReleaseKind { Plain, PendingTerminal, ForwardTerminal }
 
 #[must_use = "retain until source-local completion and exact target retirement"]
 pub(super) struct CapturedSourceRead {
@@ -43,11 +46,107 @@ pub(super) struct CapturedSourceRead {
     target: Option<HostedForwardTarget>,
     read: Option<CapturedRead>,
     pinned: bool,
+    admitted_pin: Option<HostedForwardSourcePin>,
+    accepted_publication: bool,
     forward_identity: Option<ReadForwardIdentity>,
     target_retired: bool,
 }
 
 impl CapturedSourceRead {
+    fn accepted_publication(&self) -> bool { self.accepted_publication }
+
+    pub(super) fn admitted_pin(&self) -> Result<&HostedForwardSourcePin, CaptureError> {
+        if !self.pinned || self.accepted_publication() {
+            return Err(CaptureError::InvalidSourceIrp);
+        }
+        self.admitted_pin.as_ref().ok_or(CaptureError::InvalidSourceIrp)
+    }
+
+    /// Move the one ledger pin out for the root's source-backed target publication. No source
+    /// or pool lock is held while the target arena slot is published.
+    pub(super) fn take_admitted_publication_pin(
+        &mut self,
+    ) -> Result<HostedForwardSourcePin, CaptureError> {
+        self.validate_source()?;
+        if !self.pinned || self.accepted_publication() {
+            return Err(CaptureError::InvalidSourceIrp);
+        }
+        self.admitted_pin.take().ok_or(CaptureError::InvalidSourceIrp)
+    }
+
+    /// Reattach only the exact pin returned by an Accepted coordinator reconciliation. The
+    /// published source must remain pinned through the target terminal and source-local ACK.
+    pub(super) fn accept_published_pin(
+        &mut self,
+        pin: HostedForwardSourcePin,
+    ) -> Result<(), (CaptureError, HostedForwardSourcePin)> {
+        if !self.pinned || self.accepted_publication()
+            || self.admitted_pin.is_some() || pin.identity() != self.source_identity()
+            || self.validate_source().is_err()
+        {
+            return Err((CaptureError::InvalidSourceIrp, pin));
+        }
+        self.admitted_pin = Some(pin);
+        self.accepted_publication = true;
+        Ok(())
+    }
+
+    /// No target slot was published. Consume the admitted pin through the ledger's exact
+    /// NoEffect reconciliation before releasing the captured File and target registration.
+    /// A failed reconciliation leaves the source pinned and requires quarantine.
+    pub(super) fn rollback_unpublished_admitted(&mut self) -> Result<(), CaptureError> {
+        if self.accepted_publication() { return Err(CaptureError::InvalidSourceIrp); }
+        if self.pinned {
+            let pin = self.admitted_pin.take().ok_or(CaptureError::InvalidSourceIrp)?;
+            if !hosted_source_irp_ledger::rollback_unentered_forward_pin(pin) {
+                return Err(CaptureError::InvalidSourceIrp);
+            }
+        }
+        self.accept_no_effect_publication()
+    }
+
+    /// The root acknowledged the exact target page's typed NoEntry result. Publication was
+    /// accepted, but no MajorFunction ran and no source completion exists to ACK. Consume the
+    /// same retained pin through NoEffect reconciliation, then release File/target owners.
+    pub(super) fn rollback_published_no_entry(&mut self) -> Result<(), CaptureError> {
+        if !self.pinned || !self.accepted_publication()
+            || self.forward_identity.is_some() || self.target_retired
+        {
+            return Err(CaptureError::InvalidSourceIrp);
+        }
+        self.validate_source()?;
+        let pin = self.admitted_pin.take().ok_or(CaptureError::InvalidSourceIrp)?;
+        if !hosted_source_irp_ledger::rollback_unentered_forward_pin(pin) {
+            return Err(CaptureError::InvalidSourceIrp);
+        }
+        self.accepted_publication = false;
+        self.accept_no_effect_publication()
+    }
+
+    /// The coordinator already proved no target publication and consumed exactly one pin.
+    /// Release only the separately retained File and target; never unpin the ticket again.
+    pub(super) fn accept_no_effect_publication(&mut self) -> Result<(), CaptureError> {
+        if self.accepted_publication() || self.admitted_pin.is_some()
+            || self.forward_identity.is_some() || self.target_retired
+        {
+            return Err(CaptureError::InvalidSourceIrp);
+        }
+        self.pinned = false;
+        self.release_capture_resources()
+    }
+
+    fn release_capture_resources(&mut self) -> Result<(), CaptureError> {
+        if let Some(file) = self.source_file.as_mut() {
+            file.release().map_err(|_| CaptureError::InvalidFile)?;
+            self.source_file = None;
+        }
+        if let Some(target) = self.target.as_mut() {
+            target.release(io_manager_mut()).map_err(|_| CaptureError::InvalidTarget)?;
+            self.target = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn completion_command(&self, token: u64) -> Result<hosted_source_completion_lane::SourceCompletionCommand, CaptureError> {
         self.validate_source()?;
         Ok(hosted_source_completion_lane::SourceCompletionCommand {
@@ -75,6 +174,11 @@ impl CapturedSourceRead {
     }
 
     pub(super) fn validate_source(&self) -> Result<(), CaptureError> {
+        if self.admitted_pin.as_ref().is_some_and(|pin| {
+            pin.identity() != self.source_identity()
+        }) {
+            return Err(CaptureError::InvalidSourceIrp);
+        }
         if !hosted_source_irp_ledger::matches(self.instance_index, self.allocation, self.source) {
             return Err(CaptureError::InvalidSourceIrp);
         }
@@ -195,50 +299,57 @@ impl CapturedSourceRead {
     }
 
     pub(super) fn release(&mut self) -> Result<(), CaptureError> {
-        self.release_owned(false)
+        self.release_owned(SourceReleaseKind::Plain)
     }
 
     pub(super) fn release_pending_terminal(&mut self) -> Result<(), CaptureError> {
-        self.release_owned(true)
+        self.release_owned(SourceReleaseKind::PendingTerminal)
     }
 
-    fn release_owned(&mut self, pending_terminal: bool) -> Result<(), CaptureError> {
+    pub(super) fn release_after_terminal(&mut self) -> Result<(), CaptureError> {
+        self.release_owned(SourceReleaseKind::ForwardTerminal)
+    }
+
+    fn release_owned(&mut self, release: SourceReleaseKind) -> Result<(), CaptureError> {
         if !self.pinned { return Err(CaptureError::InvalidSourceIrp); }
+        if self.admitted_pin.is_some()
+            && (!self.accepted_publication() || !self.target_retired)
+        {
+            return Err(CaptureError::InvalidTarget);
+        }
         if self.forward_identity.is_some() && !self.target_retired {
             return Err(CaptureError::InvalidTarget);
         }
-        if let Some(file) = self.source_file.as_mut() {
-            file.release().map_err(|_| CaptureError::InvalidFile)?;
-            self.source_file = None;
-        }
-        if let Some(target) = self.target.as_mut() {
-            target.release(io_manager_mut()).map_err(|_| CaptureError::InvalidTarget)?;
-            self.target = None;
-        }
-        let released = if pending_terminal {
-            hosted_source_irp_ledger::release_pending_terminal(self.source, self.allocation)
-        } else {
-            hosted_source_irp_ledger::unpin(self.source)
+        self.release_capture_resources()?;
+        let released = match release {
+            SourceReleaseKind::Plain => hosted_source_irp_ledger::unpin(self.source),
+            SourceReleaseKind::PendingTerminal =>
+                hosted_source_irp_ledger::release_pending_terminal(self.source, self.allocation),
+            SourceReleaseKind::ForwardTerminal =>
+                hosted_source_irp_ledger::release_forward_terminal(self.source, self.allocation),
         };
         if !released {
             return Err(CaptureError::InvalidSourceIrp);
         }
         self.pinned = false;
+        self.admitted_pin = None;
+        self.accepted_publication = false;
         Ok(())
     }
 }
 
-unsafe fn capture(
-    source: ForwardSource,
-    source_irp_address: u64,
+/// The one READ packet/File/target validation path. Its caller already owns exactly one live
+/// source pin, either from the primary pump or from the IRQ broker's admitted ticket.
+unsafe fn capture_pinned(
+    forward_source: ForwardSource,
+    source: SourceIrpTicket,
+    allocation: SourceIrpAllocation,
     target_device_address: u64,
 ) -> Result<CapturedSourceRead, CaptureError> {
-    let (instance_index, inst) = (source.index(), source.instance());
-    let domain: HostedDomainIdentity = source.domain();
-    let (source, allocation) =
-        hosted_source_irp_ledger::pin(instance_index, domain, source_irp_address)
-            .ok_or(CaptureError::InvalidSourceIrp)?;
-    let result = (|| {
+    let (instance_index, inst) = (forward_source.index(), forward_source.instance());
+    let domain: HostedDomainIdentity = forward_source.domain();
+    let source_irp_address = allocation.component_address;
+    (|| {
         let (initial_irp, initial_stack, stack_address) = {
             let memory = SourcePoolMemory::new(inst).ok_or(CaptureError::InvalidSourceIrp)?;
             let irp = memory.read_value::<Irp>(source_irp_address)
@@ -309,13 +420,53 @@ unsafe fn capture(
             instance_index, allocation, source, source_stack_address: stack_address,
             system_buffer, source_file_address: initial_stack.file_object.0,
             target_device_address, source_file: Some(source_file), target: Some(target),
-            read: Some(read), pinned: true, forward_identity: None, target_retired: false,
+            read: Some(read), pinned: true, admitted_pin: None,
+            accepted_publication: false,
+            forward_identity: None, target_retired: false,
         })
-    })();
+    })()
+}
+
+unsafe fn capture(
+    source: ForwardSource,
+    source_irp_address: u64,
+    target_device_address: u64,
+) -> Result<CapturedSourceRead, CaptureError> {
+    let (ticket, allocation) = hosted_source_irp_ledger::pin(
+        source.index(), source.domain(), source_irp_address,
+    ).ok_or(CaptureError::InvalidSourceIrp)?;
+    let result = capture_pinned(source, ticket, allocation, target_device_address);
     if result.is_err() {
-        assert!(hosted_source_irp_ledger::unpin(source), "unentered READ source rollback");
+        assert!(hosted_source_irp_ledger::unpin(ticket), "unentered READ source rollback");
     }
     result
+}
+
+/// Consume the broker's move-only exact source pin without acquiring another. A validation
+/// refusal returns the still-held pin so the broker can reconcile a proved no-effect path.
+pub(super) unsafe fn capture_admitted(
+    source: ForwardSource,
+    pin: HostedForwardSourcePin,
+    target_device_address: u64,
+) -> Result<CapturedSourceRead, (CaptureError, HostedForwardSourcePin)> {
+    let identity = pin.identity();
+    let allocation = identity.allocation();
+    if allocation.domain != source.domain()
+        || allocation.component_address == 0
+        || !matches!(allocation.owner,
+            nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedDriver(index)
+                | nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedCaller(index)
+                if index == source.index())
+    {
+        return Err((CaptureError::InvalidSourceIrp, pin));
+    }
+    match capture_pinned(source, identity.ticket(), allocation, target_device_address) {
+        Ok(mut captured) => {
+            captured.admitted_pin = Some(pin);
+            Ok(captured)
+        }
+        Err(error) => Err((error, pin)),
+    }
 }
 
 impl ForwardProjection for CapturedSourceRead {

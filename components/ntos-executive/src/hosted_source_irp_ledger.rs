@@ -21,7 +21,7 @@ use nt_io_manager::source_irp_caller_ack::CallerTerminalAcks;
 use nt_io_manager::source_irp_ledger::{
     SourceIrpAllocation, SourceIrpForwardIdentity, SourceIrpLedger, SourceIrpLedgerError,
     SourceIrpRequestorWitnessId, SourceIrpUseTicket,
-    SourceIrpOwner, SourceIrpRetirement,
+    SourceIrpForwardTerminalRelease, SourceIrpOwner, SourceIrpRetirement,
     SourcePoolFreeAdmission,
 };
 use nt_io_manager::source_irp_requestor_bindings::{
@@ -1461,6 +1461,19 @@ unsafe fn projected_registration(
     {
         return None;
     }
+    projected_registration_packet(instance_index, inst, node, canonical_irp_id, raw_irp)
+}
+
+/// Common physical packet check after the ingress-specific owner has authenticated the active
+/// canonical dispatch. The primary pump supplies its retained transfer; a target IRQ lane will
+/// supply its root-owned dispatch row and exact service cursor before calling this function.
+unsafe fn projected_registration_packet(
+    instance_index: usize,
+    inst: DriverInstance,
+    node: u64,
+    canonical_irp_id: u64,
+    raw_irp: u64,
+) -> Option<(SourceIrpAllocation, u64, PendingIrp)> {
     let (node_generation, entry) = projected_node(
         instance_index,
         node,
@@ -1676,6 +1689,88 @@ pub(super) fn begin_irq_local_completion(
         return (STATUS_ACCESS_DENIED, 0, 0);
     }
     begin_local_completion(instance_index, inst, domain, component_address)
+}
+
+/// Called only after the native driver-local completion stack returned Terminal
+/// and local IOSB/event/free processing finished. A prior callback IoFreeIrp
+/// merely sets free_requested and cannot create this receipt. A callback need
+/// not request IoFreeIrp for its actual terminal to be recorded.
+fn finish_native_local_completion(
+    instance_index: usize,
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    component_address: u64,
+) -> (i32, u64, u64) {
+    let _guard = lock();
+    let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }) else {
+        return (STATUS_INVALID_HANDLE, 0, 0);
+    };
+    let Some((ticket, allocation)) = ledger().registered(
+        SourceIrpOwner::HostedDriver(instance_index), domain, component_address,
+    ) else {
+        return (nt_status::NtStatus::OBJECT_NAME_NOT_FOUND.raw(), 0, 0);
+    };
+    let mut current = allocation_unlocked(instance_index, inst, component_address,
+        allocation.bytes, allocation.stack_count);
+    if let Some(owner) = current.as_mut() { owner.owner = allocation.owner; }
+    if current != Some(allocation) || !ledger().matches(allocation.owner, allocation, ticket) {
+        return (STATUS_INVALID_HANDLE, 0, 0);
+    }
+    match ledger().mark_driver_local_terminal(ticket, allocation) {
+        Ok(()) => (STATUS_SUCCESS, ticket.id.get(), ticket.generation.get()),
+        // An ordinary registered driver-local IRP has no retained forward arm.
+        // Its terminal is real, but there is no #426 source row to notify.
+        Err(_) => (nt_status::NtStatus::OBJECT_NAME_NOT_FOUND.raw(), 0, 0),
+    }
+}
+
+pub(super) fn finish_irq_local_completion(
+    instance_index: usize,
+    domain_id: u64,
+    domain_cookie: u64,
+    component_address: u64,
+) -> (i32, u64, u64) {
+    let Some(inst) = instance(instance_index) else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    let Some(domain) = instance_domain_identity(inst) else { return (STATUS_INVALID_HANDLE, 0, 0); };
+    if domain.domain_id.raw() != domain_id || domain.cookie != domain_cookie {
+        return (STATUS_ACCESS_DENIED, 0, 0);
+    }
+    finish_native_local_completion(instance_index, inst, domain, component_address)
+}
+
+pub(super) fn verify_held_source_terminal(
+    source: SourceIrpForwardIdentity,
+) -> bool {
+    let allocation = source.allocation();
+    let SourceIrpOwner::HostedDriver(instance_index) = allocation.owner else { return false };
+    let Some(inst) = instance(instance_index) else { return false };
+    if instance_domain_identity(inst) != Some(allocation.domain) { return false; }
+    let _guard = lock();
+    if !ledger().matches(allocation.owner, allocation, source.ticket())
+        || !ledger().driver_local_terminal_completed(source.ticket(), allocation)
+    {
+        return false;
+    }
+    let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }) else {
+        return false;
+    };
+    let mut current = allocation_unlocked(instance_index, inst, allocation.component_address,
+        allocation.bytes, allocation.stack_count);
+    if let Some(owner) = current.as_mut() { owner.owner = allocation.owner; }
+    current == Some(allocation)
+}
+
+/// The retained Pending source completion worker has returned Terminal. Verify
+/// its exact physical post-finish receipt before the root sends phase 2. Caller
+/// projections use their own ticket-bound canonical completion receipt.
+pub(super) fn verify_pending_source_terminal(source: SourceIrpForwardIdentity) -> bool {
+    let allocation = source.allocation();
+    match allocation.owner {
+        SourceIrpOwner::HostedDriver(_) => verify_held_source_terminal(source),
+        SourceIrpOwner::HostedCaller(_) =>
+            caller_terminal_ready(source.ticket(), allocation),
+        SourceIrpOwner::Win32k => false,
+    }
 }
 
 /// Commit `IoInitializeIrp`/`IoReuseIrp` in the provider's mapped pool while the
@@ -2118,6 +2213,38 @@ struct PreparedProjectedRequestor {
     post_commit_fault: Option<u64>,
 }
 
+/// A referenced requestor is already owned before entering this function. Both pump-backed and
+/// IRQ-backed caller projections reserve the same witness slot and publish the same packet
+/// header; only their physical ingress and Ps projection differ.
+fn prepare_projected_owned_reference(
+    irp: u64,
+    mode: nt_types::AccessMode,
+    mut reservation: SourceIrpRequestorReservation,
+    reference: NativeIrpRequestorReference,
+    project: impl FnOnce(&NativeIrpRequestorReference) -> Result<(), u32>,
+) -> Result<PreparedProjectedRequestor, i32> {
+    let header = reference.thread_body()
+        .ok_or(STATUS_INVALID_HANDLE)
+        .and_then(|thread| ProjectedRequestorHeader::caller(
+            thread, mode, reference.apc_environment(),
+        ).map_err(|_| STATUS_INVALID_HANDLE));
+    let projected = if header.is_ok() { project(&reference) } else { Ok(()) };
+    let witness = next_requestor_witness();
+    match (header, projected, witness) {
+        (Ok(header), Ok(()), Some(witness)) => Ok(PreparedProjectedRequestor {
+            header, witness: Some(witness), reservation: Some(reservation),
+            reference: Some(reference), post_commit_fault: None,
+        }),
+        (header, projected, witness) => {
+            let status = header.err().or_else(|| projected.err().map(|status| status as i32))
+                .unwrap_or(if witness.is_none() { STATUS_INSUFFICIENT_RESOURCES }
+                    else { STATUS_INVALID_HANDLE });
+            release_unpublished_requestor(&mut reservation, reference, irp, status);
+            Err(status)
+        }
+    }
+}
+
 /// Complete an op6 refusal only after its source and pool guards have dropped. A surprising
 /// post-registration refusal retains the PM owner and source row for the fatal report.
 fn finish_projected_requestor_registration(
@@ -2188,33 +2315,55 @@ fn prepare_projected_requestor(
             return Err(status as i32);
         }
     };
-    let header = reference.thread_body()
-        .ok_or(STATUS_INVALID_HANDLE)
-        .and_then(|thread| ProjectedRequestorHeader::caller(
-            thread, caller.mode(), reference.apc_environment(),
-        )
-            .map_err(|_| STATUS_INVALID_HANDLE));
-    let projected = match header {
-        Ok(_) => unsafe { driver_ps_context::project(inst, caller) }
+    prepare_projected_owned_reference(irp, caller.mode(), reservation, reference, |reference| {
+        unsafe { driver_ps_context::project(inst, caller) }
             .and_then(|_| unsafe {
-                driver_ps_context::project_irp_effective_process(inst, &reference)
-            }),
-        Err(_) => Ok(()),
+                driver_ps_context::project_irp_effective_process(inst, reference)
+            })
+    })
+}
+
+/// The IRQ target inherits a checked source IRP requestor owner. Duplicate the retained PM
+/// reference for the target packet without recapturing a potentially exited source thread.
+/// This runs after the root's exact target grant check and outside source/pool locks.
+fn prepare_projected_irq_requestor(
+    inst: DriverInstance,
+    irp: u64,
+    source_reference: Option<&NativeIrpRequestorReference>,
+    mode: nt_types::AccessMode,
+) -> Result<PreparedProjectedRequestor, i32> {
+    let Some(source_reference) = source_reference else {
+        return if mode == nt_types::AccessMode::KernelMode {
+            Ok(PreparedProjectedRequestor {
+                header: ProjectedRequestorHeader::threadless_kernel(),
+                witness: None, reservation: None, reference: None, post_commit_fault: None,
+            })
+        } else { Err(STATUS_INVALID_HANDLE) };
     };
-    let witness = next_requestor_witness();
-    match (header, projected, witness) {
-        (Ok(header), Ok(()), Some(witness)) => Ok(PreparedProjectedRequestor {
-            header, witness: Some(witness), reservation: Some(reservation),
-            reference: Some(reference), post_commit_fault: None,
-        }),
-        (header, projected, witness) => {
-            let status = header.err().or_else(|| projected.err().map(|status| status as i32))
-                .unwrap_or(if witness.is_none() { STATUS_INSUFFICIENT_RESOURCES }
-                    else { STATUS_INVALID_HANDLE });
-            release_unpublished_requestor(&mut reservation, reference, irp, status);
-            Err(status)
+    let mut reservation = {
+        let _guard = requestor_lock();
+        requestor_bindings().reserve_slot()
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?
+    };
+    let reference = match unsafe {
+        crate::service_sec_image::with_provider_process_manager(|pm| {
+            pm.duplicate_native_irp_requestor(source_reference)
+        })
+    } {
+        Ok(reference) => reference,
+        Err(status) => {
+            let cancelled = {
+                let _guard = requestor_lock();
+                requestor_bindings().cancel_reservation(&mut reservation)
+            };
+            if !cancelled { unsafe { crate::provider_bugcheck::report(0xc4,
+                [FSD_SERVICE_SOURCE_IRP_LABEL, 6, irp, status as u64]); } }
+            return Err(status as i32);
         }
-    }
+    };
+    prepare_projected_owned_reference(irp, mode, reservation, reference, |reference| unsafe {
+        driver_ps_context::project_irp_referenced_caller(inst, reference)
+    })
 }
 
 /// Bind the exact thread written by IoBuildDeviceIoControlRequest. Projection may grant
@@ -2265,8 +2414,16 @@ fn bind_current_requestor(
     } {
         return release_unpublished_requestor(&mut reservation, reference, irp, status as i32);
     }
+    let header = match ProjectedRequestorHeader::caller(
+        expected_thread, caller.mode(), reference.apc_environment(),
+    ) {
+        Ok(header) => header,
+        Err(_) => return release_unpublished_requestor(
+            &mut reservation, reference, irp, STATUS_INVALID_HANDLE,
+        ),
+    };
     match bind_current_requestor_locked(
-        instance_index, inst, irp, expected_thread, &mut reservation, reference,
+        instance_index, inst, irp, header, &mut reservation, reference,
     ) {
         Ok(()) => (STATUS_SUCCESS, 0, 0),
         Err((error, reference)) => {
@@ -2283,7 +2440,7 @@ fn bind_current_requestor_locked(
     instance_index: usize,
     inst: DriverInstance,
     irp: u64,
-    expected_thread: u64,
+    header: ProjectedRequestorHeader,
     reservation: &mut SourceIrpRequestorReservation,
     reference: NativeIrpRequestorReference,
 ) -> Result<(), (SourceIrpLedgerError, NativeIrpRequestorReference)> {
@@ -2302,7 +2459,7 @@ fn bind_current_requestor_locked(
         hosted_pool_allocation_exec_va(inst.exec_pool_va, irp, WDM_X64_IRP_SIZE as u64)
     }) else { return Err((error, reference)); };
     let actual_thread = unsafe { read_unaligned((exec + 0x98) as *const u64) };
-    if actual_thread != expected_thread { return Err((error, reference)); }
+    if actual_thread != header.thread_body() { return Err((error, reference)); }
     let Some(witness) = next_requestor_witness() else {
         return Err((SourceIrpLedgerError::Exhausted, reference));
     };
@@ -2311,8 +2468,14 @@ fn bind_current_requestor_locked(
     };
     let _requestor_guard = requestor_lock();
     requestor_bindings().bind_reserved(
-        ledger(), reservation, identity, expected_thread, witness, reference,
-    )
+        ledger(), reservation, identity, header, witness, reference,
+    )?;
+    // The builder's zero mode/APC bytes are pre-bind observations. The root publishes all
+    // three authenticated fields under the same source and pool owner before driver entry.
+    let packet = unsafe { core::slice::from_raw_parts_mut(exec as *mut u8, WDM_X64_IRP_SIZE) };
+    nt_io_manager::write_wdm_irp_requestor(packet, header)
+        .expect("the exact live IRP header is WDM_X64_IRP_SIZE bytes");
+    Ok(())
 }
 
 /// Resolve the current IRP header through its exact source registration and retained PM owner.
@@ -2384,6 +2547,82 @@ pub(super) fn query_checked_requestor_process(
     }
 }
 
+/// Give a target IRP an independent PM owner of its pinned source's authenticated requestor.
+/// The requestor row remains guarded while source/pool locks are dropped for PM validation;
+/// neither the packet's raw Thread nor the current DPC thread is recaptured as a caller.
+pub(super) fn duplicate_forward_requestor(
+    pin: &nt_io_manager::forward_projection::HostedForwardSourcePin,
+) -> Result<(Option<NativeIrpRequestorReference>, nt_types::AccessMode), i32> {
+    let identity = pin.identity();
+    let allocation = identity.allocation();
+    let instance_index = match allocation.owner {
+        SourceIrpOwner::HostedDriver(index) | SourceIrpOwner::HostedCaller(index) => index,
+        SourceIrpOwner::Win32k => return Err(STATUS_INVALID_HANDLE),
+    };
+    let inst = instance(instance_index).ok_or(STATUS_INVALID_HANDLE)?;
+    if instance_domain_identity(inst) != Some(allocation.domain) {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    let (requestor_guard, reference, mode) = {
+        let _source_guard = lock();
+        let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        if ledger().registered(
+            allocation.owner, allocation.domain, allocation.component_address,
+        ) != Some((identity.ticket(), allocation)) {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        if matches!(allocation.owner, SourceIrpOwner::HostedCaller(_))
+            && !caller_projections().iter().any(|row| {
+                row.ticket == identity.ticket() && row.allocation == allocation
+            })
+        {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        let mut current = allocation_unlocked(
+            instance_index, inst, allocation.component_address,
+            allocation.bytes, allocation.stack_count,
+        );
+        if let Some(current) = current.as_mut() { current.owner = allocation.owner; }
+        if current != Some(allocation) { return Err(STATUS_INVALID_HANDLE); }
+        let exec = unsafe { hosted_pool_allocation_exec_va(
+            inst.exec_pool_va, allocation.component_address, WDM_X64_IRP_SIZE as u64,
+        ) }.ok_or(STATUS_INVALID_HANDLE)?;
+        let packet = unsafe { core::slice::from_raw_parts(exec as *const u8, WDM_X64_IRP_SIZE) };
+        let (thread, apc_environment) = nt_io_manager::read_wdm_irp_requestor(packet)
+            .map_err(|_| STATUS_INVALID_HANDLE)?;
+        let mode = match packet[nt_io_manager::WDM_X64_IRP_REQUESTOR_MODE_OFFSET] {
+            0 => nt_types::AccessMode::KernelMode,
+            1 => nt_types::AccessMode::UserMode,
+            _ => return Err(STATUS_INVALID_HANDLE),
+        };
+        let header = if thread == 0 {
+            if mode != nt_types::AccessMode::KernelMode || apc_environment != 0 {
+                return Err(STATUS_INVALID_HANDLE);
+            }
+            ProjectedRequestorHeader::threadless_kernel()
+        } else {
+            ProjectedRequestorHeader::caller(thread, mode, apc_environment)
+                .map_err(|_| STATUS_INVALID_HANDLE)?
+        };
+        let requestor_guard = requestor_lock();
+        let reference = requestor_bindings()
+            .checked_current_header(ledger(), identity, header)
+            .map_err(|_| STATUS_INVALID_HANDLE)?;
+        (requestor_guard, reference, mode)
+    };
+    let duplicated = match reference {
+        Some(reference) => unsafe {
+            crate::service_sec_image::with_provider_process_manager(|pm| {
+                pm.duplicate_native_irp_requestor(reference)
+            })
+        }.map(Some).map_err(|status| status as i32),
+        None => Ok(None),
+    };
+    drop(requestor_guard);
+    duplicated.map(|reference| (reference, mode))
+}
+
 /// Admit a DPC's `IofCallDriver(device, irp)` from the lane's authenticated source: the packet
 /// must be a live IRP the instance may forward, and its next stack location must name `device`,
 /// a DEVICE_OBJECT whose canonical registration another domain's provider dispatches.
@@ -2411,6 +2650,224 @@ pub(super) unsafe fn admit_call_driver(
         |device_id| hosted_forward_projection::target_provider(device_id)
             .and_then(|(_, provider)| instance_domain_identity(provider)),
     )
+}
+
+/// Revalidate the admission's exact allocation generation under the source ledger lock and
+/// retain its ticket before any target lane is prepared or published. The returned owner must
+/// reach a proved no-effect rollback or canonical terminal acknowledgement.
+pub(super) fn pin_admitted_forward(
+    source: hosted_forward_projection::ForwardSource,
+    admission: nt_io_manager::forward_projection::CallDriverAdmission,
+) -> Result<nt_io_manager::forward_projection::HostedForwardSourcePin,
+            nt_io_manager::forward_projection::CallDriverRefusal> {
+    let _guard = lock();
+    nt_io_manager::forward_projection::HostedForwardSourcePin::acquire_admitted(
+        ledger(), source.index(), admission.allocation,
+    ).map_err(|_| nt_io_manager::forward_projection::CallDriverRefusal::ForeignIrp)
+}
+
+/// The target was never published. Reconcile the exact source pin under its ledger lock;
+/// a failed unpin retains its receipt and must be reported as fatal, never as retryable refusal.
+pub(super) fn rollback_unentered_forward_pin(
+    pin: nt_io_manager::forward_projection::HostedForwardSourcePin,
+) -> bool {
+    use nt_io_manager::forward_projection::{
+        HostedForwardPublicationEffect, HostedForwardPublicationOutcome,
+    };
+    let pending = pin.publish(|_| HostedForwardPublicationEffect::<(), ()>::NoEffect(()));
+    let _guard = lock();
+    match pending.reconcile(ledger()) {
+        HostedForwardPublicationOutcome::Refused(()) => true,
+        HostedForwardPublicationOutcome::RollbackFailed((), pin, _) => {
+            core::mem::forget(pin);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Reacquire only the source ledger lock after target publication. The callback that published
+/// the target ran outside this lock; Accepted returns the same held pin to the durable root row,
+/// while NoEffect consumes it exactly once before any source cleanup.
+pub(super) fn reconcile_forward_publication<T, E>(
+    pending: nt_io_manager::forward_projection::PendingHostedForwardPublication<T, E>,
+) -> nt_io_manager::forward_projection::HostedForwardPublicationOutcome<T, E> {
+    let _guard = lock();
+    pending.reconcile(ledger())
+}
+
+#[derive(Clone, Copy)]
+enum ProjectedRegistrationRoute<'a> {
+    Primary(&'a crate::spawn_hosts::PumpChannel),
+    Irq,
+}
+
+/// Publish one canonical caller packet after ingress-specific authority has been established.
+/// Both primary and IRQ lanes use the same physical node, graph, ACK and requestor transaction;
+/// only the primary ingress reads or marks its active pump transfer.
+fn register_projected_packet(
+    route: ProjectedRegistrationRoute<'_>,
+    instance_index: usize,
+    inst: DriverInstance,
+    node: u64,
+    canonical_irp_id: u64,
+    raw_irp: u64,
+    mut prepared: PreparedProjectedRequestor,
+) -> (i32, u64, u64) {
+    let result = (|| {
+        let _guard = lock();
+        let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) })
+        else { return (STATUS_INVALID_HANDLE, 0, 0); };
+        let Some((allocation, node_generation, entry)) = (unsafe {
+            match route {
+                ProjectedRegistrationRoute::Primary(ch) => projected_registration(
+                    instance_index, inst, ch, node, canonical_irp_id, raw_irp,
+                ),
+                ProjectedRegistrationRoute::Irq => projected_registration_packet(
+                    instance_index, inst, node, canonical_irp_id, raw_irp,
+                ),
+            }
+        }) else { return (STATUS_INVALID_PARAMETER, 0, 0); };
+        let Some(prepared_graph) = (unsafe {
+            capture_projected_graph_unlocked(inst, allocation, entry)
+        }) else { return (STATUS_INVALID_PARAMETER, 0, 0); };
+        if caller_projections().iter().any(|row| {
+            row.allocation.domain == allocation.domain
+                && (row.allocation.component_address == raw_irp
+                    || row.node == node && row.node_generation == node_generation)
+        }) || [SourceIrpOwner::HostedDriver(instance_index),
+            SourceIrpOwner::HostedCaller(instance_index)]
+            .iter().any(|owner| ledger().registered(*owner, allocation.domain, raw_irp).is_some())
+        {
+            return (nt_status::NtStatus::OBJECT_NAME_COLLISION.raw(), 0, 0);
+        }
+        let Some(exec) = (unsafe {
+            hosted_pool_allocation_exec_va(inst.exec_pool_va, raw_irp, WDM_X64_IRP_SIZE as u64)
+        }) else { return (STATUS_INVALID_HANDLE, 0, 0); };
+        let packet = unsafe {
+            core::slice::from_raw_parts_mut(exec as *mut u8, WDM_X64_IRP_SIZE)
+        };
+        if nt_io_manager::read_wdm_irp_requestor(packet) != Ok((0, 0)) {
+            return (STATUS_INVALID_HANDLE, 0, 0);
+        }
+        if caller_projections().try_reserve(1).is_err() {
+            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0);
+        }
+        {
+            // Make room before source registration, preserving the previous node's
+            // receipt if a later no-effect step refuses this projection.
+            let _durable = crate::allocator::enter_durable();
+            if caller_acks().prepare_node(allocation.owner, node).is_err() {
+                return (STATUS_INSUFFICIENT_RESOURCES, 0, 0);
+            }
+        }
+        let ticket = match ledger().register(allocation) {
+            Ok(ticket) => ticket,
+            Err(SourceIrpLedgerError::Exhausted) =>
+                return (STATUS_INSUFFICIENT_RESOURCES, 0, 0),
+            Err(SourceIrpLedgerError::AlreadyLive) =>
+                return (nt_status::NtStatus::OBJECT_NAME_COLLISION.raw(), 0, 0),
+            Err(_) => return (STATUS_INVALID_PARAMETER, 0, 0),
+        };
+        let source = match SourceIrpForwardIdentity::new(ticket, allocation) {
+            Some(source) => source,
+            None => {
+                if ledger().cancel_unentered_hosted_caller_registration(ticket, allocation)
+                    .is_err() { prepared.post_commit_fault = Some(ticket.id.get()); }
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            }
+        };
+        let graph = match prepared_graph.bind(source) {
+            Ok(graph) => graph,
+            Err(_) => {
+                if ledger().cancel_unentered_hosted_caller_registration(ticket, allocation)
+                    .is_err() { prepared.post_commit_fault = Some(ticket.id.get()); }
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            }
+        };
+        if let Some(reference) = prepared.reference.take() {
+            let _requestor_guard = requestor_lock();
+            let binding = requestor_bindings().bind_reserved(
+                ledger(), prepared.reservation.as_mut().unwrap(), source,
+                prepared.header, prepared.witness.unwrap(), reference,
+            );
+            if let Err((_, reference)) = binding {
+                prepared.reference = Some(reference);
+                drop(_requestor_guard);
+                if ledger().cancel_unentered_hosted_caller_registration(ticket, allocation)
+                    .is_err() { prepared.post_commit_fault = Some(ticket.id.get()); }
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            }
+            prepared.reservation = None;
+        }
+        if nt_io_manager::write_wdm_irp_requestor(packet, prepared.header).is_err() {
+            prepared.post_commit_fault = Some(ticket.id.get());
+            return (STATUS_INVALID_HANDLE, 0, 0);
+        }
+        caller_projections().push(CallerProjection {
+            ticket, allocation, node, node_generation, canonical_irp_id, graph,
+            terminal_started: false, terminal_finished: false, released_members: 0,
+            replacement: None, replacement_released: false,
+        });
+        if !caller_acks().publish_node(allocation.owner, node) {
+            prepared.post_commit_fault = Some(ticket.id.get());
+            return (STATUS_INVALID_HANDLE, 0, 0);
+        }
+        if let ProjectedRegistrationRoute::Primary(ch) = route {
+            unsafe { active_hosted_irp_transfer_mut(ch.shared_va, canonical_irp_id) }
+                .expect("registered caller source lost its active dispatch")
+                .source_registered = true;
+        }
+        (STATUS_SUCCESS, ticket.id.get(), ticket.generation.get())
+    })();
+    finish_projected_requestor_registration(prepared, raw_irp, result)
+}
+
+/// Register the exact target-lane packet after a root-issued dispatch grant has matched the
+/// service cursor and all three packet claims. Physical node validation precedes PM duplication
+/// and Ps mapping; the shared publisher rechecks the node before any source-ledger effect.
+pub(super) fn register_projected_irq(
+    instance_index: usize,
+    inst: DriverInstance,
+    node: u64,
+    canonical_irp_id: u64,
+    raw_irp: u64,
+    source_reference: Option<&NativeIrpRequestorReference>,
+    mode: nt_types::AccessMode,
+) -> (i32, u64, u64) {
+    if !precheck_projected_irq(instance_index, inst, node, canonical_irp_id, raw_irp) {
+        return (STATUS_INVALID_PARAMETER, 0, 0);
+    }
+    let prepared = match prepare_projected_irq_requestor(
+        inst, raw_irp, source_reference, mode,
+    ) {
+        Ok(prepared) => prepared,
+        Err(status) => return (status, 0, 0),
+    };
+    register_projected_packet(ProjectedRegistrationRoute::Irq,
+        instance_index, inst, node, canonical_irp_id, raw_irp, prepared)
+}
+
+/// No-effect physical precheck for a root-issued target grant. The broker calls this before
+/// consuming its one-shot grant; registration repeats the check after PM projection.
+pub(super) fn precheck_projected_irq(
+    instance_index: usize,
+    inst: DriverInstance,
+    node: u64,
+    canonical_irp_id: u64,
+    raw_irp: u64,
+) -> bool {
+    let _guard = lock();
+    let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) })
+    else { return false; };
+    let Some((allocation, _, _)) = (unsafe { projected_registration_packet(
+        instance_index, inst, node, canonical_irp_id, raw_irp,
+    ) }) else { return false; };
+    let Some(exec) = (unsafe { hosted_pool_allocation_exec_va(
+        inst.exec_pool_va, allocation.component_address, WDM_X64_IRP_SIZE as u64,
+    ) }) else { return false; };
+    let packet = unsafe { core::slice::from_raw_parts(exec as *const u8, WDM_X64_IRP_SIZE) };
+    nt_io_manager::read_wdm_irp_requestor(packet) == Ok((0, 0))
 }
 
 pub(super) fn service(
@@ -2521,6 +2978,15 @@ pub(super) fn service(
             };
             begin_local_completion(instance_index, inst, domain, component_address)
         }
+        15 if bytes == 0 && stack_count == 0 => {
+            let Some(domain) = instance_domain_identity(inst) else {
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            };
+            if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            }
+            finish_native_local_completion(instance_index, inst, domain, component_address)
+        }
         2 | 3 if bytes == 0 && stack_count == 0 => {
             let Some(domain) = instance_domain_identity(inst) else {
                 return (STATUS_INVALID_HANDLE, 0, 0);
@@ -2561,111 +3027,33 @@ pub(super) fn service(
             let node = component_address;
             let canonical_irp_id = bytes;
             let raw_irp = stack_count;
-            let mut prepared = match prepare_projected_requestor(
+            let prepared = match prepare_projected_requestor(
                 ch, instance_index, inst, canonical_irp_id, raw_irp,
             ) {
                 Ok(prepared) => prepared,
                 Err(status) => return (status, 0, 0),
             };
-            let result = (|| {
-                let _guard = lock();
-                let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) })
-                else { return (STATUS_INVALID_HANDLE, 0, 0); };
-                let Some((allocation, node_generation, entry)) = (unsafe {
-                    projected_registration(instance_index, inst, ch, node, canonical_irp_id, raw_irp)
-                }) else { return (STATUS_INVALID_PARAMETER, 0, 0); };
-                let Some(prepared_graph) = (unsafe {
-                    capture_projected_graph_unlocked(inst, allocation, entry)
-                }) else { return (STATUS_INVALID_PARAMETER, 0, 0); };
-                if caller_projections().iter().any(|row| {
-                    row.allocation.domain == allocation.domain
-                        && (row.allocation.component_address == raw_irp
-                            || row.node == node && row.node_generation == node_generation)
-                }) || [SourceIrpOwner::HostedDriver(instance_index),
-                    SourceIrpOwner::HostedCaller(instance_index)]
-                    .iter().any(|owner| ledger().registered(*owner, allocation.domain, raw_irp).is_some())
-                {
-                    return (nt_status::NtStatus::OBJECT_NAME_COLLISION.raw(), 0, 0);
-                }
-                let Some(exec) = (unsafe {
-                    hosted_pool_allocation_exec_va(inst.exec_pool_va, raw_irp, WDM_X64_IRP_SIZE as u64)
-                }) else { return (STATUS_INVALID_HANDLE, 0, 0); };
-                let packet = unsafe {
-                    core::slice::from_raw_parts_mut(exec as *mut u8, WDM_X64_IRP_SIZE)
-                };
-                if nt_io_manager::read_wdm_irp_requestor(packet) != Ok((0, 0)) {
-                    return (STATUS_INVALID_HANDLE, 0, 0);
-                }
-                if caller_projections().try_reserve(1).is_err() {
-                    return (STATUS_INSUFFICIENT_RESOURCES, 0, 0);
-                }
-                {
-                    // Make room before source registration, preserving the previous node's
-                    // receipt if a later no-effect step refuses this projection.
-                    let _durable = crate::allocator::enter_durable();
-                    if caller_acks().prepare_node(allocation.owner, node).is_err() {
-                        return (STATUS_INSUFFICIENT_RESOURCES, 0, 0);
-                    }
-                }
-                let ticket = match ledger().register(allocation) {
-                    Ok(ticket) => ticket,
-                    Err(SourceIrpLedgerError::Exhausted) =>
-                        return (STATUS_INSUFFICIENT_RESOURCES, 0, 0),
-                    Err(SourceIrpLedgerError::AlreadyLive) =>
-                        return (nt_status::NtStatus::OBJECT_NAME_COLLISION.raw(), 0, 0),
-                    Err(_) => return (STATUS_INVALID_PARAMETER, 0, 0),
-                };
-                let source = match SourceIrpForwardIdentity::new(ticket, allocation) {
-                    Some(source) => source,
-                    None => {
-                        if ledger().cancel_unentered_hosted_caller_registration(ticket, allocation)
-                            .is_err() { prepared.post_commit_fault = Some(ticket.id.get()); }
-                        return (STATUS_INVALID_HANDLE, 0, 0);
-                    }
-                };
-                let graph = match prepared_graph.bind(source) {
-                    Ok(graph) => graph,
-                    Err(_) => {
-                        if ledger().cancel_unentered_hosted_caller_registration(ticket, allocation)
-                            .is_err() { prepared.post_commit_fault = Some(ticket.id.get()); }
-                        return (STATUS_INVALID_HANDLE, 0, 0);
-                    }
-                };
-                if let Some(reference) = prepared.reference.take() {
-                    let _requestor_guard = requestor_lock();
-                    let binding = requestor_bindings().bind_reserved(
-                        ledger(), prepared.reservation.as_mut().unwrap(), source,
-                        prepared.header.thread_body(), prepared.witness.unwrap(), reference,
-                    );
-                    if let Err((_, reference)) = binding {
-                        prepared.reference = Some(reference);
-                        drop(_requestor_guard);
-                        if ledger().cancel_unentered_hosted_caller_registration(ticket, allocation)
-                            .is_err() { prepared.post_commit_fault = Some(ticket.id.get()); }
-                        return (STATUS_INVALID_HANDLE, 0, 0);
-                    }
-                    prepared.reservation = None;
-                }
-                if nt_io_manager::write_wdm_irp_requestor(packet, prepared.header).is_err() {
-                    prepared.post_commit_fault = Some(ticket.id.get());
-                    return (STATUS_INVALID_HANDLE, 0, 0);
-                }
-                caller_projections().push(CallerProjection {
-                    ticket, allocation, node, node_generation, canonical_irp_id, graph,
-                    terminal_started: false, terminal_finished: false, released_members: 0,
-                    replacement: None, replacement_released: false,
-                });
-                if !caller_acks().publish_node(allocation.owner, node) {
-                    prepared.post_commit_fault = Some(ticket.id.get());
-                    return (STATUS_INVALID_HANDLE, 0, 0);
-                }
-                unsafe { active_hosted_irp_transfer_mut(ch.shared_va, canonical_irp_id) }
-                    .expect("registered caller source lost its active dispatch")
-                    .source_registered = true;
-                (STATUS_SUCCESS, ticket.id.get(), ticket.generation.get())
-            })();
-            finish_projected_requestor_registration(prepared, raw_irp, result)
+            register_projected_packet(ProjectedRegistrationRoute::Primary(ch),
+                instance_index, inst, node, canonical_irp_id, raw_irp, prepared)
         }
+        7 | 8 | 9 | 10 | 11 | 12 | 13 => projected_graph_control_for_instance(
+            instance_index, inst, op, component_address, bytes, stack_count,
+        ),
+        _ => (STATUS_INVALID_PARAMETER, 0, 0),
+    }
+}
+
+/// The same exact-instance graph policy serves a pump-authenticated caller and a
+/// root-authenticated projected IRQ dispatch. Neither route treats a ticket alone as authority.
+fn projected_graph_control_for_instance(
+    instance_index: usize,
+    inst: DriverInstance,
+    op: u64,
+    component_address: u64,
+    bytes: u64,
+    stack_count: u64,
+) -> (i32, u64, u64) {
+    match op {
         11 => {
             // An op6 ticket exists for every projected caller IRP. Only a live physical
             // forward/StartIo pin requires the inline terminal to use READY publication.
@@ -3010,6 +3398,26 @@ pub(super) fn service(
         }
         _ => (STATUS_INVALID_PARAMETER, 0, 0),
     }
+}
+
+/// Root IRQ entry: the broker first verifies its active dispatch cursor and retained row.
+/// Recheck the physical target instance before entering the shared graph policy.
+pub(super) fn projected_graph_control_irq(
+    instance_index: usize,
+    inst: DriverInstance,
+    op: u64,
+    component_address: u64,
+    bytes: u64,
+    stack_count: u64,
+) -> (i32, u64, u64) {
+    if instance(instance_index).is_none_or(|current|
+        current.pml4 != inst.pml4 || current.exec_pool_va != inst.exec_pool_va
+            || instance_domain_identity(current) != instance_domain_identity(inst))
+    {
+        return (STATUS_INVALID_HANDLE, 0, 0);
+    }
+    projected_graph_control_for_instance(instance_index, inst, op,
+        component_address, bytes, stack_count)
 }
 
 /// Rows and heap bytes of the caller terminal ACK receipts for the periodic census. `None`
@@ -3690,6 +4098,55 @@ pub(super) fn caller_terminal_ready(ticket: SourceIrpTicket, allocation: SourceI
     unsafe { caller_terminal_ready_unlocked(ticket, allocation) }
 }
 
+/// Read a later terminal from the exact op6 packet while its source and physical
+/// pool are locked. A raw IRP or ticket supplied by the worker is only a lookup
+/// claim; the retained projection and current allocation must still agree.
+pub(super) fn verify_projected_irq_terminal(
+    instance_index: usize,
+    inst: DriverInstance,
+    node: u64,
+    canonical_irp_id: u64,
+    raw_irp: u64,
+    ticket_id: u64,
+    ticket_generation: u64,
+) -> Option<(u32, u64)> {
+    let current = instance(instance_index)?;
+    let domain = instance_domain_identity(inst)?;
+    if current.pml4 != inst.pml4 || current.exec_pool_va != inst.exec_pool_va
+        || instance_domain_identity(current) != Some(domain)
+    {
+        return None;
+    }
+    let ticket = SourceIrpTicket::new(domain, ticket_id, ticket_generation)?;
+    let _guard = lock();
+    let (allocation, node_generation) = caller_projections().iter()
+        .find(|row| row.ticket == ticket
+            && row.allocation.owner == SourceIrpOwner::HostedCaller(instance_index)
+            && row.allocation.domain == domain
+            && row.node == node && row.canonical_irp_id == canonical_irp_id
+            && row.allocation.component_address == raw_irp)
+        .map(|row| (row.allocation, row.node_generation))?;
+    let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }?;
+    if !unsafe { caller_terminal_ready_unlocked(ticket, allocation) } {
+        return None;
+    }
+    for kind in [HOSTED_IRP_COMPLETED_DISPATCH, HOSTED_IRP_COMPLETED_CANCEL,
+        HOSTED_IRP_READY, HOSTED_IRP_PUBLISHED, HOSTED_IRP_COPYING, HOSTED_IRP_CONSUMING]
+    {
+        let Some((_, entry)) = (unsafe { projected_node(instance_index, node,
+            canonical_irp_id, raw_irp, kind, Some(node_generation)) }) else {
+            continue;
+        };
+        if entry.source_ticket_id == ticket_id
+            && entry.source_ticket_generation == ticket_generation
+        {
+            let completion = entry.completion.completed()?;
+            return Some((completion.status, completion.information));
+        }
+    }
+    None
+}
+
 /// Keep the original canonical consumer out of graph retirement while a forwarding owner is live.
 pub(super) fn caller_completion_publishable(
     instance_index: usize, node: u64, node_generation: u64, canonical_irp_id: u64,
@@ -3748,10 +4205,27 @@ pub(super) fn caller_completion_publishable(
 /// The pool lock is acquired before releasing any pin. A lock refusal has no ownership effect.
 /// Driver free is local under both locks; any failure after the final claim is nonreplayable.
 pub(super) fn release_pending_terminal(ticket: SourceIrpTicket, allocation: SourceIrpAllocation) -> bool {
+    release_terminal_with_mode(ticket, allocation, false)
+}
+
+/// #426 phase-2 release requires the independently recorded native source
+/// terminal. A driver free request retires exact pool storage; a completed
+/// no-free source only drops its forward pin/arm; a caller projection keeps its
+/// original packet while releasing the terminal pin.
+pub(super) fn release_forward_terminal(
+    ticket: SourceIrpTicket, allocation: SourceIrpAllocation,
+) -> bool {
+    release_terminal_with_mode(ticket, allocation, true)
+}
+
+fn release_terminal_with_mode(
+    ticket: SourceIrpTicket, allocation: SourceIrpAllocation,
+    forward_terminal: bool,
+) -> bool {
     let mut release = None;
     let mut post_commit_fault = None;
     let completed = release_pending_terminal_inner(
-        ticket, allocation, &mut release, &mut post_commit_fault,
+        ticket, allocation, forward_terminal, &mut release, &mut post_commit_fault,
     );
     if let Some(operation) = post_commit_fault {
         unsafe { crate::provider_bugcheck::report(0xc4,
@@ -3767,6 +4241,7 @@ pub(super) fn release_pending_terminal(ticket: SourceIrpTicket, allocation: Sour
 fn release_pending_terminal_inner(
     ticket: SourceIrpTicket,
     allocation: SourceIrpAllocation,
+    forward_terminal: bool,
     release: &mut Option<RequestorRelease>,
     post_commit_fault: &mut Option<u64>,
 ) -> bool {
@@ -3794,10 +4269,18 @@ fn release_pending_terminal_inner(
         Err(SourceIrpAuxiliaryError::NotFound) => {}
         _ => return false,
     }
-    match ledger().begin_deferred_driver_retirement(ticket, allocation) {
-        Ok(SourceIrpRetirement::Deferred(_)) => return true,
-        Ok(SourceIrpRetirement::Retired(exact)) if exact == ticket => {}
-        _ => return false,
+    if forward_terminal {
+        match ledger().finish_driver_forward_after_terminal(ticket, allocation) {
+            Ok(SourceIrpForwardTerminalRelease::KeepAllocation) => return true,
+            Ok(SourceIrpForwardTerminalRelease::RetireAllocation) => {}
+            _ => return false,
+        }
+    } else {
+        match ledger().begin_deferred_driver_retirement(ticket, allocation) {
+            Ok(SourceIrpRetirement::Deferred(_)) => return true,
+            Ok(SourceIrpRetirement::Retired(exact)) if exact == ticket => {}
+            _ => return false,
+        }
     }
     let retired = unsafe { hosted_instance_pool_free_unlocked(inst, allocation.component_address) }
         && ledger().retire(ticket, allocation).is_ok();
