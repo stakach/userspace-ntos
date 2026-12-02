@@ -127,6 +127,7 @@ struct StartOwnerReceipt {
     driver_cookie: u64,
     route: Option<nt_component_suspension::peer_registry::PeerRoute>,
     dispatch_epoch: u64,
+    pump_kind: u64,
     child_ready: bool,
     retryable: bool,
     awaiting_wake: bool,
@@ -166,19 +167,21 @@ fn trace_start_owners(
         if lifecycle_irp.is_some_and(|wanted| wanted != irp_id) { return; }
         total = total.saturating_add(1);
         if captured == receipts.len() { return; }
-        let (driver_domain, driver_cookie, route, dispatch_epoch, child_ready, retryable, awaiting_wake, physical) =
+        let (driver_domain, driver_cookie, route, dispatch_epoch, pump_kind, child_ready, retryable, awaiting_wake, physical) =
             match &row.continuation {
                 Continuation::File(continuation) => (
                     continuation.d.hosted_domain_id, continuation.d.hosted_domain_cookie,
                     Some(continuation.ingress_route), continuation.epoch(),
+                    continuation.pump_kind_for_census(),
                     continuation.child_work_ready(), continuation.retry_without_new_child(),
                     continuation.awaiting_own_wake(), continuation.pump.as_ref()
                         .and_then(component_scheduler::HostedPumpRestore::child_work_identity),
                 ),
-                Continuation::VideoFindAdapter(_) => (0, 0, None, 0, false, false, false, None),
+                Continuation::VideoFindAdapter(_) => (0, 0, None, 0, 0, false, false, false, None),
             };
         receipts[captured] = Some(StartOwnerReceipt {
-            ticket, irp_id, driver_domain, driver_cookie, route, dispatch_epoch, child_ready, retryable,
+            ticket, irp_id, driver_domain, driver_cookie, route, dispatch_epoch, pump_kind,
+            child_ready, retryable,
             awaiting_wake, refused_epoch: row.refused_child_epoch, physical,
         });
         captured += 1;
@@ -201,7 +204,7 @@ fn trace_start_owners(
     }
     for receipt in receipts.into_iter().flatten() {
         let route = receipt.route;
-        print_str(b"[kept-start-owner] sample/ticket/irp/driver-domain/driver-cookie/route/domain/domain-gen/lane/lane-gen/executor/epoch/route-match/child-ready/retryable/awaiting-wake/refused-epoch=");
+        print_str(b"[kept-start-owner] sample/ticket/irp/driver-domain/driver-cookie/route/domain/domain-gen/lane/lane-gen/executor/epoch/route-match/child-ready/retryable/awaiting-wake/refused-epoch/pump-kind=");
         for value in [sample, receipt.ticket, receipt.irp_id,
             receipt.driver_domain, receipt.driver_cookie,
             route.map_or(0, |route| route.badge()),
@@ -212,7 +215,7 @@ fn trace_start_owners(
             route.map_or(0, |route| route.identity().executor), receipt.dispatch_epoch,
             u64::from(running_route.is_some() && route == running_route), u64::from(receipt.child_ready),
             u64::from(receipt.retryable), u64::from(receipt.awaiting_wake),
-            receipt.refused_epoch.unwrap_or(0)] {
+            receipt.refused_epoch.unwrap_or(0), receipt.pump_kind] {
             print_str(b"/"); print_u64(value);
         }
         print_str(b"\n");

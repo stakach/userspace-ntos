@@ -58,7 +58,7 @@ fn trace_owner(stage: &[u8], sample: u64, start_ticket: u64, start_irp: u64, slo
         else if work.discarded.is_some() { 2 } else if work.prepared.is_some() { 1 }
         else { 0 };
     print_str(b"[lower-pnp-owner] stage="); print_str(stage);
-    print_str(b" sample/start-ticket/start-irp/slot/source-domain/source-cookie/source-ticket/source-gen/source-irp/target/provider-irp/phase/route/route-domain/route-gen/executor/lane/lane-gen/epoch/reply/token/status/reply-entered/source-released/cancel=");
+    print_str(b" sample/start-ticket/start-irp/slot/source-domain/source-cookie/source-ticket/source-gen/source-irp/target/provider-irp/phase/route/route-domain/route-gen/executor/lane/lane-gen/epoch/reply/token/status/reply-entered/source-released/cancel/retained/terminal=");
     for value in [sample, start_ticket, start_irp, slot as u64,
         work.source_instance.hosted_domain_id, work.source_instance.hosted_domain_cookie,
         source.id.get(), source.generation.get(), work.source.source_irp_address(),
@@ -69,7 +69,8 @@ fn trace_owner(stage: &[u8], sample: u64, start_ticket: u64, start_irp: u64, slo
         work.dispatch.epoch(), work.reply, work.token,
         work.initial_status.unwrap_or(0) as u32 as u64,
         u64::from(work.reply_entered), u64::from(work.source_released),
-        u64::from(work.cancel_requested)] {
+        u64::from(work.cancel_requested), u64::from(work.retained.is_some()),
+        u64::from(work.terminal.is_some())] {
         print_str(b"/"); print_u64(value);
     }
     print_str(b"\n");
