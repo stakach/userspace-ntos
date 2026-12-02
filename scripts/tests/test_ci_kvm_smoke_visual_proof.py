@@ -3,6 +3,7 @@
 from pathlib import Path
 import gzip
 import hashlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -98,6 +99,22 @@ RECORDED_BOOT2_VER_OCR = (Path(__file__).with_name("fixtures") /
 
 
 class VisualProofTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_recorded_command_search_accepts_exact_query_with_end_caret(self):
+        # KVM 46778547221 visibly shows Command Prompt and `command` in the edit;
+        # the 2x OCR joins its insertion caret as `command]`.
+        fixture = Path(__file__).parent / "fixtures" / "search_command_46778547221.ppm.gz"
+        raw = gzip.decompress(fixture.read_bytes())
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "b8474eb1a08e08759f82016ff1e087519882ceb6522643a5311f9a1c43fb6483")
+        with tempfile.TemporaryDirectory() as directory:
+            frame = Path(directory) / "recorded-command-search.ppm"
+            frame.write_bytes(raw)
+            proof = prove_command_prompt_search_result(frame)
+        self.assertTrue(proof.passed, proof.ocr_text + "\n" + proof.error)
+        self.assertEqual(proof.image_sha256, hashlib.sha256(raw).hexdigest())
+        self.assertIn("search query crop 3x: command", proof.ocr_text)
+
     def test_saved_second_boot_directory_persistence_is_a_real_completion(self):
         # KVM 46064001108 boot 1 created and listed basicproof. Boot 2's
         # original step-8 frame shows the exact existing-directory result and
@@ -517,11 +534,20 @@ class VisualProofTests(unittest.TestCase):
                 ocr.side_effect = [
                     subprocess.CompletedProcess([], 0, "2) Command Prompt\nUser\nShut down\n", ""),
                     subprocess.CompletedProcess([], 0, b"Search programs and files\n", b""),
+                    subprocess.CompletedProcess([], 0, b"Search programs and files\n", b""),
                 ]
                 missing = prove_command_prompt_search_result(image)
                 self.assertFalse(missing.passed)
                 self.assertIn("Search programs and files", missing.ocr_text)
                 self.assertEqual(missing.image_sha256, expected_sha)
+                ocr.side_effect = [
+                    subprocess.CompletedProcess([], 0, "2) Command Prompt\nUser\nShut down\n", ""),
+                    subprocess.CompletedProcess([], 0, b"command]\n", b""),
+                    subprocess.CompletedProcess([], 0, b"commandx\n", b""),
+                ]
+                foreign = prove_command_prompt_search_result(image)
+                self.assertFalse(foreign.passed)
+                self.assertIn("search query crop 3x: commandx", foreign.ocr_text)
 
     def test_recorded_boot2_ver_ignores_separate_punctuation_spillover(self):
         # Original boot-2 step-7 PPM SHA-256 from mainline run 45256201173:

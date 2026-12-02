@@ -530,8 +530,29 @@ def prove_command_prompt_search_result(image):
                            f"search query OCR failed ({query.returncode}): {detail}",
                            result.image_name, result.image_sha256, fatal=True)
     if query_text.casefold() != "command":
-        return VisualProof(False, transcript, "exact command query not visible",
-                           result.image_name, result.image_sha256)
+        # The insertion caret beside the final `d` can join the 2x OCR as a
+        # closing bracket. Confirm the same original pixels at a second scale;
+        # never normalize or strip arbitrary punctuation from the observed text.
+        try:
+            larger_frame = crop_ppm(image, *SEARCH_QUERY_CROP, scale=3)
+            larger = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+                input=larger_frame, capture_output=True,
+                timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return VisualProof(False, transcript, f"search query 3x OCR unavailable: {error}",
+                               result.image_name, result.image_sha256, fatal=True)
+        larger_text = larger.stdout.decode("utf-8", errors="replace").strip()
+        transcript += "\nsearch query crop 3x: " + larger_text
+        if larger.returncode != 0:
+            detail = larger.stderr.decode("utf-8", errors="replace").strip()
+            return VisualProof(False, transcript,
+                               f"search query 3x OCR failed ({larger.returncode}): {detail}",
+                               result.image_name, result.image_sha256, fatal=True)
+        if larger_text.casefold() != "command":
+            return VisualProof(False, transcript, "exact command query not visible",
+                               result.image_name, result.image_sha256)
     return VisualProof(True, transcript, image_name=result.image_name,
                        image_sha256=result.image_sha256)
 
