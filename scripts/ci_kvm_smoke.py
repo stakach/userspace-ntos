@@ -14,6 +14,7 @@ import time
 
 if __package__:
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
+    from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                      neutral_cursor_point, screenshot_name)
@@ -31,6 +32,7 @@ if __package__:
                                       prove_ver_result)
 else:
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
+    from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                     neutral_cursor_point, screenshot_name)
@@ -70,6 +72,7 @@ VERDICT = ROOT / "native-kvm-verdict.json"
 BOUND_REACHED_MARKER = ROOT / "native-kvm-bound-reached.txt"
 FILEBASIC_CHECKPOINTS = ("basicproof-baseline-readback", "basicproof-readback")
 KEYBOARD_RECEIPT_TIMEOUT = 10  # one missing event halts input; never replay uncertain effects
+MOUSE_RECEIPT_TIMEOUT = 10  # QMP ACK cannot authorize the next button transition
 
 # Fixed 60-second QMP samples repeatedly hit the same clock-publication RIP,
 # while the guest's own cycle counter showed that path used only a few seconds.
@@ -638,12 +641,15 @@ def capture_framebuffer(path=SCREENSHOT):
 
 
 def send_input_batches(batches):
-    """Inject guest input, waiting for each key's consumed class record."""
+    """Inject guest input, waiting for each key/button's consumed class record."""
     keyboard = KeyboardClassReceipt(LOG)
+    mouse = MouseClassReceipt(LOG)
     for events, _pause in batches:
         for event in events:
             if event["type"] == "key":
                 keyboard.expected(event)  # reject unmapped events before any QMP side effect
+            elif event["type"] == "btn":
+                mouse.expected(event)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(10)
         connection.connect(str(QMP_SOCKET))
@@ -662,6 +668,8 @@ def send_input_batches(batches):
                 for event in events:
                     if event["type"] == "key":
                         keyboard.wait_for(event, KEYBOARD_RECEIPT_TIMEOUT)
+                    elif event["type"] == "btn":
+                        mouse.wait_for(event, MOUSE_RECEIPT_TIMEOUT)
                 time.sleep(pause)
 
 

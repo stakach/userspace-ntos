@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 from scripts.ci_kvm_interaction import (
-    DEFAULT_SCRIPT, InteractionRunner, action_batches, chord_batches, load_script,
+    DEFAULT_SCRIPT, InteractionRunner, action_batches, chord_batches,
+    held_click_batches, load_script,
     measured_low_gain, parse_script, pointer_batches, relative_deltas,
     screenshot_name, text_chords,
 )
@@ -29,6 +30,47 @@ DOCUMENT = {
          "wait_seconds": 8},
     ],
 }
+
+
+class FakeInputQmpStream:
+    def __init__(self):
+        self.commands = []
+        self.pending = [b'{"QMP":{}}\n']
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        pass
+
+    def write(self, data):
+        command = json.loads(data)
+        self.commands.append(command)
+        self.pending.append((json.dumps({"id": command["id"], "return": {}})
+                             + "\n").encode())
+
+    def readline(self):
+        return self.pending.pop(0)
+
+
+class FakeInputQmpSocket:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        pass
+
+    def settimeout(self, _seconds):
+        pass
+
+    def connect(self, _path):
+        pass
+
+    def makefile(self, *_args, **_kwargs):
+        return self.stream
 
 
 def rel_sum(batches):
@@ -314,53 +356,14 @@ class EventGenerationTests(unittest.TestCase):
                          [("v", True), ("v", False), ("ret", True), ("ret", False)])
 
     def test_qmp_ack_without_class_receipt_holds_the_next_key(self):
-        class QmpStream:
-            def __init__(self):
-                self.commands = []
-                self.pending = [b'{"QMP":{}}\n']
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                pass
-
-            def write(self, data):
-                command = json.loads(data)
-                self.commands.append(command)
-                self.pending.append((json.dumps({"id": command["id"], "return": {}})
-                                     + "\n").encode())
-
-            def readline(self):
-                return self.pending.pop(0)
-
-        class QmpSocket:
-            def __init__(self, stream):
-                self.stream = stream
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                pass
-
-            def settimeout(self, _seconds):
-                pass
-
-            def connect(self, _path):
-                pass
-
-            def makefile(self, *_args, **_kwargs):
-                return self.stream
-
         with tempfile.TemporaryDirectory() as directory:
             serial = Path(directory) / "serial.log"
             serial.write_bytes(b"")
-            stream = QmpStream()
+            stream = FakeInputQmpStream()
             with (mock.patch("scripts.ci_kvm_smoke.LOG", serial),
                   mock.patch("scripts.ci_kvm_smoke.QMP_SOCKET", Path(directory) / "qmp"),
                   mock.patch("scripts.ci_kvm_smoke.socket.socket",
-                             return_value=QmpSocket(stream)),
+                             return_value=FakeInputQmpSocket(stream)),
                   mock.patch("scripts.ci_kvm_smoke.KEYBOARD_RECEIPT_TIMEOUT", 0.02,
                              create=True)):
                 with self.assertRaisesRegex(RuntimeError, "keyboard.*class receipt"):
@@ -368,6 +371,23 @@ class EventGenerationTests(unittest.TestCase):
             sent = [entry for entry in stream.commands
                     if entry["execute"] == "input-send-event"]
             self.assertEqual(len(sent), 1)
+
+    def test_qmp_ack_without_consumed_mouse_press_holds_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "serial.log"
+            serial.write_bytes(b"")
+            stream = FakeInputQmpStream()
+            with (mock.patch("scripts.ci_kvm_smoke.LOG", serial),
+                  mock.patch("scripts.ci_kvm_smoke.QMP_SOCKET", Path(directory) / "qmp"),
+                  mock.patch("scripts.ci_kvm_smoke.socket.socket",
+                             return_value=FakeInputQmpSocket(stream)),
+                  mock.patch("scripts.ci_kvm_smoke.MOUSE_RECEIPT_TIMEOUT", 0.02,
+                             create=True)):
+                with self.assertRaisesRegex(RuntimeError, "mouse left down missing class receipt"):
+                    send_input_batches(held_click_batches())
+            sent = [entry for entry in stream.commands
+                    if entry["execute"] == "input-send-event"]
+            self.assertEqual(len(sent), 1, "release must not follow an unconfirmed press")
 
 
 class FakeClock:

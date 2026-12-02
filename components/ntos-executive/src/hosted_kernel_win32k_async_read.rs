@@ -80,6 +80,9 @@ static NESTED_READY_TRACE: AtomicU64 = AtomicU64::new(0);
 // RIT asks kbdclass for one KEYBOARD_INPUT_DATA at a time. Keep this diagnostic
 // bounded, but do not sample away the records needed to localize a late key.
 static INPUT_READ_TRACE: AtomicU64 = AtomicU64::new(0);
+// Relative motion can be frequent; retain the first bounded button-transition
+// reads so a missing RIT click can be localized after class consumption.
+static MOUSE_INPUT_READ_TRACE: AtomicU64 = AtomicU64::new(0);
 
 fn wire_status(error: wire::AsyncReadWireError) -> i32 {
     match error {
@@ -830,6 +833,15 @@ impl CapturedWork {
         } else {
             None
         };
+        let mouse_record = if bytes.len() == 24 {
+            let buttons = u16::from_le_bytes([bytes[4], bytes[5]]);
+            (buttons & 0x0003 != 0).then_some((
+                u16::from_le_bytes([bytes[2], bytes[3]]),
+                buttons,
+            ))
+        } else {
+            None
+        };
         if !bytes.is_empty() {
             core::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -855,6 +867,23 @@ impl CapturedWork {
             print_hex(code as u32);
             print_str(b" flags=");
             print_hex(flags as u32);
+            print_str(b"\n");
+        }
+        let mouse_trace = mouse_record.and_then(|(flags, buttons)| {
+            let sequence = MOUSE_INPUT_READ_TRACE.fetch_add(1, Ordering::Relaxed);
+            (sequence < 512).then_some((sequence + 1, flags, buttons))
+        });
+        if let Some((sequence, flags, buttons)) = mouse_trace {
+            print_str(b"[win32k-mouse-read] sequence=");
+            print_u64(sequence);
+            print_str(b" token=");
+            print_u64(self.token);
+            print_str(b" file=");
+            print_u64(self.file.file_id());
+            print_str(b" flags=");
+            print_hex(flags as u32);
+            print_str(b" buttons=");
+            print_hex(buttons as u32);
             print_str(b"\n");
         }
         let (status, information) = self
@@ -889,6 +918,13 @@ impl CapturedWork {
         let selected = crate::service_sec_image::provider_wait_select_ready(&mut objects);
         if input_trace.is_some() {
             print_str(b"[win32k-input-read] file-event token=");
+            print_u64(self.token);
+            print_str(b" waits=");
+            print_u64(selected);
+            print_str(b"\n");
+        }
+        if mouse_trace.is_some() {
+            print_str(b"[win32k-mouse-read] file-event token=");
             print_u64(self.token);
             print_str(b" waits=");
             print_u64(selected);
