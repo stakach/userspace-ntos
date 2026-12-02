@@ -4388,6 +4388,47 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     }
+    // A class callback and completed File read do not establish that the shell received a
+    // click. Observe only complete, copied-back left-button MSGs, with a separate small budget
+    // so the normal high-volume GUI message sampler cannot hide a late desktop interaction.
+    if explorer_gui_client
+        && ok
+        && !sc.redirected_user_callback
+        && direct_outputs_settled && msg_returns_to_client
+        && direct_provider_output_len == WIN32K_MSG_BYTES as u32
+    {
+        let output = core::slice::from_raw_parts(d_a0 as *const u8, WIN32K_MSG_BYTES);
+        if let Some(mouse) = nt_user_callback::published_left_button_message(
+            lp.msg.m0, st, direct_provider_output_len, output,
+        ) {
+            let sequence = local().explorer_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
+            if sequence < 32 {
+                print_str(b"[explorer-mouse-message] sequence=");
+                print_u64(sequence + 1);
+                print_str(b" pi/tid/ssn/hwnd/message/wparam/lparam/time/pt=");
+                print_u64(pi as u64);
+                print_str(b"/");
+                print_u64(current_tid);
+                print_str(b"/");
+                print_hex_u64(lp.msg.m0);
+                print_str(b"/");
+                print_hex_u64(mouse.hwnd);
+                print_str(b"/");
+                print_hex(mouse.message);
+                print_str(b"/");
+                print_hex_u64(mouse.wparam);
+                print_str(b"/");
+                print_hex_u64(mouse.lparam);
+                print_str(b"/");
+                print_u64(mouse.time as u64);
+                print_str(b"/");
+                print_hex(mouse.x as u32);
+                print_str(b"/");
+                print_hex(mouse.y as u32);
+                print_str(b"\n");
+            }
+        }
+    }
     if msg_syscall && ok && !sc.redirected_user_callback {
         let n = GUI_MESSAGE_DIAG_N.fetch_add(1, Ordering::Relaxed);
         if n < 128 || n.is_power_of_two() {

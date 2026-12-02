@@ -4,6 +4,50 @@ use crate::{
     DISPATCH_MESSAGE_OUTPUT_BYTES, NTUSER_GET_MESSAGE_SSN, NTUSER_PEEK_MESSAGE_SSN, WM_QUIT,
 };
 
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+
+/// One fully published mouse message returned to a USER message loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedMouseMessage {
+    pub hwnd: u64,
+    pub message: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+    pub time: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Observe a left-button message only after Get/Peek published an entire x64 `MSG`.
+/// A class read or a provider return alone does not prove delivery to a GUI queue.
+pub fn published_left_button_message(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<PublishedMouseMessage> {
+    if !message_dispatch_returned_message(ssn, raw_result)
+        || published_length != DISPATCH_MESSAGE_OUTPUT_BYTES
+        || bytes.len() != DISPATCH_MESSAGE_OUTPUT_BYTES as usize
+    {
+        return None;
+    }
+    let message = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if !matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+        return None;
+    }
+    Some(PublishedMouseMessage {
+        hwnd: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+        message,
+        wparam: u64::from_le_bytes(bytes[0x10..0x18].try_into().ok()?),
+        lparam: u64::from_le_bytes(bytes[0x18..0x20].try_into().ok()?),
+        time: u32::from_le_bytes(bytes[0x20..0x24].try_into().ok()?),
+        x: i32::from_le_bytes(bytes[0x24..0x28].try_into().ok()?),
+        y: i32::from_le_bytes(bytes[0x28..0x2c].try_into().ok()?),
+    })
+}
+
 /// Whether a completed Get/Peek dispatch returned a message. These USER services return a 32-bit
 /// `BOOL`; the generic win32k transport preserves the handler's full RAX so its high half is not
 /// part of this ABI result and must not participate in the comparison.
@@ -47,6 +91,46 @@ pub const fn message_dispatch_output_length_matches_result(
 mod tests {
     use super::*;
     use crate::NTUSER_DISPATCH_MESSAGE_SSN;
+
+    #[test]
+    fn mouse_receipt_requires_exact_published_message_and_preserves_target() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&WM_LBUTTONDOWN.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&1u64.to_le_bytes());
+        bytes[0x18..0x20].copy_from_slice(&0x02b2_0064u64.to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&45u32.to_le_bytes());
+        bytes[0x24..0x28].copy_from_slice(&100i32.to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&690i32.to_le_bytes());
+        let expected = PublishedMouseMessage {
+            hwnd: 0x1234_5678_9abc_def0,
+            message: WM_LBUTTONDOWN,
+            wparam: 1,
+            lparam: 0x02b2_0064,
+            time: 45,
+            x: 100,
+            y: 690,
+        };
+        for ssn in [NTUSER_GET_MESSAGE_SSN, NTUSER_PEEK_MESSAGE_SSN] {
+            assert_eq!(published_left_button_message(
+                ssn, 0xfeed_beef_0000_0001, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+            ), Some(expected));
+            assert_eq!(published_left_button_message(ssn, 0, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
+            assert_eq!(published_left_button_message(ssn, 1, 0, &bytes), None);
+            assert_eq!(published_left_button_message(ssn, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes[..47]), None);
+        }
+        assert_eq!(published_left_button_message(
+            NTUSER_DISPATCH_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ), None);
+        bytes[8..12].copy_from_slice(&0x0200u32.to_le_bytes());
+        assert_eq!(published_left_button_message(
+            NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ), None);
+        bytes[8..12].copy_from_slice(&WM_LBUTTONUP.to_le_bytes());
+        assert_eq!(published_left_button_message(
+            NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ).map(|message| message.message), Some(WM_LBUTTONUP));
+    }
 
     #[test]
     fn provider_and_consumer_agree_across_bool_quit_and_error_results() {
