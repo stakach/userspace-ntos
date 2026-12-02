@@ -5,6 +5,28 @@
 
 use crate::*;
 
+/// A no-effect capture receipt for the receive that returned behind an intercepted service.
+/// Its durable native row keeps all Reply owners and decides when that exact parent may redrive.
+#[must_use = "move the returned result into its durable owner before redrive"]
+#[derive(Debug)]
+pub struct RootMaintenanceNestedResult<V> {
+    original_reply: u64,
+    root_reply: u64,
+    active_reply: u64,
+    result: V,
+}
+
+impl<V> RootMaintenanceNestedResult<V> {
+    pub const fn original_reply(&self) -> u64 { self.original_reply }
+    pub const fn root_reply(&self) -> u64 { self.root_reply }
+    pub const fn active_reply(&self) -> u64 { self.active_reply }
+    pub const fn result(&self) -> &V { &self.result }
+
+    /// Move the validated result into a durable owner that retains the same Reply identities.
+    /// This does not authorize executing it; its service parent still gates redrive.
+    pub fn into_durable_result(self) -> V { self.result }
+}
+
 impl<C, R> ComponentSuspensionStack<C, R> {
     /// Pop a resumed checkpoint only after the terminal pipeline has acknowledged its Reply.
     /// This is deliberately separate from `complete_dispatch`, which requires a real `R`.
@@ -27,6 +49,50 @@ impl<C, R> ComponentSuspensionStack<C, R> {
 }
 
 impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
+    /// Capture a returned receive while an intercepted service owns the adopted Reply. The
+    /// Running-only return gate is intentionally separate: this lane is parked by its nested
+    /// parent scope while the service owns the intercepted Reply.
+    /// Every refusal returns the effectful result unchanged.
+    pub fn capture_root_maintenance_nested_result_owned<K: Copy + Eq, P, S, U, E, A, V>(
+        &self,
+        route: peer_registry::PeerRoute,
+        dispatch: LaneDispatchIdentity,
+        key: SuspensionKey,
+        owner: SuspensionOwner,
+        original_reply: u64,
+        root_reply: u64,
+        active_reply: u64,
+        nested: NestedExecutionIdentity,
+        service_ticket: K,
+        services: &ServiceContinuations<K, P, S, U, E, A>,
+        result: V,
+    ) -> Result<RootMaintenanceNestedResult<V>, V> {
+        let handle = route.identity().lane;
+        let valid = original_reply != 0 && root_reply != 0 && active_reply != 0
+            && nested.sequence() != 0 && nested.route() == route
+            && nested.dispatch() == dispatch && dispatch.lane() == handle
+            && key.kind == SuspensionKind::RootMaintenance
+            && self.is_dispatch_identity_active(dispatch)
+            && services.intercepted(service_ticket)
+            && self.phase(handle) == Ok(LanePhase::NestedExecution(nested.sequence()))
+            && self.external_depth(handle) == Ok(0)
+            && self.suspension_count(handle) == Ok(1)
+            && self.peer_route(handle) == Ok(Some(route))
+            && self.binding(handle).is_ok_and(|binding| {
+                binding.reply_object == active_reply
+                    && binding.executor_id == route.identity().executor
+                    && binding.receive_endpoint == route.endpoint()
+            })
+            && self.frame(handle, key).ok().flatten().is_some_and(|frame| {
+                frame.key == key && frame.owner == owner
+                    && matches!(frame.phase, SuspensionPhase::MaintenanceResuming { .. })
+            });
+        if !valid { return Err(result); }
+        Ok(RootMaintenanceNestedResult {
+            original_reply, root_reply, active_reply, result,
+        })
+    }
+
     /// Authenticate the canonical Reply returned by a resumed maintenance pump. An acknowledged
     /// interim Call may have replaced the Reply bound when the checkpoint was first parked, but
     /// it cannot change the route, dispatch, frame, or owner that will receive the terminal.

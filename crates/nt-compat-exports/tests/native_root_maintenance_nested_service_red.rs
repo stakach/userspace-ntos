@@ -81,12 +81,47 @@ fn unknown_post_receive_shape_keeps_the_raw_pump_before_classification() {
     }
     let store = OWNER.split("pub(crate) unsafe fn store_result(").nth(1)
         .unwrap().split("fn result_kind(").next().unwrap();
-    assert!(store.contains("RootMaintenancePumpCompletion::Unclassified(_) => false"),
-        "unsupported return must not enter a terminal or repark transfer");
+    assert!(store.contains("RootMaintenancePumpCompletion::Unclassified(_)")
+        && store.contains("RootMaintenancePumpCompletion::NestedServiceTail(_) => false"),
+        "unknown returns and retained nested tails must not enter a terminal transfer");
+    let typed = resume.find("RootMaintenancePumpCompletion::NestedServiceTail(")
+        .expect("intercepted nested service has a typed returned-pump owner");
+    assert!(typed < raw, "classify the exact service tail before the unknown-shape fence");
     let classify = RECEIVE.split("unsafe fn classify_returned_win32k_pump(").nth(1)
         .unwrap().split("pub(crate) unsafe fn classify_root_ingress_unwind_result(")
         .next().unwrap();
     assert!(classify.contains("Result<ProviderWaitPumpCompletion, (u32, crate::spawn_hosts::PumpResult)>"));
     assert!(classify.contains("return Err((0xC000_0001, pump))"),
         "failed LPC capture must retain its already returned raw pump");
+}
+
+#[test]
+fn settled_nested_service_redrives_its_retained_parent_without_reentering_maintenance_receive() {
+    let run = RESUME.split("pub(crate) unsafe fn run_root_maintenance(").nth(1).unwrap()
+        .split("unsafe fn redrive_nested_service(").next().unwrap();
+    assert!(run.contains("root_maintenance_owner::nested_pending(ticket)"));
+    let redrive = RESUME.split("unsafe fn redrive_nested_service(").nth(1).unwrap()
+        .split("unsafe fn repark_service(").next().unwrap();
+    assert!(redrive.contains("root_maintenance_owner::take_nested(ticket)"));
+    assert!(redrive.contains("crate::driver_launch::retry_child_work(held)"));
+    assert!(redrive.contains("root_maintenance_owner::return_nested(ticket, continued)"));
+    assert!(redrive.contains("root_maintenance_owner::store_result(ticket, returned)"));
+    assert!(!redrive.contains("resume_suspended_root_maintenance_component"),
+        "a settled parent continues its saved receive, not the original maintenance receive");
+}
+
+#[test]
+fn first_nested_service_return_keeps_a_live_deferred_root_owner() {
+    let run = RESUME.split("pub(crate) unsafe fn run_root_maintenance(").nth(1).unwrap()
+        .split("unsafe fn redrive_nested_service(").next().unwrap();
+    let initial = run.split("root_maintenance_owner::store_result(ticket, returned) {")
+        .nth(1).unwrap().split("returned.completion").next().unwrap();
+    assert!(initial.contains("Ok(rebased) => rebased"),
+        "the first returned pump must be stored before its caller observes a nested tail");
+    let arm = run.split("RootMaintenancePumpCompletion::NestedServiceTail(_)")
+        .nth(1).expect("typed nested result match arm")
+        .split("RootMaintenancePumpCompletion::CaptureRefused").next().unwrap();
+    assert!(arm.contains("root_maintenance_owner::nested_pending(ticket)")
+        && arm.contains("RootMaintenanceResumeOutcome::DeferredRetry"),
+        "a stored nested result is live while its exact service parent has not settled");
 }

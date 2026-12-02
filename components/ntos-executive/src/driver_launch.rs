@@ -206,6 +206,9 @@ pub(crate) use component_scheduler::{
     retry_scheduler_yield_restore, drive_kept_pumps, intercept_service_reply, take_service_reply,
 };
 pub(crate) use component_scheduler::handoff_exact_component_once;
+pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_service,
+    retry_child_work};
+pub(crate) use component_scheduler::service_continuation::with_services as with_service_continuations;
 pub(crate) use component_scheduler::service_continuation::{ServiceDelivery, ServiceStep};
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, and each kept backend

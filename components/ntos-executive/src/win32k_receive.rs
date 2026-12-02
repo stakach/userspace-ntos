@@ -129,6 +129,9 @@ pub(crate) enum ServiceWaitPumpCompletion {
 #[derive(Clone, Copy)]
 pub(crate) enum RootMaintenancePumpCompletion {
     Restored(ProviderWaitPumpCompletion),
+    /// The receive returned after a service intercepted its adopted Reply. The complete
+    /// returned pump remains owned while that exact service parent settles.
+    NestedServiceTail(SuspendedPumpSnapshot),
     ServiceReparked(PendingServiceWaitDispatch),
     ReceiveReparked(PendingReceiveDispatch),
     MaintenanceReparked(PendingRootMaintenanceDispatch),
@@ -1175,7 +1178,7 @@ pub(crate) unsafe fn root_ingress_unwind_continuation_is_current(
 
 /// Preserve an entered, unsupported return verbatim. The root owner fences this snapshot with
 /// its original and adopted Replies until a separately authenticated transfer is available.
-unsafe fn unclassified_root_maintenance_return(
+pub(crate) unsafe fn unclassified_root_maintenance_return(
     pending: PendingRootMaintenanceDispatch,
     pump: crate::spawn_hosts::PumpResult,
     channel: crate::spawn_hosts::PumpChannel,
@@ -1214,12 +1217,23 @@ pub(crate) unsafe fn resume_suspended_root_maintenance_component(
         &channel, &pending.snapshot.pump,
     );
     core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
-    let mut pump = match result {
+    let pump = match result {
         Ok(pump) => pump,
         Err(status) => return RootMaintenancePumpReturn {
             completion: RootMaintenancePumpCompletion::RetainedFailure(status), reply_cap: original_reply,
         },
     };
+    classify_root_maintenance_returned_pump(pending, pump, channel)
+}
+
+/// Classify a returned receive exactly once, including a receive resumed after its nested
+/// service parent settled. This never enters the original maintenance receive again.
+pub(crate) unsafe fn classify_root_maintenance_returned_pump(
+    pending: PendingRootMaintenanceDispatch,
+    pump: crate::spawn_hosts::PumpResult,
+    channel: crate::spawn_hosts::PumpChannel,
+) -> RootMaintenancePumpReturn {
+    let original_reply = pending.snapshot.pump.reply_cap;
     settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
         b"maintenance-resume");
     // A nested service may intercept the resumed receive and park its lane
@@ -1266,6 +1280,28 @@ pub(crate) unsafe fn resume_suspended_root_maintenance_component(
     if pump.provider_wait_capture_refusal.is_some() {
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::CaptureRefused(pending, pump, channel) };
+    }
+    if pump.nested_restore_yield.is_some()
+        && !pump.completed && !pump.scheduler_yielded
+        && pump.nested_restore_quarantined.is_none()
+        && pump.nested_child_work.is_none()
+        && pump.root_ingress_yield().is_none()
+        && pump.maintenance_yield.is_none()
+        && pump.receive_yield().is_none()
+        && pump.service_wait_yield.is_none()
+        && pump.provider_wait_request.is_none()
+        && !pump.provider_wait_suspended() && !pump.lpc_wait_suspended
+        && !pump.callback_suspended
+        && pump.gui_copyout_reply.is_none() && pump.gui_copyout_pending.is_none()
+    {
+        return RootMaintenancePumpReturn { reply_cap, completion:
+            RootMaintenancePumpCompletion::NestedServiceTail(SuspendedPumpSnapshot {
+                pump, channel, callback_token: None,
+                shared_resume: capture_shared_resume_snapshot(
+                    pending.snapshot.dispatch, pending.snapshot.client,
+                ),
+                ..pending.snapshot
+            }) };
     }
     let unsupported = pump.nested_restore_yield.is_some()
         || pump.nested_restore_quarantined.is_some()

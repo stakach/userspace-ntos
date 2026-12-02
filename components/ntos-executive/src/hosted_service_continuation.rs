@@ -156,6 +156,12 @@ fn services() -> &'static mut Services {
     unsafe { &mut *core::ptr::addr_of_mut!(SERVICES) }
 }
 
+/// Inspect the exact intercepted row at a root owner boundary without moving its envelope or
+/// parent. The caller must separately authenticate the ticket's physical route and dispatch.
+pub(crate) fn with_services<T>(observe: impl FnOnce(&Services) -> T) -> T {
+    observe(unsafe { &*core::ptr::addr_of!(SERVICES) })
+}
+
 /// One continuation row's capacity, held by a lane's service from before it enters any
 /// dispatch, so keeping its step can never be refused for capacity after an entered effect.
 #[must_use = "hold the slot until the service has replied or registered its step"]

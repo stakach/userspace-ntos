@@ -334,6 +334,9 @@ pub(crate) unsafe fn run_root_maintenance(
         // exact_hosted/transferred_hosted emitted a reason mask at the failed predicate.
         return RootMaintenanceResumeOutcome::RetainedFailure;
     };
+    if root_maintenance_owner::nested_pending(ticket) {
+        return redrive_nested_service(nt_handler, ticket, pending);
+    }
     let pump = if let Some(returned) = root_maintenance_owner::result(ticket) {
         // The physical receive half already returned. Its result is the sole authority for a
         // terminal or repark retry; repeating that native receive would duplicate effects.
@@ -532,6 +535,14 @@ pub(crate) unsafe fn run_root_maintenance(
             trace_root_refusal(ticket, b"pump-unclassified", 0);
             RootMaintenanceResumeOutcome::RetainedFailure
         }
+        win32k_glue::RootMaintenancePumpCompletion::NestedServiceTail(_)
+            if root_maintenance_owner::nested_pending(ticket) => {
+            RootMaintenanceResumeOutcome::DeferredRetry
+        }
+        win32k_glue::RootMaintenancePumpCompletion::NestedServiceTail(_) => {
+            trace_root_refusal(ticket, b"nested-owner-missing", 0);
+            RootMaintenanceResumeOutcome::RetainedFailure
+        }
         win32k_glue::RootMaintenancePumpCompletion::CaptureRefused(_, _, _) => {
             // The root maintenance owner already holds the full returned pump and Reply.
             trace_root_refusal(ticket, b"provider-capture-refused", key.id);
@@ -569,6 +580,62 @@ pub(crate) unsafe fn run_root_maintenance(
         ) => {
             trace_root_refusal(ticket, b"callback-unexpected", 0);
             RootMaintenanceResumeOutcome::RetainedFailure
+        }
+    }
+}
+
+/// Continue the already returned receive only after its intercepted service settled. The
+/// scheduler's retained nested-restore path owns the parent release and the subsequent receive;
+/// the original maintenance receive entry is never repeated.
+unsafe fn redrive_nested_service(
+    nt_handler: *mut ExecNtHandler,
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    pending: win32k_glue::PendingRootMaintenanceDispatch,
+) -> RootMaintenanceResumeOutcome {
+    let Some(held) = root_maintenance_owner::take_nested(ticket) else {
+        return RootMaintenanceResumeOutcome::DeferredRetry;
+    };
+    match crate::driver_launch::retry_child_work(held) {
+        crate::driver_launch::HostedPumpRestore::Restored(pump) => {
+            let Some(mut channel) = root_maintenance_owner::finish_nested(ticket) else {
+                let returned = win32k_glue::unclassified_root_maintenance_return(
+                    pending, pump, pending.snapshot.channel,
+                );
+                let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
+                trace_root_refusal(ticket, b"nested-finish-owner", 0);
+                return RootMaintenanceResumeOutcome::RetainedFailure;
+            };
+            channel.reply_cap = pump.reply_cap;
+            let returned = win32k_glue::classify_root_maintenance_returned_pump(
+                pending, pump, channel,
+            );
+            let ticket = match root_maintenance_owner::store_result(ticket, returned) {
+                Ok(ticket) => ticket,
+                Err(returned) => {
+                    let retained = root_maintenance_owner::retain_refused_result(ticket, returned);
+                    trace_root_refusal(ticket, if retained { b"nested-result-refused" }
+                        else { b"nested-result-owner-lost" }, returned.reply_cap);
+                    return RootMaintenanceResumeOutcome::RetainedFailure;
+                }
+            };
+            run_root_maintenance(nt_handler, ticket)
+        }
+        continued => {
+            let ready = continued.retryable_continuation() || continued.awaiting_own_wake();
+            if let Err(continued) = root_maintenance_owner::return_nested(ticket, continued) {
+                if let Err(continued) = root_maintenance_owner::retain_refused_nested(ticket, continued) {
+                    // No row may reuse the physical owner even if its exact slot disappeared.
+                    core::mem::forget(continued);
+                }
+                trace_root_refusal(ticket, b"nested-return-owner", 0);
+                return RootMaintenanceResumeOutcome::RetainedFailure;
+            }
+            if ready { RootMaintenanceResumeOutcome::DeferredRetry }
+            else {
+                let _ = root_maintenance_owner::quarantine_nested(ticket);
+                trace_root_refusal(ticket, b"nested-continuation-fenced", 0);
+                RootMaintenanceResumeOutcome::RetainedFailure
+            }
         }
     }
 }

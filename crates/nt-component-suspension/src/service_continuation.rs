@@ -222,6 +222,21 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
                 | Phase::Driving { .. } | Phase::Completing { .. }))
     }
 
+    /// The exact row has intercepted its lane's Reply. A merely registered service cannot
+    /// authorize an outer returned receive, and a settled row no longer owns that wait.
+    pub fn intercepted(&self, key: K) -> bool {
+        self.rows.iter().any(|row| row.key == key && matches!(row.phase,
+            Phase::Awaiting { .. } | Phase::TailPending { .. }
+                | Phase::Driving { .. } | Phase::Completing { .. }))
+    }
+
+    /// The service has stored its true reply and handed its parent back for restoration.
+    /// The envelope remains in this row until that parent has actually been restored.
+    pub fn settled(&self, key: K) -> bool {
+        self.rows.iter().any(|row| row.key == key
+            && matches!(row.phase, Phase::Settled { .. }))
+    }
+
     /// The services whose lane has replied and whose pump may be driven, in registration
     /// order. A lane that has not reached its reply yet is never driven.
     pub fn drivable(&self) -> impl Iterator<Item = K> + '_ {

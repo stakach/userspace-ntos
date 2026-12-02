@@ -138,6 +138,7 @@ mod receive_suspension;
 mod root_ingress;
 pub use root_ingress::RootIngressCheckpoint;
 mod root_maintenance;
+pub use root_maintenance::RootMaintenanceNestedResult;
 mod nested_restore_frame;
 pub use nested_restore_frame::{
     NestedRestoreFrame, NestedRestoreFrameError, NestedRestoreKey, NestedRestorePhase,

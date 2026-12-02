@@ -658,7 +658,6 @@ fn root_maintenance_interim_reply_can_be_parked_behind_a_service_tail() {
     let lane = route.identity().lane;
     let original = 40;
     let adopted = 41;
-    let service_token = 52;
     let key = SuspensionKey::root_maintenance(77);
     let owner = SuspensionOwner {
         provider_domain: 1,
@@ -672,13 +671,15 @@ fn root_maintenance_interim_reply_can_be_parked_behind_a_service_tail() {
     let mut pending = None;
     receiver.adopt_interim_call(route, dispatch, adopted, &mut lanes, &mut peers,
                                 &mut pending, proof).unwrap();
-    lanes.suspend_running(lane, adopted, service_token).unwrap();
+    let scope = receiver.suspend_for_nested_execution(
+        route, dispatch, &mut lanes, &peers, proof,
+    ).unwrap();
 
     assert_eq!(pending.as_ref().map(|call| call.reply()), Some(original));
     assert_eq!(lanes.binding(lane).unwrap().reply_object, adopted);
     assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
-    assert_eq!(lanes.phase(lane), Ok(LanePhase::Suspended));
-    assert_eq!(lanes.external_top(lane), Ok(Some(service_token)));
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::NestedExecution(scope.identity().sequence())));
+    assert_eq!(lanes.external_top(lane), Ok(None));
     assert_eq!(lanes.suspension_count(lane), Ok(1));
     let frame = lanes.frame(lane, key).unwrap().unwrap();
     assert_eq!(frame.owner, owner);
@@ -687,4 +688,95 @@ fn root_maintenance_interim_reply_can_be_parked_behind_a_service_tail() {
         route, dispatch, key, owner, adopted), Err(LaneError::InvalidPhase));
     assert!(lanes.validate_root_maintenance_return_reply(
         route, dispatch, key, owner, original).is_err());
+}
+
+#[test]
+fn root_maintenance_nested_service_return_keeps_its_receive_and_replies_until_parent_settles() {
+    use crate::{drive_tail_one, ServiceContinuations, TailCompletion};
+
+    // The old receive has already run. Its service tail intercepts the adopted Reply while
+    // the root still owns both the original provider Reply and the syscall Reply. Re-entering
+    // that receive or releasing either Reply would duplicate an effect.
+    let (mut lanes, mut peers, route, dispatch, mut receiver) = setup(true);
+    let lane = route.identity().lane;
+    let original_reply = 40;
+    let adopted_reply = 41;
+    let root_reply = 43;
+    // The intercepted service parks the actual parent through NestedExecutionScope. It does
+    // not create an external suspension token.
+    let returned_pump = 0xA11_u64;
+    let key = SuspensionKey::root_maintenance(77);
+    let owner = SuspensionOwner {
+        provider_domain: 1,
+        provider_generation: 2,
+        dispatch_id: dispatch.epoch(),
+        caller: SuspensionCaller::Kernel { lane },
+    };
+    lanes.admit_root_maintenance_owned(
+        lane, original_reply, dispatch, key, 1, owner, 8, 0x111,
+    ).unwrap();
+    lanes.mark_root_maintenance_pass(lane, original_reply, dispatch, key, owner, 9).unwrap();
+    lanes.begin_root_maintenance_resume(lane, original_reply, dispatch, key, owner).unwrap();
+    let mut pending = None;
+    receiver.adopt_interim_call(
+        route, dispatch, adopted_reply, &mut lanes, &mut peers, &mut pending, proof,
+    ).unwrap();
+    let scope = receiver.suspend_for_nested_execution(
+        route, dispatch, &mut lanes, &peers, proof,
+    ).unwrap();
+    let service_key = (route, dispatch, scope.identity().sequence());
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::NestedExecution(service_key.2)));
+    assert_eq!(lanes.external_top(lane), Ok(None));
+
+    type Services = ServiceContinuations<
+        (PeerRoute, crate::LaneDispatchIdentity, u64), u64, u64, u64, u64, u64,
+    >;
+    let mut services = Services::new();
+    let reservation = services.reserve().unwrap();
+    services.register_tail_reserved(reservation, service_key, 91, 7).unwrap();
+    assert!(!services.intercepted(service_key));
+    assert_eq!(lanes.capture_root_maintenance_nested_result_owned(
+        route, dispatch, key, owner, original_reply, root_reply, adopted_reply,
+        scope.identity(), service_key, &services, returned_pump,
+    ).err(), Some(returned_pump));
+    assert_eq!(services.intercept(|key| key == service_key, adopted_reply), Ok(service_key));
+    assert!(services.intercepted(service_key));
+    assert!(services.awaiting(service_key));
+    assert_eq!(services.take_reply(service_key), None);
+    assert_eq!(pending.as_ref().map(|call| call.reply()), Some(original_reply));
+
+    // A wrong dispatch or a different intercepted parent must hand the effectful result back
+    // intact. The accepted owner must hold all three Replies and the already returned pump.
+    let stale_dispatch = crate::LaneDispatchIdentity { epoch: dispatch.epoch() + 1, ..dispatch };
+    assert_eq!(lanes.capture_root_maintenance_nested_result_owned(
+        route, stale_dispatch, key, owner, original_reply, root_reply, adopted_reply,
+        scope.identity(), service_key, &services, returned_pump,
+    ).err(), Some(returned_pump));
+    assert_eq!(lanes.capture_root_maintenance_nested_result_owned(
+        route, dispatch, key, owner, original_reply, root_reply, adopted_reply,
+        scope.identity(), (route, dispatch, service_key.2 + 1), &services, returned_pump,
+    ).err(), Some(returned_pump));
+    let retained = lanes.capture_root_maintenance_nested_result_owned(
+        route, dispatch, key, owner, original_reply, root_reply, adopted_reply,
+        scope.identity(), service_key, &services, returned_pump,
+    ).expect("the exact intercepted tail owns this returned pump");
+    assert_eq!(retained.original_reply(), original_reply);
+    assert_eq!(retained.active_reply(), adopted_reply);
+    assert_eq!(retained.root_reply(), root_reply);
+    assert_eq!(*retained.result(), returned_pump);
+    assert_eq!(retained.into_durable_result(), returned_pump);
+    assert!(services.awaiting(service_key));
+    assert!(!services.settled(service_key));
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::NestedExecution(service_key.2)));
+
+    // The service's parent is handed back only once its true result exists; its intercepted
+    // Reply envelope remains held until that parent has been restored by the native owner.
+    let settled = drive_tail_one(&mut services, |services| services, service_key,
+        |_step| TailCompletion::Reply(0xABC_u64)).unwrap();
+    assert_eq!(settled.key, service_key);
+    assert_eq!(settled.parent, 91);
+    assert!(services.settled(service_key));
+    assert!(!services.awaiting(service_key));
+    assert_eq!(services.take_reply(service_key), Some((adopted_reply, 0xABC)));
+    assert_eq!(services.take_reply(service_key), None);
 }

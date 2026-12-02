@@ -244,7 +244,7 @@ impl PendingChildWorkRestore {
 
 /// A component result remains owned by its physical parent on restore refusal. The retained
 /// ticket is a selector only; `runtime::nested` continues to own the stopped TCB and Reply.
-pub(super) enum HostedPumpRestore {
+pub(crate) enum HostedPumpRestore {
     Restored(crate::spawn_hosts::PumpResult),
     Unattributed(crate::spawn_hosts::PumpResult),
     /// The outer caller owns the stopped pump result and move-only outer physical parent while
@@ -316,7 +316,7 @@ impl HostedPumpRestore {
 
     /// A retained continuation its owner may drive again with [`retry_child_work`], without
     /// selecting a new child.
-    pub(super) fn retryable_continuation(&self) -> bool {
+    pub(crate) fn retryable_continuation(&self) -> bool {
         match self {
             Self::ChildWorkPending(pending) => pending.retryable(),
             Self::SchedulerYieldRetained(pending) => pending.retryable(),
@@ -327,7 +327,7 @@ impl HostedPumpRestore {
     }
 
     /// The pump stopped in its own parked service wait: live, not uncertain, until its wake.
-    pub(super) fn awaiting_own_wake(&self) -> bool {
+    pub(crate) fn awaiting_own_wake(&self) -> bool {
         matches!(self, Self::ParkedDispatchWait(pending) if !pending.ready())
             || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable && !pending.ready())
     }
@@ -1317,7 +1317,7 @@ pub(super) unsafe fn resume_child_work(
 
 /// Retry only a certified no-effects refusal. The consumed child step is never run again.
 /// A pump retained mid scheduler-yield is retried the same way, by continuing its own yield.
-pub(super) unsafe fn retry_child_work(pump: HostedPumpRestore) -> HostedPumpRestore {
+pub(crate) unsafe fn retry_child_work(pump: HostedPumpRestore) -> HostedPumpRestore {
     match pump {
         HostedPumpRestore::ChildWorkPending(pending) if pending.retryable =>
             resume_pending_child_work(pending),
@@ -1329,6 +1329,44 @@ pub(super) unsafe fn retry_child_work(pump: HostedPumpRestore) -> HostedPumpRest
             resume_nested_acknowledged_wait(pending),
         other => other,
     }
+}
+
+/// Retain a root-maintenance receive that already returned after a service intercepted its
+/// Reply. This is the same nested-parent continuation used by an ordinary hosted pump: only
+/// the exact parent restore may lead to the next receive half. Construction has no effects.
+pub(crate) unsafe fn retain_root_nested_service(
+    result: crate::spawn_hosts::PumpResult,
+    mut channel: crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+) -> Option<HostedPumpRestore> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let ticket = result.nested_restore_yield?;
+    if result.reply_cap == 0 || ticket.identity().route() != route
+        || ticket.identity().dispatch() != dispatch
+        || runtime::channel_route(&channel).ok().flatten() != Some(route)
+        || runtime::dispatch(route).ok() != Some(dispatch)
+        || runtime::current_reply(route).ok() != Some(result.reply_cap)
+        || !runtime::nested::ticket_matches_channel(ticket, route, result.reply_cap)
+        || channel.caps.kind != crate::spawn_hosts::ReqKind::Syscall
+        || channel.kernel_caller.is_some() || !channel.caps.hosted_receive_yield
+    { return None; }
+    channel.reply_cap = result.reply_cap;
+    if channel.child_work_capable {
+        return Some(HostedPumpRestore::ChildWorkPending(PendingChildWorkRestore {
+            mode: PendingReceiveMode::NestedRestore, result, channel, dispatch, caller: None,
+            inner_ticket: Some(ticket), inner_restored: false, inner_receipt: None,
+            outer_restored: true, parent: None, retryable: true,
+        }));
+    }
+    Some(HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
+        entered: EnteredPump {
+            channel, route: Some(route), caller: None, parent: None, result,
+            step: SchedulerYieldStep::Restore(ticket), resume: ReceiveResume::NestedRestore,
+            ordinals: (None, None),
+        },
+        dispatch: Some(dispatch), origin: SchedulerYieldOrigin::NestedRestore,
+    }))
 }
 
 /// Retry only the exact no-effects outer restore ticket. The original pump result remains

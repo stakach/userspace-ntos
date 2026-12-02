@@ -80,6 +80,15 @@ struct Row {
     continuation: Option<ComponentNativeContinuation>,
     callback: Option<CallbackTransfer>,
     post_pump: Option<PostPump>,
+    /// The already returned receive continuation, held before any exact parent redrive.
+    nested_service: Option<crate::driver_launch::HostedPumpRestore>,
+    /// A second returned continuation still has a preallocated place if an entered handoff
+    /// cannot rejoin its primary slot. Neither value may then be selected for redrive.
+    nested_refused: Option<crate::driver_launch::HostedPumpRestore>,
+    nested_ticket: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket>,
+    nested_channel: Option<crate::spawn_hosts::PumpChannel>,
+    nested_entering: bool,
+    nested_started: bool,
     /// An effectful return refused by the exact lane gate. This preallocated row owns the
     /// adopted Reply and complete return while Quarantined; it is never a retry candidate.
     refused_return: Option<RootMaintenancePumpReturn>,
@@ -153,6 +162,12 @@ pub(crate) unsafe fn retain(
         continuation: None,
         callback: None,
         post_pump: None,
+        nested_service: None,
+        nested_refused: None,
+        nested_ticket: None,
+        nested_channel: None,
+        nested_entering: false,
+        nested_started: false,
         refused_return: None,
         callback_token: None,
         next_repark: None,
@@ -218,6 +233,10 @@ pub(crate) unsafe fn discard_unentered(ticket: RootMaintenanceTicket) -> bool {
         || held.key.is_some()
         || held.callback.is_some()
         || held.post_pump.is_some()
+        || held.nested_service.is_some() || held.nested_refused.is_some()
+        || held.nested_ticket.is_some()
+        || held.nested_channel.is_some()
+        || held.nested_entering || held.nested_started
         || held.refused_return.is_some()
         || held.callback_token.is_some()
         || held.next_repark.is_some()
@@ -360,8 +379,6 @@ pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
         let index = (start + offset) % rows.len();
         let Some(Slot::Active(row)) = rows[index].as_ref() else { continue; };
         if row.state != State::Resuming { continue; }
-        let Some(owned) = row.post_pump else { continue; };
-        if result_kind(owned.result).is_none() { continue; }
         let Some(old_key) = row.key else { continue; };
         let yielded = row.pending.yielded;
         let lane = yielded.dispatch.lane();
@@ -371,6 +388,23 @@ pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
             origin_reply: yielded.reply,
             root_reply: row.root_reply, owner: yielded.owner,
         };
+        if let (Some(_), Some(service_ticket)) = (&row.nested_service, row.nested_ticket) {
+            let service_ready = row.nested_started
+                || crate::driver_launch::with_service_continuations(|services|
+                    services.settled(service_ticket));
+            if !row.nested_entering && service_ready
+                && lanes.active_dispatch_identity(lane) == Ok(Some(yielded.dispatch))
+                && lanes.peer_route(lane) == Ok(Some(yielded.route))
+                && lanes.binding(lane).is_ok_and(|binding|
+                    binding.reply_object == row.active_reply)
+                && lanes.frame(lane, old_key).ok().flatten().is_some_and(|frame|
+                    frame.key == old_key && frame.owner == yielded.owner
+                        && matches!(frame.phase, SuspensionPhase::MaintenanceResuming { .. }))
+            { return Some(ticket); }
+            continue;
+        }
+        let Some(owned) = row.post_pump else { continue; };
+        if result_kind(owned.result).is_none() { continue; }
         if lanes.active_dispatch_identity(lane) != Ok(Some(yielded.dispatch))
             || !lanes.peer_route(lane).is_ok_and(|route| route == Some(yielded.route))
             || !lanes.binding(lane).is_ok_and(|binding| binding.reply_object == row.active_reply)
@@ -462,6 +496,81 @@ pub(crate) unsafe fn result(ticket: RootMaintenanceTicket) -> Option<RootMainten
     row.post_pump.map(|owned| owned.result)
 }
 
+pub(crate) unsafe fn nested_pending(ticket: RootMaintenanceTicket) -> bool {
+    row(ticket).is_some_and(|row| row.state == State::Resuming
+        && row.nested_ticket.is_some())
+}
+
+/// Record the entered redrive before moving the sole retained continuation onto the stack.
+/// The service row must have settled before its exact parent may be restored. Later bounded
+/// redrives continue the same owner even after that service's Reply has been taken.
+pub(crate) unsafe fn take_nested(
+    ticket: RootMaintenanceTicket,
+) -> Option<crate::driver_launch::HostedPumpRestore> {
+    let held = row(ticket)?;
+    if held.state != State::Resuming || held.nested_entering
+        || held.nested_service.is_none() || held.post_pump.is_some() {
+        return None;
+    }
+    let service_ticket = held.nested_ticket?;
+    if !held.nested_started
+        && !crate::driver_launch::with_service_continuations(|services|
+            services.settled(service_ticket))
+    { return None; }
+    let held = row_mut(ticket)?;
+    held.nested_entering = true;
+    held.nested_started = true;
+    held.nested_service.take()
+}
+
+/// A refused no-effect restore or another retained receive stays in the same root row.
+pub(crate) unsafe fn return_nested(
+    ticket: RootMaintenanceTicket,
+    continued: crate::driver_launch::HostedPumpRestore,
+) -> Result<(), crate::driver_launch::HostedPumpRestore> {
+    let Some(row) = row_mut(ticket) else { return Err(continued); };
+    if row.state != State::Resuming || !row.nested_entering
+        || row.nested_service.is_some() || row.post_pump.is_some()
+    { return Err(continued); }
+    row.nested_service = Some(continued);
+    row.nested_entering = false;
+    Ok(())
+}
+
+/// Preserve an unexpected entered return in the same preallocated row and fence both values.
+pub(crate) unsafe fn retain_refused_nested(
+    ticket: RootMaintenanceTicket,
+    continued: crate::driver_launch::HostedPumpRestore,
+) -> Result<(), crate::driver_launch::HostedPumpRestore> {
+    let Some(row) = row_mut(ticket) else { return Err(continued); };
+    if row.nested_refused.is_some() { return Err(continued); }
+    row.nested_refused = Some(continued);
+    row.state = State::Quarantined;
+    Ok(())
+}
+
+/// The continuation has produced a new returned receive. The caller classifies that exact
+/// result and stores it before any selector may consider the root row again.
+pub(crate) unsafe fn finish_nested(
+    ticket: RootMaintenanceTicket,
+) -> Option<crate::spawn_hosts::PumpChannel> {
+    let row = row_mut(ticket)?;
+    if row.state != State::Resuming || !row.nested_entering
+        || row.nested_service.is_some() || row.post_pump.is_some()
+    { return None; }
+    row.nested_entering = false;
+    row.nested_started = false;
+    row.nested_ticket = None;
+    row.nested_channel.take()
+}
+
+pub(crate) unsafe fn quarantine_nested(ticket: RootMaintenanceTicket) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state != State::Resuming || row.nested_service.is_none() { return false; }
+    row.state = State::Quarantined;
+    true
+}
+
 static STORE_RESULT_REFUSAL_TRACES: AtomicU64 = AtomicU64::new(0);
 
 fn returned_kind(result: RootMaintenancePumpCompletion) -> &'static [u8] {
@@ -481,6 +590,7 @@ fn returned_kind(result: RootMaintenancePumpCompletion) -> &'static [u8] {
         Pump::ServiceReparked(_) => b"service-reparked",
         Pump::ReceiveReparked(_) => b"receive-reparked",
         Pump::MaintenanceReparked(_) => b"maintenance-reparked",
+        Pump::NestedServiceTail(_) => b"nested-service-tail",
         Pump::Unclassified(_) => b"unclassified-raw",
         Pump::CaptureRefused(_, _, _) => b"root-capture-refused",
         Pump::RetainedFailure(_) => b"root-retained",
@@ -551,7 +661,7 @@ pub(crate) unsafe fn store_result(
     if row.state != State::Resuming {
         return Err(refused_store_result(ticket, returned, b"state"));
     }
-    if row.post_pump.is_some() {
+    if row.post_pump.is_some() || row.nested_service.is_some() || row.nested_entering {
         return Err(refused_store_result(ticket, returned, b"already-stored"));
     }
     if returned.reply_cap == 0 {
@@ -571,8 +681,42 @@ pub(crate) unsafe fn store_result(
     if !lanes.binding(lane).is_ok_and(|binding| binding.reply_object == returned.reply_cap) {
         return Err(refused_store_result(ticket, returned, b"binding-reply"));
     }
+    if let RootMaintenancePumpCompletion::NestedServiceTail(snapshot) = returned.completion {
+        let Some(service_ticket) = snapshot.pump.nested_restore_yield else {
+            return Err(refused_store_result(ticket, returned, b"nested-ticket"));
+        };
+        if service_ticket.identity().route() != ticket.route
+            || service_ticket.identity().dispatch() != ticket.dispatch
+            || !crate::spawn_hosts::shared_ingress::owner::runtime::nested::ticket_matches_channel(
+                service_ticket, ticket.route, returned.reply_cap,
+            )
+        {
+            return Err(refused_store_result(ticket, returned, b"nested-parent"));
+        }
+        let Some(continuation) = crate::driver_launch::retain_root_nested_service(
+            snapshot.pump, snapshot.channel, ticket.route, ticket.dispatch,
+        ) else { return Err(refused_store_result(ticket, returned, b"nested-continuation")); };
+        let captured = crate::driver_launch::with_service_continuations(|services|
+            lanes.capture_root_maintenance_nested_result_owned(
+                ticket.route, ticket.dispatch, key, ticket.owner, ticket.origin_reply,
+                ticket.root_reply, returned.reply_cap, service_ticket.identity(), service_ticket,
+                services, continuation,
+            ));
+        let Ok(captured) = captured else {
+            return Err(refused_store_result(ticket, returned, b"nested-capture"));
+        };
+        let Some(row) = row_mut(ticket) else {
+            return Err(refused_store_result(ticket, returned, b"nested-row-recheck"));
+        };
+        row.active_reply = returned.reply_cap;
+        row.nested_channel = Some(snapshot.channel);
+        row.nested_ticket = Some(service_ticket);
+        row.nested_service = Some(captured.into_durable_result());
+        return Ok(RootMaintenanceTicket { reply: returned.reply_cap, ..ticket });
+    }
     let exact = match returned.completion {
-        RootMaintenancePumpCompletion::Unclassified(_) => false,
+        RootMaintenancePumpCompletion::Unclassified(_)
+        | RootMaintenancePumpCompletion::NestedServiceTail(_) => false,
         RootMaintenancePumpCompletion::Restored(_)
         | RootMaintenancePumpCompletion::MaintenanceReparked(_)
         | RootMaintenancePumpCompletion::CaptureRefused(_, _, _)
@@ -609,6 +753,7 @@ fn result_kind(result: RootMaintenancePumpCompletion) -> Option<RootMaintenanceT
     use ProviderWaitPumpCompletion as Provider;
     Some(match result {
         Pump::Restored(Provider::Completed(_)) => RootMaintenanceTransferKind::Terminal,
+        Pump::NestedServiceTail(_) => return None,
         Pump::Restored(Provider::UserCallbackSuspended) =>
             RootMaintenanceTransferKind::CallbackTerminal,
         Pump::Restored(Provider::Reparked(_)) => RootMaintenanceTransferKind::Provider,
@@ -973,6 +1118,8 @@ pub(crate) unsafe fn physical_restore_done(ticket: RootMaintenanceTicket) -> boo
 pub(crate) unsafe fn can_retire(ticket: RootMaintenanceTicket) -> bool {
     row(ticket).is_some_and(|row| row.state == State::Resuming
         && row.callback.is_none()
+        && row.nested_service.is_none() && row.nested_refused.is_none()
+        && row.nested_ticket.is_none() && !row.nested_entering
         && row.post_pump.is_some_and(|owned| {
             matches!(owned.phase, RootMaintenanceTransferPhase::Transferred { .. })
         }))
