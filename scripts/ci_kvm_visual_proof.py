@@ -539,12 +539,8 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
                        image_name=image.name, image_sha256=digest)
 
 
-def prove_command_prompt_search_result(image):
-    """Require the visible result and exact typed query in the original frame."""
-    result = _prove_image(image, contains_command_prompt_search_result,
-                          "Command Prompt search result not visible")
-    if not result.passed:
-        return result
+def _prove_exact_command_query(image, result):
+    """Append exact edit-text OCR to an independently proven result frame."""
     try:
         query_frame = crop_ppm(image, *SEARCH_QUERY_CROP, scale=2)
         query = subprocess.run(
@@ -588,6 +584,61 @@ def prove_command_prompt_search_result(image):
                                result.image_name, result.image_sha256)
     return VisualProof(True, transcript, image_name=result.image_name,
                        image_sha256=result.image_sha256)
+
+
+def prove_command_prompt_search_result(image):
+    """Require the visible result and exact typed query in the original frame."""
+    result = _prove_image(image, contains_command_prompt_search_result,
+                          "Command Prompt search result not visible")
+    return _prove_exact_command_query(image, result) if result.passed else result
+
+
+def prove_hovered_command_prompt_search_result(before, expected_before_sha256, image):
+    """Prove a selected search row when the measured pointer covers its letters.
+
+    The caller has already proven the result in `before`; this repeats that
+    check against the exact supplied frame, then proves the current menu and
+    selected row from pixels outside the pointer. It never repairs OCR text.
+    """
+    before, image = Path(before), Path(image)
+    surface = prove_same_start_search_surface(before, expected_before_sha256, image)
+    if not surface.passed:
+        return surface
+    prior = prove_command_prompt_search_result(before)
+    if (not prior.passed or prior.image_sha256 != expected_before_sha256):
+        return VisualProof(False, error="prior exact search result not proven",
+                           image_name=image.name, image_sha256=surface.image_sha256,
+                           fatal=prior.fatal)
+    try:
+        width, height, pixels = read_ppm(image)
+        _, _, prior_pixels = read_ppm(before)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"hovered result frame unavailable: {error}",
+                           image_name=image.name, image_sha256=surface.image_sha256, fatal=True)
+    if (width, height) != (1024, 768):
+        return VisualProof(False, error="hovered result dimensions changed",
+                           image_name=image.name, image_sha256=surface.image_sha256, fatal=True)
+
+    def pixel(frame, x, y):
+        offset = (y * width + x) * 3
+        return frame[offset:offset + 3]
+
+    # Pinned LiberNT theme: the selected row has a blue border and fill.
+    # The pointer at (100,261) can cross the title, but not these anchors or
+    # the Command Prompt icon. An unrelated foreground window fails this gate.
+    border = ((7, 240), (243, 240), (7, 263), (243, 263))
+    fill = ((10, 250), (15, 250), (200, 250), (242, 250))
+    icon = ((25, 247), (28, 250), (30, 250), (33, 253), (36, 257))
+    selected = (all(pixel(pixels, x, y) == bytes((104, 141, 178)) for x, y in border)
+                and all(pixel(pixels, x, y) == bytes((64, 82, 100)) for x, y in fill)
+                and all(pixel(pixels, x, y) == pixel(prior_pixels, x, y)
+                        for x, y in icon))
+    if not selected:
+        return VisualProof(False, error="selected Command Prompt row not visible",
+                           image_name=image.name, image_sha256=surface.image_sha256)
+    selected_result = VisualProof(True, "selected Command Prompt row and icon visible",
+                                  image_name=image.name, image_sha256=surface.image_sha256)
+    return _prove_exact_command_query(image, selected_result)
 
 
 def prove_ver_result(image):

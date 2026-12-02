@@ -19,12 +19,14 @@ try:
     from .ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                 CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
                                 SEARCH_RADIUS,
-                                cursor_is_at_target, prove_stable_hover_arrow)
+                                cursor_is_at_target, prove_moved_hover_arrow,
+                                prove_stable_hover_arrow)
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
                                SEARCH_RADIUS,
-                               cursor_is_at_target, prove_stable_hover_arrow)
+                               cursor_is_at_target, prove_moved_hover_arrow,
+                               prove_stable_hover_arrow)
 
 
 DEFAULT_SCRIPT = Path(__file__).with_name("kvm_interaction_steps.json")
@@ -362,7 +364,7 @@ class InteractionRunner:
 
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
-                 search_surface=None):
+                 search_surface=None, search_hover=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -381,6 +383,9 @@ class InteractionRunner:
         self.cursor_probe = cursor_probe
         self.text_cursor_probe = text_cursor_probe
         self.search_surface = search_surface
+        self.search_hover = search_hover
+        self.search_result_reference = None
+        self.hover_result_active = False
         self.serial_offset = serial_offset
         self.cursor_receipts = []
         self.last_capture = None
@@ -542,16 +547,32 @@ class InteractionRunner:
                 self.halted = True
                 return
 
-    def _search_result_visible(self, frame):
+    def _search_result_visible(self, frame, *, allow_hover=False):
         check = self.checks.get("command-prompt-search")
         if check is None:
             raise RuntimeError("verified result click has no search-result check")
         proof = check(frame)
         if proof.image_name != frame or not proof.image_sha256.strip():
             raise RuntimeError("search-result proof has no exact frame identity")
+        self.hover_result_active = False
+        if (not proof.passed and not proof.fatal and allow_hover
+                and self.search_hover is not None and self.search_result_reference is not None):
+            previous, digest = self.search_result_reference
+            hovered = self.search_hover(previous, digest, frame)
+            if (hovered.image_name != frame or not hovered.image_sha256.strip()
+                    or hovered.image_sha256 != proof.image_sha256):
+                raise RuntimeError("hovered search proof does not identify the captured frame")
+            if hovered.fatal:
+                raise RuntimeError(hovered.error or "hovered search proof failed")
+            if hovered.passed:
+                proof = hovered
+                self.hover_result_active = True
+        if proof.passed and not self.hover_result_active:
+            self.search_result_reference = (frame, proof.image_sha256)
         self._record({"event": "target-visibility", "step": self.index + 1,
                       "file": frame, "passed": proof.passed,
-                      "image_sha256": proof.image_sha256, "error": proof.error})
+                      "image_sha256": proof.image_sha256, "error": proof.error,
+                      "hovered": self.hover_result_active})
         if proof.fatal:
             raise RuntimeError(proof.error or "search-result proof failed")
         return proof.passed
@@ -583,6 +604,8 @@ class InteractionRunner:
         for name in stale:
             self.checkpoints.pop(name, None)
         self.query_focus_absent = 0
+        self.search_result_reference = None
+        self.hover_result_active = False
         self.index = start
         self.acted = False
         self.step_started_at = None
@@ -641,6 +664,8 @@ class InteractionRunner:
         prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
         baseline = prefix + "-neutral.ppm"
         self.capture(baseline)
+        if step.name == "command-prompt":
+            self.search_result_reference = None
         if step.name == "command-prompt" and not self._search_result_visible(baseline):
             self._rearm_command_prompt_search(baseline)
             return None
@@ -689,7 +714,8 @@ class InteractionRunner:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
-            if step.name == "command-prompt" and not self._search_result_visible(name):
+            if step.name == "command-prompt" and not self._search_result_visible(
+                    name, allow_hover=True):
                 self._rearm_command_prompt_search(name)
                 return None
             proof = self.cursor_probe(baseline, name, target)
@@ -702,6 +728,12 @@ class InteractionRunner:
                 if hover_proof.position is not None:
                     proof = hover_proof
                     hover_arrow = True
+                elif step.name == "command-prompt" and self.hover_result_active:
+                    moved = prove_moved_hover_arrow(
+                        baseline, prior_name, name, target, prior_proof)
+                    if moved.position is not None:
+                        proof = moved
+                        hover_arrow = True
             text_proof = (self.text_cursor_probe(baseline, previous_aim, name, target)
                           if text_edit and previous_aim is not None else None)
             previous_aim = name

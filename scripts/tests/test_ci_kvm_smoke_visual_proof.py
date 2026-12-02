@@ -67,6 +67,34 @@ class SearchFocusFrameTests(unittest.TestCase):
                         12, 23, pixels, origin=(12, 678)), expected)
 
 
+class HoveredSearchResultTests(unittest.TestCase):
+    def test_recorded_pointer_over_result_keeps_exact_frame_and_query_gate(self):
+        # KVM 46932383017: the measured arrow crossed the selected result
+        # letters between these frames. OCR loses "Prompt" in the latter.
+        fixture = Path(__file__).parent / "fixtures" / "search_hover_46932383017"
+        digests = {
+            "aim1": "ad875b1ee80501688eb330be5c9288d42a91fcbcc5637be34b16d26ab503f762",
+            "aim2": "f78a05a376606ff5cf1201684e18f187c8a01e44880431c7330a899e6fa422f5",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for label, digest in digests.items():
+                frame = Path(directory) / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+                frames[label] = frame
+            self.assertTrue(prove_command_prompt_search_result(frames["aim1"]).passed)
+            self.assertFalse(prove_command_prompt_search_result(frames["aim2"]).passed)
+            hovered = ci_kvm_visual_proof.prove_hovered_command_prompt_search_result(
+                frames["aim1"], digests["aim1"], frames["aim2"])
+            self.assertTrue(hovered.passed, hovered.error)
+            self.assertEqual(hovered.image_sha256, digests["aim2"])
+            self.assertFalse(ci_kvm_visual_proof.prove_hovered_command_prompt_search_result(
+                frames["aim1"], "0" * 64, frames["aim2"]).passed)
+            self.assertFalse(ci_kvm_visual_proof.prove_hovered_command_prompt_search_result(
+                frames["aim2"], digests["aim2"], frames["aim1"]).passed)
+
+
 BOOT1_OCR = ("C:\\Windows\\svstem32\\cmd.exe\n"
              "LiberNT [Version 0.4.17-amd64-dev 26261013-8e478a2]\n"
              "C:\\Users\\User>ver\n"

@@ -4,6 +4,7 @@ import copy
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,6 +22,8 @@ from scripts.ci_kvm_cursor import (CursorProof, cursor_is_at_target,
                                    measure_cursor_hotspot, prove_cursor_position,
                                    prove_text_cursor_position)
 from scripts.ci_kvm_visual_proof import (VisualProof, contains_search_focus_caret,
+                                         prove_command_prompt_search_result,
+                                         prove_hovered_command_prompt_search_result,
                                          prove_search_focus,
                                          prove_same_start_search_surface,
                                          prove_start_menu_search_box)
@@ -43,6 +46,110 @@ def recorded_occlusion_frames(root):
             raise AssertionError(f"recorded {label} crop changed")
         frames[label] = frame
     return frames
+
+
+class RecordedMovedHoverArrowTests(unittest.TestCase):
+    def test_pointer_crossing_highlight_keeps_exact_measured_arrow(self):
+        # KVM 46932383017: the result-row repaint makes neutral-to-aim2
+        # differencing ambiguous, although aim1 contains a measured arrow.
+        fixture = Path(__file__).parent / "fixtures" / "search_hover_46932383017"
+        hashes = {
+            "neutral": "d59a56575c565fa25f9bd78a8ceeef659b8ba5bc8753fcd70997f2576385600a",
+            "aim1": "ad875b1ee80501688eb330be5c9288d42a91fcbcc5637be34b16d26ab503f762",
+            "aim2": "f78a05a376606ff5cf1201684e18f187c8a01e44880431c7330a899e6fa422f5",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for label, digest in hashes.items():
+                frame = Path(directory) / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+                frames[label] = frame
+            target = (100, 261)
+            prior = prove_cursor_position(frames["neutral"], frames["aim1"], target)
+            self.assertEqual(prior.position, (94, 277))
+            self.assertEqual(prior.footprint, (11, 20))
+            self.assertIsNone(prove_cursor_position(
+                frames["neutral"], frames["aim2"], target).position)
+            from scripts import ci_kvm_cursor
+            moved = ci_kvm_cursor.prove_moved_hover_arrow(
+                frames["neutral"], frames["aim1"], frames["aim2"], target, prior)
+            # The actual arrow is twelve pixels high; claiming the requested
+            # coordinate here would authorize an unmeasured click.
+            self.assertEqual(moved.position, (100, 249))
+            self.assertFalse(cursor_is_at_target(moved.position, target))
+            self.assertEqual(moved.image_sha256, hashes["aim2"])
+
+            stale = CursorProof(prior.position, prior.image_name, "0" * 64,
+                                prior.footprint, prior.achromatic_pixels)
+            self.assertIsNone(ci_kvm_cursor.prove_moved_hover_arrow(
+                frames["neutral"], frames["aim1"], frames["aim2"],
+                target, stale).position)
+
+            # A changed arrow must fail even when its surrounding hover row
+            # and most of its previously measured white ink still match.
+            data = frames["aim2"].read_bytes().split(b"\n", 3)
+            width = int(data[1].split()[0])
+            pixels = bytearray(data[3])
+            for dy in range(20):
+                for dx in range(11):
+                    offset = ((249 + dy) * width + 100 + dx) * 3
+                    if pixels[offset:offset + 3] == b"\xff\xff\xff":
+                        pixels[offset:offset + 3] = b"\x00\x00\x00"
+                        break
+                else:
+                    continue
+                break
+            altered = Path(directory) / "altered.ppm"
+            altered.write_bytes(b"\n".join(data[:3]) + b"\n" + bytes(pixels))
+            self.assertIsNone(ci_kvm_cursor.prove_moved_hover_arrow(
+                frames["neutral"], frames["aim1"], altered,
+                target, prior).position)
+
+    def test_runner_retains_result_and_refuses_click_at_measured_shortfall(self):
+        fixture = Path(__file__).parent / "fixtures" / "search_hover_46932383017"
+        target = (100, 261)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "command-prompt", "actions": [
+                                   {"verified_click": list(target)}], "wait_seconds": 0}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            emitted = []
+            captures = []
+
+            def capture(name):
+                label = ("neutral" if name.endswith("-neutral.ppm") else
+                         "aim1" if name.endswith("-aim-1.ppm") else
+                         "aim2" if name.endswith("-aim-2.ppm") else None)
+                if label is None:
+                    raise RuntimeError("inspection stopped after recorded hover frame")
+                (root / name).write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                captures.append(name)
+
+            runner = InteractionRunner(
+                script, emitted.append, capture, root / "interaction.jsonl",
+                clock=lambda: 0.0,
+                checks={"command-prompt-search":
+                        lambda name: prove_command_prompt_search_result(root / name)},
+                search_hover=lambda before, digest, after:
+                    prove_hovered_command_prompt_search_result(
+                        root / before, digest, root / after),
+                cursor_probe=lambda before, after, position:
+                    prove_cursor_position(root / before, root / after, position))
+            runner.last_capture = "prior.ppm"
+            original_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with self.assertRaisesRegex(RuntimeError, "inspection stopped"):
+                    runner._verified_click(script.steps[0], target)
+            finally:
+                os.chdir(original_cwd)
+            self.assertEqual(len(captures), 3)
+            self.assertTrue(runner.hover_result_active)
+            self.assertEqual(runner.cursor_receipts[-1]["position"], [100, 249])
+            self.assertTrue(runner.cursor_receipts[-1]["hover_arrow"])
+            self.assertFalse(any(event.get("type") == "btn" for batch in emitted
+                                 for events, _pause in batch for event in events))
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
