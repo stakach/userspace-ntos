@@ -9705,24 +9705,34 @@ extern "win64" fn s_io_allocate_irp(stack_size: u8, _charge_quota: u8) -> u64 {
     }
 }
 
+/// Physical source retirement can defer an exact forward owner.
+enum IrpFreeDisposition {
+    Retired,
+    Deferred,
+}
+
+unsafe fn free_irp_with_disposition(irp: u64) -> IrpFreeDisposition {
+    let status = hosted_source_retirement::retire(2, irp);
+    if status as u32 == STATUS_PENDING {
+        // The exact forward owner still retains this physical allocation.
+        return IrpFreeDisposition::Deferred;
+    }
+    if status != STATUS_SUCCESS {
+        crate::provider_bugcheck::report(
+            0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, 2, irp, status as u32 as u64],
+        );
+    }
+    IrpFreeDisposition::Retired
+}
+
 /// `VOID IoFreeIrp(PIRP)`.
 extern "win64" fn s_io_free_irp(irp: u64) {
     if irp == 0 {
         return;
     }
     unsafe {
-        let status = hosted_source_retirement::retire(2, irp);
-        if status as u32 == STATUS_PENDING {
-            // An explicitly armed cross-domain forward still owns this source allocation.
-            // Its caller frees it after the local completion callback and exact terminal ACK.
-            return;
-        }
-        if status != STATUS_SUCCESS {
-            crate::provider_bugcheck::report(
-                0xc4,
-                [FSD_SERVICE_SOURCE_IRP_LABEL, 2, irp, status as u32 as u64],
-            );
-        }
+        let _ = free_irp_with_disposition(irp);
     }
 }
 
@@ -15122,8 +15132,9 @@ unsafe fn finish_driver_local_irp(irp: u64) {
         let _ = s_ke_set_event(user_event, 0, 0);
         trace_hook_source_completion_probe(irp, 3, user_event, status);
     }
-    s_io_free_irp(irp);
-    publish_driver_local_terminal(irp);
+    if let IrpFreeDisposition::Deferred = free_irp_with_disposition(irp) {
+        publish_driver_local_terminal(irp);
+    }
 }
 
 /// A callback may call IoFreeIrp and then return MPR. Only this post-unwind,
@@ -15149,10 +15160,12 @@ unsafe fn publish_driver_local_terminal(irp: u64) {
         result.status
     } else {
         let (label, status, _, _, _) = call_on4(
-            (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4, 15, irp, 0, 0);
+            (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+            hosted_source_irp_ledger::FINISH_LOCAL_COMPLETION, irp, 0, 0);
         if label != 0 {
             crate::provider_bugcheck::report(0xc4,
-                [FSD_SERVICE_SOURCE_IRP_LABEL, 15, irp, status]);
+                [FSD_SERVICE_SOURCE_IRP_LABEL,
+                    hosted_source_irp_ledger::FINISH_LOCAL_COMPLETION, irp, status]);
         }
         status as u32 as i32
     };
@@ -15160,7 +15173,8 @@ unsafe fn publish_driver_local_terminal(irp: u64) {
         && status != nt_status::NtStatus::OBJECT_NAME_NOT_FOUND.raw()
     {
         crate::provider_bugcheck::report(0xc4,
-            [FSD_SERVICE_SOURCE_IRP_LABEL, 15, irp, status as u32 as u64]);
+            [FSD_SERVICE_SOURCE_IRP_LABEL,
+                hosted_source_irp_ledger::FINISH_LOCAL_COMPLETION, irp, status as u32 as u64]);
     }
 }
 

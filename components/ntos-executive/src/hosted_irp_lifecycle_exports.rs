@@ -6,8 +6,10 @@
 use super::*;
 
 // Operations 12 and 13 belong to caller-projection terminal receipts and ACKs.
-pub(super) const INITIALIZE: u64 = 15;
-pub(super) const REUSE: u64 = 16;
+pub(super) const INITIALIZE: u64 =
+    nt_io_manager::source_irp_lifecycle_operation::SourceIrpLifecycleOperation::Initialize.wire();
+pub(super) const REUSE: u64 =
+    nt_io_manager::source_irp_lifecycle_operation::SourceIrpLifecycleOperation::Reuse.wire();
 
 fn current_apc_environment() -> u8 {
     let thread = s_current_thread();

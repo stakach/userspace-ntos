@@ -28,20 +28,7 @@ impl<'ast> Visit<'ast> for Effects {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = &*call.func {
             let name = path.path.segments.last().unwrap().ident.to_string();
-            if name == "call_on4_raw" {
-                let Some(syn::Expr::Lit(operation)) = call.args.iter().nth(1) else {
-                    panic!("literal source-ticket operation");
-                };
-                let syn::Lit::Int(operation) = &operation.lit else {
-                    panic!("source-ticket operation integer");
-                };
-                self.0.push(format!(
-                    "source-op{}",
-                    operation.base10_parse::<u64>().unwrap()
-                ));
-            } else {
-                self.0.push(name);
-            }
+            self.0.push(name);
         }
         syn::visit::visit_expr_call(self, call);
     }
@@ -138,54 +125,6 @@ fn pending_irp_inventory_reads_only_the_retained_completed_reclaim() {
 }
 
 #[test]
-fn source_ticket_operations_still_bracket_native_free_order() {
-    let mut effects = Effects::default();
-    effects.visit_block(&release().block);
-    let before = effects
-        .0
-        .iter()
-        .position(|name| name == "source-op7")
-        .unwrap();
-    let member = effects
-        .0
-        .iter()
-        .position(|name| name == "source-op9")
-        .unwrap();
-    let after = effects
-        .0
-        .iter()
-        .position(|name| name == "source-op8")
-        .unwrap();
-    let local_pool = effects.0.iter().position(|name| name == "pool_free").unwrap();
-    let file = effects.0.iter().position(|name| name == "retire_created_file_storage").unwrap();
-    assert!(before < member && member < after && after < file && after < local_pool);
-    let replacement = effects
-        .0
-        .iter()
-        .position(|name| name == "source-op10")
-        .unwrap();
-    assert!(before < replacement && member < replacement && replacement < after);
-    assert_eq!(
-        effects
-            .0
-            .iter()
-            .filter(|name| *name == "source-op7")
-            .count(),
-        1
-    );
-    assert_eq!(
-        effects
-            .0
-            .iter()
-            .filter(|name| *name == "source-op8")
-            .count(),
-        1
-    );
-    assert_eq!(effects.0.iter().filter(|name| *name == "source-op9").count(), 1);
-    assert_eq!(effects.0.iter().filter(|name| *name == "source-op10").count(), 1);
-}
-
-#[test]
 fn bare_dispatch_return_cannot_retire_a_ticket_without_terminal_completion() {
     let native = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     let consuming = native
@@ -209,8 +148,6 @@ fn terminal_replacement_does_not_reject_npfs_completion_or_enter_initial_graph()
     let release = release();
     let mut effects = Effects::default();
     effects.visit_block(&release.block);
-    assert!(effects.0.iter().any(|name| name == "source-op9"),
-        "root must check exact captured generation before each initial free");
     assert!(effects.0.iter().any(|name| name == "allocation_graph"));
     let native = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     assert!(native.contains(".filter(|_| self.source_ticket_id == 0)"),

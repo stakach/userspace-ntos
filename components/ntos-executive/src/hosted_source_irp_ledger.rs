@@ -24,6 +24,7 @@ use nt_io_manager::source_irp_ledger::{
     SourceIrpForwardTerminalRelease, SourceIrpOwner, SourceIrpRetirement,
     SourcePoolFreeAdmission,
 };
+use nt_io_manager::source_irp_lifecycle_operation::SourceIrpLifecycleOperation;
 use nt_io_manager::source_irp_requestor_bindings::{
     ProjectedRequestorHeader, SourceIrpRequestorBindings, SourceIrpRequestorRelease,
     SourceIrpRequestorReservation,
@@ -44,6 +45,8 @@ static mut CALLER_PROJECTIONS: Option<Vec<CallerProjection>> = None;
 static mut CALLER_ACKS: CallerTerminalAcks = CallerTerminalAcks::new();
 pub(super) const BIND_REQUESTOR: u64 = 17;
 pub(super) const QUERY_REQUESTOR_PROCESS: u64 = 18;
+pub(super) const FINISH_LOCAL_COMPLETION: u64 =
+    SourceIrpLifecycleOperation::FinishLocalCompletion.wire();
 static REQUESTOR_LOCK: AtomicU64 = AtomicU64::new(0);
 static NEXT_REQUESTOR_WITNESS: AtomicU64 = AtomicU64::new(1);
 static mut REQUESTOR_BINDINGS: SourceIrpRequestorBindings<NativeIrpRequestorReference> =
@@ -2914,10 +2917,26 @@ pub(super) fn service(
             }
             set_hard_error_or_verify_device(instance_index, inst, component_address, bytes)
         }
-        hosted_irp_lifecycle_exports::INITIALIZE | hosted_irp_lifecycle_exports::REUSE =>
-            mutate_local_irp_packet(
-                instance_index, inst, op, component_address, bytes, stack_count,
-            ),
+        hosted_irp_lifecycle_exports::INITIALIZE
+        | hosted_irp_lifecycle_exports::REUSE
+        | FINISH_LOCAL_COMPLETION => match SourceIrpLifecycleOperation::from_wire(op) {
+            Some(SourceIrpLifecycleOperation::Initialize | SourceIrpLifecycleOperation::Reuse) =>
+                mutate_local_irp_packet(
+                    instance_index, inst, op, component_address, bytes, stack_count,
+                ),
+            Some(SourceIrpLifecycleOperation::FinishLocalCompletion)
+                if bytes == 0 && stack_count == 0 =>
+            {
+                let Some(domain) = instance_domain_identity(inst) else {
+                    return (STATUS_INVALID_HANDLE, 0, 0);
+                };
+                if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
+                    return (STATUS_INVALID_HANDLE, 0, 0);
+                }
+                finish_native_local_completion(instance_index, inst, domain, component_address)
+            }
+            _ => (STATUS_INVALID_PARAMETER, 0, 0),
+        },
         1 => register_for(instance_index, inst, component_address, bytes, stack_count),
         4 if bytes == 0 && stack_count == 0 => {
             let Some(domain) = instance_domain_identity(inst) else {
@@ -2977,15 +2996,6 @@ pub(super) fn service(
                 return (STATUS_INVALID_HANDLE, 0, 0);
             };
             begin_local_completion(instance_index, inst, domain, component_address)
-        }
-        15 if bytes == 0 && stack_count == 0 => {
-            let Some(domain) = instance_domain_identity(inst) else {
-                return (STATUS_INVALID_HANDLE, 0, 0);
-            };
-            if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
-                return (STATUS_INVALID_HANDLE, 0, 0);
-            }
-            finish_native_local_completion(instance_index, inst, domain, component_address)
         }
         2 | 3 if bytes == 0 && stack_count == 0 => {
             let Some(domain) = instance_domain_identity(inst) else {

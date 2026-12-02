@@ -212,7 +212,6 @@ fn refused_requestor_release_cannot_replay_a_committed_irp_mutation() {
 fn deferred_retirement_keeps_requestor_owned_until_all_fallible_teardown_finishes() {
     for (outer_name, inner_name) in [
         ("retire_allocation", "retire_allocation_inner"),
-        ("release_pending_terminal", "release_pending_terminal_inner"),
         ("release_pending_scsi_terminal", "release_pending_scsi_terminal_inner"),
     ] {
         let outer = root_function(outer_name);

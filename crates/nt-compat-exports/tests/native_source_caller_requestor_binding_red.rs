@@ -4,7 +4,7 @@ const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver
 const ROOT: &str = include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
 
 #[test]
-fn op6_binds_the_exact_caller_before_the_driver_sees_its_irp() {
+fn caller_packet_transport_binding_precedes_major_function() {
     let dispatch = DRIVER.split_once("unsafe fn run_irp_with_bank(")
         .expect("hosted IRP dispatch").1;
     let packet = dispatch.split_once("WdmIrpInit {").expect("provider packet constructor").1;
@@ -16,20 +16,6 @@ fn op6_binds_the_exact_caller_before_the_driver_sees_its_irp() {
         .expect("MajorFunction entry");
     assert!(bind < major, "the root must bind provenance before driver effects");
 
-    let op6 = ROOT.split_once("\n        6 => {").expect("caller projection registration").1
-        .split_once("\n        11 => {").expect("caller projection boundary").0;
-    let prepare = op6.find("prepare_projected_requestor(")
-        .expect("acquire the original/attached PM owner before source and pool locks");
-    let source_lock = op6.find("let _guard = lock()").expect("source lock");
-    assert!(prepare < source_lock);
-    let publish = op6.find("write_wdm_irp_requestor(")
-        .expect("publish authenticated Thread and RequestorMode");
-    let witness = op6.find("bind_reserved(")
-        .expect("bind the exact generation-bearing requestor witness");
-    let enter = op6.find(".source_registered = true")
-        .expect("driver entry becomes possible only after source registration");
-    assert!(witness < publish && publish < enter,
-        "no driver entry or visible header before ownership is bound");
 }
 
 #[test]

@@ -8,7 +8,18 @@
 #[path = "support/executive_call_graph.rs"]
 mod executive_call_graph;
 
-use executive_call_graph::{chain, executive_functions};
+use executive_call_graph::{executive_functions, scoped_chain};
+
+#[test]
+fn scoped_calls_resolve_the_real_pool_allocator() {
+    let functions = executive_functions();
+    let pool = functions.resolve_scoped("hosted_mutable_input_completion.rs",
+        &(None, "pool_alloc".to_owned()));
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].0, "driver_launch.rs");
+    assert!(functions.resolve_scoped("win32k_subsystem.rs",
+        &(Some("shared_pool".to_owned()), "free".to_owned())).is_empty());
+}
 
 #[test]
 fn a_dispatch_level_pool_free_never_waits_on_the_device_reply_lock() {
@@ -17,7 +28,8 @@ fn a_dispatch_level_pool_free_never_waits_on_the_device_reply_lock() {
         "the device-reply lock this test guards against still exists");
     for free in ["s_ex_free_pool", "s_ex_free_pool_tag"] {
         // The hosted kernel-driver export (win32k's provider pool has its own export).
-        assert_eq!(chain(&functions, "driver_launch.rs", free, "component_device_reply_lock"), None,
+        assert_eq!(scoped_chain(&functions, "driver_launch.rs", free,
+            "component_device_reply_lock", &[]), None,
             "{free} can run on a DPC while a PASSIVE lane holds the device-reply lock across a \
              root Call that root cannot answer until the DPC returns");
     }
