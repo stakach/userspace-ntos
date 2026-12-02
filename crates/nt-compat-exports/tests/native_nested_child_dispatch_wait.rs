@@ -1,6 +1,8 @@
 //! A nested File child may park its own service Call after both parents are restored.
 //! The original File row must retain that exact receive, rather than finish an
 //! incomplete pump and retire the provider (#494, boot 46333149783).
+//! An ACKed nested service wait must keep the same receive owner until its held
+//! next Call is ready (#593, boot 46787479846); it is not a parked-wait yield.
 
 use std::process::Command;
 
@@ -31,8 +33,21 @@ fn resumed_child_service_wait_remains_owned_by_its_file_row() {
         .find("\n}\n\n/// Preserve the exact dispatch generation")
         .expect("end of nested child continuation");
     let classification = &body[start..start + end];
+    let exact = SCHEDULER
+        .split_once("unsafe fn nested_acknowledged_wait_exact(")
+        .expect("shared native ACKed wait witness")
+        .1
+        .split_once("\n}\n\nimpl PendingNestedAcknowledgedWait")
+        .expect("end of ACKed wait witness")
+        .0;
+    let exact = format!("fn nested_acknowledged_wait_exact({exact}\n}}")
+        .replace("&crate::spawn_hosts::PumpResult", "&PumpResult")
+        .replace("&crate::spawn_hosts::PumpChannel", "&Channel")
+        .replace("Option<nt_component_suspension::peer_registry::PeerRoute>", "Option<Route>")
+        .replace("crate::win32k_glue::ServiceWaitYield", "ServiceWait")
+        .replace("    use crate::spawn_hosts::shared_ingress::owner::runtime;\n", "");
     let fixture = format!(
-        "{SUPPORT}\nfn classify(mut pending: PendingChildWorkRestore, mut result: PumpResult, mut channel: Channel, route: Route) -> HostedPumpRestore {{\n{classification}\n}}\n{CASES}"
+        "{SUPPORT}\n{exact}\nfn classify(mut pending: PendingChildWorkRestore, mut result: PumpResult, mut channel: Channel, route: Route) -> HostedPumpRestore {{\n{classification}\n}}\n{CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-nested-child-dispatch-wait-{}-{}",
@@ -77,7 +92,7 @@ impl Dispatch { fn lane(self) -> Lane { self.route.identity().lane } }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ServiceWait { route: Route, dispatch: Dispatch, reply: u64, token: u64 }
 #[derive(Clone, Copy, Debug)]
-struct Caps { parked_dispatch_yield: bool, kind: ReqKind }
+struct Caps { parked_dispatch_yield: bool, nested_acknowledged_wait_yield: bool, kind: ReqKind }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReqKind { Irp }
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +104,7 @@ struct Parent(u64);
 #[derive(Clone, Copy, Debug)]
 struct PumpResult {
     service_wait_yield: Option<ServiceWait>,
+    nested_acknowledged_wait_yield: bool,
     nested_child_work: Option<spawn_hosts::NestedChildWorkState>,
     nested_restore_yield: Option<u64>,
     nested_restore_quarantined: Option<u64>,
@@ -99,10 +115,16 @@ struct PumpResult {
 impl PumpResult {
     fn is_service_wait_yield(&self) -> bool {
         self.reply_cap != 0 && self.service_wait_yield.is_some()
+            && !self.nested_acknowledged_wait_yield
             && self.nested_child_work.is_none()
             && self.nested_restore_yield.is_none()
             && self.nested_restore_quarantined.is_none()
             && !self.scheduler_yielded && !self.completed
+    }
+    fn is_nested_acknowledged_wait_yield(&self) -> bool {
+        let mut ordinary = *self;
+        ordinary.nested_acknowledged_wait_yield = false;
+        self.nested_acknowledged_wait_yield && ordinary.is_service_wait_yield()
     }
 }
 mod spawn_hosts {
@@ -123,6 +145,10 @@ mod runtime {
     pub fn parked_service_wait_identity(route: Route, dispatch: Dispatch) -> Result<Option<(u64, u64)>, ()> {
         Ok((route == Route(7002) && dispatch == Dispatch { route, epoch: 756 })
             .then_some((79045, 54)))
+    }
+    pub fn acknowledged_service_wait_identity(route: Route, dispatch: Dispatch) -> Result<Option<(u64, u64)>, ()> {
+        Ok((route == Route(7002) && dispatch == Dispatch { route, epoch: 756 })
+            .then_some((79045, 55)))
     }
 }
 mod provider_registry_caller {
@@ -166,11 +192,18 @@ struct EnteredPump {
 #[derive(Clone, Copy, Debug)]
 struct PendingDispatchWait { entered: EnteredPump, wait: ServiceWait }
 #[derive(Clone, Copy, Debug)]
+struct PendingNestedAcknowledgedWait {
+    entered: EnteredPump,
+    wait: ServiceWait,
+    retryable: bool,
+}
+#[derive(Clone, Copy, Debug)]
 enum HostedPumpRestore {
     ChildWorkReady { result: PumpResult, parent: Option<Parent>, channel: Channel,
         dispatch: Dispatch, caller: Option<Caller> },
     ChildWorkPending(PendingChildWorkRestore),
     ParkedDispatchWait(PendingDispatchWait),
+    NestedAcknowledgedWait(PendingNestedAcknowledgedWait),
     Restored(PumpResult),
 }
 fn retain_uncertain_receive(
@@ -181,17 +214,25 @@ fn retain_uncertain_receive(
     pending.retryable = false;
     HostedPumpRestore::ChildWorkPending(pending)
 }
+fn fence_nested_acknowledged_wait(mut pending: PendingNestedAcknowledgedWait) -> HostedPumpRestore {
+    pending.retryable = false;
+    pending.entered.result.service_wait_yield = None;
+    pending.entered.result.nested_acknowledged_wait_yield = false;
+    HostedPumpRestore::NestedAcknowledgedWait(pending)
+}
 fn trace_connect_child_restore(_: u64, _: &PendingChildWorkRestore) {}
 "#;
 
 const CASES: &str = r#"
 fn dispatch() -> Dispatch { Dispatch { route: Route(7002), epoch: 756 } }
 fn channel() -> Channel {
-    Channel { caps: Caps { parked_dispatch_yield: true, kind: ReqKind::Irp },
+    Channel { caps: Caps { parked_dispatch_yield: true,
+            nested_acknowledged_wait_yield: false, kind: ReqKind::Irp },
         reply_cap: 79046, ingress_route: Some(Route(7002)), pml4: 0x1234 }
 }
 fn result(wait: ServiceWait) -> PumpResult {
-    PumpResult { service_wait_yield: Some(wait), nested_child_work: None,
+    PumpResult { service_wait_yield: Some(wait), nested_acknowledged_wait_yield: false,
+        nested_child_work: None,
         nested_restore_yield: None, nested_restore_quarantined: None,
         scheduler_yielded: false, completed: false, reply_cap: wait.reply }
 }
@@ -205,6 +246,18 @@ fn pending() -> PendingChildWorkRestore {
 fn classify_wait(wait: ServiceWait, pending: PendingChildWorkRestore) -> HostedPumpRestore {
     let channel = pending.channel;
     classify(pending, result(wait), channel, Route(7002))
+}
+fn classify_nested_ack(wait: ServiceWait, pending: PendingChildWorkRestore) -> HostedPumpRestore {
+    let channel = pending.channel;
+    let mut result = result(wait);
+    result.nested_acknowledged_wait_yield = true;
+    classify(pending, result, channel, Route(7002))
+}
+fn nested_pending() -> PendingChildWorkRestore {
+    let mut pending = pending();
+    pending.channel.caps.parked_dispatch_yield = false;
+    pending.channel.caps.nested_acknowledged_wait_yield = true;
+    pending
 }
 #[test]
 fn exact_wait_is_a_receive_only_file_continuation() {
@@ -249,5 +302,38 @@ fn unrestored_parent_or_missing_capability_cannot_yield_to_root() {
     no_cap.channel.caps.parked_dispatch_yield = false;
     assert!(matches!(classify_wait(wait, no_cap), HostedPumpRestore::ChildWorkPending(_)),
         "only the File row's own retained receive can leave a parked wait at root");
+}
+#[test]
+fn acknowledged_nested_wait_retains_the_exact_file_receive_owner() {
+    let wait = ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 55 };
+    let HostedPumpRestore::NestedAcknowledgedWait(saved) = classify_nested_ack(wait, nested_pending()) else {
+        panic!("ACKed child wait must retain the existing nested File receive continuation");
+    };
+    assert!(saved.retryable, "the exact acknowledged wait may resume only after its next Call");
+    assert_eq!(saved.wait, wait);
+    assert_eq!(saved.entered.route, Some(wait.route));
+    assert_eq!(saved.entered.channel.reply_cap, wait.reply);
+    assert_eq!(saved.entered.caller, Some(Caller(6150)));
+    assert_eq!(saved.entered.parent, None, "both physical parents were already restored");
+    assert!(saved.entered.result.is_nested_acknowledged_wait_yield());
+    assert!(!saved.entered.result.is_service_wait_yield());
+}
+#[test]
+fn stale_nested_wait_or_missing_capability_remains_fenced() {
+    let exact = ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 55 };
+    let mut no_cap = nested_pending();
+    no_cap.channel.caps.nested_acknowledged_wait_yield = false;
+    for (wait, pending) in [
+        (ServiceWait { dispatch: Dispatch { epoch: 757, ..dispatch() }, ..exact }, nested_pending()),
+        (ServiceWait { reply: 79046, ..exact }, nested_pending()),
+        (ServiceWait { token: 56, ..exact }, nested_pending()),
+        (exact, no_cap),
+    ] {
+        match classify_nested_ack(wait, pending) {
+            HostedPumpRestore::ChildWorkPending(saved) => assert!(!saved.retryable),
+            HostedPumpRestore::NestedAcknowledgedWait(saved) => assert!(!saved.retryable),
+            _ => panic!("stale or unauthorized nested wait cannot enter a receive"),
+        }
+    }
 }
 "#;

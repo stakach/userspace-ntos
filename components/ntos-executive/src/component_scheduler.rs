@@ -805,14 +805,7 @@ unsafe fn drive_entered_pump(
                 result, parent, channel: *channel, caller,
             };
         };
-        let exact = result.is_nested_acknowledged_wait_yield()
-            && channel.caps.nested_acknowledged_wait_yield
-            && route == Some(wait.route)
-            && wait.reply == result.reply_cap
-            && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
-            && runtime::current_reply(wait.route).ok() == Some(wait.reply)
-            && runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
-                .ok().flatten() == Some((wait.reply, wait.token));
+        let exact = nested_acknowledged_wait_exact(&result, channel, route, wait);
         if exact { channel.reply_cap = wait.reply; }
         let pending = PendingNestedAcknowledgedWait {
             entered: EnteredPump {
@@ -1089,6 +1082,26 @@ pub(super) struct PendingNestedAcknowledgedWait {
     entered: EnteredPump,
     wait: crate::win32k_glue::ServiceWaitYield,
     retryable: bool,
+}
+
+/// The post-child and ordinary pump classifiers must use the same physical ACKed wait
+/// witness. A Reply ACK alone is insufficient: the exact lane, dispatch and token still own
+/// the deferred next Call, and neither caller may replay the receive that already ran.
+unsafe fn nested_acknowledged_wait_exact(
+    result: &crate::spawn_hosts::PumpResult,
+    channel: &crate::spawn_hosts::PumpChannel,
+    route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+    wait: crate::win32k_glue::ServiceWaitYield,
+) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    result.is_nested_acknowledged_wait_yield()
+        && channel.caps.nested_acknowledged_wait_yield
+        && route == Some(wait.route)
+        && wait.reply == result.reply_cap
+        && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
+        && runtime::current_reply(wait.route).ok() == Some(wait.reply)
+        && runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
+            .ok().flatten() == Some((wait.reply, wait.token))
 }
 
 impl PendingNestedAcknowledgedWait {
@@ -1616,6 +1629,29 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(wait) = result.service_wait_yield {
+        if result.nested_acknowledged_wait_yield {
+            // The lower service may have ACKed its old Call before this child receive
+            // returned. Preserve the File owner's receive half and use the existing
+            // nested ACK continuation; the ordinary parked-wait path cannot own it.
+            let exact = pending.inner_restored && pending.outer_restored
+                && pending.parent.is_none() && wait.dispatch == pending.dispatch
+                && nested_acknowledged_wait_exact(&result, &channel, Some(route), wait);
+            if exact { channel.reply_cap = wait.reply; }
+            let nested = PendingNestedAcknowledgedWait {
+                entered: EnteredPump {
+                    channel, route: Some(wait.route), caller: pending.caller, parent: None,
+                    result, step: SchedulerYieldStep::Service,
+                    resume: ReceiveResume::SchedulerService, ordinals: (None, None),
+                },
+                wait,
+                retryable: exact,
+            };
+            return if exact {
+                HostedPumpRestore::NestedAcknowledgedWait(nested)
+            } else {
+                fence_nested_acknowledged_wait(nested)
+            };
+        }
         // The nested receive has consumed its child step and restored both parents. Its
         // newly parked Call is now the File row's receive-only continuation, provided the
         // shared ingress still owns that exact dispatch, Reply and service wait token.
