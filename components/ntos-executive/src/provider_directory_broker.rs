@@ -35,6 +35,22 @@ static REDRIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 static NEXT_SCAN: AtomicU64 = AtomicU64::new(0);
 static EFFECT_NEXT_SCAN: AtomicU64 = AtomicU64::new(0);
+// Diagnostic snapshot only. Timer and nested callbacks can reenter while BROKER is mutably
+// borrowed, so the probe publishes at a completed redrive boundary and reads only atomics.
+static TOKEN_TWO_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TOKEN_TWO_PROBE_ROUTE: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_ENDPOINT: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_LANE: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_REPLY: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_WAIT: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_PHASE: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_RETRY: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_CANONICAL_RETRY: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_NO_EFFECT: AtomicU64 = AtomicU64::new(0);
+static TOKEN_TWO_PROBE_DEADLINE: AtomicU64 = AtomicU64::new(0);
 
 fn trace_publish_status(token: u64, stage: &[u8], status: u32) {
     if token > 4 && status == 0 { return; }
@@ -991,6 +1007,8 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
 
 pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
     if handler.is_null() || REDRIVE_ACTIVE.swap(true, Ordering::AcqRel) { return false; }
+    TOKEN_TWO_PROBE_SEQUENCE.fetch_add(1, Ordering::AcqRel);
+    TOKEN_TWO_PROBE_ACTIVE.store(false, Ordering::Relaxed);
     trace_redrive_entry(b"nested");
     // A row that becomes ready in this pass (a publication reaching its Reply) acts now. A
     // later pass is time-gated by NEXT_RETRY, and a parked AddDevice turn whose provider waits
@@ -1008,9 +1026,86 @@ pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
     trace_redrive_entry(b"nested-return");
     let delay = if pass == nt_hosted_runtime::RedrivePass::Exhausted { 0 } else { RETRY_DELAY_100NS };
     NEXT_RETRY.store(crate::monotonic_time_100ns().saturating_add(delay), Ordering::Release);
+    publish_token_two_probe();
+    TOKEN_TWO_PROBE_SEQUENCE.fetch_add(1, Ordering::Release);
     REDRIVE_ACTIVE.store(false, Ordering::Release);
+    trace_token_two_pending(b"redrive", None, u64::from(pass.progressed()), delay);
     crate::service_sec_image::rearm_registered_active_delay_timer_with_handler(&*handler);
     pass.progressed()
+}
+
+fn publish_token_two_probe() {
+    let broker = unsafe { &*core::ptr::addr_of!(BROKER) };
+    let Some((entry, work)) = broker.pending.iter().find_map(|entry| {
+        let work = entry.publish.as_ref()?;
+        (entry.owner.dispatch.1 == 2
+            && matches!(work.phase, PublishPhase::CanonicalPending | PublishPhase::CanonicalRollback))
+            .then_some((entry, work))
+    }) else { return; };
+    let owner = entry.owner;
+    let lane = owner.dispatch.0.lane();
+    TOKEN_TWO_PROBE_ROUTE.store(owner.route.badge(), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_ENDPOINT.store(owner.route.endpoint(), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_LANE.store(u64::from(lane.index), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_GENERATION.store(lane.generation, Ordering::Relaxed);
+    TOKEN_TWO_PROBE_EPOCH.store(owner.dispatch.0.epoch(), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_REPLY.store(work.reply, Ordering::Relaxed);
+    TOKEN_TWO_PROBE_WAIT.store(work.token, Ordering::Relaxed);
+    TOKEN_TWO_PROBE_PHASE.store(
+        u64::from(work.phase == PublishPhase::CanonicalRollback) + 1, Ordering::Relaxed);
+    TOKEN_TWO_PROBE_RETRY.store(u64::from(publish_retryable(entry)), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_CANONICAL_RETRY.store(
+        u64::from(entry.staged.canonical_retryable()), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_NO_EFFECT.store(
+        u64::from(entry.staged.canonical_retry_without_effect()), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_DEADLINE.store(next_deadline().unwrap_or(0), Ordering::Relaxed);
+    TOKEN_TWO_PROBE_ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// Bounded diagnostic for the exact pending Harddisk0 publication seen in KVM 46875768826.
+/// The route and retained Reply identify the owner; a deadline alone is not authority to retry
+/// an uncertain canonical effect. `detail` is caller-specific and never changes scheduling.
+pub(crate) fn trace_token_two_pending(
+    stage: &[u8], selected: Option<(u64, u64)>, detail0: u64, detail1: u64,
+) {
+    static REDRIVE_COUNT: AtomicU64 = AtomicU64::new(0);
+    static REARM_COUNT: AtomicU64 = AtomicU64::new(0);
+    static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+    static CHILD_COUNT: AtomicU64 = AtomicU64::new(0);
+    let sequence = TOKEN_TWO_PROBE_SEQUENCE.load(Ordering::Acquire);
+    if sequence & 1 != 0 || !TOKEN_TWO_PROBE_ACTIVE.load(Ordering::Relaxed) { return; }
+    let route = TOKEN_TWO_PROBE_ROUTE.load(Ordering::Relaxed);
+    let endpoint = TOKEN_TWO_PROBE_ENDPOINT.load(Ordering::Relaxed);
+    let lane = TOKEN_TWO_PROBE_LANE.load(Ordering::Relaxed);
+    let generation = TOKEN_TWO_PROBE_GENERATION.load(Ordering::Relaxed);
+    let epoch = TOKEN_TWO_PROBE_EPOCH.load(Ordering::Relaxed);
+    let reply = TOKEN_TWO_PROBE_REPLY.load(Ordering::Relaxed);
+    let wait = TOKEN_TWO_PROBE_WAIT.load(Ordering::Relaxed);
+    let phase = TOKEN_TWO_PROBE_PHASE.load(Ordering::Relaxed);
+    let retry = TOKEN_TWO_PROBE_RETRY.load(Ordering::Relaxed);
+    let canonical_retry = TOKEN_TWO_PROBE_CANONICAL_RETRY.load(Ordering::Relaxed);
+    let no_effect = TOKEN_TWO_PROBE_NO_EFFECT.load(Ordering::Relaxed);
+    let deadline = TOKEN_TWO_PROBE_DEADLINE.load(Ordering::Relaxed);
+    if TOKEN_TWO_PROBE_SEQUENCE.load(Ordering::Acquire) != sequence { return; }
+    let count = if stage == b"redrive" { &REDRIVE_COUNT }
+        else if stage == b"rearm" { &REARM_COUNT }
+        else if stage == b"irq" { &IRQ_COUNT }
+        else { &CHILD_COUNT };
+    if count.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    let now = crate::monotonic_time_100ns();
+    let (selected_deadline, selected_source) = selected.unwrap_or((0, 0));
+    crate::print_str(b"[directory-token2-probe] stage="); crate::print_str(stage);
+    crate::print_str(b" route/endpoint/lane/gen/epoch/reply/wait/phase/retry/canonical-retry/no-effect/next/now/due/selected/source/physical-source/physical-wake/detail0/detail1=");
+    for value in [route, endpoint, lane, generation, epoch, reply, wait, phase, retry,
+        canonical_retry, no_effect, deadline, now,
+        u64::from(deadline != 0 && deadline <= now),
+        selected_deadline, selected_source,
+        crate::LAST_REARM_SOURCE.load(Ordering::Relaxed),
+        crate::LAST_REARM_AUTHORITY.physical_wake_100ns(),
+        detail0, detail1] {
+        crate::print_str(b"/"); crate::print_u64(value);
+    }
+    crate::print_str(b"\n");
 }
 
 fn trace_redrive_entry(source: &[u8]) {

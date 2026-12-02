@@ -8692,6 +8692,8 @@ impl NestedChildStep {
 
 pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     let ready = nested_hosted_file_work_ready();
+    crate::provider_directory_broker::trace_token_two_pending(
+        b"child", None, u64::from(ready), 0);
     trace_nested_child_readiness(0);
     if !ready {
         return NestedChildStep { outcome: NestedChildStepOutcome::NoReady };

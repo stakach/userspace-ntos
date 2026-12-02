@@ -17801,9 +17801,11 @@ unsafe fn delay_timer_rearm_with_snapshot(
     if DELAY_TIMER_HANDLER.load(Ordering::Relaxed) == 0
         || DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire) != DELAY_TIMER_IRQ_ACTIVE
     {
+        provider_directory_broker::trace_token_two_pending(b"rearm", None, 0, 0);
         return TimerRearmOutcome::Unavailable;
     }
-    if let Some((deadline, source)) = delay_timer_next_deadline(queue, handler, selection_time()) {
+    let selected = delay_timer_next_deadline(queue, handler, selection_time());
+    let outcome = if let Some((deadline, source)) = selected {
         if delay_timer_program(deadline, source) {
             TimerRearmOutcome::Programmed
         } else {
@@ -17816,6 +17818,20 @@ unsafe fn delay_timer_rearm_with_snapshot(
         LAST_REARM_AUTHORITY.invalidate();
         TIMER_IDLE_DISARMS.fetch_add(1, Ordering::Relaxed);
         TimerRearmOutcome::Idle
+    };
+    provider_directory_broker::trace_token_two_pending(
+        b"rearm", selected, directory_timer_rearm_code(outcome),
+        u64::from(LAST_REARM_AUTHORITY.is_armed()));
+    outcome
+}
+
+/// Diagnostic code only; the timer outcome itself remains the scheduling authority.
+fn directory_timer_rearm_code(outcome: nt_kernel_exec::TimerRearmOutcome) -> u64 {
+    match outcome {
+        nt_kernel_exec::TimerRearmOutcome::Unavailable => 0,
+        nt_kernel_exec::TimerRearmOutcome::Idle => 1,
+        nt_kernel_exec::TimerRearmOutcome::Programmed => 2,
+        nt_kernel_exec::TimerRearmOutcome::Failed => 3,
     }
 }
 
@@ -18455,6 +18471,9 @@ unsafe fn delay_timer_interrupt_claimed(
     }
     let rearm = delay_timer_rearm(queue, handler);
     let ack = delay_timer_ack_irq();
+    provider_directory_broker::trace_token_two_pending(
+        b"irq", selected, woken,
+        (directory_timer_rearm_code(rearm) << 1) | u64::from(ack.is_ok()));
     if woken == 0 && TIMER_POST_EMPTY_DELIVERY_TRACE_N.fetch_add(1, Ordering::Relaxed) < 16 {
         let mut record = nt_printf::record::RecordBuffer::<512>::new();
         use core::fmt::Write;
