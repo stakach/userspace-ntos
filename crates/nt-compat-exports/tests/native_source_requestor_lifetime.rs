@@ -5,6 +5,7 @@ use syn::visit::Visit;
 
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const ROOT: &str = include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
+const PS_CONTEXT: &str = include_str!("../../../components/ntos-executive/src/driver_ps_context.rs");
 const BUGCHECK: &str = include_str!("../../../components/ntos-executive/src/provider_bugcheck.rs");
 
 fn native_function<'a>(source: &'a str, start: &str, next: &str) -> &'a str {
@@ -96,6 +97,43 @@ fn built_ioctl_binds_the_written_thread_to_root_owned_requestor_lifetime() {
     assert!(calls_in_block(&root_function("service").block)
         .iter().any(|call| call == "bind_current_requestor"),
         "the authenticated source-IRP service must actually route the bind operation");
+}
+
+#[test]
+fn attached_requestor_process_is_mapped_before_the_source_owner_locks() {
+    let bind = root_function("bind_current_requestor");
+    let calls = calls_in_block(&bind.block);
+    let acquire = calls.iter().position(|name| name == "reference_native_irp_requestor")
+        .expect("PM reference is acquired before provider publication");
+    let project = calls.iter().position(|name| name == "project_irp_effective_process")
+        .expect("attached EPROCESS must be projected before the source/pool locks");
+    let publish = calls.iter().position(|name| name == "bind_current_requestor_locked")
+        .expect("source/pool-locked witness publication");
+    assert!(acquire < project && project < publish,
+        "map the retained attached EPROCESS before publishing its source witness");
+
+    let context = syn::parse_file(PS_CONTEXT).expect("parse driver Ps projection");
+    let projection = context.items.into_iter().find_map(|item| match item {
+        syn::Item::Fn(function) if function.sig.ident == "project_irp_effective_process" =>
+            Some(function),
+        _ => None,
+    }).expect("focused effective-process projection");
+    let effects = calls_in_block(&projection.block);
+    for required in ["checked_process_body_for_apc_environment", "grant_referenced_body", "grant"] {
+        assert!(effects.iter().any(|effect| effect == required),
+            "effective projection must execute {required} for authenticated attached process");
+    }
+    assert!(!effects.iter().any(|effect| effect == "lock" || effect == "hosted_instance_pool_lock"),
+        "provider mapping cannot run under source/pool locks");
+
+    let rollback = root_function("release_unpublished_requestor");
+    let cleanup = calls_in_block(&rollback.block);
+    for required in ["release", "quarantine_reservation", "cancel_reservation", "report"] {
+        assert!(cleanup.iter().any(|effect| effect == required),
+            "failed pre-lock projection must preserve or release its exact PM owner with {required}");
+    }
+    assert!(calls.iter().any(|call| call == "release_unpublished_requestor"),
+        "projection refusal must run the unpublished-owner cleanup before returning");
 }
 
 #[test]

@@ -2026,6 +2026,42 @@ pub(super) fn register_for(
     }
 }
 
+/// Release a PM reference that was acquired before its current-header witness was published.
+/// A refused release retains the owner and reports after dropping the requestor-table lock.
+fn release_unpublished_requestor(
+    reservation: &mut SourceIrpRequestorReservation,
+    mut reference: NativeIrpRequestorReference,
+    irp: u64,
+    status: i32,
+) -> (i32, u64, u64) {
+    let released = unsafe {
+        crate::service_sec_image::with_provider_process_manager(|pm| reference.release(pm))
+    };
+    if let Err(release_status) = released {
+        // A PM refusal keeps the move-only owner in its reserved slot. Report only after
+        // dropping the table lock; an entered mapping may not be replayed or forgotten.
+        {
+            let _guard = requestor_lock();
+            if let Err(reference) = requestor_bindings()
+                .quarantine_reservation(reservation, reference)
+            {
+                core::mem::forget(reference);
+            }
+        }
+        unsafe { crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, release_status as u64]); }
+    }
+    let cancelled = {
+        let _guard = requestor_lock();
+        requestor_bindings().cancel_reservation(reservation)
+    };
+    if !cancelled {
+        unsafe { crate::provider_bugcheck::report(0xc4,
+            [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, 0]); }
+    }
+    (status, 0, 0)
+}
+
 /// Bind the exact thread written by IoBuildDeviceIoControlRequest. Projection may grant
 /// provider mappings and therefore runs before source/pool locks. The reserved table slot
 /// makes the later witness publication allocation-free while those locks are held.
@@ -2069,43 +2105,21 @@ fn bind_current_requestor(
             return (status as i32, 0, 0);
         }
     };
+    if let Err(status) = unsafe {
+        driver_ps_context::project_irp_effective_process(inst, &reference)
+    } {
+        return release_unpublished_requestor(&mut reservation, reference, irp, status as i32);
+    }
     match bind_current_requestor_locked(
         instance_index, inst, irp, expected_thread, &mut reservation, reference,
     ) {
         Ok(()) => (STATUS_SUCCESS, 0, 0),
-        Err((error, mut reference)) => {
-            let released = unsafe {
-                crate::service_sec_image::with_provider_process_manager(|pm| {
-                    reference.release(pm)
-                })
-            };
-            if let Err(status) = released {
-                // No allocation or source reuse can consume this reserved slot. Preserve
-                // the PM owner for diagnosis/retry after a surprising release refusal.
-                {
-                    let _guard = requestor_lock();
-                    if let Err(reference) = requestor_bindings()
-                        .quarantine_reservation(&mut reservation, reference)
-                    { core::mem::forget(reference); }
-                }
-                unsafe { crate::provider_bugcheck::report(0xc4,
-                    [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, status as u64]); }
-                return (nt_status::NtStatus::UNSUCCESSFUL.raw(), 0, 0);
-            }
-            let cancelled = {
-                let _guard = requestor_lock();
-                requestor_bindings().cancel_reservation(&mut reservation)
-            };
-            if !cancelled {
-                unsafe { crate::provider_bugcheck::report(0xc4,
-                    [FSD_SERVICE_SOURCE_IRP_LABEL, BIND_REQUESTOR, irp, 0]); }
-                return (nt_status::NtStatus::UNSUCCESSFUL.raw(), 0, 0);
-            }
+        Err((error, reference)) => {
             let status = match error {
                 SourceIrpLedgerError::Exhausted => STATUS_INSUFFICIENT_RESOURCES,
                 _ => STATUS_INVALID_HANDLE,
             };
-            (status, 0, 0)
+            release_unpublished_requestor(&mut reservation, reference, irp, status)
         }
     }
 }

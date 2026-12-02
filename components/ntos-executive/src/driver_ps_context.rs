@@ -35,6 +35,34 @@ pub(super) unsafe fn project(
     })
 }
 
+/// Map the retained attached process body before publishing an IRP requestor witness.
+/// The reference keeps this exact EPROCESS alive while the provider mapping is granted.
+pub(super) unsafe fn project_irp_effective_process(
+    inst: DriverInstance,
+    reference: &nt_process::native_handle::NativeIrpRequestorReference,
+) -> Result<(), u32> {
+    let _durable = crate::allocator::enter_durable();
+    let domain = instance_domain_identity(inst).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    let target = crate::ps_object_provider::ProviderRoot::hosted(domain, inst.pml4)?;
+    crate::ps_object_backing::register_provider(target)?;
+    crate::service_sec_image::with_provider_process_manager(|pm| {
+        let original = reference.checked_process_body_for_apc_environment(pm, 0)?
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let effective = reference.checked_process_body_for_apc_environment(pm, 1)?
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        if effective == original { return Ok(()); }
+        use nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES;
+        if driver_ps_pool_alias::contains(effective, EPROCESS_BODY_BYTES) {
+            driver_ps_pool_alias::grant(inst, effective, EPROCESS_BODY_BYTES)
+        } else {
+            crate::ps_object_backing::grant_referenced_body(
+                pm, effective, target,
+                crate::executor::local().scratch_base.load(Ordering::Relaxed),
+            )
+        }
+    })
+}
+
 /// The identity a DPC or ISR on `inst`'s IRQ lane runs under: `KPRCB->IdleThread` of
 /// `processor` in PsIdleProcess, as `(pid, tid, EPROCESS, ETHREAD, TEB)`. Like the initial System
 /// bodies, both live in executive-image pages that every hosted driver's address space maps, so
