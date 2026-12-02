@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{win32k_glue, win32k_subsystem};
+use alloc::boxed::Box;
 
 enum QuarantinedSourcePreflight {
     Selection(crate::driver_launch::NestedIoctlSelection),
@@ -9,7 +10,7 @@ enum QuarantinedSourcePreflight {
         NestedPreEntryCheckpoint<crate::driver_launch::NestedIoctlKey>,
         crate::driver_launch::NestedIoctlSelection,
     ),
-    Source(SourceIoctlParent),
+    Source(Box<SourceIoctlParent>),
 }
 
 // A preflight requeue refusal has no physical Parent row yet. Keep the exact move-only
@@ -103,16 +104,27 @@ pub(crate) unsafe fn trace_source_ioctl_parent_for_work(
 }
 
 pub(crate) unsafe fn requeue_no_effect_source_ioctl(
-    mut source: SourceIoctlParent,
-) -> Result<(), (Error, SourceIoctlParent)> {
+    mut source: Box<SourceIoctlParent>,
+) -> Result<(), (Error, Box<SourceIoctlParent>)> {
     // The source Work still owns its Reply and transport; the preselection has no native
     // effect and is revalidated from that same Work on the next attempt.
     source.checkpoint.requeue_no_effect_parent(lanes())
         .map_err(|_| (Error::Admission, source))
 }
 
-pub(crate) unsafe fn quarantine_refused_source_ioctl(source: SourceIoctlParent) {
+pub(crate) unsafe fn quarantine_refused_source_ioctl(source: Box<SourceIoctlParent>) {
     quarantine_preflight(QuarantinedSourcePreflight::Source(source), b"no-effect-requeue-refused");
+}
+
+/// Reserve the move-only source page before native parent acquisition. Allocation failure
+/// still owns the selected pre-entry checkpoint, which can be requeued without effects.
+/// Construct fields in place so the parent snapshot is not copied through the root stack.
+fn try_allocate_source_parent() -> Option<Box<core::mem::MaybeUninit<SourceIoctlParent>>> {
+    let _durable = crate::allocator::enter_durable();
+    let layout = core::alloc::Layout::new::<SourceIoctlParent>();
+    let pointer = unsafe { alloc::alloc::alloc(layout) };
+    if pointer.is_null() { return None; }
+    Some(unsafe { Box::from_raw(pointer.cast::<core::mem::MaybeUninit<SourceIoctlParent>>()) })
 }
 
 /// Called only after the provider's full retained page and argument bank were restored, and
@@ -162,6 +174,19 @@ pub(crate) unsafe fn park_resuming_source_ioctl(
         quarantine_preflight(QuarantinedSourcePreflight::Selection(selection), b"checkpoint-rejected");
         return SourceIoctlPark::Retained;
     };
+    let Some(mut storage) = try_allocate_source_parent() else {
+        if checkpoint.requeue_no_effect_parent(lanes()).is_err() {
+            quarantine_preflight(
+                QuarantinedSourcePreflight::Checkpoint(checkpoint, selection),
+                b"owner-allocation-requeue-refused",
+            );
+            return SourceIoctlPark::Retained;
+        }
+        trace_source_ioctl_park_transition(
+            b"owner-allocation-requeued", lane, dispatch_context.dispatch_id, selected_key,
+        );
+        return SourceIoctlPark::RequeuedNoEffect;
+    };
     let Some(shared_resume) = win32k_glue::try_capture_exact_shared_resume_snapshot(
         dispatch_context, client,
     ) else {
@@ -202,11 +227,17 @@ pub(crate) unsafe fn park_resuming_source_ioctl(
         trace_source_ioctl_park_transition(b"lease-requeued", lane, dispatch_context.dispatch_id, selected_key);
         return SourceIoctlPark::RequeuedNoEffect;
     }
-    let source = SourceIoctlParent {
-        key: selection.key(), checkpoint, selection: Some(selection), shared_resume,
-        dispatch: dispatch_context, client, shared_leases, child_dispatch: None,
-    };
-    match park_current_attempt(None, Some(source)) {
+    let source = storage.as_mut_ptr();
+    core::ptr::addr_of_mut!((*source).key).write(selection.key());
+    core::ptr::addr_of_mut!((*source).checkpoint).write(checkpoint);
+    core::ptr::addr_of_mut!((*source).selection).write(Some(selection));
+    core::ptr::addr_of_mut!((*source).shared_resume).write(shared_resume);
+    core::ptr::addr_of_mut!((*source).dispatch).write(dispatch_context);
+    core::ptr::addr_of_mut!((*source).client).write(client);
+    core::ptr::addr_of_mut!((*source).shared_leases).write(shared_leases);
+    core::ptr::addr_of_mut!((*source).child_dispatch).write(None);
+    // Every field is initialized, and the only owner now moves into the retained Parent row.
+    match park_current_attempt(None, Some(storage.assume_init())) {
         ParkAttemptOutcome::Parked(handle) => {
             trace_source_ioctl_park_transition(b"parked", lane, dispatch_context.dispatch_id, selected_key);
             SourceIoctlPark::Parked(handle)
@@ -215,6 +246,13 @@ pub(crate) unsafe fn park_resuming_source_ioctl(
             | ParkAttemptOutcome::RefusedNoEffect(_, Some(source)) => {
             trace_source_ioctl_park_transition(b"refused-no-effect", lane, dispatch_context.dispatch_id, selected_key);
             SourceIoctlPark::RefusedNoEffect(source)
+        }
+        ParkAttemptOutcome::RetainedPreflight(source) => {
+            quarantine_preflight(
+                QuarantinedSourcePreflight::Source(source), b"existing-physical-parent",
+            );
+            trace_source_ioctl_park_transition(b"retained", lane, dispatch_context.dispatch_id, selected_key);
+            SourceIoctlPark::Retained
         }
         _ => {
             trace_source_ioctl_park_transition(b"retained", lane, dispatch_context.dispatch_id, selected_key);

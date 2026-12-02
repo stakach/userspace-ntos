@@ -312,6 +312,7 @@ jobs:
             fi
             ./run.sh --build-only
           } 2>&1 | tee native-kvm-build.log
+          python3 scripts/check_native_root_stack_frame.py --elf rust-micro/.tmp/rootserver.elf 2>&1 | tee -a native-kvm-build.log
           sha256sum rust-micro/.tmp/disk.img > native-kvm-image.sha256
           sha256sum rust-micro/.tmp/rootserver.elf > native-kvm-rootserver.sha256
           cp .tmp/nt-ntdll.dll native-kvm-ntdll.dll

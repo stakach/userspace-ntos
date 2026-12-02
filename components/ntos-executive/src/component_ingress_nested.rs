@@ -13,6 +13,7 @@ pub(crate) use source_ioctl::{
     quarantine_refused_source_ioctl, trace_source_ioctl_parent_for_work,
 };
 use crate::{win32k_glue, win32k_subsystem};
+use alloc::boxed::Box;
 use super::physical_hold::PhysicalExecutionHold;
 use nt_component_suspension::{ExternalAdmissionKey, NestedExecutionIdentity, NestedExecutionScope};
 use nt_user_host::physical_execution_restore::RestoreStep;
@@ -94,20 +95,28 @@ pub(crate) enum ServiceParkOutcome {
 }
 
 enum ParkAttemptOutcome {
-    NoRunningLane(Option<SourceIoctlParent>),
+    NoRunningLane(Option<Box<SourceIoctlParent>>),
     Parked(ParkedParentHandle),
-    RefusedNoEffect(Error, Option<SourceIoctlParent>),
+    RefusedNoEffect(Error, Option<Box<SourceIoctlParent>>),
+    /// A previous physical parent fences this TCB before the selected source can enter a row.
+    /// Keep the exact selection for quarantine; dropping it would lose the Reply authority.
+    RetainedPreflight(Box<SourceIoctlParent>),
     Retained(Error),
 }
+
+// Both results cross an already deep root ingress call chain. Keep complete source pages in
+// their durable owner, never in either return ABI (or the compiler's stack spill slots).
+const _: () = assert!(core::mem::size_of::<ParkAttemptOutcome>() <= 128);
 
 pub(crate) enum SourceIoctlPark {
     NoChild,
     Parked(ParkedParentHandle),
     /// Certified no physical effect; the exact selection and page remain owned here.
-    RefusedNoEffect(SourceIoctlParent),
+    RefusedNoEffect(Box<SourceIoctlParent>),
     RequeuedNoEffect,
     Retained,
 }
+const _: () = assert!(core::mem::size_of::<SourceIoctlPark>() <= 128);
 
 /// A copyable lookup key for a retained restore. The row still owns every physical effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,7 +217,7 @@ struct Parent {
     root_lane_begun: bool,
     undelivered_root:
         Option<nt_user_host::root_ingress_pass::UndeliveredRootIngress<crate::HostedThreadRole>>,
-    source_ioctl: Option<SourceIoctlParent>,
+    source_ioctl: Option<Box<SourceIoctlParent>>,
     /// No continuation kept this refused restore; the root owns it (#333).
     root_queued: bool,
 }
@@ -352,6 +361,7 @@ pub(crate) unsafe fn park_current() -> Result<Option<ParkedParentHandle>, Error>
         ParkAttemptOutcome::RefusedNoEffect(error, _) | ParkAttemptOutcome::Retained(error) => {
             Err(error)
         }
+        ParkAttemptOutcome::RetainedPreflight(_) => unreachable!("service park has no source"),
     }
 }
 
@@ -364,6 +374,7 @@ pub(crate) unsafe fn park_current_service() -> ServiceParkOutcome {
         ParkAttemptOutcome::Parked(handle) => ServiceParkOutcome::Parked(handle),
         ParkAttemptOutcome::RefusedNoEffect(error, _) => ServiceParkOutcome::RefusedNoEffect(error),
         ParkAttemptOutcome::Retained(error) => ServiceParkOutcome::Retained(error),
+        ParkAttemptOutcome::RetainedPreflight(_) => unreachable!("service park has no source"),
     }
 }
 
@@ -548,11 +559,12 @@ pub(crate) unsafe fn park_current_for_root(admission: ExternalAdmissionKey) -> R
             RootParkOutcome::RefusedNoEffect(error, NoEffectParkProof { admission })
         }
         ParkAttemptOutcome::Retained(error) => RootParkOutcome::Retained(error),
+        ParkAttemptOutcome::RetainedPreflight(_) => unreachable!("root park has no source"),
     }
 }
 
 unsafe fn park_current_attempt(
-    root_admission: Option<ExternalAdmissionKey>, source_ioctl: Option<SourceIoctlParent>,
+    root_admission: Option<ExternalAdmissionKey>, source_ioctl: Option<Box<SourceIoctlParent>>,
 ) -> ParkAttemptOutcome {
     let source_selected = source_ioctl.is_some();
     // A previous uncertain park remains keyed to this exact child even if the route changed.
@@ -599,6 +611,9 @@ unsafe fn park_current_attempt(
         parent.route.identity().executor == route.identity().executor
     }) {
         if source_selected { trace_source_park(b"existing-physical-parent"); }
+        if let Some(source) = source_ioctl {
+            return ParkAttemptOutcome::RetainedPreflight(source);
+        }
         return ParkAttemptOutcome::Retained(Error::Admission);
     }
     let index = match rows.iter().position(Option::is_none) {
