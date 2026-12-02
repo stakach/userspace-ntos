@@ -929,7 +929,7 @@ unsafe fn drive_entered_pump(
             outer_restored: parent.is_none(), parent,
             retryable: exact_reply && result.nested_restore_yield.is_some(),
         };
-        if !pending.retryable { trace_connect_child_restore(15, &pending); }
+        if !pending.retryable { trace_connect_child_restore(17, &pending); }
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(ticket) = result.nested_restore_yield.or(result.nested_restore_quarantined) {
@@ -1354,7 +1354,7 @@ fn trace_connect_retained_restore(stage: u64) {
 }
 
 // Nonretryable child restore exits. Reasons 1..8 are pre/at receive;
-// 9..14 and 16 are uncertain after receive; 15 and 17 classify direct retained yields.
+// 9..16 are uncertain after receive; 17..19 classify direct retained yields.
 fn trace_connect_child_restore(reason: u64, pending: &PendingChildWorkRestore) {
     static CONNECT_COUNT: AtomicU64 = AtomicU64::new(0);
     static REFUSAL_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1547,6 +1547,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.retryable = step.retryable();
                 pending.result = result;
                 pending.channel = channel;
+                if !pending.retryable { trace_connect_child_restore(19, &pending); }
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             trace_connect_child_result(2, &result);
@@ -1611,7 +1612,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         pending.retryable = exact_reply && result.nested_restore_yield.is_some();
         pending.result = result;
         pending.channel = channel;
-        if !pending.retryable { trace_connect_child_restore(17, &pending); }
+        if !pending.retryable { trace_connect_child_restore(18, &pending); }
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(wait) = result.service_wait_yield {
