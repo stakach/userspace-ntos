@@ -1343,6 +1343,48 @@ pub const SSN_NT_USER_INITIALIZE_REAL: u64 = 0x125A;
 /// The shared dispatch identity and attached client distinguish a returned child call
 /// from a later, unrelated video request without changing the provider result.
 static VIDEO_INIT_IMPORT_TRACES: AtomicU64 = AtomicU64::new(0);
+static NTUSER_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnose the real initialization handler's return across nested video calls.
+/// These identities are observations only; the page and Reply owners remain authoritative.
+unsafe fn trace_ntuser_real_return(
+    phase: &[u8], ssn: u64, dispatch_id: u64, result: u64,
+    owner: Option<nt_user_callback::ProviderPageIdentity>,
+    handler_return: bool, terminal_page: bool,
+) {
+    if ssn != SSN_NT_USER_INITIALIZE_REAL
+        || NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24
+    {
+        return;
+    }
+    let sh = WIN32K_SHARED_VADDR;
+    let frame = (sh + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
+    let current = read_volatile(core::ptr::addr_of!((*frame).header));
+    let provider = registered_provider_wait_domain();
+    print_str(b"[ntuser-real-return] phase="); print_str(phase);
+    print_str(b" dispatch/ssn/result/owner/handler/terminal=");
+    for value in [dispatch_id, ssn, result, u64::from(owner.is_some()),
+                  u64::from(handler_return), u64::from(terminal_page)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b" original-domain/gen=");
+    for value in [owner.map_or(0, |owner| owner.provider_domain),
+                  owner.map_or(0, |owner| owner.provider_generation)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b" current-id/ssn/pi/tid/badge/kind/domain/gen=");
+    for value in [current.dispatch_id,
+                  read_volatile((sh + SH_REQ_SSN) as *const u64),
+                  read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64),
+                  read_volatile((sh + SH_REQ_THREAD_ID) as *const u64),
+                  current.client_badge,
+                  read_volatile((sh + SH_REQ_KIND) as *const u64),
+                  provider.map_or(0, |provider| provider.domain),
+                  provider.map_or(0, |provider| provider.generation)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b"\n");
+}
 unsafe fn trace_video_init_import(
     phase: &[u8], device: u64, selector: u64, status: u64, information: u64,
 ) -> bool {
@@ -17972,6 +18014,8 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             provider_generation: provider.generation,
         })
     });
+    trace_ntuser_real_return(b"owner", ssn, header.dispatch_id, 0,
+                             handler_owner, false, false);
     let mut handler_return = None;
     let result = if ssn == SSN_WIN32_JOB_USER_HANDLE {
         dispatch_win32_job_user_handle(
@@ -18073,11 +18117,16 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     }
     // A nested root call can restore an older page after the foreign handler returned. Carry
     // that handler's one-shot proof on this stack until the original page is current again.
-    if let (Some(mut returned), Some(owner)) = (handler_return, handler_owner) {
-        if let Some(current) = terminal_provider_page_identity(owner, request) {
-            if let Some(receipt) = returned.take_for_terminal_page(current) {
-                publish_win32k_handler_return(receipt);
-            }
+    let terminal_page = if handler_return.is_some() {
+        handler_owner.and_then(|owner| terminal_provider_page_identity(owner, request))
+    } else {
+        None
+    };
+    trace_ntuser_real_return(b"terminal", ssn, header.dispatch_id, result,
+                             handler_owner, handler_return.is_some(), terminal_page.is_some());
+    if let (Some(mut returned), Some(current)) = (handler_return, terminal_page) {
+        if let Some(receipt) = returned.take_for_terminal_page(current) {
+            publish_win32k_handler_return(receipt);
         }
     }
     // Publish only after the original SSN returns. A nested dispatch may use the same shared
@@ -19156,9 +19205,11 @@ unsafe fn dispatch_ssn(
 
     // The shared page may belong to a nested dispatch until this handler's enclosing
     // win32k_dispatch has finished its own root copyout. Keep the real return on this stack.
-    Win32kSsnOutcome::from_foreign_handler(
-        ret, owner.filter(|owner| owner.dispatch_id == dispatch_id && owner.ssn == ssn),
-    )
+    let foreign_owner = owner.filter(|owner| owner.dispatch_id == dispatch_id && owner.ssn == ssn);
+    let outcome = Win32kSsnOutcome::from_foreign_handler(ret, foreign_owner);
+    trace_ntuser_real_return(b"foreign", ssn, dispatch_id, ret,
+                             foreign_owner, outcome.handler_return.is_some(), false);
+    outcome
 }
 
 /// Select the executive's explicitly retained initialization caller without creating GUI state.

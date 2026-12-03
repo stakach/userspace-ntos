@@ -7568,14 +7568,16 @@ fn capture_win32k_dispatch_return(
     let outcome = receipt
         .ok_or(nt_user_callback::DispatchReturnError::Incomplete)
         .and_then(|receipt| receipt.authenticate(dispatch_id, ssn, result, completed));
-    if ssn == 0x1008 && outcome.is_err() {
-        static BITBLT_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
-        if BITBLT_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed) < 32 {
+    if matches!(ssn, 0x1008 | win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL)
+        && outcome.is_err()
+    {
+        static WIN32K_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+        if WIN32K_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed) < 32 {
             use core::fmt::Write;
             let mut record = nt_printf::record::RecordBuffer::<320>::new();
             let _ = writeln!(record,
-                "[win32k-return-refusal] dispatch={} result=0x{:x} completed={} receipt={:?} error={:?}",
-                dispatch_id, result, completed, receipt.map(|receipt| receipt.words()),
+                "[win32k-return-refusal] dispatch={} ssn=0x{:x} result=0x{:x} completed={} receipt={:?} error={:?}",
+                dispatch_id, ssn, result, completed, receipt.map(|receipt| receipt.words()),
                 outcome.as_ref().err(),
             );
             sel4_rt::print_record(record.bytes());
