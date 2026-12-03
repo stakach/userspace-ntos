@@ -535,6 +535,37 @@ impl<const N: usize> SharedPageAuthority<N> {
         Ok(snapshot)
     }
 
+    /// Return an exclusive claim to its parked owner only when the caller certifies that no
+    /// parent, client-window, or page effect occurred. The claimed snapshot must be exact; a
+    /// refusal leaves Restoring in place so no other dispatch can write the page.
+    pub fn return_restoring_no_effect(
+        &mut self, identity: SharedPageLeaseIdentity, claimed: SharedPageSnapshot,
+    ) -> Result<(), SharedPageLeaseError> {
+        if !identity.is_valid() { return Err(SharedPageLeaseError::InvalidIdentity); }
+        let saved = match self.current {
+            Some(PageAuthorityState::Restoring(owner, saved)) if owner == identity => saved,
+            Some(PageAuthorityState::Uncertain(..)
+                | PageAuthorityState::UncertainReservation(..)) => return Err(SharedPageLeaseError::Uncertain),
+            Some(_) => return Err(SharedPageLeaseError::NotTop),
+            None => return Err(SharedPageLeaseError::Empty),
+        };
+        if saved != claimed || !saved.matches(identity) {
+            return Err(SharedPageLeaseError::WrongSnapshot);
+        }
+        if self.parked.iter().flatten().any(|(owner, _)|
+            owner.dispatch.dispatch_id == identity.dispatch.dispatch_id
+        ) {
+            return Err(SharedPageLeaseError::Duplicate);
+        }
+        let Some(slot) = self.parked.iter_mut().find(|slot| slot.is_none()) else {
+            return Err(SharedPageLeaseError::Capacity);
+        };
+        *slot = Some((identity, saved));
+        self.current = None;
+        self.last_active_transition = None;
+        Ok(())
+    }
+
     /// Only an exact, physically applied restoration makes the parked owner active again.
     /// Uncertain native writes or mismatched applied evidence pin the saved publication and
     /// cannot be replayed.
