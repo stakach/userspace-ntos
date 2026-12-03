@@ -2617,6 +2617,25 @@ pub struct GdiBatchRecord {
     pub text: Option<(u32, u32)>,
 }
 
+/// Locate inline UTF-16 only within this record, never in a following batch record.
+fn gdi_text_span(record: &[u8], record_offset: u32) -> Option<(u32, u32)> {
+    if record.len() < GDIBSTEXTOUT_SIZE as usize {
+        return None;
+    }
+    let read = |field: u32| -> u32 {
+        let at = field as usize;
+        u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+    };
+    let chars = read(GDIBSTEXTOUT_CBCOUNT);
+    let dx = read(GDIBSTEXTOUT_DXSIZE);
+    let start = GDIBSTEXTOUT_STRING.checked_add(dx)?;
+    let end = start.checked_add(chars.checked_mul(2)?)?;
+    if end as usize > record.len() {
+        return None;
+    }
+    Some((chars, record_offset.checked_add(start)?))
+}
+
 /// Walk the `count` records `gdi32` appended to `buffer` (the first `offset` bytes of
 /// `GdiTebBatch.Buffer`), exactly as `NtGdiFlushUserBatch` does: read `GDIBATCHHDR { SHORT Size;
 /// SHORT Cmd; }`, hand the record to `visit`, advance by `Size`, stop on a zero/oversized `Size`.
@@ -2640,27 +2659,8 @@ pub fn walk_gdi_batch(
         if size < 4 || cursor + size > limit {
             break;
         }
-        let text = if command == GDI_BC_TEXT_OUT && size >= GDIBSTEXTOUT_SIZE {
-            let read = |field: u32| -> u32 {
-                let at = base + field as usize;
-                u32::from_le_bytes([buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3]])
-            };
-            let chars = read(GDIBSTEXTOUT_CBCOUNT);
-            let dx = read(GDIBSTEXTOUT_DXSIZE);
-            let start = cursor
-                .checked_add(GDIBSTEXTOUT_STRING)
-                .and_then(|start| start.checked_add(dx));
-            match start {
-                Some(start)
-                    if chars
-                        .checked_mul(2)
-                        .and_then(|bytes| start.checked_add(bytes))
-                        .is_some_and(|end| end <= limit) =>
-                {
-                    Some((chars, start))
-                }
-                _ => None,
-            }
+        let text = if command == GDI_BC_TEXT_OUT {
+            gdi_text_span(&buffer[base..base + size as usize], cursor)
         } else {
             None
         };
@@ -4478,6 +4478,26 @@ mod gdi_batch_tests {
             records += 1;
         });
         assert_eq!(records, 1);
+    }
+
+    #[test]
+    fn a_text_record_cannot_borrow_string_or_dx_bytes_from_the_next_record() {
+        for (claimed_chars, dx_bytes) in [(3u32, 0u32), (1, 4)] {
+            let mut first = text_out_record(&[b'A' as u16], 0);
+            let first_size = first.len() as u32;
+            first[GDIBSTEXTOUT_CBCOUNT as usize..GDIBSTEXTOUT_CBCOUNT as usize + 4]
+                .copy_from_slice(&claimed_chars.to_le_bytes());
+            first[GDIBSTEXTOUT_DXSIZE as usize..GDIBSTEXTOUT_DXSIZE as usize + 4]
+                .copy_from_slice(&dx_bytes.to_le_bytes());
+            let (buffer, offset) = buffer_of(&[first, text_out_record(&[b'B' as u16], 0)]);
+            let mut text = alloc::vec::Vec::new();
+            let walked = walk_gdi_batch(&buffer, offset, 2, |record| text.push(record.text));
+            assert_eq!(walked, 2);
+            assert_eq!(
+                text,
+                alloc::vec![None, Some((1, first_size + GDIBSTEXTOUT_STRING))]
+            );
+        }
     }
 }
 
