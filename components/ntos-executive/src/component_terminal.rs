@@ -787,6 +787,18 @@ unsafe fn process_output(
         }
         _ => nt_user_callback::CompletedEffect::Uncertain,
     };
+    if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
+        && effect != nt_user_callback::CompletedEffect::Settled
+    {
+        let mut record = nt_printf::record::RecordBuffer::<256>::new();
+        let _ = writeln!(record,
+            "[ntuser-real-output] dispatch={} status=0x{:x} return={:?} effect={:?} arg-lease={}",
+            dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+            dispatch.status, dispatch.dispatch_return, effect,
+            dispatch.arg_lease().is_some(),
+        );
+        sel4_rt::print_record(record.bytes());
+    }
     let action = nt_user_callback::decide_completed_callback(
         dispatch.ssn, dispatch.status, dispatch.dispatch_return, effect,
     );

@@ -3908,6 +3908,11 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             context, completion_pi as u32, requester_generation,
             dispatch.dispatch_return, dispatch.status,
         ) {
+            if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
+                print_str(b"[ntuser-real-output] stage=bulk-map-refused dispatch=");
+                print_u64(context.dispatch_id);
+                print_str(b"\n");
+            }
             return CompletedEffect::Uncertain;
         }
     }
@@ -4015,6 +4020,11 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             dispatch.dispatch_return, completion_pi, completion_scratch_base,
         );
         if output_effect != CompletedEffect::Settled {
+            if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
+                print_str(b"[ntuser-real-output] stage=staged-output-refused dispatch=");
+                print_u64(context.dispatch_id);
+                print_str(b"\n");
+            }
             return output_effect;
         }
     }
