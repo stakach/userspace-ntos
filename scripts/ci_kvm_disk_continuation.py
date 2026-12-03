@@ -603,12 +603,10 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict,
         raise ContinuationError("source driver inventory differs from current image")
     # These overlays are left on the installed disk. Refuse a code migration
     # if one changed rather than silently booting an old native fixture with
-    # the new rootserver. The SEH helper migrates through the readback path below.
+    # the new rootserver. Source-built focus observers use the readback path below.
     stable_overlays = ["simpleboot.cfg"]
     if current["image_profile"] == "processor-probe":
         stable_overlays.append("Windows/system32/processor_probe.exe")
-    if current["image_profile"] == "focus-observer":
-        stable_overlays.extend(FOCUS_OBSERVER_EXES)
     release_tree = ROOT / "rust-micro/.tmp/libernt/tree"
     driver_stage = staged / "Windows/system32/drivers"
     if driver_stage.is_dir():
@@ -626,7 +624,10 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict,
         else:
             raise ContinuationError(f"unmigrated overlay {name} is missing")
     changes = {}
-    for name, stage_name in MIGRATED_FILES.items():
+    migrated_files = dict(MIGRATED_FILES)
+    if contract == "same-profile" and current["image_profile"] == "focus-observer":
+        migrated_files.update({name: name for name in FOCUS_OBSERVER_EXES})
+    for name, stage_name in migrated_files.items():
         staged_file = staged / stage_name
         require_regular(staged_file)
         target_bytes = staged_file.read_bytes()
