@@ -29,10 +29,10 @@ fn focus_observer_contract() -> ImportContract {
         ("kernel32.dll", "GetLastError"),
         ("kernel32.dll", "SetLastError"),
         ("user32.dll", "GetGUIThreadInfo"),
+        ("user32.dll", "GetShellWindow"),
         ("user32.dll", "WindowFromPoint"),
         ("user32.dll", "GetWindowThreadProcessId"),
         ("user32.dll", "SendMessageTimeoutW"),
-        ("user32.dll", "IsChild"),
     ]
     .into_iter()
     .collect()
@@ -143,7 +143,7 @@ mod tests {
         assert!(process_receipt_contract().is_subset(&imports));
         assert!(imports.contains(&("ntdll.dll", "NtDelayExecution")));
         assert!(imports.contains(&("user32.dll", "GetGUIThreadInfo")));
-        assert!(imports.contains(&("user32.dll", "IsChild")));
+        assert!(imports.contains(&("user32.dll", "GetShellWindow")));
         assert!(imports.contains(&("user32.dll", "SendMessageTimeoutW")));
         assert!(imports.contains(&("kernel32.dll", "GetLastError")));
         assert!(imports.contains(&("kernel32.dll", "SetLastError")));

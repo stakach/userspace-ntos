@@ -21,8 +21,8 @@ _Static_assert(sizeof(GUI_THREAD_INFO) == 72, "Win32 GUITHREADINFO layout");
 
 IMPORT int NTAPI GetGUIThreadInfo(ULONG, GUI_THREAD_INFO *);
 IMPORT HANDLE NTAPI WindowFromPoint(POINT);
+IMPORT HANDLE NTAPI GetShellWindow(void);
 IMPORT ULONG NTAPI GetWindowThreadProcessId(HANDLE, ULONG *);
-IMPORT int NTAPI IsChild(HANDLE, HANDLE);
 IMPORT intptr_t NTAPI SendMessageTimeoutW(HANDLE, ULONG, ULONG_PTR, intptr_t,
                                            ULONG, ULONG, ULONG_PTR *);
 IMPORT ULONG NTAPI GetLastError(void);
@@ -44,6 +44,7 @@ IMPORT NTSTATUS NTAPI NtDelayExecution(unsigned char, int64_t *);
 #define PERIODIC_RECEIPT_SAMPLES 50u
 
 enum TextState { TEXT_SKIPPED, TEXT_OK, TEXT_TIMEOUT, TEXT_ERROR };
+enum AuthState { AUTH_NONE, AUTH_INVALID, AUTH_CHANGED, AUTH_STABLE };
 
 typedef struct {
     ULONG_PTR active;
@@ -51,13 +52,16 @@ typedef struct {
     ULONG_PTR capture;
     ULONG_PTR caret;
     ULONG_PTR target;
+    ULONG_PTR shell;
     ULONG_PTR text_hwnd;
+    ULONG shell_pid;
     ULONG target_tid;
     ULONG target_pid;
     ULONG focus_tid;
     ULONG focus_pid;
     ULONG text_len;
     enum TextState text;
+    enum AuthState auth;
     int exact;
     int gui_ok;
 } Sample;
@@ -105,32 +109,56 @@ static enum TextState sample_text(HANDLE target, ULONG *length, int *exact) {
     return TEXT_OK;
 }
 
-static Sample sample_gui(FocusSamplingPolicy *policy, ULONG sequence) {
-    Sample result = {0};
+static FocusTextIdentity sample_identity(Sample *result) {
+    FocusTextIdentity identity = {0};
+    HANDLE shell = GetShellWindow();
+    result->shell = identity.shell = (ULONG_PTR)shell;
+    if (shell) GetWindowThreadProcessId(shell, &result->shell_pid);
+    identity.shell_pid = result->shell_pid;
     GUI_THREAD_INFO info = {0};
     info.cbSize = sizeof(info);
-    result.gui_ok = GetGUIThreadInfo(0, &info) != 0;
-    if (result.gui_ok) {
-        result.active = (ULONG_PTR)info.hwndActive;
-        result.focus = (ULONG_PTR)info.hwndFocus;
-        result.capture = (ULONG_PTR)info.hwndCapture;
-        result.caret = (ULONG_PTR)info.hwndCaret;
+    result->gui_ok = GetGUIThreadInfo(0, &info) != 0;
+    if (result->gui_ok) {
+        result->active = (ULONG_PTR)info.hwndActive;
+        result->focus = identity.focus = (ULONG_PTR)info.hwndFocus;
+        result->capture = (ULONG_PTR)info.hwndCapture;
+        result->caret = (ULONG_PTR)info.hwndCaret;
         if (info.hwndFocus)
-            result.focus_tid = GetWindowThreadProcessId(info.hwndFocus, &result.focus_pid);
+            result->focus_tid = GetWindowThreadProcessId(info.hwndFocus, &result->focus_pid);
     }
+    identity.focus_tid = result->focus_tid;
+    identity.focus_pid = result->focus_pid;
     POINT point = {SEARCH_X, SEARCH_Y};
     HANDLE target = WindowFromPoint(point);
-    result.target = (ULONG_PTR)target;
-    if (target) result.target_tid = GetWindowThreadProcessId(target, &result.target_pid);
-    HANDLE text_window = target;
-    if (target && info.hwndFocus
-        && (info.hwndFocus == target || IsChild(target, info.hwndFocus)))
-        text_window = info.hwndFocus;
-    result.text_hwnd = (ULONG_PTR)text_window;
-    if (focus_text_query_due(policy, sequence, result.target, result.focus))
-        result.text = sample_text(text_window, &result.text_len, &result.exact);
-    else
+    result->target = identity.target = (ULONG_PTR)target;
+    if (target) result->target_tid = GetWindowThreadProcessId(target, &result->target_pid);
+    identity.target_tid = result->target_tid;
+    identity.target_pid = result->target_pid;
+    return identity;
+}
+
+static Sample sample_gui(FocusSamplingPolicy *policy, ULONG sequence) {
+    Sample result = {0};
+    FocusTextIdentity before = sample_identity(&result);
+    if (!focus_text_query_due(policy, sequence, result.target, result.focus)) {
         result.text = TEXT_SKIPPED;
+    } else if (!focus_text_identity_valid(before)) {
+        result.auth = AUTH_INVALID;
+        result.text = TEXT_SKIPPED;
+    } else {
+        result.text_hwnd = result.focus;
+        result.text = sample_text((HANDLE)result.focus, &result.text_len, &result.exact);
+        Sample after = {0};
+        FocusTextIdentity post = sample_identity(&after);
+        if (focus_text_identity_stable(before, post)) {
+            result.auth = AUTH_STABLE;
+        } else {
+            result.auth = AUTH_CHANGED;
+            result.text = TEXT_ERROR;
+            result.text_len = 0;
+            result.exact = 0;
+        }
+    }
     return result;
 }
 
@@ -138,10 +166,12 @@ static int changed(Sample left, Sample right) {
     return left.active != right.active || left.focus != right.focus
         || left.capture != right.capture || left.caret != right.caret
         || left.target != right.target || left.text_hwnd != right.text_hwnd
+        || left.shell != right.shell || left.shell_pid != right.shell_pid
         || left.target_tid != right.target_tid
         || left.target_pid != right.target_pid || left.focus_tid != right.focus_tid
         || left.focus_pid != right.focus_pid || left.text_len != right.text_len
-        || left.text != right.text || left.exact != right.exact || left.gui_ok != right.gui_ok;
+        || left.text != right.text || left.auth != right.auth
+        || left.exact != right.exact || left.gui_ok != right.gui_ok;
 }
 
 static void emit_sample(ULONG sequence, Sample sample) {
@@ -164,6 +194,12 @@ static void emit_sample(ULONG sequence, Sample sample) {
     out = append(out, " focus_tid="); out = decimal(out, sample.focus_tid);
     out = append(out, " focus_pid="); out = decimal(out, sample.focus_pid);
     out = append(out, " text_hwnd="); out = hex_pointer(out, sample.text_hwnd);
+    out = append(out, " shell="); out = hex_pointer(out, sample.shell);
+    out = append(out, " shell_pid="); out = decimal(out, sample.shell_pid);
+    out = append(out, " auth=");
+    out = append(out, sample.auth == AUTH_NONE ? "none" :
+                      sample.auth == AUTH_INVALID ? "invalid" :
+                      sample.auth == AUTH_CHANGED ? "changed" : "stable");
     *out = 0;
     emit(line);
 }

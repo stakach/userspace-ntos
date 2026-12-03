@@ -17,7 +17,8 @@ DECIMAL = re.compile(rb"[0-9]+$")
 HEX = re.compile(rb"0x[0-9a-fA-F]+$")
 SAMPLE_FIELDS = frozenset(("seq", "active", "focus", "capture", "caret", "target",
                            "text_hwnd", "tid", "pid", "text", "len", "exact", "gui",
-                           "focus_tid", "focus_pid"))
+                           "focus_tid", "focus_pid", "shell", "shell_pid", "auth"))
+LEGACY_SAMPLE_FIELDS = SAMPLE_FIELDS - {"shell", "shell_pid", "auth"}
 MAX_SAMPLES = 8192
 
 
@@ -38,6 +39,9 @@ class FocusSample:
     gui: str
     focus_tid: int
     focus_pid: int
+    shell: int
+    shell_pid: int
+    auth: str
     serial_end: int
 
 
@@ -60,12 +64,18 @@ def _sample(body: bytes, serial_end: int) -> FocusSample:
         if name not in SAMPLE_FIELDS or name in fields:
             raise ValueError(f"unexpected focus observer field {name}")
         fields[name] = value
+    legacy = set(fields) == LEGACY_SAMPLE_FIELDS
+    if legacy:
+        fields.update(shell=b"0x0", shell_pid=b"0", auth=b"legacy")
     if set(fields) != SAMPLE_FIELDS:
         raise ValueError("incomplete focus observer sample")
     text = fields["text"].decode("ascii", errors="strict")
     gui = fields["gui"].decode("ascii", errors="strict")
+    auth = fields["auth"].decode("ascii", errors="strict")
     if text not in ("ok", "timeout", "error", "skipped") or gui not in ("ok", "error"):
         raise ValueError("invalid focus observer API status")
+    if auth not in ("none", "invalid", "changed", "stable", "legacy") or (auth == "legacy") != legacy:
+        raise ValueError("invalid focus observer authentication")
     exact = _number(fields["exact"], DECIMAL, "exact")
     if exact not in (0, 1):
         raise ValueError("invalid focus observer exact-query flag")
@@ -73,19 +83,34 @@ def _sample(body: bytes, serial_end: int) -> FocusSample:
     if (length > 4096 or (exact and (text != "ok" or length != 7))
             or (text == "skipped" and length != 0)):
         raise ValueError("invalid focus observer text witness")
+    focus = _number(fields["focus"], HEX, "focus HWND")
+    target = _number(fields["target"], HEX, "target HWND")
+    text_hwnd = _number(fields["text_hwnd"], HEX, "text HWND")
+    target_tid = _number(fields["tid"], DECIMAL, "target TID")
+    target_pid = _number(fields["pid"], DECIMAL, "target PID")
+    focus_tid = _number(fields["focus_tid"], DECIMAL, "focus TID")
+    focus_pid = _number(fields["focus_pid"], DECIMAL, "focus PID")
+    shell = _number(fields["shell"], HEX, "shell HWND")
+    shell_pid = _number(fields["shell_pid"], DECIMAL, "shell PID")
+    if auth == "stable" and not (shell and shell_pid and target and target == focus == text_hwnd
+                                 and target_tid and target_tid == focus_tid
+                                 and target_pid == focus_pid == shell_pid):
+        raise ValueError("invalid focus observer ownership witness")
+    if ((exact and auth not in ("stable", "legacy")) or
+            (auth in ("none", "invalid") and text != "skipped") or
+            (auth == "changed" and text != "error")):
+        raise ValueError("invalid focus observer authenticated text witness")
     return FocusSample(
         seq=_number(fields["seq"], DECIMAL, "sequence"),
         active=_number(fields["active"], HEX, "active HWND"),
-        focus=_number(fields["focus"], HEX, "focus HWND"),
+        focus=focus,
         capture=_number(fields["capture"], HEX, "capture HWND"),
         caret=_number(fields["caret"], HEX, "caret HWND"),
-        target=_number(fields["target"], HEX, "target HWND"),
-        text_hwnd=_number(fields["text_hwnd"], HEX, "text HWND"),
-        tid=_number(fields["tid"], DECIMAL, "target TID"),
-        pid=_number(fields["pid"], DECIMAL, "target PID"),
+        target=target, text_hwnd=text_hwnd,
+        tid=target_tid, pid=target_pid,
         text=text, length=length, exact=bool(exact), gui=gui,
-        focus_tid=_number(fields["focus_tid"], DECIMAL, "focus TID"),
-        focus_pid=_number(fields["focus_pid"], DECIMAL, "focus PID"),
+        focus_tid=focus_tid, focus_pid=focus_pid,
+        shell=shell, shell_pid=shell_pid, auth=auth,
         serial_end=serial_end,
     )
 

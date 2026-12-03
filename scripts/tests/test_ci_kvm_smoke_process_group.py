@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+from scripts import ci_kvm_smoke
 from scripts.ci_kvm_smoke import stop_process_group
 
 
@@ -44,6 +46,39 @@ class ProcessGroupStopTests(unittest.TestCase):
                         pass
                 if launcher.poll() is None:
                     launcher.wait(timeout=5)
+
+
+class GuestProcessLaunchTests(unittest.TestCase):
+    def test_guest_serial_and_host_stderr_use_separate_uploaded_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            serial_path = root / "native-kvm-smoke.log"
+            stderr_path = root / "native-kvm-qemu-stderr.log"
+
+            def record_launch(command, **options):
+                self.assertEqual(command, ["guest-launcher"])
+                self.assertEqual(options["cwd"], root)
+                self.assertTrue(options["start_new_session"])
+                self.assertNotEqual(options["stdout"].fileno(), options["stderr"].fileno())
+                options["stdout"].write(b"[focus-observer] READY pid=41\n")
+                options["stderr"].write(b"error: QEMU exited\n")
+                return object()
+
+            with serial_path.open("wb") as serial, stderr_path.open("wb") as host_errors:
+                with mock.patch.object(ci_kvm_smoke.subprocess, "Popen",
+                                       side_effect=record_launch):
+                    ci_kvm_smoke.launch_guest(["guest-launcher"], root,
+                                              serial, host_errors)
+            self.assertEqual(serial_path.read_bytes(), b"[focus-observer] READY pid=41\n")
+            self.assertEqual(stderr_path.read_bytes(), b"error: QEMU exited\n")
+
+    def test_host_stderr_is_preserved_for_both_boots(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github" / "workflows" /
+                    "native-kvm-smoke.yml").read_text()
+        self.assertIn("for path in native-kvm-smoke.log native-kvm-qemu-stderr.log ",
+                      workflow)
+        self.assertIn("\n            native-kvm-qemu-stderr.log\n", workflow)
+        self.assertIn("\n            native-kvm-qemu-stderr-boot1.log\n", workflow)
 
 
 if __name__ == "__main__":

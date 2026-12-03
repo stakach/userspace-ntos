@@ -13,7 +13,8 @@ from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 READY = b"[focus-observer] READY pid=41\n"
 SAMPLE = (b"[focus-observer] SAMPLE seq=1 active=0x30100 focus=0x300fe "
           b"capture=0x0 caret=0x300fe target=0x300fe text_hwnd=0x300fe tid=120 pid=7 "
-          b"text=ok len=7 exact=1 gui=ok focus_tid=120 focus_pid=7\n")
+          b"text=ok len=7 exact=1 gui=ok focus_tid=120 focus_pid=7 "
+          b"shell=0x30000 shell_pid=7 auth=stable\n")
 
 
 def script():
@@ -66,7 +67,20 @@ class FocusObserverReceiptTests(unittest.TestCase):
                          (120, 7, 120, 7))
         self.assertEqual((sample.text, sample.length, sample.exact, sample.gui),
                          ("ok", 7, True, "ok"))
+        self.assertEqual((sample.shell, sample.shell_pid, sample.auth),
+                         (0x30000, 7, "stable"))
         self.assertGreater(sample.serial_end, tracker.ready_serial_end)
+
+    def test_exact_text_refuses_unowned_or_changed_focus_receipt(self):
+        for field in (b"shell_pid=8", b"pid=8", b"focus_pid=8",
+                      b"text_hwnd=0x300ff", b"auth=invalid", b"auth=changed"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                tracker = FocusObserverTracker()
+                key = field.split(b"=", 1)[0] + b"="
+                original = next(token for token in SAMPLE.split() if token.startswith(key))
+                receipt = b" ".join(field if token == original else token
+                                     for token in SAMPLE.split()) + b"\n"
+                tracker.feed(READY + receipt)
 
     def test_api_error_and_timeout_are_distinct_from_empty_text(self):
         tracker = FocusObserverTracker()
@@ -123,6 +137,35 @@ class FocusObserverReceiptTests(unittest.TestCase):
         tracker = FocusObserverTracker()
         tracker.feed(READY + SAMPLE + b"[focus-observer] END SAMPLE-LIMIT\n")
         self.assertTrue(tracker.summary()["sample_limit_reached"])
+
+    def test_unterminated_sample_tail_preserves_complete_receipts(self):
+        tracker = FocusObserverTracker()
+        tracker.feed(READY + SAMPLE +
+                     b"[focus-observer] SAMPLE seq=2 active=0x300")
+        summary = tracker.summary()
+        self.assertEqual(summary["sample_count"], 1)
+        self.assertNotIn("truncated_terminal_sample", summary)
+
+    def test_joined_host_footer_is_a_malformed_complete_receipt(self):
+        tracker = FocusObserverTracker()
+        with self.assertRaises(ValueError):
+            tracker.feed(READY + SAMPLE +
+                         b"[focus-observer] SAMPLE seq=2 active=0x300"
+                         b"error: QEMU exited without the successful guest completion verdict\n")
+
+    def test_prior_observer_receipts_remain_diagnostic_without_owner_authentication(self):
+        legacy = SAMPLE.replace(b" shell=0x30000 shell_pid=7 auth=stable", b"")
+        tracker = FocusObserverTracker()
+        tracker.feed(READY + legacy)
+        sample = tracker.samples[0]
+        self.assertEqual((sample.text, sample.length, sample.exact), ("ok", 7, True))
+        self.assertEqual((sample.auth, sample.shell, sample.shell_pid), ("legacy", 0, 0))
+
+    def test_complete_malformed_sample_still_refused(self):
+        tracker = FocusObserverTracker()
+        with self.assertRaises(ValueError):
+            tracker.feed(READY + SAMPLE +
+                         b"[focus-observer] SAMPLE seq=2 active=0x300 garbage\n")
 
 
 class FocusObserverInputGateTests(unittest.TestCase):

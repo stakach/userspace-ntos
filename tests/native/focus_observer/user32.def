@@ -1,7 +1,7 @@
 LIBRARY user32.dll
 EXPORTS
 GetGUIThreadInfo
+GetShellWindow
 WindowFromPoint
 GetWindowThreadProcessId
-IsChild
 SendMessageTimeoutW

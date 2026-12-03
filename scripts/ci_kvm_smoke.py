@@ -61,6 +61,7 @@ else:
 ROOT = Path(__file__).resolve().parent.parent
 MICRO = ROOT / "rust-micro"
 LOG = ROOT / "native-kvm-smoke.log"
+QEMU_STDERR_LOG = ROOT / "native-kvm-qemu-stderr.log"
 SCREENSHOT = ROOT / "native-kvm-smoke.ppm"
 QMP_SOCKET = ROOT / "native-kvm-smoke-qmp.sock"
 INTERRUPT_TRACE = MICRO / "native-kvm-qemu-int.log"
@@ -1084,6 +1085,15 @@ def stop_process_group(process, deadline=None):
     process.wait(timeout=10)
 
 
+def launch_guest(command, cwd, guest_serial, host_stderr):
+    """Keep guest serial bytes separate from launcher and QEMU diagnostics."""
+    if guest_serial.fileno() == host_stderr.fileno():
+        raise ValueError("guest serial and host stderr must use separate files")
+    return subprocess.Popen(command, cwd=cwd, env=os.environ.copy(),
+                            stdout=guest_serial, stderr=host_stderr,
+                            start_new_session=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=180)
@@ -1137,6 +1147,7 @@ def main():
     PHASE_TIMING.unlink(missing_ok=True)
     VERDICT.unlink(missing_ok=True)
     BOUND_REACHED_MARKER.unlink(missing_ok=True)
+    QEMU_STDERR_LOG.unlink(missing_ok=True)
     for stale in ROOT.glob("native-kvm-interact-*.ppm"):
         stale.unlink()
     command = [
@@ -1154,15 +1165,8 @@ def main():
         command += ["-cpu", cpu_model]
     if args.trace_interrupts:
         command += ["-d", "int,cpu_reset", "-D", str(INTERRUPT_TRACE)]
-    with LOG.open("wb") as log:
-        process = subprocess.Popen(
-            command,
-            cwd=MICRO,
-            env=os.environ.copy(),
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    with LOG.open("wb") as log, QEMU_STDERR_LOG.open("wb") as host_stderr:
+        process = launch_guest(command, MICRO, log, host_stderr)
         started = time.monotonic()
         deadline = started + args.seconds
         next_capture = started + 10

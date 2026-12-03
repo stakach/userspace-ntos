@@ -414,7 +414,7 @@ jobs:
               exit "$boot_status"
             fi
             boot1_status=$boot_status
-            for path in native-kvm-smoke.log native-kvm-smoke.ppm native-kvm-qemu-int-tail.log native-kvm-guest-reset-state.json native-kvm-stall-state.json native-kvm-volume-dispatch-state.json native-kvm-cpu-samples.jsonl native-kvm-blockstats.jsonl native-kvm-phase-timing.jsonl native-kvm-stationary.txt native-kvm-post-setup-idle.txt native-kvm-verdict.json native-kvm-bound-reached.txt; do
+            for path in native-kvm-smoke.log native-kvm-qemu-stderr.log native-kvm-smoke.ppm native-kvm-qemu-int-tail.log native-kvm-guest-reset-state.json native-kvm-stall-state.json native-kvm-volume-dispatch-state.json native-kvm-cpu-samples.jsonl native-kvm-blockstats.jsonl native-kvm-phase-timing.jsonl native-kvm-stationary.txt native-kvm-post-setup-idle.txt native-kvm-verdict.json native-kvm-bound-reached.txt; do
               if [ -f "$path" ]; then
                 cp "$path" "${path%.*}-boot1.${path##*.}"
               fi
@@ -533,9 +533,11 @@ jobs:
           path: |
             native-kvm-build.log
             native-kvm-smoke.log
+            native-kvm-qemu-stderr.log
             native-kvm-smoke.ppm
             native-kvm-installer-phase.json
             native-kvm-smoke-boot1.log
+            native-kvm-qemu-stderr-boot1.log
             native-kvm-smoke-boot1.ppm
             native-kvm-installer-phase-boot1.json
             native-kvm-win32k-seh-proof.txt
