@@ -53,6 +53,13 @@ mod driver_load_receipt;
 mod dxg_registration;
 mod contiguous_ram;
 mod provider_export_worker;
+mod provider_export_startup;
+pub use provider_export_startup::{
+    HostedProviderExportDependent, HostedProviderExportStartClaim,
+    HostedProviderExportStartError, HostedProviderExportWait,
+    HostedProviderExportStartupKey, HostedProviderExportStartupOutcome,
+    HostedProviderExportStartupPhase,
+};
 pub mod retained_dispatch_context;
 mod ordinary_irp_lane;
 pub use ordinary_irp_lane::{
