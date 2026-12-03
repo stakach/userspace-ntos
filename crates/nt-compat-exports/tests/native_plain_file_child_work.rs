@@ -90,10 +90,11 @@ const SUPPORT: &str = r#"
 enum Flight { PumpSuspended }
 struct Invocation { key: u64 }
 impl Invocation { fn key(&self) -> u64 { self.key } }
-struct Continuation { child_ready: bool, retryable: bool }
+struct Continuation { child_ready: bool, retryable: bool, awaiting_wake: bool }
 impl Continuation {
     fn child_work_ready(&self) -> bool { self.child_ready }
     fn retry_without_new_child(&self) -> bool { self.retryable }
+    fn awaiting_own_wake(&self) -> bool { self.awaiting_wake }
 }
 struct Suspended { invocation: Invocation, continuation: Continuation }
 enum Payload { PumpSuspended(Suspended) }
@@ -119,7 +120,7 @@ fn retained_scsi_child_work_is_not_starved_by_its_own_busy_ingress() {
         flight: Flight::PumpSuspended,
         payload: Some(Payload::PumpSuspended(Suspended {
             invocation: Invocation { key: 145 },
-            continuation: Continuation { child_ready: true, retryable: false },
+            continuation: Continuation { child_ready: true, retryable: false, awaiting_wake: false },
         })),
         plain_pump: Some(KeptFilePump),
         irp_id: Some(0x0000_0400_0000_0005), proof_scope: None,
@@ -132,5 +133,14 @@ fn retained_scsi_child_work_is_not_starved_by_its_own_busy_ingress() {
         assert_eq!(selected[0].1, 0x0000_0400_0000_0005);
         assert_eq!(selected[0].2, 145);
     }
+    let mut held = rows;
+    if let Some(Payload::PumpSuspended(pump)) = held[0].payload.as_mut() {
+        pump.continuation.awaiting_wake = true;
+    }
+    assert!(select(&held).is_empty(), "a held physical owner is not runnable yet");
+    if let Some(Payload::PumpSuspended(pump)) = held[0].payload.as_mut() {
+        pump.continuation.awaiting_wake = false;
+    }
+    assert_eq!(select(&held).len(), 1, "the same exact child wakes without redispatch");
 }
 "#;

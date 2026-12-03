@@ -263,7 +263,7 @@ fn serviced_scheduler_yield_blocks_on_exact_worker_receive_despite_renewed_timer
     let target = position("next_message");
     let timer = position("timer_work_pending");
     let yield_guard = position("scheduler_yield");
-    let owner = position("receive_owner");
+    let owner = position("receive_owner_for_retry");
     let physical = position("receive");
     assert!(target < timer && timer < yield_guard && yield_guard < owner && owner < physical,
         "inspect retained READY first, then give pending timer one physical probe before yielding");

@@ -114,9 +114,12 @@ fn child_work_continuation_uses_exact_receive_only_authority() {
         .split_once("unsafe fn component_pump_continue_receive_half(")
         .expect("receive boundary").0;
     for proof in ["nested_child_receive_preflight_bits(",
-        "component_pump_continue_receive_half("] {
+        "component_pump_continue_receive_half_scoped(",
+        "None, false, None, true,"] {
         assert!(body.contains(proof), "missing exact continuation proof: {proof}");
     }
+    assert!(body.contains("ReceiveContinueError"),
+        "a final-admission Busy must remain typed for the retained child owner");
     assert!(!body.contains("component_pump(ch)"), "never replay ReplyRequest");
 }
 

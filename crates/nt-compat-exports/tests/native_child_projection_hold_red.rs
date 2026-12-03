@@ -21,11 +21,12 @@ fn retained_child_waits_for_its_exact_projection_owner() {
         && wait.contains("self.outer_restored"),
         "unrestored parent tickets must remain eligible so their exact owner can restore them");
     let retryable = pending.split_once("pub(super) fn retryable(&self) -> bool {")
-        .expect("dynamic child readiness").1
+        .expect("durable child retryability").1
         .split_once("/// The child's receive yielded")
-        .expect("readiness boundary").0;
-    assert!(retryable.contains("!self.waiting_on_projection()"),
-        "readiness resumes only after the physical owner wakes");
+        .expect("retryability boundary").0;
+    assert!(retryable.contains("self.retryable")
+        && !retryable.contains("waiting_on_projection"),
+        "a known physical hold must preserve durable retryability for PnP liveness");
 
     let resume = SCHEDULER.split_once("unsafe fn resume_pending_child_work(")
         .expect("retained child resume").1
@@ -66,6 +67,8 @@ fn held_child_is_an_owner_wait_not_a_fence_or_runnable_yield() {
         .expect("retained child owner boundary").0;
     let yield_state = pending.split_once("fn scheduler_yield_pending(&self) -> bool {")
         .expect("child yield signal").1;
-    assert!(yield_state.contains("self.retryable()"),
-        "a physically held child must not advertise a runnable receive yield");
+    assert!(yield_state.contains("self.retryable")
+        && yield_state.contains("!self.waiting_on_projection()")
+        && yield_state.contains("!self.waiting_on_execution()"),
+        "a held child stays durable but must not advertise a runnable receive yield");
 }

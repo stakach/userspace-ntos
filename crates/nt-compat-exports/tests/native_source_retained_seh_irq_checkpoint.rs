@@ -47,7 +47,7 @@ fn retained_seh_receive_services_irq_before_blocking_without_replaying_reply() {
         .next()
         .unwrap();
     assert!(
-        retained.contains("shared_pump::receive(ch, route, true, false)"),
+        retained.contains("shared_pump::receive(ch, route, true, false, false)"),
         "the checkpoint must run in the retained receive path on the physical route"
     );
     let reply = pump

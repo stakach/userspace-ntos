@@ -69,10 +69,11 @@ struct Authority { current: bool }
 impl Authority { fn live(&self) -> bool { self.current } }
 struct Invocation { key: u64 }
 impl Invocation { fn key(&self) -> u64 { self.key } }
-struct Continuation { retryable: bool, child_ready: bool }
+struct Continuation { retryable: bool, child_ready: bool, awaiting_wake: bool }
 impl Continuation {
     fn retry_without_new_child(&self) -> bool { self.retryable }
     fn child_work_ready(&self) -> bool { self.child_ready }
+    fn awaiting_own_wake(&self) -> bool { self.awaiting_wake }
 }
 struct SuspendedFilePumpOwner { invocation: Invocation, continuation: Continuation }
 enum Payload { PumpSuspended(SuspendedFilePumpOwner) }
@@ -120,6 +121,7 @@ fn resume_generic_file_pump(selector: GenericFilePumpSelector) -> GenericFilePum
     assert!(matches!(row.payload.as_ref(), Some(Payload::PumpSuspended(pump))
         if pump.invocation.key() == selector.key
             && pump.continuation.retry_without_new_child()
+            && !pump.continuation.awaiting_own_wake()
             && !pump.continuation.child_work_ready()));
     RESUMES.fetch_add(1, Ordering::SeqCst);
     GenericFilePumpDrive::SchedulerYielded
@@ -144,7 +146,7 @@ fn row(id: u64, flight: Flight, claimed: bool, key: u64, live: bool, retryable: 
         authorities: vec![Authority { current: live }],
         payload: Some(Payload::PumpSuspended(SuspendedFilePumpOwner {
             invocation: Invocation { key },
-            continuation: Continuation { retryable, child_ready: false },
+            continuation: Continuation { retryable, child_ready: false, awaiting_wake: false },
         })),
         recorded_generic_child_ran: None,
     }
@@ -166,6 +168,25 @@ fn exact_unclaimed_retryable_row_gets_one_receive_only_retry() {
     assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
         GenericFilePumpDrive::SchedulerYielded);
     assert!(rows()[0].hook_pump_claimed);
+    assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
+    assert_eq!(CHILD_STEPS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn durable_retry_waits_for_its_exact_owner_then_resumes() {
+    let mut kept = row(27, Flight::PumpSuspended, false, 41, true, true);
+    let Some(Payload::PumpSuspended(pump)) = kept.payload.as_mut() else { unreachable!() };
+    pump.continuation.awaiting_wake = true;
+    reset(vec![kept]);
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+        GenericFilePumpDrive::NoWork);
+    no_effects();
+    assert!(!rows()[0].hook_pump_claimed, "Busy must leave the same exact row unclaimed");
+    let Some(Payload::PumpSuspended(pump)) = rows()[0].payload.as_mut() else { unreachable!() };
+    assert!(pump.continuation.retry_without_new_child(), "Busy remains durably retryable");
+    pump.continuation.awaiting_wake = false;
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+        GenericFilePumpDrive::SchedulerYielded);
     assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
     assert_eq!(CHILD_STEPS.load(Ordering::SeqCst), 0);
 }
