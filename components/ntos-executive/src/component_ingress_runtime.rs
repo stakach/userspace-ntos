@@ -546,25 +546,53 @@ pub(crate) unsafe fn start_bootstrap(
         .map_err(|_| Error::Startup)
 }
 
+/// Startup admission can fail before worker execution, whereas a failed native resume leaves
+/// execution uncertain. Neither result is a Ready protocol acknowledgement.
+#[derive(Debug)]
+pub(crate) enum ProtocolStartFailure {
+    NoEffect(Error),
+    ResumeUncertain(u64),
+}
+
+impl ProtocolStartFailure {
+    /// Preserve the existing caller status until it consumes the stage distinction.
+    pub(crate) fn into_legacy_error(self) -> Error {
+        match self {
+            Self::NoEffect(error) => error,
+            Self::ResumeUncertain(_) => Error::Startup,
+        }
+    }
+}
+
+fn classify_protocol_start_failure<Q>(
+    error: nt_component_suspension::PeerStartupError<Q, u64>,
+) -> ProtocolStartFailure {
+    match error {
+        nt_component_suspension::PeerStartupError::Resume(status) =>
+            ProtocolStartFailure::ResumeUncertain(status),
+        _ => ProtocolStartFailure::NoEffect(Error::Startup),
+    }
+}
+
 pub(crate) unsafe fn start_protocol(
     route: PeerRoute,
     cnode: u64,
     sched_context: u64,
-) -> Result<(), Error> {
+) -> Result<(), ProtocolStartFailure> {
     if resolve(route, false).is_none() || sched_context == 0 {
-        return Err(Error::PhysicalIdentity);
+        return Err(ProtocolStartFailure::NoEffect(Error::PhysicalIdentity));
     }
-    let source = physical_source(route)?;
+    let source = physical_source(route).map_err(ProtocolStartFailure::NoEffect)?;
     let owner = owner();
     let lanes = lanes();
     let binding = lanes
         .binding(route.identity().lane)
-        .map_err(|_| Error::Startup)?;
+        .map_err(|_| ProtocolStartFailure::NoEffect(Error::Startup))?;
     let installation = owner
         .installations
         .iter_mut()
         .find(|row| row.route() == route)
-        .ok_or(Error::UnknownPeer)?;
+        .ok_or(ProtocolStartFailure::NoEffect(Error::UnknownPeer))?;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     installation
         .start(
@@ -590,7 +618,7 @@ pub(crate) unsafe fn start_protocol(
                 }
             },
         )
-        .map_err(|_| Error::Startup)
+        .map_err(classify_protocol_start_failure)
 }
 
 pub(crate) unsafe fn start_autonomous(

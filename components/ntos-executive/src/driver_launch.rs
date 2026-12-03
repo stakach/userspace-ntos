@@ -62512,7 +62512,8 @@ unsafe fn ensure_hosted_irq_lane(
     let started = (|| {
         // Mark possible execution before entering the one-shot native resume owner.
         hosted_irq_lanes_mut()[lane_index].tcb_resumed = true;
-        runtime::start_protocol(route, cnode, sched_context)?;
+        runtime::start_protocol(route, cnode, sched_context)
+            .map_err(runtime::ProtocolStartFailure::into_legacy_error)?;
         hosted_irq_lanes_mut()[lane_index].cspace_fault = true;
         runtime::ready_protocol(
             route, &channel, FSD_IRQ_LANE_COMPLETION_LABEL, identity.ready_transport_words(),
