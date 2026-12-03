@@ -500,6 +500,65 @@ class VisualProofTests(unittest.TestCase):
             self.assertIn("search crop: lsearch programs and files", proof.ocr_text)
             self.assertEqual(ocr.call_count, 2)
 
+    def test_saved_partially_drawn_search_edit_has_independent_visual_witness(self):
+        # KVM 47109683574: Start and its bordered search edit were visible,
+        # but the placeholder had gaps. Full OCR read "Ise rh" and the edit
+        # crop read "Se r h programs and files", so exact text OCR rejected it.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_menu_partial_47109683574.ppm.gz")
+        digest = "26d1a393c7c8a4ed389cf4a0c81ba6eebb1df71790585a8505aff49079f6f2a2"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "partial-start.ppm"
+            image.write_bytes(gzip.decompress(fixture.read_bytes()))
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+            def partial_ocr(path):
+                with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                    ocr.side_effect = (
+                        subprocess.CompletedProcess([], 0,
+                            "All Programs\nIse rh programs and files\n", ""),
+                        subprocess.CompletedProcess([], 0,
+                            "Se r h programs and files\n", ""),
+                    )
+                    return prove_start_menu_search_box(path)
+
+            proof = partial_ocr(image)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.image_sha256, digest)
+            self.assertIn("Se r h programs and files", proof.ocr_text)
+            self.assertIn("search edit surface: visible", proof.ocr_text)
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.return_value = subprocess.CompletedProcess([], 0, "unreadable\n", "")
+                independent = prove_start_menu_search_box(image)
+            self.assertTrue(independent.passed, independent.error)
+            self.assertEqual(ocr.call_count, 1)
+
+            header = image.read_bytes().split(b"\n", 3)
+            self.assertEqual(header[:3], [b"P6", b"1024 768", b"255"])
+            for name, rectangle, color in (
+                ("covered", (10, 675, 241, 710), (0, 0, 0)),
+                ("broken-panel", (250, 300, 251, 301), (0, 0, 0)),
+                ("broken-border", (12, 678, 239, 679), (43, 43, 43)),
+                ("missing-search-glyph", (217, 683, 234, 702), (30, 30, 30)),
+                ("ambiguous-empty-edit", (18, 683, 208, 701), (30, 30, 30)),
+            ):
+                with self.subTest(name=name):
+                    pixels = bytearray(header[3])
+                    left, top, right, bottom = rectangle
+                    for y in range(top, bottom):
+                        for x in range(left, right):
+                            offset = (y * 1024 + x) * 3
+                            pixels[offset:offset + 3] = bytes(color)
+                    candidate = Path(directory) / f"{name}.ppm"
+                    candidate.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+                    self.assertFalse(partial_ocr(candidate).passed)
+
+            covered_fixture = (Path(__file__).parent / "fixtures" /
+                               "start_search_occlusion_47092037439" /
+                               "search-occluded.ppm.gz")
+            covered = Path(directory) / "prior-covered.ppm"
+            covered.write_bytes(gzip.decompress(covered_fixture.read_bytes()))
+            self.assertFalse(partial_ocr(covered).passed)
+
     def test_start_menu_crop_cannot_replace_missing_menu_or_placeholder(self):
         frame = b"P6\n1 1\n255\n\0\0\0"
         with tempfile.TemporaryDirectory() as directory:

@@ -460,12 +460,76 @@ def prove_attrib_help_completion(image):
                         "attrib help tail and returned prompt not visible")
 
 
+def _contains_start_search_edit_surface(width, height, pixels):
+    """Recognize the visible edit border, placeholder ink and search glyph.
+
+    The pinned desktop is 1024x768. Inspect the target's own pixels so an OCR
+    gap in the placeholder cannot make a real Start menu look absent. Border,
+    inner fill, surrounding Start panel and search glyph must all be present.
+    """
+    if (width, height) != (1024, 768):
+        return False
+
+    def pixel(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def gray(x, y, low, high):
+        rgb = pixel(x, y)
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+
+    def panel_blue(x, y):
+        red, green, blue = pixel(x, y)
+        return (35 <= red <= 65 and 10 <= green - red <= 25
+                and 10 <= blue - green <= 25)
+
+    left_panel = ((5, 300), (100, 300), (245, 300),
+                  (5, 650), (100, 650), (5, 718))
+    right_panel = ((250, 300), (300, 300), (425, 300),
+                   (250, 650), (300, 650), (425, 650), (300, 718))
+    if (not all(gray(x, y, 30, 60) for x, y in left_panel)
+            or not all(panel_blue(x, y) for x, y in right_panel)):
+        return False
+
+    border = ([(x, 678) for x in (12, 50, 100, 160, 200, 238)]
+              + [(x, 707) for x in (12, 50, 100, 160, 200, 238)]
+              + [(x, y) for x in (12, 238) for y in (680, 690, 700, 705)])
+    if not all(gray(x, y, 75, 115) for x, y in border):
+        return False
+    interior = ((13, 680), (13, 690), (13, 705),
+                (237, 680), (237, 690), (237, 705))
+    outside = ((11, 678), (11, 690), (239, 678), (239, 690),
+               (100, 677), (100, 708))
+    if (not all(gray(x, y, 15, 55) for x, y in interior)
+            or not all(gray(x, y, 30, 65) for x, y in outside)):
+        return False
+
+    def bright_ink(left, top, right, bottom):
+        return sum(gray(x, y, 110, 230)
+                   for y in range(top, bottom) for x in range(left, right))
+
+    return (bright_ink(18, 683, 208, 701) >= 80
+            and bright_ink(217, 683, 234, 702) >= 20)
+
+
 def prove_start_menu_search_box(image):
     """Require the original frame to show the Start menu search control."""
     proof = _prove_image(image, contains_start_menu_search_box,
                          "Start menu search box not visible")
-    if proof.passed or proof.fatal or START_PROGRAMS.search(proof.ocr_text) is None:
+    if proof.passed or proof.fatal:
         return proof
+    try:
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, proof.ocr_text,
+                           f"Start screenshot pixels unavailable: {error}",
+                           proof.image_name, proof.image_sha256, fatal=True)
+    surface = _contains_start_search_edit_surface(width, height, pixels)
+    if START_PROGRAMS.search(proof.ocr_text) is None:
+        transcript = (proof.ocr_text + "\nsearch edit surface: visible"
+                      if surface else proof.ocr_text)
+        return VisualProof(surface, transcript, "" if surface else proof.error,
+                           proof.image_name, proof.image_sha256)
     try:
         frame = crop_ppm(image, *SEARCH_QUERY_CROP, scale=2)
         ocr = subprocess.run(
@@ -483,7 +547,10 @@ def prove_start_menu_search_box(image):
                   if isinstance(ocr.stderr, bytes) else ocr.stderr)
         return VisualProof(False, transcript, f"search crop OCR failed ({ocr.returncode}): {detail.strip()}",
                            proof.image_name, proof.image_sha256, fatal=True)
-    passed = START_SEARCH_BOX.search(cropped) is not None
+    text_visible = START_SEARCH_BOX.search(cropped) is not None
+    passed = text_visible or surface
+    if surface and not text_visible:
+        transcript += "\nsearch edit surface: visible"
     return VisualProof(passed, transcript, "" if passed else proof.error,
                        proof.image_name, proof.image_sha256)
 

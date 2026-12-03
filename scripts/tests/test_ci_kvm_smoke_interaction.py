@@ -266,7 +266,9 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             self.assertTrue(prove_search_focus(frames["focused"]).passed)
             self.assertFalse(prove_search_focus(frames["query_early"]).passed)
             self.assertFalse(prove_search_focus(frames["query_late"]).passed)
-            self.assertFalse(prove_start_menu_search_box(frames["query_late"]).passed)
+            # The menu and edit are still visible in front of the console;
+            # sparse OCR missed glyphs, while the separate caret proof fails.
+            self.assertTrue(prove_start_menu_search_box(frames["query_late"]).passed)
             self.assertTrue(prove_same_start_search_surface(
                 frames["focused"], digests["focused"], frames["query_late"]).passed)
 
