@@ -561,6 +561,8 @@ pub(super) unsafe fn syscall_win32k_route(
             || lp.msg.m0 == nt_user_callback::NTUSER_PEEK_MESSAGE_SSN);
     let mut message_output_stage = None;
     let mut message_output_stage_failed = false;
+    let mut published_char_output = None;
+    let mut diagnostic_batch_receipt = 0u64;
     let mut dispatch_char_input = None;
     if msg_syscall {
         let arg = win32k_subsystem::WIN32K_ARG_VADDR;
@@ -1897,6 +1899,22 @@ pub(super) unsafe fn syscall_win32k_route(
                             ];
                             ext_text_out_stack_arg_count =
                                 ext_text_out_stack_args.len();
+                            if explorer_gui_client && dispatch_client.logical_caller
+                                .is_some_and(|caller| nt_handler.validate_provider_logical_caller(caller))
+                            {
+                                let rect = (staged_rect != 0).then(|| {
+                                    let bytes = core::slice::from_raw_parts(staged_rect as *const u8, 16);
+                                    core::array::from_fn(|index| {
+                                        let at = index * 4;
+                                        i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+                                    })
+                                });
+                                crate::explorer_text_paint_trace::direct_pre(
+                                    dispatch_client, dispatch_id, a0, count as u32,
+                                    a1 as u32 as i32, a2 as u32 as i32, fu_options as u32,
+                                    rect, dx_bytes,
+                                );
+                            }
                             let n = EXT_TEXT_OUT_MARSHAL_TRACE
                                 .fetch_add(1, Ordering::Relaxed);
                             if n < 48 {
@@ -3773,7 +3791,7 @@ pub(super) unsafe fn syscall_win32k_route(
         let gdi_teb_alias = dispatch_client.logical_caller
             .and_then(|logical| nt_handler.hosted_gui_thread_teb_alias_for(logical))
             .unwrap_or(0);
-        crate::observe_gdi_batch_before_dispatch(client, gdi_teb_alias);
+        crate::observe_gdi_batch_before_dispatch(client, gdi_teb_alias, dispatch_id, "syscall");
         let open_dcw_staged_stack =
             lp.msg.m0 == 0x10de && open_dcw_stack_arg_count == open_dcw_stack_args.len();
         let build_hwnd_list_staged_stack = lp.msg.m0
@@ -3940,6 +3958,7 @@ pub(super) unsafe fn syscall_win32k_route(
         let inline_batch_records = win32k_glue::completed_gdi_batch_records(
             dispatch_return, r.0, r.1,
         );
+        diagnostic_batch_receipt = inline_batch_records;
         if explorer_direct_gdi_draw && r.1 {
             if EXPLORER_DIRECT_GDI_DRAW_RETURNS.fetch_add(1, Ordering::Relaxed) == 0 {
                 note_boot_progress(BootProgress::ExplorerDirectDrawObserved);
@@ -4424,6 +4443,10 @@ pub(super) unsafe fn syscall_win32k_route(
                     print_str(b"\n");
                 }
                 st = 0;
+            } else if explorer_gui_client {
+                published_char_output = nt_user_callback::published_char_message(
+                    lp.msg.m0, st, direct_provider_output_len, output,
+                );
             }
         }
     }
@@ -4796,6 +4819,21 @@ pub(super) unsafe fn syscall_win32k_route(
             lp.exit.record(b"win32k-arg-capture-retained");
             return ControlFlow::Break(Turn::Exit);
         }
+    }
+    // A candidate becomes an epoch only after the exact 48-byte client copyout and
+    // every immediate output/argument lease has settled. No provider behavior changes.
+    if ok && direct_outputs_settled && !sc.redirected_user_callback
+        && !callback_suspended && !handoff.parked && dispatch_entered
+    {
+        if let Some(message) = published_char_output {
+            crate::explorer_text_paint_trace::arm(
+                &nt_handler, dispatch_client, message, dispatch_id,
+            );
+        }
+        crate::explorer_text_paint_trace::settle(
+            &nt_handler, dispatch_client.logical_caller, dispatch_id,
+            nt_user_callback::GdiBatchFlushReceipt::unpack(diagnostic_batch_receipt), st,
+        );
     }
     }
     ControlFlow::Continue(())

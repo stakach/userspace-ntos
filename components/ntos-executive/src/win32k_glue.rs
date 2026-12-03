@@ -4743,13 +4743,17 @@ fn callback_client_from_frame(
 
 /// Read the batch a returned callback left in its TEB before the provider consumes it.
 /// The flush itself is the resumed continuation's work, on its own lane.
-unsafe fn observe_returned_user_callback_gdi_batch(client: crate::spawn_hosts::UserCallbackClient) {
+unsafe fn observe_returned_user_callback_gdi_batch(
+    client: crate::spawn_hosts::UserCallbackClient, dispatch: u64,
+) {
     let Some(teb_alias) = client_callback_teb_alias(client) else {
         return;
     };
     crate::observe_gdi_batch_before_dispatch(
         win32k_client_context_from_callback_client(client),
         teb_alias,
+        dispatch,
+        "callback-return",
     );
 }
 
@@ -6141,7 +6145,7 @@ pub(crate) unsafe fn complete_controlled_user_callback(
     // returns, on the returning thread. The provider does that as its continuation resumes
     // (`flush_returned_callback_gdi_batch`), so a wait the flush issues is a wait of this
     // dispatch on its own lane. The root only reads the batch here, before it is consumed.
-    observe_returned_user_callback_gdi_batch(completed_client);
+    observe_returned_user_callback_gdi_batch(completed_client, request.dispatch_id);
     reassert_top_client_callback_window(&identity);
     // Keep the active frame and its parked continuation if the retained caller cannot resume.
     let frame_still_current = {

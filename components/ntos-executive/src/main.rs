@@ -69,6 +69,7 @@ mod hosted_routed_file_close_work;
 mod registry_key_targets;
 mod registry_security_audit;
 mod diagnostic_receipt_budget;
+mod explorer_text_paint_trace;
 mod diagnostic_repeat_filter;
 mod registry_checkpoint_audit;
 mod registry_query_audit;
@@ -10728,6 +10729,8 @@ pub(crate) static EXPLORER_GDI_BATCH_RECORDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     client: win32k_glue::Win32kClientContext,
     teb_alias: u64,
+    dispatch: u64,
+    source: &'static str,
 ) -> u32 {
     if !GDI_USER_BATCH_FLUSH || client.teb == 0 || teb_alias == 0 {
         return 0;
@@ -10748,9 +10751,13 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     }
     // Keep the existing host-tested walk as a measurement/readback hook; win32k performs the draw.
     let buffer = teb_alias + GDI_TEB_BATCH_BUFFER;
+    let hdc = core::ptr::read_volatile((teb_alias + nt_user_callback::TEB_GDI_TEB_BATCH_HDC) as *const u64);
     let mut records = [0u8; nt_user_callback::GDI_BATCH_BUF_SIZE as usize];
     core::ptr::copy_nonoverlapping(buffer as *const u8, records.as_mut_ptr(), records.len());
     nt_user_callback::walk_gdi_batch(&records, offset, count, |record| {
+        if let Some(paint) = record.paint {
+            explorer_text_paint_trace::batch_pre(client, dispatch, hdc, paint, source);
+        }
         if let Some((chars, start)) = record.text {
             let want = nt_user_callback::LOGON_USERNAME.len();
             if chars as usize == want {

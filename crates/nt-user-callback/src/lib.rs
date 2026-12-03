@@ -31,9 +31,13 @@ pub use dispatch_return::{DispatchReturn, DispatchReturnError, DispatchReturnRec
 mod windowproc;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
-    message_dispatch_returned_message, published_left_button_message,
-    staged_dispatch_char_message, PublishedMouseMessage, StagedCharMessage,
+    message_dispatch_returned_message, published_char_message, published_left_button_message,
+    staged_dispatch_char_message, PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
 };
+mod text_paint_trace;
+pub use text_paint_trace::{TextPaintTrace, TextTraceArm, TextTraceCaller,
+    TextTraceCandidate, TextTraceSettlement, TEXT_TRACE_MAX_AGE_100NS,
+    TEXT_TRACE_MAX_CANDIDATES};
 pub use windowproc::windowproc_lparam_span;
 
 #[cfg(test)]
@@ -2603,6 +2607,17 @@ pub const GDIBSTEXTOUT_DXSIZE: u32 = 0x3C;
 /// `GDIBSTEXTOUT.String` — the inline UTF-16 text, after the Dx array (`objects/text.c:632`).
 pub const GDIBSTEXTOUT_STRING: u32 = 0x54;
 
+/// Geometry and layout of a bounded batched text record; no glyph bytes are retained.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GdiTextPaintMetadata {
+    pub chars: u32,
+    pub x: i32,
+    pub y: i32,
+    pub options: u32,
+    pub rect: Option<[i32; 4]>,
+    pub dx_bytes: u32,
+}
+
 /// One record found by [`walk_gdi_batch`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GdiBatchRecord {
@@ -2615,10 +2630,12 @@ pub struct GdiBatchRecord {
     /// For [`GDI_BC_TEXT_OUT`]: the character count and the buffer-relative byte offset of the
     /// inline UTF-16 string. `None` for every other command (and for a malformed text record).
     pub text: Option<(u32, u32)>,
+    pub paint: Option<GdiTextPaintMetadata>,
 }
 
 /// Locate inline UTF-16 only within this record, never in a following batch record.
-fn gdi_text_span(record: &[u8], record_offset: u32) -> Option<(u32, u32)> {
+fn gdi_text_span(record: &[u8], record_offset: u32)
+    -> Option<((u32, u32), GdiTextPaintMetadata)> {
     if record.len() < GDIBSTEXTOUT_SIZE as usize {
         return None;
     }
@@ -2633,7 +2650,15 @@ fn gdi_text_span(record: &[u8], record_offset: u32) -> Option<(u32, u32)> {
     if end as usize > record.len() {
         return None;
     }
-    Some((chars, record_offset.checked_add(start)?))
+    let signed = |field: usize| -> i32 {
+        i32::from_le_bytes(record[field..field + 4].try_into().unwrap())
+    };
+    let options = read(0x20);
+    let rect = (options & 0x8000_0000 == 0).then(||
+        [signed(0x24), signed(0x28), signed(0x2c), signed(0x30)]);
+    Some(((chars, record_offset.checked_add(start)?), GdiTextPaintMetadata {
+        chars, x: signed(0x18), y: signed(0x1c), options, rect, dx_bytes: dx,
+    }))
 }
 
 /// Walk the `count` records `gdi32` appended to `buffer` (the first `offset` bytes of
@@ -2659,16 +2684,18 @@ pub fn walk_gdi_batch(
         if size < 4 || cursor + size > limit {
             break;
         }
-        let text = if command == GDI_BC_TEXT_OUT {
+        let (text, paint) = if command == GDI_BC_TEXT_OUT {
             gdi_text_span(&buffer[base..base + size as usize], cursor)
+                .map_or((None, None), |(text, paint)| (Some(text), Some(paint)))
         } else {
-            None
+            (None, None)
         };
         visit(GdiBatchRecord {
             offset: cursor,
             size,
             command,
             text,
+            paint,
         });
         cursor += size;
         walked += 1;
@@ -4406,6 +4433,25 @@ mod gdi_batch_tests {
                 u16::from_le_bytes([buffer[at], buffer[at + 1]])
             })
             .collect()
+    }
+
+    #[test]
+    fn text_paint_metadata_is_record_bounded_without_reading_glyphs() {
+        let mut record = text_out_record(&[0x61, 0x62, 0x63], 8);
+        record[0x18..0x1c].copy_from_slice(&(-12i32).to_le_bytes());
+        record[0x1c..0x20].copy_from_slice(&(34i32).to_le_bytes());
+        record[0x20..0x24].copy_from_slice(&(0x200u32).to_le_bytes());
+        for (index, value) in [1i32, 2, 30, 40].iter().enumerate() {
+            let at = 0x24 + index * 4;
+            record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let (buffer, offset) = buffer_of(&[record]);
+        let mut paint = None;
+        walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint);
+        assert_eq!(paint, Some(GdiTextPaintMetadata {
+            chars: 3, x: -12, y: 34, options: 0x200,
+            rect: Some([1, 2, 30, 40]), dx_bytes: 8,
+        }));
     }
 
     #[test]

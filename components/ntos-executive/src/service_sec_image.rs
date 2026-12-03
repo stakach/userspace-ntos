@@ -3899,6 +3899,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     completion_scratch_base: u64,
 ) -> nt_user_callback::CompletedEffect {
     use nt_user_callback::CompletedEffect;
+    let mut copied_char_output = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -3986,6 +3987,12 @@ unsafe fn process_completed_user_callback_outer_dispatch(
                 print_str(b"\n");
             }
             return CompletedEffect::Uncertain;
+        }
+        if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
+            copied_char_output = nt_user_callback::published_char_message(
+                dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                &dispatch.arg_snapshot[..output_len],
+            );
         }
         let trace = CALLBACK_MESSAGE_COMPLETION_TRACE.fetch_add(1, Ordering::Relaxed);
         if trace < 32 {
@@ -4084,6 +4091,22 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     observe_completed_gdi_batch_flush(nt_handler, dispatch.logical_caller, dispatch.batch_records);
     observe_completed_desktop_dispatch(nt_handler, dispatch.logical_caller,
         dispatch.ssn, dispatch.args, dispatch.status, dispatch.dispatch_return);
+    // The entire parked completion has settled, including all staged outputs.
+    // A provider result or a copied snapshot alone cannot arm the edit epoch.
+    if let (Some(caller), Some(message), Some(context)) = (
+        dispatch.logical_caller, copied_char_output, dispatch.dispatch_context,
+    ) {
+        crate::explorer_text_paint_trace::arm_retained(
+            nt_handler, caller, message, context.dispatch_id,
+        );
+    }
+    if let Some(context) = dispatch.dispatch_context {
+        crate::explorer_text_paint_trace::settle(
+            nt_handler, dispatch.logical_caller, context.dispatch_id,
+            nt_user_callback::GdiBatchFlushReceipt::unpack(dispatch.batch_records),
+            dispatch.status,
+        );
+    }
     CompletedEffect::Settled
 }
 
