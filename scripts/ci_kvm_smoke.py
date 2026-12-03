@@ -17,6 +17,7 @@ if __package__:
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
+    from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                      neutral_cursor_point, screenshot_name)
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
@@ -38,6 +39,7 @@ else:
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
+    from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                     neutral_cursor_point, screenshot_name)
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
@@ -1089,6 +1091,9 @@ def main():
     parser.add_argument("--expect-persisted-basicproof", action="store_true",
                         help="on a proven same-disk second FileBasic boot, require the existing "
                              "directory result before the directory-list checkpoint")
+    parser.add_argument("--require-focus-observer", action="store_true",
+                        help="diagnostic profile: require the no-window observer READY receipt "
+                             "before Start-menu input")
     parser.add_argument("--interact", nargs="?", const=DEFAULT_SCRIPT, type=Path,
                             metavar="STEPS_JSON",
                         help="after the sealed Explorer desktop, drive guest input from a step "
@@ -1113,6 +1118,9 @@ def main():
         required_checkpoints = FILEBASIC_CHECKPOINTS
     if args.expect_persisted_basicproof and required_checkpoints != FILEBASIC_CHECKPOINTS:
         parser.error("--expect-persisted-basicproof requires the FileBasic interaction script")
+    if args.require_focus_observer and (interaction_script is None or not any(
+            step.name == "start-menu" for step in interaction_script.steps)):
+        parser.error("--require-focus-observer needs a Start-menu interaction step")
     QMP_SOCKET.unlink(missing_ok=True)
     SCREENSHOT.unlink(missing_ok=True)
     INTERRUPT_TRACE.unlink(missing_ok=True)
@@ -1174,6 +1182,7 @@ def main():
         stationary_reason = None
         previous_sample = None
         interaction = seal_detector = busy_pointer_probe = None
+        focus_observer = FocusObserverTracker() if args.require_focus_observer else None
         desktop_sealed = False
         if interaction_script is not None:
             checks = {
@@ -1202,6 +1211,8 @@ def main():
                     prove_hovered_command_prompt_search_result(
                         ROOT / before, digest, ROOT / after),
                 serial_offset=lambda: LOG.stat().st_size,
+                focus_observer_ready=(None if focus_observer is None else
+                                      lambda: focus_observer.poll(LOG)),
                 cursor_probe=lambda before, after, target: prove_cursor_position(
                     ROOT / before, ROOT / after, target,
                     neutral=neutral_cursor_point(target, interaction_script.screen)),

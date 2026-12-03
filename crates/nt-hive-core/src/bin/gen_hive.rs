@@ -54,6 +54,7 @@ enum GeneratedHiveProfile {
     SourceIrpIntegration,
     FileAcceptance,
     FontCleanup,
+    FocusObserver,
     Win32kSehProbe,
     ProcessorProbe,
     ClassOutputProbe,
@@ -71,6 +72,7 @@ fn generated_hive_profile_from_name(name: &str) -> Option<GeneratedHiveProfile> 
         "source-irp-integration" => Some(GeneratedHiveProfile::SourceIrpIntegration),
         "file-acceptance" => Some(GeneratedHiveProfile::FileAcceptance),
         "font-cleanup" => Some(GeneratedHiveProfile::FontCleanup),
+        "focus-observer" => Some(GeneratedHiveProfile::FocusObserver),
         "win32k-seh-probe" => Some(GeneratedHiveProfile::Win32kSehProbe),
         "processor-probe" => Some(GeneratedHiveProfile::ProcessorProbe),
         "class-output-probe" => Some(GeneratedHiveProfile::ClassOutputProbe),
@@ -82,7 +84,7 @@ fn generated_hive_profile_from_env() -> GeneratedHiveProfile {
     match std::env::var("NTOS_IMAGE_PROFILE") {
         Ok(value) => generated_hive_profile_from_name(&value).unwrap_or_else(|| {
             panic!(
-                "unsupported NTOS_IMAGE_PROFILE '{value}'; supported: production, pending-start, live-device-action, seh-driver, seh-terminal-unhandled, seh-terminal-exit, mup-provider, source-irp-integration, file-acceptance, font-cleanup, win32k-seh-probe, processor-probe, class-output-probe"
+                "unsupported NTOS_IMAGE_PROFILE '{value}'; supported: production, pending-start, live-device-action, seh-driver, seh-terminal-unhandled, seh-terminal-exit, mup-provider, source-irp-integration, file-acceptance, font-cleanup, focus-observer, win32k-seh-probe, processor-probe, class-output-probe"
             )
         }),
         Err(std::env::VarError::NotPresent) => GeneratedHiveProfile::Production,
@@ -1155,6 +1157,11 @@ fn build_hive_with_configuration(
         hive.set_value(manager, "BootExecute", RegistryValueType::MultiSz,
             encode_multi_sz(&["font_run_setup"]));
     }
+    if profile == GeneratedHiveProfile::FocusObserver {
+        let manager = hive.create_key(r"ControlSet001\Control\Session Manager");
+        hive.set_value(manager, "BootExecute", RegistryValueType::MultiSz,
+            encode_multi_sz(&["focus_run_setup"]));
+    }
     if profile == GeneratedHiveProfile::Win32kSehProbe {
         let manager = hive.create_key(r"ControlSet001\Control\Session Manager");
         hive.set_value(manager, "BootExecute", RegistryValueType::MultiSz,
@@ -1299,6 +1306,7 @@ fn build_hive_with_configuration(
         }
         GeneratedHiveProfile::Production
         | GeneratedHiveProfile::FontCleanup
+        | GeneratedHiveProfile::FocusObserver
         | GeneratedHiveProfile::Win32kSehProbe
         | GeneratedHiveProfile::ProcessorProbe
         | GeneratedHiveProfile::ClassOutputProbe => 0,
@@ -1570,6 +1578,28 @@ mod tests {
     }
 
     #[test]
+    fn focus_observer_profile_uses_real_run_setup_only_in_isolated_system_hive() {
+        assert_eq!(generated_hive_profile_from_name("focus-observer"),
+                   Some(GeneratedHiveProfile::FocusObserver));
+        let production = build_hive();
+        let hive = build_hive_with_configuration(
+            generated_e1000_adapters(1), GeneratedDisplayMode::DEFAULT,
+            GeneratedHiveProfile::FocusObserver,
+        );
+        let path = r"ControlSet001\Control\Session Manager";
+        assert!(production.open_key(path)
+            .and_then(|key| production.query_value(key, "BootExecute")).is_none());
+        let manager = hive.open_key(path).expect("focus observer native setup");
+        assert_eq!(hive.query_value(manager, "BootExecute"),
+            Some((RegistryValueType::MultiSz,
+                  encode_multi_sz(&["focus_run_setup"]).as_slice())));
+        // The setup uses the real SOFTWARE Run key through NT calls at boot.
+        assert!(hive.open_key(r"Software\Microsoft\Windows\CurrentVersion\Run").is_none());
+        assert!(hive.query_value(manager, "Shell").is_none());
+        assert!(hive.query_value(manager, "Userinit").is_none());
+    }
+
+    #[test]
     fn win32k_seh_probe_profile_uses_native_setup_without_replacing_the_shell() {
         let profile = generated_hive_profile_from_name("win32k-seh-probe")
             .expect("isolated win32k SEH probe profile");
@@ -1636,6 +1666,7 @@ mod tests {
         for profile in [
             GeneratedHiveProfile::Production,
             GeneratedHiveProfile::FontCleanup,
+            GeneratedHiveProfile::FocusObserver,
         ] {
             let generated = build_hive_with_configuration(
                 generated_e1000_adapters(1),
@@ -1664,6 +1695,7 @@ mod tests {
             let expected = match profile {
                 GeneratedHiveProfile::Production => encode_multi_sz(&[]),
                 GeneratedHiveProfile::FontCleanup => encode_multi_sz(&["font_run_setup"]),
+                GeneratedHiveProfile::FocusObserver => encode_multi_sz(&["focus_run_setup"]),
                 _ => unreachable!(),
             };
             assert_eq!(
@@ -1839,8 +1871,9 @@ mod tests {
     }
 
     #[test]
-    fn production_and_font_cleanup_pci_services_wait_for_native_relation_identity() {
-        for profile in [GeneratedHiveProfile::Production, GeneratedHiveProfile::FontCleanup] {
+    fn desktop_profiles_wait_for_native_pci_relation_identity() {
+        for profile in [GeneratedHiveProfile::Production, GeneratedHiveProfile::FontCleanup,
+                        GeneratedHiveProfile::FocusObserver] {
             let hive = build_hive_with_configuration(
                 generated_e1000_adapters(1),
                 GeneratedDisplayMode::DEFAULT,
@@ -2450,6 +2483,7 @@ mod tests {
             (GeneratedHiveProfile::MupProviderIntegration, 1),
             (GeneratedHiveProfile::SourceIrpIntegration, 1),
             (GeneratedHiveProfile::FontCleanup, 1),
+            (GeneratedHiveProfile::FocusObserver, 1),
             (GeneratedHiveProfile::ClassOutputProbe, 1),
         ] {
             let bytes = encode_image(&build_hive_with_configuration(

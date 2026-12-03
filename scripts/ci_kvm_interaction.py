@@ -77,6 +77,7 @@ SEARCH_RESULT_REARM_PAUSE = 0.3
 SEARCH_FOCUS_PRECHECK_SAMPLES = 5
 SEARCH_FOCUS_PRECHECK_PAUSE = 0.6
 POLL_SCHEDULING_SLACK = 1.0  # the bounded boot loop polls at most once per second
+FOCUS_OBSERVER_READY_SECONDS = 30  # diagnostic only; never send Start input without READY
 CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
                "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
                ";": "semicolon", "'": "apostrophe"}
@@ -364,7 +365,7 @@ class InteractionRunner:
 
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
-                 search_surface=None, search_hover=None):
+                 search_surface=None, search_hover=None, focus_observer_ready=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -384,6 +385,9 @@ class InteractionRunner:
         self.text_cursor_probe = text_cursor_probe
         self.search_surface = search_surface
         self.search_hover = search_hover
+        self.focus_observer_ready = focus_observer_ready
+        self.focus_observer_wait_since = None
+        self.focus_observer_admitted = False
         self.search_result_reference = None
         self.hover_result_active = False
         self.serial_offset = serial_offset
@@ -419,6 +423,32 @@ class InteractionRunner:
         while self.in_progress and now >= self.next_at:
             step = self.script.steps[self.index]
             if not self.acted:
+                if (self.focus_observer_ready is not None
+                        and step.name == "start-menu"
+                        and not self.focus_observer_admitted):
+                    try:
+                        ready_pid = self.focus_observer_ready()
+                    except (OSError, ValueError) as error:
+                        self._fail(step, "focus observer", error)
+                        self.halted = True
+                        break
+                    if ready_pid is None:
+                        if self.focus_observer_wait_since is None:
+                            self.focus_observer_wait_since = now
+                        if now - self.focus_observer_wait_since >= FOCUS_OBSERVER_READY_SECONDS:
+                            self._fail(step, "focus observer",
+                                       RuntimeError("focus observer READY absent before Start input"))
+                            self.halted = True
+                            break
+                        self.next_at = now + 1.0
+                        break
+                    if isinstance(ready_pid, bool) or not isinstance(ready_pid, int) or ready_pid <= 0:
+                        self._fail(step, "focus observer", ValueError("invalid READY process identity"))
+                        self.halted = True
+                        break
+                    self.focus_observer_admitted = True
+                    self._record({"event": "focus-observer-ready", "step": self.index + 1,
+                                  "name": step.name, "pid": ready_pid})
                 if (step.readiness_poll_seconds is not None
                         and step.name not in self.checks):
                     self._fail(step, "readiness", RuntimeError("polled step has no visual check"))

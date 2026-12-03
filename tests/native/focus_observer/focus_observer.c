@@ -1,0 +1,196 @@
+/* Windowless Explorer search diagnostic. It observes focus and text; it changes neither. */
+#include "fixture.h"
+
+typedef struct { int32_t left, top, right, bottom; } RECT;
+typedef struct { int32_t x, y; } POINT;
+typedef struct {
+    ULONG cbSize;
+    ULONG flags;
+    HANDLE hwndActive;
+    HANDLE hwndFocus;
+    HANDLE hwndCapture;
+    HANDLE hwndMenuOwner;
+    HANDLE hwndMoveSize;
+    HANDLE hwndCaret;
+    RECT rcCaret;
+} GUI_THREAD_INFO;
+
+_Static_assert(sizeof(void *) == 8, "AMD64 observer");
+_Static_assert(sizeof(GUI_THREAD_INFO) == 72, "Win32 GUITHREADINFO layout");
+
+IMPORT int NTAPI GetGUIThreadInfo(ULONG, GUI_THREAD_INFO *);
+IMPORT HANDLE NTAPI WindowFromPoint(POINT);
+IMPORT ULONG NTAPI GetWindowThreadProcessId(HANDLE, ULONG *);
+IMPORT int NTAPI IsChild(HANDLE, HANDLE);
+IMPORT intptr_t NTAPI SendMessageTimeoutW(HANDLE, ULONG, ULONG_PTR, intptr_t,
+                                           ULONG, ULONG, ULONG_PTR *);
+IMPORT ULONG NTAPI GetLastError(void);
+IMPORT void NTAPI SetLastError(ULONG);
+IMPORT NTSTATUS NTAPI NtDelayExecution(unsigned char, int64_t *);
+
+#define WM_GETTEXT 13u
+#define WM_GETTEXTLENGTH 14u
+#define SMTO_BLOCK 1u
+#define SMTO_ABORTIFHUNG 2u
+#define ERROR_TIMEOUT 1460u
+#define TEXT_CAPACITY 64u
+#define QUERY_TIMEOUT_MS 75u
+#define SEARCH_X 100
+#define SEARCH_Y 690
+#define SAMPLE_INTERVAL_100NS (-1000000LL)
+#define MAX_SAMPLES 12000u
+#define PERIODIC_RECEIPT_SAMPLES 50u
+
+enum TextState { TEXT_OK, TEXT_TIMEOUT, TEXT_ERROR };
+
+typedef struct {
+    ULONG_PTR active;
+    ULONG_PTR focus;
+    ULONG_PTR capture;
+    ULONG_PTR caret;
+    ULONG_PTR target;
+    ULONG_PTR text_hwnd;
+    ULONG target_tid;
+    ULONG target_pid;
+    ULONG focus_tid;
+    ULONG focus_pid;
+    ULONG text_len;
+    enum TextState text;
+    int exact;
+    int gui_ok;
+} Sample;
+
+static enum TextState failed_text_message(void) {
+    return GetLastError() == ERROR_TIMEOUT ? TEXT_TIMEOUT : TEXT_ERROR;
+}
+
+static enum TextState sample_text(HANDLE target, ULONG *length, int *exact) {
+    *length = 0;
+    *exact = 0;
+    if (!target) return TEXT_ERROR;
+
+    ULONG_PTR reported = 0;
+    SetLastError(0);
+    if (!SendMessageTimeoutW(target, WM_GETTEXTLENGTH, 0, 0,
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, QUERY_TIMEOUT_MS, &reported))
+        return failed_text_message();
+    if (reported >= TEXT_CAPACITY) {
+        *length = reported > UINT32_MAX ? UINT32_MAX : (ULONG)reported;
+        return TEXT_ERROR;
+    }
+
+    WCHAR text[TEXT_CAPACITY + 1];
+    for (ULONG index = 0; index <= TEXT_CAPACITY; ++index) text[index] = 0xffffu;
+    ULONG_PTR copied = 0;
+    SetLastError(0);
+    if (!SendMessageTimeoutW(target, WM_GETTEXT, TEXT_CAPACITY,
+                             (intptr_t)text, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                             QUERY_TIMEOUT_MS, &copied))
+        return failed_text_message();
+    if (copied >= TEXT_CAPACITY || text[copied] != 0 || text[TEXT_CAPACITY] != 0xffffu)
+        return TEXT_ERROR;
+    *length = (ULONG)copied;
+    static const WCHAR query[] = L"command";
+    if (copied == sizeof(query) / sizeof(WCHAR) - 1) {
+        *exact = 1;
+        for (ULONG index = 0; index < copied; ++index) {
+            if (text[index] != query[index]) {
+                *exact = 0;
+                break;
+            }
+        }
+    }
+    return TEXT_OK;
+}
+
+static Sample sample_gui(void) {
+    Sample result = {0};
+    GUI_THREAD_INFO info = {0};
+    info.cbSize = sizeof(info);
+    result.gui_ok = GetGUIThreadInfo(0, &info) != 0;
+    if (result.gui_ok) {
+        result.active = (ULONG_PTR)info.hwndActive;
+        result.focus = (ULONG_PTR)info.hwndFocus;
+        result.capture = (ULONG_PTR)info.hwndCapture;
+        result.caret = (ULONG_PTR)info.hwndCaret;
+        if (info.hwndFocus)
+            result.focus_tid = GetWindowThreadProcessId(info.hwndFocus, &result.focus_pid);
+    }
+    POINT point = {SEARCH_X, SEARCH_Y};
+    HANDLE target = WindowFromPoint(point);
+    result.target = (ULONG_PTR)target;
+    if (target) result.target_tid = GetWindowThreadProcessId(target, &result.target_pid);
+    HANDLE text_window = target;
+    if (target && info.hwndFocus
+        && (info.hwndFocus == target || IsChild(target, info.hwndFocus)))
+        text_window = info.hwndFocus;
+    result.text_hwnd = (ULONG_PTR)text_window;
+    result.text = sample_text(text_window, &result.text_len, &result.exact);
+    return result;
+}
+
+static int changed(Sample left, Sample right) {
+    return left.active != right.active || left.focus != right.focus
+        || left.capture != right.capture || left.caret != right.caret
+        || left.target != right.target || left.text_hwnd != right.text_hwnd
+        || left.target_tid != right.target_tid
+        || left.target_pid != right.target_pid || left.focus_tid != right.focus_tid
+        || left.focus_pid != right.focus_pid || left.text_len != right.text_len
+        || left.text != right.text || left.exact != right.exact || left.gui_ok != right.gui_ok;
+}
+
+static void emit_sample(ULONG sequence, Sample sample) {
+    char line[512], *out = append(line, "[focus-observer] SAMPLE seq=");
+    out = decimal(out, sequence);
+    out = append(out, " active="); out = hex_pointer(out, sample.active);
+    out = append(out, " focus="); out = hex_pointer(out, sample.focus);
+    out = append(out, " capture="); out = hex_pointer(out, sample.capture);
+    out = append(out, " caret="); out = hex_pointer(out, sample.caret);
+    out = append(out, " target="); out = hex_pointer(out, sample.target);
+    out = append(out, " tid="); out = decimal(out, sample.target_tid);
+    out = append(out, " pid="); out = decimal(out, sample.target_pid);
+    out = append(out, " text=");
+    out = append(out, sample.text == TEXT_OK ? "ok" :
+                      sample.text == TEXT_TIMEOUT ? "timeout" : "error");
+    out = append(out, " len="); out = decimal(out, sample.text_len);
+    out = append(out, " exact="); out = decimal(out, sample.exact);
+    out = append(out, " gui="); out = append(out, sample.gui_ok ? "ok" : "error");
+    out = append(out, " focus_tid="); out = decimal(out, sample.focus_tid);
+    out = append(out, " focus_pid="); out = decimal(out, sample.focus_pid);
+    out = append(out, " text_hwnd="); out = hex_pointer(out, sample.text_hwnd);
+    *out = 0;
+    emit(line);
+}
+
+void WinMainCRTStartup(void) {
+    ULONG_PTR pid = 0;
+    NTSTATUS status = own_pid(&pid);
+    if (status != 0) {
+        emit("[focus-observer] FAIL PID-QUERY");
+        terminate(status);
+    }
+    char ready[96], *out = append(ready, "[focus-observer] READY pid=");
+    out = decimal(out, pid);
+    *out = 0;
+    emit(ready);
+
+    Sample previous = {0};
+    for (ULONG sequence = 0; sequence < MAX_SAMPLES; ++sequence) {
+        Sample current = sample_gui();
+        if (sequence == 0 || changed(current, previous)
+            || sequence % PERIODIC_RECEIPT_SAMPLES == 0)
+            emit_sample(sequence, current);
+        previous = current;
+        int64_t interval = SAMPLE_INTERVAL_100NS;
+        status = NtDelayExecution(0, &interval);
+        if (status < 0) {
+            char line[96], *cursor = append(line, "[focus-observer] FAIL DELAY status=");
+            cursor = hex_pointer(cursor, (ULONG)status);
+            *cursor = 0;
+            emit(line);
+            terminate(status);
+        }
+    }
+    emit("[focus-observer] END SAMPLE-LIMIT");
+    terminate(0);
+}

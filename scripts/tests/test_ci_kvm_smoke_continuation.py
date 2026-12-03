@@ -330,6 +330,15 @@ class ContinuationTests(unittest.TestCase):
         with self.assertRaisesRegex(disk.ContinuationError, "no contract"):
             disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
 
+    def test_focus_observer_refuses_accepted_disk_migration_until_hive_overlay_is_authenticated(self):
+        self.current["image_profile"] = "focus-observer"
+        self.manifest["image_profile"] = "production"
+        with self.assertRaisesRegex(disk.ContinuationError, "no contract"):
+            disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
+        self.manifest["image_profile"] = "focus-observer"
+        with self.assertRaisesRegex(disk.ContinuationError, "no contract"):
+            disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
+
     def test_processor_probe_migration_refuses_wrong_hive_or_disk_hash(self):
         self.current["image_profile"] = "processor-probe"
         self.manifest["image_profile"] = "processor-probe"
