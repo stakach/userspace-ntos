@@ -77,7 +77,7 @@ SEARCH_RESULT_REARM_PAUSE = 0.3
 SEARCH_FOCUS_PRECHECK_SAMPLES = 5
 SEARCH_FOCUS_PRECHECK_PAUSE = 0.6
 POLL_SCHEDULING_SLACK = 1.0  # the bounded boot loop polls at most once per second
-FOCUS_OBSERVER_READY_SECONDS = 30  # diagnostic only; never send Start input without READY
+FOCUS_OBSERVER_READY_SECONDS = 45  # includes the observer's bounded desktop-target wait
 CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
                "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
                ";": "semicolon", "'": "apostrophe"}

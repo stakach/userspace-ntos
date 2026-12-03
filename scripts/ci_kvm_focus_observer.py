@@ -64,13 +64,14 @@ def _sample(body: bytes, serial_end: int) -> FocusSample:
         raise ValueError("incomplete focus observer sample")
     text = fields["text"].decode("ascii", errors="strict")
     gui = fields["gui"].decode("ascii", errors="strict")
-    if text not in ("ok", "timeout", "error") or gui not in ("ok", "error"):
+    if text not in ("ok", "timeout", "error", "skipped") or gui not in ("ok", "error"):
         raise ValueError("invalid focus observer API status")
     exact = _number(fields["exact"], DECIMAL, "exact")
     if exact not in (0, 1):
         raise ValueError("invalid focus observer exact-query flag")
     length = _number(fields["len"], DECIMAL, "length")
-    if length > 4096 or (exact and (text != "ok" or length != 7)):
+    if (length > 4096 or (exact and (text != "ok" or length != 7))
+            or (text == "skipped" and length != 0)):
         raise ValueError("invalid focus observer text witness")
     return FocusSample(
         seq=_number(fields["seq"], DECIMAL, "sequence"),
@@ -102,10 +103,12 @@ class FocusObserverTracker:
         self._read_offset = 0
 
     def feed(self, data: bytes) -> None:
-        self._pending += data
-        while b"\n" in self._pending:
-            line, self._pending = self._pending.split(b"\n", 1)
-            self._line_end += len(line) + 1
+        chunk = self._pending + data
+        start = 0
+        while (end := chunk.find(b"\n", start)) >= 0:
+            line = chunk[start:end]
+            self._line_end += end - start + 1
+            start = end + 1
             marker = line.find(MARKER)
             if marker < 0:
                 continue
@@ -131,6 +134,7 @@ class FocusObserverTracker:
                     (self.samples and sample.seq <= self.samples[-1].seq)):
                 raise ValueError("focus observer sample sequence or count invalid")
             self.samples.append(sample)
+        self._pending = chunk[start:]
 
     def poll(self, path: Path) -> int | None:
         try:

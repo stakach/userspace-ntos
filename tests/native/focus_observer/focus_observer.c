@@ -1,5 +1,6 @@
 /* Windowless Explorer search diagnostic. It observes focus and text; it changes neither. */
 #include "fixture.h"
+#include "focus_sampling_policy.h"
 
 typedef struct { int32_t left, top, right, bottom; } RECT;
 typedef struct { int32_t x, y; } POINT;
@@ -38,10 +39,11 @@ IMPORT NTSTATUS NTAPI NtDelayExecution(unsigned char, int64_t *);
 #define SEARCH_X 100
 #define SEARCH_Y 690
 #define SAMPLE_INTERVAL_100NS (-1000000LL)
+#define MAX_BASELINE_ATTEMPTS 300u
 #define MAX_SAMPLES 12000u
 #define PERIODIC_RECEIPT_SAMPLES 50u
 
-enum TextState { TEXT_OK, TEXT_TIMEOUT, TEXT_ERROR };
+enum TextState { TEXT_SKIPPED, TEXT_OK, TEXT_TIMEOUT, TEXT_ERROR };
 
 typedef struct {
     ULONG_PTR active;
@@ -103,7 +105,7 @@ static enum TextState sample_text(HANDLE target, ULONG *length, int *exact) {
     return TEXT_OK;
 }
 
-static Sample sample_gui(void) {
+static Sample sample_gui(FocusSamplingPolicy *policy, ULONG sequence) {
     Sample result = {0};
     GUI_THREAD_INFO info = {0};
     info.cbSize = sizeof(info);
@@ -125,7 +127,10 @@ static Sample sample_gui(void) {
         && (info.hwndFocus == target || IsChild(target, info.hwndFocus)))
         text_window = info.hwndFocus;
     result.text_hwnd = (ULONG_PTR)text_window;
-    result.text = sample_text(text_window, &result.text_len, &result.exact);
+    if (focus_text_query_due(policy, sequence, result.target, result.focus))
+        result.text = sample_text(text_window, &result.text_len, &result.exact);
+    else
+        result.text = TEXT_SKIPPED;
     return result;
 }
 
@@ -150,7 +155,8 @@ static void emit_sample(ULONG sequence, Sample sample) {
     out = append(out, " tid="); out = decimal(out, sample.target_tid);
     out = append(out, " pid="); out = decimal(out, sample.target_pid);
     out = append(out, " text=");
-    out = append(out, sample.text == TEXT_OK ? "ok" :
+    out = append(out, sample.text == TEXT_SKIPPED ? "skipped" :
+                      sample.text == TEXT_OK ? "ok" :
                       sample.text == TEXT_TIMEOUT ? "timeout" : "error");
     out = append(out, " len="); out = decimal(out, sample.text_len);
     out = append(out, " exact="); out = decimal(out, sample.exact);
@@ -162,6 +168,18 @@ static void emit_sample(ULONG sequence, Sample sample) {
     emit(line);
 }
 
+static void sleep_sample_interval(void) {
+    int64_t interval = SAMPLE_INTERVAL_100NS;
+    NTSTATUS status = NtDelayExecution(0, &interval);
+    if (status < 0) {
+        char line[96], *cursor = append(line, "[focus-observer] FAIL DELAY status=");
+        cursor = hex_pointer(cursor, (ULONG)status);
+        *cursor = 0;
+        emit(line);
+        terminate(status);
+    }
+}
+
 void WinMainCRTStartup(void) {
     ULONG_PTR pid = 0;
     NTSTATUS status = own_pid(&pid);
@@ -169,27 +187,29 @@ void WinMainCRTStartup(void) {
         emit("[focus-observer] FAIL PID-QUERY");
         terminate(status);
     }
+    FocusSamplingPolicy policy = {0};
+    Sample previous = {0};
+    for (ULONG attempt = 0; attempt < MAX_BASELINE_ATTEMPTS; ++attempt) {
+        previous = sample_gui(&policy, 0);
+        if (policy.initialized) break;
+        if (attempt + 1 < MAX_BASELINE_ATTEMPTS) sleep_sample_interval();
+    }
+    if (!policy.initialized) {
+        emit("[focus-observer] FAIL NO-DESKTOP-TARGET");
+        terminate((NTSTATUS)0xc0000001);
+    }
     char ready[96], *out = append(ready, "[focus-observer] READY pid=");
     out = decimal(out, pid);
     *out = 0;
     emit(ready);
+    emit_sample(0, previous);
 
-    Sample previous = {0};
-    for (ULONG sequence = 0; sequence < MAX_SAMPLES; ++sequence) {
-        Sample current = sample_gui();
-        if (sequence == 0 || changed(current, previous)
-            || sequence % PERIODIC_RECEIPT_SAMPLES == 0)
+    for (ULONG sequence = 1; sequence < MAX_SAMPLES; ++sequence) {
+        sleep_sample_interval();
+        Sample current = sample_gui(&policy, sequence);
+        if (changed(current, previous) || sequence % PERIODIC_RECEIPT_SAMPLES == 0)
             emit_sample(sequence, current);
         previous = current;
-        int64_t interval = SAMPLE_INTERVAL_100NS;
-        status = NtDelayExecution(0, &interval);
-        if (status < 0) {
-            char line[96], *cursor = append(line, "[focus-observer] FAIL DELAY status=");
-            cursor = hex_pointer(cursor, (ULONG)status);
-            *cursor = 0;
-            emit(line);
-            terminate(status);
-        }
     }
     emit("[focus-observer] END SAMPLE-LIMIT");
     terminate(0);

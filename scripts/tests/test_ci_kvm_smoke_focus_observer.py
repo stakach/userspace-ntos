@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 from scripts.ci_kvm_focus_observer import FocusObserverTracker
@@ -28,6 +29,29 @@ def script():
 
 
 class FocusObserverReceiptTests(unittest.TestCase):
+    def test_boot_sized_serial_is_scanned_once_before_start_input(self):
+        # A real desktop boot has tens of thousands of unrelated serial lines before READY.
+        # The runner polls the whole existing file at Start, so per-line tail copies would
+        # delay input quadratically despite the observer publishing only two receipts.
+        line = b"[kernel] " + b"x" * 110 + b"\n"
+        before_ready = line * 60_000
+        before_sample = line * 60_000
+        contents = before_ready + READY + before_sample + SAMPLE
+        expected_ready_end = len(before_ready) + len(READY)
+        expected_sample_end = len(contents)
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "boot.log"
+            serial.write_bytes(contents)
+            tracker = FocusObserverTracker()
+            start = time.perf_counter()
+            self.assertEqual(tracker.poll(serial), 41)
+            elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 3.0,
+                        "boot-sized serial must not copy the remaining tail for every line")
+        self.assertEqual(tracker.ready_serial_end, expected_ready_end)
+        self.assertEqual(len(tracker.samples), 1)
+        self.assertEqual(tracker.samples[0].serial_end, expected_sample_end)
+
     def test_incremental_ready_and_bounded_sample_keep_exact_identity(self):
         tracker = FocusObserverTracker()
         tracker.feed(b"other serial line\n" + READY[:-3])
@@ -51,6 +75,26 @@ class FocusObserverReceiptTests(unittest.TestCase):
         self.assertEqual(tracker.samples[0].text, "timeout")
         self.assertEqual(tracker.samples[0].gui, "error")
         self.assertFalse(tracker.samples[0].exact)
+
+    def test_skipped_text_request_is_distinct_from_empty_error_and_timeout(self):
+        observed = {}
+        for text in ("skipped", "ok", "error", "timeout"):
+            with self.subTest(text=text):
+                tracker = FocusObserverTracker()
+                receipt = SAMPLE.replace(b"text=ok len=7 exact=1",
+                                         f"text={text} len=0 exact=0".encode("ascii"))
+                tracker.feed(READY + receipt)
+                sample = tracker.samples[0]
+                self.assertEqual((sample.text, sample.length, sample.exact),
+                                 (text, 0, False))
+                observed[text] = sample.text
+        self.assertEqual(len(set(observed.values())), 4)
+        for value in (b"text=skipped len=1 exact=0",
+                      b"text=skipped len=7 exact=1"):
+            with self.subTest(invalid=value), self.assertRaisesRegex(
+                    ValueError, "invalid focus observer text witness"):
+                tracker = FocusObserverTracker()
+                tracker.feed(READY + SAMPLE.replace(b"text=ok len=7 exact=1", value))
 
     def test_guest_text_contents_are_not_an_accepted_receipt_field(self):
         tracker = FocusObserverTracker()
@@ -94,7 +138,7 @@ class FocusObserverInputGateTests(unittest.TestCase):
             runner.advance(0.0)
             self.assertEqual(runner.index, 2)
             self.assertFalse(input_batches)
-            clock[0] = 31.0
+            clock[0] = 46.0
             runner.advance(clock[0])
             self.assertTrue(runner.halted)
             self.assertFalse(input_batches)
