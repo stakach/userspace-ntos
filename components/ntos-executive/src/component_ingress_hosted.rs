@@ -291,15 +291,9 @@ pub(crate) unsafe fn trace_ifeo_root_receive() {
     }
 }
 
-/// Equality witness for one delivered win32k Call. The move-only `ExternalIngress` and its
-/// physical Reply remain in `CALLS`; possession of this ticket grants no Reply authority.
-#[must_use = "revalidate the original Call before entering or deferring win32k"]
-pub(crate) struct HostedWin32kPreentryTicket {
-    binding: Binding,
-    admission: ExternalAdmissionKey,
-    info: u64,
-    service_number: u64,
-}
+/// The physical Reply remains in CALLS; this typed witness grants no Reply authority.
+pub(crate) type HostedWin32kPreentryTicket =
+    nt_user_host::win32k_busy_handback::Win32kBusyTicket<crate::HostedThreadRole>;
 
 /// Read the original, still-delivered native Call before any win32k argument staging. The
 /// message and Reply binding are checked together because a badge or numeric cap alone is not
@@ -348,7 +342,8 @@ pub(crate) unsafe fn mint_hosted_win32k_preentry_ticket(
 ) -> Result<HostedWin32kPreentryTicket, Error> {
     let (binding, admission, info) =
         exact_delivered_win32k_preentry(reply, badge, service_number)?;
-    Ok(HostedWin32kPreentryTicket { binding, admission, info, service_number })
+    let key = HandoffKey::new(binding, admission).ok_or(Error::Admission)?;
+    Ok(HostedWin32kPreentryTicket::new(key, info, service_number))
 }
 
 pub(crate) unsafe fn revalidate_hosted_win32k_preentry_ticket(
@@ -359,8 +354,9 @@ pub(crate) unsafe fn revalidate_hosted_win32k_preentry_ticket(
 ) -> Result<(), Error> {
     let (binding, admission, info) =
         exact_delivered_win32k_preentry(reply, badge, service_number)?;
-    if binding != ticket.binding || admission != ticket.admission
-        || info != ticket.info || service_number != ticket.service_number
+    let key = HandoffKey::new(binding, admission).ok_or(Error::Admission)?;
+    if key != ticket.key()
+        || info != ticket.info() || service_number != ticket.service_number()
     {
         return Err(Error::Admission);
     }

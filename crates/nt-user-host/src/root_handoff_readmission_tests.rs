@@ -1,8 +1,10 @@
 use super::*;
 use crate::process_identity::{ProcessGeneration, ProcessIdentity};
+use crate::win32k_busy_handback::Win32kBusyTicket;
 use nt_component_suspension::{
     ComponentIngress, ComponentSuspensionLanes, IngressReceiveDisposition, IngressReceiver,
-    IngressReplyObservation, IngressReplyPool, ReplyBindingObservation,
+    IngressReplyObservation, IngressReplyPool, IpcBufferSnapshot, ReceivedMessage,
+    ReplyBindingObservation,
 };
 
 fn spare_free(_: u64) -> Result<ReplyBindingObservation, u8> {
@@ -68,6 +70,29 @@ fn key_requires_exact_caller_and_issued_admission() {
     let mut retired = binding();
     retired.process = ProcessIdentity::empty();
     assert!(HandoffKey::new(retired, held.call.admission_key()).is_none());
+}
+
+#[test]
+fn win32k_busy_ticket_requires_the_original_admission_and_both_message_views() {
+    let held = Held::new(127);
+    let other = Held::new(137);
+    let ticket = Win32kBusyTicket::new(held.key(), 0x456005, 0x1002);
+    let message = |info, service_number| ReceivedMessage::new(
+        binding().badge, info, [service_number, 0, 0, 0],
+        IpcBufferSnapshot::capture(|_| 0),
+    );
+    let original = message(0x456005, 0x1002);
+    assert!(ticket.matches(0x456005, 0x1002, held.key(), &original));
+    assert!(!ticket.matches(0x456005, 0x1002, other.key(), &original));
+    assert!(!ticket.matches(0x457005, 0x1002, held.key(), &original));
+    assert!(!ticket.matches(0x456005, 0x1003, held.key(), &original));
+    assert!(!ticket.matches(0x456005, 0x1002, held.key(), &message(0x457005, 0x1002)));
+    assert!(!ticket.matches(0x456005, 0x1002, held.key(), &message(0x456005, 0x1003)));
+    let wrong_badge = ReceivedMessage::new(
+        binding().badge + 1, 0x456005, [0x1002, 0, 0, 0],
+        IpcBufferSnapshot::capture(|_| 0),
+    );
+    assert!(!ticket.matches(0x456005, 0x1002, held.key(), &wrong_badge));
 }
 
 #[test]

@@ -124,6 +124,7 @@ pub mod slot_recycle;
 pub mod frame_recycle;
 pub mod syscall_caller;
 pub mod thread_binding;
+pub mod win32k_busy_handback;
 pub mod hosted_priority;
 pub mod thread_priority_transition;
 pub mod thread_physical_placement;
