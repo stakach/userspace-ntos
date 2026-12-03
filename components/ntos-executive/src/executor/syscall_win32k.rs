@@ -405,8 +405,16 @@ pub(super) unsafe fn syscall_win32k_route(
                     lp.msg.m0, error, preentry_current, returned.is_ok(),
                 );
                 if let Err(refusal) = returned {
-                    // Only a selected Receive child has no row to return to. Receiving now would
-                    // drop its Reply, and dispatching would write over the holder: fail fast.
+                    print_str(b"[w32k-page-authority] refused current info/m0/reply/preentry-ticket/preentry-current=");
+                    for value in [lp.msg.mi, lp.msg.m0,
+                        local().reply_main_slot.load(Ordering::Relaxed),
+                        u64::from(preentry.is_some()), u64::from(preentry_current)] {
+                        print_u64(value);
+                        print_str(b"/");
+                    }
+                    print_str(b"\n");
+                    // Without an exact handback owner, receiving would drop this Reply and
+                    // dispatching would write over the current page holder: fail fast.
                     print_str(b"[w32k-page-authority] root ingress refused an unreturnable Call ingress-error=");
                     print_u64(refusal as u64);
                     print_str(b"\n");

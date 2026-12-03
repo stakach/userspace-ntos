@@ -1312,6 +1312,20 @@ unsafe fn defer_hosted_delivery_inner(
         && !busy_win32k
         && parked_parent.is_none()
     {
+        let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref().unwrap();
+        let call = row.call.as_ref().unwrap();
+        print_str(b"[hosted-defer-row-refusal] info/m0/reply/seq/delivered/ack/receive/root/page-held=");
+        for value in [
+            call.message().info(), call.message().word(0).unwrap_or(u64::MAX),
+            call.reply(), call.admission_sequence(), u64::from(row.delivered),
+            u64::from(call.is_acknowledged()), u64::from(row.receive_settlement.is_some()),
+            u64::from(row.root_ingress.is_some()),
+            u64::from(crate::service_sec_image::component_shared_publication_is_busy()),
+        ] {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
         trace_defer_physical_refusal(b"no-handback-owner", reply, badge,
             binding.tcb, admission_sequence, 0, busy_win32k);
         return Err(Error::PhysicalIdentity);

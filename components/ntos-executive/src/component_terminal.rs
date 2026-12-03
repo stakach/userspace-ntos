@@ -787,14 +787,20 @@ unsafe fn process_output(
         }
         _ => nt_user_callback::CompletedEffect::Uncertain,
     };
-    if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
-        && effect != nt_user_callback::CompletedEffect::Settled
+    if effect != nt_user_callback::CompletedEffect::Settled
+        && (dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
+            || dispatch.ssn == 0x11d9)
     {
         let mut record = nt_printf::record::RecordBuffer::<256>::new();
+        let label = if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
+            "ntuser-real-output"
+        } else {
+            "win32k-output-refusal"
+        };
         let _ = writeln!(record,
-            "[ntuser-real-output] dispatch={} status=0x{:x} return={:?} effect={:?} arg-lease={}",
+            "[{label}] dispatch={} ssn=0x{:x} status=0x{:x} return={:?} effect={:?} arg-lease={}",
             dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
-            dispatch.status, dispatch.dispatch_return, effect,
+            dispatch.ssn, dispatch.status, dispatch.dispatch_return, effect,
             dispatch.arg_lease().is_some(),
         );
         sel4_rt::print_record(record.bytes());

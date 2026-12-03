@@ -366,15 +366,27 @@ pub(crate) unsafe fn copy_back_completed(
     scratch_base: u64,
 ) -> nt_user_callback::CompletedEffect {
     use nt_user_callback::CompletedEffect;
+    let trace_refusal = |reason: &[u8]| {
+        if ssn == 0x11d9 {
+            print_str(b"[win32k-output-refusal] stage=staged-copyback reason=");
+            print_str(reason);
+            print_str(b" dispatch=");
+            print_u64(dispatch_id);
+            print_str(b"\n");
+        }
+    };
     if parked().failed_retention() {
+        trace_refusal(b"failed-retention");
         return CompletedEffect::Uncertain;
     }
     if parked().is_quarantined(dispatch_id) {
+        trace_refusal(b"quarantined");
         return CompletedEffect::Uncertain;
     }
     // A scalar status alone is not proof that this provider lane returned. Do not enter a
     // caller write until its physical completion receipt matches the value being copied.
     if returned.and_then(nt_user_callback::DispatchReturn::handler_value) != Some(result) {
+        trace_refusal(b"return-mismatch");
         let _ = parked().quarantine(dispatch_id);
         return CompletedEffect::Uncertain;
     }
@@ -389,10 +401,17 @@ pub(crate) unsafe fn copy_back_completed(
                 Err(_) if matches!(plan,
                     StagedOutput::ClassInfo(_) | StagedOutput::ClassName(_) | StagedOutput::AtomName(_)) =>
                     CompletedEffect::ClassOutputWriteEntered,
-                Err(_) => CompletedEffect::Uncertain,
+                Err(error) => {
+                    trace_refusal(match error {
+                        CopyBackFailed::BeforeClientWrite => b"before-client-write",
+                        CopyBackFailed::WriteEntered => b"client-write-entered",
+                    });
+                    CompletedEffect::Uncertain
+                }
             }
         }
         Some(Err(TakeError::Uncaptured | TakeError::Quarantined | TakeError::AdmissionFailed)) => {
+            trace_refusal(b"capture-missing");
             print_str(b"[win32k-staged-output] completed dispatch lost its staged output id=");
             print_u64(dispatch_id);
             print_str(b" pi=");
