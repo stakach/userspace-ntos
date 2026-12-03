@@ -95,23 +95,7 @@ fn restore_step_code(step: Option<Result<RestoreStep, runtime::Error>>) -> u64 {
 }
 
 fn physical_error_code(error: runtime::Error) -> u64 {
-    match error {
-        runtime::Error::Initialization => 1,
-        runtime::Error::Source => 2,
-        runtime::Error::Capacity => 3,
-        runtime::Error::Publication => 4,
-        runtime::Error::UnknownPeer => 5,
-        runtime::Error::PhysicalIdentity => 6,
-        runtime::Error::Startup => 7,
-        runtime::Error::Receive => 8,
-        runtime::Error::Retain => 9,
-        runtime::Error::Protocol => 10,
-        runtime::Error::Fault => 11,
-        runtime::Error::Admission => 12,
-        runtime::Error::Adoption => 15,
-        runtime::Error::Reply => 13,
-        runtime::Error::Retirement => 14,
-    }
+    error.diagnostic_code() + 1
 }
 
 fn lane_error_code(error: nt_component_suspension::LaneError) -> u64 {

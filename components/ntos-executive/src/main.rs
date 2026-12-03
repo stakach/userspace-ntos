@@ -3241,6 +3241,7 @@ const DELAY_TIMER_SOURCE_WIN32K_FILE_OBJECT_DEVICE_NAME: u64 = 64;
 const DELAY_TIMER_SOURCE_SOURCE_PNP_CAPTURE: u64 = 65;
 const DELAY_TIMER_SOURCE_SOURCE_IOCTL_CAPTURE: u64 = 66;
 const DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE: u64 = 67;
+const DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY: u64 = 68;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
@@ -17676,6 +17677,7 @@ unsafe fn delay_timer_next_deadline(
         component_resume: service_sec_image::component_resume::next_deadline(&handler.pm),
         root_add_device: service_sec_image::root_add_device_retry_deadline(),
         root_queued_callback: service_sec_image::root_queued_callback_retry_deadline(),
+        root_receive_restore: service_sec_image::root_receive_restore_retry_deadline(),
         primary_alias: service_sec_image::primary_alias_retry_deadline(),
         hosted_spawn_abort: hosted_spawn_uncertainty::next_deadline(),
     })
@@ -18419,6 +18421,24 @@ unsafe fn ack_parked_queued_callback_retry_timer() -> Result<(), nt_status::NtSt
     let _ = service_sec_image::root_queued_callback_retry_wake_due(monotonic_time_100ns());
     TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
     delay_timer_ack_irq()
+}
+
+/// ACK the physical one-shot while the Parent holds all provider projections.
+unsafe fn ack_parked_receive_restore_retry_timer() -> Result<(), nt_status::NtStatus> {
+    let _delivery = TIMER_DELIVERY_GATE.try_enter()
+        .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+    LAST_REARM_AUTHORITY.invalidate();
+    let _ = service_sec_image::root_receive_restore_retry_wake_due(monotonic_time_100ns());
+    TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
+    delay_timer_ack_irq()
+}
+
+/// The notification cap has no hosted endpoint Calls or physical Reply to admit.
+unsafe fn receive_parked_receive_restore_notification()
+    -> Result<u64, nt_status::NtStatus>
+{
+    let notification = executive_event_notification()?;
+    Ok(ep_recv_full(notification).0)
 }
 
 unsafe fn delay_timer_interrupt_claimed(

@@ -378,10 +378,17 @@ unsafe fn publish_root_maintenance_shared_return(
 }
 
 pub(super) unsafe fn drain_shared_returns() -> u64 {
+    drain_shared_returns_for(None)
+}
+
+/// When a Receive child is retained, only its exact blocking lane may make progress.
+unsafe fn drain_shared_returns_for(exact: Option<(LaneDispatchIdentity, u64)>) -> u64 {
     let mut completed = 0;
     for index in 0..COMPONENT_EXECUTION_LANE_CAPACITY {
         let Some(pending) = (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].as_ref()
         else { continue };
+        if exact.is_some_and(|(dispatch, reply)|
+            pending.dispatch != dispatch || pending.reply != reply) { continue; }
         if !pending.ready {
             let maintenance_ticket = pending.maintenance_ticket;
             let nested_ticket = pending.nested_ticket;
@@ -872,13 +879,43 @@ pub(super) unsafe fn drain(
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
 ) -> u64 {
-    let mut retired = drain_shared_returns();
+    drain_for(nt_handler, procs, pfilled, None)
+}
+
+pub(super) unsafe fn drain_exact_page_holder(
+    nt_handler: &mut ExecNtHandler,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    page: nt_user_callback::SharedPageLeaseIdentity,
+    dispatch: LaneDispatchIdentity,
+) -> u64 {
+    drain_for(nt_handler, procs, pfilled, Some((page, dispatch)))
+}
+
+unsafe fn drain_for(
+    nt_handler: &mut ExecNtHandler,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    exact: Option<(nt_user_callback::SharedPageLeaseIdentity, LaneDispatchIdentity)>,
+) -> u64 {
+    // A preexisting shared-return row has no page/client identity, so an exact Receive
+    // blocker may not infer its ownership from a lane epoch alone.
+    let mut retired = if exact.is_some() { 0 } else { drain_shared_returns_for(None) };
     let mut cursor = None;
     while let Some(identity) =
         (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).next_terminal_if(|identity, terminal| {
             terminal.frame.continuation.hosted().is_some_and(|hosted| {
                 hosted.return_target.can_resume()
             })
+                && exact.is_none_or(|(page, dispatch)| {
+                    identity.lane() == page.dispatch.lane
+                        && (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+                            .active_dispatch_identity(identity.lane()) == Ok(Some(dispatch))
+                        && terminal.frame.owner.dispatch_id == page.dispatch.dispatch_id
+                        && terminal.frame.continuation.hosted().is_some_and(|hosted| {
+                            crate::component_resume::pending_is_page_holder(hosted.pending, page)
+                        })
+                })
                 && cursor.is_none_or(|cursor| {
                     (terminal.frame.admission_sequence, identity.lane().index) > cursor
                 })
@@ -1310,7 +1347,10 @@ pub(super) unsafe fn drain(
                 RETIRED.fetch_add(1, Ordering::Relaxed);
                 retired += 1;
                 if shared.is_some() {
-                    retired += drain_shared_returns();
+                    // The exact terminal above just published this row. Its physical Reply
+                    // and lane dispatch bind the immediate post-publication drain to it.
+                    retired += drain_shared_returns_for(
+                        exact.map(|(_, dispatch)| (dispatch, reply_object)));
                 }
                 cursor = Some(order);
             }

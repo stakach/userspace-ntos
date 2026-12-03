@@ -111,6 +111,10 @@ pub(crate) use hosted::{trace_ifeo_open_miss, trace_ifeo_miss_census, trace_ifeo
 const RETAINED_CALL_CAPACITY: usize = 256;
 const PEER_CAPACITY: usize = 256;
 
+/// Equality witness for the selected child whose page claim was refused. The host contract
+/// owns its retry identity; the retained native row still owns admission and Reply authority.
+pub(crate) type ReceivePageBlocker = nt_user_host::receive_page_progress::ReceivePageProgressKey;
+
 #[derive(Debug)]
 pub(crate) enum Error {
     Initialization,
@@ -125,9 +129,36 @@ pub(crate) enum Error {
     Protocol,
     Fault,
     Admission,
+    /// The selected Receive owns its child, but another exact dispatch holds the page.
+    PageBusy(ReceivePageBlocker),
     Reply,
     Retirement,
     Adoption,
+}
+
+impl Error {
+    /// Stable diagnostic ordering from the original fieldless error, with page contention
+    /// appended. Keeping the mapping explicit lets PageBusy carry its exact child identity.
+    pub(crate) fn diagnostic_code(&self) -> u64 {
+        match self {
+            Self::Initialization => 0,
+            Self::Source => 1,
+            Self::Capacity => 2,
+            Self::Publication => 3,
+            Self::UnknownPeer => 4,
+            Self::PhysicalIdentity => 5,
+            Self::Startup => 6,
+            Self::Receive => 7,
+            Self::Retain => 8,
+            Self::Protocol => 9,
+            Self::Fault => 10,
+            Self::Admission => 11,
+            Self::Reply => 12,
+            Self::Retirement => 13,
+            Self::Adoption => 14,
+            Self::PageBusy(_) => 15,
+        }
+    }
 }
 
 /// The adoption result is diagnostic evidence. In particular, recycling a

@@ -110,11 +110,14 @@ pub(crate) unsafe fn stack_guard_fault_candidate(
 }
 
 pub(crate) enum ReceivePumpCompletion {
-    Restored(ProviderWaitPumpCompletion),
+    Restored(ProviderWaitPumpCompletion, crate::service_sec_image::GuiCallbackTransfer),
     Reparked(PendingReceiveDispatch),
     ServiceReparked(PendingServiceWaitDispatch),
-    CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
+    CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
+        crate::service_sec_image::GuiCallbackTransfer),
     Deferred(runtime::ReceiveSettlementBoundary),
+    /// Physical parent or page restoration has an uncertain effect; exact owners remain fenced.
+    Fenced,
 }
 
 pub(crate) enum ServiceWaitPumpCompletion {
@@ -1491,30 +1494,90 @@ pub(crate) unsafe fn resume_root_ingress_after_unwind_receive(
     result
 }
 
+/// Restore the physical parent first, then borrow its exact page claim for one page effect.
+/// The Parent retains both resources through any refusal; only an acknowledged page write
+/// releases the pre-reserved callback transfer to the continuing pump.
+pub(crate) enum ReceivePageRestoreOutcome {
+    Ready(crate::service_sec_image::GuiCallbackTransfer),
+    Deferred(runtime::ReceiveSettlementBoundary),
+    Fenced,
+}
+
+unsafe fn restore_claimed_receive_page(
+    pending: &PendingReceiveDispatch,
+    mut boundary: runtime::ReceiveSettlementBoundary,
+) -> ReceivePageRestoreOutcome {
+    let key = boundary.key;
+    if key.parent != pending.yielded.parent || key.child != pending.yielded.child
+        || boundary.parent.as_ref().map(|parent| parent.identity()) != Some(key.parent)
+    {
+        if let Some(parent) = boundary.parent.as_ref() {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(parent.ticket());
+        }
+        return ReceivePageRestoreOutcome::Fenced;
+    }
+    let restore = if boundary.restore_pending {
+        match boundary.parent.as_ref() {
+            Some(parent) => runtime::nested::restore_pending_claimed_receive_parent(parent.ticket(), key),
+            None => return ReceivePageRestoreOutcome::Fenced,
+        }
+    } else {
+        runtime::nested::restore_claimed_receive_parent(&mut boundary.parent, key)
+    };
+    let ticket = match restore {
+        Ok(runtime::nested::ClaimedReceiveParentRestore::Restored(ticket)) => ticket,
+        Ok(runtime::nested::ClaimedReceiveParentRestore::NoEffectPending(_)) => {
+            boundary.restore_pending = true;
+            return ReceivePageRestoreOutcome::Deferred(boundary);
+        }
+        Ok(runtime::nested::ClaimedReceiveParentRestore::Fenced(ticket)) => {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(ticket);
+            return ReceivePageRestoreOutcome::Fenced;
+        }
+        Err(_) => {
+            if let Some(parent) = boundary.parent.as_ref() {
+                let _ = runtime::nested::quarantine_claimed_receive_parent(parent.ticket());
+            }
+            return ReceivePageRestoreOutcome::Fenced;
+        }
+    };
+    let page = runtime::nested::with_restored_receive_page_claim(ticket, key, |claim| {
+        select_and_restore_claimed_receive_snapshot(
+            pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
+            claim,
+        )
+    });
+    if !matches!(page, Ok(SharedResumeSelection::Applied)) {
+        if runtime::nested::quarantine_receive_page_restore(ticket, key).is_err() {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(ticket);
+        }
+        return ReceivePageRestoreOutcome::Fenced;
+    }
+    let resources = match runtime::nested::take_and_ack_restored_receive_resources(ticket, key) {
+        Ok(resources) => resources,
+        Err(_) => {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(ticket);
+            return ReceivePageRestoreOutcome::Fenced;
+        }
+    };
+    ReceivePageRestoreOutcome::Ready(resources.callback_transfer)
+}
+
 pub(crate) unsafe fn resume_suspended_receive_component(
     pending: PendingReceiveDispatch,
-    mut boundary: runtime::ReceiveSettlementBoundary,
+    boundary: runtime::ReceiveSettlementBoundary,
 ) -> ReceivePumpCompletion {
-    if boundary.parent.as_ref().map(|parent| parent.identity()) != Some(pending.yielded.parent) {
-        return ReceivePumpCompletion::Deferred(boundary);
-    }
-    if runtime::nested::restore(&mut boundary.parent).is_err() {
-        return ReceivePumpCompletion::Deferred(boundary);
-    }
+    let callback_transfer = match restore_claimed_receive_page(&pending, boundary) {
+        ReceivePageRestoreOutcome::Ready(callback_transfer) => callback_transfer,
+        ReceivePageRestoreOutcome::Deferred(boundary) => return ReceivePumpCompletion::Deferred(boundary),
+        ReceivePageRestoreOutcome::Fenced => return ReceivePumpCompletion::Fenced,
+    };
     trace_receive_phase(
         b"parent-restored",
         pending.yielded.parent,
         pending.yielded.child,
         pending.yielded.owner,
     );
-    if !select_and_restore_shared_resume_snapshot(
-        pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
-    ).1
-    {
-        return ReceivePumpCompletion::Restored(ProviderWaitPumpCompletion::Failed(
-            nt_process::STATUS_INVALID_PARAMETER as i32,
-        ));
-    }
     let channel = pending.snapshot.channel;
     let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
     core::ptr::write(
@@ -1537,13 +1600,13 @@ pub(crate) unsafe fn resume_suspended_receive_component(
         Err(status) => {
             return ReceivePumpCompletion::Restored(ProviderWaitPumpCompletion::Failed(
                 status as i32,
-            ))
+            ), callback_transfer)
         }
     };
     settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
         b"receive-resume");
     if pump.provider_wait_capture_refusal.is_some() {
-        return ReceivePumpCompletion::CaptureRefused(pending, pump, channel);
+        return ReceivePumpCompletion::CaptureRefused(pending, pump, channel, callback_transfer);
     }
     if let Some(yielded) = pump.receive_yield() {
         return ReceivePumpCompletion::Reparked(PendingReceiveDispatch {
@@ -1611,7 +1674,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             pump,
         )
     };
-    ReceivePumpCompletion::Restored(completion)
+    ReceivePumpCompletion::Restored(completion, callback_transfer)
 }
 
 /// Continue a root-parked win32k syscall after its exact external service Reply and lane

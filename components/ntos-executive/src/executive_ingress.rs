@@ -11,6 +11,8 @@ const ROOT_THREAD_CAP: u64 = 1;
 pub(crate) enum ReceiveOutcome {
     Message((u64, u64, u64, u64, u64, u64)),
     OuterBoundary(runtime::ReceiveSettlementBoundary),
+    /// The child and parent remain retained while another exact dispatch owns the page.
+    PageBusy(runtime::ReceivePageBlocker),
     /// The current Reply remains owned after a refused or uncertain release.
     RetainedFailure,
 }
@@ -22,6 +24,9 @@ impl ReceiveOutcome {
             Self::Message(message) => message,
             Self::OuterBoundary(_) => {
                 panic!("receive continuation requires the outer service boundary")
+            }
+            Self::PageBusy(_) => {
+                panic!("page-blocked receive requires the outer service boundary")
             }
             Self::RetainedFailure => {
                 panic!("retained ingress requires the outer service boundary")
@@ -238,6 +243,7 @@ pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
     match runtime::take_outer_boundary() {
         Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
         Ok(None) => {}
+        Err(runtime::Error::PageBusy(blocker)) => return ReceiveOutcome::PageBusy(blocker),
         Err(_) => {
             print_str(b"[ingress-receive-error] child settlement retained\n");
             return ReceiveOutcome::RetainedFailure;
@@ -265,6 +271,7 @@ pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
         match runtime::take_outer_boundary() {
             Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
             Ok(None) => {}
+            Err(runtime::Error::PageBusy(blocker)) => return ReceiveOutcome::PageBusy(blocker),
             Err(_) => {
                 print_str(b"[ingress-receive-error] child settlement retained\n");
                 return ReceiveOutcome::RetainedFailure;

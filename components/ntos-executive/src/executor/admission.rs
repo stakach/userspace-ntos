@@ -183,6 +183,7 @@ pub(super) unsafe fn admit<'a>(
         );
         match outcome {
             crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
+                lp.ingress.receive_page_progress.clear();
                 lp.ingress.receive_boundary = Some(boundary);
                 return ControlFlow::Break(Turn::Next);
             }
@@ -191,6 +192,10 @@ pub(super) unsafe fn admit<'a>(
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"receive-child-ack-retained");
                 return ControlFlow::Break(Turn::Exit);
+            }
+            crate::executive_ingress::ReceiveOutcome::PageBusy(blocker) => {
+                return ControlFlow::Break(super::loop_receive::page_busy_turn(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, blocker));
             }
             crate::executive_ingress::ReceiveOutcome::Message(_) => panic!("Receive ACK requires exact settlement boundary"),
         }

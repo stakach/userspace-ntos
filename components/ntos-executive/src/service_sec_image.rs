@@ -12478,6 +12478,8 @@ pub(crate) unsafe fn service_sec_image(
             fault_ep,
             delay_queue,
             receive_boundary: None,
+            receive_restore_step: None,
+            receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
             root_add_device_turn,
             root_start_prerequisite,
             add_device_selection_evidence,
@@ -14852,6 +14854,80 @@ pub(crate) fn set_root_add_device_awaiting_lane(awaiting: bool) {
 static ROOT_QUEUED_CALLBACK_EXCLUSIVE: AtomicBool = AtomicBool::new(false);
 static ROOT_QUEUED_CALLBACK_RETRY_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static ROOT_QUEUED_CALLBACK_FAILURE_TRACE: AtomicU64 = AtomicU64::new(0);
+
+/// A claimed Receive Parent owns the root while its exact restore remains pending.
+static ROOT_RECEIVE_RESTORE_RETRY_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static ROOT_RECEIVE_RESTORE_UNCHANGED_WAKES: AtomicU64 = AtomicU64::new(0);
+const ROOT_RECEIVE_RESTORE_RETRY_100NS: u64 = 1_000_000;
+
+pub(crate) fn trace_receive_restore_stage(
+    previous: Option<nt_user_host::physical_execution_restore::RestoreStep>,
+    current: nt_user_host::physical_execution_restore::RestoreStep,
+) {
+    let unchanged = previous == Some(current);
+    let wakes = if unchanged {
+        ROOT_RECEIVE_RESTORE_UNCHANGED_WAKES.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        ROOT_RECEIVE_RESTORE_UNCHANGED_WAKES.store(0, Ordering::Relaxed);
+        0
+    };
+    if !unchanged || wakes <= 4 || wakes.is_power_of_two() {
+        print_str(b"[receive-restore] stage=");
+        print_u64(current as u64);
+        print_str(b" unchanged-wakes=");
+        print_u64(wakes);
+        print_str(b"\n");
+    }
+}
+
+pub(crate) fn root_receive_restore_retry_deadline() -> Option<u64> {
+    let deadline = ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.load(Ordering::Acquire);
+    (deadline != u64::MAX).then_some(deadline)
+}
+
+pub(crate) fn root_receive_restore_retry_wake_due(now: u64) -> u64 {
+    let Some(deadline) = root_receive_restore_retry_deadline() else { return 0 };
+    if now < deadline { return 0 }
+    u64::from(ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.compare_exchange(
+        deadline, u64::MAX, Ordering::AcqRel, Ordering::Acquire,
+    ).is_ok())
+}
+
+pub(crate) fn clear_root_receive_restore_retry() {
+    ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
+}
+
+/// Only the root notification may wake this retained Parent; it never receives an endpoint Call.
+unsafe fn prepare_parked_receive_restore_retry() -> bool {
+    let deadline = monotonic_time_100ns()
+        .saturating_add(ROOT_RECEIVE_RESTORE_RETRY_100NS)
+        .min(u64::MAX - 1);
+    ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.store(deadline, Ordering::Release);
+    if delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY) {
+        true
+    } else {
+        clear_root_receive_restore_retry();
+        false
+    }
+}
+
+/// Retain every receipt while the Parent is held. IRQ dispatch and other timer owners can
+/// enter providers, so both remain deferred until physical restoration has completed.
+unsafe fn service_parked_receive_restore_notification(
+    badge: u64,
+) -> Result<(), nt_status::NtStatus> {
+    if badge == COMPOSITE_SEND_ERROR_BADGE
+        || (!badge_has_delay_timer(badge) && hosted_irq_lines_from_badge(badge) == 0)
+    {
+        return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    }
+    let _ = driver_launch::latch_hosted_irq_badge(badge);
+    if badge_has_delay_timer(badge) {
+        ack_parked_receive_restore_retry_timer()?;
+        DELAY_TIMER_TICKS_PENDING.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(())
+}
 
 /// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow
 /// only the exact selector that claim's own row yields now; the turn keeps its deferred

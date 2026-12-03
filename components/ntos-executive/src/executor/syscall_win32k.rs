@@ -416,7 +416,7 @@ pub(super) unsafe fn syscall_win32k_route(
                     // Without an exact handback owner, receiving would drop this Reply and
                     // dispatching would write over the current page holder: fail fast.
                     print_str(b"[w32k-page-authority] root ingress refused an unreturnable Call ingress-error=");
-                    print_u64(refusal as u64);
+                    print_u64(refusal.diagnostic_code());
                     print_str(b"\n");
                     panic!("win32k root ingress found the shared page held and could not return the Call");
                 }

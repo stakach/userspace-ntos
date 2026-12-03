@@ -77,7 +77,9 @@ fn shared_hosted_terminal_keeps_exact_owner_until_final_call_completion() {
         }
     }
     let mut wiring = TerminalWiring::default();
-    wiring.visit_item_fn(function(&file, "drain"));
+    // The exact-page drain now shares the semantic completion path with the ordinary drain.
+    // Inspect the common worker, where the final shared retirement actually occurs.
+    wiring.visit_item_fn(function(&file, "drain_for"));
     assert!(wiring.shared, "hosted ACK must use exact shared semantic retirement");
     assert!(wiring.pending, "semantic retirement must retain its original route, epoch and Reply");
 
@@ -142,7 +144,7 @@ fn shared_hosted_terminal_keeps_exact_owner_until_final_call_completion() {
         }
     }
     let mut completion = CompletionWiring::default();
-    completion.visit_item_fn(function(&file, "drain_shared_returns"));
+    completion.visit_item_fn(function(&file, "drain_shared_returns_for"));
     assert!(completion.captured && completion.entered && completion.complete
         && !completion.wrong_order && completion.exact_route
         && completion.exact_dispatch && completion.exact_reply,

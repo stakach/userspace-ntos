@@ -39,52 +39,166 @@ pub(super) unsafe fn maintain(
     let hosted_loaded_images_ptr = lp.images.hosted_loaded_images_ptr;
     let reg = &mut *lp.images.reg;
     let ntdll = lp.images.ntdll;
-    // The previous turn's receive is still in the root IPC buffer, and its native tail is
-    // captured only below. Restores, alias retries, spawn redrives and teardowns can all invoke
-    // capabilities on this TCB (a kept dispatch's resume really receives), so they run with that
-    // message preserved (#420, #427).
-    crate::ipc_message::preserving_received(|| {
-        // Restores no continuation kept are root-owned (#333); retry them before admitting work.
-        drain_root_restores();
-        let queued_callback_fences_providers = root_queued_callback_exclusive_pending()
-            || crate::driver_launch::unsettled_queued_callback();
-        // A dependent service has already parked its Reply before publishing a queued worker.
-        // Start at most one worker here, on the outer root turn, after old root restores and
-        // before a new event is admitted. A held receive boundary or selected child must
-        // settle first; neither can be consumed by this startup pump.
-        if !queued_callback_fences_providers
-            && !root_add_device_exclusive_pending()
-            && lp.ingress.receive_boundary.is_none()
-            && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-        {
-            crate::driver_launch::hosted_provider_export_lane::drain_queued_startups();
-        }
-        #[cfg(not(feature = "mup-provider-kernel-only"))]
-        if !queued_callback_fences_providers {
-            service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
-        }
-        if !queued_callback_fences_providers {
-            hosted_spawn_uncertainty::redrive(&mut *delay_queue, &mut nt_handler);
-            // An exit callback still running in its provider continues here, at a root
-            // boundary, as does a ticket no earlier turn could enter (#420).
-            crate::process_terminal_receipt::drain_hosted_process_exit_notifications(&mut *nt_handler);
-            // Driver ZwTerminateProcess already applied Ps policy; reclaim its mechanisms here.
-            for (pi, identity) in crate::provider_process_termination::take() {
-                if nt_handler.capture_process_identity(pi as usize) == Some(identity) {
-                    super::loop_process_termination::teardown_remote_process(
-                        &mut *nt_handler, &mut *delay_queue, pi,
-                    );
+    // The claimed Receive Parent must restore before any other root work can enter a provider.
+    // Its notification-only wait retains every other maintenance receipt for the next turn.
+    if lp.ingress.receive_boundary.is_none() {
+        // The previous turn's receive is still in the root IPC buffer, and its native tail is
+        // captured only below. Restores, alias retries, spawn redrives and teardowns can all invoke
+        // capabilities on this TCB (a kept dispatch's resume really receives), so they run with that
+        // message preserved (#420, #427).
+        crate::ipc_message::preserving_received(|| {
+            // Restores no continuation kept are root-owned (#333); retry them before admitting work.
+            drain_root_restores();
+            let queued_callback_fences_providers = root_queued_callback_exclusive_pending()
+                || crate::driver_launch::unsettled_queued_callback();
+            // A dependent service has already parked its Reply before publishing a queued worker.
+            // Start at most one worker here, on the outer root turn, after old root restores and
+            // before a new event is admitted. A selected child must settle before this startup pump.
+            if !queued_callback_fences_providers
+                && !root_add_device_exclusive_pending()
+                && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+            {
+                crate::driver_launch::hosted_provider_export_lane::drain_queued_startups();
+            }
+            #[cfg(not(feature = "mup-provider-kernel-only"))]
+            if !queued_callback_fences_providers {
+                service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
+            }
+            if !queued_callback_fences_providers {
+                hosted_spawn_uncertainty::redrive(&mut *delay_queue, &mut nt_handler);
+                // An exit callback still running in its provider continues here, at a root
+                // boundary, as does a ticket no earlier turn could enter (#420).
+                crate::process_terminal_receipt::drain_hosted_process_exit_notifications(&mut *nt_handler);
+                // Driver ZwTerminateProcess already applied Ps policy; reclaim its mechanisms here.
+                for (pi, identity) in crate::provider_process_termination::take() {
+                    if nt_handler.capture_process_identity(pi as usize) == Some(identity) {
+                        super::loop_process_termination::teardown_remote_process(
+                            &mut *nt_handler, &mut *delay_queue, pi,
+                        );
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     crate::driver_launch::trace_pending_start_child_root_gate();
     // The previous iteration's event locals and borrows have ended. Restore before any
     // new maintenance or admission; refusal retains the boundary and cannot be replayed.
     if let Some(boundary) = lp.ingress.receive_boundary.take() {
-        if let Some(retained) = component_resume::run_receive(core::ptr::from_mut(&mut *nt_handler), boundary) {
-            let _retained = retained;
-            panic!("Receive restoration is retained; no replay or next ingress is permitted");
+        let previous_step = lp.ingress.receive_restore_step.take();
+        if let Some(expected) = previous_step {
+            let observed = boundary.parent.as_ref().and_then(|parent| {
+                crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+                    claimed_receive_restore_step(parent.ticket(), boundary.key).ok()
+            });
+            if observed != Some(expected) {
+                if let Some(parent) = boundary.parent.as_ref() {
+                    let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+                        quarantine_claimed_receive_parent(parent.ticket());
+                }
+                lp.ingress.receive_boundary = Some(boundary);
+                clear_root_receive_restore_retry();
+                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                lp.exit.stop_ssn = 0;
+                lp.exit.record(b"receive-parent-stage-changed");
+                return ControlFlow::Break(Turn::Exit);
+            }
+        }
+        match component_resume::run_receive(core::ptr::from_mut(&mut *nt_handler), boundary) {
+            Ok(Some(retained)) => {
+                // A physical no-effect refusal keeps every resource in the exact Parent row.
+                // Validate that row before sleeping; a timer badge, not a tight root turn,
+                // authorizes the next attempt at this already-Resuming frame.
+                if retained.restore_pending {
+                    let step = retained.parent.as_ref().and_then(|parent| {
+                        crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+                            claimed_receive_restore_step(parent.ticket(), retained.key).ok()
+                    });
+                    let Some(step) = step else {
+                        if let Some(parent) = retained.parent.as_ref() {
+                            let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+                                quarantine_claimed_receive_parent(parent.ticket());
+                        }
+                        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                        lp.exit.stop_ssn = 0;
+                        lp.exit.record(b"receive-parent-stage-fenced");
+                        clear_root_receive_restore_retry();
+                        return ControlFlow::Break(Turn::Exit);
+                    };
+                    trace_receive_restore_stage(previous_step, step);
+                    lp.ingress.receive_restore_step = Some(step);
+                } else {
+                    lp.ingress.receive_restore_step = None;
+                }
+                lp.ingress.receive_boundary = Some(retained);
+                if !prepare_parked_receive_restore_retry() {
+                    if let Some(parent) = lp.ingress.receive_boundary.as_ref()
+                        .and_then(|boundary| boundary.parent.as_ref())
+                    {
+                        let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+                            quarantine_claimed_receive_parent(parent.ticket());
+                    }
+                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    lp.exit.stop_ssn = 0;
+                    lp.exit.record(b"receive-retry-shot-unavailable");
+                    clear_root_receive_restore_retry();
+                    return ControlFlow::Break(Turn::Exit);
+                }
+                let received = match receive_parked_receive_restore_notification() {
+                    Ok(received) => received,
+                    Err(_) => {
+                        if let Some(parent) = lp.ingress.receive_boundary.as_ref()
+                            .and_then(|boundary| boundary.parent.as_ref())
+                        {
+                            let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+                                quarantine_claimed_receive_parent(parent.ticket());
+                        }
+                        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                        lp.exit.stop_ssn = 0;
+                        lp.exit.record(b"receive-notification-unavailable");
+                        clear_root_receive_restore_retry();
+                        return ControlFlow::Break(Turn::Exit);
+                    }
+                };
+                if service_parked_receive_restore_notification(received).is_err() {
+                    if let Some(parent) = lp.ingress.receive_boundary.as_ref()
+                        .and_then(|boundary| boundary.parent.as_ref())
+                    {
+                        let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+                            quarantine_claimed_receive_parent(parent.ticket());
+                    }
+                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    lp.exit.stop_ssn = 0;
+                    lp.exit.record(b"receive-notification-fenced");
+                    clear_root_receive_restore_retry();
+                    return ControlFlow::Break(Turn::Exit);
+                }
+                // The notification is consumed into the pending timer/IRQ ledgers. Do not
+                // expose its badge to the ordinary event arm: restoration retries first, and
+                // that arm would otherwise service the same receipt a second time.
+                return ControlFlow::Break(Turn::Next);
+            }
+            Err(()) => {
+                clear_root_receive_restore_retry();
+                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                lp.exit.stop_ssn = 0;
+                lp.exit.record(b"receive-restore-fenced");
+                return ControlFlow::Break(Turn::Exit);
+            }
+            Ok(None) => {
+                clear_root_receive_restore_retry();
+                lp.ingress.receive_restore_step = None;
+            }
+        }
+        if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
+            // Only after the exact Parent has physically restored may providers run. Drain
+            // latched IRQs before blocking for another endpoint event; the IRQ handler ACK
+            // lives inside this dispatch, while the timer tick was already ACKed at receipt.
+            let _ = driver_launch::drain_pending_hosted_irqs();
+            let ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
+            if ticks != 0 {
+                PUMP_TIMER_TICKS_DRAINED.fetch_add(ticks, Ordering::Relaxed);
+                delay_timer_interrupt(&mut *delay_queue, &mut nt_handler);
+            }
         }
         if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
             component_resume::run_outer(core::ptr::from_mut(&mut *nt_handler));
@@ -120,12 +234,19 @@ pub(super) unsafe fn maintain(
         super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
         let received = crate::executive_ingress::receive(local().reply_main_slot.load(Ordering::Relaxed));
         let received = match received {
-            crate::executive_ingress::ReceiveOutcome::Message(received) => received,
+            crate::executive_ingress::ReceiveOutcome::Message(received) => {
+                lp.ingress.receive_page_progress.clear();
+                received
+            }
             crate::executive_ingress::ReceiveOutcome::RetainedFailure => {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"restored-ingress-retained");
                 return ControlFlow::Break(Turn::Exit);
+            }
+            crate::executive_ingress::ReceiveOutcome::PageBusy(blocker) => {
+                return ControlFlow::Break(super::loop_receive::page_busy_turn(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, blocker));
             }
             crate::executive_ingress::ReceiveOutcome::OuterBoundary(_) => {
                 panic!("completed Receive cannot issue another settlement boundary")

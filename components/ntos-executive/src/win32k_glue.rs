@@ -40,6 +40,7 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
 pub(crate) use pending_dispatch::{
     shared_page_client_identity, try_capture_exact_shared_resume_snapshot,
     select_and_restore_shared_resume_snapshot,
+    select_and_restore_claimed_receive_snapshot,
     select_and_restore_shared_resume_snapshot_outcome, SharedResumeSelection,
     restore_shared_resume_snapshot_effect, SharedResumeRestoreEffect, SharedResumeSnapshot,
     take_pending_lpc_wait_dispatch, take_pending_provider_wait_dispatch,

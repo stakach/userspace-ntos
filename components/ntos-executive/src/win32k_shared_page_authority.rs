@@ -5,6 +5,7 @@
 //! or Restoring. A busy or full authority refuses admission without consuming the caller's Reply.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::boxed::Box;
 use nt_user_callback::{
     SharedPageAuthority, SharedPageLeaseError, SharedPageLeaseIdentity,
     SharedPageProvisionalIdentity, SharedPageReservationEffect, SharedPageRestoreEffect,
@@ -57,6 +58,86 @@ pub(crate) fn reacquire(
     transition(|authority| authority.reacquire(identity))
 }
 
+/// A parked Receive's exclusive page claim. Keeping this value means the authority remains
+/// Restoring; dropping it cannot silently release a page after an uncertain native effect.
+#[must_use = "carry the exact page claim through the Receive boundary"]
+pub(crate) struct ReceivePageClaim {
+    identity: SharedPageLeaseIdentity,
+    snapshot: SharedPageSnapshot,
+}
+
+impl ReceivePageClaim {
+    pub(crate) fn identity(&self) -> SharedPageLeaseIdentity { self.identity }
+    pub(crate) fn snapshot(&self) -> SharedPageSnapshot { self.snapshot }
+    pub(crate) fn into_snapshot(self) -> SharedPageSnapshot { self.snapshot }
+
+    pub(crate) fn matches(&self, identity: SharedPageLeaseIdentity,
+                          snapshot: SharedPageSnapshot) -> bool {
+        self.identity == identity && self.snapshot == snapshot
+    }
+
+    /// Only a caller that certifies no child, parent, client-window, or page effect may return
+    /// this claim. A failed rollback returns the token and leaves Restoring fenced.
+    pub(crate) fn return_no_effect(self) -> Result<(), (SharedPageLeaseError, Self)> {
+        match transition(|authority| authority.return_restoring_no_effect(
+            self.identity, self.snapshot,
+        )) {
+            Ok(()) => Ok(()),
+            Err(error) => Err((error, self)),
+        }
+    }
+}
+
+// Only one Receive may own the physical page. If a snapshot mismatch cannot be returned to
+// Parked, retain its exact claim here so a refused admission never drops the restoring owner.
+static mut FENCED_RECEIVE_CLAIM: Option<ReceivePageClaim> = None;
+
+fn retain_fenced_receive_claim(claim: ReceivePageClaim) {
+    let _guard = AuthorityGuard::acquire();
+    let fenced = unsafe { &mut *core::ptr::addr_of_mut!(FENCED_RECEIVE_CLAIM) };
+    if fenced.is_none() {
+        *fenced = Some(claim);
+    } else {
+        // A second claim contradicts the singleton authority. Keep its token too, without
+        // granting a retry or changing the fenced physical page state.
+        let _ = Box::leak(Box::new(claim));
+    }
+}
+
+/// Busy is normal page contention. Rejected has no claim; Fenced means a claim was taken but
+/// the exact no-effect rollback failed, so no caller may attempt another page write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceivePageClaimRefusal {
+    Busy,
+    Rejected(SharedPageLeaseError),
+    Fenced(SharedPageLeaseError),
+}
+
+/// Take the exact parked Receive page before consuming its child settlement or parent handle.
+/// A mismatched saved publication is returned only after an exact no-effect rollback; an
+/// uncertain rollback leaves the authority fenced and is reported separately.
+pub(crate) fn claim_parked_receive(
+    identity: SharedPageLeaseIdentity,
+    expected: SharedPageSnapshot,
+) -> Result<ReceivePageClaim, ReceivePageClaimRefusal> {
+    let snapshot = match reacquire(identity) {
+        Ok(snapshot) => snapshot,
+        Err(SharedPageLeaseError::NotTop) => return Err(ReceivePageClaimRefusal::Busy),
+        Err(error) => return Err(ReceivePageClaimRefusal::Rejected(error)),
+    };
+    let claim = ReceivePageClaim { identity, snapshot };
+    if claim.matches(identity, expected) && snapshot.matches(identity) {
+        return Ok(claim);
+    }
+    match claim.return_no_effect() {
+        Ok(()) => Err(ReceivePageClaimRefusal::Rejected(SharedPageLeaseError::WrongSnapshot)),
+        Err((error, claim)) => {
+            retain_fenced_receive_claim(claim);
+            Err(ReceivePageClaimRefusal::Fenced(error))
+        }
+    }
+}
+
 pub(crate) fn acknowledge_restore(
     identity: SharedPageLeaseIdentity,
     effect: SharedPageRestoreEffect,
@@ -88,6 +169,11 @@ pub(crate) fn parked_count() -> usize {
 /// Whether some dispatch holds the page (reserved, active, restoring or pinned).
 pub(crate) fn is_held() -> bool {
     transition(|authority| authority.is_held())
+}
+
+/// A value-only holder observation for a bounded scheduler pass. It never grants a write.
+pub(crate) fn current_holder() -> nt_user_callback::SharedPageCurrentHolder {
+    transition(|authority| authority.audit_state().holder)
 }
 
 /// Transfer a Reply candidate to the sender only when root has captured the exact physical

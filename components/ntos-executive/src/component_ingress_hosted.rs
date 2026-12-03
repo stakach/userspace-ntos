@@ -112,6 +112,9 @@ struct RootIngressOwner {
 /// Single-use outer-loop delivery. The parent row already retains the sealed settlement permit.
 pub(crate) struct ReceiveSettlementBoundary {
     pub(crate) parent: Option<super::nested::ParkedParentHandle>,
+    pub(crate) key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
+    /// The physical Parent row validates this hint before an exact restore-only retry.
+    pub(crate) restore_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1307,7 +1310,9 @@ unsafe fn defer_hosted_delivery_inner(
                         .is_some_and(|call| {
                             call.reply() == reply && call.can_park()
                                 && win32k.as_ref().is_none_or(|handback| {
-                                    HandoffKey::new(row.binding, call.admission_key())
+                                    row.receive_settlement.is_none()
+                                        && row.root_ingress.is_none()
+                                        && HandoffKey::new(row.binding, call.admission_key())
                                         .is_some_and(|key| handback.ticket.matches(
                                             handback.current_info,
                                             handback.current_service_number,
@@ -1325,7 +1330,11 @@ unsafe fn defer_hosted_delivery_inner(
     let admission_sequence = (&*core::ptr::addr_of!(CALLS))[index]
         .as_ref().and_then(|row| row.call.as_ref())
         .ok_or(Error::Retain)?.admission_sequence();
-    let busy_win32k = crate::service_sec_image::component_shared_publication_is_busy()
+    // The exact ticket was selected only after a no-effect page reservation refusal. The
+    // current holder can park before this handback; a later Ready observation cannot revoke
+    // the original Call's retained owner. Ordinary deferrals retain their live busy check.
+    let busy_win32k = (win32k.is_some()
+        || crate::service_sec_image::component_shared_publication_is_busy())
         && (&*core::ptr::addr_of!(CALLS))[index]
             .as_ref()
             .and_then(|row| row.call.as_ref())
@@ -2994,7 +3003,10 @@ pub(crate) unsafe fn bind_receive_settlement(
 /// Read-only: whether `take_outer_boundary` would hand the root a receive settlement boundary.
 /// That boundary is the continuation the root drives next, before any native receive.
 pub(crate) unsafe fn outer_boundary_ready() -> bool {
-    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| row.receive_settlement.as_ref()
+    // This is only a scheduling hint for the running-lane gate. A held page lets that gate
+    // drive its current owner; take_outer_boundary still makes the exclusive claim itself.
+    !crate::win32k_shared_page_authority::is_held()
+        && (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| row.receive_settlement.as_ref()
         .is_some_and(|receive| !receive.transferred)
         && row.completion == Some(Completion::Acknowledged))
 }
@@ -3011,10 +3023,49 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
             return Err(Error::Admission);
         }
         let parent = receive.parent.as_ref().ok_or(Error::Admission)?;
-        super::nested::consume_receive_settlement(parent, &mut receive.barrier)?;
+        // Reserve the storage needed after physical restoration while no one-shot child or
+        // page authority has moved. An allocation refusal cannot strand the page claim.
+        let callback_transfer = crate::service_sec_image::GuiCallbackTransfer::reserve()
+            .map_err(|_| Error::Retain)?;
+        let key = nt_user_host::receive_page_progress::ReceivePageProgressKey {
+            parent: parent.identity(), child: receive.barrier.admission_key(),
+        };
+        // The Ready observation is a scheduling hint. Claim the exact parked publication
+        // before consuming the one-shot child permit or transferring its physical parent.
+        let page_claim = crate::component_resume::claim_receive_page(
+            parent, receive.barrier.admission_key(),
+        )?;
+        let resources = super::nested::ReceiveResources { page_claim, callback_transfer };
+        if let Err((error, resources)) = super::nested::install_receive_resources(parent, key, resources) {
+            let super::nested::ReceiveResources { page_claim, callback_transfer } = resources;
+            return match page_claim.return_no_effect() {
+                Ok(()) => Err(error),
+                Err((_rollback, page_claim)) => {
+                    // Keep the exact move-only claim even when its parent rejected
+                    // installation and no-effect rollback could not be certified.
+                    let resources = super::nested::ReceiveResources {
+                        page_claim, callback_transfer,
+                    };
+                    let _ = super::nested::quarantine_uninstalled_receive_resources(
+                        parent, key, resources,
+                    );
+                    Err(Error::Retain)
+                }
+            };
+        }
+        if let Err(error) = super::nested::consume_receive_settlement(parent, &mut receive.barrier) {
+            // begin_restore validates before consuming its permit. No parent or page effect
+            // occurred, so only the installed exact owner can return its parked authority.
+            return match super::nested::rollback_unsettled_receive_resources(parent, key) {
+                Ok(()) => Err(error),
+                Err(_) => Err(Error::Retain),
+            };
+        }
         receive.transferred = true;
         return Ok(Some(ReceiveSettlementBoundary {
             parent: receive.parent.take(),
+            key,
+            restore_pending: false,
         }));
     }
     Ok(None)

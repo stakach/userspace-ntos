@@ -17,15 +17,22 @@ pub(super) type Received = (u64, u64, u64, u64, u64, u64);
 #[track_caller]
 fn settle(
     ingress: &mut Ingress,
+    handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
     outcome: crate::executive_ingress::ReceiveOutcome,
 ) -> ControlFlow<Turn, Received> {
     match outcome {
-        crate::executive_ingress::ReceiveOutcome::Message(message) => ControlFlow::Continue(message),
+        crate::executive_ingress::ReceiveOutcome::Message(message) => {
+            ingress.receive_page_progress.clear();
+            ControlFlow::Continue(message)
+        }
         crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
+            ingress.receive_page_progress.clear();
             ingress.receive_boundary = Some(boundary);
             ControlFlow::Break(Turn::Next)
         }
+        crate::executive_ingress::ReceiveOutcome::PageBusy(blocker) =>
+            ControlFlow::Break(unsafe { page_busy_turn(ingress, handler, exit, blocker) }),
         crate::executive_ingress::ReceiveOutcome::RetainedFailure => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
@@ -33,6 +40,52 @@ fn settle(
             ControlFlow::Break(Turn::Exit)
         }
     }
+}
+
+/// One exact holder pass, then retry the selected Receive only on a changed page/lane receipt.
+/// A finite per-child budget prevents repeated immediate rearms from starving the retained
+/// parent forever. Refusal keeps every child and parent owner in place.
+pub(super) unsafe fn page_busy_turn(
+    ingress: &mut Ingress,
+    handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    blocker: crate::spawn_hosts::shared_ingress::owner::runtime::ReceivePageBlocker,
+) -> Turn {
+    use nt_user_host::receive_page_progress::ReceivePageProgressDecision as Decision;
+    let decision = match crate::component_resume::progress_receive_page_holder(handler) {
+        Some((before, after)) => ingress.receive_page_progress.observe(blocker, before, after),
+        None => Decision::NoProgress,
+    };
+    if matches!(decision, Decision::Retry | Decision::PageClear) {
+        return Turn::Next;
+    }
+    use nt_user_callback::SharedPageCurrentHolder as Holder;
+    let holder = crate::win32k_shared_page_authority::current_holder();
+    let (state, dispatch, lane, generation): (&[u8], u64, u64, u64) = match holder {
+        Holder::None => (b"none", 0, 0, 0),
+        Holder::Reserved(owner) => (b"reserved", owner.dispatch_id, 0, 0),
+        Holder::UncertainReservation(owner) =>
+            (b"uncertain-reservation", owner.dispatch_id, 0, 0),
+        Holder::Active(owner) => (b"active", owner.dispatch.dispatch_id,
+            u64::from(owner.dispatch.lane.index), owner.dispatch.lane.generation),
+        Holder::Restoring(owner) => (b"restoring", owner.dispatch.dispatch_id,
+            u64::from(owner.dispatch.lane.index), owner.dispatch.lane.generation),
+        Holder::Uncertain(owner) => (b"uncertain", owner.dispatch.dispatch_id,
+            u64::from(owner.dispatch.lane.index), owner.dispatch.lane.generation),
+    };
+    print_str(b"[receive-page-busy] retained decision/child/parent/holder/dispatch/lane/gen=");
+    print_u64(match decision { Decision::NoProgress => 0, Decision::BudgetExhausted => 1,
+        Decision::Retry => 2, Decision::PageClear => 3 });
+    print_str(b"/"); print_u64(blocker.child.admission_sequence());
+    print_str(b"/"); print_u64(blocker.parent.sequence());
+    print_str(b"/");
+    print_str(state); print_str(b"/"); print_u64(dispatch);
+    print_str(b"/"); print_u64(lane); print_str(b"/"); print_u64(generation);
+    print_str(b"\n");
+    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+    exit.stop_ssn = 0;
+    exit.record(b"receive-page-holder-retained");
+    Turn::Exit
 }
 
 /// The root's idle receive is never reached while a lane runs. Every receive passes through
@@ -102,7 +155,7 @@ pub(super) unsafe fn receive(
             return ControlFlow::Break(Turn::Exit);
         }
     }
-    settle(ingress, exit, crate::executive_ingress::receive(reply()))
+    settle(ingress, nt_handler, exit, crate::executive_ingress::receive(reply()))
 }
 
 /// Was `component_client_reply_recv!`. `reply_message` yields the Reply slot, the message
@@ -156,5 +209,6 @@ pub(super) unsafe fn reply_receive(
         }
     }
     let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, exit, crate::executive_ingress::reply_receive(reply, len, r0, r1, r2, r3))
+    settle(ingress, nt_handler, exit,
+        crate::executive_ingress::reply_receive(reply, len, r0, r1, r2, r3))
 }

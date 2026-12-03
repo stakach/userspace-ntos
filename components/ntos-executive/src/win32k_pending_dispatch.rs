@@ -720,26 +720,89 @@ pub(crate) unsafe fn select_and_restore_shared_resume_snapshot_outcome(
         // the caller retains its pending owner.
         return SharedResumeSelection::RefusedNoEffect;
     };
+    let physical = restore_reacquired_shared_resume_snapshot(
+        snapshot, dispatch, client, identity, parked,
+    );
+    match physical {
+        SharedResumePhysicalEffect::Applied(page) => {
+            crate::win32k_shared_page_authority::audit_restored(identity, page, b"resume");
+            SharedResumeSelection::Applied
+        }
+        SharedResumePhysicalEffect::Indeterminate { selected } => {
+            crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume");
+            SharedResumeSelection::Indeterminate { selected }
+        }
+    }
+}
+
+/// The Receive boundary already took its exclusive page claim before moving the child permit
+/// and parent Reply. Consume that exact claim here; reacquiring would refuse our own Restoring
+/// state after the parent had already been physically restored.
+pub(crate) unsafe fn select_and_restore_claimed_receive_snapshot(
+    snapshot: SharedResumeSnapshot,
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    claim: &crate::win32k_shared_page_authority::ReceivePageClaim,
+) -> SharedResumeSelection {
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch, client: shared_page_client_identity(client),
+    };
+    let Some(expected) = snapshot.lease_snapshot(client) else {
+        // The physical parent has already been restored. The page claim must remain fenced;
+        // rolling it back as if no effect occurred would admit another writer too early.
+        return SharedResumeSelection::Indeterminate { selected: false };
+    };
+    if !claim.matches(identity, expected) {
+        return SharedResumeSelection::Indeterminate { selected: false };
+    }
+    match restore_reacquired_shared_resume_snapshot(
+        snapshot, dispatch, client, identity, claim.snapshot(),
+    ) {
+        SharedResumePhysicalEffect::Applied(Some(applied)) => {
+            match crate::win32k_shared_page_authority::acknowledge_restore(
+                identity, nt_user_callback::SharedPageRestoreEffect::Applied(applied),
+            ) {
+                Ok(()) => SharedResumeSelection::Applied,
+                Err(_) => SharedResumeSelection::Indeterminate { selected: true },
+            }
+        }
+        SharedResumePhysicalEffect::Applied(None) =>
+            SharedResumeSelection::Indeterminate { selected: true },
+        SharedResumePhysicalEffect::Indeterminate { selected } =>
+            SharedResumeSelection::Indeterminate { selected },
+    }
+}
+
+enum SharedResumePhysicalEffect {
+    Applied(Option<nt_user_callback::SharedPageSnapshot>),
+    Indeterminate { selected: bool },
+}
+
+/// Shared client selection and page write after one exclusive reacquire. The caller owns the
+/// claim; this helper never selects another writer or consumes a second authority transition.
+unsafe fn restore_reacquired_shared_resume_snapshot(
+    snapshot: SharedResumeSnapshot,
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    identity: nt_user_callback::SharedPageLeaseIdentity,
+    parked: nt_user_callback::SharedPageSnapshot,
+) -> SharedResumePhysicalEffect {
+    let retained_full = snapshot.lease_snapshot(client);
     let Some(parked) = nt_user_callback::select_authoritative_resume_snapshot(
         identity, snapshot.header, snapshot.request[0], retained_full, parked,
     ) else {
-        crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-identity");
-        return SharedResumeSelection::Indeterminate { selected: false };
+        return SharedResumePhysicalEffect::Indeterminate { selected: false };
     };
     let snapshot = SharedResumeSnapshot::from_lease_snapshot(parked);
     if !super::select_win32k_client_window(client) {
-        crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-select");
-        return SharedResumeSelection::Indeterminate { selected: false };
+        return SharedResumePhysicalEffect::Indeterminate { selected: false };
     }
     match restore_shared_resume_snapshot_effect(snapshot, dispatch, client) {
         SharedResumeRestoreEffect::Applied(page) => {
-            crate::win32k_shared_page_authority::audit_restored(
-                identity, page.lease_snapshot(client), b"resume");
-            SharedResumeSelection::Applied
+            SharedResumePhysicalEffect::Applied(page.lease_snapshot(client))
         }
         SharedResumeRestoreEffect::NoPageWrite | SharedResumeRestoreEffect::Uncertain => {
-            crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume");
-            SharedResumeSelection::Indeterminate { selected: true }
+            SharedResumePhysicalEffect::Indeterminate { selected: true }
         }
     }
 }

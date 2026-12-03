@@ -7,6 +7,10 @@ use nt_component_suspension::{LaneResume, ResumeDemand, ResumePass, ResumeWake, 
 mod execute;
 pub(super) use execute::{run_hosted, run_receive};
 
+#[path = "component_resume_receive_page.rs"]
+mod receive_page;
+pub(crate) use receive_page::{claim_receive_page, pending_is_page_holder, progress_receive_page_holder};
+
 #[path = "component_resume_maintenance.rs"]
 mod maintenance;
 pub(crate) use maintenance::{run_root_maintenance, RootMaintenanceResumeOutcome};
