@@ -1114,6 +1114,95 @@ class InteractionRunnerTests(unittest.TestCase):
                              for events, _ in batch for event in events),
                          "unmeasured or short cursor must never press Start")
 
+    def test_start_cursor_rebaselines_after_recorded_desktop_repaint_then_corrects(self):
+        # KVM 47175175535 measured an off-target 11x20 arrow at (64,710).
+        # The next frames lost it against the old desktop baseline. A fresh
+        # neutral capture must precede any bounded correction or button.
+        target = (28, 743)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "baseline", "actions": [], "wait_seconds": 0},
+                                         {"name": "start-menu", "actions": [
+                                   {"verified_click": list(target)}], "wait_seconds": 0}]})
+        fresh = iter(((64, 710), (64, 710), (52, 721), (52, 721),
+                      (40, 732), (40, 732), target, target))
+        old_samples = 0
+        last_position = None
+        pressed_at = []
+
+        def perform(batches):
+            self.performed.append(batches)
+            if any(event["type"] == "btn" for events, _ in batches for event in events):
+                pressed_at.append(last_position)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def capture(name):
+            self.captured.append(name)
+            if "-aim-" in name:
+                self.clock.now += 0.05
+
+        def probe(before, after, _target):
+            nonlocal old_samples, last_position
+            if "-rebaseline-1-neutral.ppm" in before:
+                last_position = next(fresh)
+                return CursorProof(last_position, after, "fresh-frame-sha", (11, 20), 90)
+            old_samples += 1
+            last_position = (64, 710) if old_samples == 1 else None
+            return CursorProof(last_position, after, "stale-frame-sha",
+                               (11, 20) if last_position else None,
+                               90 if last_position else 0)
+
+        runner = InteractionRunner(script, perform, capture, self.log, self.clock,
+                                   cursor_probe=probe)
+        runner.arm(0)
+        with mock.patch("scripts.ci_kvm_interaction.prove_stable_hover_arrow",
+                        side_effect=lambda _baseline, _prior, after, _target, _proof:
+                        CursorProof(None, after, "stale-frame-sha")):
+            runner.advance(0)
+        self.assertTrue(runner.finished, runner.summary())
+        self.assertEqual(runner.failures, 0, self.log.read_text())
+        self.assertEqual(pressed_at, [target])
+        self.assertTrue(any("-rebaseline-1-neutral.ppm" in name for name in self.captured))
+        self.assertEqual(sum(item["event"] == "cursor-rebaseline" for item in
+                             map(json.loads, self.log.read_text().splitlines())), 1)
+
+    def test_start_rebaseline_without_fresh_pointer_proof_still_refuses_button(self):
+        target = (28, 743)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "baseline", "actions": [], "wait_seconds": 0},
+                                         {"name": "start-menu", "actions": [
+                                             {"verified_click": list(target)}], "wait_seconds": 0}]})
+        samples = 0
+
+        def perform(batches):
+            self.performed.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def capture(name):
+            self.captured.append(name)
+            if "-aim-" in name:
+                self.clock.now += 0.2
+
+        def probe(_before, after, _target):
+            nonlocal samples
+            samples += 1
+            if samples == 1:
+                return CursorProof((64, 710), after, "off-target-sha", (11, 20), 90)
+            return CursorProof(None, after, "unmeasurable-sha")
+
+        runner = InteractionRunner(script, perform, capture, self.log, self.clock,
+                                   cursor_probe=probe)
+        runner.arm(0)
+        with mock.patch("scripts.ci_kvm_interaction.prove_stable_hover_arrow",
+                        side_effect=lambda _baseline, _prior, after, _target, _proof:
+                        CursorProof(None, after, "unmeasurable-sha")):
+            runner.advance(0)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("bounded time", self.log.read_text())
+        self.assertEqual(sum(item["event"] == "cursor-rebaseline" for item in
+                             map(json.loads, self.log.read_text().splitlines())), 1)
+        self.assertFalse(any(event["type"] == "btn" for batches in self.performed
+                             for events, _ in batches for event in events))
+
     def test_search_edit_click_cannot_type_until_post_click_caret_is_proved(self):
         # A plain click may address an edit whose pointer has become an I-beam,
         # but its QMP acknowledgement alone says nothing about guest focus.

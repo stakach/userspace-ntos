@@ -49,6 +49,10 @@ MAX_CURSOR_CORRECTIONS = 7
 MAX_CURSOR_SETTLE_SECONDS = 30
 MAX_CURSOR_SAMPLES = 48
 MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before remeasuring
+# A changing desktop can invalidate the neutral frame while a pointing arrow
+# remains off target. Re-pin once and require fresh measurements before a press.
+MAX_CURSOR_REBASELINES = 1
+CURSOR_REBASELINE_MISSES = 3
 # A previously measured arrow may turn into the guest's animated busy ring at
 # the target. Extend only passive observation; no movement or button is allowed
 # until two fresh arrow receipts recover at the exact target.
@@ -713,7 +717,8 @@ class InteractionRunner:
                                     "search focus lost after query input", close_menu=False)
         return True
 
-    def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False):
+    def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False,
+                        _rebaseline=0):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         if text_edit and self.text_cursor_probe is None:
@@ -724,6 +729,8 @@ class InteractionRunner:
         neutral = neutral_cursor_point(target, self.script.screen)
         self.perform(pointer_batches(neutral, self.script.screen))
         prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
+        if _rebaseline:
+            prefix = f"{prefix}-rebaseline-{_rebaseline}"
         baseline = prefix + "-neutral.ppm"
         self.capture(baseline)
         if step.name == "command-prompt":
@@ -782,6 +789,8 @@ class InteractionRunner:
         busy_wait = False
         previous_aim = None
         measured_arrow = None
+        last_off_target = None
+        missing_after_off_target = 0
         for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
             if attempt > MAX_CURSOR_SAMPLES and not busy_wait:
                 raise RuntimeError("guest cursor did not settle within bounded samples")
@@ -866,6 +875,30 @@ class InteractionRunner:
                 receipt["shape_adopted"] = True
             self.cursor_receipts.append(receipt)
             self._record(receipt)
+            if pointing:
+                last_off_target = (proof.image_name, proof.image_sha256,
+                                   proof.position, proof.footprint) if not cursor_is_at_target(
+                                       proof.position, target) else None
+                missing_after_off_target = 0
+            elif (not busy_wait and proof.position is None and proof.footprint is None
+                  and last_off_target is not None):
+                missing_after_off_target += 1
+                if (missing_after_off_target >= CURSOR_REBASELINE_MISSES
+                        and _rebaseline < MAX_CURSOR_REBASELINES):
+                    measured_file, measured_sha, measured_position, measured_footprint = last_off_target
+                    self._record({"event": "cursor-rebaseline", "step": self.index + 1,
+                                  "prior_baseline_file": baseline,
+                                  "last_measured_file": measured_file,
+                                  "last_measured_sha256": measured_sha,
+                                  "last_measured_position": list(measured_position),
+                                  "last_measured_footprint": list(measured_footprint),
+                                  "missing_frames": missing_after_off_target})
+                    return self._verified_click(
+                        step, target, skip_if_ready=skip_if_ready,
+                        text_edit=text_edit, _rebaseline=_rebaseline + 1)
+            else:
+                last_off_target = None
+                missing_after_off_target = 0
             if (busy_wait and pointing and not text_verified
                     and proof.footprint != reference_footprint):
                 raise RuntimeError("busy cursor recovered with a different pointing shape")
