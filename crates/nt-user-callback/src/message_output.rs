@@ -63,6 +63,22 @@ pub fn published_char_message(
     })
 }
 
+/// A private code unit from a consumed, complete GetMessage WM_CHAR. Peek may leave
+/// the same message queued, so its repeated output cannot extend a text sequence.
+/// Diagnostic serial must never print this value.
+pub fn published_char_code_unit(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<u16> {
+    if ssn != NTUSER_GET_MESSAGE_SSN {
+        return None;
+    }
+    published_char_message(ssn, raw_result, published_length, bytes)?;
+    Some(u64::from_le_bytes(bytes[0x10..0x18].try_into().ok()?) as u16)
+}
+
 /// Inspect only an exact x64 `MSG` that the executive has already copied from
 /// the authenticated GUI client. A returned Get/Peek message is not proof that
 /// the client called DispatchMessage with the same window and timestamp.
@@ -268,6 +284,25 @@ mod tests {
         assert_eq!(published_char_message(
             NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
         ), None);
+    }
+
+    #[test]
+    fn private_code_unit_uses_only_a_complete_published_char_message() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x301u64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&WM_CHAR.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&0xfeed_beef_0000_0041u64.to_le_bytes());
+        assert_eq!(published_char_code_unit(NTUSER_PEEK_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN,
+            0xfeed_beef_0000_0001, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), Some(0x41));
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN,
+            0, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN,
+            1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes[..47]), None);
+        bytes[8..12].copy_from_slice(&WM_LBUTTONUP.to_le_bytes());
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
     }
 
     #[test]

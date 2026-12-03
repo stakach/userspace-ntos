@@ -10756,7 +10756,11 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     core::ptr::copy_nonoverlapping(buffer as *const u8, records.as_mut_ptr(), records.len());
     nt_user_callback::walk_gdi_batch(&records, offset, count, |record| {
         if let Some(paint) = record.paint {
-            explorer_text_paint_trace::batch_pre(client, dispatch, hdc, paint, source);
+            let text = record.text.and_then(|(chars, start)| {
+                let end = (start as usize).checked_add((chars as usize).checked_mul(2)?)?;
+                records.get(start as usize..end)
+            });
+            explorer_text_paint_trace::batch_pre(client, dispatch, hdc, paint, text, source);
         }
         if let Some((chars, start)) = record.text {
             let want = nt_user_callback::LOGON_USERNAME.len();

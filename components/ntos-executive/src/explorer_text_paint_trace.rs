@@ -23,6 +23,9 @@ static TRACE: TraceState = TraceState {
 };
 static SERIAL_BYTES: AtomicU64 = AtomicU64::new(0);
 static DROPPED_PRINTED: AtomicBool = AtomicBool::new(false);
+// A missed WM_CHAR arm leaves unknown sequence content. Refuse fidelity for the
+// rest of this bounded diagnostic run rather than join chars across a lost arm.
+static FIDELITY_POISONED: AtomicBool = AtomicBool::new(false);
 
 fn with_trace<R>(work: impl FnOnce(&mut TextPaintTrace) -> R) -> Option<R> {
     TRACE.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
@@ -102,17 +105,45 @@ fn capture(key: TextTraceCaller, dispatch: u64, now: u64) -> Option<TextTraceCan
     candidate
 }
 
+fn arm_trace(key: TextTraceCaller, message: PublishedCharMessage,
+             unit: Option<u16>, now: u64) -> Option<nt_user_callback::TextTraceArm> {
+    let result = with_trace(|trace| {
+        if FIDELITY_POISONED.load(Ordering::Acquire) {
+            trace.break_content_continuity();
+            trace.arm(key, message, now)
+        } else {
+            match unit {
+                Some(unit) => trace.arm_with_code_unit(key, message, unit, now),
+                None => trace.arm(key, message, now),
+            }
+        }
+    });
+    if result.is_none() { FIDELITY_POISONED.store(true, Ordering::Release); }
+    result.flatten()
+}
+
 pub(crate) fn arm(
     handler: &ExecNtHandler, client: Win32kClientContext,
-    message: PublishedCharMessage, dispatch: u64,
+    message: PublishedCharMessage, unit: Option<u16>, dispatch: u64,
 ) {
-    let Some(caller) = client.logical_caller else { return; };
-    if !handler.validate_provider_logical_caller(caller)
-        || handler.live_execution_role(caller.pi())
-            != Some(nt_exe_image::HostedProcessRole::InteractiveShell) { return; }
-    let Some(key) = client_key(client) else { return; };
+    let shell = Some(nt_exe_image::HostedProcessRole::InteractiveShell);
+    let Some(caller) = client.logical_caller else {
+        if client.process_role == shell { FIDELITY_POISONED.store(true, Ordering::Release); }
+        return;
+    };
+    let live_shell = handler.live_execution_role(caller.pi()) == shell;
+    if !handler.validate_provider_logical_caller(caller) || !live_shell {
+        if live_shell || client.process_role == shell {
+            FIDELITY_POISONED.store(true, Ordering::Release);
+        }
+        return;
+    }
+    let Some(key) = client_key(client) else {
+        FIDELITY_POISONED.store(true, Ordering::Release);
+        return;
+    };
     let now = monotonic_time_100ns();
-    let Some(Some(arm)) = with_trace(|trace| trace.arm(key, message, now)) else { return; };
+    let Some(arm) = arm_trace(key, message, unit, now) else { return; };
     emit(format_args!("[explorer-text-paint] phase=char-published epoch={} pi={} pid={} pgen={} tid={} tgen={} badge={:#x} tcb={:#x} hwnd={:#x} time={} dispatch={} now={}",
         arm.epoch, key.pi, key.pid, key.process_generation, key.tid,
         key.thread_generation, key.badge, key.tcb, arm.hwnd,
@@ -121,14 +152,20 @@ pub(crate) fn arm(
 
 pub(crate) fn arm_retained(
     handler: &ExecNtHandler, caller: ProviderLogicalCaller,
-    message: PublishedCharMessage, dispatch: u64,
+    message: PublishedCharMessage, unit: Option<u16>, dispatch: u64,
 ) {
-    if !handler.validate_provider_logical_caller(caller)
-        || handler.live_execution_role(caller.pi())
-            != Some(nt_exe_image::HostedProcessRole::InteractiveShell) { return; }
-    let Some(key) = key(caller) else { return; };
+    let live_shell = handler.live_execution_role(caller.pi())
+        == Some(nt_exe_image::HostedProcessRole::InteractiveShell);
+    if !handler.validate_provider_logical_caller(caller) || !live_shell {
+        if live_shell { FIDELITY_POISONED.store(true, Ordering::Release); }
+        return;
+    }
+    let Some(key) = key(caller) else {
+        FIDELITY_POISONED.store(true, Ordering::Release);
+        return;
+    };
     let now = monotonic_time_100ns();
-    let Some(Some(arm)) = with_trace(|trace| trace.arm(key, message, now)) else { return; };
+    let Some(arm) = arm_trace(key, message, unit, now) else { return; };
     emit(format_args!("[explorer-text-paint] phase=char-published route=parked epoch={} pi={} pid={} pgen={} tid={} tgen={} badge={:#x} tcb={:#x} hwnd={:#x} time={} dispatch={} now={}",
         arm.epoch, key.pi, key.pid, key.process_generation, key.tid,
         key.thread_generation, key.badge, key.tcb, arm.hwnd,
@@ -137,7 +174,7 @@ pub(crate) fn arm_retained(
 
 pub(crate) fn batch_pre(
     client: Win32kClientContext, dispatch: u64, hdc: u64,
-    paint: GdiTextPaintMetadata, source: &'static str,
+    paint: GdiTextPaintMetadata, text: Option<&[u8]>, source: &'static str,
 ) {
     let Some(key) = client_key(client) else { return; };
     let now = monotonic_time_100ns();
@@ -151,6 +188,18 @@ pub(crate) fn batch_pre(
     emit(format_args!("[explorer-text-paint] phase=pre-dispatch-geometry epoch={} ordinal={} dispatch={} viewport-origin={:?} pdy={:?}",
         candidate.epoch, candidate.ordinal, dispatch, paint.viewport_origin,
         paint.pdy_advances));
+    let mut fidelity = if FIDELITY_POISONED.load(Ordering::Acquire) {
+        nt_user_callback::TextTraceFidelity::Unavailable
+    } else {
+        text.and_then(|text| with_trace(|trace|
+            trace.compare_candidate_text(key, candidate, text, paint.options, now)))
+            .unwrap_or(nt_user_callback::TextTraceFidelity::Unavailable)
+    };
+    if FIDELITY_POISONED.load(Ordering::Acquire) {
+        fidelity = nt_user_callback::TextTraceFidelity::Unavailable;
+    }
+    emit(format_args!("[explorer-text-paint] phase=pre-dispatch-fidelity scope=same-caller-candidate epoch={} ordinal={} dispatch={} result={}",
+        candidate.epoch, candidate.ordinal, dispatch, fidelity.as_str()));
 }
 
 pub(crate) fn direct_pre(

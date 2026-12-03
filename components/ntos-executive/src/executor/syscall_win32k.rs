@@ -562,6 +562,7 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut message_output_stage = None;
     let mut message_output_stage_failed = false;
     let mut published_char_output = None;
+    let mut published_char_unit = None;
     let mut diagnostic_batch_receipt = 0u64;
     let mut dispatch_char_input = None;
     if msg_syscall {
@@ -4120,8 +4121,12 @@ pub(super) unsafe fn syscall_win32k_route(
                 print_hex(hwnd as u32);
                 print_str(b" message=0x");
                 print_hex(message as u32);
-                print_str(b" wParam=0x");
-                print_hex(wparam as u32);
+                if message as u32 == nt_user_callback::WM_CHAR {
+                    print_str(b" wParam=<private>");
+                } else {
+                    print_str(b" wParam=0x");
+                    print_hex(wparam as u32);
+                }
                 print_str(b" (ret=0x");
                 print_hex(r.0 as u32);
                 print_str(b")\n");
@@ -4447,6 +4452,11 @@ pub(super) unsafe fn syscall_win32k_route(
                 published_char_output = nt_user_callback::published_char_message(
                     lp.msg.m0, st, direct_provider_output_len, output,
                 );
+                if published_char_output.is_some() {
+                    published_char_unit = nt_user_callback::published_char_code_unit(
+                        lp.msg.m0, st, direct_provider_output_len, output,
+                    );
+                }
             }
         }
     }
@@ -4568,8 +4578,12 @@ pub(super) unsafe fn syscall_win32k_route(
             print_hex_u64(hwnd);
             print_str(b" message=0x");
             print_hex(message);
-            print_str(b" wParam=0x");
-            print_hex_u64(wparam);
+            if message as u32 == nt_user_callback::WM_CHAR {
+                print_str(b" wParam=<private>");
+            } else {
+                print_str(b" wParam=0x");
+                print_hex_u64(wparam);
+            }
             print_str(b" lParam=0x");
             print_hex_u64(lparam);
             print_str(b" time=");
@@ -4828,7 +4842,7 @@ pub(super) unsafe fn syscall_win32k_route(
     {
         if let Some(message) = published_char_output {
             crate::explorer_text_paint_trace::arm(
-                &nt_handler, dispatch_client, message, dispatch_id,
+                &nt_handler, dispatch_client, message, published_char_unit, dispatch_id,
             );
         }
         crate::explorer_text_paint_trace::settle(

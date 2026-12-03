@@ -3900,6 +3900,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
 ) -> nt_user_callback::CompletedEffect {
     use nt_user_callback::CompletedEffect;
     let mut copied_char_output = None;
+    let mut copied_char_unit = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -3993,6 +3994,12 @@ unsafe fn process_completed_user_callback_outer_dispatch(
                 dispatch.ssn, dispatch.status, dispatch.provider_output_len,
                 &dispatch.arg_snapshot[..output_len],
             );
+            if copied_char_output.is_some() {
+                copied_char_unit = nt_user_callback::published_char_code_unit(
+                    dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                    &dispatch.arg_snapshot[..output_len],
+                );
+            }
         }
         let trace = CALLBACK_MESSAGE_COMPLETION_TRACE.fetch_add(1, Ordering::Relaxed);
         if trace < 32 {
@@ -4012,8 +4019,12 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             print_hex_u64(hwnd);
             print_str(b" message=0x");
             print_hex(message.unwrap_or(0));
-            print_str(b" wParam=0x");
-            print_hex_u64(wparam);
+            if message == Some(nt_user_callback::WM_CHAR) {
+                print_str(b" wParam=<private>");
+            } else {
+                print_str(b" wParam=0x");
+                print_hex_u64(wparam);
+            }
             print_str(b"\n");
         }
         if winlogon_completion
@@ -4097,7 +4108,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
         dispatch.logical_caller, copied_char_output, dispatch.dispatch_context,
     ) {
         crate::explorer_text_paint_trace::arm_retained(
-            nt_handler, caller, message, context.dispatch_id,
+            nt_handler, caller, message, copied_char_unit, context.dispatch_id,
         );
     }
     if let Some(context) = dispatch.dispatch_context {
