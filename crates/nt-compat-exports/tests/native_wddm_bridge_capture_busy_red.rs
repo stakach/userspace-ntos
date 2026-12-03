@@ -32,7 +32,7 @@ fn caller_range_admission() -> &'static str {
     let start = BRIDGE.find("        let mut captured: [Option<(Target, u64)>;")
         .expect("WDDM caller range start");
     let end = BRIDGE[start..]
-        .find("        let Self { route, selection, provider_rva,")
+        .find("        let Self { route, provider_binding: _, dependent: _,")
         .expect("WDDM caller range end") + start;
     &BRIDGE[start..end]
 }

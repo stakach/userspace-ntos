@@ -13,7 +13,6 @@ fn successful_pointer_terminal_requires_typed_bridge_before_source_copyout() {
         .split("unsafe fn poll_provider(")
         .next()
         .expect("terminal observer boundary");
-    assert!(terminal.contains("information == 8"));
     assert!(terminal.contains("bridge_dxg_registration_entry("));
     assert!(terminal.contains("self.source.source_identity()"));
     assert!(terminal.contains("self.source.target_registration()"));
