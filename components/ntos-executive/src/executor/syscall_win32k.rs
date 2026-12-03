@@ -393,12 +393,12 @@ pub(super) unsafe fn syscall_win32k_route(
         match crate::win32k_shared_page_authority::reserve(arg_owner) {
             Ok(held) => Some(held),
             Err(error) => {
-                // Busy: nothing of this Call has run, and every hosted Call is retained in its
-                // ingress row (retain records it before delivery). Return it there unexecuted and
-                // take the next delivery; it is redelivered once the page is free. The witness
-                // only records whether the prelude changed the Call; it is not required to retain.
-                let returned = crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
+                // Busy: return only the Call witnessed before the prelude, with its original
+                // message and Reply still retained in the exact ingress row. A missing or stale
+                // witness cannot authorize a numeric badge/Reply handback.
+                let returned = crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_win32k_delivery(
                     local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
+                    lp.msg.mi, lp.msg.m0, preentry.as_ref(),
                 );
                 crate::win32k_shared_page_authority::trace_root_ingress_busy(
                     dispatch_id, win32k_glue::shared_page_client_identity(dispatch_client),

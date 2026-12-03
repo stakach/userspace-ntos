@@ -1184,7 +1184,29 @@ pub(crate) unsafe fn deferred_queued_ingress_selected(
 /// Return an unexecuted root delivery to its existing physical ingress owner. No syscall has
 /// been admitted yet, so replay restores the original full message rather than captured argv.
 pub(crate) unsafe fn defer_hosted_delivery(reply: u64, badge: u64) -> Result<(), Error> {
-    defer_hosted_delivery_inner(reply, badge, None).map(|_| ())
+    defer_hosted_delivery_inner(reply, badge, None, None).map(|_| ())
+}
+
+/// Return this win32k Call only when the original prelude witness still names the exact
+/// retained row and the root's current message. A missing witness has no handback effect.
+pub(crate) unsafe fn defer_hosted_win32k_delivery(
+    reply: u64,
+    badge: u64,
+    current_info: u64,
+    current_service_number: u64,
+    ticket: Option<&HostedWin32kPreentryTicket>,
+) -> Result<(), Error> {
+    let ticket = ticket.ok_or(Error::Admission)?;
+    defer_hosted_delivery_inner(
+        reply, badge, None,
+        Some(Win32kBusyHandback { ticket, current_info, current_service_number }),
+    ).map(|_| ())
+}
+
+struct Win32kBusyHandback<'a> {
+    ticket: &'a HostedWin32kPreentryTicket,
+    current_info: u64,
+    current_service_number: u64,
 }
 
 enum ParkedRootParentProof<'a> {
@@ -1244,7 +1266,7 @@ pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
     badge: u64,
     permit: &crate::service_sec_image::ParkedRootAddDevicePermit<'_>,
 ) -> Result<DeferredParkedIngress, Error> {
-    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::AddDevice(permit)))
+    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::AddDevice(permit)), None)
 }
 
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted
@@ -1254,13 +1276,14 @@ pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
     badge: u64,
     permit: &crate::service_sec_image::ParkedRootQueuedCallbackPermit,
 ) -> Result<DeferredParkedIngress, Error> {
-    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::QueuedCallback(permit)))
+    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::QueuedCallback(permit)), None)
 }
 
 unsafe fn defer_hosted_delivery_inner(
     reply: u64,
     badge: u64,
     parked_parent: Option<ParkedRootParentProof<'_>>,
+    win32k: Option<Win32kBusyHandback<'_>>,
 ) -> Result<DeferredParkedIngress, Error> {
     if parked_parent.as_ref().is_some_and(|proof| !proof.is_exact()) {
         trace_defer_physical_refusal(b"parent-proof", reply, badge, 0, 0, 0, false);
@@ -1281,7 +1304,17 @@ unsafe fn defer_hosted_delivery_inner(
                     && row
                         .call
                         .as_ref()
-                        .is_some_and(|call| call.reply() == reply && call.can_park())
+                        .is_some_and(|call| {
+                            call.reply() == reply && call.can_park()
+                                && win32k.as_ref().is_none_or(|handback| {
+                                    HandoffKey::new(row.binding, call.admission_key())
+                                        .is_some_and(|key| handback.ticket.matches(
+                                            handback.current_info,
+                                            handback.current_service_number,
+                                            key, call.message(),
+                                        ))
+                                })
+                        })
             })
         })
         .ok_or(Error::Retain)?;
