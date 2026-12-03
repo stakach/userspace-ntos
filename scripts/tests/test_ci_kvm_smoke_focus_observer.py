@@ -140,10 +140,49 @@ class FocusObserverInputGateTests(unittest.TestCase):
             self.assertFalse(input_batches)
             clock[0] = 46.0
             runner.advance(clock[0])
+            self.assertFalse(runner.halted)
+            self.assertFalse(input_batches)
+            clock[0] = 301.0
+            runner.advance(clock[0])
             self.assertTrue(runner.halted)
             self.assertFalse(input_batches)
             self.assertEqual(runner.last_failure["name"], "start-menu")
             self.assertIn("focus observer", runner.last_failure["error"])
+
+    def test_delayed_ready_authorizes_start_click_after_run_once_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            clock = [0.0]
+            input_batches = []
+            ready = [None]
+            runner = InteractionRunner(
+                script(), input_batches.append, lambda name: None,
+                Path(directory) / "interaction.jsonl", clock=lambda: clock[0],
+                focus_observer_ready=lambda: ready[0])
+            runner.arm(0.0)
+            runner.advance(0.0)
+            for now in (46.0, 100.0):
+                clock[0] = now
+                runner.advance(now)
+                self.assertFalse(runner.halted)
+                self.assertFalse(input_batches)
+            ready[0] = 41
+            clock[0] = 101.0
+            runner.advance(clock[0])
+            self.assertEqual(len(input_batches), 1)
+
+    def test_invalid_ready_identity_refuses_start_click(self):
+        for identity in (0, -1, True, "41"):
+            with self.subTest(identity=identity), tempfile.TemporaryDirectory() as directory:
+                input_batches = []
+                runner = InteractionRunner(
+                    script(), input_batches.append, lambda name: None,
+                    Path(directory) / "interaction.jsonl", clock=lambda: 0.0,
+                    focus_observer_ready=lambda: identity)
+                runner.arm(0.0)
+                runner.advance(0.0)
+                self.assertTrue(runner.halted)
+                self.assertFalse(input_batches)
+                self.assertIn("invalid READY process identity", runner.last_failure["error"])
 
     def test_exact_ready_authorizes_start_click_once(self):
         with tempfile.TemporaryDirectory() as directory:
