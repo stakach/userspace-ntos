@@ -137,17 +137,11 @@ jobs:
           fi
       - name: Validate disk continuation mode
         env:
-          IMAGE_PROFILE: ${{ inputs.image_profile || 'production' }}
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
           RESUME_RUN_ATTEMPT: ${{ inputs.resume_run_attempt }}
           MIGRATE_RUN_ID: ${{ inputs.migrate_run_id }}
           MIGRATE_RUN_ATTEMPT: ${{ inputs.migrate_run_attempt }}
         run: |
-          if [ "$IMAGE_PROFILE" != production ] && [ "$IMAGE_PROFILE" != processor-probe ] \
-             && [ -n "$MIGRATE_RUN_ID" ]; then
-            echo 'this image profile has no cross-commit migration contract' >&2
-            exit 1
-          fi
           if [ -n "$RESUME_RUN_ID" ] && [ -n "$MIGRATE_RUN_ID" ]; then
             echo 'exact-head continuation and cross-commit migration are exclusive' >&2
             exit 1
