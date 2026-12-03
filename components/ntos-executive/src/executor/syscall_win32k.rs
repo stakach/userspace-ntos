@@ -4823,6 +4823,7 @@ pub(super) unsafe fn syscall_win32k_route(
     // A candidate becomes an epoch only after the exact 48-byte client copyout and
     // every immediate output/argument lease has settled. No provider behavior changes.
     if ok && direct_outputs_settled && !sc.redirected_user_callback
+        && authenticated_handler_result == Some(st)
         && !callback_suspended && !handoff.parked && dispatch_entered
     {
         if let Some(message) = published_char_output {

@@ -24,6 +24,7 @@ fn immediate_char_arm_follows_exact_successful_client_copyback_and_arg_settlemen
     ordered(IMMEDIATE, &["published_char_message(",
         "crate::win32k_arg_capture::complete_dispatch(",
         "if ok && direct_outputs_settled && !sc.redirected_user_callback",
+        "authenticated_handler_result == Some(st)",
         "if let Some(message) = published_char_output {",
         "explorer_text_paint_trace::arm("]);
 }
