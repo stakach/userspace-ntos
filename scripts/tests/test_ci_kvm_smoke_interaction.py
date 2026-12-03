@@ -48,6 +48,25 @@ def recorded_occlusion_frames(root):
     return frames
 
 
+def recorded_start_search_occlusion_frames(root):
+    # KVM 47092037439: the search edit was visible at the Start checkpoint,
+    # then a startup console covered it before the step-4 measured click.
+    fixture = (Path(__file__).parent / "fixtures" /
+               "start_search_occlusion_47092037439")
+    digests = {
+        "start-visible": "af7b859b5448174c9654bff33f8744565db931eabb0da559e77431a7fe699fb2",
+        "search-occluded": "a44fb8236bba30ab7f97c2425505fd8cd0525465896fac36cc3b552511913d84",
+    }
+    frames = {}
+    for label, digest in digests.items():
+        frame = root / f"{label}.ppm"
+        frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+        if hashlib.sha256(frame.read_bytes()).hexdigest() != digest:
+            raise AssertionError(f"recorded {label} frame changed")
+        frames[label] = frame
+    return frames
+
+
 class RecordedMovedHoverArrowTests(unittest.TestCase):
     def test_pointer_crossing_highlight_keeps_exact_measured_arrow(self):
         # KVM 46932383017: the result-row repaint makes neutral-to-aim2
@@ -333,6 +352,155 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             self.assertNotIn('"event": "rearm"', (root / "interaction.jsonl").read_text())
 
 
+class RecordedStartSearchOcclusionTests(unittest.TestCase):
+    def run_occluded_focus(self, directory, *, rearm_count=0,
+                           disappear_after="start-menu"):
+        root = Path(directory)
+        frames = recorded_start_search_occlusion_frames(root)
+        self.assertTrue(prove_start_menu_search_box(frames["start-visible"]).passed)
+        self.assertFalse(prove_start_menu_search_box(frames["search-occluded"]).passed)
+        clock = [0.0]
+        inputs = []
+        def perform(batches):
+            inputs.extend((runner.index, event) for events, _pause in batches
+                          for event in events)
+        def capture(name):
+            visible = ((disappear_after == "neutral"
+                        and name.endswith("-neutral.ppm"))
+                       or (disappear_after == "aim-1"
+                           and not name.endswith("-aim-2.ppm")))
+            source = frames["start-visible" if visible else "search-occluded"]
+            (root / name).write_bytes(source.read_bytes())
+            clock[0] += 0.1
+        def cursor(_before, after, target):
+            return CursorProof(target, after, "measured-arrow", (11, 20), 108)
+        def no_caret(name):
+            return VisualProof(False, image_name=name,
+                               image_sha256=hashlib.sha256((root / name).read_bytes()).hexdigest())
+        def same_surface(before, digest, after):
+            previous = (root / before).read_bytes()
+            current = (root / after).read_bytes()
+            return VisualProof(hashlib.sha256(previous).hexdigest() == digest
+                               and current == frames["start-visible"].read_bytes(),
+                               image_name=after,
+                               image_sha256=hashlib.sha256(current).hexdigest())
+        script = load_script(DEFAULT_SCRIPT)
+        runner = InteractionRunner(
+            script, perform, capture, root / "interaction.jsonl",
+            clock=lambda: clock[0],
+            checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                    "search-focus": no_caret},
+            cursor_probe=cursor,
+            text_cursor_probe=lambda _before, _first, after, target: cursor(None, after, target),
+            search_surface=same_surface)
+        runner.arm(0.0)
+        runner.index = next(i for i, step in enumerate(script.steps)
+                            if step.name == "search-focus")
+        runner.next_at = 0.0
+        runner.last_capture = frames["start-visible"].name
+        runner.search_result_rearms = rearm_count
+        runner.advance(0.0)
+        return runner, inputs
+
+    def test_occluded_search_edit_rearms_before_any_button(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner, inputs = self.run_occluded_focus(directory)
+            self.assertFalse(any(event["type"] == "btn" for _index, event in inputs))
+            self.assertFalse(runner.halted)
+            self.assertEqual(runner.script.steps[runner.index].name, "start-menu")
+            self.assertIn('"event": "rearm"',
+                          (Path(directory) / "interaction.jsonl").read_text())
+
+    def test_second_search_edit_occlusion_fails_without_button(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner, inputs = self.run_occluded_focus(directory, rearm_count=1)
+            self.assertTrue(runner.halted)
+            self.assertEqual(runner.failures, 1)
+            self.assertFalse(any(event["type"] == "btn" for _index, event in inputs))
+
+    def test_search_edit_disappearing_after_neutral_or_first_aim_never_gets_button(self):
+        for phase in ("neutral", "aim-1"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                runner, inputs = self.run_occluded_focus(
+                    directory, disappear_after=phase)
+                self.assertFalse(any(event["type"] == "btn" for _index, event in inputs))
+                self.assertFalse(runner.halted)
+                self.assertEqual(runner.script.steps[runner.index].name, "start-menu")
+
+    def test_rearm_reopens_visible_start_before_fresh_measured_search_click(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = recorded_start_search_occlusion_frames(root)
+            script = load_script(DEFAULT_SCRIPT)
+            clock = [0.0]
+            inputs = []
+            def perform(batches):
+                inputs.extend((runner.index, event) for events, _pause in batches
+                              for event in events)
+            def capture(name):
+                source = frames["search-occluded" if runner.search_result_rearms == 0
+                                else "start-visible"]
+                (root / name).write_bytes(source.read_bytes())
+                clock[0] += 0.1
+            def proof(name):
+                data = (root / name).read_bytes()
+                return VisualProof(False, image_name=name,
+                                   image_sha256=hashlib.sha256(data).hexdigest())
+            def surface(before, digest, after):
+                previous = (root / before).read_bytes()
+                current = (root / after).read_bytes()
+                return VisualProof(hashlib.sha256(previous).hexdigest() == digest
+                                   and current == frames["start-visible"].read_bytes(),
+                                   image_name=after,
+                                   image_sha256=hashlib.sha256(current).hexdigest())
+            def cursor(_before, after, target):
+                return CursorProof(target, after, "measured-arrow", (11, 20), 108)
+            runner = InteractionRunner(
+                script, perform, capture, root / "interaction.jsonl",
+                clock=lambda: clock[0],
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "search-focus": proof},
+                cursor_probe=cursor,
+                text_cursor_probe=lambda _before, _first, after, target:
+                    cursor(None, after, target),
+                search_surface=surface)
+            runner.arm(0.0)
+            runner.index = next(i for i, step in enumerate(script.steps)
+                                if step.name == "search-focus")
+            runner.next_at = 0.0
+            runner.last_capture = frames["start-visible"].name
+            runner.advance(0.0)
+            self.assertEqual(script.steps[runner.index].name, "start-menu")
+            self.assertFalse(any(event["type"] == "btn" for _index, event in inputs))
+            for _ in range(5):
+                if any(index == 3 and event["type"] == "btn"
+                       for index, event in inputs):
+                    break
+                clock[0] = max(clock[0], runner.next_at)
+                runner.advance(clock[0])
+            self.assertFalse(runner.halted,
+                             (root / "interaction.jsonl").read_text()[-2000:])
+            self.assertTrue(any(index == 2 and event["type"] == "btn"
+                                for index, event in inputs), "Start was not reopened")
+            self.assertEqual(sum(index == 3 and event["type"] == "btn"
+                                 for index, event in inputs), 2)
+            receipts = [json.loads(line) for line in
+                        (root / "interaction.jsonl").read_text().splitlines()]
+            start_pass = next(i for i, receipt in enumerate(receipts)
+                              if receipt.get("event") == "checkpoint"
+                              and receipt.get("name") == "start-menu"
+                              and receipt.get("passed"))
+            focus_click = next(i for i, receipt in enumerate(receipts)
+                               if receipt.get("event") == "action"
+                               and receipt.get("name") == "search-focus"
+                               and receipt.get("button_sent"))
+            self.assertLess(start_pass, focus_click)
+            self.assertTrue(any(receipt["event"] == "cursor-baseline"
+                                and receipt["step"] == 4 for receipt in receipts))
+            self.assertGreaterEqual(sum(receipt["event"] == "cursor-aim"
+                                        and receipt["step"] == 4 for receipt in receipts), 2)
+
+
 class RecordedCommandPromptOcclusionTests(unittest.TestCase):
     def test_occluded_search_result_rearms_before_any_click(self):
         # Run 46842825836: an independently launched cmd.exe moved in front of
@@ -488,9 +656,9 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                              (root / "interaction.jsonl").read_text()[-3000:])
             self.assertTrue(runner.finished)
             self.assertEqual(runner.failures, 0)
-            self.assertEqual([gate for _index, gate, _name in checks[:8]],
+            self.assertEqual([gate for _index, gate, _name in checks[:9]],
                              ["command-prompt-search", "command-prompt-search",
-                              "start-menu", "search-focus", "search-focus",
+                              "start-menu", "start-menu", "search-focus", "search-focus",
                               "command-prompt-search", "search-focus",
                               "command-prompt-search"])
             self.assertTrue(all(runner.checkpoints[gate].passed for gate in
@@ -583,6 +751,15 @@ def keys(batches):
 def visible_search_result(name):
     """Keep isolated cursor tests at a visible, exact-frame launch target."""
     return VisualProof(True, image_name=name, image_sha256="visible-search-result-sha")
+
+
+def visible_search_edit(name):
+    """Isolated cursor tests start with a separately proven visible search edit."""
+    return VisualProof(True, image_name=name, image_sha256="visible-search-edit-sha")
+
+
+def stable_search_surface(_before, _digest, after):
+    return visible_search_edit(after)
 
 
 class ParseScriptTests(unittest.TestCase):
@@ -975,8 +1152,9 @@ class InteractionRunnerTests(unittest.TestCase):
 
         runner = InteractionRunner(
             script, self.performed.append, self.captured.append, self.log, self.clock,
-            checks={"search-focus": prove},
-            cursor_probe=lambda *_args: self.fail("focused edit must not aim or click"))
+            checks={"search-focus": prove, "start-menu": visible_search_edit},
+            cursor_probe=lambda *_args: self.fail("focused edit must not aim or click"),
+            search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         self.assertEqual(runner.index, 1, "query waits for a second focus receipt")
@@ -1030,9 +1208,10 @@ class InteractionRunnerTests(unittest.TestCase):
 
         runner = InteractionRunner(
             script, self.performed.append, self.captured.append, self.log, self.clock,
-            checks={"search-focus": prove},
+            checks={"search-focus": prove, "start-menu": visible_search_edit},
             cursor_probe=lambda *_args: self.fail("focused edit must not aim or click"),
-            text_cursor_probe=lambda *_args: self.fail("focused edit needs no text pointer"))
+            text_cursor_probe=lambda *_args: self.fail("focused edit needs no text pointer"),
+            search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         self.assertEqual(runner.index, 1)
@@ -1085,7 +1264,9 @@ class InteractionRunnerTests(unittest.TestCase):
         runner = InteractionRunner(script, self.performed.append, self.captured.append,
                                    self.log, self.clock, cursor_probe=probe,
                                    checks={"search-focus": lambda name: VisualProof(
-                                       True, image_name=name, image_sha256="focused-sha")})
+                                       True, image_name=name, image_sha256="focused-sha"),
+                                           "start-menu": visible_search_edit},
+                                   search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         self.assertEqual([receipt["position"] for receipt in runner.cursor_receipts],
@@ -1117,9 +1298,10 @@ class InteractionRunnerTests(unittest.TestCase):
 
         runner = InteractionRunner(
             script, self.performed.append, self.captured.append, self.log, self.clock,
-            checks={"search-focus": prove},
+            checks={"search-focus": prove, "start-menu": visible_search_edit},
             cursor_probe=lambda _before, name, target: CursorProof(
-                target, name, "cursor-sha", (10, 18), 81))
+                target, name, "cursor-sha", (10, 18), 81),
+            search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         for second in (2, 4, 8, 16):
@@ -1161,7 +1343,9 @@ class InteractionRunnerTests(unittest.TestCase):
                                    CursorProof(target, name, "cursor-sha", (10, 18), 81),
                                    checks={"search-focus": lambda name: VisualProof(
                                        False, error="caret absent", image_name=name,
-                                       image_sha256="frame-sha")})
+                                       image_sha256="frame-sha"),
+                                           "start-menu": visible_search_edit},
+                                   search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         for second in (2, 4, 6):
@@ -1676,7 +1860,9 @@ class InteractionRunnerTests(unittest.TestCase):
             position = target if before.endswith("-neutral.ppm") else None
             return CursorProof(position, after, "recorded-image-sha", (7, 19), 20)
         runner = InteractionRunner(script, self.performed.append, self.captured.append,
-                                   self.log, self.clock, cursor_probe=probe)
+                                   self.log, self.clock, cursor_probe=probe,
+                                   checks={"start-menu": visible_search_edit},
+                                   search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         self.assertEqual(runner.failures, 0)
@@ -1782,7 +1968,9 @@ class InteractionRunnerTests(unittest.TestCase):
                                        {"verified_click": list(target)}], "wait_seconds": 0}]})
         runner = InteractionRunner(script, self.performed.append, self.captured.append,
                                    self.log, self.clock,
-                                   cursor_probe=lambda _before, _after, _target: next(proofs))
+                                   cursor_probe=lambda _before, _after, _target: next(proofs),
+                                   checks={"start-menu": visible_search_edit},
+                                   search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         self.assertEqual(runner.failures, 0)
@@ -1833,12 +2021,12 @@ class InteractionRunnerTests(unittest.TestCase):
 
         runner = InteractionRunner(
             script, perform, capture, self.log, self.clock,
-            checks={"search-focus": caret},
+            checks={"search-focus": caret, "start-menu": visible_search_edit},
             cursor_probe=lambda _base, name, _target: CursorProof(
                 (100, 691) if name.endswith("aim-1.ppm") else None,
                 name, "arrow-sha", (10, 19) if name.endswith("aim-1.ppm") else None,
                 78 if name.endswith("aim-1.ppm") else 0),
-            text_cursor_probe=text_probe)
+            text_cursor_probe=text_probe, search_surface=stable_search_surface)
         runner.arm(0)
         runner.advance(0)
         self.assertEqual(runner.failures, 0)

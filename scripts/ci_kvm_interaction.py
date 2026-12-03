@@ -582,8 +582,7 @@ class InteractionRunner:
         if check is None:
             raise RuntimeError("verified result click has no search-result check")
         proof = check(frame)
-        if proof.image_name != frame or not proof.image_sha256.strip():
-            raise RuntimeError("search-result proof has no exact frame identity")
+        self._require_exact_target_frame(proof, frame, "search-result")
         self.hover_result_active = False
         if (not proof.passed and not proof.fatal and allow_hover
                 and self.search_hover is not None and self.search_result_reference is not None):
@@ -607,14 +606,44 @@ class InteractionRunner:
             raise RuntimeError(proof.error or "search-result proof failed")
         return proof.passed
 
+    @staticmethod
+    def _require_exact_target_frame(proof, frame, target):
+        if proof.image_name != frame or not proof.image_sha256.strip():
+            raise RuntimeError(f"{target} proof has no exact frame identity")
+
+    def _search_edit_visible(self, frame, baseline=None):
+        if baseline is None:
+            check = self.checks.get("start-menu")
+            if check is None:
+                raise RuntimeError("verified search edit click has no Start-menu check")
+            proof = check(frame)
+        else:
+            if self.search_surface is None:
+                raise RuntimeError("verified search edit click has no surface check")
+            previous, digest = baseline
+            proof = self.search_surface(previous, digest, frame)
+        self._require_exact_target_frame(proof, frame, "search-edit")
+        self._record({"event": "target-visibility", "step": self.index + 1,
+                      "target": "search-edit", "file": frame,
+                      "passed": proof.passed, "image_sha256": proof.image_sha256,
+                      "error": proof.error})
+        if proof.fatal:
+            raise RuntimeError(proof.error or "search-edit proof failed")
+        return proof.passed, proof.image_sha256
+
     def _rearm_command_prompt_search(self, frame):
         self._rearm_search_sequence(frame, "start-menu",
                                     "search result occluded before measured click",
                                     close_menu=True)
 
+    def _rearm_search_edit(self, frame):
+        self._rearm_search_sequence(frame, "start-menu",
+                                    "search edit occluded before measured click",
+                                    close_menu=True)
+
     def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu):
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
-            raise RuntimeError("Command Prompt search result disappeared after bounded rearm")
+            raise RuntimeError("search target disappeared after bounded rearm")
         start = next((index for index, step in enumerate(self.script.steps)
                       if step.name == restart_at), None)
         if start is None or start >= self.index:
@@ -699,6 +728,13 @@ class InteractionRunner:
         if step.name == "command-prompt" and not self._search_result_visible(baseline):
             self._rearm_command_prompt_search(baseline)
             return None
+        search_edit_baseline = None
+        if step.name == "search-focus":
+            visible, digest = self._search_edit_visible(baseline)
+            if not visible:
+                self._rearm_search_edit(baseline)
+                return None
+            search_edit_baseline = (baseline, digest)
         if skip_if_ready:
             if step.name not in self.checks:
                 raise RuntimeError("conditional click requires a visual readiness check")
@@ -711,6 +747,12 @@ class InteractionRunner:
                     self.perform([([], SEARCH_FOCUS_PRECHECK_PAUSE)])
                     baseline = f"{prefix}-focus-precheck-{attempt}.ppm"
                     self.capture(baseline)
+                if search_edit_baseline is not None and attempt > 1:
+                    visible, _digest = self._search_edit_visible(
+                        baseline, search_edit_baseline)
+                    if not visible:
+                        self._rearm_search_edit(baseline)
+                        return None
                 proof = self.checks[step.name](baseline)
                 if proof.fatal:
                     raise RuntimeError(proof.error or "search focus precheck failed")
@@ -748,6 +790,11 @@ class InteractionRunner:
                     name, allow_hover=True):
                 self._rearm_command_prompt_search(name)
                 return None
+            if search_edit_baseline is not None:
+                visible, _digest = self._search_edit_visible(name, search_edit_baseline)
+                if not visible:
+                    self._rearm_search_edit(name)
+                    return None
             proof = self.cursor_probe(baseline, name, target)
             hover_arrow = False
             if (not text_edit and proof.position is None
