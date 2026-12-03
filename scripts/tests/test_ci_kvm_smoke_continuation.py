@@ -330,19 +330,23 @@ class ContinuationTests(unittest.TestCase):
         with self.assertRaisesRegex(disk.ContinuationError, "no contract"):
             disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
 
-    def test_focus_observer_refuses_accepted_disk_migration_until_hive_overlay_is_authenticated(self):
+    def test_focus_observer_migrates_only_from_the_same_profile(self):
         self.current["image_profile"] = "focus-observer"
         self.manifest["image_profile"] = "production"
-        with self.assertRaisesRegex(disk.ContinuationError, "no contract"):
+        with self.assertRaisesRegex(disk.ContinuationError, "image_profile"):
             disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
         self.manifest["image_profile"] = "focus-observer"
-        with self.assertRaisesRegex(disk.ContinuationError, "no contract"):
+        self.manifest["generated_hive_sha256"] = sha(b"generated hive")
+        self.run["head_sha"] = "1" * 40
+        self.manifest["source_head_sha"] = self.run["head_sha"]
+        with patch.object(disk, "source_is_ancestor", return_value=True):
+            disk.verify_migration_run(self.run, 101, 2, self.current)
+            disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
+        self.current["image_profile"] = "production"
+        with self.assertRaisesRegex(disk.ContinuationError, "image_profile"):
             disk.verify_migration_manifest(self.manifest, 101, 2, self.current, self.run)
 
-    def test_processor_probe_migration_refuses_wrong_hive_or_disk_hash(self):
-        self.current["image_profile"] = "processor-probe"
-        self.manifest["image_profile"] = "processor-probe"
-        self.manifest["generated_hive_sha256"] = sha(b"different generated hive")
+    def test_diagnostic_migration_refuses_wrong_hive_or_disk_hash(self):
         incoming = self.paths["IN"] / "disk.img"
         with patch.object(disk, "expected_build", return_value=self.current), \
              patch.object(disk, "ROOT", self.root), \
@@ -351,16 +355,22 @@ class ContinuationTests(unittest.TestCase):
              patch.object(disk, "esp_geometry", return_value=(1024, 4096)), \
              patch.object(disk, "esp_file", return_value=b"generated hive"), \
              patch.object(disk, "no_qemu_owner"):
-            self.run["head_sha"] = "1" * 40
-            self.manifest["source_head_sha"] = "1" * 40
-            (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
-            with self.assertRaisesRegex(disk.ContinuationError, "generated hives differ"):
-                disk.migrate(101, 2, "test-token")
-            self.manifest["generated_hive_sha256"] = sha(b"generated hive")
-            self.manifest["disk_sha256"] = sha(b"wrong disk")
-            (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
-            with self.assertRaisesRegex(disk.ContinuationError, "source disk SHA-256 mismatch"):
-                disk.migrate(101, 2, "test-token")
+            for profile in ("processor-probe", "focus-observer"):
+                with self.subTest(profile=profile):
+                    self.current["image_profile"] = profile
+                    self.manifest["image_profile"] = profile
+                    self.run["head_sha"] = "1" * 40
+                    self.manifest["source_head_sha"] = "1" * 40
+                    self.manifest["generated_hive_sha256"] = sha(b"different generated hive")
+                    self.manifest["disk_sha256"] = sha(self.advanced)
+                    (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
+                    with self.assertRaisesRegex(disk.ContinuationError, "generated hives differ"):
+                        disk.migrate(101, 2, "test-token")
+                    self.manifest["generated_hive_sha256"] = sha(b"generated hive")
+                    self.manifest["disk_sha256"] = sha(b"wrong disk")
+                    (self.paths["IN"] / "manifest.json").write_text(json.dumps(self.manifest))
+                    with self.assertRaisesRegex(disk.ContinuationError, "source disk SHA-256 mismatch"):
+                        disk.migrate(101, 2, "test-token")
         self.assertEqual(incoming.read_bytes(), self.advanced)
         self.assertEqual(self.paths["DISK"].read_bytes(), self.baseline)
         self.assertFalse(self.paths["BACKUP"].exists())
@@ -700,6 +710,90 @@ class ContinuationTests(unittest.TestCase):
             with self.assertRaisesRegex(disk.ContinuationError, "processor_probe.exe"):
                 disk.patch_migration_esp(
                     candidate, source, self.current, "processor-probe")
+
+    def test_focus_observer_migration_requires_identical_staged_executables(self):
+        self.current["image_profile"] = "focus-observer"
+        staged = self.root / "rust-micro/.tmp/simpleboot-esp"
+        (staged / "Windows/system32").mkdir(parents=True)
+        (staged / "simpleboot.cfg").write_bytes(b"boot config")
+        observers = ("Windows/system32/focus_run_setup.exe",
+                     "Windows/system32/focus_observer.exe")
+        for name in observers:
+            (staged / name).write_bytes(b"verified " + name.encode())
+        for name in disk.MIGRATED_FILES:
+            target = staged / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"new " + name.encode())
+        manifest = self.root / "rust-micro/vendor/libernt/manifest.txt"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("acpi_sha256=" + sha(b"released acpi") + "\n")
+        self.paths["IN"].joinpath("disk.img").write_bytes(b"\0" * 8192)
+        self.enterContext(patch.object(disk, "ROOT", self.root))
+        source = self.paths["IN"] / "disk.img"
+        candidate = self.paths["MIGRATION_CANDIDATE"]
+        source_observers = {name: (staged / name).read_bytes() for name in observers}
+        generated_observers = source_observers.copy()
+        candidate_files = {name: b"old " + name.encode() for name in disk.MIGRATED_FILES}
+        source_acpi = b"released acpi"
+        source_drivers = {"acpi.sys"}
+        candidate_tail_changed = False
+
+        def read_file(image, offset, name):
+            if name == disk.RELEASED_ACPI:
+                return source_acpi if image == source else b"released acpi"
+            if name == "simpleboot.cfg":
+                return b"boot config"
+            if image == self.paths["DISK"]:
+                return generated_observers[name] if name in observers else (staged / name).read_bytes()
+            if name in observers:
+                return source_observers[name]
+            if image == candidate:
+                return candidate_files[name]
+            if image == source:
+                return b"old " + name.encode()
+            raise AssertionError(name)
+
+        def inventory(image, offset):
+            return source_drivers if image == source else {"acpi.sys"}
+
+        def region(image, start, count):
+            return "changed" if image == candidate and candidate_tail_changed else "same"
+
+        with patch.object(disk, "esp_geometry", return_value=(1024, 4096)), \
+             patch.object(disk, "esp_file", side_effect=read_file), \
+             patch.object(disk, "driver_inventory", side_effect=inventory), \
+             patch.object(disk, "replace_esp_file", side_effect=lambda _image, _offset, name, path:
+                          candidate_files.__setitem__(name, path.read_bytes())), \
+             patch.object(disk, "region_digest", side_effect=region):
+            changes = disk.patch_migration_esp(
+                candidate, source, self.current, "focus-observer")
+            self.assertEqual(set(changes), set(disk.MIGRATED_FILES))
+            self.assertEqual(source_observers,
+                             {name: (staged / name).read_bytes() for name in observers})
+            for name in observers:
+                source_observers[name] = b"stale guest executable"
+                with self.assertRaisesRegex(disk.ContinuationError, name.rsplit("/", 1)[-1]):
+                    disk.patch_migration_esp(candidate, source, self.current, "focus-observer")
+                source_observers[name] = (staged / name).read_bytes()
+                generated_observers[name] = b"corrupt generated executable"
+                with self.assertRaisesRegex(disk.ContinuationError, name.rsplit("/", 1)[-1]):
+                    disk.patch_migration_esp(candidate, source, self.current, "focus-observer")
+                generated_observers[name] = (staged / name).read_bytes()
+                (staged / name).unlink()
+                with self.assertRaisesRegex(disk.ContinuationError, name.rsplit("/", 1)[-1]):
+                    disk.patch_migration_esp(candidate, source, self.current, "focus-observer")
+                (staged / name).write_bytes(source_observers[name])
+            source_acpi = b"changed acpi"
+            with self.assertRaisesRegex(disk.ContinuationError, "released acpi.sys"):
+                disk.patch_migration_esp(candidate, source, self.current, "focus-observer")
+            source_acpi = b"released acpi"
+            source_drivers = {"acpi.sys", "source_only.sys"}
+            with self.assertRaisesRegex(disk.ContinuationError, "driver inventory"):
+                disk.patch_migration_esp(candidate, source, self.current, "focus-observer")
+            source_drivers = {"acpi.sys"}
+            candidate_tail_changed = True
+            with self.assertRaisesRegex(disk.ContinuationError, "outside the ESP"):
+                disk.patch_migration_esp(candidate, source, self.current, "focus-observer")
 
     def prepare_class_output_migration(self):
         """An accepted production source has no isolated class-output executable."""

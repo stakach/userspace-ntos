@@ -59,6 +59,8 @@ MIGRATED_FILES = {
 }
 RELEASED_ACPI = "Windows/system32/drivers/acpi.sys"
 CLASS_OUTPUT_PROBE = "Windows/system32/class_output_probe.exe"
+FOCUS_OBSERVER_EXES = ("Windows/system32/focus_run_setup.exe",
+                       "Windows/system32/focus_observer.exe")
 
 
 class ContinuationError(RuntimeError):
@@ -367,11 +369,11 @@ def verify_migration_run(run: dict, run_id: int, attempt: int, current: dict) ->
 
 def migration_profile_contract(source: object, target: object) -> str:
     """Choose the one supported disk profile transition before touching its image."""
-    if source == target and target in ("production", "processor-probe"):
+    if source == target and target in ("production", "processor-probe", "focus-observer"):
         return "same-profile"
     if source == "production" and target == "class-output-probe":
         return "class-output-copy"
-    if target not in ("production", "processor-probe", "class-output-probe"):
+    if target not in ("production", "processor-probe", "focus-observer", "class-output-probe"):
         raise ContinuationError("cross-commit migration has no contract for this image profile")
     raise ContinuationError("migration image_profile differs from supported source profile")
 
@@ -605,6 +607,8 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict,
     stable_overlays = ["simpleboot.cfg"]
     if current["image_profile"] == "processor-probe":
         stable_overlays.append("Windows/system32/processor_probe.exe")
+    if current["image_profile"] == "focus-observer":
+        stable_overlays.extend(FOCUS_OBSERVER_EXES)
     release_tree = ROOT / "rust-micro/.tmp/libernt/tree"
     driver_stage = staged / "Windows/system32/drivers"
     if driver_stage.is_dir():
