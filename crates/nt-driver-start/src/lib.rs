@@ -14,7 +14,8 @@ pub use add_device_child_wait::{
     arm_add_device_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
 };
 pub use add_device_root_policy::{
-    root_add_device_stop_action, FailedAddDevice, RootAddDeviceStop, RootAddDeviceStopAction,
+    parked_add_device_disposition, root_add_device_stop_action, FailedAddDevice,
+    ParkedAddDeviceDisposition, ParkedAddDeviceReadiness, RootAddDeviceStop, RootAddDeviceStopAction,
     CM_PROB_FAILED_ADD, DN_HAS_PROBLEM, STATUS_UNSUCCESSFUL, UNCERTAIN_ADD_DEVICE,
 };
 pub use add_device_selection::{
@@ -464,10 +465,16 @@ pub struct PendingOperationReservation {
 }
 
 impl PendingOperationReservation {
-    /// Stable table slot reserved for the continuation. The generation remains private so callers
-    /// can correlate external ownership without gaining the ability to forge a reservation.
+    /// Stable table slot reserved for the continuation. Neither diagnostic accessor can forge a
+    /// reservation; table access still requires the opaque value with its private fields.
     pub const fn slot(self) -> usize {
         self.slot
+    }
+
+    /// Read-only generation for correlating native diagnostics. The opaque reservation is
+    /// still required to access or settle the row; this number grants no authority.
+    pub const fn diagnostic_generation(self) -> u64 {
+        self.generation
     }
 }
 

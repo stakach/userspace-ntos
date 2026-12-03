@@ -15155,7 +15155,8 @@ unsafe fn running_lane_gate(
                 let _ = drive_exact_running_start_parent(running, handler, turn);
             }
             if let Some(owner) = add_device_owner {
-                if root_add_device_retry_without_new_child(handler, owner) {
+                if matches!(root_add_device_disposition(handler, owner),
+                    Some((nt_driver_start::ParkedAddDeviceDisposition::RetryParent, _))) {
                     redrive_flat_root_add_device_selected(handler, owner);
                 }
             }
@@ -15660,31 +15661,17 @@ fn root_add_device_owner_exact_present(
     }
 }
 
-fn root_add_device_retry_without_new_child(
-    handler: &ExecNtHandler, owner: RootAddDeviceOwner,
-) -> bool {
+fn root_add_device_disposition(handler: &ExecNtHandler, owner: RootAddDeviceOwner)
+    -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
+{
     match owner {
         RootAddDeviceOwner::DriverStart(reservation) => handler.pending_driver_starts
-            .get_exact(reservation).is_some_and(|pending|
-                pending.batch.retry_add_device_without_new_child()),
+            .get_exact(reservation).and_then(|pending|
+                pending.batch.root_add_device_observation()),
         RootAddDeviceOwner::PnpRebalance(reservation) => handler.pending_pnp_operations
-            .get_exact(reservation).is_some_and(|pending| match &pending.operation {
-                OwnedPendingPnpOperation::Rebalance(batch) =>
-                    batch.retry_add_device_without_new_child(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => false,
-            }),
-    }
-}
-
-fn root_add_device_probe_bits(handler: &ExecNtHandler, owner: RootAddDeviceOwner) -> u64 {
-    match owner {
-        RootAddDeviceOwner::DriverStart(reservation) => handler.pending_driver_starts
-            .get_exact(reservation).map_or(0, |pending|
-                pending.batch.root_add_device_probe_bits()),
-        RootAddDeviceOwner::PnpRebalance(reservation) => handler.pending_pnp_operations
-            .get_exact(reservation).map_or(0, |pending| match &pending.operation {
-                OwnedPendingPnpOperation::Rebalance(batch) => batch.root_add_device_probe_bits(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => 0,
+            .get_exact(reservation).and_then(|pending| match &pending.operation {
+                OwnedPendingPnpOperation::Rebalance(batch) => batch.root_add_device_observation(),
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
             }),
     }
 }
@@ -15784,6 +15771,43 @@ fn trace_add_device_child_wait(stage: &[u8], epoch: u64) {
     print_str(stage);
     print_str(b" epoch=");
     print_u64(epoch);
+    print_str(b"\n");
+}
+
+/// Bounded receipt at the exact root failure decision. Codes: 0 missing exact owner,
+/// 1 child, 2 retry, 3 physical own-wake, 4 CONNECT wait, 5 uncertain. The census
+/// includes the exact Ready cursor and owner kind. Badge/consumed and CONNECT origin
+/// correlate the decision with physical root events and child progress probes.
+fn trace_add_device_failure_decision(
+    handler: &ExecNtHandler, owner: RootAddDeviceOwner,
+    observation: Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>,
+    badge: u64, event_consumed: bool, connect_origin: u64,
+) {
+    use nt_driver_start::ParkedAddDeviceDisposition as Disposition;
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let (code, bits) = match observation {
+        None => (0, 0),
+        Some((Disposition::RunChild, bits)) => (1, bits),
+        Some((Disposition::RetryParent, bits)) => (2, bits),
+        Some((Disposition::AwaitOwnWake, bits)) => (3, bits),
+        Some((Disposition::AwaitConnect, bits)) => (4, bits),
+        Some((Disposition::Uncertain, bits)) => (5, bits),
+    };
+    print_str(b"[add-device-decision] owner=");
+    print_root_add_device_owner(handler, owner);
+    let generation = match owner {
+        RootAddDeviceOwner::DriverStart(reservation)
+        | RootAddDeviceOwner::PnpRebalance(reservation) => reservation.diagnostic_generation(),
+    };
+    print_str(b" gen="); print_u64(generation);
+    print_str(b" n/code/bits/badge/consumed/connect=");
+    print_u64(n); print_str(b"/"); print_u64(code);
+    print_str(b"/"); print_u64(bits);
+    print_str(b"/"); print_u64(badge);
+    print_str(b"/"); print_u64(u64::from(event_consumed));
+    print_str(b"/"); print_u64(connect_origin);
     print_str(b"\n");
 }
 

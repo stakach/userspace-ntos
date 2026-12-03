@@ -781,8 +781,9 @@ pub(super) unsafe fn maintain(
         trace_connect_add_device_boundary(3, u64::from(still_parked)
             | (u64::from(awaiting_connect_child) << 1)
             | (u64::from(ran_child) << 2));
+        let add_device_decision = root_add_device_disposition(&nt_handler, reservation);
         trace_connect_add_device_boundary(5,
-            root_add_device_probe_bits(&nt_handler, reservation));
+            add_device_decision.map_or(0, |(_, bits)| bits));
         trace_connect_add_device_boundary(6,
             crate::driver_launch::hosted_connect_root_probe_origin_bits());
         if !still_parked {
@@ -797,10 +798,13 @@ pub(super) unsafe fn maintain(
             lp.ingress.root_start_prerequisite = None;
             break;
         }
-        if !awaiting_connect_child && !ran_child
-            && !root_add_device_retry_without_new_child(&nt_handler, reservation)
-            && !root_add_device_needs_child_step(&nt_handler, reservation)
-        {
+        if !awaiting_connect_child && !ran_child {
+            trace_add_device_failure_decision(&nt_handler, reservation,
+                add_device_decision, lp.msg.badge,
+                root_event_consumed, crate::driver_launch::hosted_connect_root_probe_origin_bits());
+        }
+        if !awaiting_connect_child && !ran_child && matches!(add_device_decision,
+            None | Some((nt_driver_start::ParkedAddDeviceDisposition::Uncertain, _))) {
             // The exact parent has an indeterminate or quarantined outcome. NT fails that
             // devnode and keeps enumerating (#420): its Reply, banks and its driver's rows stay
             // fenced in the batch, and the released turn lets the rest of boot proceed.
