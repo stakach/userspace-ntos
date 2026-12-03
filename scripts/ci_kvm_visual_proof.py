@@ -460,6 +460,27 @@ def prove_attrib_help_completion(image):
                         "attrib help tail and returned prompt not visible")
 
 
+def _search_click_point_visible(width, height, pixels):
+    """Require edit fill at the click point, allowing its measured dark cursor."""
+    if width <= 105 or height <= 690:
+        return False
+
+    def rgb(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def edit_fill(color):
+        return (max(color) - min(color) <= 8
+                and 15 <= min(color) <= max(color) <= 55)
+
+    # At y=690 the recorded text cursor changes the center pixel to black,
+    # while the neighboring edit fill remains RGB 30. An opaque window over
+    # the intended click covers the neighboring pixels as well.
+    return (edit_fill(rgb(95, 690)) and edit_fill(rgb(105, 690))
+            and (edit_fill(rgb(100, 690))
+                 or max(rgb(100, 690)) <= 8))
+
+
 def _contains_start_search_edit_surface(width, height, pixels):
     """Recognize the visible edit border, placeholder ink and search glyph.
 
@@ -516,7 +537,7 @@ def prove_start_menu_search_box(image):
     """Require the original frame to show the Start menu search control."""
     proof = _prove_image(image, contains_start_menu_search_box,
                          "Start menu search box not visible")
-    if proof.passed or proof.fatal:
+    if proof.fatal:
         return proof
     try:
         width, height, pixels = read_ppm(image)
@@ -524,6 +545,11 @@ def prove_start_menu_search_box(image):
         return VisualProof(False, proof.ocr_text,
                            f"Start screenshot pixels unavailable: {error}",
                            proof.image_name, proof.image_sha256, fatal=True)
+    if not _search_click_point_visible(width, height, pixels):
+        return VisualProof(False, proof.ocr_text, "Start search click point covered",
+                           proof.image_name, proof.image_sha256)
+    if proof.passed:
+        return proof
     surface = _contains_start_search_edit_surface(width, height, pixels)
     if START_PROGRAMS.search(proof.ocr_text) is None:
         transcript = (proof.ocr_text + "\nsearch edit surface: visible"
@@ -597,7 +623,7 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
             (width, height) != (1024, 768)):
         return VisualProof(False, error="search surface frame identity or dimensions changed",
                            image_name=image.name, image_sha256=digest, fatal=True)
-    same = all(
+    same = _search_click_point_visible(width, height, pixels) and all(
         before_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
         == pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
         for x, y in SEARCH_SURFACE_ANCHORS

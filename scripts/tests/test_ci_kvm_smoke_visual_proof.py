@@ -19,6 +19,7 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          prove_command_prompt_search_result,
                                          prove_readonly_attribute, prove_ready_prompt,
                                          prove_start_menu_search_box,
+                                         prove_same_start_search_surface,
                                          prove_ver_result)
 
 
@@ -559,6 +560,57 @@ class VisualProofTests(unittest.TestCase):
             covered.write_bytes(gzip.decompress(covered_fixture.read_bytes()))
             self.assertFalse(partial_ocr(covered).passed)
 
+    def test_small_foreground_overlay_at_search_click_point_is_rejected(self):
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_menu_partial_47109683574.ppm.gz")
+        frame = gzip.decompress(fixture.read_bytes())
+        header = frame.split(b"\n", 3)
+        digest = hashlib.sha256(frame).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            visible = Path(directory) / "visible.ppm"
+            visible.write_bytes(frame)
+            pixels = bytearray(header[3])
+            for y in range(685, 696):
+                for x in range(95, 106):
+                    offset = (y * 1024 + x) * 3
+                    pixels[offset:offset + 3] = bytes((0, 30, 88))
+            covered = Path(directory) / "center-covered.ppm"
+            covered.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+            for full_text, crop_text in (
+                ("unreadable\n", None),
+                ("All Programs\nSearch programs and files\n", None),
+                ("All Programs\nIse rh programs and files\n",
+                 "Search programs and files\n"),
+            ):
+                with self.subTest(full_text=full_text, crop_text=crop_text), \
+                     patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                    texts = [full_text] + ([crop_text] if crop_text else [])
+                    ocr.side_effect = [subprocess.CompletedProcess([], 0, text, "")
+                                       for text in texts]
+                    self.assertFalse(prove_start_menu_search_box(covered).passed)
+
+            # Repaint the recorded 46747425432 I-beam's changed pixels at
+            # their original screen coordinates, rather than inventing a
+            # cursor color or footprint for the positive aim-frame case.
+            cursor_fixture = Path(__file__).parent / "fixtures"
+            before_crop = gzip.decompress((cursor_fixture /
+                "search_focus_precheck5_46747425432.ppm.gz").read_bytes()).split(b"\n", 3)[3]
+            aim_crop = gzip.decompress((cursor_fixture /
+                "search_focus_aim2_46747425432.ppm.gz").read_bytes()).split(b"\n", 3)[3]
+            cursor = bytearray(header[3])
+            for y in range(8, 24):
+                for x in range(87, 94):
+                    crop_offset = (y * 120 + x) * 3
+                    if before_crop[crop_offset:crop_offset + 3] != aim_crop[crop_offset:crop_offset + 3]:
+                        offset = ((675 + y) * 1024 + 10 + x) * 3
+                        cursor[offset:offset + 3] = aim_crop[crop_offset:crop_offset + 3]
+            aim = Path(directory) / "cursor-aim.ppm"
+            aim.write_bytes(b"\n".join(header[:3]) + b"\n" + cursor)
+            self.assertTrue(prove_same_start_search_surface(
+                visible, digest, aim).passed)
+            self.assertFalse(prove_same_start_search_surface(
+                visible, digest, covered).passed)
+
     def test_start_menu_crop_cannot_replace_missing_menu_or_placeholder(self):
         frame = b"P6\n1 1\n255\n\0\0\0"
         with tempfile.TemporaryDirectory() as directory:
@@ -572,7 +624,7 @@ class VisualProofTests(unittest.TestCase):
                 )
                 rejected = prove_start_menu_search_box(image)
                 self.assertFalse(rejected.passed)
-                self.assertEqual(ocr.call_count, 2)
+                self.assertEqual(ocr.call_count, 1)
             with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess(
                     [], 0, "Igearch programs and files\n", "")
@@ -598,13 +650,17 @@ class VisualProofTests(unittest.TestCase):
             image = Path(directory) / "native-kvm-interact-03-command-prompt-search.ppm"
             image.write_bytes(b"P6\n1 1\n255\n\0\0\0")
             expected_sha = hashlib.sha256(image.read_bytes()).hexdigest()
+            menu_image = Path(directory) / "native-kvm-interact-03-start-menu.ppm"
+            menu_image.write_bytes(gzip.decompress((Path(__file__).parent / "fixtures" /
+                "start_menu_partial_47109683574.ppm.gz").read_bytes()))
+            menu_sha = hashlib.sha256(menu_image.read_bytes()).hexdigest()
             with patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=b"P6\n1 1\n255\n\0\0\0") as crop, \
                     patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess(
                     [], 0, "All Programs\nSearch programs and files\n", "")
-                menu = prove_start_menu_search_box(image)
+                menu = prove_start_menu_search_box(menu_image)
                 self.assertTrue(menu.passed)
-                self.assertEqual(menu.image_sha256, expected_sha)
+                self.assertEqual(menu.image_sha256, menu_sha)
                 ocr.side_effect = [
                     # Full-frame OCR from run 45446936802 mangled the tiny
                     # edit text, while the same frame's crop reads command.
