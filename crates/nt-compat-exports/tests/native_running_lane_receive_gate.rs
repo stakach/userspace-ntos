@@ -96,8 +96,10 @@ fn parked_add_device_gate_drives_only_the_exact_running_start_owner() {
         .split("\n        },").next().unwrap();
     assert!(owner_pass.contains("drive_exact_running_start_parent("),
         "a parked AddDevice must not hide an exact retained START on the running lane");
-    assert!(owner_pass.contains("root_add_device_retry_without_new_child(handler, owner)"),
-        "the AddDevice turn must remain parked under its own owner");
+    assert!(owner_pass.contains("root_add_device_disposition(handler, owner)"),
+        "the AddDevice turn must use its exact retained owner's disposition");
+    assert!(owner_pass.contains("ParkedAddDeviceDisposition::RetryParent"),
+        "only an exact retryable AddDevice parent may be redriven");
     assert!(service.contains("nt_driver_start::select_running_lane_start_parent("),
         "the native adapter must select one exact route-matched START");
     let backend = include_str!("../../../components/ntos-executive/src/hosted_backend_pumps.rs");
