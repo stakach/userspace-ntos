@@ -62,13 +62,78 @@ class HoverArrowProofTests(unittest.TestCase):
         self.assertEqual(self.prior.footprint, (11, 20))
         self.assertGreaterEqual(self.prior.achromatic_pixels, 100)
         self.assertEqual(len(self._arrow_white_ink()), 37)
-        self.assertIsNone(prove_cursor_position(
-            self.frames["neutral"], self.frames["aim-34"], TARGET).position)
+        hovered = prove_cursor_position(
+            self.frames["neutral"], self.frames["aim-34"], TARGET)
+        self.assertEqual(hovered.position, TARGET)
+        self.assertEqual(hovered.footprint, (11, 20))
         proof = self._prove(self.frames["aim-34"])
         self.assertEqual(proof.position, TARGET)
         self.assertEqual(proof.footprint, (11, 20))
         self.assertEqual(proof.image_sha256,
                          hashlib.sha256(self.frames["aim-34"].read_bytes()).hexdigest())
+
+    def test_first_aim_measures_arrow_through_result_row_hover(self):
+        # Boot 2 of KVM 47029593126: the first aim at Command Prompt repainted
+        # a 236-pixel-wide result row while a real pointer was visible on it.
+        # Use the recorded 11x20 arrow ink to separate that pointer from a
+        # selection-only repaint, without committing full desktop captures.
+        width, height = 352, 80
+        row_left, row_right = 60, 296
+        row_top, row_bottom = 20, 60
+        target = (180, 30)
+        neutral = bytearray(bytes((32, 32, 32)) * (width * height))
+        hovered = bytearray(neutral)
+        for y in range(row_top, row_bottom):
+            for x in range(row_left, row_right):
+                offset = (y * width + x) * 3
+                neutral[offset:offset + 3] = bytes((45, 45, 45))
+                hovered[offset:offset + 3] = bytes((22, 65, 150))
+
+        _source_width, _source_height, source_neutral = read_ppm(self.frames["neutral"])
+        _source_width, _source_height, source_aim = read_ppm(self.frames["aim-1"])
+        with_arrow = bytearray(hovered)
+        arrow_pixels = 0
+        for dy in range(20):
+            for dx in range(11):
+                source_offset = ((16 + dy) * _source_width + 20 + dx) * 3
+                before = source_neutral[source_offset:source_offset + 3]
+                after = source_aim[source_offset:source_offset + 3]
+                if sum(abs(before[channel] - after[channel])
+                       for channel in range(3)) > 90:
+                    offset = ((target[1] + dy) * width + target[0] + dx) * 3
+                    with_arrow[offset:offset + 3] = after
+                    arrow_pixels += 1
+        self.assertEqual(arrow_pixels, 105)
+
+        def save(name, pixels):
+            frame = Path(self.directory.name) / f"{name}.ppm"
+            frame.write_bytes(f"P6\n{width} {height}\n255\n".encode() + pixels)
+            return frame
+
+        baseline = save("result-neutral", neutral)
+        selection_only = save("result-hover-only", hovered)
+        visible_arrow = save("result-hover-arrow", with_arrow)
+        self.assertIsNone(prove_cursor_position(
+            baseline, selection_only, target).position,
+            "a highlighted result alone is not a measured pointer")
+        proof = prove_cursor_position(baseline, visible_arrow, target)
+        self.assertEqual(proof.position, target)
+        self.assertEqual(proof.footprint, (11, 20))
+
+        two_arrows = bytearray(with_arrow)
+        for dy in range(20):
+            for dx in range(11):
+                source_offset = ((16 + dy) * _source_width + 20 + dx) * 3
+                before = source_neutral[source_offset:source_offset + 3]
+                after = source_aim[source_offset:source_offset + 3]
+                if sum(abs(before[channel] - after[channel])
+                       for channel in range(3)) > 90:
+                    offset = ((target[1] + dy) * width + target[0] + 20 + dx) * 3
+                    two_arrows[offset:offset + 3] = after
+        ambiguous = save("result-hover-two-arrows", two_arrows)
+        self.assertIsNone(prove_cursor_position(
+            baseline, ambiguous, target).position,
+            "two pointing silhouettes cannot authorize either cursor position")
 
     def test_busy_or_shifted_hover_arrow_refuses(self):
         ink = self._arrow_white_ink()

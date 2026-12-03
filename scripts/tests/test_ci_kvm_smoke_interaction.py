@@ -69,8 +69,10 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
             prior = prove_cursor_position(frames["neutral"], frames["aim1"], target)
             self.assertEqual(prior.position, (94, 277))
             self.assertEqual(prior.footprint, (11, 20))
-            self.assertIsNone(prove_cursor_position(
-                frames["neutral"], frames["aim2"], target).position)
+            direct = prove_cursor_position(frames["neutral"], frames["aim2"], target)
+            self.assertEqual(direct.position, (100, 249))
+            self.assertEqual(direct.footprint, (11, 20))
+            self.assertFalse(cursor_is_at_target(direct.position, target))
             from scripts import ci_kvm_cursor
             moved = ci_kvm_cursor.prove_moved_hover_arrow(
                 frames["neutral"], frames["aim1"], frames["aim2"], target, prior)
@@ -147,7 +149,9 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
             self.assertEqual(len(captures), 3)
             self.assertTrue(runner.hover_result_active)
             self.assertEqual(runner.cursor_receipts[-1]["position"], [100, 249])
-            self.assertTrue(runner.cursor_receipts[-1]["hover_arrow"])
+            self.assertEqual(runner.cursor_receipts[-1]["footprint"], [11, 20])
+            self.assertEqual(runner.cursor_receipts[-1]["image_sha256"],
+                             hashlib.sha256((root / captures[-1]).read_bytes()).hexdigest())
             self.assertFalse(any(event.get("type") == "btn" for batch in emitted
                                  for events, _pause in batch for event in events))
 
