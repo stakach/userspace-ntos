@@ -1012,11 +1012,15 @@ diagnosis-free failure.
   child as if it were a fresh instruction; check history and communicate the authoritative
   user-supplied version explicitly.
 - When the user replaces that workflow again, change the repository instructions and active
-  integration path before starting another increment. The current workflow records plans and
-  verification on milestone issues, tests focused crates and the native build before a
-  fast-forward push to `main`, then checks CI at the exact pushed commit and fixes forward if
-  it fails. Preserve unrelated edits and do not start a new PR or feature branch while this
-  direct-main instruction applies.
+  integration path before starting another increment. The former direct-main workflow recorded
+  plans and verification on milestone issues, tested before a fast-forward push, then checked
+  exact-head CI. Preserve unrelated edits when changing workflows.
+- The user later supplied a worktree path and a replacement PR workflow while the active
+  implementation had been using a separate runner checkout with a stale direct-main file.
+  Check the supplied cwd, branch ancestry and both copies of `AGENTS.md` before delegating or
+  committing. Follow the latest user-supplied workflow, align the active checkout instructions,
+  and keep independent runner WIP untouched while migrating only the relevant source. The
+  current user-supplied workflow uses milestone issues, PR review sections and squash merges.
 
 ## Read The Pinned Guest Source Before Explaining A Boot Trace
 - A current LiberNT branch used a different `cmd.exe` implementation from the pinned released
