@@ -68216,6 +68216,7 @@ fn trace_ordinary_irp_lane(instance: usize, major: u64, irp: u64, stage: u64,
 fn trace_provider_irp_admission_busy(
     stage: &[u8], route: nt_component_suspension::peer_registry::PeerRoute,
     irp: u64, provider: usize, major: u64, routed_provider: bool,
+    refusal: Option<nt_component_suspension::AdmissionRefusal>,
 ) {
     static INGRESS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
     static TRANSFER: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
@@ -68226,11 +68227,15 @@ fn trace_provider_irp_admission_busy(
     let parent = unsafe {
         crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_census(route)
     };
-    print_str(b"[provider-irp-admission-busy] n/stage/provider/routed/major/irp/route/executor/dispatch/reply/parents/exact/phase/parent-reply/flags=");
+    print_str(b"[provider-irp-admission-busy] n/stage/provider/routed/major/irp/route/domain/domain-gen/lane/lane-gen/executor/dispatch/reply/parents/exact/phase/parent-reply/flags/refusal=");
     print_u64(n); print_str(b"/"); print_str(stage); print_str(b"/");
     print_u64(provider as u64); print_str(b"/"); print_u64(u64::from(routed_provider));
     print_str(b"/"); print_hex_u64(major); print_str(b"/0x"); print_hex_u64(irp);
     print_str(b"/"); print_u64(route.badge());
+    print_str(b"/"); print_u64(route.identity().domain);
+    print_str(b"/"); print_u64(route.identity().domain_generation);
+    print_str(b"/"); print_u64(u64::from(route.identity().lane.index));
+    print_str(b"/"); print_u64(route.identity().lane.generation);
     print_str(b"/"); print_u64(route.identity().executor);
     print_str(b"/"); print_u64(parent.current_dispatch.map_or(0, |dispatch| dispatch.epoch()));
     print_str(b"/0x"); print_hex_u64(parent.current_reply.unwrap_or(0));
@@ -68239,6 +68244,7 @@ fn trace_provider_irp_admission_busy(
     print_str(b"/"); print_u64(parent.parent_phase);
     print_str(b"/0x"); print_hex_u64(parent.parent_reply);
     print_str(b"/0x"); print_hex_u64(parent.flags);
+    print_str(b"/"); print_u64(refusal.map_or(0, |reason| reason as u64));
     print_str(b"\n");
 }
 
@@ -80098,12 +80104,12 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             class_selection.as_ref().map_or(d.tcb, |selection| selection.tcb),
             dispatch_index as u64);
     }
-    if !crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(ingress_route)
-        .ok()?
-    {
+    let ingress_readiness = crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(ingress_route)
+        .ok()?;
+    if let Err(refusal) = ingress_readiness {
         trace_provider_irp_admission_busy(
             b"ingress", ingress_route, canonical_irp_id, dispatch_index, major,
-            provider_route.is_some(),
+            provider_route.is_some(), Some(refusal),
         );
         return Some(HostedIrpTransportResult::NotDispatched {
             status: nt_status::NtStatus::DEVICE_BUSY,
@@ -80157,7 +80163,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             if status == nt_status::NtStatus::DEVICE_BUSY {
                 trace_provider_irp_admission_busy(
                     b"transfer", ingress_route, canonical_irp_id, dispatch_index, major,
-                    provider_route.is_some(),
+                    provider_route.is_some(), None,
                 );
             }
             return Some(HostedIrpTransportResult::NotDispatched { status });

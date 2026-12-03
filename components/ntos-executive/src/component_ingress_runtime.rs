@@ -1080,13 +1080,21 @@ pub(crate) unsafe fn running_lane() -> Option<nt_component_suspension::LaneHandl
 
 /// Scheduling hint only; `admit` still owns the final physical Reply check.
 pub(crate) unsafe fn ready_for_admission(route: PeerRoute) -> Result<bool, Error> {
+    Ok(local_admission_readiness(route)?.is_ok())
+}
+
+/// The pool's read-only local refusal for an already authenticated physical route. A successful
+/// hint is not an admission receipt; the mutating admission still checks native Reply bindings.
+pub(crate) unsafe fn local_admission_readiness(
+    route: PeerRoute,
+) -> Result<Result<(), nt_component_suspension::AdmissionRefusal>, Error> {
     if resolve(route, false).is_none() {
         return Err(Error::PhysicalIdentity);
     }
     let ingress = owner();
     let receiver = ingress.receiver.as_ref().ok_or(Error::Initialization)?;
     let replacements = ingress.replacements.as_ref().ok_or(Error::Initialization)?;
-    Ok(replacements.ready_for_admission(receiver, route, lanes()))
+    Ok(replacements.admission_readiness(receiver, route, lanes()))
 }
 
 /// A primary's own parked or acknowledged service wait permits an independent

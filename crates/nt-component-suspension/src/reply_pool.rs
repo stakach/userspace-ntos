@@ -60,23 +60,42 @@ impl<M> IngressReplyPool<M> {
         route: PeerRoute,
         lanes: &ComponentSuspensionLanes<C, R, T>,
     ) -> bool {
-        if receiver.endpoint() != self.endpoint
-            || route.endpoint() != self.endpoint
-            || receiver.phase().is_some()
-            || self.entries.len() == self.capacity
-            || lanes.phase(route.identity().lane) != Ok(LanePhase::Idle)
-        {
-            return false;
+        self.admission_readiness(receiver, route, lanes).is_ok()
+    }
+
+    /// Read-only local reason why this exact route cannot currently admit its retained Call.
+    /// This is diagnostic scheduling evidence; `admit` still validates physical Reply bindings
+    /// and peer identity before any effect.
+    pub fn admission_readiness<C, R, T>(
+        &self,
+        receiver: &IngressReceiver<M>,
+        route: PeerRoute,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+    ) -> Result<(), AdmissionRefusal> {
+        if receiver.endpoint() != self.endpoint || route.endpoint() != self.endpoint {
+            return Err(AdmissionRefusal::WrongEndpoint);
         }
-        let Ok(binding) = lanes.binding(route.identity().lane) else {
-            return false;
-        };
+        if receiver.phase().is_some() {
+            return Err(AdmissionRefusal::ReceiveInProgress);
+        }
+        if self.entries.len() == self.capacity {
+            return Err(AdmissionRefusal::ReplacementPoolFull);
+        }
+        if lanes.phase(route.identity().lane) != Ok(LanePhase::Idle) {
+            return Err(AdmissionRefusal::LaneNotIdle);
+        }
+        let binding = lanes.binding(route.identity().lane)
+            .map_err(|_| AdmissionRefusal::LaneNotIdle)?;
         let old = binding.reply_object;
         if receiver.excludes_reply(old) || self.excludes_reply(old) {
-            return false;
+            return Err(AdmissionRefusal::ReplyAliased);
         }
-        receiver.next_unadmitted(route)
-            .is_some_and(|(incoming, _)| !self.excludes_reply(incoming))
+        let (incoming, _) = receiver.next_unadmitted(route)
+            .ok_or(AdmissionRefusal::NoRetainedCall)?;
+        if self.excludes_reply(incoming) {
+            return Err(AdmissionRefusal::ReplyAliased);
+        }
+        Ok(())
     }
 
     /// Admit a stored Call and recycle the displaced canonical Reply in one transaction.
