@@ -67,8 +67,8 @@ pub(crate) struct ExecutorLocal {
     pub(crate) hotkey_registration_traces: AtomicU64,
     /// Bounded fatal dialog text receipts from this executor's Win32k input capture.
     pub(crate) fatal_dialog_text_receipts: AtomicU64,
-    /// Bounded Explorer mouse messages that win32k published to a GUI message loop.
-    pub(crate) explorer_mouse_message_traces: AtomicU64,
+    /// Bounded left-button messages published to any GUI client's message loop.
+    pub(crate) gui_mouse_message_traces: AtomicU64,
     /// Bounded Explorer focus and caret syscall observations for this executor.
     pub(crate) explorer_focus_call_traces: AtomicU64,
     pub(crate) explorer_char_dispatch_traces: AtomicU64,
@@ -113,7 +113,7 @@ impl ExecutorLocal {
             receive_trace: [const { ReceiveTraceFrame::new() }; RECEIVE_TRACE_DEPTH],
             hotkey_registration_traces: AtomicU64::new(0),
             fatal_dialog_text_receipts: AtomicU64::new(0),
-            explorer_mouse_message_traces: AtomicU64::new(0),
+            gui_mouse_message_traces: AtomicU64::new(0),
             explorer_focus_call_traces: AtomicU64::new(0),
             explorer_char_dispatch_traces: AtomicU64::new(0),
             // Before the first event is admitted, boot work addresses the first hosted process.

@@ -4454,27 +4454,31 @@ pub(super) unsafe fn syscall_win32k_route(
             print_str(b"\n");
         }
     }
-    // A class callback and completed File read do not establish that the shell received a
-    // click. Observe only complete, copied-back left-button MSGs, with a separate small budget
-    // so the normal high-volume GUI message sampler cannot hide a late desktop interaction.
-    if explorer_gui_client
-        && ok
+    // A class callback and completed File read do not identify which GUI client received a
+    // click. Observe complete, copied-back left-button MSGs for every client, with a separate
+    // bounded budget so the normal high-volume message sampler cannot hide desktop input.
+    if ok
         && !sc.redirected_user_callback
         && direct_outputs_settled && msg_returns_to_client
         && direct_provider_output_len == WIN32K_MSG_BYTES as u32
+        && local().gui_mouse_message_traces.load(Ordering::Relaxed) < 128
     {
         let output = core::slice::from_raw_parts(d_a0 as *const u8, WIN32K_MSG_BYTES);
         if let Some(mouse) = nt_user_callback::published_left_button_message(
             lp.msg.m0, st, direct_provider_output_len, output,
         ) {
-            let sequence = local().explorer_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
-            if sequence < 32 {
-                print_str(b"[explorer-mouse-message] sequence=");
+            let sequence = local().gui_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
+            if sequence < 128 {
+                print_str(b"[gui-left-button-message] sequence=");
                 print_u64(sequence + 1);
-                print_str(b" pi/tid/ssn/hwnd/message/wparam/lparam/time/pt=");
+                print_str(b" pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt=");
                 print_u64(pi as u64);
                 print_str(b"/");
                 print_u64(current_tid);
+                print_str(b"/");
+                print_hex_u64(lp.msg.badge);
+                print_str(b"/");
+                print_u64(dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id));
                 print_str(b"/");
                 print_hex_u64(lp.msg.m0);
                 print_str(b"/");
