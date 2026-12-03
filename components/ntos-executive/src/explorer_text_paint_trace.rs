@@ -148,6 +148,9 @@ pub(crate) fn batch_pre(
         source, candidate.epoch, candidate.ordinal, key.pi, key.tid,
         dispatch, candidate.hwnd, hdc, paint.chars, paint.x, paint.y,
         paint.options, paint.rect, paint.dx_bytes, now));
+    emit(format_args!("[explorer-text-paint] phase=pre-dispatch-geometry epoch={} ordinal={} dispatch={} viewport-origin={:?} pdy={:?}",
+        candidate.epoch, candidate.ordinal, dispatch, paint.viewport_origin,
+        paint.pdy_advances));
 }
 
 pub(crate) fn direct_pre(

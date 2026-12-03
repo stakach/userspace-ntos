@@ -46,6 +46,9 @@ fn callback_batch_uses_its_retained_dispatch_and_never_claims_pixels() {
     assert!(CALLBACK.contains("observe_returned_user_callback_gdi_batch(completed_client, request.dispatch_id)"));
     assert!(TRACE.contains("An HDC is not an HWND"));
     assert!(TRACE.contains("phase=pre-dispatch kind=batch"));
+    assert!(TRACE.contains("phase=pre-dispatch-geometry"));
+    assert!(TRACE.contains("paint.viewport_origin"));
+    assert!(TRACE.contains("paint.pdy_advances"));
     assert!(TRACE.contains("phase=pre-dispatch kind=direct"));
     assert!(TRACE.contains("phase=settled-result"));
     assert!(TRACE.contains("compare_exchange(false, true"));

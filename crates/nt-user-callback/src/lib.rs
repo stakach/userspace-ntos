@@ -2607,6 +2607,18 @@ pub const GDIBSTEXTOUT_DXSIZE: u32 = 0x3C;
 /// `GDIBSTEXTOUT.String` — the inline UTF-16 text, after the Dx array (`objects/text.c:632`).
 pub const GDIBSTEXTOUT_STRING: u32 = 0x54;
 
+/// Maximum number of paired advances retained by the diagnostic.
+pub const GDI_PDY_ADVANCE_LIMIT: usize = 8;
+
+/// Paired x/y advances are meaningful only for an exact, record-bounded ETO_PDY array.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GdiPdyAdvances {
+    NotPdy,
+    Invalid,
+    OverLimit { chars: u32 },
+    Valid { count: u8, pairs: [[i32; 2]; GDI_PDY_ADVANCE_LIMIT] },
+}
+
 /// Geometry and layout of a bounded batched text record; no glyph bytes are retained.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GdiTextPaintMetadata {
@@ -2616,6 +2628,8 @@ pub struct GdiTextPaintMetadata {
     pub options: u32,
     pub rect: Option<[i32; 4]>,
     pub dx_bytes: u32,
+    pub viewport_origin: [i32; 2],
+    pub pdy_advances: GdiPdyAdvances,
 }
 
 /// One record found by [`walk_gdi_batch`].
@@ -2656,8 +2670,24 @@ fn gdi_text_span(record: &[u8], record_offset: u32)
     let options = read(0x20);
     let rect = (options & 0x8000_0000 == 0).then(||
         [signed(0x24), signed(0x28), signed(0x2c), signed(0x30)]);
+    const ETO_PDY: u32 = 0x2000;
+    let pdy_advances = if options & ETO_PDY == 0 {
+        GdiPdyAdvances::NotPdy
+    } else if chars > GDI_PDY_ADVANCE_LIMIT as u32 {
+        GdiPdyAdvances::OverLimit { chars }
+    } else if chars.checked_mul(8) != Some(dx) {
+        GdiPdyAdvances::Invalid
+    } else {
+        let mut pairs = [[0; 2]; GDI_PDY_ADVANCE_LIMIT];
+        for (index, pair) in pairs.iter_mut().take(chars as usize).enumerate() {
+            let at = GDIBSTEXTOUT_STRING as usize + index * 8;
+            *pair = [signed(at), signed(at + 4)];
+        }
+        GdiPdyAdvances::Valid { count: chars as u8, pairs }
+    };
     Some(((chars, record_offset.checked_add(start)?), GdiTextPaintMetadata {
         chars, x: signed(0x18), y: signed(0x1c), options, rect, dx_bytes: dx,
+        viewport_origin: [signed(0x4c), signed(0x50)], pdy_advances,
     }))
 }
 
@@ -4451,7 +4481,55 @@ mod gdi_batch_tests {
         assert_eq!(paint, Some(GdiTextPaintMetadata {
             chars: 3, x: -12, y: 34, options: 0x200,
             rect: Some([1, 2, 30, 40]), dx_bytes: 8,
+            viewport_origin: [0, 0], pdy_advances: GdiPdyAdvances::NotPdy,
         }));
+    }
+
+    #[test]
+    fn text_paint_metadata_keeps_viewport_and_bounded_paired_advances() {
+        let mut record = text_out_record(&[0x61; 7], 56);
+        record[0x20..0x24].copy_from_slice(&0x8000_3000u32.to_le_bytes());
+        record[0x4c..0x50].copy_from_slice(&(-19i32).to_le_bytes());
+        record[0x50..0x54].copy_from_slice(&7i32.to_le_bytes());
+        let pairs: [[i32; 2]; 7] = [[3, 0], [4, -1], [5, 1], [6, 0], [7, 0], [8, 0], [9, 0]];
+        for (index, pair) in pairs.iter().enumerate() {
+            for (axis, value) in pair.iter().enumerate() {
+                let at = GDIBSTEXTOUT_STRING as usize + index * 8 + axis * 4;
+                record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let (buffer, offset) = buffer_of(&[record]);
+        let mut paint = None;
+        assert_eq!(walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint), 1);
+        let paint = paint.expect("bounded text record");
+        assert_eq!(paint.viewport_origin, [-19, 7]);
+        assert_eq!(paint.pdy_advances, GdiPdyAdvances::Valid {
+            count: 7,
+            pairs: [[3, 0], [4, -1], [5, 1], [6, 0], [7, 0], [8, 0], [9, 0], [0, 0]],
+        });
+        assert_eq!(paint.rect, None);
+    }
+
+    #[test]
+    fn paired_advances_report_invalid_and_over_limit_without_reading_glyphs() {
+        for (chars, dx_bytes, expected) in [
+            (2usize, 8u32, GdiPdyAdvances::Invalid),
+            (9usize, 72u32, GdiPdyAdvances::OverLimit { chars: 9 }),
+        ] {
+            let mut record = text_out_record(&alloc::vec![0x61; chars], dx_bytes);
+            record[0x20..0x24].copy_from_slice(&0x2000u32.to_le_bytes());
+            let (buffer, offset) = buffer_of(&[record]);
+            let mut paint = None;
+            assert_eq!(walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint), 1);
+            assert_eq!(paint.expect("bounded record").pdy_advances, expected);
+        }
+        let mut record = text_out_record(&[0x61; GDI_PDY_ADVANCE_LIMIT], 64);
+        record[0x20..0x24].copy_from_slice(&0x2000u32.to_le_bytes());
+        let (buffer, offset) = buffer_of(&[record]);
+        let mut paint = None;
+        assert_eq!(walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint), 1);
+        assert_eq!(paint.expect("eight pairs fit").pdy_advances,
+            GdiPdyAdvances::Valid { count: 8, pairs: [[0, 0]; GDI_PDY_ADVANCE_LIMIT] });
     }
 
     #[test]
