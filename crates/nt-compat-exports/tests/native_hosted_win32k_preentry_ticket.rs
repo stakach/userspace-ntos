@@ -1,6 +1,8 @@
 //! The pre-entry witness must come from the exact retained hosted Call and bound Reply.
 
 const HOSTED: &str = include_str!("../../../components/ntos-executive/src/component_ingress_hosted.rs");
+const TICKET: &str = include_str!("../../nt-user-host/src/win32k_busy_handback.rs");
+const HANDOFF: &str = include_str!("../../nt-user-host/src/root_handoff_readmission.rs");
 
 fn body(name: &str) -> &str {
     let start = HOSTED.find(name).expect("native pre-entry boundary exists");
@@ -25,15 +27,28 @@ fn witness_checks_original_call_and_physical_reply() {
 
 #[test]
 fn witness_is_not_copyable_and_rechecks_same_admission() {
-    let ticket = body("pub(crate) struct HostedWin32kPreentryTicket {");
-    assert!(ticket.contains("ExternalAdmissionKey"));
-    assert!(!HOSTED[..HOSTED.find("pub(crate) struct HostedWin32kPreentryTicket {").unwrap()]
-        .lines().last().unwrap_or_default().contains("Clone, Copy"));
+    let alias = HOSTED.find("pub(crate) type HostedWin32kPreentryTicket =")
+        .expect("native pre-entry ticket alias exists");
+    let alias = &HOSTED[alias..HOSTED[alias..].find(';').unwrap() + alias];
+    assert!(alias.contains("win32k_busy_handback::Win32kBusyTicket<crate::HostedThreadRole>"));
+    let ticket_start = TICKET.find("pub struct Win32kBusyTicket<R> {")
+        .expect("pure exact-message ticket exists");
+    let ticket = &TICKET[ticket_start..];
+    assert!(ticket.contains("key: HandoffKey<R>"));
+    assert!(!TICKET[..ticket_start].lines().last().unwrap_or_default().contains("Clone, Copy"),
+        "the ticket is move-only even though its identity key is copyable");
+    let key = &HANDOFF[HANDOFF.find("pub struct HandoffKey<R> {").unwrap()..];
+    assert!(key.contains("admission: ExternalAdmissionKey"));
+    assert!(key.contains("admission.executor() == binding.tcb"));
+    assert!(key.contains("admission.admission_sequence() != 0"));
     let mint = body("pub(crate) unsafe fn mint_hosted_win32k_preentry_ticket(");
     let revalidate = body("pub(crate) unsafe fn revalidate_hosted_win32k_preentry_ticket(");
     assert!(mint.contains("exact_delivered_win32k_preentry("));
+    assert!(mint.contains("HandoffKey::new(binding, admission)"));
     assert!(revalidate.contains("exact_delivered_win32k_preentry("));
-    assert!(revalidate.contains("ticket.admission"));
+    assert!(revalidate.contains("key != ticket.key()"));
+    assert!(revalidate.contains("info != ticket.info()"));
+    assert!(revalidate.contains("service_number != ticket.service_number()"));
 }
 
 #[test]
