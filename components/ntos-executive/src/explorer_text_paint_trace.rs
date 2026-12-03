@@ -3,7 +3,8 @@
 
 use core::{cell::UnsafeCell, fmt::{self, Write}, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 use nt_user_callback::{GdiBatchFlushReceipt, GdiTextPaintMetadata, PublishedCharMessage,
-    TextPaintTrace, TextTraceCaller, TextTraceCandidate};
+    TextPaintTrace, TextTraceCaller, TextTraceCandidate, GdiDcTablePreflight,
+    GDI_DC_TABLE_ENTRY_BYTES};
 use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
 use crate::{monotonic_time_100ns, print_str, win32k_glue::Win32kClientContext,
@@ -122,6 +123,61 @@ fn arm_trace(key: TextTraceCaller, message: PublishedCharMessage,
     result.flatten()
 }
 
+/// Two matching shared-table reads for this exact caller's live Section alias.
+/// This never acquires win32k's private object reference or the DC lock.
+unsafe fn preflight_candidate_dc(
+    handler: Option<*const ExecNtHandler>, client: Win32kClientContext, hdc: u64,
+) -> GdiDcTablePreflight {
+    let Some(handler) = handler else { return GdiDcTablePreflight::Unavailable; };
+    let Some(runtime) = crate::hosted_process_runtime_for_exact(
+        client.pi as usize, client.generation) else {
+        return GdiDcTablePreflight::Unavailable;
+    };
+    if runtime.env_scratch_va.checked_add(0x1000) != Some(client.peb_mirror)
+        || runtime.scratch_base != client.scratch_base || client.scratch_base == 0
+    {
+        return GdiDcTablePreflight::Unavailable;
+    }
+    let Some(peb_field) = client.peb_mirror.checked_add(0xf8) else {
+        return GdiDcTablePreflight::Unavailable;
+    };
+    if client.peb_mirror == 0 { return GdiDcTablePreflight::Unavailable; }
+    let client_base = core::ptr::read_volatile(peb_field as *const u64);
+    let Some((server_base, size)) =
+        crate::provider_mm_section_objects::server_view_for_client_alias(
+            handler, client.pi as usize, client_base)
+    else { return GdiDcTablePreflight::Unavailable; };
+    let Some(offset) = nt_user_callback::gdi_dc_table_entry_offset(hdc, size) else {
+        return GdiDcTablePreflight::Unavailable;
+    };
+    let Some(end) = offset.checked_add(GDI_DC_TABLE_ENTRY_BYTES as u64) else {
+        return GdiDcTablePreflight::Unavailable;
+    };
+    if server_base == 0 || server_base & 7 != 0 {
+        return GdiDcTablePreflight::Unavailable;
+    }
+    let Some(_client_entry) = client_base.checked_add(end) else {
+        return GdiDcTablePreflight::Unavailable;
+    };
+    let mut first = [0u8; GDI_DC_TABLE_ENTRY_BYTES];
+    let mut second = [0u8; GDI_DC_TABLE_ENTRY_BYTES];
+    if crate::provider_mm_section_objects::copy_published_client_alias_bytes(
+        handler, client.pi as usize, client_base, offset, &mut first, client.scratch_base)
+        != Some(size)
+        || crate::provider_mm_section_objects::copy_published_client_alias_bytes(
+            handler, client.pi as usize, client_base, offset, &mut second, client.scratch_base)
+            != Some(size)
+    { return GdiDcTablePreflight::Unavailable; }
+    if crate::provider_mm_section_objects::server_view_for_client_alias(
+        handler, client.pi as usize, client_base) != Some((server_base, size))
+        || core::ptr::read_volatile(peb_field as *const u64) != client_base
+    { return GdiDcTablePreflight::Changed; }
+    let Some(pid) = u32::try_from(client.pid).ok() else {
+        return GdiDcTablePreflight::Unavailable;
+    };
+    nt_user_callback::preflight_gdi_dc_table_entry(hdc, pid, size, Some(first), Some(second))
+}
+
 pub(crate) fn arm(
     handler: &ExecNtHandler, client: Win32kClientContext,
     message: PublishedCharMessage, unit: Option<u16>, dispatch: u64,
@@ -173,7 +229,7 @@ pub(crate) fn arm_retained(
 }
 
 pub(crate) fn batch_pre(
-    client: Win32kClientContext, dispatch: u64, hdc: u64,
+    client: Win32kClientContext, handler: Option<*const ExecNtHandler>, dispatch: u64, hdc: u64,
     paint: GdiTextPaintMetadata, text: Option<&[u8]>, source: &'static str,
 ) {
     let Some(key) = client_key(client) else { return; };
@@ -200,6 +256,11 @@ pub(crate) fn batch_pre(
     }
     emit(format_args!("[explorer-text-paint] phase=pre-dispatch-fidelity scope=same-caller-candidate epoch={} ordinal={} dispatch={} result={}",
         candidate.epoch, candidate.ordinal, dispatch, fidelity.as_str()));
+    if fidelity == nt_user_callback::TextTraceFidelity::Same {
+        let preflight = unsafe { preflight_candidate_dc(handler, client, hdc) };
+        emit(format_args!("[explorer-text-paint] phase=pre-dispatch-dc-preflight scope=shared-table epoch={} ordinal={} dispatch={} hdc={:#x} result={}",
+            candidate.epoch, candidate.ordinal, dispatch, hdc, preflight.as_str()));
+    }
 }
 
 pub(crate) fn direct_pre(

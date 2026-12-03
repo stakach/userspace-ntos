@@ -6,6 +6,7 @@ const PARKED: &str = include_str!("../../../components/ntos-executive/src/servic
 const CALLBACK: &str = include_str!("../../../components/ntos-executive/src/win32k_glue.rs");
 const TRACE: &str = include_str!("../../../components/ntos-executive/src/explorer_text_paint_trace.rs");
 const EXEC: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+const SECTION: &str = include_str!("../../../components/ntos-executive/src/provider_mm_section_objects.rs");
 
 fn ordered(source: &str, steps: &[&str]) {
     let mut cursor = 0;
@@ -61,4 +62,24 @@ fn callback_batch_uses_its_retained_dispatch_and_never_claims_pixels() {
     assert!(TRACE.contains("phase=pre-dispatch kind=direct"));
     assert!(TRACE.contains("phase=settled-result"));
     assert!(TRACE.contains("compare_exchange(false, true"));
+}
+
+#[test]
+fn dc_preflight_reads_only_the_authenticated_clients_live_shared_entry() {
+    let batch = TRACE.split("pub(crate) fn batch_pre(").nth(1).expect("batch trace");
+    ordered(batch, &["client_key(client)", "capture(key, dispatch, now)",
+        "TextTraceFidelity::Same", "preflight_candidate_dc(handler, client, hdc)",
+        "phase=pre-dispatch-dc-preflight scope=shared-table"]);
+    assert!(TRACE.contains("hosted_process_runtime_for_exact("));
+    assert!(TRACE.contains("runtime.env_scratch_va.checked_add(0x1000) != Some(client.peb_mirror)"));
+    assert!(TRACE.contains("runtime.scratch_base != client.scratch_base"));
+    assert!(TRACE.contains("server_view_for_client_alias("));
+    assert!(TRACE.contains("copy_published_client_alias_bytes("));
+    assert!(SECTION.contains("mapping.view.size >= section.size"));
+    assert!(SECTION.contains("if !cap.mapped || cap.uncertain || cap.slot == 0"));
+    assert!(SECTION.contains("let chunk = (0x1000 - within).min(output.len() - copied)"));
+    assert!(SECTION.contains("temporary_frame_alias::with_scratch_range("));
+    assert!(TRACE.contains("preflight_gdi_dc_table_entry(hdc, pid, size, Some(first), Some(second))"));
+    assert!(IMMEDIATE.contains("client, Some(nt_handler as *const ExecNtHandler)"));
+    assert!(CALLBACK.contains("win32k_client_context_from_callback_client(client),\n        None,"));
 }

@@ -4751,6 +4751,7 @@ unsafe fn observe_returned_user_callback_gdi_batch(
     };
     crate::observe_gdi_batch_before_dispatch(
         win32k_client_context_from_callback_client(client),
+        None,
         teb_alias,
         dispatch,
         "callback-return",

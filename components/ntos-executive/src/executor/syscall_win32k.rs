@@ -3792,7 +3792,9 @@ pub(super) unsafe fn syscall_win32k_route(
         let gdi_teb_alias = dispatch_client.logical_caller
             .and_then(|logical| nt_handler.hosted_gui_thread_teb_alias_for(logical))
             .unwrap_or(0);
-        crate::observe_gdi_batch_before_dispatch(client, gdi_teb_alias, dispatch_id, "syscall");
+        crate::observe_gdi_batch_before_dispatch(
+            client, Some(nt_handler as *const ExecNtHandler),
+            gdi_teb_alias, dispatch_id, "syscall");
         let open_dcw_staged_stack =
             lp.msg.m0 == 0x10de && open_dcw_stack_arg_count == open_dcw_stack_args.len();
         let build_hwnd_list_staged_stack = lp.msg.m0

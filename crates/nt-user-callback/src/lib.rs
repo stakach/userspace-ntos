@@ -7,6 +7,10 @@ pub use deferred_completion::{decide_completed_callback, CompletedCallbackAction
 mod arg_slot_pool;
 mod userconnect_output;
 mod gdi_batch_flush;
+mod gdi_dc_table_preflight;
+pub use gdi_dc_table_preflight::{gdi_dc_table_entry_offset, preflight_gdi_dc_table_entry,
+    GdiDcTablePreflight,
+    GDI_DC_TABLE_ENTRY_BYTES, GDI_DC_TABLE_MAX_BYTES, GDI_DC_TABLE_MIN_BYTES};
 pub use arg_slot_pool::{ArgSlotError, ArgSlotLease, ArgSlotPool};
 pub use userconnect_output::{capture_userconnect_output, UserconnectOutputClaim,
                              USERCONNECT_BYTES, USERCONNECT_SLOT_BYTES};

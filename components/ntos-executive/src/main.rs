@@ -10728,6 +10728,7 @@ pub(crate) static EXPLORER_GDI_BATCH_RECORDS: AtomicU64 = AtomicU64::new(0);
 /// observer never starts a second dispatch or publishes completion evidence.
 pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     client: win32k_glue::Win32kClientContext,
+    handler: Option<*const ExecNtHandler>,
     teb_alias: u64,
     dispatch: u64,
     source: &'static str,
@@ -10760,7 +10761,7 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
                 let end = (start as usize).checked_add((chars as usize).checked_mul(2)?)?;
                 records.get(start as usize..end)
             });
-            explorer_text_paint_trace::batch_pre(client, dispatch, hdc, paint, text, source);
+            explorer_text_paint_trace::batch_pre(client, handler, dispatch, hdc, paint, text, source);
         }
         if let Some((chars, start)) = record.text {
             let want = nt_user_callback::LOGON_USERNAME.len();
