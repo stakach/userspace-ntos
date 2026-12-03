@@ -17,22 +17,21 @@ pub struct MouseButtonTransition {
 pub fn mouse_button_transitions(
     bytes: &[u8],
 ) -> Option<impl Iterator<Item = MouseButtonTransition> + '_> {
-    (bytes.len() >= MOUSE_INPUT_RECORD_BYTES && bytes.len() % MOUSE_INPUT_RECORD_BYTES == 0).then(
-        || {
-            bytes
-                .chunks_exact(MOUSE_INPUT_RECORD_BYTES)
-                .enumerate()
-                .filter_map(move |(record_index, record)| {
-                    let buttons = u16::from_le_bytes([record[4], record[5]]);
-                    (buttons & LEFT_BUTTON_TRANSITIONS != 0).then_some(MouseButtonTransition {
-                        record_index,
-                        record_count: bytes.len() / MOUSE_INPUT_RECORD_BYTES,
-                        flags: u16::from_le_bytes([record[2], record[3]]),
-                        buttons,
-                    })
+    let (records, remainder) = bytes.as_chunks::<MOUSE_INPUT_RECORD_BYTES>();
+    (!records.is_empty() && remainder.is_empty()).then(|| {
+        records
+            .iter()
+            .enumerate()
+            .filter_map(move |(record_index, record)| {
+                let buttons = u16::from_le_bytes([record[4], record[5]]);
+                (buttons & LEFT_BUTTON_TRANSITIONS != 0).then_some(MouseButtonTransition {
+                    record_index,
+                    record_count: records.len(),
+                    flags: u16::from_le_bytes([record[2], record[3]]),
+                    buttons,
                 })
-        },
-    )
+            })
+    })
 }
 
 #[cfg(test)]
