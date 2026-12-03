@@ -667,7 +667,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                                 ("start-menu", "search-focus", "command-prompt-search",
                                  "command-prompt")))
             self.assertEqual([receipt["position"] for receipt in runner.cursor_receipts],
-                             [[100, 261], [100, 261]])
+                             [[28, 743], [28, 743], [100, 261], [100, 261]])
             self.assertEqual(sum(index == 5 and event["type"] == "btn"
                                  for index, batch in inputs for event in batch), 2)
             receipts = [json.loads(line) for line in
@@ -779,6 +779,9 @@ class ParseScriptTests(unittest.TestCase):
                 index = names.index("search-focus")
                 self.assertEqual(names[index - 1], "start-menu")
                 self.assertEqual(names[index + 1], "command-prompt-search")
+                self.assertEqual(script.steps[index - 1].actions,
+                                 (("verified_click", (28, 743)),),
+                                 "Start must be measured before sending a button")
                 focus = script.steps[index]
                 self.assertEqual(focus.actions, (("verified_text_click", (100, 690)),))
                 self.assertIsNotNone(focus.readiness_poll_seconds,
@@ -823,7 +826,8 @@ class ParseScriptTests(unittest.TestCase):
         # Start. Gate the measured result click on visible query and result.
         self.assertEqual(script.steps[1].actions,
                          (("verified_click", (925, 100)),))
-        self.assertEqual(script.steps[2].actions, (("click", (28, 743)),))
+        self.assertEqual(script.steps[2].actions,
+                         (("verified_click", (28, 743)),))
         # Run 45436226805 captured the shell after 10 s while its menu was
         # still absent; 45425894277 had a visible menu after a 60 s settle.
         self.assertEqual(script.steps[2].wait_seconds, 60.0)
@@ -1085,6 +1089,30 @@ class InteractionRunnerTests(unittest.TestCase):
     def runner(self, perform=None, capture=None):
         return InteractionRunner(parse_script(DOCUMENT), perform or self.performed.append,
                                  capture or self.captured.append, self.log, self.clock)
+
+    def test_production_start_refuses_button_when_cursor_stays_short(self):
+        production = load_script(DEFAULT_SCRIPT)
+        start = next(step for step in production.steps if step.name == "start-menu")
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "baseline", "actions": [],
+                                          "wait_seconds": 0},
+                                         {"name": "start-menu",
+                                          "actions": [{kind: list(argument)}
+                                                      for kind, argument in start.actions],
+                                          "wait_seconds": 60,
+                                          "readiness_poll_seconds": 2}]})
+        runner = InteractionRunner(
+            script, self.performed.append, self.captured.append, self.log, self.clock,
+            cursor_probe=lambda _before, name, _target:
+            CursorProof((28, 720), name, "short-of-start", (11, 20), 105),
+            checks={"start-menu": visible_search_edit})
+        runner.arm(0)
+        runner.advance(0)
+        self.assertTrue(runner.halted)
+        self.assertEqual(runner.index, 1)
+        self.assertFalse(any(event["type"] == "btn" for batch in self.performed
+                             for events, _ in batch for event in events),
+                         "unmeasured or short cursor must never press Start")
 
     def test_search_edit_click_cannot_type_until_post_click_caret_is_proved(self):
         # A plain click may address an edit whose pointer has become an I-beam,

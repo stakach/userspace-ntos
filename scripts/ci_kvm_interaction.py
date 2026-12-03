@@ -670,7 +670,10 @@ class InteractionRunner:
         self.step_started_at = None
         self.step_deadline = None
         self.poll_attempt = 0
-        self.last_capture = None
+        # A rearmed verified Start click needs a prior captured frame. The
+        # pointer path takes a fresh neutral frame after moving, so this
+        # occlusion frame is only the proof that rearm began from observation.
+        self.last_capture = frame
         self.next_at = self.clock() + SEARCH_RESULT_REARM_PAUSE
         self._rearmed = True
 
