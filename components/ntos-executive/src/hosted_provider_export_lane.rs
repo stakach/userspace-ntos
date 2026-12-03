@@ -27,7 +27,7 @@ const _: () = assert!(ARG_OFFSET + FSD_ARG_FRAMES * 0x1000 <= FSD_WORKER_STRIDE)
 const _: () = assert!(JUMP_OFFSET + 3 * 8 <= 0x1000);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Phase { Queued, RefusedNoEffect, Preparing, StartupRestore, StartupRestoreAttempt,
+enum Phase { Queued, RefusedNoEffect(u32), Preparing, StartupRestore, StartupRestoreAttempt,
     Ready, Entered, Uncertain,
     Retiring, Retired }
 
@@ -176,14 +176,15 @@ pub(super) unsafe fn prepare(
             && row.publication == publication && row.phase != Phase::Retired
     });
     if let Some(index) = prior {
-        if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::RefusedNoEffect {
-            return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+        if let Phase::RefusedNoEffect(status) = (&*core::ptr::addr_of!(LANES))[index].phase {
+            return Err(nt_status::NtStatus(status as i32));
         }
         if index_for(provider, dependent, owner, publication) != Some(index)
             || !dependent.owns(owner, provider)
         {
             if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::Queued {
-                (&mut *core::ptr::addr_of_mut!(LANES))[index].phase = Phase::RefusedNoEffect;
+                (&mut *core::ptr::addr_of_mut!(LANES))[index].phase =
+                    Phase::RefusedNoEffect(nt_status::NtStatus::DEVICE_NOT_CONNECTED.0 as u32);
                 return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
             }
             return Ok(PrepareState::Fenced);
@@ -201,7 +202,7 @@ pub(super) unsafe fn prepare(
                 .is_some_and(|pending| pending.retryable) => PrepareState::Pending,
             Phase::StartupRestore | Phase::Uncertain | Phase::Retiring | Phase::Retired =>
                 PrepareState::Fenced,
-            Phase::RefusedNoEffect => PrepareState::Fenced,
+            Phase::RefusedNoEffect(_) => PrepareState::Fenced,
         });
     }
     if !dependent.owns(owner, provider) {
@@ -270,8 +271,11 @@ pub(crate) unsafe fn drain_queued_startups() -> usize {
     };
     let Some(inst) = instance(provider) else {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
-        row.phase = if row.phase == Phase::Queued { Phase::RefusedNoEffect }
-            else { Phase::Uncertain };
+        row.phase = if row.phase == Phase::Queued {
+            Phase::RefusedNoEffect(nt_status::NtStatus::DEVICE_NOT_CONNECTED.0 as u32)
+        } else {
+            Phase::Uncertain
+        };
         return 0;
     };
     // An unentered queued row may lose its physical owner before this turn. Never create a
@@ -287,11 +291,21 @@ pub(crate) unsafe fn drain_queued_startups() -> usize {
         )
     {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
-        row.phase = if row.phase == Phase::Queued { Phase::RefusedNoEffect }
-            else { Phase::Uncertain };
+        row.phase = if row.phase == Phase::Queued {
+            Phase::RefusedNoEffect(nt_status::NtStatus::DEVICE_NOT_CONNECTED.0 as u32)
+        } else {
+            Phase::Uncertain
+        };
         return 0;
     }
     let result = if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::Queued {
+        // The runtime vector's reservation is the last step before any worker resource can be
+        // acquired. A failure here is a terminal no-effect refusal for this exact row.
+        if hosted_driver_thread_runtimes_mut().try_reserve(1).is_err() {
+            (&mut *core::ptr::addr_of_mut!(LANES))[index].phase =
+                Phase::RefusedNoEffect(STATUS_INSUFFICIENT_RESOURCES as u32);
+            return 1;
+        }
         (&mut *core::ptr::addr_of_mut!(LANES))[index].phase = Phase::Preparing;
         construct(index, inst)
     } else {
@@ -392,8 +406,6 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         let row = &(&*core::ptr::addr_of!(LANES))[index];
         (row.provider, row.domain, row.ordinal)
     };
-    hosted_driver_thread_runtimes_mut().try_reserve(1)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES as u32)?;
     let slot = allocate_hosted_driver_component_slot(provider)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
     print_str(b"[dxg-worker] slot\n");
