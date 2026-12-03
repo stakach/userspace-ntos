@@ -27,8 +27,14 @@ const _: () = assert!(ARG_OFFSET + FSD_ARG_FRAMES * 0x1000 <= FSD_WORKER_STRIDE)
 const _: () = assert!(JUMP_OFFSET + 3 * 8 <= 0x1000);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Phase { Preparing, StartupRestore, StartupRestoreAttempt, Ready, Entered, Uncertain,
+enum Phase { Queued, RefusedNoEffect, Preparing, StartupRestore, StartupRestoreAttempt,
+    Ready, Entered, Uncertain,
     Retiring, Retired }
+
+/// Admission of an exact worker row. Pending and Fenced keep the dependent's service tail;
+/// neither authorizes a terminal Reply or a second startup effect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PrepareState { Ready, Pending, Fenced }
 
 /// A startup slice's state: started, or still owed its scheduler yield in `startup_yield`.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -87,6 +93,8 @@ struct Lane {
 }
 
 static mut LANES: Vec<Lane> = Vec::new();
+static LAST_QUEUED_STARTUP: AtomicUsize = AtomicUsize::new(usize::MAX);
+static QUEUED_STARTUP_WAKE: CoalescedRetryWake = CoalescedRetryWake::new();
 static LAST_STARTUP_RESTORE: AtomicUsize = AtomicUsize::new(usize::MAX);
 const STARTUP_RESTORE_RETRY_100NS: u64 = 1_600_000;
 static STARTUP_RESTORE_WAKE: CoalescedRetryWake = CoalescedRetryWake::new();
@@ -157,25 +165,47 @@ pub(crate) unsafe fn is_channel(ch: &crate::spawn_hosts::PumpChannel) -> bool {
 
 pub(super) unsafe fn prepare(
     provider: usize, dependent: Dependent, owner: HostedProviderObjectOwner, publication: u64,
-) -> Result<(), nt_status::NtStatus> {
-    if publication == 0 || !dependent.owns(owner, provider) {
+) -> Result<PrepareState, nt_status::NtStatus> {
+    if publication == 0 {
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
     }
-    if let Some(index) = index_for(provider, dependent, owner, publication) {
-        // A startup whose scheduler yield kept the worker held continues here. Until it
-        // finishes the lane is still starting: the busy answer its callers already retry.
-        let rows = &mut *core::ptr::addr_of_mut!(LANES);
-        if rows[index].phase == Phase::Preparing {
-            if let Some(pending) = rows[index].startup_yield.take() {
-                let result = run_startup(index, || settle_startup(index,
-                    component_scheduler::resume_scheduler_yield(pending)));
-                return finish_startup(index, result);
+    // Check the retained row before live-owner validation. A replaced provider cannot turn an
+    // already entered startup into a terminal error for one of its still parked dependents.
+    let prior = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
+        row.provider == provider && row.dependent == dependent && row.owner == owner
+            && row.publication == publication && row.phase != Phase::Retired
+    });
+    if let Some(index) = prior {
+        if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::RefusedNoEffect {
+            return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+        }
+        if index_for(provider, dependent, owner, publication) != Some(index)
+            || !dependent.owns(owner, provider)
+        {
+            if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::Queued {
+                (&mut *core::ptr::addr_of_mut!(LANES))[index].phase = Phase::RefusedNoEffect;
+                return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
             }
+            return Ok(PrepareState::Fenced);
         }
         let row = &(&*core::ptr::addr_of!(LANES))[index];
-        return if row.phase == Phase::Ready && row.route.is_some_and(|route|
-            matches!(runtime::ready_for_admission(route), Ok(true))) { Ok(()) }
-            else { Err(nt_status::NtStatus::DEVICE_BUSY) };
+        return Ok(match row.phase {
+            Phase::Ready => match row.route.map(|route| runtime::ready_for_admission(route)) {
+                Some(Ok(true)) => PrepareState::Ready,
+                Some(Ok(false)) => PrepareState::Pending,
+                _ => PrepareState::Fenced,
+            },
+            Phase::Queued | Phase::Preparing | Phase::StartupRestoreAttempt | Phase::Entered =>
+                PrepareState::Pending,
+            Phase::StartupRestore if row.startup_restore.as_ref()
+                .is_some_and(|pending| pending.retryable) => PrepareState::Pending,
+            Phase::StartupRestore | Phase::Uncertain | Phase::Retiring | Phase::Retired =>
+                PrepareState::Fenced,
+            Phase::RefusedNoEffect => PrepareState::Fenced,
+        });
+    }
+    if !dependent.owns(owner, provider) {
+        return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
     }
     let inst = instance(provider).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
     // Readiness gates device dispatch; a provider library (ndis.sys) is never device-ready but
@@ -195,19 +225,86 @@ pub(super) unsafe fn prepare(
     }
     let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     let _durable = crate::allocator::enter_durable();
-    let index = {
+    {
         let rows = &mut *core::ptr::addr_of_mut!(LANES);
         rows.try_reserve(1).map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
         let ordinal = ORDINAL_BIT | (rows.len() as u64).checked_add(1)
             .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
         rows.push(Lane { provider, domain, pml4: inst.pml4, dependent, owner, publication, ordinal,
             handle: 0, route: None, component_shared: 0, executive_shared: 0,
-            phase: Phase::Preparing, startup_dispatch: None, startup_restore: None,
+            phase: Phase::Queued, startup_dispatch: None, startup_restore: None,
             startup_yield: None });
-        rows.len() - 1
+    }
+    QUEUED_STARTUP_WAKE.publish(0);
+    Ok(PrepareState::Pending)
+}
+
+/// Only the outer executor maintenance turn enters a queued worker or resumes its retained
+/// startup yield. The dependent's Reply and parent live in its separate service tail.
+pub(crate) unsafe fn drain_queued_startups() -> usize {
+    let Some((attempt, now)) = QUEUED_STARTUP_WAKE.begin_redrive_with_clock(
+        has_pending_queued_startup(), crate::monotonic_time_100ns,
+    ) else { return 0; };
+    // Publish the retry before a nested startup can queue another worker.
+    let _ = attempt.retry_at(now.saturating_add(STARTUP_RESTORE_RETRY_100NS));
+    let index = {
+        let rows = &*core::ptr::addr_of!(LANES);
+        let last = LAST_QUEUED_STARTUP.load(Ordering::Relaxed);
+        let after = (last != usize::MAX).then_some(last);
+        next_ready_pending_lane(rows.len(), after, |index| {
+            let row = &rows[index];
+            match row.phase {
+                Phase::Queued => PendingLaneReadiness::Ready,
+                Phase::Preparing if row.startup_yield.as_ref()
+                    .is_some_and(component_scheduler::PendingSchedulerYield::retryable) =>
+                    PendingLaneReadiness::Ready,
+                _ => PendingLaneReadiness::Absent,
+            }
+        })
     };
-    let result = construct(index, inst);
-    finish_startup(index, result)
+    let Some(index) = index else { return 0; };
+    LAST_QUEUED_STARTUP.store(index, Ordering::Relaxed);
+    let (provider, dependent, owner, publication, domain, pml4) = {
+        let row = &(&*core::ptr::addr_of!(LANES))[index];
+        (row.provider, row.dependent, row.owner, row.publication, row.domain, row.pml4)
+    };
+    let Some(inst) = instance(provider) else {
+        let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+        row.phase = if row.phase == Phase::Queued { Phase::RefusedNoEffect }
+            else { Phase::Uncertain };
+        return 0;
+    };
+    // An unentered queued row may lose its physical owner before this turn. Never create a
+    // worker for a replaced provider or dependent, or replay a started row with stale identity.
+    if index_for(provider, dependent, owner, publication) != Some(index)
+        || instance_domain_identity(inst) != Some(domain) || inst.pml4 != pml4
+        || !dependent.owns(owner, provider)
+        || !nt_hosted_runtime::hosted_provider_worker_admissible(
+            inst.faulted,
+            find_hosted_provider_singleton_by_cookie(publication)
+                .is_some_and(|(_, singleton)| singleton.instance == provider),
+            hosted_ingress_sources::primary_route(provider).is_some(),
+        )
+    {
+        let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+        row.phase = if row.phase == Phase::Queued { Phase::RefusedNoEffect }
+            else { Phase::Uncertain };
+        return 0;
+    }
+    let result = if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::Queued {
+        (&mut *core::ptr::addr_of_mut!(LANES))[index].phase = Phase::Preparing;
+        construct(index, inst)
+    } else {
+        let Some(pending) = (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_yield.take()
+        else {
+            (&mut *core::ptr::addr_of_mut!(LANES))[index].phase = Phase::Uncertain;
+            return 0;
+        };
+        run_startup(index, || settle_startup(index,
+            component_scheduler::resume_scheduler_yield(pending)))
+    };
+    let _ = finish_startup(index, result);
+    1
 }
 
 unsafe fn finish_startup(
@@ -489,12 +586,27 @@ unsafe fn has_pending_startup_restore() -> bool {
     })
 }
 
+unsafe fn has_pending_queued_startup() -> bool {
+    (&*core::ptr::addr_of!(LANES)).iter().any(|row| {
+        row.phase == Phase::Queued
+            || (row.phase == Phase::Preparing && row.startup_yield.as_ref()
+                .is_some_and(component_scheduler::PendingSchedulerYield::retryable))
+    })
+}
+
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
-    STARTUP_RESTORE_WAKE.next_deadline(has_pending_startup_restore())
+    let restore = STARTUP_RESTORE_WAKE.next_deadline(has_pending_startup_restore());
+    let queued = QUEUED_STARTUP_WAKE.next_deadline(has_pending_queued_startup());
+    match (restore, queued) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    }
 }
 
 pub(crate) unsafe fn wake_due(now_100ns: u64) -> u64 {
     u64::from(STARTUP_RESTORE_WAKE.wake_due(now_100ns, has_pending_startup_restore()))
+        + u64::from(QUEUED_STARTUP_WAKE.wake_due(now_100ns, has_pending_queued_startup()))
 }
 
 /// Called at the outer service boundary, never from within the startup worker pump.

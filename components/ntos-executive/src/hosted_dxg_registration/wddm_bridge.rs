@@ -263,30 +263,14 @@ pub(crate) unsafe fn service(
     };
     let dependent = hosted_provider_export_lane::Dependent::Win32k(
         nt_provider_wait::ProviderDomainIdentity { domain: win32k.domain, generation: win32k.generation });
-    if let Err(status) = hosted_provider_export_lane::prepare(
-        singleton.instance, dependent, owner, singleton.provider_publication_cookie)
-    {
-        return Some(reject(b"worker-prepare", slot, status.raw()));
-    }
-    let Some(selection) = hosted_provider_export_lane::select(
-        singleton.instance, dependent, owner, singleton.provider_publication_cookie)
-    else {
-        return Some(reject(b"worker-select", slot, nt_status::NtStatus::DEVICE_BUSY.raw()));
-    };
-    let Some(window) = HostedProviderMarshalWindow::new(
-        selection.component_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE).unwrap_or(0),
-        selection.executive_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE).unwrap_or(0),
-        SH_PROVIDER_EXPORT_MARSHAL_BYTES,
-    ) else {
-        return Some(reject(b"window", slot, STATUS_INVALID_PARAMETER));
-    };
 
-    // Register the exact caller and Reply before capturing any pool-backed range. A component
-    // holding that pool can only run after this lane is parked; the tail retries admission at
-    // a root boundary without ever replaying an entered provider export.
+    // Register the exact caller and Reply before worker startup or pool capture. The worker's
+    // queued construction runs at the outer root boundary; this tail only waits for its exact
+    // provider/dependent row and enters the export once the worker is physically ready.
     let step = ServiceStep::WddmBridge(WddmBridgeStep::Admission(WddmAdmission {
-        route, selection, provider_rva: target.provider_rva, entry_rsp, caller,
-        policy, args, classified, window, singleton, provider_inst, slot,
+        route, provider_binding: target.provider, dependent, owner,
+        provider_rva: target.provider_rva, entry_rsp, caller,
+        policy, args, classified, singleton, provider_inst, slot,
     }));
     use runtime::nested::ServiceParkOutcome;
     let parked = match runtime::nested::park_current_service() {
@@ -327,14 +311,15 @@ pub(crate) enum WddmBridgeProgress {
 
 struct WddmAdmission {
     route: PeerRoute,
-    selection: hosted_provider_export_lane::Selection,
+    provider_binding: BridgeProviderIdentity,
+    dependent: hosted_provider_export_lane::Dependent,
+    owner: HostedProviderObjectOwner,
     provider_rva: u64,
     entry_rsp: u64,
     caller: nt_process::native_handle::NativeHandleCaller,
     policy: HostedProviderExportMarshalPolicy,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
     classified: [HostedCallerArgument; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    window: HostedProviderMarshalWindow,
     singleton: HostedProviderSingleton,
     provider_inst: DriverInstance,
     slot: u64,
@@ -363,6 +348,39 @@ impl WddmAdmission {
     unsafe fn enter(self) -> WddmBridgeProgress {
         use crate::win32k_subsystem::RootPoolError;
         use super::hosted_kernel_win32k_source_ioctl::Target;
+        // The retained tail has the only Reply owner. Recheck the publication before requesting
+        // startup, since the provider may have retired while this caller was parked.
+        if live_singleton(self.provider_binding).is_none() {
+            return WddmBridgeProgress::Reply(reject(b"provider-retired", self.slot,
+                nt_status::NtStatus::DEVICE_NOT_CONNECTED.raw()));
+        }
+        use hosted_provider_export_lane::PrepareState;
+        match hosted_provider_export_lane::prepare(self.singleton.instance, self.dependent,
+            self.owner, self.singleton.provider_publication_cookie)
+        {
+            Ok(PrepareState::Ready) => {}
+            Ok(PrepareState::Pending) =>
+                return WddmBridgeProgress::Retry(WddmBridgeStep::Admission(self)),
+            Ok(PrepareState::Fenced) =>
+                return WddmBridgeProgress::Fence(WddmBridgeStep::Admission(self)),
+            Err(status) => return WddmBridgeProgress::Reply(reject(b"worker-prepare", self.slot,
+                status.raw())),
+        }
+        let Some(selection) = hosted_provider_export_lane::select(self.singleton.instance,
+            self.dependent, self.owner, self.singleton.provider_publication_cookie)
+        else {
+            // Ready was observed on this exact row; losing its physical route is uncertain,
+            // not permission to reconstruct the worker or answer the retained caller.
+            return WddmBridgeProgress::Fence(WddmBridgeStep::Admission(self));
+        };
+        let Some(window) = HostedProviderMarshalWindow::new(
+            selection.component_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE).unwrap_or(0),
+            selection.executive_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE).unwrap_or(0),
+            SH_PROVIDER_EXPORT_MARSHAL_BYTES,
+        ) else {
+            return WddmBridgeProgress::Reply(reject(b"window", self.slot,
+                STATUS_INVALID_PARAMETER));
+        };
         let mut captured: [Option<(Target, u64)>; HOSTED_PROVIDER_EXPORT_ARG_CAP] =
             Default::default();
         // Capture and check all caller ranges before copying into the worker window. A Busy
@@ -398,8 +416,8 @@ impl WddmAdmission {
             };
             captured[index] = Some((target, caller_exec));
         }
-        let Self { route, selection, provider_rva, entry_rsp, caller, policy,
-            mut args, classified, window, singleton, provider_inst, slot } = self;
+        let Self { route, provider_binding: _, dependent: _, owner: _, provider_rva, entry_rsp,
+            caller, policy, mut args, classified, singleton, provider_inst, slot } = self;
         let caller_args = args;
         let mut state = ProviderMarshalState::empty();
         let mut targets: [Option<(Target, u64)>; HOSTED_PROVIDER_EXPORT_ARG_CAP] =

@@ -6645,7 +6645,14 @@ unsafe fn component_pump_loop(
             let result = crate::driver_launch::service_hosted_provider_export(
                 ch, msg.m0, msg.m1, msg.m2, msg.m3,
             );
-            pump_reply_recv_into!(ch, *reply_cap, msg, 1, result);
+            if let Some(result) = result {
+                pump_reply_recv_into!(ch, *reply_cap, msg, 1, result);
+            } else {
+                // A physical park or tail registration retained the exact Reply. Sending a
+                // synthetic PENDING or receiving on this held lane would lose that owner.
+                outcome.provider_wait_suspended = true;
+                break;
+            }
             continue;
         } else if label == crate::driver_launch::FSD_SERVICE_PROVIDER_CALLBACK_LABEL
             && ch.caps.kind == ReqKind::Irp

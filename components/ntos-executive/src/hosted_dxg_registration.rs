@@ -368,6 +368,17 @@ unsafe fn source_driver_object(
     DxgSourceDriverObject::admit(inst.driver_object, shared, generation, inst.driver_id)
 }
 
+/// No-effect validation may report a status. Once dependency or thunk publication begins,
+/// an unproved cleanup keeps the source's retained internal-control Work fenced.
+pub(crate) enum BridgeEntryError {
+    Refused(i32),
+    RetainedUncertain,
+}
+
+impl From<i32> for BridgeEntryError {
+    fn from(status: i32) -> Self { Self::Refused(status) }
+}
+
 pub(crate) unsafe fn bridge_dxg_registration_entry(
     source_index: usize,
     provider_index: usize,
@@ -375,7 +386,7 @@ pub(crate) unsafe fn bridge_dxg_registration_entry(
     target: HostedDevicePointerRegistration,
     ioctl_code: u32,
     provider_entry_va: u64,
-) -> Result<u64, i32> {
+) -> Result<u64, BridgeEntryError> {
     print_str(b"[dxg-bridge] resolve entry=0x");
     print_hex64(provider_entry_va);
     print_str(b" source=");
@@ -385,7 +396,9 @@ pub(crate) unsafe fn bridge_dxg_registration_entry(
     print_str(b" target-gen=");
     print_u64(target.generation());
     print_str(b"\n");
-    if ioctl_code != DXG_REGISTRATION_IOCTL { return Err(reject(b"protocol", STATUS_NOT_SUPPORTED)); }
+    if ioctl_code != DXG_REGISTRATION_IOCTL {
+        return Err(reject(b"protocol", STATUS_NOT_SUPPORTED).into());
+    }
     let dependent = instance(source_index).ok_or_else(|| reject(b"source-instance", STATUS_DEVICE_NOT_READY))?;
     let provider = instance(provider_index).ok_or_else(|| reject(b"provider-instance", STATUS_DEVICE_NOT_READY))?;
     let dependent_domain = instance_domain_identity(dependent).ok_or_else(|| reject(b"source-domain", STATUS_DEVICE_NOT_READY))?;
@@ -393,10 +406,10 @@ pub(crate) unsafe fn bridge_dxg_registration_entry(
     if source_index == provider_index
         || source_identity.allocation().domain != dependent_domain
         || source_identity.ticket().domain != dependent_domain
-    { return Err(reject(b"source-identity", STATUS_INVALID_PARAMETER)); }
+    { return Err(reject(b"source-identity", STATUS_INVALID_PARAMETER).into()); }
     if target.domain() != dependent_domain
         || io_manager_mut().hosted_device_pointer_registration(target.domain(), target.address()) != Some(target)
-    { return Err(reject(b"target-registration", STATUS_INVALID_PARAMETER)); }
+    { return Err(reject(b"target-registration", STATUS_INVALID_PARAMETER).into()); }
     let driver_object = source_driver_object(source_index, dependent)
         .ok_or_else(|| reject(b"source-driver-bootstrap", STATUS_INVALID_PARAMETER))?;
     let singleton = hosted_provider_singletons()
@@ -408,9 +421,19 @@ pub(crate) unsafe fn bridge_dxg_registration_entry(
         .ok_or_else(|| reject(b"entry-base", STATUS_INVALID_PARAMETER))?;
     let (exec_start, exec_len) = executable_extent(singleton, entry_rva)
         .ok_or_else(|| reject(b"executable-section", STATUS_INVALID_PARAMETER))?;
-    ensure_hosted_provider_domain_dependency(provider_index,
+    match ensure_hosted_provider_domain_dependency(provider_index,
         singleton.provider_publication_cookie, source_index)
-        .map_err(|status| reject(b"dependency", status))?;
+    {
+        Ok(_) => {}
+        Err(HostedProviderDependencyError::RefusedNoEffect(status)) =>
+            return Err(BridgeEntryError::Refused(reject(b"dependency", status))),
+        Err(HostedProviderDependencyError::RetainedUncertain) =>
+            return Err(BridgeEntryError::RetainedUncertain),
+    }
+    // The dependency may now own IRQ lanes and grants. Thunk aborts below do not provide
+    // exact rollback receipts, so no later error can authorize a terminal status.
+    let post_dependency = (|| -> Result<u64, i32> {
+    unsafe {
     let owner = hosted_provider_object_owner_for_pair(provider_index, source_index)
         .ok_or_else(|| reject(b"owner", STATUS_DEVICE_NOT_READY))?;
     let registration = DxgRegistrationKey::new(owner, singleton.provider_publication_cookie,
@@ -469,6 +492,9 @@ pub(crate) unsafe fn bridge_dxg_registration_entry(
         provider_entry_rva: entry_rva, driver_object,
     });
     Ok(reservation.run_va)
+    }
+    })();
+    post_dependency.map_err(|_| BridgeEntryError::RetainedUncertain)
 }
 
 /// Called only after clear_instance has quiesced file ownership and marked the

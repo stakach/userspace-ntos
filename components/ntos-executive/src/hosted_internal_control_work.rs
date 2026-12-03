@@ -38,6 +38,9 @@ struct Work {
     progress: InternalControlProgress,
     canonical_irp: Option<IrpId>,
     entered_provider: bool,
+    /// A DXG dependency or thunk effect has no proved rollback. Keep this whole row and never
+    /// re-enter the bridge, publish a terminal status, or retire its exact source and Reply.
+    bridge_uncertain: bool,
     terminal_status: Option<i32>,
     caller_thunk_va: Option<u64>,
     source_published: bool,
@@ -241,6 +244,7 @@ pub(super) unsafe fn submit(
         token,
         canonical_irp: None,
         entered_provider: false,
+        bridge_uncertain: false,
         terminal_status: None,
         caller_thunk_va: None,
         source_published: false,
@@ -268,6 +272,7 @@ pub(super) unsafe fn submit(
 
 impl Work {
     unsafe fn ready_for_nested_step(&self) -> bool {
+        if self.bridge_uncertain { return false; }
         if let Some(ack) = &self.ack { return !ack.reply_entered; }
         if self.reply_entered { return false; }
         if self.terminal_status.is_some() || !self.entered_provider { return true; }
@@ -381,53 +386,58 @@ impl Work {
             self.terminal_status = Some(INVALID_DEVICE_REQUEST);
             return;
         }
+        // The progress contract checked this before bridge setup previously. Keep an invalid
+        // provider length from committing a thunk before that check can reject the terminal.
+        if information > u64::from(self.source.request().output_length()) {
+            let _ = self.progress.observe(InternalControlOutcome::Uncertain);
+            self.terminal_status = Some(INVALID_DEVICE_REQUEST);
+            return;
+        }
+        let mut reply_status = status;
+        let mut caller_thunk_va = None;
+        if status >= 0 {
+            if information != 8 {
+                reply_status = NOT_SUPPORTED;
+            } else if self.source.validate_output().is_err() {
+                reply_status = INVALID_DEVICE_REQUEST;
+            } else if let Ok(target) = self.source.target_registration() {
+                let provider_entry_va = u64::from_le_bytes(opaque);
+                match bridge_dxg_registration_entry(
+                    self.source_index,
+                    self.provider_index,
+                    self.source.source_identity(),
+                    target,
+                    self.source.request().code(),
+                    provider_entry_va,
+                ) {
+                    Ok(thunk) if thunk != 0 => caller_thunk_va = Some(thunk),
+                    Ok(_) => reply_status = INVALID_DEVICE_REQUEST,
+                    Err(BridgeEntryError::Refused(status)) => {
+                        reply_status = if status < 0 { status } else { INVALID_DEVICE_REQUEST };
+                    }
+                    Err(BridgeEntryError::RetainedUncertain) => {
+                        self.bridge_uncertain = true;
+                        let _ = self.progress.observe(InternalControlOutcome::Uncertain);
+                        return;
+                    }
+                }
+            } else {
+                reply_status = INVALID_DEVICE_REQUEST;
+            }
+        }
         let observed = self.progress.observe(InternalControlOutcome::Terminal {
             status, information, output: opaque,
         });
-        let Ok(Some(_)) = observed else {
+        if !matches!(observed, Ok(Some(_))) {
             self.terminal_status = Some(INVALID_DEVICE_REQUEST);
             return;
-        };
-        if status < 0 {
-            self.terminal_status = Some(status);
-            return;
         }
-        if information == 8 {
-            if self.source.validate_output().is_err() {
-                self.terminal_status = Some(INVALID_DEVICE_REQUEST);
-                return;
-            }
-            let target = match self.source.target_registration() {
-                Ok(target) => target,
-                Err(_) => {
-                    self.terminal_status = Some(INVALID_DEVICE_REQUEST);
-                    return;
-                }
-            };
-            let provider_entry_va = u64::from_le_bytes(opaque);
-            match bridge_dxg_registration_entry(
-                self.source_index,
-                self.provider_index,
-                self.source.source_identity(),
-                target,
-                self.source.request().code(),
-                provider_entry_va,
-            ) {
-                Ok(caller_thunk_va) if caller_thunk_va != 0 => {
-                    self.caller_thunk_va = Some(caller_thunk_va);
-                    self.terminal_status = Some(status);
-                }
-                Ok(_) => self.terminal_status = Some(INVALID_DEVICE_REQUEST),
-                Err(status) => {
-                    self.terminal_status = Some(if status < 0 { status } else { INVALID_DEVICE_REQUEST });
-                }
-            }
-        } else {
-            self.terminal_status = Some(NOT_SUPPORTED);
-        }
+        self.caller_thunk_va = caller_thunk_va;
+        self.terminal_status = Some(reply_status);
     }
 
     unsafe fn poll_provider(&mut self) {
+        if self.bridge_uncertain { return; }
         let Some(irp) = self.canonical_irp else { return; };
         let Some(completion) = completed_irp_exact(irp.raw()) else { return; };
         if completion.client_id != IO_MANAGER_COMPONENT_ID
@@ -487,6 +497,7 @@ impl Work {
     }
 
     unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+        if self.bridge_uncertain { return false; }
         if let Some(ack) = self.ack.as_ref() {
             let (route, dispatch, reply, token, reply_entered) =
                 (ack.route, ack.dispatch, ack.reply, ack.token, ack.reply_entered);

@@ -48,6 +48,17 @@ pub(super) unsafe fn maintain(
         drain_root_restores();
         let queued_callback_fences_providers = root_queued_callback_exclusive_pending()
             || crate::driver_launch::unsettled_queued_callback();
+        // A dependent service has already parked its Reply before publishing a queued worker.
+        // Start at most one worker here, on the outer root turn, after old root restores and
+        // before a new event is admitted. A held receive boundary or selected child must
+        // settle first; neither can be consumed by this startup pump.
+        if !queued_callback_fences_providers
+            && !root_add_device_exclusive_pending()
+            && lp.ingress.receive_boundary.is_none()
+            && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+        {
+            crate::driver_launch::hosted_provider_export_lane::drain_queued_startups();
+        }
         #[cfg(not(feature = "mup-provider-kernel-only"))]
         if !queued_callback_fences_providers {
             service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);

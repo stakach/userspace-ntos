@@ -59,6 +59,7 @@ mod hosted_dxg_registration;
 #[path = "hosted_provider_export_lane.rs"]
 pub(crate) mod hosted_provider_export_lane;
 pub(super) use hosted_dxg_registration::bridge_dxg_registration_entry;
+pub(super) use hosted_dxg_registration::BridgeEntryError;
 pub(crate) use hosted_dxg_registration::wddm_bridge::service as service_win32k_wddm_bridge_call;
 pub(crate) use hosted_dxg_registration::wddm_bridge::{WddmBridgeProgress, WddmBridgeStep};
 
@@ -24568,27 +24569,36 @@ unsafe fn hosted_provider_domain_dependency_for_pair(
         })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostedProviderDependencyError {
+    /// Validation or allocation failed before any IRQ lane was entered.
+    RefusedNoEffect(i32),
+    /// An IRQ lane or dependency effect may have occurred; no exact cleanup receipt exists.
+    RetainedUncertain,
+}
+
 unsafe fn ensure_hosted_provider_domain_dependency(
     provider_instance: usize,
     provider_publication_cookie: u64,
     dependent_instance: usize,
-) -> Result<HostedProviderDomainDependency, i32> {
+) -> Result<HostedProviderDomainDependency, HostedProviderDependencyError> {
+    use HostedProviderDependencyError::{RefusedNoEffect, RetainedUncertain};
     if provider_instance == dependent_instance || provider_publication_cookie == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(RefusedNoEffect(STATUS_INVALID_PARAMETER));
     }
     let provider_domain = instance(provider_instance)
         .and_then(instance_domain_identity)
-        .ok_or(STATUS_DEVICE_NOT_READY)?;
+        .ok_or(RefusedNoEffect(STATUS_DEVICE_NOT_READY))?;
     let dependent_domain = instance(dependent_instance)
         .and_then(instance_domain_identity)
-        .ok_or(STATUS_DEVICE_NOT_READY)?;
+        .ok_or(RefusedNoEffect(STATUS_DEVICE_NOT_READY))?;
     let Some((_, singleton)) =
         find_hosted_provider_singleton_by_cookie(provider_publication_cookie)
     else {
-        return Err(STATUS_DEVICE_NOT_READY);
+        return Err(RefusedNoEffect(STATUS_DEVICE_NOT_READY));
     };
     if singleton.instance != provider_instance || singleton.owner_domain != provider_domain {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(RefusedNoEffect(STATUS_INVALID_PARAMETER));
     }
     if let Some(dependencies) = hosted_provider_domain_dependencies() {
         if let Some(existing) = dependencies.iter().copied().find(|dependency| {
@@ -24602,10 +24612,10 @@ unsafe fn ensure_hosted_provider_domain_dependency(
                 if hosted_provider_domain_dependency_is_live(existing) {
                     Ok(existing)
                 } else {
-                    Err(STATUS_DEVICE_NOT_READY)
+                    Err(RefusedNoEffect(STATUS_DEVICE_NOT_READY))
                 }
             } else {
-                Err(nt_status::NtStatus::OBJECT_NAME_COLLISION.raw())
+                Err(RefusedNoEffect(nt_status::NtStatus::OBJECT_NAME_COLLISION.raw()))
             };
         }
     }
@@ -24615,20 +24625,14 @@ unsafe fn ensure_hosted_provider_domain_dependency(
         if vacant_index.is_none() {
             dependencies
                 .try_reserve(1)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                .map_err(|_| RefusedNoEffect(STATUS_INSUFFICIENT_RESOURCES))?;
         }
         vacant_index
     };
     let provider_lane_generation = ensure_hosted_irq_lane(provider_instance, provider_domain)
-        .map_err(nt_status::NtStatus::raw)?;
-    let dependent_lane_generation = match ensure_hosted_irq_lane(dependent_instance, dependent_domain)
-    {
-        Ok(generation) => generation,
-        Err(status) => {
-            let _ = retire_hosted_irq_lane_if_unreferenced(provider_instance, provider_domain);
-            return Err(status.raw());
-        }
-    };
+        .map_err(|_| RetainedUncertain)?;
+    let dependent_lane_generation = ensure_hosted_irq_lane(dependent_instance, dependent_domain)
+        .map_err(|_| RetainedUncertain)?;
     let (Some(provider_grant), Some(dependent_grant)) = (
         hosted_provider_dependency_grant(
             provider_domain,
@@ -24641,21 +24645,13 @@ unsafe fn ensure_hosted_provider_domain_dependency(
             dependent_lane_generation,
         ),
     ) else {
-        let _ = retire_hosted_irq_lane_if_unreferenced(dependent_instance, dependent_domain);
-        let _ = retire_hosted_irq_lane_if_unreferenced(provider_instance, provider_domain);
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(RetainedUncertain);
     };
     let created = io_manager_mut()
         .set_hosted_domain_provider(dependent_domain, provider_domain)
-        .map_err(|status| {
-            let _ = retire_hosted_irq_lane_if_unreferenced(dependent_instance, dependent_domain);
-            let _ = retire_hosted_irq_lane_if_unreferenced(provider_instance, provider_domain);
-            status.raw()
-        })?;
+        .map_err(|_| RetainedUncertain)?;
     if !created {
-        let _ = retire_hosted_irq_lane_if_unreferenced(dependent_instance, dependent_domain);
-        let _ = retire_hosted_irq_lane_if_unreferenced(provider_instance, provider_domain);
-        return Err(nt_status::NtStatus::OBJECT_NAME_COLLISION.raw());
+        return Err(RetainedUncertain);
     }
     let dependency = HostedProviderDomainDependency {
         present: true,
@@ -35030,7 +35026,7 @@ pub(crate) unsafe fn service_hosted_provider_export(
     provider_publication_cookie: u64,
     arg0: u64,
     arg1: u64,
-) -> u64 {
+) -> Option<u64> {
     let caller_rsp =
         read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_CALLER_RSP) as *const u64);
     let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
@@ -35063,7 +35059,7 @@ unsafe fn service_hosted_provider_export_explicit(
     provider_publication_cookie: u64,
     caller_rsp: u64,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-) -> u64 {
+) -> Option<u64> {
     let caller = match crate::provider_registry_caller::resolve(dependent_channel) {
         Ok(caller) => caller,
         Err(status) => {
@@ -35072,44 +35068,159 @@ unsafe fn service_hosted_provider_export_explicit(
             print_str(b" rva=0x");
             print_hex(provider_export_rva as u32);
             print_str(b"\n");
-            return hosted_provider_export_failure(status as i32);
+            return Some(hosted_provider_export_failure(status as i32));
         }
     };
     // Hold the continuation row before the export can be entered (#420).
     let slot = match component_scheduler::service_continuation::reserve_slot() {
         Ok(slot) => slot,
-        Err(status) => return hosted_provider_export_failure(status),
+        Err(status) => return Some(hosted_provider_export_failure(status)),
     };
-    let service = service_hosted_provider_export_with_dispatch(
-        dependent_channel,
-        provider_export_rva,
-        provider_publication_cookie,
-        caller_rsp,
-        args,
-        HostedProviderMarshalWindowSource::LEGACY_SHARED_BANK,
-        true,
-        |singleton, provider_inst, exec_code_va, marshalled_args, caller_rsp, reentrant| {
-            if let Some(selection) = reentrant {
-                hosted_provider_export_lane::dispatch(
-                    selection, provider_export_rva, marshalled_args, caller_rsp, caller)
+    // Capturing these identities reads only live registration. Dependency setup below can
+    // allocate IRQ lanes and publish grants, so the physical caller must be parked first.
+    let admission = match HostedProviderExportAdmission::capture(
+        *dependent_channel, caller, provider_export_rva, provider_publication_cookie,
+        caller_rsp, args,
+    ) {
+        Ok(admission) => admission,
+        Err(status) => return Some(hosted_provider_export_failure(status)),
+    };
+    use crate::spawn_hosts::shared_ingress::owner::runtime::nested::ServiceParkOutcome;
+    let parked = match crate::spawn_hosts::shared_ingress::owner::runtime::nested::park_current_service() {
+        ServiceParkOutcome::Parked(parent) => parent,
+        ServiceParkOutcome::NoRunningLane =>
+            return Some(hosted_provider_export_failure(STATUS_INVALID_HANDLE)),
+        ServiceParkOutcome::RefusedNoEffect(_) =>
+            return Some(hosted_provider_export_failure(STATUS_INSUFFICIENT_RESOURCES)),
+        ServiceParkOutcome::Retained(_) => return None,
+    };
+    let step = ServiceStep::ProviderExport(ProviderExportStep::Admission(admission));
+    match component_scheduler::service_continuation::register_parked_tail(slot, parked, step) {
+        // The caller pump intercepts this Reply; the retained row supplies the eventual result.
+        Ok(()) => Some(nt_status::NtStatus::PENDING.raw() as u32 as u64),
+        Err((parent, step)) => {
+            component_scheduler::service_continuation::fence_unregistered_tail(parent, step);
+            None
+        }
+    }
+}
+
+/// The service owns the original hosted Call before dependency grants or a worker are made.
+/// These are only read-only identities; no provider work is admitted by this capture.
+struct HostedProviderExportAdmission {
+    channel: crate::spawn_hosts::PumpChannel,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    provider_instance: usize,
+    provider_domain: HostedDomainIdentity,
+    provider_pml4: u64,
+    dependent_instance: usize,
+    dependent_domain: HostedDomainIdentity,
+    dependent_pml4: u64,
+    provider_export_rva: u64,
+    provider_publication_cookie: u64,
+    caller_rsp: u64,
+    args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    /// A queued worker is the selected route even if the primary later becomes available.
+    force_worker: bool,
+}
+
+impl HostedProviderExportAdmission {
+    unsafe fn capture(
+        channel: crate::spawn_hosts::PumpChannel,
+        caller: nt_process::native_handle::NativeHandleCaller,
+        provider_export_rva: u64,
+        provider_publication_cookie: u64,
+        caller_rsp: u64,
+        args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    ) -> Result<Self, i32> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let route = runtime::channel_route(&channel).ok().flatten()
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        let dispatch = runtime::dispatch(route).map_err(|_| STATUS_INVALID_HANDLE)?;
+        let (_, singleton) = find_hosted_provider_singleton_by_cookie(provider_publication_cookie)
+            .ok_or(STATUS_DEVICE_NOT_READY)?;
+        let provider = instance(singleton.instance).ok_or(STATUS_DEVICE_NOT_READY)?;
+        let provider_domain = instance_domain_identity(provider).ok_or(STATUS_DEVICE_NOT_READY)?;
+        if provider_domain != singleton.owner_domain { return Err(STATUS_DEVICE_NOT_READY); }
+        let (dependent_instance, dependent) = instance_by_shared_va(channel.shared_va)
+            .ok_or(STATUS_DEVICE_NOT_READY)?;
+        let dependent_domain = instance_domain_identity(dependent)
+            .ok_or(STATUS_DEVICE_NOT_READY)?;
+        Ok(Self {
+            channel, caller, route, dispatch, provider_instance: singleton.instance,
+            provider_domain, provider_pml4: provider.pml4, dependent_instance,
+            dependent_domain, dependent_pml4: dependent.pml4, provider_export_rva,
+            provider_publication_cookie, caller_rsp, args, force_worker: false,
+        })
+    }
+
+    unsafe fn identity_is_live(&self) -> bool {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        matches!(runtime::channel_route(&self.channel), Ok(Some(route)) if route == self.route)
+            && matches!(runtime::dispatch(self.route), Ok(dispatch) if dispatch == self.dispatch)
+            && find_hosted_provider_singleton_by_cookie(self.provider_publication_cookie)
+                .is_some_and(|(_, singleton)| singleton.instance == self.provider_instance
+                    && singleton.owner_domain == self.provider_domain)
+            && instance(self.provider_instance).is_some_and(|provider|
+                instance_domain_identity(provider) == Some(self.provider_domain)
+                    && provider.pml4 == self.provider_pml4)
+            && instance_by_shared_va(self.channel.shared_va).is_some_and(|(index, dependent)|
+                index == self.dependent_instance
+                    && instance_domain_identity(dependent) == Some(self.dependent_domain)
+                    && dependent.pml4 == self.dependent_pml4)
+    }
+
+    unsafe fn enter(mut self) -> ProviderExportProgress {
+        if !self.identity_is_live() {
+            return if self.force_worker {
+                ProviderExportProgress::Fence(ProviderExportStep::Admission(self))
             } else {
-                dispatch_hosted_provider_export_legacy(
-                    caller, singleton, provider_inst, exec_code_va, provider_export_rva,
-                    marshalled_args, caller_rsp)
+                ProviderExportProgress::Reply(hosted_provider_export_failure(STATUS_INVALID_HANDLE))
+            };
+        }
+        let caller = self.caller;
+        let provider_export_rva = self.provider_export_rva;
+        let service = service_hosted_provider_export_with_dispatch(
+            &self.channel, provider_export_rva, self.provider_publication_cookie,
+            self.caller_rsp, self.args, HostedProviderMarshalWindowSource::LEGACY_SHARED_BANK,
+            true, self.force_worker,
+            |singleton, provider_inst, exec_code_va, marshalled_args, caller_rsp, reentrant| {
+                if let Some(selection) = reentrant {
+                    hosted_provider_export_lane::dispatch(
+                        selection, provider_export_rva, marshalled_args, caller_rsp, caller)
+                } else {
+                    dispatch_hosted_provider_export_legacy(
+                        caller, singleton, provider_inst, exec_code_va, provider_export_rva,
+                        marshalled_args, caller_rsp)
+                }
+            },
+        );
+        match service {
+            ProviderExportService::Replied(result) => ProviderExportProgress::Reply(result),
+            ProviderExportService::WaitingWorker => {
+                self.force_worker = true;
+                ProviderExportProgress::Retry(ProviderExportStep::Admission(self))
             }
-        },
-    );
-    let pending = match service {
-        ProviderExportService::Replied(result) => return result,
-        ProviderExportService::Kept(pending) => pending,
-    };
-    // The export is still running while the dependent stays parked. The step owns the marshal
-    // window, the dependency lease and the dispatch's finish, and replies the true result.
-    let PendingProviderExport { kept: KeptExport { kept, finish }, tail } = pending;
-    match kept.register(slot, ServiceStep::ProviderExport(ProviderExportStep { finish, tail })) {
-        // The reply this returns is intercepted and never sent.
-        Ok(()) => nt_status::NtStatus::PENDING.raw() as u32 as u64,
-        Err((uncertain, step)) => step.complete(uncertain).words[0],
+            ProviderExportService::Fenced =>
+                ProviderExportProgress::Fence(ProviderExportStep::Admission(self)),
+            ProviderExportService::Kept(PendingProviderExport {
+                kept: KeptExport { kept, finish }, tail,
+            }) => {
+                let step = ProviderExportStep::Awaiting { finish, tail };
+                match kept.into_continuing_pump() {
+                    Ok(pump) => ProviderExportProgress::Again(step, pump),
+                    Err(kept) => {
+                        let _ = kept.fence();
+                        ProviderExportProgress::Fence(step)
+                    }
+                }
+            }
+            ProviderExportService::RootTurn { finish, turn, tail } =>
+                ProviderExportProgress::Again(ProviderExportStep::Awaiting { finish, tail },
+                    turn.into_retained_pump()),
+        }
     }
 }
 
@@ -35296,6 +35407,7 @@ unsafe fn service_hosted_provider_export_with_dispatch<F>(
     mut args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
     mut marshal_window_source: HostedProviderMarshalWindowSource,
     worker_lane: bool,
+    force_worker: bool,
     dispatch: F,
 ) -> ProviderExportService
 where
@@ -35402,19 +35514,21 @@ where
     {
         return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
     }
-    if let Err(status) = ensure_hosted_provider_domain_dependency(
+    match ensure_hosted_provider_domain_dependency(
         singleton.instance,
         singleton.provider_publication_cookie,
         dependent_index,
     ) {
-        trace_hosted_provider_export_rejection(
-            &singleton.provider,
-            provider_publication_cookie,
-            provider_export_rva,
-            status,
-            b"dependency",
-        );
-        return ProviderExportService::Replied(hosted_provider_export_failure(status));
+        Ok(_) => {}
+        Err(HostedProviderDependencyError::RefusedNoEffect(status)) => {
+            trace_hosted_provider_export_rejection(
+                &singleton.provider, provider_publication_cookie, provider_export_rva,
+                status, b"dependency",
+            );
+            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+        }
+        Err(HostedProviderDependencyError::RetainedUncertain) =>
+            return ProviderExportService::Fenced,
     }
     let Some(_dependency_lease) = acquire_hosted_provider_dependency_dispatch_lease(
         singleton.instance,
@@ -35432,7 +35546,7 @@ where
             crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
             Ok(true)
         ));
-    let reentrant = if nt_hosted_runtime::hosted_provider_export_needs_worker(
+    let reentrant = if force_worker || nt_hosted_runtime::hosted_provider_export_needs_worker(
         dxg_callback, primary_admits,
     ) {
         // An in-place dispatch (an IRQ arena's) cannot run on a worker lane, so it starts
@@ -35448,18 +35562,32 @@ where
             return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
         };
         let dependent = hosted_provider_export_lane::Dependent::Hosted(dependent_index);
-        if let Err(status) = hosted_provider_export_lane::prepare(
+        match hosted_provider_export_lane::prepare(
             singleton.instance, dependent, owner, provider_publication_cookie) {
-            print_str(b"[provider-export] reject stage=dxg-worker-prepare status=0x");
-            print_hex(status.raw() as u32);
-            print_str(b"\n");
-            return ProviderExportService::Replied(hosted_provider_export_failure(status.raw() as i32));
+            Ok(hosted_provider_export_lane::PrepareState::Ready) => {}
+            Ok(hosted_provider_export_lane::PrepareState::Pending) =>
+                return ProviderExportService::WaitingWorker,
+            Ok(hosted_provider_export_lane::PrepareState::Fenced) =>
+                return ProviderExportService::Fenced,
+            Err(status) => {
+                print_str(b"[provider-export] reject stage=dxg-worker-prepare status=0x");
+                print_hex(status.raw() as u32);
+                print_str(b"\n");
+                return ProviderExportService::Replied(
+                    hosted_provider_export_failure(status.raw() as i32));
+            }
         }
         let Some(selection) = hosted_provider_export_lane::select(
             singleton.instance, dependent, owner, provider_publication_cookie)
         else {
-            print_str(b"[provider-export] reject stage=dxg-worker-select\n");
-            return ProviderExportService::Replied(hosted_provider_export_failure(nt_status::NtStatus::DEVICE_BUSY.raw() as i32));
+            // Admission may become Busy after the first Ready observation. Recheck the exact
+            // row before deciding whether another tail attempt or a permanent fence is owed.
+            return match hosted_provider_export_lane::prepare(
+                singleton.instance, dependent, owner, provider_publication_cookie) {
+                Ok(hosted_provider_export_lane::PrepareState::Pending) =>
+                    ProviderExportService::WaitingWorker,
+                _ => ProviderExportService::Fenced,
+            };
         };
         let Some(window) = HostedProviderMarshalWindow::new(
             selection.component_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE)
@@ -35603,9 +35731,8 @@ where
         ExportDispatch::Refused(status) => ProviderExportService::Replied(tail.finish(Err(status))),
         ExportDispatch::Returned(result) => ProviderExportService::Replied(tail.finish(result)),
         ExportDispatch::Kept(kept) => ProviderExportService::Kept(PendingProviderExport { kept, tail }),
-        // The ordinary dependent export runs on the caller lane. A root-turn export belongs
-        // only to a service that already parked and retained its own caller.
-        ExportDispatch::RootTurn { .. } => unreachable!("dependent export without caller lane"),
+        ExportDispatch::RootTurn { finish, turn } =>
+            ProviderExportService::RootTurn { finish, turn, tail },
     }
 }
 
@@ -35632,22 +35759,33 @@ where
 {
     match service_hosted_provider_export_with_dispatch(
         dependent_channel, provider_export_rva, provider_publication_cookie, caller_rsp, args,
-        marshal_window_source, false,
+        marshal_window_source, false, false,
         |singleton, provider_inst, exec_code_va, args, caller_rsp, reentrant|
             ExportDispatch::Returned(dispatch(singleton, provider_inst, exec_code_va, args,
                 caller_rsp, reentrant)),
     ) {
         ProviderExportService::Replied(value) => value,
         // Only a Kept dispatch produces a kept service, and this dispatch never builds one.
-        ProviderExportService::Kept(_) => unreachable!("returning export dispatch was kept"),
+        ProviderExportService::Kept(_) | ProviderExportService::RootTurn { .. }
+            | ProviderExportService::WaitingWorker | ProviderExportService::Fenced =>
+            unreachable!("returning export dispatch was retained"),
     }
 }
 
 /// How a provider-export service ended for its caller.
 enum ProviderExportService {
     Replied(u64),
+    /// The exact worker row has not become admissible. A retained caller retries this tail.
+    WaitingWorker,
+    /// A worker startup or identity is uncertain; the retained caller and Reply stay fenced.
+    Fenced,
     /// The export is still running; its service owes the reply once the pump finishes.
     Kept(PendingProviderExport),
+    RootTurn {
+        finish: ExportFinish,
+        turn: component_scheduler::service_continuation::RootTurnPump,
+        tail: ProviderExportTail,
+    },
 }
 
 #[must_use = "a kept provider export is owed its service step"]
@@ -35657,15 +35795,32 @@ struct PendingProviderExport {
 }
 
 /// The service step of a provider export whose dispatch had not finished (#420).
-pub(crate) struct ProviderExportStep {
-    finish: ExportFinish,
-    tail: ProviderExportTail,
+pub(crate) enum ProviderExportStep {
+    Admission(HostedProviderExportAdmission),
+    Awaiting { finish: ExportFinish, tail: ProviderExportTail },
+}
+
+pub(crate) enum ProviderExportProgress {
+    Reply(u64),
+    Retry(ProviderExportStep),
+    Fence(ProviderExportStep),
+    Again(ProviderExportStep, component_scheduler::HostedPumpRestore),
 }
 
 impl ProviderExportStep {
+    pub(crate) unsafe fn drive_without_pump(self) -> ProviderExportProgress {
+        match self {
+            Self::Admission(admission) => admission.enter(),
+            Self::Awaiting { .. } => ProviderExportProgress::Fence(self),
+        }
+    }
+
     /// The export's result once its dispatch has really returned (or walled).
     pub(crate) unsafe fn complete(self, pump: crate::spawn_hosts::PumpResult) -> u64 {
-        self.tail.finish(self.finish.finish(pump))
+        match self {
+            Self::Awaiting { finish, tail } => tail.finish(finish.finish(pump)),
+            Self::Admission(_) => unreachable!("admission has no entered pump"),
+        }
     }
 }
 

@@ -128,7 +128,9 @@ impl ServiceStep {
                 ServiceAnswer::Reply(reply) => reply,
                 ServiceAnswer::ParkConnect(_) => unreachable!("a load never parks a CONNECT"),
             },
-            Self::ProviderExport(step) => ServiceReply::status(step.complete(result) as u32 as i32),
+            Self::ProviderExport(step) => ServiceReply {
+                info: None, words: [step.complete(result), 0, 0, 0],
+            },
             Self::ProviderCallback(step) =>
                 ServiceReply { info: None, words: [step.complete(result), 0, 0, 0] },
             // WDDM is driven by the retained row, which may retry or fence its post-provider
@@ -826,6 +828,23 @@ unsafe fn drive_unguarded() -> usize {
             let settled = nt_component_suspension::drive_tail_one(
                 &mut (), |_| services(), key,
                 |step| {
+                    if let ServiceStep::ProviderExport(step) = step {
+                        let scope = ContinuingScope::enter(key);
+                        let progress = step.drive_without_pump();
+                        drop(scope);
+                        return match progress {
+                            crate::driver_launch::ProviderExportProgress::Reply(value) =>
+                                TailCompletion::Reply(ServiceAnswer::Reply(ServiceReply {
+                                    info: None, words: [value, 0, 0, 0],
+                                })),
+                            crate::driver_launch::ProviderExportProgress::Retry(step) =>
+                                TailCompletion::Retry(ServiceStep::ProviderExport(step)),
+                            crate::driver_launch::ProviderExportProgress::Fence(step) =>
+                                TailCompletion::Fence(ServiceStep::ProviderExport(step)),
+                            crate::driver_launch::ProviderExportProgress::Again(step, pump) =>
+                                TailCompletion::Again(ServiceStep::ProviderExport(step), pump),
+                        };
+                    }
                     let ServiceStep::WddmBridge(step) = step else {
                         return TailCompletion::Fence(step);
                     };
