@@ -75,7 +75,11 @@ CURSOR_JITTER_PIXELS = 1
 CURSOR_SHAPE_SETTLE = 0.8  # observe still frames while queued motion or busy artwork settles
 MIN_CURSOR_ACHROMATIC_PIXELS = 8  # enough outline/fill pixels to reject blue busy animation
 MAX_SEARCH_RESULT_REARMS = 1  # a scene change may invalidate the result once per boot
+MAX_START_REARMS = 1  # a late startup console may steal the first Start click
 SEARCH_RESULT_REARM_PAUSE = 0.3
+START_FOREGROUND_CONSOLE = re.compile(
+    r"(?im)^[^\w\r\n]{0,3}[a-z]:?\\Windows\\system32\\cmd\.exe[ \t]*$"
+)
 # The Start search caret blinks. Sample the neutral, pre-click framebuffer for
 # a short finite interval before attempting a cursor measurement over its edit.
 SEARCH_FOCUS_PRECHECK_SAMPLES = 5
@@ -400,6 +404,10 @@ class InteractionRunner:
         self.halted = False
         self.last_failure = None
         self.search_result_rearms = 0
+        self.start_rearms = 0
+        self.start_attempts = 0
+        self._start_retry_deadline = None
+        self._start_retry_started_at = None
         self.query_focus_absent = 0
         self._rearmed = False
 
@@ -468,10 +476,19 @@ class InteractionRunner:
                     self.halted = True
                     break
                 self.acted = True
-                self.step_started_at = self.clock()
-                self.step_deadline = self.step_started_at + step.wait_seconds
+                acted_at = self.clock()
+                if step.name == "start-menu" and self._start_retry_deadline is not None:
+                    self.step_started_at = self._start_retry_started_at
+                    self.step_deadline = self._start_retry_deadline
+                else:
+                    self.step_started_at = acted_at
+                    self.step_deadline = acted_at + step.wait_seconds
+                if acted_at > self.step_deadline:
+                    self._fail(step, "readiness", RuntimeError("Start retry exceeded original deadline"))
+                    self.halted = True
+                    break
                 self.poll_attempt = 0
-                self.next_at = (self.step_started_at + step.readiness_poll_seconds
+                self.next_at = (min(self.step_deadline, acted_at + step.readiness_poll_seconds)
                                 if step.readiness_poll_seconds is not None
                                 else self.step_deadline)
                 now = self.clock()
@@ -483,7 +500,7 @@ class InteractionRunner:
                 break
             if polling:
                 self.poll_attempt += 1
-            name = screenshot_name(self.index + 1, step)
+            name = self._step_capture_prefix(step) + ".ppm"
             if polling:
                 name = name.removesuffix(".ppm") + f"-probe-{self.poll_attempt:02d}.ppm"
             shots.append(name)
@@ -527,6 +544,9 @@ class InteractionRunner:
                         if not proof.passed:
                             if step.name == "command-prompt-search" and not proof.fatal:
                                 self._observe_query_focus(name, proof.image_sha256)
+                            if self._rearm_covered_start(step, name, proof, completed_at):
+                                self._rearmed = False
+                                break
                             if (not polling or proof.fatal
                                     or completed_at >= self.step_deadline):
                                 if not self._rearm_lost_search_focus(step, name, proof):
@@ -546,6 +566,9 @@ class InteractionRunner:
                         self.halted = True
             if self.halted:
                 break
+            if step.name == "start-menu":
+                self._start_retry_deadline = None
+                self._start_retry_started_at = None
             self.index += 1
             self.acted = False
             now = self.clock()
@@ -553,6 +576,8 @@ class InteractionRunner:
         return shots
 
     def _act(self, step):
+        if step.name == "start-menu":
+            self.start_attempts += 1
         for number, action in enumerate(step.actions, 1):
             try:
                 if action[0] in (VERIFIED_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION,
@@ -664,6 +689,10 @@ class InteractionRunner:
         stale = ("start-menu", "search-focus", "command-prompt-search", "command-prompt")
         if restart_at == "search-focus":
             stale = stale[1:]
+        self._restart_at(start, frame, stale)
+
+    def _restart_at(self, start, frame, stale):
+        """Reset only the invalidated visual gates before repeating a measured action."""
         for name in stale:
             self.checkpoints.pop(name, None)
         self.query_focus_absent = 0
@@ -680,6 +709,38 @@ class InteractionRunner:
         self.last_capture = frame
         self.next_at = self.clock() + SEARCH_RESULT_REARM_PAUSE
         self._rearmed = True
+
+    def _step_capture_prefix(self, step):
+        prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
+        if step.name == "start-menu" and self.start_attempts > 1:
+            suffix = (f"start-retry-{self.start_rearms}"
+                      if self.start_attempts == 2 and self.start_rearms
+                      else f"start-attempt-{self.start_attempts}")
+            prefix += "-" + suffix
+        return prefix
+
+    def _rearm_covered_start(self, step, frame, proof, completed_at):
+        if (step.name != "start-menu" or len(step.actions) != 1
+                or step.actions[0][0] != VERIFIED_POINTER_ACTION
+                or proof.passed or proof.fatal
+                or self.start_rearms >= MAX_START_REARMS
+                or proof.error != "Start search click point covered"
+                or proof.image_name != frame or not proof.image_sha256.strip()
+                or START_FOREGROUND_CONSOLE.search(proof.ocr_text) is None
+                or completed_at + SEARCH_RESULT_REARM_PAUSE >= self.step_deadline):
+            return False
+        self._start_retry_deadline = self.step_deadline
+        self._start_retry_started_at = self.step_started_at
+        self.start_rearms += 1
+        self._record({"event": "rearm", "step": self.index + 1,
+                      "from": step.name, "to": step.name, "file": frame,
+                      "image_sha256": proof.image_sha256,
+                      "reason": "foreground console covered Start after measured click",
+                      "deadline_remaining_seconds": round(self.step_deadline - completed_at, 2)})
+        self._restart_at(self.index, frame,
+                         ("start-menu", "search-focus", "command-prompt-search",
+                          "command-prompt"))
+        return True
 
     def _observe_query_focus(self, frame, query_digest):
         check = self.checks.get("search-focus")
@@ -728,7 +789,7 @@ class InteractionRunner:
         # capture a baseline with the old cursor safely outside that region.
         neutral = neutral_cursor_point(target, self.script.screen)
         self.perform(pointer_batches(neutral, self.script.screen))
-        prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
+        prefix = self._step_capture_prefix(step)
         if _rebaseline:
             prefix = f"{prefix}-rebaseline-{_rebaseline}"
         baseline = prefix + "-neutral.ppm"
@@ -955,6 +1016,9 @@ class InteractionRunner:
             if self.clock() > settle_deadline:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             if cursor_is_at_target(proof.position, target):
+                if (step.name == "start-menu" and self._start_retry_deadline is not None
+                        and self.clock() + CLICK_HOLD + BUTTON_PAUSE > self._start_retry_deadline):
+                    raise RuntimeError("Start retry pointer settled after original deadline")
                 self.perform(held_click_batches())
                 return True
             correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None

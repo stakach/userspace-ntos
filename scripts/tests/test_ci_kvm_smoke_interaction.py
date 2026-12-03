@@ -1532,6 +1532,121 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual((receipt["attempt"], receipt["ready_after_seconds"]), (1, 2))
         self.assertEqual(receipt["image_sha256"], "start-sha")
 
+    def test_foreground_console_retries_start_once_with_original_deadline(self):
+        # KVM 47203897498: probe 05 had a covered Start point while the
+        # desktop populated; probe 09 showed a foreground startup cmd window.
+        # The old run spent its whole 60-second Start budget polling and never
+        # returned to a measured Start click.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60, "readiness_poll_seconds": 2},
+                                   {"name": "search-focus", "actions": [],
+                                    "wait_seconds": 2, "readiness_poll_seconds": 1},
+                                   {"name": "command-prompt-search", "actions": [
+                                       {"type": "command"}], "wait_seconds": 0}]})
+        checks = iter((
+            (False, "Start search click point covered", "My Documents\nTask Manager"),
+            (False, "Start search click point covered",
+             "My Documents\n‘C\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE"),
+            (True, "", "Search programs and files"),
+        ))
+        def start_proof(name):
+            passed, error, transcript = next(checks)
+            return VisualProof(passed, transcript, error, name, name + "-sha")
+
+        def perform(batches):
+            self.performed.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        measured = []
+        def probe(before, name, target):
+            measured.append((before, name, target))
+            return CursorProof(target, name, name + "-sha", (11, 20), 90)
+
+        runner = InteractionRunner(
+            script, perform, self.captured.append, self.log, self.clock,
+            checks={"start-menu": start_proof,
+                    "search-focus": lambda name: VisualProof(
+                        False, error="caret absent", image_name=name,
+                        image_sha256=name + "-sha")},
+            cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        original_deadline = runner.step_deadline
+        self.clock.now = runner.next_at
+        runner.advance(self.clock.now)  # probe 05: no foreground theft proof
+        self.assertEqual(runner.start_rearms, 0)
+        self.clock.now = runner.next_at
+        runner.advance(self.clock.now)  # probe 09: foreground cmd over Start
+        self.assertEqual(runner.start_rearms, 1)
+        self.assertEqual(runner.index, 1)
+        self.assertFalse(runner.acted)
+        self.clock.now = runner.next_at
+        runner.advance(self.clock.now)  # fresh neutral/aim and second Start press
+        self.assertEqual(runner.step_deadline, original_deadline)
+        self.assertTrue(any("start-retry-1-neutral" in name for name in self.captured))
+        self.assertTrue(any("start-retry-1-neutral" in before and
+                            "start-retry-1-aim" in after
+                            for before, after, _target in measured),
+                        "the second button needs fresh measured pointer frames")
+        buttons = [event for batches in self.performed for events, _ in batches
+                   for event in events if event["type"] == "btn" and event["data"]["down"]]
+        self.assertEqual(len(buttons), 2)
+        self.clock.now = runner.next_at
+        runner.advance(self.clock.now)
+        self.assertTrue(runner.checkpoints["start-menu"].passed)
+        self.assertEqual(runner.index, 2)
+        self.assertFalse(any(event["type"] == "key" for batches in self.performed
+                             for events, _ in batches for event in events),
+                         "a Start retry never credits the absent search caret")
+
+    def test_retried_start_without_visual_proof_halts_without_search_input(self):
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60, "readiness_poll_seconds": 2},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": [100, 690]}],
+                                    "wait_seconds": 2, "readiness_poll_seconds": 1},
+                                   {"name": "command-prompt-search", "actions": [
+                                       {"type": "command"}], "wait_seconds": 0}]})
+        def perform(batches):
+            self.performed.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+        def covered(name):
+            return VisualProof(False,
+                               "‘C\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE",
+                               "Start search click point covered", name, name + "-sha")
+        runner = InteractionRunner(
+            script, perform, self.captured.append, self.log, self.clock,
+            checks={"start-menu": covered},
+            cursor_probe=lambda _before, name, target:
+            CursorProof(target, name, name + "-sha", (11, 20), 90))
+        runner.arm(0)
+        runner.advance(0)
+        deadline = runner.step_deadline
+        for _ in range(12):
+            if runner.finished:
+                break
+            self.clock.now = runner.next_at
+            runner.advance(self.clock.now)
+        self.assertTrue(runner.finished)
+        self.assertEqual(runner.failures, 1)
+        self.assertEqual(runner.index, 1)
+        self.assertEqual(runner.start_rearms, 1)
+        self.assertEqual(runner.step_deadline, deadline)
+        self.assertEqual(len(self.captured), len(set(self.captured)))
+        buttons = [event for batches in self.performed for events, _ in batches
+                   for event in events if event["type"] == "btn" and event["data"]["down"]]
+        self.assertEqual(len(buttons), 2, "one retry is the entire Start recovery budget")
+        self.assertFalse(any(event["type"] == "key" for batches in self.performed
+                             for events, _ in batches for event in events))
+
     def test_ready_command_prompt_advances_before_wait_ceiling(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [
