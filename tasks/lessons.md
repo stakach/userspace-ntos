@@ -1,5 +1,9 @@
 # Lessons
 
+## Prove A Visual Target Is Geometrically Covered
+- A missing expected pixel at a click point proves the target is not visible there; it does not prove another window covers that coordinate. Compare the actual window bounds and detect the target surface before naming occlusion.
+- OCR of a foreground window title establishes that window is present in the frame, not that it overlaps the click point or caused a missing panel. Keep absent-menu, covered-target, and scene-change rearm decisions separate, and preserve the original interaction deadline.
+
 ## Prove A GUI Wrapper Reached Its Callback
 - ReactOS `rundll32` tries `W`, then `A`, then the unsuffixed export. W/A lookup misses alone do not show that the unsuffixed export failed or that the callback ran.
 - For a zero-argument NT syscall, use a source-built caller with an exact import and call, and require a native route receipt. Keep the caller in an isolated image profile so production LiberNT binaries and the accepted disk remain unchanged.

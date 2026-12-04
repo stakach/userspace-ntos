@@ -3,6 +3,7 @@
 from pathlib import Path
 import gzip
 import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import ci_kvm_visual_proof
+from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 from scripts.ci_kvm_ppm import crop_ppm
 from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          contains_basicproof_directory,
@@ -150,6 +152,69 @@ RECORDED_BOOT2_VER_OCR = (Path(__file__).with_name("fixtures") /
 
 
 class VisualProofTests(unittest.TestCase):
+    def test_recorded_lost_start_target_rearms_without_claiming_coverage(self):
+        # KVM 47371163319 probe 07: cmd.exe is visible at x=132..801,
+        # y=132..565, while the Start search target (100,690) is wallpaper.
+        # The exact x=0..439, y=248..719 crop retains the expected Start panel
+        # and edit pixels plus the console client; OCR supplies the recorded
+        # console title from outside this bounded crop. Original full PPM SHA-256:
+        # 70df1c6e80018393c48e0ad8d7f47ca2cbf228ce994703c1f8a8b7ac7d75f2c5.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_menu_absent_47371163319.ppm.gz")
+        crop = gzip.decompress(fixture.read_bytes())
+        self.assertEqual(hashlib.sha256(crop).hexdigest(),
+                         "0ac8542d5c7d4009c547ccba85129dd7ffe886c34ed48fd46fd801e2de11e062")
+        magic, dimensions, maximum, pixels = crop.split(b"\n", 3)
+        self.assertEqual((magic, dimensions, maximum),
+                         (b"P6", b"440 472", b"255"))
+        frame = bytearray(1024 * 768 * 3)
+        for y in range(472):
+            source = y * 440 * 3
+            target = (y + 248) * 1024 * 3
+            frame[target:target + 440 * 3] = pixels[source:source + 440 * 3]
+        for x in (95, 100, 105):
+            offset = (690 * 1024 + x) * 3
+            self.assertEqual(tuple(frame[offset:offset + 3])[:2],
+                             (0 if x != 95 else 1, 30))
+
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "start-absent.ppm"
+            image.write_bytes(b"P6\n1024 768\n255\n" + bytes(frame))
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.return_value = subprocess.CompletedProcess(
+                    [], 0, "‘C\\Windows\\system32\\cmd.exe\n", "")
+                proof = prove_start_menu_search_box(image)
+            self.assertFalse(proof.passed)
+            self.assertEqual(proof.error, "Start menu search box not visible")
+            self.assertEqual(ocr.call_count, 1)
+
+            script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                                   "steps": [{"name": "start-menu",
+                                              "actions": [{"verified_click": [28, 743]}],
+                                              "wait_seconds": 60,
+                                              "readiness_poll_seconds": 2}]})
+            performed = []
+            runner = InteractionRunner(script, performed.append,
+                                       lambda _name: None,
+                                       Path(directory) / "interaction.jsonl",
+                                       lambda: 44.34)
+            runner.step_started_at = 0
+            runner.step_deadline = 60
+            self.assertTrue(runner._rearm_lost_start(
+                script.steps[0], image.name, proof, 44.34),
+                "a visible console may trigger one measured Start reopen")
+            self.assertEqual(runner.start_rearms, 1)
+            self.assertEqual(runner._start_retry_deadline, 60)
+            self.assertEqual(performed, [], "rearm alone must not send a button")
+            entries = [json.loads(line) for line in
+                       (Path(directory) / "interaction.jsonl").read_text().splitlines()]
+            reason = next(entry["reason"] for entry in entries
+                          if entry["event"] == "rearm").lower()
+            self.assertIn("absent", reason)
+            self.assertIn("console", reason)
+            self.assertNotIn("cover", reason)
+            self.assertNotIn("stole", reason)
+
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_recorded_command_search_accepts_exact_query_with_end_caret(self):
         # KVM 46778547221 visibly shows Command Prompt and `command` in the edit;

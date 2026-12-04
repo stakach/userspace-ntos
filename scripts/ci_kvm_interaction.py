@@ -75,9 +75,9 @@ CURSOR_JITTER_PIXELS = 1
 CURSOR_SHAPE_SETTLE = 0.8  # observe still frames while queued motion or busy artwork settles
 MIN_CURSOR_ACHROMATIC_PIXELS = 8  # enough outline/fill pixels to reject blue busy animation
 MAX_SEARCH_RESULT_REARMS = 1  # a scene change may invalidate the result once per boot
-MAX_START_REARMS = 1  # a late startup console may steal the first Start click
+MAX_START_REARMS = 1  # one measured reopen after a console appears with no Start target
 SEARCH_RESULT_REARM_PAUSE = 0.3
-START_FOREGROUND_CONSOLE = re.compile(
+START_CONSOLE_TITLE = re.compile(
     r"(?im)^[^\w\r\n]{0,3}[a-z]:?\\Windows\\system32\\cmd\.exe[ \t]*$"
 )
 # The Start search caret blinks. Sample the neutral, pre-click framebuffer for
@@ -544,7 +544,7 @@ class InteractionRunner:
                         if not proof.passed:
                             if step.name == "command-prompt-search" and not proof.fatal:
                                 self._observe_query_focus(name, proof.image_sha256)
-                            if self._rearm_covered_start(step, name, proof, completed_at):
+                            if self._rearm_lost_start(step, name, proof, completed_at):
                                 self._rearmed = False
                                 break
                             if (not polling or proof.fatal
@@ -705,7 +705,7 @@ class InteractionRunner:
         self.poll_attempt = 0
         # A rearmed verified Start click needs a prior captured frame. The
         # pointer path takes a fresh neutral frame after moving, so this
-        # occlusion frame is only the proof that rearm began from observation.
+        # failed Start frame is only the proof that rearm began from observation.
         self.last_capture = frame
         self.next_at = self.clock() + SEARCH_RESULT_REARM_PAUSE
         self._rearmed = True
@@ -719,14 +719,15 @@ class InteractionRunner:
             prefix += "-" + suffix
         return prefix
 
-    def _rearm_covered_start(self, step, frame, proof, completed_at):
+    def _rearm_lost_start(self, step, frame, proof, completed_at):
         if (step.name != "start-menu" or len(step.actions) != 1
                 or step.actions[0][0] != VERIFIED_POINTER_ACTION
                 or proof.passed or proof.fatal
                 or self.start_rearms >= MAX_START_REARMS
-                or proof.error != "Start search click point covered"
+                or proof.error not in ("Start search click point covered",
+                                       "Start menu search box not visible")
                 or proof.image_name != frame or not proof.image_sha256.strip()
-                or START_FOREGROUND_CONSOLE.search(proof.ocr_text) is None
+                or START_CONSOLE_TITLE.search(proof.ocr_text) is None
                 or completed_at + SEARCH_RESULT_REARM_PAUSE >= self.step_deadline):
             return False
         self._start_retry_deadline = self.step_deadline
@@ -735,7 +736,7 @@ class InteractionRunner:
         self._record({"event": "rearm", "step": self.index + 1,
                       "from": step.name, "to": step.name, "file": frame,
                       "image_sha256": proof.image_sha256,
-                      "reason": "foreground console covered Start after measured click",
+                      "reason": "Start search target absent with console title visible",
                       "deadline_remaining_seconds": round(self.step_deadline - completed_at, 2)})
         self._restart_at(self.index, frame,
                          ("start-menu", "search-focus", "command-prompt-search",

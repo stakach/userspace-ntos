@@ -1532,9 +1532,9 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual((receipt["attempt"], receipt["ready_after_seconds"]), (1, 2))
         self.assertEqual(receipt["image_sha256"], "start-sha")
 
-    def test_foreground_console_retries_start_once_with_original_deadline(self):
-        # KVM 47203897498: probe 05 had a covered Start point while the
-        # desktop populated; probe 09 showed a foreground startup cmd window.
+    def test_console_title_rearms_absent_start_once_with_original_deadline(self):
+        # KVM 47203897498: probe 05 lacked the Start search target while the
+        # desktop populated; probe 09 also showed a startup cmd title.
         # The old run spent its whole 60-second Start budget polling and never
         # returned to a measured Start click.
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
@@ -1548,8 +1548,8 @@ class InteractionRunnerTests(unittest.TestCase):
                                    {"name": "command-prompt-search", "actions": [
                                        {"type": "command"}], "wait_seconds": 0}]})
         checks = iter((
-            (False, "Start search click point covered", "My Documents\nTask Manager"),
-            (False, "Start search click point covered",
+            (False, "Start menu search box not visible", "My Documents\nTask Manager"),
+            (False, "Start menu search box not visible",
              "My Documents\n‘C\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE"),
             (True, "", "Search programs and files"),
         ))
@@ -1577,10 +1577,10 @@ class InteractionRunnerTests(unittest.TestCase):
         runner.advance(0)
         original_deadline = runner.step_deadline
         self.clock.now = runner.next_at
-        runner.advance(self.clock.now)  # probe 05: no foreground theft proof
+        runner.advance(self.clock.now)  # probe 05: no console title proof
         self.assertEqual(runner.start_rearms, 0)
         self.clock.now = runner.next_at
-        runner.advance(self.clock.now)  # probe 09: foreground cmd over Start
+        runner.advance(self.clock.now)  # probe 09: cmd title visible, Start absent
         self.assertEqual(runner.start_rearms, 1)
         self.assertEqual(runner.index, 1)
         self.assertFalse(runner.acted)
@@ -1618,13 +1618,13 @@ class InteractionRunnerTests(unittest.TestCase):
         def perform(batches):
             self.performed.append(batches)
             self.clock.now += sum(pause for _events, pause in batches)
-        def covered(name):
+        def absent(name):
             return VisualProof(False,
                                "‘C\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE",
-                               "Start search click point covered", name, name + "-sha")
+                               "Start menu search box not visible", name, name + "-sha")
         runner = InteractionRunner(
             script, perform, self.captured.append, self.log, self.clock,
-            checks={"start-menu": covered},
+            checks={"start-menu": absent},
             cursor_probe=lambda _before, name, target:
             CursorProof(target, name, name + "-sha", (11, 20), 90))
         runner.arm(0)

@@ -466,7 +466,10 @@ def prove_attrib_help_completion(image):
 
 
 def _search_click_point_visible(width, height, pixels):
-    """Require edit fill at the click point, allowing its measured dark cursor."""
+    """Require edit fill at the click point, allowing its measured dark cursor.
+
+    Missing fill alone does not identify an overlay: the whole menu may be absent.
+    """
     if width <= 105 or height <= 690:
         return False
 
@@ -486,13 +489,8 @@ def _search_click_point_visible(width, height, pixels):
                  or max(rgb(100, 690)) <= 8))
 
 
-def _contains_start_search_edit_surface(width, height, pixels):
-    """Recognize the visible edit border, placeholder ink and search glyph.
-
-    The pinned desktop is 1024x768. Inspect the target's own pixels so an OCR
-    gap in the placeholder cannot make a real Start menu look absent. Border,
-    inner fill, surrounding Start panel and search glyph must all be present.
-    """
+def _start_menu_panel_visible(width, height, pixels):
+    """Require the pinned Start panel on both sides of the search control."""
     if (width, height) != (1024, 768):
         return False
 
@@ -513,9 +511,27 @@ def _contains_start_search_edit_surface(width, height, pixels):
                   (5, 650), (100, 650), (5, 718))
     right_panel = ((250, 300), (300, 300), (425, 300),
                    (250, 650), (300, 650), (425, 650), (300, 718))
-    if (not all(gray(x, y, 30, 60) for x, y in left_panel)
-            or not all(panel_blue(x, y) for x, y in right_panel)):
+    return (all(gray(x, y, 30, 60) for x, y in left_panel)
+            and all(panel_blue(x, y) for x, y in right_panel))
+
+
+def _contains_start_search_edit_surface(width, height, pixels):
+    """Recognize the visible edit border, placeholder ink and search glyph.
+
+    The pinned desktop is 1024x768. Inspect the target's own pixels so an OCR
+    gap in the placeholder cannot make a real Start menu look absent. Border,
+    inner fill, surrounding Start panel and search glyph must all be present.
+    """
+    if not _start_menu_panel_visible(width, height, pixels):
         return False
+
+    def pixel(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def gray(x, y, low, high):
+        rgb = pixel(x, y)
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
 
     border = ([(x, 678) for x in (12, 50, 100, 160, 200, 238)]
               + [(x, 707) for x in (12, 50, 100, 160, 200, 238)]
@@ -551,7 +567,10 @@ def prove_start_menu_search_box(image):
                            f"Start screenshot pixels unavailable: {error}",
                            proof.image_name, proof.image_sha256, fatal=True)
     if not _search_click_point_visible(width, height, pixels):
-        return VisualProof(False, proof.ocr_text, "Start search click point covered",
+        error = ("Start search click point covered"
+                 if _start_menu_panel_visible(width, height, pixels)
+                 else "Start menu search box not visible")
+        return VisualProof(False, proof.ocr_text, error,
                            proof.image_name, proof.image_sha256)
     if proof.passed:
         return proof
