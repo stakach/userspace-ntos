@@ -66647,13 +66647,6 @@ unsafe fn copy_hosted_io_port_caps_to_cnode(
     Ok(())
 }
 
-unsafe fn copy_hosted_io_port_caps_to_instance(
-    inst: DriverInstance,
-    state: HostedDeviceResourceState,
-) -> Result<(), nt_status::NtStatus> {
-    copy_hosted_io_port_caps_to_cnode(inst.cnode, state)
-}
-
 unsafe fn write_hosted_resource_state_projection(
     sh: u64,
     state: HostedDeviceResourceState,
@@ -66893,7 +66886,7 @@ unsafe fn restore_hosted_device_resource_state(
 unsafe fn project_provider_device_dispatch_state(
     binding: HostedDeviceBinding,
     dependent_sh: u64,
-    provider_inst: DriverInstance,
+    provider_cnode: u64,
     provider_sh: u64,
 ) -> Result<(), nt_status::NtStatus> {
     let state = hosted_device_resource_state_by_device_id(binding.device_id)
@@ -66901,10 +66894,10 @@ unsafe fn project_provider_device_dispatch_state(
     if state.driver_id != binding.driver_id || state.instance != binding.instance {
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }
-    if hosted_io_port_cap_effect_pending(binding, provider_inst.cnode) {
+    if hosted_io_port_cap_effect_pending(binding, provider_cnode) {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    copy_hosted_io_port_caps_to_instance(provider_inst, state)?;
+    copy_hosted_io_port_caps_to_cnode(provider_cnode, state)?;
     write_hosted_resource_state_projection(provider_sh, state, false);
     provider_dma_allocation_records_valid(binding, dependent_sh)?;
     Ok(())
@@ -79663,6 +79656,7 @@ impl FileIrpPumpContinuation {
             None => return Ok(()),
         };
         let binding = context.projection_binding(self.shared_va)?;
+        let cnode = self.class_selection.as_ref().map_or(self.d.cnode, |selection| selection.cnode);
         if let Some(provider) = self.provider_binding {
             if provider != binding {
                 return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
@@ -79670,14 +79664,10 @@ impl FileIrpPumpContinuation {
             project_provider_device_dispatch_state(
                 binding,
                 self.dependent_inst.exec_shared_va,
-                self.d,
+                cnode,
                 self.shared_va,
             )
         } else {
-            let cnode = self
-                .class_selection
-                .as_ref()
-                .map_or(self.d.cnode, |selection| selection.cnode);
             restore_hosted_device_resource_state(binding, self.shared_va, cnode, false).map(|_| ())
         }
     }
@@ -80178,8 +80168,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     };
+    let cnode = class_selection.as_ref().map_or(d.cnode, |selection| selection.cnode);
     if let Some(binding) = provider_binding {
-        project_provider_device_dispatch_state(binding, dependent_inst.exec_shared_va, d, sh)
+        project_provider_device_dispatch_state(binding, dependent_inst.exec_shared_va, cnode, sh)
         .ok()?;
     } else if let Some(binding) = dispatch_binding {
         // Every lane's dispatch projects its device's resources into that lane's own bank
@@ -80195,7 +80186,6 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         };
-        let cnode = class_selection.as_ref().map_or(d.cnode, |selection| selection.cnode);
         if let Err(status) = restore_hosted_device_resource_state(binding, bank, cnode, false) {
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
