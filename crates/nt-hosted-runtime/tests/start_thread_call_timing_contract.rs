@@ -109,6 +109,97 @@ fn missing_exact_admission_fences_a_later_next_ingress_gap() {
 }
 
 #[test]
+fn missing_admission_and_early_exit_have_separate_diagnostic_counts() {
+    let mut timing = StartThreadCallTiming::<1, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    timing.note_unobserved_ingress(OWNER, BADGE, 1, 110).unwrap();
+    let early = timing
+        .enter(OWNER, BADGE, 2, 0x55, ReplyKey::new(2, 0x220).unwrap(), 120)
+        .unwrap();
+    timing.abandon_unobserved(early, 130).unwrap();
+    let completed = timing
+        .enter(OWNER, BADGE, 3, 0x66, ReplyKey::new(3, 0x220).unwrap(), 140)
+        .unwrap();
+    timing
+        .handler_return(completed, HandlerState::Returned, 150)
+        .unwrap();
+    timing
+        .settle_returned(completed, SettledState::Terminal, 160)
+        .unwrap();
+    timing
+        .confirm_reply(
+            completed,
+            ReplyReceipt::NewlyAcknowledged(completed.reply_key()),
+            170,
+        )
+        .unwrap();
+
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 180).unwrap();
+    assert_eq!(
+        (
+            snapshot.observed_calls,
+            snapshot.handler_returns,
+            snapshot.confirmed_replies,
+            snapshot.open_calls
+        ),
+        (3, 1, 1, 0)
+    );
+    assert!(snapshot.coverage_lost);
+    assert_eq!(snapshot.missing_exact_admissions, 1);
+    assert_eq!(snapshot.early_exits, 1);
+}
+
+#[test]
+fn unknown_call_keeps_reply_attribution_fenced_but_reports_long_observation_gap() {
+    let mut timing = StartThreadCallTiming::<1, 5>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    timing.note_unobserved_ingress(OWNER, BADGE, 1, 110).unwrap();
+    let completed = timing
+        .enter(OWNER, BADGE, 2, 0x66, ReplyKey::new(2, 0x220).unwrap(), 130)
+        .unwrap();
+    timing
+        .handler_return(completed, HandlerState::Returned, 140)
+        .unwrap();
+    timing
+        .settle_returned(completed, SettledState::Terminal, 150)
+        .unwrap();
+    timing
+        .confirm_reply(
+            completed,
+            ReplyReceipt::NewlyAcknowledged(completed.reply_key()),
+            160,
+        )
+        .unwrap();
+    let next = timing
+        .enter(
+            OWNER,
+            BADGE,
+            3,
+            0x77,
+            ReplyKey::new(3, 0x220).unwrap(),
+            20_000_160,
+        )
+        .unwrap();
+
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 20_000_170).unwrap();
+    assert!(snapshot.coverage_lost);
+    assert!(snapshot
+        .top
+        .iter()
+        .flatten()
+        .all(|interval| interval.kind != TimingIntervalKind::NextIngressGap));
+    assert!(
+        snapshot.top.iter().flatten().any(|interval| interval.kind
+            == TimingIntervalKind::UnclassifiedObservationGap
+            && interval.token == next
+            && interval.from_100ns == 160
+            && interval.to_100ns == 20_000_160
+            && interval.outcome.is_none()),
+        "a missing Call permits an unclassified wall receipt, never a Reply gap: {snapshot:?}"
+    );
+}
+
+#[test]
 fn nested_calls_never_turn_a_handler_return_or_an_inner_reply_into_an_outer_gap() {
     let mut timing = StartThreadCallTiming::<3, 8>::new();
     timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();

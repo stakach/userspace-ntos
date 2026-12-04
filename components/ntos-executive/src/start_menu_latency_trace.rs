@@ -253,7 +253,7 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
             return;
         }
     };
-    print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms=");
+    print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms/missing-exact-admissions/early-exits=");
     for value in [
         owner.process_index as u64,
         owner.process_generation,
@@ -269,6 +269,8 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
         snapshot.open_calls as u64,
         u64::from(snapshot.coverage_lost),
         snapshot.request_without_ingress_100ns.map_or(0, |gap| gap / 10_000),
+        snapshot.missing_exact_admissions,
+        snapshot.early_exits,
     ] {
         print_u64(value);
         print_str(b"/");
@@ -289,6 +291,7 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
             TimingIntervalKind::OpenCall => b"open-call",
             TimingIntervalKind::UnobservedCall => b"unobserved-call",
             TimingIntervalKind::NextIngressGap => b"next-gap",
+            TimingIntervalKind::UnclassifiedObservationGap => b"unclassified-observation-gap",
         });
         print_str(b"/0x");
         print_hex_u64(interval.token.ssn() as u64);

@@ -101,6 +101,9 @@ pub enum TimingIntervalKind {
     OpenCall,
     UnobservedCall,
     NextIngressGap,
+    /// Wall time between exact-owner observations after causal coverage was lost.
+    /// A held unknown Call may overlap this interval; it is never a Reply gap.
+    UnclassifiedObservationGap,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,6 +161,10 @@ pub struct TimingSnapshot<const TOP: usize> {
     pub request_at_100ns: u64,
     pub finish_at_100ns: u64,
     pub observed_calls: u64,
+    /// Authenticated ingresses whose physical Call admission key was unavailable.
+    pub missing_exact_admissions: u64,
+    /// Exactly admitted Calls that left observation without a verified send.
+    pub early_exits: u64,
     /// Time through cutoff with no admitted call. `None` means an ingress was
     /// observed or admission failed, so the interval must not be attributed.
     pub request_without_ingress_100ns: Option<u64>,
@@ -217,6 +224,8 @@ pub struct StartThreadCallTiming<const CALLS: usize, const TOP: usize> {
     calls: [Option<CallRow>; CALLS],
     top: [Option<TimingInterval>; TOP],
     observed_calls: u64,
+    missing_exact_admissions: u64,
+    early_exits: u64,
     handler_returns: u64,
     confirmed_replies: u64,
     coverage_lost: bool,
@@ -229,6 +238,8 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             calls: [None; CALLS],
             top: [None; TOP],
             observed_calls: 0,
+            missing_exact_admissions: 0,
+            early_exits: 0,
             handler_returns: 0,
             confirmed_replies: 0,
             coverage_lost: false,
@@ -260,6 +271,8 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
         self.calls = [None; CALLS];
         self.top = [None; TOP];
         self.observed_calls = 0;
+        self.missing_exact_admissions = 0;
+        self.early_exits = 0;
         self.handler_returns = 0;
         self.confirmed_replies = 0;
         self.coverage_lost = false;
@@ -311,8 +324,19 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             self.span.as_mut().expect("checked armed").last_reply = None;
             return Err(TimingRefusal::Capacity);
         };
-        if self.calls.iter().all(Option::is_none) && !self.coverage_lost {
-            if let Some(previous) = span.last_reply {
+        if self.calls.iter().all(Option::is_none) {
+            if self.coverage_lost {
+                // A missing/abandoned Call may still own a physical Reply. Keep
+                // the wall interval visible without assigning it to that Reply.
+                self.record(TimingInterval {
+                    kind: TimingIntervalKind::UnclassifiedObservationGap,
+                    token,
+                    next: None,
+                    from_100ns: span.last_at_100ns,
+                    to_100ns: at_100ns,
+                    outcome: None,
+                });
+            } else if let Some(previous) = span.last_reply {
                 self.record(TimingInterval {
                     kind: TimingIntervalKind::NextIngressGap,
                     token: previous.token,
@@ -369,6 +393,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
         span.last_reply = None;
         self.coverage_lost = true;
         self.observed_calls = self.observed_calls.saturating_add(1);
+        self.missing_exact_admissions = self.missing_exact_admissions.saturating_add(1);
         Ok(())
     }
 
@@ -621,6 +646,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
         });
         self.calls[slot] = None;
         self.coverage_lost = true;
+        self.early_exits = self.early_exits.saturating_add(1);
         let span = self.span.as_mut().expect("checked armed");
         span.last_at_100ns = at_100ns;
         span.last_reply = None;
@@ -664,6 +690,8 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             request_at_100ns: span.request_at_100ns,
             finish_at_100ns: at_100ns,
             observed_calls: self.observed_calls,
+            missing_exact_admissions: self.missing_exact_admissions,
+            early_exits: self.early_exits,
             request_without_ingress_100ns: if self.observed_calls == 0 && span.max_ordinal == 0 {
                 Some(at_100ns - span.request_at_100ns)
             } else {
