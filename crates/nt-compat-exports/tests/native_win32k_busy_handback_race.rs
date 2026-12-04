@@ -59,6 +59,9 @@ struct Row { call: Option<Call> }
 fn is_win32k_native_call(info: u64, service: u64) -> bool {
     info == 0x61 && service == 0x1002
 }
+fn is_win32k_preentry_call(info: u64, service: u64) -> bool {
+    is_win32k_native_call(info, service)
+}
 static mut CALLS: Vec<Option<Row>> = Vec::new();
 unsafe fn busy_gate(win32k: Option<()>) -> bool {
     let index = 0usize;

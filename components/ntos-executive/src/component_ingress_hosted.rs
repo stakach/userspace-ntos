@@ -325,7 +325,7 @@ unsafe fn exact_delivered_win32k_preentry(
         || !call.can_park() || call.executor() != row.binding.tcb
         || call.message().badge() != badge
         || call.message().word(0) != Some(service_number)
-        || !is_win32k_native_call(info, service_number)
+        || !is_win32k_preentry_call(info, service_number)
         || crate::service_sec_image::hosted_ingress_binding(badge) != Some(row.binding)
     {
         return Err(Error::Admission);
@@ -477,6 +477,15 @@ fn trace_defer_physical_refusal(
 /// before staging mutable fault-frame or shared-page words, using the retained Call message.
 pub(crate) fn is_win32k_native_call(info: u64, ssn: u64) -> bool {
     (info >> 12) == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
+        && ssn >= crate::win32k_subsystem::WIN32K_SERVICE_BASE
+}
+
+/// Both an actual UnknownSyscall fault and the native Call transport can reach the win32k
+/// root route. This classifies only an exact, still-delivered preentry Call; it does not grant
+/// the native-only undelivered busy policy to fault messages.
+fn is_win32k_preentry_call(info: u64, ssn: u64) -> bool {
+    let label = info >> 12;
+    (label == 2 || label == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL)
         && ssn >= crate::win32k_subsystem::WIN32K_SERVICE_BASE
 }
 
@@ -1413,7 +1422,11 @@ unsafe fn defer_hosted_delivery_inner(
             .and_then(|row| row.call.as_ref())
             .is_some_and(|call| {
                 call.message().word(0).is_some_and(|service_number| {
-                    is_win32k_native_call(call.message().info(), service_number)
+                    if win32k.is_some() {
+                        is_win32k_preentry_call(call.message().info(), service_number)
+                    } else {
+                        is_win32k_native_call(call.message().info(), service_number)
+                    }
                 })
             });
     // A Receive child can become selected while root redrives an already delivered,

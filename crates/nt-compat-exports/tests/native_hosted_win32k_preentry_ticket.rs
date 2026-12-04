@@ -17,11 +17,18 @@ fn witness_checks_original_call_and_physical_reply() {
         "REPLY_MAIN_SLOT.load", "row.delivered", "row.completion.is_some()",
         "row.released", "row.receive_settlement.is_some()", "row.root_ingress.is_some()",
         "call.can_park()", "call.message().badge()", "call.message().info()",
-        "call.message().word(0) != Some(service_number)", "is_win32k_native_call",
+        "call.message().word(0) != Some(service_number)", "is_win32k_preentry_call",
         "call.admission_key()", "hosted_ingress_binding",
         "query_component_reply_binding", "ReplyBindingObservation::BoundToTarget",
     ] {
         assert!(exact.contains(required), "pre-entry witness missing {required}");
+    }
+    let classifier = body("fn is_win32k_preentry_call(");
+    for required in [
+        "label == 2", "label == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL",
+        "ssn >= crate::win32k_subsystem::WIN32K_SERVICE_BASE",
+    ] {
+        assert!(classifier.contains(required), "pre-entry classifier missing {required}");
     }
 }
 
@@ -58,4 +65,8 @@ fn busy_deferral_requires_a_present_first_message_word() {
         "a zero-word Call must not be classified from stale MR0");
     assert!(!defer.contains("call.message().registers()[0]"),
         "the busy classifier must use the received message length");
+    assert!(defer.contains("if win32k.is_some() {")
+        && defer.contains("is_win32k_preentry_call(call.message().info(), service_number)")
+        && defer.contains("is_win32k_native_call(call.message().info(), service_number)"),
+        "fault transport requires an exact ticket; ordinary busy deferral stays native-only");
 }
