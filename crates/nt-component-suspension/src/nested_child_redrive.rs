@@ -8,8 +8,11 @@ pub enum NestedChildRedrive {
     /// No child progressed because no lane could admit its request yet. Nothing reached a
     /// driver, so nothing is uncertain; it is retried when a lane becomes idle.
     Waiting,
-    /// A child was ready but neither progressed nor was refused admission: its effect is
-    /// uncertain.
+    /// The exact child still owns an entered asynchronous effect and its retained Reply.
+    /// It waits for that effect's terminal observation; the effect must not be replayed.
+    OwnedPending,
+    /// A child was ready but neither progressed, was refused admission, nor proved an exact
+    /// owned completion: its effect is uncertain.
     Uncertain,
 }
 
@@ -32,10 +35,39 @@ pub const fn nested_child_redrive(progressed: bool, refused_admission: bool) -> 
     }
 }
 
+/// Identity of one retained asynchronous child completion. Callers must validate that this
+/// exact owner remains parked and that its effect returned Pending before offering it here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NestedOwnedCompletion<Route, Dispatch> {
+    pub route: Route,
+    pub dispatch: Dispatch,
+    pub reply: u64,
+    pub token: u64,
+}
+
+/// Classify a child with an explicitly observed owned completion. A different or absent
+/// completion never turns an uncertain effect into a no-effect admission wait.
+pub fn nested_child_redrive_for_owned_completion<Route: Eq, Dispatch: Eq>(
+    progressed: bool,
+    refused_admission: bool,
+    selected: NestedOwnedCompletion<Route, Dispatch>,
+    pending: Option<NestedOwnedCompletion<Route, Dispatch>>,
+) -> NestedChildRedrive {
+    if progressed { NestedChildRedrive::Progressed }
+    else if refused_admission { NestedChildRedrive::Waiting }
+    else if pending == Some(selected) { NestedChildRedrive::OwnedPending }
+    else { NestedChildRedrive::Uncertain }
+}
+
+impl From<bool> for NestedChildRedrive {
+    fn from(progressed: bool) -> Self { nested_child_redrive(progressed, false) }
+}
+
 impl NestedChildRedrive {
     pub const fn decision(self) -> NestedChildDecision {
         match self {
-            Self::Progressed | Self::Waiting => NestedChildDecision::RestoreParent,
+            Self::Progressed | Self::Waiting | Self::OwnedPending =>
+                NestedChildDecision::RestoreParent,
             Self::Uncertain => NestedChildDecision::Quarantine,
         }
     }
@@ -43,7 +75,8 @@ impl NestedChildRedrive {
 
 /// Fold one runner's redrive into a pass. Any progress is progress (an uncertain runner's work
 /// stays retained); otherwise one uncertain runner makes the pass uncertain, and only a pass in
-/// which every tried runner was refused admission is waiting.
+/// which every tried runner was refused admission is waiting. An owned pending completion
+/// remains distinct from both a no-effect wait and an uncertain effect.
 pub const fn fold_nested_child_redrive(
     pass: Option<NestedChildRedrive>,
     runner: NestedChildRedrive,
@@ -53,6 +86,8 @@ pub const fn fold_nested_child_redrive(
             NestedChildRedrive::Progressed,
         (Some(NestedChildRedrive::Uncertain), _) | (_, NestedChildRedrive::Uncertain) =>
             NestedChildRedrive::Uncertain,
+        (Some(NestedChildRedrive::OwnedPending), _) | (_, NestedChildRedrive::OwnedPending) =>
+            NestedChildRedrive::OwnedPending,
         _ => NestedChildRedrive::Waiting,
     })
 }

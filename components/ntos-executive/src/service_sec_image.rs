@@ -8710,10 +8710,12 @@ unsafe fn trace_nested_child_readiness(stage: u64) {
 
 /// Evidence for one outer-loop child pass under a retained physical parent. A ready runner
 /// that reports no progress may have made an uncertain native effect, so it cannot authorize
-/// parent restoration. The no-ready case checks only owner readiness and enters no runner.
+/// parent restoration without an exact owned completion. The no-ready case checks only owner
+/// readiness and enters no runner.
 enum NestedChildStepOutcome {
     NoReady,
     Progressed,
+    OwnedPending,
     Indeterminate,
 }
 
@@ -8737,7 +8739,8 @@ impl NestedChildStep {
 
     pub(crate) fn into_decision(self) -> NestedChildStepDecision {
         match self.outcome {
-            NestedChildStepOutcome::NoReady | NestedChildStepOutcome::Progressed =>
+            NestedChildStepOutcome::NoReady | NestedChildStepOutcome::Progressed
+            | NestedChildStepOutcome::OwnedPending =>
                 NestedChildStepDecision::RestoreParent,
             NestedChildStepOutcome::Indeterminate => NestedChildStepDecision::Quarantine,
         }
@@ -8768,6 +8771,7 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     let outcome = match pass.unwrap_or(nt_component_suspension::NestedChildRedrive::Uncertain) {
         nt_component_suspension::NestedChildRedrive::Progressed => NestedChildStepOutcome::Progressed,
         nt_component_suspension::NestedChildRedrive::Waiting => NestedChildStepOutcome::NoReady,
+        nt_component_suspension::NestedChildRedrive::OwnedPending => NestedChildStepOutcome::OwnedPending,
         nt_component_suspension::NestedChildRedrive::Uncertain => NestedChildStepOutcome::Indeterminate,
     };
     if observe && matches!(outcome, NestedChildStepOutcome::Indeterminate) {
@@ -8795,6 +8799,7 @@ fn trace_uncertain_nested_child_pass(
         Some(nt_component_suspension::NestedChildRedrive::Waiting) => 1,
         Some(nt_component_suspension::NestedChildRedrive::Uncertain) => 2,
         Some(nt_component_suspension::NestedChildRedrive::Progressed) => 3,
+        Some(nt_component_suspension::NestedChildRedrive::OwnedPending) => 4,
     };
     print_str(b"[nested-child-uncertain] site/pass/ready-before/ready-after/refused-before/refused-after/admitted-before/admitted-after=");
     print_u64(site); print_str(b"/"); print_u64(pass_code);
@@ -8875,7 +8880,7 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
     if nested_runner(&mut pass, provider_file_objects::device_name_nested_ready(),
         || unsafe { provider_file_objects::redrive_device_name() }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_directory_broker::nested_work_ready(),
-        || unsafe { crate::provider_directory_broker::redrive_nested_ready(handler) }) { return (pass, true); }
+        || unsafe { crate::provider_directory_broker::redrive_nested_ready_outcome(handler) }) { return (pass, true); }
     crate::provider_mm_section_objects::redrive(handler);
     (pass, false)
 }
@@ -8896,22 +8901,22 @@ pub(crate) unsafe fn nested_ready_pass<R: Into<nt_component_suspension::NestedRo
 }
 
 /// Try one ready nested runner and fold the row attempts it recorded into `pass` (#427). A
-/// runner without row passes contributes only its own progress, or uncertainty.
+/// runner without row passes contributes its typed progress, owned wait, or uncertainty.
 #[track_caller]
-fn nested_runner(
+fn nested_runner<R: Into<nt_component_suspension::NestedChildRedrive>>(
     pass: &mut Option<nt_component_suspension::NestedChildRedrive>,
     ready: bool,
-    redrive: impl FnOnce() -> bool,
+    redrive: impl FnOnce() -> R,
 ) -> bool {
     if !ready { return false; }
     // Nested passes may recur inside a provider; each runner sees only its own attempts.
     let outer = unsafe { (*core::ptr::addr_of_mut!(NESTED_ROW_ATTEMPTS)).take() };
-    let progressed = redrive();
+    let outcome = redrive().into();
+    let progressed = outcome == nt_component_suspension::NestedChildRedrive::Progressed;
     let recorded = unsafe {
         core::mem::replace(&mut *core::ptr::addr_of_mut!(NESTED_ROW_ATTEMPTS), outer)
     };
-    let runner = recorded
-        .unwrap_or_else(|| nt_component_suspension::nested_child_redrive(progressed, false));
+    let runner = recorded.unwrap_or(outcome);
     if runner == nt_component_suspension::NestedChildRedrive::Uncertain {
         let _ = NESTED_UNCERTAIN_RUNNER_SITE.compare_exchange(
             0, u64::from(core::panic::Location::caller().line()),

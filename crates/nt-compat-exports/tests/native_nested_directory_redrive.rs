@@ -53,7 +53,7 @@ fn method_calls_in(source: &str, method: &str) -> Vec<String> {
 fn deferred_directory_publication_is_admitted_to_the_nested_redrive() {
     let gate = calls_in(SERVICE, "nested_hosted_file_work_ready");
     let runner = calls_in(SERVICE, "redrive_nested_hosted_file_work");
-    assert!(runner.iter().any(|call| call.ends_with("provider_directory_broker::redrive_nested_ready")),
+    assert!(runner.iter().any(|call| call.ends_with("provider_directory_broker::redrive_nested_ready_outcome")),
         "the nested runner must retain directory publication ownership");
     assert!(gate.iter().any(|call| call.ends_with("provider_directory_broker::nested_work_ready")),
         "a directory-only deferred PUBLISH must wake the nested runner");
@@ -71,9 +71,18 @@ fn deferred_directory_publication_arms_its_own_retry_without_other_ingress() {
     let dispatch = calls_in(BROKER, "dispatch");
     assert!(dispatch.iter().any(|call| call.ends_with("rearm_registered_active_delay_timer_with_handler")),
         "deferred publication and effects must arm the timer after releasing broker ownership");
-    let redrive = calls_in(BROKER, "redrive_nested_ready");
+    let redrive = calls_in(BROKER, "redrive_nested_ready_outcome");
     assert!(redrive.iter().any(|call| call.ends_with("rearm_registered_active_delay_timer_with_handler")),
         "after an indeterminate CQE, the next retry must be armed before blocking receive");
+}
+
+#[test]
+fn pending_close_requires_exact_retained_reply_before_restoring_nested_parent() {
+    let redrive = calls_in(BROKER, "redrive_nested_ready_outcome");
+    assert!(redrive.iter().any(|call| call.ends_with("retained_service_reply_not_entered")),
+        "a pending Object Manager close must still own its exact parked Reply");
+    assert!(redrive.iter().any(|call| call.ends_with("nested_child_redrive_for_owned_completion")),
+        "the selected and polled close owners must match before restoring the parent");
 }
 
 #[test]

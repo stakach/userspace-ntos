@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
+use nt_component_suspension::{
+    peer_registry::PeerRoute, LaneDispatchIdentity, NestedChildRedrive, NestedOwnedCompletion,
+};
 use nt_object_manager::directory::{plan_directory_entries, DirectoryPackPlan};
 use nt_process::native_handle::NativeHandleCaller;
 use nt_process::native_handle::NativeThreadProcessReference;
@@ -846,7 +848,19 @@ fn retry_definite_close(work: &mut EffectWork) -> bool {
     true
 }
 
-unsafe fn redrive_effect_one(handler: &mut ExecNtHandler) -> bool {
+type EffectCompletionOwner = NestedOwnedCompletion<PeerRoute, LaneDispatchIdentity>;
+type SelectedEffect = (EffectCompletionOwner, u64);
+
+fn effect_completion_owner(work: &EffectWork) -> EffectCompletionOwner {
+    EffectCompletionOwner {
+        route: work.route, dispatch: work.dispatch, reply: work.reply, token: work.token,
+    }
+}
+
+unsafe fn redrive_effect_one(
+    handler: &mut ExecNtHandler,
+    polled_pending: &mut Option<SelectedEffect>,
+) -> bool {
     let broker = &mut *core::ptr::addr_of_mut!(BROKER);
     let len = broker.effects.len();
     if len == 0 { return false; }
@@ -932,7 +946,12 @@ unsafe fn redrive_effect_one(handler: &mut ExecNtHandler) -> bool {
                 work.phase = EffectPhase::ReadyReply;
                 return true;
             }
-            Ok(None) | Ok(Some(Publication::Pending)) => return false,
+            Ok(None) | Ok(Some(Publication::Pending)) => {
+                if work.kind == EffectKind::Close {
+                    *polled_pending = Some((effect_completion_owner(work), work.identity));
+                }
+                return false;
+            }
             Err(BackingError::NoEffect(status)) => {
                 if work.kind == EffectKind::Close {
                     work.status = status;
@@ -1006,7 +1025,17 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
 }
 
 pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    if handler.is_null() || REDRIVE_ACTIVE.swap(true, Ordering::AcqRel) { return false; }
+    redrive_nested_ready_outcome(handler) == NestedChildRedrive::Progressed
+}
+
+/// The nested parent needs to distinguish a known in-flight close from a no-effect refusal
+/// and from an uncertain native effect. Only this broker can attest its exact retained row.
+pub(crate) unsafe fn redrive_nested_ready_outcome(
+    handler: *mut ExecNtHandler,
+) -> NestedChildRedrive {
+    if handler.is_null() || REDRIVE_ACTIVE.swap(true, Ordering::AcqRel) {
+        return NestedChildRedrive::Uncertain;
+    }
     TOKEN_TWO_PROBE_SEQUENCE.fetch_add(1, Ordering::AcqRel);
     TOKEN_TWO_PROBE_ACTIVE.store(false, Ordering::Relaxed);
     trace_redrive_entry(b"nested");
@@ -1015,23 +1044,48 @@ pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
     // on this Reply sees no ready child meanwhile (boot 44975664572). Every row has finitely
     // many forward phases, so the bound is reached only if rows keep progressing; then the
     // rows stay due now for the next nested child step.
-    let bound = {
+    let (bound, selected) = {
         let broker = &*core::ptr::addr_of!(BROKER);
-        (broker.pending.len() + broker.effects.len())
+        let selected = (broker.effects.len() == 1
+            && broker.pending.iter().all(|entry|
+                entry.phase != PendingPhase::EffectUncertain && !publish_retryable(entry)))
+            .then(|| (effect_completion_owner(&broker.effects[0]), broker.effects[0].identity));
+        ((broker.pending.len() + broker.effects.len())
             .saturating_mul(PHASES_PER_ROW + MAX_DEFINITE_CLOSE_RETRIES as usize)
-            .saturating_add(1)
+            .saturating_add(1), selected)
     };
+    let mut polled_pending = None;
     let pass = nt_hosted_runtime::drive_until_settled(bound,
-        || redrive_one(&mut *handler) | redrive_effect_one(&mut *handler));
+        || redrive_one(&mut *handler) | redrive_effect_one(&mut *handler, &mut polled_pending));
     trace_redrive_entry(b"nested-return");
     let delay = if pass == nt_hosted_runtime::RedrivePass::Exhausted { 0 } else { RETRY_DELAY_100NS };
     NEXT_RETRY.store(crate::monotonic_time_100ns().saturating_add(delay), Ordering::Release);
+    let pending = selected.filter(|(owner, identity)| {
+        if polled_pending != Some((*owner, *identity)) { return false; }
+        let broker = unsafe { &*core::ptr::addr_of!(BROKER) };
+        let parked = unsafe { runtime::retained_service_reply_not_entered(
+            owner.route, owner.dispatch, owner.reply, owner.token,
+        ) };
+        broker.pending.iter().all(|entry|
+                entry.phase != PendingPhase::EffectUncertain && !publish_retryable(entry))
+            && broker.effects.len() == 1
+            && broker.effects[0].kind == EffectKind::Close
+            && broker.effects[0].phase == EffectPhase::CanonicalPending
+            && broker.effects[0].identity == *identity
+            && effect_completion_owner(&broker.effects[0]) == *owner
+            && matches!(parked, Ok(true))
+    }).map(|(owner, _)| owner);
     publish_token_two_probe();
     TOKEN_TWO_PROBE_SEQUENCE.fetch_add(1, Ordering::Release);
     REDRIVE_ACTIVE.store(false, Ordering::Release);
     trace_token_two_pending(b"redrive", None, u64::from(pass.progressed()), delay);
     crate::service_sec_image::rearm_registered_active_delay_timer_with_handler(&*handler);
-    pass.progressed()
+    match selected.map(|(owner, _)| owner) {
+        Some(selected) => nt_component_suspension::nested_child_redrive_for_owned_completion(
+            pass.progressed(), false, selected, pending,
+        ),
+        None => nt_component_suspension::nested_child_redrive(pass.progressed(), false),
+    }
 }
 
 fn publish_token_two_probe() {
