@@ -22,8 +22,23 @@ const EXECUTOR: &[(&str, &str)] = &[
     ("vm_fault.rs", include_str!("../../../components/ntos-executive/src/executor/vm_fault.rs")),
 ];
 
-/// Every direct native ingress receive in the executor is preceded, within its function, by
-/// the running-lane gate. All other receives go through `receive`/`reply_receive`.
+fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    source.split_once(signature).expect(signature).1
+        .split("\n}\n").next().expect("function end")
+}
+
+fn reply_prepare_gates_before_receive(source: &str) {
+    let prepare = function_body(source, "unsafe fn prepare_reply_receive(");
+    let gate = prepare.find("drive_running_lane(ingress, nt_handler, exit)?;")
+        .expect("running-lane gate in shared reply preparation");
+    let receive_preparation = prepare.find("root_add_device_exclusive_pending()")
+        .expect("reply receive preparation");
+    assert!(gate < receive_preparation,
+        "running-lane gate must precede reply receive preparation");
+}
+
+/// Every direct native ingress receive in the executor is preceded by the running-lane gate,
+/// either locally or through the shared reply preparation function.
 #[test]
 fn every_executor_ingress_receive_passes_the_running_lane_gate() {
     let mut sites = 0;
@@ -31,30 +46,38 @@ fn every_executor_ingress_receive_passes_the_running_lane_gate() {
         for (at, _) in text.match_indices("crate::executive_ingress::") {
             let call = &text[at..];
             if !(call.starts_with("crate::executive_ingress::receive(")
-                || call.starts_with("crate::executive_ingress::reply_receive("))
+                || call.starts_with("crate::executive_ingress::reply_receive(")
+                || call.starts_with("crate::executive_ingress::reply_receive_observed("))
             {
                 continue;
             }
             sites += 1;
             let function_start = text[..at].rfind("fn ").expect("enclosing function");
             let prefix = &text[function_start..at];
-            assert!(prefix.contains("drive_running_lane("),
+            assert!(prefix.contains("drive_running_lane(")
+                || prefix.contains("prepare_reply_receive(ingress, nt_handler, exit, ep)?;"),
                 "{file}: ingress receive at byte {at} bypasses the running-lane gate");
         }
     }
-    assert_eq!(sites, 4, "enumerated executor ingress receive sites changed; review the gate");
+    assert_eq!(sites, 5, "enumerated executor ingress receive sites changed; review the gate");
+    let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
+    reply_prepare_gates_before_receive(receive);
 }
 
 #[test]
 fn the_gate_drives_owners_and_never_waits_on_a_running_lane() {
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
-    for entry in ["pub(super) unsafe fn receive(", "pub(super) unsafe fn reply_receive("] {
-        let body = receive.split(entry).nth(1).unwrap();
-        let body = body.split("\n}\n").next().unwrap();
-        let gate = body.find("drive_running_lane(ingress, nt_handler, exit)?;").expect("gate");
-        let prepare = body.find("root_add_device_exclusive_pending()").unwrap();
-        assert!(gate < prepare, "{entry}: the gate runs before any receive preparation");
+    let direct = function_body(receive, "pub(super) unsafe fn receive(");
+    let gate = direct.find("drive_running_lane(ingress, nt_handler, exit)?;").expect("gate");
+    let prepare = direct.find("root_add_device_exclusive_pending()").unwrap();
+    assert!(gate < prepare, "direct receive must gate before any preparation");
+    for entry in ["pub(super) unsafe fn reply_receive(",
+        "pub(super) unsafe fn reply_receive_observed("] {
+        let body = function_body(receive, entry);
+        assert!(body.contains("prepare_reply_receive(ingress, nt_handler, exit, ep)?;"),
+            "{entry}: reply receives must share the running-lane preparation");
     }
+    reply_prepare_gates_before_receive(receive);
     assert!(receive.contains("exit.record(b\"idle-receive-running-lane\")"));
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
