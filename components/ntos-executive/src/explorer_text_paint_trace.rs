@@ -4,6 +4,7 @@
 use core::{cell::UnsafeCell, fmt::{self, Write}, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 use nt_user_callback::{GdiBatchFlushReceipt, GdiTextPaintMetadata, PublishedCharMessage,
     TextPaintTrace, TextTraceCaller, TextTraceCandidate, GdiDcTablePreflight,
+    GdiBatchSnapshot, GdiBatchSnapshotComparison, ProviderPageIdentity,
     GDI_DC_TABLE_ENTRY_BYTES};
 use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
@@ -50,6 +51,85 @@ unsafe impl Sync for WitnessSlot {}
 static BEGIN_PAINT: WitnessSlot = WitnessSlot {
     busy: AtomicBool::new(false), value: UnsafeCell::new(None),
 };
+
+/// One copied, value-only batch image. A nested dispatch may replace it; the
+/// provider then refuses an identity mismatch rather than joining two paints.
+struct BatchWitnessSlot {
+    busy: AtomicBool,
+    value: UnsafeCell<Option<GdiBatchSnapshot>>,
+}
+unsafe impl Sync for BatchWitnessSlot {}
+static BATCH_WITNESS: BatchWitnessSlot = BatchWitnessSlot {
+    busy: AtomicBool::new(false), value: UnsafeCell::new(None),
+};
+
+pub(crate) fn batch_witness_pre(
+    client: Win32kClientContext, dispatch: u64, hdc: u64,
+    count: u32, offset: u32, bytes: &[u8],
+) {
+    let Some(owner) = client_key(client) else { return; };
+    let Some(snapshot) = GdiBatchSnapshot::capture(owner, dispatch, hdc, count, offset, bytes)
+    else {
+        emit(format_args!("[explorer-text-paint] phase=batch-root-refused dispatch={} reason=bounds-or-owner", dispatch));
+        return;
+    };
+    if BATCH_WITNESS.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        emit(format_args!("[explorer-text-paint] phase=batch-root-refused dispatch={} reason=busy", dispatch));
+        return;
+    }
+    unsafe { *BATCH_WITNESS.value.get() = Some(snapshot); }
+    BATCH_WITNESS.busy.store(false, Ordering::Release);
+    nt_user_callback::walk_gdi_batch(bytes, offset, count, |record| {
+        emit(format_args!("[explorer-text-paint] phase=batch-root-record dispatch={} offset={} size={} command={}",
+            dispatch, record.offset, record.size, record.command));
+    });
+}
+
+/// Read the same client's TEB immediately before LiberNT's registered batch
+/// routine consumes it. No raw text, pointer, or digest crosses into serial.
+pub(crate) unsafe fn batch_witness_provider_pre(
+    owner: Option<ProviderPageIdentity>, client_teb: u64, count: u32,
+) {
+    let Some(owner) = owner.filter(|owner| owner.ssn == 0x1018) else { return; };
+    if BATCH_WITNESS.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-refused dispatch={} reason=busy", owner.dispatch_id));
+        return;
+    }
+    let snapshot = unsafe { *BATCH_WITNESS.value.get() };
+    BATCH_WITNESS.busy.store(false, Ordering::Release);
+    let Some(snapshot) = snapshot else { return; };
+    if snapshot.dispatch_id() != owner.dispatch_id { return; }
+    if client_teb == 0 || count == 0 {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-refused dispatch={} reason=teb-or-count", owner.dispatch_id));
+        return;
+    }
+    let offset = core::ptr::read_volatile(
+        (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_OFFSET) as *const u32);
+    let hdc = core::ptr::read_volatile(
+        (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_HDC) as *const u64);
+    if offset > nt_user_callback::GDI_BATCH_BUF_SIZE {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-refused dispatch={} reason=offset", owner.dispatch_id));
+        return;
+    }
+    let mut bytes = [0; nt_user_callback::GDI_BATCH_BUF_SIZE as usize];
+    let source = (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_BUFFER) as *const u8;
+    for (index, byte) in bytes.iter_mut().take(offset as usize).enumerate() {
+        *byte = core::ptr::read_volatile(source.add(index));
+    }
+    let result = snapshot.compare_provider(owner, hdc, count, offset, &bytes);
+    emit(format_args!("[explorer-text-paint] phase=batch-provider-input dispatch={} result={}",
+        owner.dispatch_id, match result {
+            GdiBatchSnapshotComparison::Same => "same",
+            GdiBatchSnapshotComparison::Different => "different",
+            GdiBatchSnapshotComparison::Refused => "refused",
+        }));
+    if result != GdiBatchSnapshotComparison::Refused {
+        nt_user_callback::walk_gdi_batch(&bytes, offset, count, |record| {
+            emit(format_args!("[explorer-text-paint] phase=batch-provider-record dispatch={} offset={} size={} command={}",
+                owner.dispatch_id, record.offset, record.size, record.command));
+        });
+    }
+}
 
 pub(crate) fn publish_begin_paint(witness: BeginPaintWitness) {
     if BEGIN_PAINT.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
@@ -494,11 +574,11 @@ pub(crate) fn arm_retained(
 pub(crate) fn batch_pre(
     client: Win32kClientContext, handler: Option<*const ExecNtHandler>, dispatch: u64, ssn: u64, hdc: u64,
     paint: GdiTextPaintMetadata, text: Option<&[u8]>, source: &'static str,
-) {
-    let Some(key) = client_key(client) else { return; };
+) -> bool {
+    let Some(key) = client_key(client) else { return false; };
     let now = monotonic_time_100ns();
     let Some(candidate) = capture(key, dispatch, now) else {
-        return;
+        return false;
     };
     emit(format_args!("[explorer-text-paint] phase=pre-dispatch kind=batch source={} epoch={} ordinal={} pi={} tid={} dispatch={} hwnd-candidate={:#x} hdc={:#x} count={} x={} y={} options={:#x} rect={:?} dx-bytes={} now={}",
         source, candidate.epoch, candidate.ordinal, key.pi, key.tid,
@@ -525,8 +605,10 @@ pub(crate) fn batch_pre(
             candidate.epoch, candidate.ordinal, dispatch, hdc, preflight.as_str()));
         if ssn == 0x1018 && preflight == GdiDcTablePreflight::Owned {
             scanout_probe_pre(key, dispatch, candidate, hdc);
+            return true;
         }
     }
+    false
 }
 
 pub(crate) fn direct_pre(

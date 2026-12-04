@@ -7,6 +7,8 @@ pub use deferred_completion::{decide_completed_callback, CompletedCallbackAction
 mod arg_slot_pool;
 mod userconnect_output;
 mod gdi_batch_flush;
+mod gdi_batch_snapshot;
+pub use gdi_batch_snapshot::{GdiBatchSnapshot, GdiBatchSnapshotComparison};
 mod gdi_dc_table_preflight;
 pub use gdi_dc_table_preflight::{gdi_dc_table_entry_offset, preflight_gdi_dc_table_entry,
     GdiDcTablePreflight,
@@ -4589,6 +4591,88 @@ mod gdi_batch_tests {
             1
         );
         assert_eq!(commands, alloc::vec![7u16]);
+    }
+
+    fn exact_text_batch() -> (alloc::vec::Vec<u8>, u32) {
+        let text: alloc::vec::Vec<u16> = "command".encode_utf16().collect();
+        let mut draw = text_out_record(&text, 56);
+        draw[0x20..0x24].copy_from_slice(&0x8000_3000u32.to_le_bytes());
+        for (index, advance) in [6i32, 7, 10, 10, 6, 7, 7].iter().enumerate() {
+            let at = GDIBSTEXTOUT_STRING as usize + index * 8;
+            draw[at..at + 4].copy_from_slice(&advance.to_le_bytes());
+        }
+        let mut second = alloc::vec![0u8; 0x20];
+        second[0..2].copy_from_slice(&0x20u16.to_le_bytes());
+        second[2..4].copy_from_slice(&7u16.to_le_bytes()); // a second opaque batch command
+        second[8] = 0x5a;
+        buffer_of(&[draw, second])
+    }
+
+    fn exact_text_owner() -> TextTraceCaller {
+        TextTraceCaller { pi: 24, pid: 636, process_generation: 21,
+            tid: 640, thread_generation: 1, badge: 46, tcb: 0x662b4 }
+    }
+
+    fn exact_provider_page() -> ProviderPageIdentity {
+        ProviderPageIdentity { dispatch_id: 43090, ssn: 0x1018,
+            client_pi: 24, process_id: 636, process_generation: 21,
+            thread_id: 640, client_badge: 46,
+            provider_domain: 1, provider_generation: 1 }
+    }
+
+    #[test]
+    fn exact_provider_batch_snapshot_compares_all_record_bytes_not_just_text() {
+        let (root_bytes, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture(
+            exact_text_owner(), 43090, 0x140101db, 2, offset, &root_bytes,
+        ).expect("bounded root snapshot");
+        let compare = |bytes: &[u8]| root.compare_provider(
+            exact_provider_page(), 0x140101db, 2, offset, bytes,
+        );
+        assert_eq!(compare(&root_bytes), GdiBatchSnapshotComparison::Same);
+
+        let mut changed_text = root_bytes.clone();
+        let text_start = (GDIBSTEXTOUT_STRING + 56) as usize;
+        changed_text[text_start + 2] ^= 1;
+        assert_eq!(compare(&changed_text), GdiBatchSnapshotComparison::Different);
+
+        let mut changed_advance = root_bytes.clone();
+        changed_advance[GDIBSTEXTOUT_STRING as usize + 8] ^= 1;
+        assert_eq!(compare(&changed_advance), GdiBatchSnapshotComparison::Different);
+
+        let mut changed_second_record = root_bytes.clone();
+        changed_second_record[offset as usize - 0x20 + 8] ^= 1;
+        assert_eq!(compare(&changed_second_record), GdiBatchSnapshotComparison::Different);
+    }
+
+    #[test]
+    fn exact_provider_batch_snapshot_refuses_changed_identity_or_malformed_bounds() {
+        let (bytes, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture(
+            exact_text_owner(), 43090, 0x140101db, 2, offset, &bytes,
+        ).expect("bounded root snapshot");
+        for page in [
+            ProviderPageIdentity { dispatch_id: 43091, ..exact_provider_page() },
+            ProviderPageIdentity { process_generation: 22, ..exact_provider_page() },
+        ] {
+            assert_eq!(root.compare_provider(page, 0x140101db, 2, offset, &bytes),
+                GdiBatchSnapshotComparison::Refused);
+        }
+        assert_eq!(root.compare_provider(exact_provider_page(), 0x140101dc, 2, offset, &bytes),
+            GdiBatchSnapshotComparison::Different);
+        assert_eq!(root.compare_provider(exact_provider_page(), 0x140101db, 2,
+            GDI_BATCH_BUF_SIZE + 1, &bytes), GdiBatchSnapshotComparison::Refused);
+        assert_eq!(root.compare_provider(exact_provider_page(), 0x140101db, 3,
+            offset, &bytes), GdiBatchSnapshotComparison::Refused);
+        assert!(GdiBatchSnapshot::capture(exact_text_owner(), 43090, 0x140101db,
+            2, GDI_BATCH_BUF_SIZE + 1, &bytes).is_none());
+        assert!(GdiBatchSnapshot::capture(exact_text_owner(), 43090, 0x140101db,
+            3, offset, &bytes).is_none());
+        let mut malformed_text = bytes.clone();
+        malformed_text[GDIBSTEXTOUT_CBCOUNT as usize..GDIBSTEXTOUT_CBCOUNT as usize + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(GdiBatchSnapshot::capture(exact_text_owner(), 43090, 0x140101db,
+            2, offset, &malformed_text).is_none());
     }
 
     #[test]

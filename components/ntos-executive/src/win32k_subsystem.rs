@@ -17945,45 +17945,9 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     if read_volatile(t as *const u64) == 0 {
         write_volatile(t as *mut u64, ethread);
     }
-    // KiSystemCallHandler flushes the current user's GDI batch before calling the requested
-    // win32k SSDT entry. Both effects belong to one physical dispatch so a callback, fault, or
-    // service wait retains the original syscall and Reply rather than an independent flush call.
-    let mut flushed_records = 0u32;
-    if user_origin && crate::GDI_USER_BATCH_FLUSH {
-        let count = read_volatile(
-            (client_teb + nt_user_callback::TEB_GDI_BATCH_COUNT) as *const u32,
-        );
-        if count != 0 {
-            let status = {
-                let _kernel_mode = thread_execution::PreviousModeScope::enter(
-                    nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
-                );
-                write_volatile((current_kpcr_va() + 0x30) as *mut u64, client_teb);
-                let status = dispatch_gdi_batch_flush_callout(client_pi, client_teb);
-                write_volatile((current_kpcr_va() + 0x30) as *mut u64, teb_context);
-                status
-            };
-            if status != 0 {
-                return (status as u32 as i32, status);
-            }
-            let remaining = read_volatile(
-                (client_teb + nt_user_callback::TEB_GDI_BATCH_COUNT) as *const u32,
-            );
-            let offset = read_volatile(
-                (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_OFFSET) as *const u32,
-            );
-            if remaining != 0 || offset != 0 {
-                let status = 0xC000_0206u32 as u64;
-                return (status as u32 as i32, status);
-            }
-            flushed_records = count;
-        }
-    }
-    // Callbacks this dispatch issues flush the client's batch as they return; those flushes
-    // are reported with this dispatch, not with a dispatch nested inside one of them.
-    let callback_flushes = current_lane_callback_flushes().enter_dispatch();
-    let paint_window_valid = paint_stage_valid && resolve_window_handle(a0) != 0;
-    let handler_owner = registered_provider_wait_domain().and_then(|provider| {
+    // Recheck this same physical owner after the batch callout as before. A preflush
+    // diagnostic may inspect it, but cannot authorize the later handler dispatch.
+    let authenticated_page_owner = || registered_provider_wait_domain().and_then(|provider| {
         if !header.matches_dispatch_identity(
             header.dispatch_id, header.client_pi, thread_id, header.client_badge,
         ) || u64::from(header.client_pi) != client_pi
@@ -18014,6 +17978,47 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             provider_generation: provider.generation,
         })
     });
+    // KiSystemCallHandler flushes the current user's GDI batch before calling the requested
+    // win32k SSDT entry. Both effects belong to one physical dispatch so a callback, fault, or
+    // service wait retains the original syscall and Reply rather than an independent flush call.
+    let mut flushed_records = 0u32;
+    if user_origin && crate::GDI_USER_BATCH_FLUSH {
+        let count = read_volatile(
+            (client_teb + nt_user_callback::TEB_GDI_BATCH_COUNT) as *const u32,
+        );
+        if count != 0 {
+            let status = {
+                let _kernel_mode = thread_execution::PreviousModeScope::enter(
+                    nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+                );
+                write_volatile((current_kpcr_va() + 0x30) as *mut u64, client_teb);
+                crate::explorer_text_paint_trace::batch_witness_provider_pre(
+                    authenticated_page_owner(), client_teb, count);
+                let status = dispatch_gdi_batch_flush_callout(client_pi, client_teb);
+                write_volatile((current_kpcr_va() + 0x30) as *mut u64, teb_context);
+                status
+            };
+            if status != 0 {
+                return (status as u32 as i32, status);
+            }
+            let remaining = read_volatile(
+                (client_teb + nt_user_callback::TEB_GDI_BATCH_COUNT) as *const u32,
+            );
+            let offset = read_volatile(
+                (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_OFFSET) as *const u32,
+            );
+            if remaining != 0 || offset != 0 {
+                let status = 0xC000_0206u32 as u64;
+                return (status as u32 as i32, status);
+            }
+            flushed_records = count;
+        }
+    }
+    // Callbacks this dispatch issues flush the client's batch as they return; those flushes
+    // are reported with this dispatch, not with a dispatch nested inside one of them.
+    let callback_flushes = current_lane_callback_flushes().enter_dispatch();
+    let paint_window_valid = paint_stage_valid && resolve_window_handle(a0) != 0;
+    let handler_owner = authenticated_page_owner();
     if user_origin && ssn == 0x1018 && flushed_records != 0 {
         if let Some(hdc) = crate::explorer_text_paint_trace::transform_probe_hdc(
             header.dispatch_id, a0, handler_owner,

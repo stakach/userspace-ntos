@@ -10756,13 +10756,15 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     let hdc = core::ptr::read_volatile((teb_alias + nt_user_callback::TEB_GDI_TEB_BATCH_HDC) as *const u64);
     let mut records = [0u8; nt_user_callback::GDI_BATCH_BUF_SIZE as usize];
     core::ptr::copy_nonoverlapping(buffer as *const u8, records.as_mut_ptr(), records.len());
+    let mut selected_edit_paint = false;
     nt_user_callback::walk_gdi_batch(&records, offset, count, |record| {
         if let Some(paint) = record.paint {
             let text = record.text.and_then(|(chars, start)| {
                 let end = (start as usize).checked_add((chars as usize).checked_mul(2)?)?;
                 records.get(start as usize..end)
             });
-            explorer_text_paint_trace::batch_pre(client, handler, dispatch, ssn, hdc, paint, text, source);
+            selected_edit_paint |= explorer_text_paint_trace::batch_pre(
+                client, handler, dispatch, ssn, hdc, paint, text, source);
         }
         if let Some((chars, start)) = record.text {
             let want = nt_user_callback::LOGON_USERNAME.len();
@@ -10776,6 +10778,10 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
             }
         }
     });
+    if selected_edit_paint {
+        explorer_text_paint_trace::batch_witness_pre(
+            client, dispatch, hdc, count, offset, &records);
+    }
     count
 }
 
