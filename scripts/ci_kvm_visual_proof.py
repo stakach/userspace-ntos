@@ -53,9 +53,9 @@ SEARCH_QUERY_CROP = (17, 683, 210, 702)
 # the new window; the cropped block OCR preserves its title, banner and prompt.
 READY_CONSOLE_CROP = (130, 130, 760, 610)
 # On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
-# caret at x=19, y=684..699 inside the Start search edit. Both successful
-# boots of KVM 46193293774 show it; the unfocused 46199510408 frame does not.
-SEARCH_CARET_X = 19
+# caret at y=684..699 inside the Start search edit. It begins at x=19 when
+# empty and moves with the query; KVM 47333561119 records it at x=72.
+SEARCH_CARET_COLUMNS = range(19, 209)
 SEARCH_CARET_ROWS = range(684, 700)
 # The top console input row and the next returned prompt row in the pinned
 # 1024x768 FileBasic frame. Each crop is read from the original captured PPM.
@@ -209,10 +209,9 @@ def contains_start_menu_search_box(text):
 def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0)):
     """Require the Start edit border and insertion caret, not pointer position."""
     left, top = origin
-    x = SEARCH_CARET_X - left
     rows = [y - top for y in SEARCH_CARET_ROWS]
     anchors = ((12, 690), (13, 690), (17, 678), (17, 680))
-    if not (1 <= x < width - 1 and rows[0] >= 0 and rows[-1] < height
+    if not (rows[0] >= 0 and rows[-1] < height
             and all(0 <= ax - left < width and 0 <= ay - top < height
                     for ax, ay in anchors)):
         return False
@@ -226,10 +225,16 @@ def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0)):
     if (any(not 75 <= min(rgb) <= max(rgb) <= 110 for rgb in border)
             or any(max(rgb) > 50 for rgb in interior)):
         return False
-    bright = sum(min(pixel(x, row)) >= 170 for row in rows)
-    left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
-    right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)
-    return bright >= 14 and left_dark >= 14 and right_dark >= 14
+    for column in SEARCH_CARET_COLUMNS:
+        x = column - left
+        if not 1 <= x < width - 1:
+            continue
+        bright = sum(min(pixel(x, row)) >= 170 for row in rows)
+        left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
+        right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)
+        if bright >= 14 and left_dark >= 14 and right_dark >= 14:
+            return True
+    return False
 
 
 def contains_command_prompt_search_result(text):

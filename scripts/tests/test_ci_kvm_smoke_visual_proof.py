@@ -24,6 +24,28 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
 
 
 class SearchFocusFrameTests(unittest.TestCase):
+    def test_recorded_nonempty_edit_caret_moves_with_query(self):
+        # KVM 47333561119: the observer retained exact seven-character edit
+        # text and focus, while the scanout showed a partial query. The caret
+        # had moved to x=72; the fixed empty-edit x=19 probe misread it as lost.
+        # These crops preserve x=[12,210), y=[678,701) from original QMP frames.
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            ("search_focus_query_caret_47333561119.ppm.gz",
+             "b886525023c8668c3fecfa96ee6d944a6c3d8276e44a02a83e895cb0c1f42eaf", True),
+            ("search_focus_query_blink_47333561119.ppm.gz",
+             "8990a4b9840e8ce01794d538db3fe051a46044c2faf6684190ae581e0f018cf1", False),
+        )
+        for name, digest, focused in cases:
+            with self.subTest(frame=name):
+                crop = gzip.decompress((fixtures / name).read_bytes())
+                self.assertEqual(hashlib.sha256(crop).hexdigest(), digest)
+                magic, dimensions, maximum, pixels = crop.split(b"\n", 3)
+                self.assertEqual((magic, dimensions, maximum),
+                                 (b"P6", b"198 23", b"255"))
+                self.assertEqual(ci_kvm_visual_proof.contains_search_focus_caret(
+                    198, 23, pixels, origin=(12, 678)), focused)
+
     def test_recorded_late_caret_after_first_click(self):
         # KVM 46213514957: the 68.96 s post-click probe had no caret, but the
         # 84.18 s frame showed one before any second button packet was sent.
