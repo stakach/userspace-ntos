@@ -127,9 +127,19 @@ struct EnteredPump {
 }
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
-    waiting_for_projection: bool,
+    waiting_for_projection: bool, waiting_for_page: bool,
 }
 enum HostedPumpRestore { SchedulerYieldRetained(PendingSchedulerYield), Uncertain(EnteredPump) }
+mod win32k_glue {
+    use super::PumpResult;
+    pub struct RootMaintenanceReceivePage;
+    pub enum RootMaintenancePageError { RefusedNoEffect, Uncertain }
+    impl RootMaintenanceReceivePage {
+        pub fn prepare_receive(&mut self) -> Result<(), RootMaintenancePageError> { Ok(()) }
+        pub fn park_active(&mut self) -> Result<(), RootMaintenancePageError> { Ok(()) }
+        pub fn after_receive(&mut self, _: &PumpResult) -> Result<(), RootMaintenancePageError> { Ok(()) }
+    }
+}
 struct ComponentSchedulerScope;
 impl ComponentSchedulerScope {
     fn service_irq_yield(&self, _bank: u64) -> Result<scsi_srb_pump_owner::SchedulerServiceSample, ()> {
@@ -209,6 +219,7 @@ unsafe fn drive(mut entered: EnteredPump) -> HostedPumpRestore {
     let scope = &ComponentSchedulerScope;
     let mut timeline: Option<scsi_srb_pump_owner::ScsiSrbPumpTimeline<'_, SCSI_SRB_PUMP_OWNER_SLOTS>> = None;
     let observed_owner: Option<&scsi_srb_pump_owner::ScsiSrbPumpOwnerClaim<'_, SCSI_SRB_PUMP_OWNER_SLOTS>> = None;
+    let mut root_page: Option<&mut win32k_glue::RootMaintenanceReceivePage> = None;
     /* NATIVE_SCHEDULER_LOOP */
     HostedPumpRestore::Uncertain(entered)
 }
