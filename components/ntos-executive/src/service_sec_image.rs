@@ -15246,6 +15246,7 @@ unsafe fn running_lane_gate(
                 // resume only its exact retained START before the broad pass.
                 let mut ticket = 0;
                 let mut step = 0;
+                let mut exact_resumed = false;
                 let current = runtime::hold_snapshot().running.filter(|current|
                     current.lane == running.lane && current.route == running.route
                         && current.dispatch == running.dispatch);
@@ -15265,14 +15266,23 @@ unsafe fn running_lane_gate(
                                         && !root_queued_callback_exclusive_pending(),
                                 ) {
                                     crate::driver_launch::ExactStartPrerequisiteProgress::Blocked => 1,
-                                    crate::driver_launch::ExactStartPrerequisiteProgress::Retained => 2,
-                                    crate::driver_launch::ExactStartPrerequisiteProgress::Returned => 3,
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Retained => {
+                                        exact_resumed = true;
+                                        2
+                                    }
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Returned => {
+                                        exact_resumed = true;
+                                        3
+                                    }
                                 };
                             }
                         }
                     }
                 }
-                let generic = if crate::driver_launch::pending_start_parent_retryable() {
+                // A resumed exact parent can publish a younger owner. Recheck
+                // that owner on the next pass. A pre-effect Blocked result must
+                // still let the generic pass clear its possible File fence.
+                let generic = if !exact_resumed && crate::driver_launch::pending_start_parent_retryable() {
                     crate::driver_launch::drive_kept_pumps()
                 } else { 0 };
                 trace_unreserved_running_start(2, ticket, step, generic as u64);

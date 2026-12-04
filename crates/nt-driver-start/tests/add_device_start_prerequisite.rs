@@ -140,6 +140,9 @@ fn unreserved_root_gate_drives_exact_running_start_before_idle_receive() {
         && settled_unreserved.contains("select_exact_running_start_parent(")
         && settled_unreserved.contains("run_one_exact_running_start_parent_step("),
         "RED: settled, unreserved root must drive the unique exact running START before idle receive");
+    assert!(settled_unreserved.contains(
+        "if !exact_resumed && crate::driver_launch::pending_start_parent_retryable()"),
+        "RED: a retained or returned exact START must get its own gate pass before generic redrive can retry it or cross a newly published younger owner");
 }
 
 #[test]
