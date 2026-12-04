@@ -18765,6 +18765,7 @@ unsafe fn wait_park(
     alertable: bool,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
+    start_timing_token: Option<start_menu_latency_trace::StartCallTimingToken>,
 ) -> bool {
     // Single-object wait = a 1-object WaitAny set.
     wait_park_multi(
@@ -18776,6 +18777,7 @@ unsafe fn wait_park(
         alertable,
         tid,
         deadline,
+        start_timing_token,
     )
 }
 
@@ -19936,6 +19938,7 @@ unsafe fn wait_park_multi(
     alertable: bool,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
+    start_timing_token: Option<start_menu_latency_trace::StartCallTimingToken>,
 ) -> bool {
     if objects.is_empty()
         || objects.len() > WAITER_MAX_EVENTS
@@ -19999,6 +20002,7 @@ unsafe fn wait_park_multi(
         wait_all,
         alertable,
         stolen,
+        start_timing_token,
         handler.current_resume_ip,
         handler.current_sp,
         handler.current_flags,

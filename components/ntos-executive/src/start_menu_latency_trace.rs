@@ -222,6 +222,41 @@ pub(crate) fn callback_redirect_parked(token: StartCallTimingToken) {
     }
 }
 
+/// The dispatcher waiter owns the retained Reply after the root park commits.
+/// This runs before the immediate readiness recheck can send that Reply.
+pub(crate) fn wait_parked(token: StartCallTimingToken) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).park_returned(
+        token.call, monotonic_time_100ns(),
+    ) } {
+        if refusal != TimingRefusal::Unarmed {
+            timing_refusal(b"wait-park", refusal);
+        }
+    }
+}
+
+/// A selected dispatcher wait has a terminal status, but its physical Reply
+/// has not yet been sent or acknowledged.
+pub(crate) fn parked_reply_ready(token: StartCallTimingToken, status: u64) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    let outcome = if status as u32 == nt_status::NtStatus::PENDING.raw() as u32 {
+        SettledState::Pending
+    } else {
+        SettledState::Terminal
+    };
+    if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).settle_parked(
+        token.call, outcome, monotonic_time_100ns(),
+    ) } {
+        if refusal != TimingRefusal::Unarmed {
+            timing_refusal(b"wait-reply-ready", refusal);
+        }
+    }
+}
+
 /// Only the normal tail branch can classify a returned handler as about to
 /// send a terminal or STATUS_PENDING result. This is not an acknowledgment.
 pub(crate) fn normal_reply_ready(token: StartCallTimingToken, result: u64) {

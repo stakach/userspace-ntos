@@ -843,7 +843,11 @@ pub(super) unsafe fn syscall_tail(
             sc.park_wait_alertable,
             park_wait_tid,
             sc.park_wait_deadline,
+            sc.start_timing_token,
         ) {
+            if let Some(token) = sc.start_timing_token {
+                start_menu_latency_trace::wait_parked(token);
+            }
             let current_tid = nt_handler.current_tid;
             let wait_still_parked = wait_recheck_after_park(&mut nt_handler, current_tid);
             delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
@@ -895,7 +899,11 @@ pub(super) unsafe fn syscall_tail(
             sc.park_wait_alertable,
             park_wait_tid,
             sc.park_wait_deadline,
+            sc.start_timing_token,
         ) {
+            if let Some(token) = sc.start_timing_token {
+                start_menu_latency_trace::wait_parked(token);
+            }
             let current_tid = nt_handler.current_tid;
             let wait_still_parked = wait_recheck_after_park(&mut nt_handler, current_tid);
             delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
