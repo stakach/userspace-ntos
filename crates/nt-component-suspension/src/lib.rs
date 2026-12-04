@@ -59,8 +59,10 @@ pub use nested_receive_classification::{
 };
 pub use nested_child_redrive::{
     combine_nested_child_redrives, fold_nested_child_redrive, nested_child_redrive,
-    nested_child_redrive_for_owned_completion, nested_rows_pass,
-    AdmissionCounts, NestedChildDecision, NestedChildRedrive, NestedOwnedCompletion, NestedRowAttempt,
+    nested_child_redrive_for_owned_effect_rows,
+    nested_rows_pass, AdmissionCounts, NestedChildDecision, NestedChildRedrive,
+    NestedOwnedCompletion, NestedOwnedEffectPhase, NestedOwnedEffectRow,
+    NestedRetainedReplyPhase, NestedRowAttempt,
 };
 pub use primary_wait::{primary_dispatch_parked, primary_dispatch_suspended_with_wait};
 pub use primary_child_work::{

@@ -645,6 +645,34 @@ pub(crate) unsafe fn retained_service_reply_not_entered(
     Ok(wait.phase == WaitPhase::Parked)
 }
 
+/// Read the exact retained Reply's physical ownership for a nested effect snapshot. A
+/// ReplyEntered wait was marked before native send, so it is acknowledged only when the
+/// stored Reply itself reports ACK. Entering and cancellation are not owned waits.
+pub(crate) unsafe fn retained_service_reply_owned_phase(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> Result<nt_component_suspension::NestedRetainedReplyPhase, Error> {
+    use nt_component_suspension::NestedRetainedReplyPhase as Owned;
+    let wait = (&*core::ptr::addr_of!(WAITS)).iter().find(|row|
+        row.kind == WaitKind::RetainedSemantic && row.route == route
+            && row.dispatch == dispatch && row.reply == reply && row.token == token
+    ).ok_or(Error::Admission)?;
+    match wait.phase {
+        WaitPhase::Parked => Ok(Owned::Parked),
+        WaitPhase::ReplyEntered => {
+            let acknowledged = owner().receiver.as_ref().expect("ready receiver")
+                .stored_reply_acknowledged(route, dispatch, reply)
+                .map_err(|_| Error::Retirement)?;
+            Ok(if acknowledged { Owned::Acknowledged } else { Owned::ReplyEntered })
+        }
+        WaitPhase::Acknowledged | WaitPhase::Resumed | WaitPhase::CompletedAcknowledged
+        | WaitPhase::StoppedAcknowledged | WaitPhase::Finished => Ok(Owned::Acknowledged),
+        WaitPhase::Entering | WaitPhase::Cancelled => Err(Error::Admission),
+    }
+}
+
 pub(crate) unsafe fn wake_hosted_forward_service(
     route: PeerRoute,
     dispatch: LaneDispatchIdentity,

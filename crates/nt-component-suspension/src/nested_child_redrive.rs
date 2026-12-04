@@ -45,18 +45,97 @@ pub struct NestedOwnedCompletion<Route, Dispatch> {
     pub token: u64,
 }
 
-/// Classify a child with an explicitly observed owned completion. A different or absent
-/// completion never turns an uncertain effect into a no-effect admission wait.
-pub fn nested_child_redrive_for_owned_completion<Route: Eq, Dispatch: Eq>(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedOwnedEffectPhase {
+    CanonicalStart,
+    CanonicalPending,
+    ReadyReply,
+    ReplyEntered,
+    Indeterminate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedRetainedReplyPhase {
+    Parked,
+    ReplyEntered,
+    Acknowledged,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NestedOwnedEffectRow<Route, Dispatch, Kind> {
+    pub owner: NestedOwnedCompletion<Route, Dispatch>,
+    pub object_identity: u64,
+    pub kind: Kind,
+    pub phase: NestedOwnedEffectPhase,
+    pub reply_phase: NestedRetainedReplyPhase,
+}
+
+fn same_effect_identity<Route: Eq, Dispatch: Eq, Kind: Eq>(
+    left: &NestedOwnedEffectRow<Route, Dispatch, Kind>,
+    right: &NestedOwnedEffectRow<Route, Dispatch, Kind>,
+) -> bool {
+    left.owner == right.owner
+        && left.object_identity == right.object_identity
+        && left.kind == right.kind
+}
+
+fn owned_effect_reply_is_safe<Route, Dispatch, Kind>(
+    before: &NestedOwnedEffectRow<Route, Dispatch, Kind>,
+    after: &NestedOwnedEffectRow<Route, Dispatch, Kind>,
+) -> bool {
+    use NestedOwnedEffectPhase as Effect;
+    use NestedRetainedReplyPhase as Reply;
+    if before.phase != after.phase { return false; }
+    match before.phase {
+        Effect::CanonicalStart | Effect::CanonicalPending | Effect::ReadyReply =>
+            before.reply_phase == Reply::Parked && after.reply_phase == Reply::Parked,
+        // ReplyEntered is set before native send. Only the exact stored ACK proves that
+        // the send took effect; an unacknowledged phase cannot authorize a parent restore.
+        Effect::ReplyEntered =>
+            matches!(before.reply_phase, Reply::ReplyEntered | Reply::Acknowledged)
+                && after.reply_phase == Reply::Acknowledged,
+        Effect::Indeterminate => false,
+    }
+}
+
+/// An idle broker turn may have several independent retained directory effects. The exact
+/// observed Pending row must survive, every selected row must retain its object and physical
+/// completion owner, and no other row may hide an uncertain native effect or Reply send.
+/// Row order is irrelevant because the broker rotates its scan cursor.
+pub fn nested_child_redrive_for_owned_effect_rows<Route: Eq, Dispatch: Eq, Kind: Eq>(
     progressed: bool,
     refused_admission: bool,
-    selected: NestedOwnedCompletion<Route, Dispatch>,
-    pending: Option<NestedOwnedCompletion<Route, Dispatch>>,
+    before: &[NestedOwnedEffectRow<Route, Dispatch, Kind>],
+    after: &[NestedOwnedEffectRow<Route, Dispatch, Kind>],
+    observed: Option<NestedOwnedCompletion<Route, Dispatch>>,
+    uncertain_publication: bool,
 ) -> NestedChildRedrive {
-    if progressed { NestedChildRedrive::Progressed }
-    else if refused_admission { NestedChildRedrive::Waiting }
-    else if pending == Some(selected) { NestedChildRedrive::OwnedPending }
-    else { NestedChildRedrive::Uncertain }
+    if progressed { return NestedChildRedrive::Progressed; }
+    if refused_admission { return NestedChildRedrive::Waiting; }
+    if uncertain_publication || before.is_empty() || before.len() != after.len() {
+        return NestedChildRedrive::Uncertain;
+    }
+    let Some(observed) = observed else { return NestedChildRedrive::Uncertain; };
+    if !before.iter().any(|row| row.owner == observed
+        && row.phase == NestedOwnedEffectPhase::CanonicalPending
+        && row.reply_phase == NestedRetainedReplyPhase::Parked)
+    {
+        return NestedChildRedrive::Uncertain;
+    }
+    for (index, selected) in before.iter().enumerate() {
+        // A Reply or canonical object cannot be used as authority for two effect rows.
+        if before[index + 1..].iter().any(|other|
+            selected.owner == other.owner || selected.object_identity == other.object_identity)
+        {
+            return NestedChildRedrive::Uncertain;
+        }
+        let mut matches = after.iter().filter(|current| same_effect_identity(selected, current));
+        let Some(current) = matches.next() else { return NestedChildRedrive::Uncertain; };
+        if matches.next().is_some() || !owned_effect_reply_is_safe(selected, current) {
+            return NestedChildRedrive::Uncertain;
+        }
+    }
+    NestedChildRedrive::OwnedPending
 }
 
 impl From<bool> for NestedChildRedrive {

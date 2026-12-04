@@ -79,10 +79,15 @@ fn deferred_directory_publication_arms_its_own_retry_without_other_ingress() {
 #[test]
 fn pending_close_requires_exact_retained_reply_before_restoring_nested_parent() {
     let redrive = calls_in(BROKER, "redrive_nested_ready_outcome");
-    assert!(redrive.iter().any(|call| call.ends_with("retained_service_reply_not_entered")),
-        "a pending Object Manager close must still own its exact parked Reply");
-    assert!(redrive.iter().any(|call| call.ends_with("nested_child_redrive_for_owned_completion")),
-        "the selected and polled close owners must match before restoring the parent");
+    let snapshot = calls_in(BROKER, "effect_snapshot");
+    let reply = calls_in(BROKER, "effect_reply_phase");
+    assert!(redrive.iter().any(|call| call.ends_with("effect_snapshot")),
+        "the nested pass must snapshot all retained effects on both sides of redrive");
+    assert!(snapshot.iter().any(|call| call.ends_with("effect_reply_phase"))
+        && reply.iter().any(|call| call.ends_with("retained_service_reply_owned_phase")),
+        "every effect needs exact parked or acknowledged Reply proof");
+    assert!(redrive.iter().any(|call| call.ends_with("nested_child_redrive_for_owned_effect_rows")),
+        "the observed close and every retained effect row must match before restoring the parent");
 }
 
 #[test]
