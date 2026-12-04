@@ -118,6 +118,8 @@ static USER_CALLBACK_REAL_RETURNS: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_RESUME_IP_REJECTS: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTEXT_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_WM_CREATE_GATE_TRACES: AtomicU64 = AtomicU64::new(0);
+static USER_CALLBACK_MOUSE_ROUTE_SELECTED_TRACES: AtomicU64 = AtomicU64::new(0);
+static USER_CALLBACK_MOUSE_ROUTE_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_REAL_RESOURCE_STARTED: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTINUATION_PUSHES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTINUATION_UNWINDS: AtomicU64 = AtomicU64::new(0);
@@ -4177,6 +4179,28 @@ pub(crate) unsafe fn service_user_callback(
                 print_u64(first_sas_create as u64);
                 print_str(b"\n");
             }
+            // A class read does not identify the GUI recipient. Observe only callbacks selected
+            // after the exact registered client and window binding gates, without altering input.
+            if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+                && matches!(window_message, 0x0021 | 0x0201 | 0x0202 | 0x00a1 | 0x00a2)
+                && USER_CALLBACK_MOUSE_ROUTE_SELECTED_TRACES.fetch_add(1, Ordering::Relaxed) < 64
+            {
+                print_str(b"[user-callback-mouse-route] phase=selected dispatch/callback/pi/pid/pgen/tid/badge/hwnd/owner-known/owner-pi/msg/wparam/lparam=");
+                print_u64(request.dispatch_id);
+                print_str(b"/"); print_u64(request.callback_id as u64);
+                print_str(b"/"); print_u64(client.pi as u64);
+                print_str(b"/"); print_u64(client.pid);
+                print_str(b"/"); print_u64(client.generation);
+                print_str(b"/"); print_u64(client.tid);
+                print_str(b"/"); print_hex_u64(client.badge);
+                print_str(b"/"); print_hex_u64(window_hwnd);
+                print_str(b"/"); print_u64(u64::from(window_owner_pi.is_some()));
+                print_str(b"/"); print_u64(window_owner_pi.unwrap_or(0) as u64);
+                print_str(b"/"); print_hex(window_message);
+                print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x20));
+                print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x28));
+                print_str(b"\n");
+            }
             if callback_trace {
                 if crate::steady_trace::admit(crate::steady_trace::Stream::UserCallback, &[
                     b"selected", &request.api_index.to_le_bytes(), &window_message.to_le_bytes(),
@@ -6248,6 +6272,26 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         print_str(b"[user-callback] NtCallbackReturn continuation correlation rejected\n");
         abort_controlled_user_callbacks();
         return None;
+    }
+    // A selected WM_MOUSEACTIVATE can consume the button (MA_*ANDEAT). Record its actual
+    // callback result only after exact output copy, reply publication and continuation unwind.
+    if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+        && matches!(request_window_message, 0x0021 | 0x0201 | 0x0202 | 0x00a1 | 0x00a2)
+        && result_length >= 0x40
+        && USER_CALLBACK_MOUSE_ROUTE_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) < 64
+    {
+        print_str(b"[user-callback-mouse-route] phase=returned dispatch/callback/pi/pid/pgen/tid/hwnd/msg/result/status=");
+        print_u64(request.dispatch_id);
+        print_str(b"/"); print_u64(request.callback_id as u64);
+        print_str(b"/"); print_u64(completed_client.pi as u64);
+        print_str(b"/"); print_u64(completed_client.pid);
+        print_str(b"/"); print_u64(completed_client.generation);
+        print_str(b"/"); print_u64(completed_client.tid);
+        print_str(b"/"); print_hex_u64(request_window);
+        print_str(b"/"); print_hex(request_window_message);
+        print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x38));
+        print_str(b"/"); print_hex(callback_status as u32);
+        print_str(b"\n");
     }
     if sas_sequence_matches(&request) {
         let sequence = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_SAS_SEQUENCE));
