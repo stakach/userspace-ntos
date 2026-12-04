@@ -125,6 +125,43 @@ static NESTED_PROVIDER_RESUME_SHAPE_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_NESTED_SSN_1298: AtomicU64 = AtomicU64::new(0);
 static WIN32K_WINDOW_EXTRA_INGRESS_TRACES: AtomicU64 = AtomicU64::new(0);
 static WIN32K_BUSY_INGRESS_TRACES: AtomicU64 = AtomicU64::new(0);
+static SOURCE_IOCTL_PAGE_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #615: observe the physical source-terminal child and its page authority separately from
+/// packet preparation. The child is named by its exact dispatch/client/lane identity; the
+/// prior dispatch id is only a diagnostic hint. This never grants a restore or changes a Reply.
+unsafe fn trace_source_ioctl_page(
+    stage: &[u8], dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext, prior_dispatch: u64, packet_hint: u64, completed: bool,
+    page_yielded: bool, restored: bool,
+) {
+    let sample = SOURCE_IOCTL_PAGE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 96 && !sample.is_power_of_two() { return; }
+    use nt_user_callback::SharedPageCurrentHolder as Holder;
+    let (holder_kind, holder_dispatch) = match crate::win32k_shared_page_authority::current_holder() {
+        Holder::None => (0, 0),
+        Holder::Reserved(owner) => (1, owner.dispatch_id),
+        Holder::Active(owner) => (2, owner.dispatch.dispatch_id),
+        Holder::Restoring(owner) => (3, owner.dispatch.dispatch_id),
+        Holder::Uncertain(owner) => (4, owner.dispatch.dispatch_id),
+        Holder::UncertainReservation(owner) => (5, owner.dispatch_id),
+    };
+    let sh = win32k_subsystem::WIN32K_SHARED_VADDR;
+    let frame = (sh + win32k_subsystem::SH_USER_CALLBACK)
+        as *const nt_user_callback::CallbackFrame;
+    let page = core::ptr::read_volatile(core::ptr::addr_of!((*frame).header));
+    let page_kind = core::ptr::read_volatile((sh + win32k_subsystem::SH_REQ_KIND) as *const u64);
+    print_str(b"[source-ioctl-page] stage/sample/dispatch/ssn/lane/lane-gen/pi/pid/pgen/tid/badge/prior/packet-hint/completed/yielded/local-restore/page-id/page-kind/holder-kind/holder-id=");
+    print_str(stage);
+    for value in [sample, dispatch.dispatch_id, dispatch.ssn,
+        dispatch.lane.index as u64, dispatch.lane.generation, client.pi as u64,
+        client.pid, client.generation, client.tid, client.badge, prior_dispatch, packet_hint,
+        u64::from(completed), u64::from(page_yielded), u64::from(restored),
+        page.dispatch_id, page_kind, holder_kind, holder_dispatch] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
 static USER_CALLBACK_NESTED_SSN_126B: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_SEQUENCE_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 /// Bitmask of client `pi`s whose callback-running thread has DIED (crash-park / critical
@@ -5004,7 +5041,11 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         nested::SourceIoctlPark::Parked(handle) => {
             if matches!(nested::redrive_selected_source_ioctl_terminal(&handle, handler), Ok(true)) {
                 let mut handle = Some(handle);
-                let _ = nested::restore_settled_source_ioctl_parent(&mut handle);
+                trace_source_ioctl_page(b"resume-parent-attempt", pending.dispatch,
+                    pending.client, 0, 0, true, false, false);
+                let restored = nested::restore_settled_source_ioctl_parent(&mut handle).is_ok();
+                trace_source_ioctl_page(b"resume-parent-restore", pending.dispatch,
+                    pending.client, 0, 0, true, false, restored);
             }
             return ProviderWaitPumpCompletion::NestedSourceDeferred;
         }
@@ -8222,6 +8263,10 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         dispatch, request_kind, client, [a0, a1, a2, a3], stack_args,
         nested_user_callback, dispatch_context_out,
     );
+    if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        trace_source_ioctl_page(b"published", dispatch, client,
+            previous_dispatch.dispatch_id, a0, false, false, false);
+    }
     crate::service_sec_image::trace_cursor_lookup_lane(
         "published", client, ssn, dispatch_id, lane,
     );
@@ -8687,6 +8732,10 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     }
     // #419: a yielding dispatch parks its exact page; a returned one leaves the page free.
     settle_pump_page(dispatch, client, &pr, b"funnel");
+    if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        trace_source_ioctl_page(b"pump-settled", dispatch, client,
+            previous_dispatch.dispatch_id, a0, pr.completed, pr.page_yielded(), false);
+    }
     if let Some(ticket) = displaced_parent {
         let child_suspended = pr.page_yielded();
         // These paths published a full PumpResult into a pending owner above. Callback,
@@ -8700,9 +8749,14 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         let yielded = child_suspended.then(||
             try_capture_exact_shared_resume_snapshot(dispatch, client)
         ).flatten();
-        if !crate::nested_restore_owner::finish_displacing_child(
+        let parent_restored = crate::nested_restore_owner::finish_displacing_child(
             ticket, dispatch, client, terminal, yielded,
-        ) {
+        );
+        if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+            trace_source_ioctl_page(b"displaced-parent", dispatch, client,
+                previous_dispatch.dispatch_id, a0, pr.completed, child_suspended, parent_restored);
+        }
+        if !parent_restored {
             if let Some(claim) = source_claim.as_mut() {
                 let _ = crate::win32k_pump_owner::quarantine_capture(claim.ticket);
                 quarantine_source_terminal_route(&ch);
@@ -8779,6 +8833,11 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             *claim.out = Some(crate::win32k_pump_owner::SourcePumpRetained::Ticket(claim.ticket));
             return (nt_process::STATUS_UNSUCCESSFUL as u64, false).into();
         }
+    }
+    if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        trace_source_ioctl_page(b"return", dispatch, client,
+            previous_dispatch.dispatch_id, a0, pr.completed, pr.page_yielded(),
+            displaced_parent.is_some());
     }
     (pr.result, pr.completed).into()
 }
