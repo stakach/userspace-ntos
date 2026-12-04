@@ -286,6 +286,15 @@ pub(super) unsafe fn syscall(
     }) {
         return ControlFlow::Break(lp.reject_hosted_ingress());
     }
+    // Native-call adaptation changed lp.msg.mi to UnknownSyscall. Retained Call
+    // identity still uses the exact wire info captured before that relabel.
+    let wire_info = if native_call_transport {
+        ev.native_ingress_request.as_ref()
+            .expect("validated native request retains its wire info")
+            .wire_info()
+    } else {
+        lp.msg.mi
+    };
     // The admitted binding is the only caller identity; a missing or changed thread is
     // refused rather than dispatched as a placeholder TID.
     let caller = match revalidated_syscall_caller(&nt_handler, event_runtime, lp.msg.badge) {
@@ -303,7 +312,7 @@ pub(super) unsafe fn syscall(
         crate::start_menu_latency_trace::entered_syscall(
             &nt_handler, pi, current_tid, lp.msg.badge, lp.msg.m0 as u32,
             event_runtime.binding(), local().reply_main_slot.load(Ordering::Relaxed),
-            lp.msg.mi, raw_external_ssn,
+            wire_info, raw_external_ssn,
         ),
     );
     crate::record_badge_ssn_call(lp.msg.badge, lp.msg.m0);
