@@ -54,15 +54,49 @@ pub struct StartMenuPositionObservation {
     pub source_hwnd: u64,
     pub positioned_hwnd: u64,
     pub request_dispatch_id: u64,
+    pub position_dispatch_id: u64,
     pub request_at_100ns: u64,
     pub position_at_100ns: u64,
     pub elapsed_100ns: u64,
 }
 
+/// A provider result is not completion of its root-owned callback or Reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartMenuPositionCompletion {
+    Provisional { value: u64 },
+    SettledImmediate { value: u64 },
+    SettledRetained { value: u64 },
+    Uncertain,
+}
+
+/// Value-only evidence from one exact positioning dispatch. The native caller
+/// authenticates its owner and result before constructing this observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMenuPositionEvent {
+    pub owner: SpanOwner,
+    pub positioned_hwnd: u64,
+    pub position_dispatch_id: u64,
+    pub at_100ns: u64,
+    pub completion: StartMenuPositionCompletion,
+}
+
+#[derive(Clone, Copy)]
+struct PositionCandidate {
+    dispatch_id: u64,
+    hwnd: u64,
+    at_100ns: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ActivePhase {
+    request: StartMenuRequest,
+    first_position: Option<PositionCandidate>,
+}
+
 /// At most `N` requests are admitted over this ledger's lifetime. Completing or retiring
 /// one does not replenish the diagnostic budget. An active owner's first request wins.
 pub struct StartMenuPhase<const N: usize> {
-    active: [Option<StartMenuRequest>; N],
+    active: [Option<ActivePhase>; N],
     admitted: usize,
 }
 
@@ -80,42 +114,94 @@ impl<const N: usize> StartMenuPhase<N> {
                 .active
                 .iter()
                 .flatten()
-                .any(|active| active.owner == request.owner)
+                .any(|active| active.request.owner == request.owner)
         {
             return false;
         }
         let Some(slot) = self.active.iter().position(Option::is_none) else {
             return false;
         };
-        self.active[slot] = Some(request);
+        self.active[slot] = Some(ActivePhase {
+            request,
+            first_position: None,
+        });
         self.admitted += 1;
         true
     }
 
-    /// The native caller must authenticate the caller of the positioning syscall. The
-    /// positioned HWND is evidence to reconcile with window ownership separately; a
-    /// different process or thread generation cannot complete an older request.
-    pub fn first_position(
+    /// An explicit result boundary for immediate and retained observations.
+    /// The first provisional candidate is retained until its exact dispatch
+    /// settles. A later, unrelated position cannot claim that elapsed span.
+    pub fn observe_position(
         &mut self,
-        owner: SpanOwner,
-        positioned_hwnd: u64,
-        position_at_100ns: u64,
+        event: StartMenuPositionEvent,
     ) -> Option<StartMenuPositionObservation> {
-        if positioned_hwnd == 0 {
+        if event.position_dispatch_id == 0 || event.positioned_hwnd == 0 {
             return None;
         }
         let slot = self
             .active
             .iter()
-            .position(|row| row.is_some_and(|row| row.owner == owner))?;
-        let request = self.active[slot]?;
+            .position(|row| row.is_some_and(|row| row.request.owner == event.owner))?;
+        let phase = self.active[slot]?;
+        event.at_100ns.checked_sub(phase.request.at_100ns)?;
+        match event.completion {
+            StartMenuPositionCompletion::Provisional { value } if value != 0 => {
+                if phase.first_position.is_none() {
+                    self.active[slot].as_mut()?.first_position = Some(PositionCandidate {
+                        dispatch_id: event.position_dispatch_id,
+                        hwnd: event.positioned_hwnd,
+                        at_100ns: event.at_100ns,
+                    });
+                }
+                None
+            }
+            StartMenuPositionCompletion::SettledImmediate { value } if value != 0 => {
+                if phase.first_position.is_some() {
+                    return None;
+                }
+                self.finish_position(
+                    slot,
+                    event.positioned_hwnd,
+                    event.position_dispatch_id,
+                    event.at_100ns,
+                )
+            }
+            StartMenuPositionCompletion::SettledRetained { value } if value != 0 => {
+                let candidate = phase.first_position?;
+                if candidate.dispatch_id != event.position_dispatch_id
+                    || candidate.hwnd != event.positioned_hwnd
+                    || event.at_100ns < candidate.at_100ns
+                {
+                    return None;
+                }
+                self.finish_position(
+                    slot,
+                    event.positioned_hwnd,
+                    event.position_dispatch_id,
+                    candidate.at_100ns,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn finish_position(
+        &mut self,
+        slot: usize,
+        positioned_hwnd: u64,
+        position_dispatch_id: u64,
+        position_at_100ns: u64,
+    ) -> Option<StartMenuPositionObservation> {
+        let request = self.active[slot]?.request;
         let elapsed_100ns = position_at_100ns.checked_sub(request.at_100ns)?;
         self.active[slot] = None;
         Some(StartMenuPositionObservation {
-            owner,
+            owner: request.owner,
             source_hwnd: request.source_hwnd,
             positioned_hwnd,
             request_dispatch_id: request.dispatch_id,
+            position_dispatch_id,
             request_at_100ns: request.at_100ns,
             position_at_100ns,
             elapsed_100ns,
@@ -127,7 +213,7 @@ impl<const N: usize> StartMenuPhase<N> {
         let Some(slot) = self
             .active
             .iter()
-            .position(|row| row.is_some_and(|row| row.owner == owner))
+            .position(|row| row.is_some_and(|row| row.request.owner == owner))
         else {
             return false;
         };

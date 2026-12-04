@@ -1,6 +1,6 @@
 use nt_hosted_runtime::{
     classify_runtime_delta, RootRuntimeDelta, RuntimeSample, SpanOwner, StartMenuPhase,
-    StartMenuRequest,
+    StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuRequest,
 };
 
 const OPEN_START_MENU: u32 = 0x504;
@@ -24,6 +24,21 @@ fn request(owner: SpanOwner, at_100ns: u64) -> StartMenuRequest {
         true,
     )
     .expect("exact copied-back Start request")
+}
+
+fn position(
+    owner: SpanOwner,
+    dispatch_id: u64,
+    at_100ns: u64,
+    completion: StartMenuPositionCompletion,
+) -> StartMenuPositionEvent {
+    StartMenuPositionEvent {
+        owner,
+        positioned_hwnd: 0x30100,
+        position_dispatch_id: dispatch_id,
+        at_100ns,
+        completion,
+    }
 }
 
 #[test]
@@ -86,12 +101,29 @@ fn first_exact_owner_position_reports_original_elapsed_once() {
     let mut phases = StartMenuPhase::<2>::new();
     assert!(phases.arm(request(exact, 100)));
     assert!(!phases.arm(request(exact, 120)));
-    assert!(phases.first_position(owner(22, 1), 0x30102, 140).is_none());
-    assert!(phases.first_position(owner(21, 2), 0x30102, 140).is_none());
-    assert!(phases.first_position(exact, 0x30102, 99).is_none());
-    assert!(phases.first_position(exact, 0, 140).is_none());
+    let settled = StartMenuPositionCompletion::SettledImmediate { value: 1 };
+    assert!(phases
+        .observe_position(position(owner(22, 1), 21871, 140, settled))
+        .is_none());
+    assert!(phases
+        .observe_position(position(owner(21, 2), 21871, 140, settled))
+        .is_none());
+    assert!(phases
+        .observe_position(position(exact, 21871, 99, settled))
+        .is_none());
+    assert!(phases
+        .observe_position(StartMenuPositionEvent {
+            positioned_hwnd: 0,
+            ..position(exact, 21871, 140, settled)
+        })
+        .is_none());
 
-    let observed = phases.first_position(exact, 0x30102, 140).unwrap();
+    let observed = phases
+        .observe_position(StartMenuPositionEvent {
+            positioned_hwnd: 0x30102,
+            ..position(exact, 21871, 140, settled)
+        })
+        .unwrap();
     assert_eq!(observed.owner, exact);
     assert_eq!(observed.source_hwnd, 0x600fe);
     assert_eq!(observed.positioned_hwnd, 0x30102);
@@ -99,7 +131,156 @@ fn first_exact_owner_position_reports_original_elapsed_once() {
     assert_eq!(observed.request_at_100ns, 100);
     assert_eq!(observed.position_at_100ns, 140);
     assert_eq!(observed.elapsed_100ns, 40);
-    assert!(phases.first_position(exact, 0x30102, 145).is_none());
+    assert!(phases
+        .observe_position(position(exact, 21871, 145, settled))
+        .is_none());
+}
+
+#[test]
+fn explicit_immediate_settlement_keeps_the_existing_first_position_result() {
+    let exact = owner(21, 1);
+    let mut phases = StartMenuPhase::<1>::new();
+    assert!(phases.arm(request(exact, 100)));
+    let observed = phases
+        .observe_position(position(
+            exact,
+            21871,
+            380,
+            StartMenuPositionCompletion::SettledImmediate { value: 1 },
+        ))
+        .expect("settled immediate SetWindowPos");
+    assert_eq!(observed.owner, exact);
+    assert_eq!(observed.positioned_hwnd, 0x30100);
+    assert_eq!(observed.position_dispatch_id, 21871);
+    assert_eq!(observed.request_dispatch_id, 16869);
+    assert_eq!(observed.elapsed_100ns, 280);
+    assert!(phases
+        .observe_position(position(
+            exact,
+            21871,
+            390,
+            StartMenuPositionCompletion::SettledImmediate { value: 1 },
+        ))
+        .is_none());
+}
+
+#[test]
+fn retained_position_finishes_only_from_the_original_exact_dispatch() {
+    let exact = owner(21, 1);
+    let mut phases = StartMenuPhase::<1>::new();
+    assert!(phases.arm(request(exact, 100)));
+    assert!(phases
+        .observe_position(position(
+            exact,
+            21871,
+            380,
+            StartMenuPositionCompletion::Provisional { value: 1 },
+        ))
+        .is_none());
+    assert!(phases
+        .observe_position(position(
+            owner(22, 1),
+            21871,
+            390,
+            StartMenuPositionCompletion::SettledRetained { value: 1 },
+        ))
+        .is_none());
+    assert!(phases
+        .observe_position(position(
+            owner(21, 2),
+            21871,
+            390,
+            StartMenuPositionCompletion::SettledRetained { value: 1 },
+        ))
+        .is_none());
+    assert!(
+        phases
+            .observe_position(position(
+                exact,
+                21872,
+                390,
+                StartMenuPositionCompletion::SettledRetained { value: 1 },
+            ))
+            .is_none(),
+        "another dispatch cannot finish a provisional position"
+    );
+    assert!(phases
+        .observe_position(position(
+            exact,
+            21871,
+            390,
+            StartMenuPositionCompletion::Uncertain,
+        ))
+        .is_none());
+    assert!(phases
+        .observe_position(position(
+            exact,
+            0,
+            390,
+            StartMenuPositionCompletion::SettledRetained { value: 1 },
+        ))
+        .is_none());
+    assert!(phases
+        .observe_position(position(
+            exact,
+            21871,
+            390,
+            StartMenuPositionCompletion::SettledRetained { value: 0 },
+        ))
+        .is_none());
+    assert!(phases
+        .observe_position(StartMenuPositionEvent {
+            positioned_hwnd: 0x30102,
+            ..position(
+                exact,
+                21871,
+                390,
+                StartMenuPositionCompletion::SettledRetained { value: 1 },
+            )
+        })
+        .is_none());
+    let observed = phases
+        .observe_position(position(
+            exact,
+            21871,
+            400,
+            StartMenuPositionCompletion::SettledRetained { value: 1 },
+        ))
+        .expect("same exact dispatch settled once");
+    assert_eq!(observed.position_dispatch_id, 21871);
+    assert_eq!(observed.position_at_100ns, 380);
+    assert_eq!(observed.elapsed_100ns, 280);
+    assert!(phases
+        .observe_position(position(
+            exact,
+            21871,
+            410,
+            StartMenuPositionCompletion::SettledRetained { value: 1 },
+        ))
+        .is_none());
+}
+
+#[test]
+fn retained_settlement_without_a_provisional_candidate_cannot_finish() {
+    let exact = owner(21, 1);
+    let mut phases = StartMenuPhase::<1>::new();
+    assert!(phases.arm(request(exact, 100)));
+    assert!(phases
+        .observe_position(position(
+            exact,
+            21871,
+            400,
+            StartMenuPositionCompletion::SettledRetained { value: 1 },
+        ))
+        .is_none());
+    assert!(phases
+        .observe_position(position(
+            exact,
+            21871,
+            410,
+            StartMenuPositionCompletion::SettledImmediate { value: 1 },
+        ))
+        .is_some());
 }
 
 #[test]
@@ -116,7 +297,12 @@ fn request_budget_is_lifetime_bounded_even_after_completion_or_retirement() {
     assert!(!phases.arm(request(third, 30)));
     assert_eq!(
         phases
-            .first_position(second, 0x30102, 40)
+            .observe_position(position(
+                second,
+                21871,
+                40,
+                StartMenuPositionCompletion::SettledImmediate { value: 1 }
+            ))
             .unwrap()
             .elapsed_100ns,
         20

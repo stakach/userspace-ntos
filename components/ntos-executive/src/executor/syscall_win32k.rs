@@ -3960,6 +3960,30 @@ pub(super) unsafe fn syscall_win32k_route(
         );
         authenticated_handler_result = dispatch_return
             .and_then(nt_user_callback::DispatchReturn::handler_value);
+        if explorer_gui_client && lp.msg.m0 == NTUSER_SET_WINDOW_POS_SSN && !r.1 {
+            let refusal = if !set_window_pos_staged_stack {
+                Some(b"unstaged-tail".as_slice())
+            } else if !dispatch_entered
+                || !dispatch_context.is_some_and(|context| context.dispatch_id == dispatch_id)
+            {
+                Some(b"missing-dispatch-context".as_slice())
+            } else if r.0 == 0 {
+                Some(b"provisional-zero".as_slice())
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                start_menu_latency_trace::position_refusal(
+                    pi, current_tid, lp.msg.badge, dispatch_id, reason,
+                );
+            } else {
+                start_menu_latency_trace::positioned_window(
+                    &nt_handler, client.logical_caller, pi, current_tid, lp.msg.badge,
+                    a0, dispatch_id,
+                    nt_hosted_runtime::StartMenuPositionCompletion::Provisional { value: r.0 },
+                );
+            }
+        }
         trace_cursor_lookup_owner(
             "provider-return", client, lp.msg.m0, dispatch_id,
             dispatch_context.map(|context| context.lane),
@@ -4560,14 +4584,35 @@ pub(super) unsafe fn syscall_win32k_route(
             );
         }
     }
-    if explorer_gui_client && ok && st as u32 != 0
-        && lp.msg.m0 == NTUSER_SET_WINDOW_POS_SSN
-        && set_window_pos_stack_arg_count == set_window_pos_stack_args.len()
-    {
-        start_menu_latency_trace::positioned_window(
-            &nt_handler, pi, current_tid, lp.msg.badge, a0,
-            dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id),
-        );
+    if explorer_gui_client && lp.msg.m0 == NTUSER_SET_WINDOW_POS_SSN {
+        let refusal = if set_window_pos_stack_arg_count != set_window_pos_stack_args.len() {
+            Some(b"unstaged-tail".as_slice())
+        } else if !dispatch_entered
+            || !dispatch_context.is_some_and(|context| context.dispatch_id == dispatch_id)
+        {
+            Some(b"missing-dispatch-context".as_slice())
+        } else if !ok || sc.redirected_user_callback || sc.component_suspension_park_request {
+            Some(b"root-not-settled".as_slice())
+        } else if !direct_outputs_settled {
+            Some(b"output-not-settled".as_slice())
+        } else if authenticated_handler_result != Some(st) {
+            Some(b"handler-return-missing".as_slice())
+        } else if st == 0 {
+            Some(b"settled-zero".as_slice())
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            start_menu_latency_trace::position_refusal(
+                pi, current_tid, lp.msg.badge, dispatch_id, reason,
+            );
+        } else {
+            start_menu_latency_trace::positioned_window(
+                &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                a0, dispatch_id,
+                nt_hosted_runtime::StartMenuPositionCompletion::SettledImmediate { value: st },
+            );
+        }
     }
     if msg_syscall && ok && !sc.redirected_user_callback {
         let n = GUI_MESSAGE_DIAG_N.fetch_add(1, Ordering::Relaxed);

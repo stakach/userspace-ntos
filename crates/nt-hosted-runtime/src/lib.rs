@@ -97,8 +97,8 @@ pub use root_service_gap::{CounterDelta, HotIoCost, HotProcessCost, HotProcessDe
     HotProcessRank, RootGapBaselineBudget, RootGapObservation, RootRuntimeDelta,
     RootServiceGapLedger, classify_runtime_delta, exact_dispatch_generation, rank_hot_process_deltas,
     top_counter_deltas};
-pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPositionObservation,
-    StartMenuRequest};
+pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPositionCompletion,
+    StartMenuPositionEvent, StartMenuPositionObservation, StartMenuRequest};
 pub use root_gap_route::{GapFileRoute, GapIoDisposition, GapIoKind, GapIoObservation,
     GapRouteEntry, GapRouteKey, GapRouteSnapshot, GapRouteStats, RootGapRouteLedger};
 pub use setup_owner_census::{OwnerTableCost, SetupOwnerCensusGate, SetupOwnerIdentity,

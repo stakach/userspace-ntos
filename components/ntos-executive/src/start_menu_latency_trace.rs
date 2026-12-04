@@ -5,7 +5,8 @@
 use crate::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_hosted_runtime::{
-    RuntimeSample, SpanOwner, StartMenuPhase, StartMenuPositionObservation, StartMenuRequest,
+    RuntimeSample, SpanOwner, StartMenuPhase, StartMenuPositionCompletion, StartMenuPositionEvent,
+    StartMenuPositionObservation, StartMenuRequest,
 };
 
 const RUNTIME_ROWS: usize = 4;
@@ -34,6 +35,7 @@ struct RuntimeRow {
 static mut PHASES: StartMenuPhase<RUNTIME_ROWS> = StartMenuPhase::new();
 static mut RUNTIME: [Option<RuntimeRow>; RUNTIME_ROWS] = [None; RUNTIME_ROWS];
 static RUNTIME_READS_USED: AtomicU64 = AtomicU64::new(0);
+static POSITION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 /// Only outer root maintenance calls this: a native debug IPC inside a win32k
 /// callback could fault the provider while it owns the shared page.
@@ -247,27 +249,98 @@ pub(crate) fn copied_back_request(
     print_str(b"\n");
 }
 
+/// A refusal receipt is bounded and only names a currently admitted Start request.
+/// It reads no client state and does not mutate the window or callback lifetime.
+pub(crate) fn position_refusal(
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    reason: &'static [u8],
+) {
+    if !crate::serial_records::is_root_executor()
+        || !unsafe {
+            (&*core::ptr::addr_of!(RUNTIME))
+                .iter()
+                .flatten()
+                .any(|row| {
+                    row.owner.process_index == pi
+                        && row.owner.thread_id == tid
+                        && row.badge == badge
+                        && row.completion.is_none()
+                })
+        }
+        || POSITION_REFUSALS.fetch_add(1, Ordering::Relaxed) >= 24
+    {
+        return;
+    }
+    print_str(b"[start-menu-phase] refusal pi/tid/badge/dispatch/reason=");
+    for value in [pi as u64, tid, badge, dispatch_id] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(reason);
+    print_str(b"\n");
+}
+
 pub(crate) fn positioned_window(
     handler: &ExecNtHandler,
+    logical_caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
     pi: usize,
     tid: u64,
     badge: u64,
     positioned_hwnd: u64,
     dispatch_id: u64,
+    completion: StartMenuPositionCompletion,
 ) {
     if !crate::serial_records::is_root_executor() {
         return;
     }
-    let Some(owner) = handler.observed_span_owner(pi, tid, badge) else {
+    let Some(caller) = logical_caller else {
+        position_refusal(pi, tid, badge, dispatch_id, b"missing-logical-caller");
         return;
     };
+    if caller.pi() != pi
+        || u64::from(caller.thread().thread_id()) != tid
+        || caller.badge() != badge
+        || !handler.validate_provider_logical_caller(caller)
+        || handler.capture_process_identity(pi) != Some(caller.process())
+    {
+        position_refusal(pi, tid, badge, dispatch_id, b"changed-logical-caller");
+        return;
+    }
+    let Some(owner) = handler.observed_span_owner(pi, tid, badge) else {
+        position_refusal(pi, tid, badge, dispatch_id, b"missing-exact-owner");
+        return;
+    };
+    if caller.process().generation
+        != nt_user_host::process_identity::ProcessGeneration::Hosted(owner.process_generation)
+        || caller.thread().generation() != owner.thread_generation
+    {
+        position_refusal(pi, tid, badge, dispatch_id, b"changed-owner-generation");
+        return;
+    }
+    let at_100ns = monotonic_time_100ns();
     let Some(observation) = (unsafe {
-        (&mut *core::ptr::addr_of_mut!(PHASES)).first_position(
+        (&mut *core::ptr::addr_of_mut!(PHASES)).observe_position(StartMenuPositionEvent {
             owner,
             positioned_hwnd,
-            monotonic_time_100ns(),
-        )
+            position_dispatch_id: dispatch_id,
+            at_100ns,
+            completion,
+        })
     }) else {
+        if matches!(
+            completion,
+            StartMenuPositionCompletion::SettledRetained { .. }
+        ) {
+            position_refusal(pi, tid, badge, dispatch_id, b"retained-phase-refused");
+        } else if matches!(
+            completion,
+            StartMenuPositionCompletion::SettledImmediate { .. }
+        ) {
+            position_refusal(pi, tid, badge, dispatch_id, b"immediate-phase-refused");
+        }
         return;
     };
     if let Some(row) = unsafe {

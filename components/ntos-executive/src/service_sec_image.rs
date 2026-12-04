@@ -4120,6 +4120,40 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             dispatch.status,
         );
     }
+    if dispatch.ssn == NTUSER_SET_WINDOW_POS_SSN {
+        let original = dispatch.logical_caller;
+        let (pi, tid, badge) = original.map(|caller| (
+            caller.pi(), u64::from(caller.thread().thread_id()), caller.badge(),
+        )).unwrap_or((completion_pi, completion_tid, completion_badge));
+        let refusal = if live_gui_caller_role(nt_handler, original, completion_pi)
+            != Some(nt_exe_image::HostedProcessRole::InteractiveShell)
+        {
+            Some(b"retained-caller-not-live".as_slice())
+        } else if dispatch.dispatch_context.is_none_or(|context| context.dispatch_id == 0) {
+            Some(b"retained-dispatch-missing".as_slice())
+        } else if dispatch.dispatch_return
+            .and_then(nt_user_callback::DispatchReturn::handler_value) != Some(dispatch.status)
+        {
+            Some(b"retained-handler-return-missing".as_slice())
+        } else if dispatch.status == 0 || dispatch.args[0] == 0 {
+            Some(b"retained-zero-result".as_slice())
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            start_menu_latency_trace::position_refusal(
+                pi, tid, badge, dispatch.dispatch_context.map_or(0, |ctx| ctx.dispatch_id),
+                reason,
+            );
+        } else if let Some(context) = dispatch.dispatch_context {
+            start_menu_latency_trace::positioned_window(
+                nt_handler, original, pi, tid, badge, dispatch.args[0], context.dispatch_id,
+                nt_hosted_runtime::StartMenuPositionCompletion::SettledRetained {
+                    value: dispatch.status,
+                },
+            );
+        }
+    }
     CompletedEffect::Settled
 }
 
