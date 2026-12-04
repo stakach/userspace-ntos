@@ -30,7 +30,7 @@ static FIDELITY_POISONED: AtomicBool = AtomicBool::new(false);
 
 /// One physical-image slot. The win32k provider writes it without waiting for root; readers
 /// decline a contended or replaced witness. No provider-private WND pointer crosses the boundary.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct BeginPaintWitness {
     pub dispatch: u64,
     pub pi: u32,
@@ -87,15 +87,64 @@ struct ProbeMemory {
 struct ProbeSlot {
     busy: AtomicBool,
     attempted: AtomicBool,
+    transform_attempted: AtomicBool,
     memory: UnsafeCell<ProbeMemory>,
 }
 unsafe impl Sync for ProbeSlot {}
 static SCANOUT_PROBE: ProbeSlot = ProbeSlot {
     busy: AtomicBool::new(false), attempted: AtomicBool::new(false),
+    transform_attempted: AtomicBool::new(false),
     memory: UnsafeCell::new(ProbeMemory {
         identity: None, before: [0; MAX_SCANOUT_PIXELS], after: [0; MAX_SCANOUT_PIXELS],
     }),
 };
+
+/// Only the root-authenticated, same-text, owned-HDC scanout slot may authorize a
+/// provider-local transform read. The provider independently certifies the physical
+/// request owner; the two identities must agree before the HDC crosses this boundary.
+pub(crate) fn transform_probe_hdc(
+    dispatch: u64, hwnd: u64, owner: Option<nt_user_callback::ProviderPageIdentity>,
+) -> Option<u64> {
+    SCANOUT_PROBE.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+    let probe = unsafe { (*SCANOUT_PROBE.memory.get()).identity };
+    let Some(probe) = probe.filter(|probe| probe.dispatch == dispatch) else {
+        SCANOUT_PROBE.busy.store(false, Ordering::Release);
+        return None;
+    };
+    let first = !SCANOUT_PROBE.transform_attempted.swap(true, Ordering::AcqRel);
+    let witness = begin_paint_witness();
+    let valid = first && owner.is_some_and(|owner| {
+        owner.ssn == 0x1018 && owner.dispatch_id == dispatch
+            && owner.provider_domain != 0 && owner.provider_generation != 0
+            && owner.client_pi == probe.caller.pi
+            && u32::try_from(owner.process_id).ok() == Some(probe.caller.pid)
+            && owner.process_generation == probe.caller.process_generation
+            && owner.thread_id == probe.caller.tid
+            && owner.client_badge == probe.caller.badge
+            && probe.witness.pi == owner.client_pi
+            && probe.witness.generation == owner.process_generation
+            && probe.witness.tid == owner.thread_id
+            && probe.witness.hwnd == hwnd && probe.witness.hdc != 0
+            && probe.witness.dispatch < dispatch
+            && witness == Some(probe.witness)
+    });
+    SCANOUT_PROBE.busy.store(false, Ordering::Release);
+    if !valid {
+        if first {
+            emit(format_args!("[explorer-text-paint] phase=transform-refused dispatch={} reason=identity-or-witness", dispatch));
+        }
+        return None;
+    }
+    Some(probe.witness.hdc)
+}
+
+pub(crate) fn transform_probe_result(dispatch: u64, result: Result<[u32; 6], &'static str>) {
+    match result {
+        Ok(bits) => emit(format_args!("[explorer-text-paint] phase=transform dispatch={} m11={:#x} m12={:#x} m21={:#x} m22={:#x} dx={:#x} dy={:#x}",
+            dispatch, bits[0], bits[1], bits[2], bits[3], bits[4], bits[5])),
+        Err(reason) => emit(format_args!("[explorer-text-paint] phase=transform-refused dispatch={} reason={}", dispatch, reason)),
+    }
+}
 
 fn scanout_geometry() -> Option<((u64, u64, u64, u64), u64)> {
     let geometry = crate::active_framebuffer_geometry()?;

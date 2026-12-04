@@ -18014,6 +18014,15 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             provider_generation: provider.generation,
         })
     });
+    if user_origin && ssn == 0x1018 && flushed_records != 0 {
+        if let Some(hdc) = crate::explorer_text_paint_trace::transform_probe_hdc(
+            header.dispatch_id, a0, handler_owner,
+        ) {
+            crate::explorer_text_paint_trace::transform_probe_result(
+                header.dispatch_id, probe_gdi_world_to_device_transform(hdc, teb_context),
+            );
+        }
+    }
     trace_ntuser_real_return(b"owner", ssn, header.dispatch_id, 0,
                              handler_owner, false, false);
     let mut handler_return = None;
@@ -18178,6 +18187,62 @@ unsafe fn dispatch_gdi_batch_flush_callout(client_pi: u64, client_teb: u64) -> u
     }
 
     call_win32k_pe(routine, &[]) as u32 as u64
+}
+
+/// Read the exact paint DC's world-to-device matrix through LiberNT's registered
+/// NtGdiGetTransform service. This is a bounded diagnostic, never a draw receipt.
+unsafe fn probe_gdi_world_to_device_transform(
+    hdc: u64, teb_context: u64,
+) -> Result<[u32; 6], &'static str> {
+    const SSN_NT_GDI_GET_TRANSFORM: u64 = 0x10e0;
+    const GDI_WORLD_SPACE_TO_DEVICE_SPACE: u64 = 0x204;
+    if hdc == 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let Some((base, count, _)) = registered_win32k_service_metadata() else {
+        return Err("service-table-unavailable");
+    };
+    let Some(index) = SSN_NT_GDI_GET_TRANSFORM.checked_sub(WIN32K_SERVICE_BASE) else {
+        return Err("service-index");
+    };
+    if index >= u64::from(count)
+        || registered_win32k_provider_argc(SSN_NT_GDI_GET_TRANSFORM) != Some(3) {
+        return Err("service-arity-or-bounds");
+    }
+    let Some(entry) = index.checked_mul(8).and_then(|offset| base.checked_add(offset)) else {
+        return Err("service-table-overflow");
+    };
+    let handler = read_volatile(entry as *const u64);
+    if handler == 0 || !(WIN32K_CODE_VA..WIN32K_CODE_VA + WIN32K_IMAGE_BYTES).contains(&handler)
+        || read_volatile(WIN32K_SEH_FOREIGN_CALL16_VA as *const u64) == 0 {
+        return Err("service-handler-unavailable");
+    }
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let mut bits = [0u32; 6];
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[
+            hdc, GDI_WORLD_SPACE_TO_DEVICE_SPACE, bits.as_mut_ptr() as u64,
+        ])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged || result == 0 {
+        return Err("native-query-failed");
+    }
+    if !bits.iter().all(|bit| bit & 0x7f80_0000 != 0x7f80_0000) {
+        return Err("nonfinite-transform");
+    }
+    Ok(bits)
 }
 
 unsafe fn dispatch_win32_job_callout(job: u64, callout_type: u32, data: u64) -> u64 {
