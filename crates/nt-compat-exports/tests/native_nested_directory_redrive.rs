@@ -91,6 +91,81 @@ fn pending_close_requires_exact_retained_reply_before_restoring_nested_parent() 
 }
 
 #[test]
+fn pending_make_temporary_is_observed_as_an_owned_directory_effect() {
+    // KVM 47285898123: op 15 entered an Object Manager effect and its first
+    // poll returned Pending. The broker retained the effect and Reply, but the
+    // nested parent was quarantined because the pending observation was limited
+    // to Close. Check the native adapter, not just the shared classifier.
+    let file = syn::parse_file(BROKER).expect("native source parses");
+    let redrive = file.items.iter().find_map(|item| match item {
+        Item::Fn(item) if item.sig.ident == "redrive_effect_one" => Some(&item.block),
+        _ => None,
+    }).expect("directory effect redrive exists");
+
+    #[derive(Default)]
+    struct PendingObservation {
+        close_only: bool,
+        unguarded: usize,
+    }
+    impl<'ast> Visit<'ast> for PendingObservation {
+        fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+            let closes_only = matches!(&*expr.cond, Expr::Binary(binary)
+                if matches!(&binary.op, syn::BinOp::Eq(_))
+                    && matches!(&*binary.left, Expr::Field(field)
+                        if matches!(&field.member, syn::Member::Named(name) if name == "kind")
+                            && matches!(&*field.base, Expr::Path(path) if path.path.is_ident("work")))
+                    && matches!(&*binary.right, Expr::Path(path)
+                        if path.path.segments.last().is_some_and(|part| part.ident == "Close")));
+            let previous = self.close_only;
+            self.close_only |= closes_only;
+            self.visit_block(&expr.then_branch);
+            self.close_only = previous;
+            if let Some((_, otherwise)) = &expr.else_branch {
+                self.visit_expr(otherwise);
+            }
+        }
+
+        fn visit_expr_assign(&mut self, expr: &'ast syn::ExprAssign) {
+            if !self.close_only && matches!(&*expr.left, Expr::Unary(unary)
+                if matches!(&unary.op, syn::UnOp::Deref(_))
+                    && matches!(&*unary.expr, Expr::Path(path)
+                        if path.path.is_ident("polled_pending"))) {
+                self.unguarded += 1;
+            }
+            syn::visit::visit_expr_assign(self, expr);
+        }
+    }
+
+    let mut observation = PendingObservation::default();
+    observation.visit_block(redrive);
+    assert!(observation.unguarded > 0,
+        "a pending MakeTemporary poll must report its exact retained effect to the nested parent");
+
+    let classify = file.items.iter().find_map(|item| match item {
+        Item::Fn(item) if item.sig.ident == "redrive_nested_ready_outcome" => Some(&item.block),
+        _ => None,
+    }).expect("nested directory redrive exists");
+    struct CloseOnlySelection(bool);
+    impl<'ast> Visit<'ast> for CloseOnlySelection {
+        fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
+            if matches!(&expr.op, syn::BinOp::Eq(_))
+                && matches!(&*expr.left, Expr::Field(field)
+                    if matches!(&field.member, syn::Member::Named(name) if name == "kind")
+                        && matches!(&*field.base, Expr::Path(path) if path.path.is_ident("row")))
+                && matches!(&*expr.right, Expr::Path(path)
+                    if path.path.segments.last().is_some_and(|part| part.ident == "Close")) {
+                self.0 = true;
+            }
+            syn::visit::visit_expr_binary(self, expr);
+        }
+    }
+    let mut close_only = CloseOnlySelection(false);
+    close_only.visit_block(classify);
+    assert!(!close_only.0,
+        "a retained MakeTemporary effect must qualify as the observed owned pending row");
+}
+
+#[test]
 fn provider_ack_settles_the_exact_publish_reply_before_upload_retirement() {
     let dispatch = method_calls_in(BROKER, "dispatch");
     let redrive = calls_in(BROKER, "redrive_one");

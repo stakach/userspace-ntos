@@ -1,4 +1,4 @@
-//! Disk AddDevice must wait for its exact directory close completion (#618).
+//! Disk AddDevice must wait for its exact directory effect completion (#618).
 //!
 //! KVM 47263747972: a directory close retained route/lane/Reply/token while
 //! Object Manager request 260 was pending. Its first poll returned Pending, but
@@ -57,6 +57,25 @@ const SECOND_PENDING: EffectRow = EffectRow {
     reply_phase: NestedRetainedReplyPhase::Parked,
 };
 
+// KVM 47285898123 entered op 15 (MakeTemporary) for this exact Reply while Disk
+// AddDevice was parked. Object Manager request 270 was still pending at its first
+// poll; that owned wait must preserve the parent just as a canonical close does.
+const TEMPORARY_OWNER: Owner = Owner {
+    route: 1152921504606846997,
+    dispatch: (17, 1, 1728),
+    reply: 80693,
+    token: 145,
+};
+
+const TEMPORARY_PENDING: EffectRow = EffectRow {
+    owner: TEMPORARY_OWNER,
+    // Opaque fixture identity. The native log exposes request 270, not its object id.
+    object_identity: 0x100,
+    kind: EffectKind::MakeTemporary,
+    phase: NestedOwnedEffectPhase::CanonicalPending,
+    reply_phase: NestedRetainedReplyPhase::Parked,
+};
+
 fn owned_rows(before: &[EffectRow], after: &[EffectRow], uncertain_publication: bool)
     -> NestedChildRedrive
 {
@@ -71,6 +90,39 @@ fn exact_owned_pending_close_restores_parent_to_await_its_reply() {
     assert_eq!(outcome, NestedChildRedrive::OwnedPending);
     assert_eq!(outcome.decision(), NestedChildDecision::RestoreParent);
     assert_ne!(outcome, NestedChildRedrive::Waiting);
+}
+
+#[test]
+fn exact_owned_pending_make_temporary_restores_parent_to_await_its_reply() {
+    let outcome = nested_child_redrive_for_owned_effect_rows(
+        false, false, &[TEMPORARY_PENDING], &[TEMPORARY_PENDING],
+        Some(TEMPORARY_OWNER), false,
+    );
+    assert_eq!(outcome, NestedChildRedrive::OwnedPending);
+    assert_eq!(outcome.decision(), NestedChildDecision::RestoreParent);
+    assert_ne!(outcome, NestedChildRedrive::Waiting);
+}
+
+#[test]
+fn make_temporary_pending_requires_the_same_effect_and_parked_reply() {
+    let row = TEMPORARY_PENDING;
+    let owner = TEMPORARY_OWNER;
+    for changed in [
+        EffectRow { owner: Owner { route: owner.route + 1, ..owner }, ..row },
+        EffectRow { owner: Owner { dispatch: (17, 2, 1728), ..owner }, ..row },
+        EffectRow { owner: Owner { reply: owner.reply + 1, ..owner }, ..row },
+        EffectRow { owner: Owner { token: owner.token + 1, ..owner }, ..row },
+        EffectRow { object_identity: row.object_identity + 1, ..row },
+        EffectRow { reply_phase: NestedRetainedReplyPhase::ReplyEntered, ..row },
+        EffectRow { phase: NestedOwnedEffectPhase::Indeterminate, ..row },
+    ] {
+        assert_eq!(nested_child_redrive_for_owned_effect_rows(
+            false, false, &[row], &[changed], Some(owner), false,
+        ), NestedChildRedrive::Uncertain);
+    }
+    assert_eq!(nested_child_redrive_for_owned_effect_rows(
+        false, false, &[row], &[row], Some(owner), true,
+    ), NestedChildRedrive::Uncertain);
 }
 
 #[test]

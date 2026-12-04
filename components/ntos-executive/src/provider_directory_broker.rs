@@ -979,9 +979,7 @@ unsafe fn redrive_effect_one(
                 return true;
             }
             Ok(None) | Ok(Some(Publication::Pending)) => {
-                if work.kind == EffectKind::Close {
-                    *polled_pending = Some((effect_completion_owner(work), work.identity));
-                }
+                *polled_pending = Some((effect_completion_owner(work), work.identity));
                 return false;
             }
             Err(BackingError::NoEffect(status)) => {
@@ -1099,7 +1097,6 @@ pub(crate) unsafe fn redrive_nested_ready_outcome(
     let observed = polled_pending.and_then(|(owner, identity)| {
         before.as_ref()?.iter().any(|row| row.owner == owner
             && row.object_identity == identity
-            && row.kind == EffectKind::Close
             && row.phase == NestedOwnedEffectPhase::CanonicalPending)
             .then_some(owner)
     });
