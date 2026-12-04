@@ -73218,10 +73218,27 @@ pub(crate) unsafe fn trace_enclosed_lower_pnp_wait_readiness(
         route, dispatch, reply, token, sample);
 }
 
-pub(crate) unsafe fn redrive_nested_hosted_lower_pnp(handler: *mut ExecNtHandler) -> bool {
-    hosted_lower_pnp_work::redrive_nested_ready(handler)
-        || hosted_filter_fdo_work::redrive_nested_ready(handler)
-        || hosted_lower_power_work::redrive_nested_ready()
+pub(crate) unsafe fn redrive_nested_hosted_lower_pnp(
+    handler: *mut ExecNtHandler,
+) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::{fold_nested_child_redrive, NestedChildRedrive as Outcome};
+    let mut pass = None;
+    if hosted_lower_pnp_work::nested_work_ready() {
+        let outcome = hosted_lower_pnp_work::redrive_nested_ready(handler);
+        if outcome == Outcome::Progressed { return outcome; }
+        pass = fold_nested_child_redrive(pass, outcome);
+    }
+    if hosted_filter_fdo_work::nested_work_ready() {
+        let outcome = Outcome::from(hosted_filter_fdo_work::redrive_nested_ready(handler));
+        if outcome == Outcome::Progressed { return outcome; }
+        pass = fold_nested_child_redrive(pass, outcome);
+    }
+    if hosted_lower_power_work::nested_work_ready() {
+        let outcome = Outcome::from(hosted_lower_power_work::redrive_nested_ready());
+        if outcome == Outcome::Progressed { return outcome; }
+        pass = fold_nested_child_redrive(pass, outcome);
+    }
+    pass.unwrap_or(Outcome::Uncertain)
 }
 
 pub(crate) unsafe fn nested_hosted_start_fdo_ready() -> bool {

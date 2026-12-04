@@ -51,6 +51,9 @@ struct Work {
     source_released: bool,
     cancel_requested: bool,
     worker_preparation_attempt: Option<WorkerPreparationAttempt>,
+    /// Set only by this attempt's typed provider NotEntered Busy result. A prior
+    /// prepared row or an unchanged progress snapshot is not a no-effect witness.
+    no_entry_busy_this_attempt: bool,
 }
 
 struct RetainedAck {
@@ -433,6 +436,7 @@ pub(super) unsafe fn submit(
         source_released: false,
         cancel_requested: false,
         worker_preparation_attempt: None,
+        no_entry_busy_this_attempt: false,
     };
     let index = if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -693,6 +697,7 @@ impl Work {
                 self.initial_status = Some(status_for_forward(error));
                 self.prepared = Some(prepared);
                 if self.initial_status == Some(STATUS_DEVICE_BUSY_LOCAL) {
+                    self.no_entry_busy_this_attempt = true;
                     static BUSY_SAMPLES: AtomicU64 = AtomicU64::new(0);
                     let sample = BUSY_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
                     if sample <= 16 || sample.is_power_of_two() {
@@ -973,11 +978,15 @@ impl Work {
     }
 }
 
-unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {
+unsafe fn redrive_one(
+    handler: *mut ExecNtHandler,
+    nested_ready_only: bool,
+) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 {
-        return false;
+        return Outcome::Uncertain;
     }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
     let Some((index, mut work)) = (0..count).find_map(|step| {
@@ -999,14 +1008,14 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             .take()
             .map(|work| (index, work))
     }) else {
-        return false;
+        return Outcome::Uncertain;
     };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING))
         .try_reserve(1)
         .is_err()
     {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        return false;
+        return Outcome::Uncertain;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
         index,
@@ -1016,9 +1025,17 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     let before = nested_ready_only.then(||
         (work.nested_progress_state(), work.worker_progress_state()));
+    work.no_entry_busy_this_attempt = false;
     let done = work.advance(handler, index);
     let progressed = !nested_ready_only || done || before != Some((
         work.nested_progress_state(), work.worker_progress_state()));
+    let no_entry_busy = nested_ready_only && !progressed
+        && work.no_entry_busy_this_attempt
+        && work.prepared.is_some()
+        && work.initial_status == Some(STATUS_DEVICE_BUSY_LOCAL)
+        && work.retained.is_none() && work.terminal.is_none()
+        && !work.reply_entered && !work.source_released && !work.cancel_requested;
+    work.no_entry_busy_this_attempt = false;
     if !done {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
     }
@@ -1028,7 +1045,9 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             .map(|row| row.0),
         Some(index)
     );
-    progressed
+    if progressed { Outcome::Progressed }
+    else if no_entry_busy { Outcome::Waiting }
+    else { Outcome::Uncertain }
 }
 
 pub(super) unsafe fn redrive(handler: *mut ExecNtHandler) {
@@ -1049,7 +1068,9 @@ pub(super) unsafe fn nested_work_ready() -> bool {
         })
 }
 
-pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
+pub(super) unsafe fn redrive_nested_ready(
+    handler: *mut ExecNtHandler,
+) -> nt_component_suspension::NestedChildRedrive {
     redrive_one(handler, true)
 }
 
