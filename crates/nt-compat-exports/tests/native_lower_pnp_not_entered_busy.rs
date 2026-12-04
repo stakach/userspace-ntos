@@ -86,7 +86,7 @@ mod nt_component_suspension {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum NestedChildRedrive { Progressed, Waiting, Uncertain }
 }
-const STATUS_DEVICE_BUSY_LOCAL: i32 = 0xc000_0011u32 as i32;
+const STATUS_DEVICE_BUSY_LOCAL: i32 = 0x8000_0011u32 as i32;
 struct Source;
 impl Source { fn source_irp_address(&self) -> u64 { 61 } }
 struct Work {
@@ -170,6 +170,13 @@ fn entered_or_reply_effect_cannot_be_recast_as_waiting() {
 
         let mut owner = work(true);
         owner.reply_entered = true;
+        WORK.push(Some(owner));
+        assert_eq!(redrive_one(std::ptr::null_mut(), true),
+            nt_component_suspension::NestedChildRedrive::Uncertain);
+        WORK.clear();
+
+        let mut owner = work(true);
+        owner.initial_status = Some(0xc000_000du32 as i32);
         WORK.push(Some(owner));
         assert_eq!(redrive_one(std::ptr::null_mut(), true),
             nt_component_suspension::NestedChildRedrive::Uncertain);
