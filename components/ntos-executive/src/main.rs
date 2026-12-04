@@ -17008,6 +17008,17 @@ unsafe fn client_reply_on(
     r3: u64,
 ) -> bool {
     if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(reply_cptr) {
+        if start_menu_latency_trace::has_parked_reply_candidate(reply_cptr) {
+            // The cap is only a cheap observer prefilter. The receipt names the
+            // admitted Call; the diagnostic matches its complete handoff key.
+            let status_shape = msginfo == 1;
+            let send_started_100ns = monotonic_time_100ns();
+            let observation = client_reply_on_observed(reply_cptr, msginfo, r0, r1, r2, r3);
+            start_menu_latency_trace::observe_parked_reply(
+                reply_cptr, status_shape, r0, send_started_100ns, observation,
+            );
+            return observation.delivered();
+        }
         let delivered = spawn_hosts::shared_ingress::owner::runtime::reply_hosted(
             reply_cptr, msginfo, [r0, r1, r2, r3],
         ).is_ok();

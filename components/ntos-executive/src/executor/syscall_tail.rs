@@ -950,6 +950,9 @@ pub(super) unsafe fn syscall_tail(
     // A contended synchronous File has referenced its canonical route but has not created
     // an IRP. Transfer the live syscall reply into the FIFO acquisition owner.
     if sc.synchronous_file_wait_parked {
+        if let Some(token) = sc.start_timing_token {
+            start_menu_latency_trace::file_parked(token);
+        }
         let _ = finalize_service_loop_state(&mut nt_handler);
         let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
         let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
@@ -1026,6 +1029,9 @@ pub(super) unsafe fn syscall_tail(
     if let Some(transfer) = sc.transfer_native_file_target.take() {
         match unsafe { crate::native_file_target_open_work::park(&mut nt_handler, transfer) } {
             Ok(()) => {
+                if let Some(token) = sc.start_timing_token {
+                    start_menu_latency_trace::file_parked(token);
+                }
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
                 )?;
@@ -1048,6 +1054,9 @@ pub(super) unsafe fn syscall_tail(
     if let Some(transfer) = sc.transfer_native_directory_open.take() {
         match unsafe { crate::native_directory_open_work::park(&mut nt_handler, transfer) } {
             Ok(()) => {
+                if let Some(token) = sc.start_timing_token {
+                    start_menu_latency_trace::file_parked(token);
+                }
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
                 )?;
@@ -1070,6 +1079,9 @@ pub(super) unsafe fn syscall_tail(
     if let Some(transfer) = sc.transfer_native_directory_effect.take() {
         match unsafe { crate::native_directory_effect_work::park(&mut nt_handler, transfer) } {
             Ok(()) => {
+                if let Some(token) = sc.start_timing_token {
+                    start_menu_latency_trace::file_parked(token);
+                }
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
                 )?;
@@ -1115,6 +1127,11 @@ pub(super) unsafe fn syscall_tail(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
             )?;
         }
+        if wait_for_completion {
+            if let Some(token) = sc.start_timing_token {
+                start_menu_latency_trace::file_parked(token);
+            }
+        }
         // The manager may already hold the terminal result (for example a completion
         // published during the post-dispatch pump after early ownership publication).
         let _ = pending_file_io_redrive_all(&mut nt_handler);
@@ -1136,6 +1153,9 @@ pub(super) unsafe fn syscall_tail(
     }
     if let Some((pending, reservation)) = sc.transfer_file_cleanup_wait.take() {
         if file_cleanup_wait_transfer(&mut nt_handler, pending, reservation) {
+            if let Some(token) = sc.start_timing_token {
+                start_menu_latency_trace::file_parked(token);
+            }
             trace_indefinite_wait_park(
                 &nt_handler,
                 lp.msg.badge,
@@ -1166,6 +1186,9 @@ pub(super) unsafe fn syscall_tail(
     }
     if let Some((pending, reservation)) = sc.transfer_file_irp_drain.take() {
         file_irp_drain_transfer(pending, reservation);
+        if let Some(token) = sc.start_timing_token {
+            start_menu_latency_trace::file_parked(token);
+        }
         trace_indefinite_wait_park(
             &nt_handler,
             lp.msg.badge,

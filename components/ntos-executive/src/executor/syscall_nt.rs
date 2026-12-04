@@ -939,6 +939,14 @@ pub(super) unsafe fn syscall_nt_route(
                 let waiter_tid = nt_handler.current_tid;
                 let apc_interrupted =
                     reconcile_user_apc_file_wait(&mut nt_handler, waiter_tid);
+                if apc_interrupted {
+                    // The APC owner can send its zero-word Reply inside this call,
+                    // before the shared tail classifies a parked File status. Its
+                    // timing has no terminal NTSTATUS to pair with that send.
+                    if let Some(token) = sc.start_timing_token.take() {
+                        start_menu_latency_trace::abandon_unobserved(token);
+                    }
+                }
                 if !apc_interrupted {
                     trace_smss_file_busy_wait(waiter);
                     trace_indefinite_wait_park(

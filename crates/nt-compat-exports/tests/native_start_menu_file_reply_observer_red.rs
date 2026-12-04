@@ -1,0 +1,154 @@
+//! A Start-thread File syscall may leave the root tail with its exact Call parked.
+//! The later owner can change, but a newly acknowledged physical Reply must still
+//! settle the original admission. Reusing the numeric Reply cap is not identity.
+
+const TAIL: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_tail.rs");
+const NT: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_nt.rs");
+const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+const TRACE: &str = include_str!("../../../components/ntos-executive/src/start_menu_latency_trace.rs");
+const HOSTED: &str = include_str!("../../../components/ntos-executive/src/component_ingress_hosted.rs");
+
+fn braced_body<'a>(source: &'a str, anchor: &str) -> &'a str {
+    let after_anchor = source.split_once(anchor).expect(anchor).1;
+    let mut depth = 1;
+    for (offset, byte) in after_anchor.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 { return &after_anchor[..offset]; }
+            }
+            _ => {}
+        }
+    }
+    panic!("unclosed branch after {anchor}");
+}
+
+fn function<'a>(source: &'a str, signature: &str) -> &'a str {
+    let after = source.split_once(signature).expect(signature).1;
+    let (_, body) = after.split_once('{').expect("function body");
+    braced_body(body, "")
+}
+
+fn must_precede(body: &str, first: &str, second: &str, reason: &str) {
+    let first_at = body.find(first).unwrap_or_else(|| panic!("missing {first}: {reason}"));
+    let second_at = body.find(second).unwrap_or_else(|| panic!("missing {second}: {reason}"));
+    assert!(first_at < second_at, "{reason}");
+}
+
+fn exact_park_before(body: &str, later: &str, route: &str) {
+    assert!(body.contains("if let Some(token) = sc.start_timing_token"),
+        "{route} must use the token from this admitted syscall");
+    must_precede(body, "start_menu_latency_trace::file_parked(token)", later,
+        &format!("{route} must classify the successful park before reentry or redrive"));
+}
+
+#[test]
+fn every_file_tail_handoff_classifies_the_exact_park_before_a_possible_reply() {
+    let tail = function(TAIL, "unsafe fn syscall_tail(");
+    let file_parked = function(TRACE, "pub(crate) fn file_parked(");
+    assert!(file_parked.contains("if !wait_parked(token)"),
+        "the shared File handoff must register only a successfully classified parked Call");
+
+    let acquired = braced_body(tail, "if sc.synchronous_file_wait_parked {");
+    exact_park_before(acquired, "finalize_service_loop_state(", "synchronous File acquisition");
+
+    for (anchor, route) in [
+        ("if let Some(transfer) = sc.transfer_native_file_target.take() {", "file target lookup"),
+        ("if let Some(transfer) = sc.transfer_native_directory_open.take() {", "directory open"),
+        ("if let Some(transfer) = sc.transfer_native_directory_effect.take() {", "directory effect"),
+    ] {
+        let outer = braced_body(tail, anchor);
+        let accepted = braced_body(outer, "Ok(()) => {");
+        exact_park_before(accepted, "receive(", route);
+        let rejected = outer.split_once("Err(status) =>").expect("no-effect refusal stays direct").1;
+        assert!(!rejected.contains("start_menu_latency_trace::file_parked(token)"),
+            "{route} refusal must not invent a parked Call");
+    }
+
+    let published = braced_body(tail, "if let Some(published) = sc.published_file_io.take() {");
+    let (before_redrive, after_redrive) = published.split_once("pending_file_io_redrive_all(")
+        .expect("published File must redrive its completion owner");
+    let classify = braced_body(before_redrive, "if wait_for_completion {");
+    assert!(classify.contains("if let Some(token) = sc.start_timing_token")
+        && classify.contains("start_menu_latency_trace::file_parked(token)"),
+        "only a waiting published File may park the exact admitted Start token before redrive");
+    assert!(after_redrive.contains("if wait_for_completion {")
+        && after_redrive.contains("receive("),
+        "the parked File caller must receive another event after redrive");
+
+    let cleanup = braced_body(tail, "if let Some((pending, reservation)) = sc.transfer_file_cleanup_wait.take() {");
+    let committed_cleanup = braced_body(cleanup,
+        "if file_cleanup_wait_transfer(&mut nt_handler, pending, reservation) {");
+    exact_park_before(committed_cleanup, "file_cleanup_redrive_all(", "File cleanup wait");
+
+    let drain = braced_body(tail, "if let Some((pending, reservation)) = sc.transfer_file_irp_drain.take() {");
+    exact_park_before(drain, "pending_file_io_redrive_all(", "File IRP drain");
+}
+
+#[test]
+fn shared_hosted_status_reply_observes_physical_ack_with_full_admission_identity() {
+    let client_reply = function(MAIN, "unsafe fn client_reply_on(");
+    let hosted = braced_body(client_reply,
+        "if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(reply_cptr) {");
+    assert!(hosted.contains("start_menu_latency_trace::"),
+        "a parked File Reply must reach the Start timing observer through the shared send seam");
+    assert!(hosted.contains("reply_hosted_observed(") || hosted.contains("client_reply_on_observed("),
+        "the diagnostic path must request a typed receipt from the physical hosted Reply");
+    assert!(hosted.contains("reply_hosted("),
+        "ordinary hosted Replies must retain their existing fast path");
+
+    let observed = function(HOSTED, "pub(crate) unsafe fn reply_hosted_observed(");
+    assert!(observed.contains("reply_hosted_inner(") && observed.contains("true"),
+        "the observed wrapper must use the same physical Reply implementation");
+    let inner = function(HOSTED, "unsafe fn reply_hosted_inner(");
+    assert!(inner.contains("HandoffKey::new(row.binding, call.admission_key())"),
+        "the receipt must include the retained Call's binding and admission, not its cap alone");
+    assert!(inner.contains("HostedReplyTimingReceipt::AlreadyAcknowledged")
+        && inner.contains("HostedReplyTimingReceipt::NewlyAcknowledged"),
+        "an idempotent Reply must not be mistaken for a new physical acknowledgement");
+
+    let token = TRACE.split_once("struct StartCallTimingToken {")
+        .expect("value-only exact timing token").1;
+    assert!(token.split_once('}').expect("token body").0.contains("HandoffKey"),
+        "the timing row must retain the full physical key across a File park");
+    let send_result = function(TRACE, "pub(crate) fn reply_send_result(");
+    assert!(send_result.contains("NewlyAcknowledged(key) if key == token.key"),
+        "a cap reused by a different admission or binding must not confirm the old row");
+    assert!(send_result.contains("AlreadyAcknowledged")
+        && send_result.contains("UnverifiedDelivered")
+        && send_result.contains("Refused"),
+        "only a newly acknowledged exact Call may contribute confirmed timing");
+}
+
+#[test]
+fn retry_and_apc_reply_shapes_cannot_be_reported_as_terminal_file_statuses() {
+    let status = function(MAIN, "unsafe fn reply_parked_syscall(");
+    assert!(status.contains("client_reply_on(reply_cptr, 1, status"),
+        "one-word parked File replies carry an NTSTATUS");
+    let retry = function(MAIN, "unsafe fn reply_parked_syscall_retry(");
+    assert!(retry.contains("retry.length()") && retry.contains("retry.words()"),
+        "retry replies carry a wider reentry envelope");
+    let apc = include_str!("../../../components/ntos-executive/src/current_apc.rs");
+    assert!(apc.contains("client_reply_on(cap, 0, 0, 0, 0, 0)"),
+        "current APC sends have no NTSTATUS word");
+
+    let hosted = braced_body(function(MAIN, "unsafe fn client_reply_on("),
+        "if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(reply_cptr) {");
+    assert!(hosted.contains("msginfo == 1") || hosted.contains("msginfo != 1"),
+        "only a one-word status Reply may be classified Terminal or Pending; retry/APC must remain unclassified");
+}
+
+#[test]
+fn pre_tail_file_apc_retires_unclassifiable_start_timing_before_the_tail_park() {
+    let nt = function(NT, "unsafe fn syscall_nt_route(");
+    let acquired = braced_body(nt, "if synchronous_file_wait_park(waiter, reservation) {");
+    must_precede(acquired,
+        "reconcile_user_apc_file_wait(&mut nt_handler, waiter_tid)",
+        "if !apc_interrupted {",
+        "the immediate APC check runs before the ordinary File wait tail");
+    let interrupted = braced_body(acquired, "if apc_interrupted {");
+    assert!(interrupted.contains("sc.start_timing_token.take()")
+        && interrupted.contains("start_menu_latency_trace::abandon_unobserved(token)"),
+        "a pre-tail APC send has no one-word status and must retire only its diagnostic row");
+}

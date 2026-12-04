@@ -38,6 +38,9 @@ struct RuntimeRow {
 static mut PHASES: StartMenuPhase<RUNTIME_ROWS> = StartMenuPhase::new();
 static mut RUNTIME: [Option<RuntimeRow>; RUNTIME_ROWS] = [None; RUNTIME_ROWS];
 static mut CALL_TIMING: StartThreadCallTiming<CALL_SLOTS, CALL_TOP> = StartThreadCallTiming::new();
+// Root-owned diagnostic correlation only. A numeric Reply cap selects an observed
+// send, but only the complete physical handoff key can select a timing row.
+static mut PARKED_CALL_TOKENS: [Option<StartCallTimingToken>; CALL_SLOTS] = [None; CALL_SLOTS];
 static RUNTIME_READS_USED: AtomicU64 = AtomicU64::new(0);
 static POSITION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static CALL_ORDINALS: AtomicU64 = AtomicU64::new(0);
@@ -224,15 +227,110 @@ pub(crate) fn callback_redirect_parked(token: StartCallTimingToken) {
 
 /// The dispatcher waiter owns the retained Reply after the root park commits.
 /// This runs before the immediate readiness recheck can send that Reply.
-pub(crate) fn wait_parked(token: StartCallTimingToken) {
+pub(crate) fn wait_parked(token: StartCallTimingToken) -> bool {
     if !crate::serial_records::is_root_executor() {
-        return;
+        return false;
     }
     if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).park_returned(
         token.call, monotonic_time_100ns(),
     ) } {
         if refusal != TimingRefusal::Unarmed {
             timing_refusal(b"wait-park", refusal);
+        }
+        false
+    } else {
+        true
+    }
+}
+
+/// File completions use the shared hosted Reply path. Register only a File
+/// whose exact timing row successfully crossed into HandlerParked.
+pub(crate) fn file_parked(token: StartCallTimingToken) {
+    if !wait_parked(token) {
+        return;
+    }
+    let existing = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS)).iter().flatten()
+        .find(|candidate| candidate.key == token.key).copied() };
+    if let Some(existing) = existing {
+        if existing.call != token.call {
+            // One physical admission cannot authorize two diagnostic rows.
+            abandon_unobserved(token);
+            timing_refusal(b"file-park-duplicate", TimingRefusal::InvalidIdentity);
+        }
+        return;
+    }
+    let slot = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS))
+        .iter().position(Option::is_none) };
+    let Some(slot) = slot else {
+        // The diagnostic cannot later associate this parked Call with a physical
+        // send. Retire only its timing row; the native Reply remains untouched.
+        abandon_unobserved(token);
+        timing_refusal(b"file-park-map", TimingRefusal::Capacity);
+        return;
+    };
+    unsafe { (&mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS))[slot] = Some(token); }
+}
+
+/// Cap comparison only decides whether to request a typed native receipt. It
+/// never identifies a Call or authorizes a timing transition.
+pub(crate) fn has_parked_reply_candidate(reply: u64) -> bool {
+    crate::serial_records::is_root_executor() && unsafe {
+        (&*core::ptr::addr_of!(PARKED_CALL_TOKENS)).iter().flatten()
+            .any(|token| token.call.reply_key().reply() == reply)
+    }
+}
+
+/// The shared hosted Reply path calls this after its physical send. A successful
+/// send names the exact retained Call; refused or unverified sends do not.
+pub(crate) fn observe_parked_reply(
+    reply: u64,
+    status_shape: bool,
+    status: u64,
+    send_started_100ns: u64,
+    observation: crate::ClientReplyTimingObservation,
+) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    let crate::ClientReplyTimingObservation::NewlyAcknowledged(key) = observation else {
+        return;
+    };
+    if key.admission().reply() != reply {
+        return;
+    }
+    let token = {
+        let slots = unsafe { &mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS) };
+        let mut exact = slots.iter().enumerate().filter_map(|(index, entry)| {
+            entry.as_ref().filter(|token| token.key == key)
+                .map(|token| (index, *token))
+        });
+        let Some((slot, token)) = exact.next() else {
+            return;
+        };
+        // Duplicate diagnostic rows for one physical admission are not authority.
+        if exact.next().is_some() {
+            return;
+        }
+        slots[slot] = None;
+        token
+    };
+    if !status_shape {
+        // APC and wide retry envelopes carry no one-word terminal File status.
+        abandon_unobserved(token);
+        return;
+    }
+    if parked_reply_ready_at(token, status, send_started_100ns) {
+        reply_send_result(token, observation);
+    } else {
+        abandon_unobserved(token);
+    }
+}
+
+fn remove_parked_token(token: StartCallTimingToken) {
+    let slots = unsafe { &mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS) };
+    for entry in slots.iter_mut() {
+        if entry.is_some_and(|candidate| candidate.call == token.call && candidate.key == token.key) {
+            *entry = None;
         }
     }
 }
@@ -243,17 +341,24 @@ pub(crate) fn parked_reply_ready(token: StartCallTimingToken, status: u64) {
     if !crate::serial_records::is_root_executor() {
         return;
     }
+    let _ = parked_reply_ready_at(token, status, monotonic_time_100ns());
+}
+
+fn parked_reply_ready_at(token: StartCallTimingToken, status: u64, at_100ns: u64) -> bool {
     let outcome = if status as u32 == nt_status::NtStatus::PENDING.raw() as u32 {
         SettledState::Pending
     } else {
         SettledState::Terminal
     };
     if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).settle_parked(
-        token.call, outcome, monotonic_time_100ns(),
+        token.call, outcome, at_100ns,
     ) } {
         if refusal != TimingRefusal::Unarmed {
             timing_refusal(b"wait-reply-ready", refusal);
         }
+        false
+    } else {
+        true
     }
 }
 
@@ -286,6 +391,7 @@ pub(crate) fn reply_send_result(
     if !crate::serial_records::is_root_executor() {
         return;
     }
+    remove_parked_token(token);
     let timing = unsafe { &mut *core::ptr::addr_of_mut!(CALL_TIMING) };
     let now = monotonic_time_100ns();
     let result = match observation {
@@ -317,6 +423,7 @@ pub(crate) fn abandon_unobserved(token: StartCallTimingToken) {
     if !crate::serial_records::is_root_executor() {
         return;
     }
+    remove_parked_token(token);
     if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING))
         .abandon_unobserved(token.call, monotonic_time_100ns()) }
     {
@@ -338,6 +445,14 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
             return;
         }
     };
+    for entry in unsafe { (&mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS)).iter_mut() } {
+        if entry.is_some_and(|token| token.call.owner() == owner
+            && token.call.badge() == badge
+            && token.call.request_dispatch_id() == request_dispatch_id)
+        {
+            *entry = None;
+        }
+    }
     print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms/missing-exact-admissions/early-exits=");
     for value in [
         owner.process_index as u64,
