@@ -77,13 +77,23 @@ fn unreserved_running_lane_selects_only_one_retryable_physical_start() {
 fn unreserved_root_gate_drives_exact_running_start_before_idle_receive() {
     let running = route(39);
     let owned = StartChildCandidate {
-        ticket: 18, route: running, child_ready: false,
-        parent_retryable: true, refused_at_epoch: None,
+        ticket: 18,
+        route: running,
+        child_ready: false,
+        parent_retryable: true,
+        refused_at_epoch: None,
     };
-    let unrelated = StartChildCandidate { ticket: 17, route: route(17), ..owned };
+    let unrelated = StartChildCandidate {
+        ticket: 17,
+        route: route(17),
+        ..owned
+    };
     assert_eq!(
         select_exact_running_start_parent(running, &[unrelated, owned]),
-        AddDeviceStartPrerequisite::DriveExactStartParent { ticket: 18, route: running },
+        AddDeviceStartPrerequisite::DriveExactStartParent {
+            ticket: 18,
+            route: running
+        },
     );
     assert_eq!(
         select_exact_running_start_parent(running, &[unrelated, owned, owned]),
@@ -92,21 +102,40 @@ fn unreserved_root_gate_drives_exact_running_start_before_idle_receive() {
     );
 
     let backend = include_str!("../../../components/ntos-executive/src/hosted_backend_pumps.rs");
-    let physical = backend.split("fn running_start_physical_matches(").nth(1)
+    let physical = backend
+        .split("fn running_start_physical_matches(")
+        .nth(1)
         .expect("native exact START candidate guard")
-        .split("\n}").next().expect("guard body");
-    for check in ["physical.dispatch == dispatch", "physical.reply_cap == reply",
-        "physical.tcb == source.tcb", "physical.pml4 == source.pml4"] {
-        assert!(physical.contains(check), "changed physical identity must refuse: {check}");
+        .split("\n}")
+        .next()
+        .expect("guard body");
+    for check in [
+        "physical.dispatch == dispatch",
+        "physical.reply_cap == reply",
+        "physical.tcb == source.tcb",
+        "physical.pml4 == source.pml4",
+    ] {
+        assert!(
+            physical.contains(check),
+            "changed physical identity must refuse: {check}"
+        );
     }
 
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
-    let gate = service.split("unsafe fn running_lane_gate(").nth(1)
+    let gate = service
+        .split("unsafe fn running_lane_gate(")
+        .nth(1)
         .expect("native running-lane gate")
-        .split("\nfn trace_running_lane_gate(").next().expect("gate body");
-    let settled_unreserved = gate.split("// A retained START parent may still own this lane").nth(1)
+        .split("\nfn trace_running_lane_gate(")
+        .next()
+        .expect("gate body");
+    let settled_unreserved = gate
+        .split("// A retained START parent may still own this lane")
+        .nth(1)
         .expect("settled CONNECT branch")
-        .split("if let Some(turn) = add_device {").next().expect("unreserved branch");
+        .split("if let Some(turn) = add_device {")
+        .next()
+        .expect("unreserved branch");
     assert!(settled_unreserved.contains("running_start_parent_candidates(")
         && settled_unreserved.contains("select_exact_running_start_parent(")
         && settled_unreserved.contains("run_one_exact_running_start_parent_step("),
