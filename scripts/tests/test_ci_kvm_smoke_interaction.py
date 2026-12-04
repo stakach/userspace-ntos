@@ -2189,6 +2189,62 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual([events[0]["data"]["down"]
                           for events, _pause in self.performed[-1]], [True, False])
 
+    def test_verified_click_waits_for_initial_busy_cursor_to_recover_after_thirty_seconds(self):
+        # KVM 47375547422: the first 34 aim frames were a blue spinner. A real
+        # arrow appeared 20.61s after the 30s timeout, still within the 90s
+        # busy-cursor ceiling. Only fresh, stable arrow frames may authorize input.
+        target = (925, 100)
+        busy_frames = 42  # the 0.8s still-frame waits cross the old 30s deadline
+        observations = iter(
+            [CursorProof((914 + attempt % 7, 89 + attempt % 6),
+                         f"busy-{attempt}.ppm", f"busy-sha-{attempt}",
+                         (14 + attempt % 9, 16 + attempt % 7), 0)
+             for attempt in range(busy_frames)]
+            + [CursorProof(target, "arrow.ppm", "arrow-sha", (11, 21), 110),
+               CursorProof(target, "arrow-still.ppm", "arrow-still-sha",
+                           (11, 21), 110)])
+        actions = []
+        observed = []
+
+        def perform(batches):
+            actions.append((len(observed), self.clock.now, batches))
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def probe(_before, _after, _target):
+            proof = next(observations)
+            observed.append(proof)
+            return proof
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(
+            script, perform, self.captured.append, self.log, self.clock,
+            cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+
+        self.assertNotIn("guest cursor did not settle within bounded time",
+                         self.log.read_text())
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.finished)
+        self.assertGreater(self.clock.now, 30)
+        self.assertLess(self.clock.now, 90)
+        self.assertEqual(len(runner.cursor_receipts), busy_frames + 2)
+        self.assertTrue(all(receipt["achromatic_pixels"] == 0
+                            for receipt in runner.cursor_receipts[:busy_frames]))
+        buttons = [(proof_count, at, event["data"]["down"])
+                   for proof_count, at, batches in actions for events, _pause in batches
+                   for event in events if event["type"] == "btn"]
+        self.assertEqual([(proof_count, down) for proof_count, _at, down in buttons],
+                         [(busy_frames + 2, True), (busy_frames + 2, False)])
+        self.assertTrue(all(at >= 30 for _proof_count, at, _down in buttons))
+        self.assertTrue(all(rel_sum(batches) == (0, 0)
+                            for proof_count, _at, batches in actions
+                            if 0 < proof_count < busy_frames + 2))
+
     def test_verified_click_adopts_stable_ibeam_after_arrow_enters_edit(self):
         target = (100, 690)
         proofs = iter((CursorProof((95, 678), "arrow.ppm", "arrow-sha", (11, 21), 110),

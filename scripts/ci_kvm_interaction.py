@@ -53,9 +53,9 @@ MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before rem
 # remains off target. Re-pin once and require fresh measurements before a press.
 MAX_CURSOR_REBASELINES = 1
 CURSOR_REBASELINE_MISSES = 3
-# A previously measured arrow may turn into the guest's animated busy ring at
-# the target. Extend only passive observation; no movement or button is allowed
-# until two fresh arrow receipts recover at the exact target.
+# Explorer may show its animated busy ring at the desktop pointer target before
+# the first arrow, or after a measured arrow. Extend only passive observation;
+# no movement or button is allowed until two fresh arrow receipts recover.
 BUSY_CURSOR_SETTLE_SECONDS = 90
 BUSY_CURSOR_MAX_SAMPLES = 128
 BUSY_CURSOR_TARGET_RADIUS = 32
@@ -842,7 +842,7 @@ class InteractionRunner:
                       "requested": list(neutral), "file": baseline})
         self.perform(pointer_batches(target, self.script.screen))
         aim_started_at = self.clock()
-        settle_deadline = aim_started_at + MAX_CURSOR_SETTLE_SECONDS
+        settle_budget = MAX_CURSOR_SETTLE_SECONDS
         corrections = 0
         candidate = None
         calibration = None
@@ -856,7 +856,7 @@ class InteractionRunner:
         for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
             if attempt > MAX_CURSOR_SAMPLES and not busy_wait:
                 raise RuntimeError("guest cursor did not settle within bounded samples")
-            if self.clock() > settle_deadline:
+            if self.clock() > aim_started_at + settle_budget:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
@@ -909,10 +909,12 @@ class InteractionRunner:
                                   for old, new in zip(candidate[0], proof.position)))))
             shape_changed = (reference_footprint is not None
                              and proof.footprint != reference_footprint)
-            if (not busy_wait and reference_footprint == CORRIDOR_ARROW_FOOTPRINT
+            if (not busy_wait and (reference_footprint == CORRIDOR_ARROW_FOOTPRINT
+                                   or (reference_footprint is None
+                                       and step.name == "desktop-pointer"))
                     and not pointing and busy_cursor_near_target(proof, target)):
                 busy_wait = True
-                settle_deadline = aim_started_at + BUSY_CURSOR_SETTLE_SECONDS
+                settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
                 candidate = None
                 calibration = None
             receipt = {"event": "cursor-aim", "step": self.index + 1,
@@ -962,7 +964,8 @@ class InteractionRunner:
                 last_off_target = None
                 missing_after_off_target = 0
             if (busy_wait and pointing and not text_verified
-                    and proof.footprint != reference_footprint):
+                    and proof.footprint != (reference_footprint
+                                            or CORRIDOR_ARROW_FOOTPRINT)):
                 raise RuntimeError("busy cursor recovered with a different pointing shape")
             if not pointing or not stable:
                 # A QMP movement ACK is not proof that the guest consumed every
@@ -977,7 +980,7 @@ class InteractionRunner:
                 low_gain = measured_low_gain(neutral, target, proof.position,
                                              proof.footprint, proof.achromatic_pixels)
                 if low_gain is not None:
-                    settle_deadline = aim_started_at + LOW_GAIN_SETTLE_SECONDS
+                    settle_budget = max(settle_budget, LOW_GAIN_SETTLE_SECONDS)
             if low_gain is not None and shape_changed and not text_verified:
                 raise RuntimeError("low-gain cursor shape changed before click")
             if shape_changed:
@@ -1014,7 +1017,7 @@ class InteractionRunner:
                                 raise RuntimeError("low-gain cursor response changed unexpectedly")
                             low_gain = gain
                 calibration = None
-            if self.clock() > settle_deadline:
+            if self.clock() > aim_started_at + settle_budget:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             if cursor_is_at_target(proof.position, target):
                 if (step.name == "start-menu" and self._start_retry_deadline is not None
