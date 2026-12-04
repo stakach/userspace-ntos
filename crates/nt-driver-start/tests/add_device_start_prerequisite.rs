@@ -8,8 +8,8 @@ use nt_component_suspension::{
 use nt_driver_start::{
     select_add_device_start_prerequisite, select_exact_running_start_parent,
     select_running_lane_start_parent, select_running_start_after_cross_lane_defer,
-    AddDeviceRootTurn,
-    AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
+    AddDeviceRootTurn, AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite,
+    StartChildCandidate,
 };
 
 /// KVM 47306290642: an unrelated CONNECT deferred while a different lane ran.
@@ -20,24 +20,53 @@ fn unreserved_running_lane_selects_only_one_retryable_physical_start() {
     let running = route(7);
     let foreign = route(8);
     let owned = StartChildCandidate {
-        ticket: 18, route: running, child_ready: false, parent_retryable: true,
+        ticket: 18,
+        route: running,
+        child_ready: false,
+        parent_retryable: true,
         refused_at_epoch: None,
     };
     let selected = AddDeviceStartPrerequisite::DriveExactStartParent {
-        ticket: 18, route: running,
+        ticket: 18,
+        route: running,
     };
-    assert_eq!(select_exact_running_start_parent(running, &[owned]), selected);
-    assert_eq!(select_exact_running_start_parent(running,
-        &[StartChildCandidate { route: foreign, ..owned }, owned]), selected);
+    assert_eq!(
+        select_exact_running_start_parent(running, &[owned]),
+        selected
+    );
+    assert_eq!(
+        select_exact_running_start_parent(
+            running,
+            &[
+                StartChildCandidate {
+                    route: foreign,
+                    ..owned
+                },
+                owned
+            ]
+        ),
+        selected
+    );
     for candidates in [
         vec![],
-        vec![StartChildCandidate { route: foreign, ..owned }],
-        vec![StartChildCandidate { parent_retryable: false, ..owned }],
-        vec![StartChildCandidate { child_ready: true, ..owned }],
+        vec![StartChildCandidate {
+            route: foreign,
+            ..owned
+        }],
+        vec![StartChildCandidate {
+            parent_retryable: false,
+            ..owned
+        }],
+        vec![StartChildCandidate {
+            child_ready: true,
+            ..owned
+        }],
         vec![owned, owned],
     ] {
-        assert_eq!(select_exact_running_start_parent(running, &candidates),
-            AddDeviceStartPrerequisite::AwaitLaneIdle);
+        assert_eq!(
+            select_exact_running_start_parent(running, &candidates),
+            AddDeviceStartPrerequisite::AwaitLaneIdle
+        );
     }
 }
 
@@ -45,22 +74,35 @@ fn unreserved_running_lane_selects_only_one_retryable_physical_start() {
 fn cross_lane_connect_defer_is_required_before_unreserved_start_selection() {
     let running = route(7);
     let owned = StartChildCandidate {
-        ticket: 18, route: running, child_ready: false, parent_retryable: true,
+        ticket: 18,
+        route: running,
+        child_ready: false,
+        parent_retryable: true,
         refused_at_epoch: None,
     };
     let selected = AddDeviceStartPrerequisite::DriveExactStartParent {
-        ticket: 18, route: running,
+        ticket: 18,
+        route: running,
     };
-    assert_eq!(select_running_start_after_cross_lane_defer(
-        true, true, running, &[owned]), selected);
+    assert_eq!(
+        select_running_start_after_cross_lane_defer(true, true, running, &[owned]),
+        selected
+    );
     for (unreserved, same_dispatch) in [(false, true), (true, false), (false, false)] {
-        assert_eq!(select_running_start_after_cross_lane_defer(
-            unreserved, same_dispatch, running, &[owned]),
-            AddDeviceStartPrerequisite::AwaitLaneIdle);
+        assert_eq!(
+            select_running_start_after_cross_lane_defer(
+                unreserved,
+                same_dispatch,
+                running,
+                &[owned]
+            ),
+            AddDeviceStartPrerequisite::AwaitLaneIdle
+        );
     }
-    assert_eq!(select_running_start_after_cross_lane_defer(
-        true, true, running, &[owned, owned]),
-        AddDeviceStartPrerequisite::AwaitLaneIdle);
+    assert_eq!(
+        select_running_start_after_cross_lane_defer(true, true, running, &[owned, owned]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
 }
 
 #[test]
