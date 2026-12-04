@@ -129,7 +129,8 @@ pub(super) unsafe fn syscall_win32k_route(
     // returns this same, still unexecuted Call to its ingress owner.
     let preentry = crate::spawn_hosts::shared_ingress::owner::runtime::mint_hosted_win32k_preentry_ticket(
         local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge, lp.msg.m0,
-    ).ok();
+    );
+    let preentry_ticket = preentry.as_ref().ok();
     let process_role = nt_handler.live_execution_role(pi);
     let winlogon_gui_client =
         process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -375,7 +376,7 @@ pub(super) unsafe fn syscall_win32k_route(
     };
     // The prelude above may have entered win32k (credential posting). The Call must still be
     // the one witnessed before it, unexecuted, before root takes the page for it.
-    let preentry_current = preentry.as_ref().is_some_and(|ticket|
+    let preentry_current = preentry_ticket.is_some_and(|ticket|
         crate::spawn_hosts::shared_ingress::owner::runtime::revalidate_hosted_win32k_preentry_ticket(
             ticket, local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge, lp.msg.m0,
         ).is_ok());
@@ -393,12 +394,18 @@ pub(super) unsafe fn syscall_win32k_route(
         match crate::win32k_shared_page_authority::reserve(arg_owner) {
             Ok(held) => Some(held),
             Err(error) => {
+                if let Err(refusal) = &preentry {
+                    crate::spawn_hosts::shared_ingress::owner::runtime::trace_win32k_preentry_refusal(
+                        local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
+                        lp.msg.m0, refusal,
+                    );
+                }
                 // Busy: return only the Call witnessed before the prelude, with its original
                 // message and Reply still retained in the exact ingress row. A missing or stale
                 // witness cannot authorize a numeric badge/Reply handback.
                 let returned = crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_win32k_delivery(
                     local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-                    lp.msg.mi, lp.msg.m0, preentry.as_ref(),
+                    lp.msg.mi, lp.msg.m0, preentry_ticket,
                 );
                 crate::win32k_shared_page_authority::trace_root_ingress_busy(
                     dispatch_id, win32k_glue::shared_page_client_identity(dispatch_client),
@@ -408,7 +415,7 @@ pub(super) unsafe fn syscall_win32k_route(
                     print_str(b"[w32k-page-authority] refused current info/m0/reply/preentry-ticket/preentry-current=");
                     for value in [lp.msg.mi, lp.msg.m0,
                         local().reply_main_slot.load(Ordering::Relaxed),
-                        u64::from(preentry.is_some()), u64::from(preentry_current)] {
+                        u64::from(preentry_ticket.is_some()), u64::from(preentry_current)] {
                         print_u64(value);
                         print_str(b"/");
                     }

@@ -151,6 +151,7 @@ struct HostedCall {
 }
 static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
+static WIN32K_PREENTRY_REFUSAL_COUNT: AtomicU64 = AtomicU64::new(0);
 static QUERY_VALUE_CALL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostic-only observation of the original hosted Call at a native syscall boundary.
@@ -343,10 +344,82 @@ pub(crate) unsafe fn mint_hosted_win32k_preentry_ticket(
     badge: u64,
     service_number: u64,
 ) -> Result<HostedWin32kPreentryTicket, Error> {
-    let (binding, admission, info) =
-        exact_delivered_win32k_preentry(reply, badge, service_number)?;
-    let key = HandoffKey::new(binding, admission).ok_or(Error::Admission)?;
-    Ok(HostedWin32kPreentryTicket::new(key, info, service_number))
+    exact_delivered_win32k_preentry(reply, badge, service_number)
+        .and_then(|(binding, admission, info)| {
+            HandoffKey::new(binding, admission)
+                .map(|key| HostedWin32kPreentryTicket::new(key, info, service_number))
+                .ok_or(Error::Admission)
+        })
+}
+
+/// Audit only the retained row and published binding after a failed ticket mint. This
+/// receipt grants no handback authority and does not query or change the physical Reply.
+pub(crate) unsafe fn trace_win32k_preentry_refusal(
+    reply: u64,
+    badge: u64,
+    service_number: u64,
+    error: &Error,
+) {
+    let sample = WIN32K_PREENTRY_REFUSAL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let canonical = crate::service_sec_image::hosted_ingress_binding(badge);
+    let mut badge_rows = 0u64;
+    let mut exact_rows = 0u64;
+    let mut row_sample = None;
+    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding.badge == badge
+    }) {
+        badge_rows += 1;
+        let exact_reply = row.call.as_ref().is_some_and(|call| call.reply() == reply);
+        if exact_reply {
+            exact_rows += 1;
+            row_sample = Some(row);
+        } else if row_sample.is_none() {
+            row_sample = Some(row);
+        }
+    }
+    print_str(b"[win32k-preentry-refusal] sample/error/reply/main/badge/ssn/badge-rows/exact-rows/canonical-pi/pid/pgen/tid/tcb=");
+    for value in [
+        sample, error.diagnostic_code(), reply,
+        crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed), badge, service_number,
+        badge_rows, exact_rows,
+        canonical.map_or(0, |binding| binding.pi as u64),
+        canonical.map_or(0, |binding| u64::from(binding.process.pid)),
+        canonical.map_or(0, |binding| match binding.process.generation {
+            nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+            | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+        }),
+        canonical.map_or(0, |binding| binding.tid),
+        canonical.map_or(0, |binding| binding.tcb),
+    ] {
+        print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+    if let Some(row) = row_sample {
+        let call = row.call.as_ref();
+        print_str(b"[win32k-preentry-row] sample/pi/pid/pgen/tid/tcb/canonical/seq/reply/info/ssn/delivered/ack/completion/released/receive/root/quarantine/can-park=");
+        for value in [
+            sample, row.binding.pi as u64, u64::from(row.binding.process.pid),
+            match row.binding.process.generation {
+                nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+                | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+            },
+            row.binding.tid, row.binding.tcb, u64::from(canonical == Some(row.binding)),
+            call.map_or(0, |call| call.admission_sequence()),
+            call.map_or(0, |call| call.reply()),
+            call.map_or(0, |call| call.message().info()),
+            call.and_then(|call| call.message().word(0)).unwrap_or(u64::MAX),
+            u64::from(row.delivered), call.is_some_and(|call| call.is_acknowledged()) as u64,
+            u64::from(row.completion.is_some()), u64::from(row.released),
+            u64::from(row.receive_settlement.is_some()),
+            u64::from(row.root_ingress.is_some()),
+            u64::from(row.handoff_quarantine.is_some()),
+            u64::from(call.is_some_and(|call| call.can_park())),
+        ] {
+            print_u64(value); print_str(b"/");
+        }
+        print_str(b"\n");
+    }
 }
 
 pub(crate) unsafe fn revalidate_hosted_win32k_preentry_ticket(

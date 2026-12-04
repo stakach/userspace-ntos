@@ -225,6 +225,7 @@ pub(super) unsafe fn retain_capture_refused(
 }
 
 static DELIVERY_FAILURES: AtomicU64 = AtomicU64::new(0);
+static HOSTED_OUTPUT_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
 static SHARED_RETURN_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_BITBLT_OUTPUT_TRACES: AtomicU64 = AtomicU64::new(0);
 static RETIRED: AtomicU64 = AtomicU64::new(0);
@@ -684,6 +685,7 @@ unsafe fn process_output(
     terminal: &mut NativeTerminal,
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
+    completion_effect: &mut Option<nt_user_callback::CompletedEffect>,
 ) -> Result<(), u32> {
     if continuation.return_target.is_abandoned()
         && !matches!(continuation.destination, HostedContinuationDestination::InitialThread(_)) {
@@ -794,6 +796,7 @@ unsafe fn process_output(
         }
         _ => nt_user_callback::CompletedEffect::Uncertain,
     };
+    *completion_effect = Some(effect);
     if effect != nt_user_callback::CompletedEffect::Settled
         && (dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
             || dispatch.ssn == 0x11d9)
@@ -1010,8 +1013,34 @@ unsafe fn drain_for(
                     continue;
                 }
                 if stage == TerminalStage::Output {
-                    let result = process_output(nt_handler, continuation, &mut payload, procs, pfilled);
+                    let mut completion_effect = None;
+                    let result = process_output(nt_handler, continuation, &mut payload,
+                        procs, pfilled, &mut completion_effect);
                     if let Err(status) = result {
+                        let trace = HOSTED_OUTPUT_FAILURE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if trace <= 16 || trace.is_power_of_two() {
+                            let mut record = nt_printf::record::RecordBuffer::<512>::new();
+                            let client = continuation.pending.client();
+                            let (dispatch_id, ssn, provider_status, returned, arg_lease) =
+                                match payload.returned {
+                                    NativeReturn::Hosted(dispatch) => (
+                                        dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+                                        dispatch.ssn, dispatch.status,
+                                        dispatch.dispatch_return.and_then(nt_user_callback::DispatchReturn::handler_value),
+                                        dispatch.arg_lease().is_some(),
+                                    ),
+                                    _ => (0, 0, 0, None, false),
+                                };
+                            let _ = writeln!(record,
+                                "[component-terminal-output-refused] sample={} lane/gen={}/{} dispatch={} ssn=0x{:x} pi/tid/tcb={}/{}/{} lane-reply={} client-reply={} status=0x{:x} provider-status=0x{:x} returned={:?} effect={:?} arg-lease={}",
+                                trace, identity.lane().index, identity.lane().generation,
+                                dispatch_id, ssn, client.pi, client.tid, client.tcb,
+                                reply_object,
+                                continuation.return_target.delivery().map_or(0, |reply| reply.reply_cap()),
+                                status, provider_status, returned, completion_effect, arg_lease,
+                            );
+                            sel4_rt::print_record(record.bytes());
+                        }
                         let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
                         lanes.with_terminal_payload(&attempt, reply_object, |retained| *retained = payload)
                             .expect("terminal output lost its retained payload");

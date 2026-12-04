@@ -65,6 +65,7 @@ pub(crate) use hosted::{
     defer_hosted_delivery_for_queued_callback,
     deferred_parked_ingress_is_exact,
     mint_hosted_win32k_preentry_ticket, revalidate_hosted_win32k_preentry_ticket,
+    trace_win32k_preentry_refusal,
     deferred_queued_ingress_selected,
     DeferredParkedIngress,
     is_win32k_native_call,
