@@ -65,6 +65,7 @@ fn busy_page_handback_requires_the_exact_preentry_call() {
 }
 
 const SUPPORT: &str = r#"
+mod nt_syscall_abi { pub const NT_NATIVE_SYSCALL_LABEL: u64 = 0x4e54; }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Error { Retain }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,13 +126,13 @@ fn row(admission: u64, info: u64, service_number: u64) -> Option<Row> {
     })
 }
 fn reset(rows: Vec<Option<Row>>) { unsafe { *core::ptr::addr_of_mut!(CALLS) = rows; } }
-fn current() -> Current { Current { badge: 46, reply: 80286, info: 0x456005, service_number: 0x1002 } }
+fn current() -> Current { Current { badge: 46, reply: 80286, info: 0x2005, service_number: 0x1002 } }
 fn ticket() -> Win32kBusyTicket { Win32kBusyTicket {
     key: Key {
         binding: Binding { badge: 46, tcb: 408498, generation: 21 },
         admission: Admission { executor: 408498, reply: 80286, sequence: 2136905 },
     },
-    info: 0x456005, service_number: 0x1002,
+    info: 0x2005, service_number: 0x1002,
 } }
 fn selected(current: Current, ticket: &Win32kBusyTicket) -> Result<usize, Error> {
     let reply = current.reply;
@@ -150,16 +151,16 @@ fn selected(current: Current, ticket: &Win32kBusyTicket) -> Result<usize, Error>
 const CASES: &str = r#"
 #[test]
 fn numeric_reply_and_badge_cannot_select_a_different_admission() {
-    reset(vec![row(2136904, 0x456005, 0x1002), row(2136905, 0x456005, 0x1002)]);
+    reset(vec![row(2136904, 0x2005, 0x1002), row(2136905, 0x2005, 0x1002)]);
     assert_eq!(selected(current(), &ticket()), Ok(1),
         "a stale row with the same numeric Reply must never win first-match selection");
 }
 
 #[test]
 fn current_message_info_and_mr0_must_match_the_original_ticket_and_row() {
-    reset(vec![row(2136905, 0x456005, 0x1002)]);
+    reset(vec![row(2136905, 0x2005, 0x1002)]);
     let mut changed_info = current();
-    changed_info.info = 0x457005;
+    changed_info.info = 0x3005;
     assert_eq!(selected(changed_info, &ticket()), Err(Error::Retain),
         "a changed current message tag must not hand back the old Call");
     let mut changed_service = current();
@@ -170,14 +171,14 @@ fn current_message_info_and_mr0_must_match_the_original_ticket_and_row() {
 
 #[test]
 fn prelude_replacement_cannot_reuse_a_stale_preentry_ticket() {
-    reset(vec![row(2136906, 0x456005, 0x1002)]);
+    reset(vec![row(2136906, 0x2005, 0x1002)]);
     assert_eq!(selected(current(), &ticket()), Err(Error::Retain),
         "a later physical admission may reuse the number but cannot reuse the ticket");
 }
 
 #[test]
 fn exact_call_is_selected_once_and_parked_row_is_not_reselected() {
-    reset(vec![row(2136905, 0x456005, 0x1002)]);
+    reset(vec![row(2136905, 0x2005, 0x1002)]);
     assert_eq!(selected(current(), &ticket()), Ok(0));
     unsafe { (&mut *core::ptr::addr_of_mut!(CALLS))[0].as_mut().unwrap().delivered = false; }
     assert_eq!(selected(current(), &ticket()), Err(Error::Retain),
@@ -186,7 +187,7 @@ fn exact_call_is_selected_once_and_parked_row_is_not_reselected() {
 
 #[test]
 fn a_selected_receive_child_cannot_be_returned_as_an_ordinary_busy_call() {
-    let mut held_row = row(2136905, 0x456005, 0x1002).unwrap();
+    let mut held_row = row(2136905, 0x2005, 0x1002).unwrap();
     held_row.receive_settlement = Some(());
     reset(vec![Some(held_row)]);
     assert_eq!(selected(current(), &ticket()), Err(Error::Retain),
@@ -195,7 +196,7 @@ fn a_selected_receive_child_cannot_be_returned_as_an_ordinary_busy_call() {
 
 #[test]
 fn a_root_ingress_parent_cannot_be_returned_as_an_ordinary_busy_call() {
-    let mut held_row = row(2136905, 0x456005, 0x1002).unwrap();
+    let mut held_row = row(2136905, 0x2005, 0x1002).unwrap();
     held_row.root_ingress = Some(());
     reset(vec![Some(held_row)]);
     assert_eq!(selected(current(), &ticket()), Err(Error::Retain),

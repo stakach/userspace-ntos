@@ -32,8 +32,19 @@ impl<R: Copy + Eq> Win32kBusyTicket<R> {
         row_key: HandoffKey<R>,
         row_message: &ReceivedMessage,
     ) -> bool {
+        // Native Call dispatch relabels only the root's mutable message as UnknownSyscall.
+        // The retained row and ticket still carry the original wire tag. Accept precisely
+        // that transform; a fault Call must retain its tag byte-for-byte.
+        let wire_label = self.info >> 12;
+        let current_info_matches = if wire_label == 2 {
+            current_info == self.info
+        } else if wire_label == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL {
+            current_info == ((2u64 << 12) | (self.info & 0x7f))
+        } else {
+            false
+        };
         self.key == row_key
-            && self.info == current_info
+            && current_info_matches
             && self.service_number == current_service_number
             && row_message.badge() == row_key.binding().badge
             && row_message.info() == self.info
