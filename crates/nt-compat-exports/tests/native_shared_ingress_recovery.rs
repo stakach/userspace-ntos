@@ -34,7 +34,7 @@ fn capture_refusal_keeps_the_returned_message_and_original_reply() {
 #[test]
 fn captured_query_refusal_reclassifies_the_same_owner_before_another_receive() {
     let receive = native_receive();
-    let new_receive = receive.find(".receive(lanes, execution, probe_tcb, blocking)")
+    let new_receive = receive.find(".receive(lanes, execution, probe_tcb, blocking, trace_enclosed)")
         .expect("native receive effect");
     let captured = receive.find("recovery_for_owner(lanes, execution)")
         .expect("exact captured owner recovery gate");
@@ -52,13 +52,13 @@ fn query_retry_is_bounded_and_a_quarantined_owner_blocks_new_receive() {
     let receive = native_receive();
     let recovery_gate = receive.find("if let Some(pending) = owner.pending_receive.as_ref()")
         .expect("retained arrival preflight");
-    let native_effect = receive.find("match owner.receive(lanes, execution, probe_tcb, blocking)")
+    let native_effect = receive.find("match owner.receive(lanes, execution, probe_tcb, blocking, trace_enclosed)")
         .expect("one native receive effect");
     assert!(recovery_gate < native_effect);
     assert!(receive[recovery_gate..native_effect].contains("!pending.classify_retry_allowed")
         && receive[recovery_gate..native_effect].contains("return Err(Error::Receive)"),
         "a quarantined captured owner must stop before another native receive");
-    assert_eq!(receive.matches("owner.receive(lanes, execution, probe_tcb, blocking)").count(), 1);
+    assert_eq!(receive.matches("owner.receive(lanes, execution, probe_tcb, blocking, trace_enclosed)").count(), 1);
     let retry = receive.find("ReceiveProbeError::Query(_)")
         .expect("transient query refusal");
     let retry_body = &receive[retry..];

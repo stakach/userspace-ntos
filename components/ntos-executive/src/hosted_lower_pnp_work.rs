@@ -113,6 +113,42 @@ unsafe fn trace_wait_readiness(sample: u64, slot: usize, work: &Work) {
     }
 }
 
+/// The enclosed pump's selected physical wait may have a lower PnP Work row that needs a
+/// provider dispatch before any receive can wake it. Sample only that exact retained row;
+/// a missing row is reported as missing, never reconstructed from a badge or source address.
+pub(super) unsafe fn trace_enclosed_wait_readiness(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64, token: u64, sample: u64,
+) {
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let row = (&*core::ptr::addr_of!(WORK)).iter().enumerate()
+        .find(|(_, row)| row.as_ref().is_some_and(|work|
+            work.route == route && work.dispatch == dispatch
+                && work.reply == reply && work.token == token));
+    print_str(b"[enclosed-lower-pnp-readiness] sample/route/lane/lane-gen/epoch/reply/token/matched/slot/initial/prepared/retained/terminal/reply-entered/provider-ready=");
+    for value in [sample, route.badge(), u64::from(dispatch.lane().index),
+        dispatch.lane().generation, dispatch.epoch(), reply, token,
+        u64::from(row.is_some()), row.map_or(0, |(slot, _)| slot as u64)] {
+        print_str(b"/"); print_u64(value);
+    }
+    if let Some((_, Some(work))) = row {
+        let provider_ready = if work.initial_status.is_none() && !work.reply_entered
+            && work.prepared.is_none() {
+            u64::from(work.provider_dispatch_ready())
+        } else { 2 };
+        for value in [u64::from(work.initial_status.is_some()),
+            u64::from(work.prepared.is_some()), u64::from(work.retained.is_some()),
+            u64::from(work.terminal.is_some()), u64::from(work.reply_entered), provider_ready] {
+            print_str(b"/"); print_u64(value);
+        }
+    } else {
+        // An absent exact Work row has no admissible provider readiness.
+        for _ in 0..6 { print_str(b"/2"); }
+    }
+    print_str(b"\n");
+}
+
 /// Called only by the bounded kept-START census. Inspect all live Work rows, since a nested PCI
 /// request has a different source domain from its E1000 parent. Executing rows lack a Work
 /// snapshot, so report their source identities separately rather than guessing a route or Reply.

@@ -80,7 +80,7 @@ pub(crate) unsafe fn drive<T: Copy + Eq>(
         owner.enter_receive(&mut permit).expect("fresh bootstrap receive permit");
         // Root TCB is only a stable query probe. The ingress coordinator supplies its own Free
         // Reply and retains every component/hosted arrival before returning this observation.
-        let arrival = ingress::receive(IngressExecutionOwner::Idle, 1, true)
+        let arrival = ingress::receive(IngressExecutionOwner::Idle, 1, true, false)
             .expect("uncertain bootstrap receive retains its entered ownership");
         owner.finish_receive(&mut permit).expect("observed bootstrap arrival");
         match arrival {

@@ -73215,6 +73215,15 @@ pub(crate) unsafe fn nested_hosted_lower_pnp_ready() -> bool {
         || hosted_lower_power_work::nested_work_ready()
 }
 
+pub(crate) unsafe fn trace_enclosed_lower_pnp_wait_readiness(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64, token: u64, sample: u64,
+) {
+    hosted_lower_pnp_work::trace_enclosed_wait_readiness(
+        route, dispatch, reply, token, sample);
+}
+
 pub(crate) unsafe fn redrive_nested_hosted_lower_pnp(handler: *mut ExecNtHandler) -> bool {
     hosted_lower_pnp_work::redrive_nested_ready(handler)
         || hosted_filter_fdo_work::redrive_nested_ready(handler)

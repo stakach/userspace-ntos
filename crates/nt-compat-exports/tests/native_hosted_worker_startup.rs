@@ -307,13 +307,15 @@ fn serviced_scheduler_yield_blocks_on_exact_worker_receive_despite_renewed_timer
             if matches!(&*call.func, Expr::Path(path)
                 if path.path.segments.iter().any(|part| part.ident == "runtime")
                     && path.path.segments.last().is_some_and(|part| part.ident == "receive")) {
-                self.0 |= call.args.len() == 3
+                self.0 |= call.args.len() == 4
                     && matches!(&call.args[0], Expr::Path(path)
                         if path.path.is_ident("execution"))
                     && matches!(&call.args[1], Expr::Field(field)
                         if matches!(&field.member, syn::Member::Named(name) if name == "tcb"))
                     && matches!(&call.args[2], Expr::Path(path)
-                        if path.path.is_ident("blocking"));
+                        if path.path.is_ident("blocking"))
+                    && matches!(&call.args[3], Expr::Path(path)
+                        if path.path.is_ident("trace_enclosed"));
             }
             syn::visit::visit_expr_call(self, call);
         }

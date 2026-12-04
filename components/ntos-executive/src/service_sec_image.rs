@@ -15290,7 +15290,7 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
             return Ok(());
         }
     }
-    let arrival = ingress::receive(nt_component_suspension::IngressExecutionOwner::Idle, 1, true)
+    let arrival = ingress::receive(nt_component_suspension::IngressExecutionOwner::Idle, 1, true, false)
         .map_err(|_| RootPassError::Transport)?;
     if let ingress::Arrival::Notification(message) = arrival {
         crate::spawn_hosts::pump_handle_executive_event_badge(message.badge());

@@ -93,6 +93,7 @@ pub(crate) unsafe fn receive<C, R, T>(
     execution: IngressExecutionOwner,
     probe_tcb: u64,
     blocking: bool,
+    trace_enclosed: bool,
 ) -> Result<u64, ReceiveError> {
     let endpoint = owner.endpoint();
     let reply = owner.reply();
@@ -115,6 +116,10 @@ pub(crate) unsafe fn receive<C, R, T>(
     } else {
         crate::SYS_NB_RECV
     };
+    if trace_enclosed {
+        trace_enclosed_native_receive(b"syscall-enter", endpoint, reply, probe_tcb,
+            execution, blocking, 0, 0);
+    }
     let recv_started = crate::disk_census_ticks();
     core::arch::asm!(
         "syscall",
@@ -131,6 +136,12 @@ pub(crate) unsafe fn receive<C, R, T>(
         options(nostack),
     );
     let recv_finished = crate::disk_census_ticks();
+    // Capture the returned register bank before any diagnostic or ownership query.
+    let message = crate::ipc_message::capture_received(badge, info, [m0, m1, m2, m3]);
+    if trace_enclosed {
+        trace_enclosed_native_receive(b"syscall-return", endpoint, reply, probe_tcb,
+            execution, blocking, badge, info);
+    }
     let census_owner = match execution {
         IngressExecutionOwner::Idle => SharedReceiveOwner::Idle,
         IngressExecutionOwner::Dispatch(_) => SharedReceiveOwner::Dispatch,
@@ -139,12 +150,32 @@ pub(crate) unsafe fn receive<C, R, T>(
     let sequence = (*core::ptr::addr_of_mut!(SHARED_RECEIVE_CENSUS)).observe(
         census_owner, blocking, recv_started, recv_finished,
     );
-    // Own the entire IPC bank before binding queries or notification processing reuse it.
-    let message = crate::ipc_message::capture_received(badge, info, [m0, m1, m2, m3]);
+    // Own the captured bank before binding queries or notification processing reuse it.
     owner
         .capture(message)
         .map_err(|(error, message)| ReceiveError::Capture(error, message, sequence))?;
     Ok(sequence)
+}
+
+/// This selector is set only for an exact retained enclosed wait in the shared pump.
+/// The receipt carries physical Reply/TCB and dispatch generation across the native syscall;
+/// it never follows a guest pointer, changes ownership, or uses a shared trace counter.
+fn trace_enclosed_native_receive(
+    stage: &[u8], endpoint: u64, reply: u64, tcb: u64,
+    execution: IngressExecutionOwner, blocking: bool, badge: u64, info: u64,
+) {
+    let (lane, generation, epoch) = match execution {
+        IngressExecutionOwner::Dispatch(dispatch) =>
+            (u64::from(dispatch.lane().index), dispatch.lane().generation, dispatch.epoch()),
+        IngressExecutionOwner::Idle | IngressExecutionOwner::Startup(_) => (0, 0, 0),
+    };
+    crate::print_str(b"[enclosed-native-receive] stage="); crate::print_str(stage);
+    crate::print_str(b" endpoint/reply/tcb/lane/generation/epoch/blocking/badge/info=");
+    for value in [endpoint, reply, tcb, lane, generation, epoch,
+        u64::from(blocking), badge, info] {
+        crate::print_str(b"/"); crate::print_u64(value);
+    }
+    crate::print_str(b"\n");
 }
 
 /// Resolve only after complete capture. The resolver must authenticate badge, endpoint,

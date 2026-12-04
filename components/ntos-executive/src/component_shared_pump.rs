@@ -1611,8 +1611,14 @@ pub(super) unsafe fn receive(
             crate::driver_launch::trace_port_connect_outer_probe(45, ch, 0);
         }
         let blocking = serviced_scheduler_yield || !timer_checkpoint;
+        let trace_enclosed = enclosed_wait.as_ref().is_some_and(|wait|
+            wait.sample <= 16 || wait.sample.is_power_of_two());
         if let Some(wait) = &enclosed_wait {
             trace_enclosed_physical_receive(b"preflight", wait, ch, route, blocking, 0, 0);
+            if trace_enclosed {
+                crate::driver_launch::trace_enclosed_lower_pnp_wait_readiness(
+                    wait.route, wait.dispatch, wait.reply, wait.token, wait.sample);
+            }
         }
         if blocking && !crate::arm_nested_registry_retry_before_receive() {
             if let Some(wait) = &enclosed_wait {
@@ -1651,11 +1657,21 @@ pub(super) unsafe fn receive(
                 return PumpMessage::transport_wall();
             }
         };
+        if trace_enclosed {
+            if let Some(wait) = &enclosed_wait {
+                trace_enclosed_physical_receive(b"owner-admitted", wait, ch, route, blocking, 0, 0);
+            }
+        }
         trace_ps_create_receive(ch, b"physical-receive", Some(route));
         record_active_syscall_physical_owner(&census_scope, route, ch.tcb, &mut census_clock);
         record_active_syscall_transition(
             &census_scope, SYSCALL_PHASE_PHYSICAL_WAIT, &mut census_clock);
-        let arrival = runtime::receive(execution, ch.tcb, blocking);
+        let arrival = runtime::receive(execution, ch.tcb, blocking, trace_enclosed);
+        if trace_enclosed {
+            if let Some(wait) = &enclosed_wait {
+                trace_enclosed_physical_receive(b"runtime-return", wait, ch, route, blocking, 0, 0);
+            }
+        }
         match arrival {
             Ok(runtime::Arrival::Hosted) => {
                 if let Some(wait) = &enclosed_wait {

@@ -728,7 +728,7 @@ pub(crate) unsafe fn ready_protocol(
     }
     let mut faults = 0;
     loop {
-        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true)? {
+        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true, false)? {
             Arrival::Hosted => {}
             Arrival::Notification(message) => {
                 if !crate::spawn_hosts::pump_handle_executive_event_badge(message.badge()).0 {
@@ -846,6 +846,7 @@ pub(crate) unsafe fn receive(
     execution: IngressExecutionOwner,
     probe_tcb: u64,
     blocking: bool,
+    trace_enclosed: bool,
 ) -> Result<Arrival, Error> {
     // `recycle_completed` borrows this same ingress owner and lane table. Inspect the journal
     // without retaining a reference, then finish recycling before taking either mutable borrow.
@@ -882,7 +883,7 @@ pub(crate) unsafe fn receive(
         }
     } else {
         let reply = owner.receiver.as_ref().ok_or(Error::Initialization)?.reply();
-        match owner.receive(lanes, execution, probe_tcb, blocking) {
+        match owner.receive(lanes, execution, probe_tcb, blocking, trace_enclosed) {
             Ok(sequence) => {
                 if execution != IngressExecutionOwner::Idle {
                     LANE_RECEIVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1002,7 +1003,7 @@ pub(crate) unsafe fn ready_worker(
     }
     let mut faults = 0;
     loop {
-        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true)? {
+        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true, false)? {
             Arrival::Hosted => {}
             Arrival::Notification(message) => {
                 if !crate::spawn_hosts::pump_handle_executive_event_badge(message.badge()).0 {
