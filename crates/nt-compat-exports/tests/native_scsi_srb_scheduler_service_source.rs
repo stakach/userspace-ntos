@@ -21,9 +21,12 @@ fn retained_scheduler_service_returns_an_observation_only_sample() {
 #[test]
 fn only_the_exact_observed_scsi_claim_records_the_sample() {
     let (_, helper) = SCHEDULER.split_once("unsafe fn drive_scheduler_receive_once(").unwrap();
-    let (helper, _) = helper.split_once("unsafe fn drive_entered_pump(").unwrap();
+    let (helper, drive) = helper.split_once("unsafe fn drive_entered_pump(").unwrap();
     assert!(helper.contains("(observed_owner, serviced.as_ref())")
         && helper.contains("owner.record_scheduler_service(*sample)"),
         "RED: record the returned sample only through the admitted SCSI owner claim");
     assert!(helper.contains("scope.service_irq_yield(channel.shared_va)"));
+    assert!(drive.contains("drive_scheduler_receive_once(scope, &mut entered, timeline.as_mut(), observed_owner,")
+        && drive.contains("root_page.as_deref_mut())"),
+        "the entered pump must pass its exact observed owner and page to each scheduler service slice");
 }
