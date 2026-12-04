@@ -170,6 +170,34 @@ pub(super) unsafe fn trace_enclosed_wait_readiness(
             admission_state, detail] {
             print_str(b"/"); print_u64(value);
         }
+        if let (Some(index), Some(route)) = (provider_instance, provider_route) {
+            let admission = runtime::admission_readiness(route).ok();
+            let child = runtime::nested::retained_child_work_census(route);
+            let (workers, entered, ready, preparing, fenced) =
+                hosted_class_irp_lane::ordinary_pool_census(index);
+            print_str(b"\n[enclosed-lower-pnp-provider-owners] sample/route/lane-phase/held-call/receive-busy/service-wait-divertible/retained-child-divertible/parent-count/exact-parent-count/parent-phase/parent-flags/current-reply/parent-reply/workers/entered/ready/preparing/fenced=");
+            let lane_phase = admission.as_ref().and_then(|snapshot| snapshot.lane_phase);
+            let lane_phase_code = match lane_phase {
+                Some(nt_component_suspension::LanePhase::Idle) => 1,
+                Some(nt_component_suspension::LanePhase::Running) => 2,
+                Some(nt_component_suspension::LanePhase::NestedExecution(_)) => 3,
+                Some(nt_component_suspension::LanePhase::Suspended) => 4,
+                Some(nt_component_suspension::LanePhase::Terminal) => 5,
+                Some(_) => 6,
+                None => 0,
+            };
+            for value in [sample, route.badge(), lane_phase_code,
+                u64::from(admission.as_ref().is_some_and(|snapshot| snapshot.held_call)),
+                u64::from(admission.as_ref().is_some_and(|snapshot| snapshot.receive_busy)),
+                u64::from(runtime::primary_dispatch_service_wait_divertible(route)),
+                u64::from(runtime::nested::retained_child_work_divertible(route)),
+                child.route_parent_count as u64, child.exact_parent_count as u64,
+                child.parent_phase, child.flags,
+                child.current_reply.unwrap_or(0), child.parent_reply,
+                workers, entered, ready, preparing, fenced] {
+                print_str(b"/"); print_u64(value);
+            }
+        }
     } else {
         // An absent exact Work row has no admissible provider readiness.
         for _ in 0..6 { print_str(b"/2"); }

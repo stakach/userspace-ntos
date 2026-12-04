@@ -93,3 +93,23 @@ fn lower_pnp_readiness_samples_only_the_exact_retained_work_without_driving_it()
         );
     }
 }
+
+#[test]
+fn enclosed_lower_pnp_receipt_explains_primary_and_worker_admission() {
+    let trace = LOWER
+        .split("pub(super) unsafe fn trace_enclosed_wait_readiness(")
+        .nth(1)
+        .expect("lower PnP exact wait receipt")
+        .split("pub(super) unsafe fn trace_lower_pnp_owners_for_start(")
+        .next()
+        .unwrap();
+    for required in [
+        "runtime::admission_readiness(route)",
+        "runtime::primary_dispatch_service_wait_divertible(route)",
+        "runtime::nested::retained_child_work_census(route)",
+        "runtime::nested::retained_child_work_divertible(route)",
+        "hosted_class_irp_lane::ordinary_pool_census(index)",
+    ] {
+        assert!(trace.contains(required), "missing exact provider admission receipt: {required}");
+    }
+}
