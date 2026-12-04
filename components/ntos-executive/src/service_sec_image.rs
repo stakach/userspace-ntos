@@ -15181,7 +15181,10 @@ unsafe fn running_lane_gate(
             passes += 1;
             trace_running_lane_gate(running, passes, add_device.is_some());
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) { return; }
+            if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) {
+                trace_unreserved_running_start(1, 0, 0, 0);
+                return;
+            }
             crate::driver_launch::redrive_entered_hosted_connect_completions();
             let (connect, deferred_running) = settle_suspended_connect_pumps_with_defer();
             if !matches!(&connect, ConnectPumpSettlement::Settled) {
@@ -15237,8 +15240,42 @@ unsafe fn running_lane_gate(
             // A retained START parent may still own this lane's next receive after its
             // first root redrive returned no completed ticket. Drive that exact kept
             // owner before the gate decides whether an idle receive is safe (#494).
-            if add_device.is_none() && crate::driver_launch::pending_start_parent_retryable() {
-                let _ = crate::driver_launch::drive_kept_pumps();
+            if add_device.is_none() {
+                // The generic kept-pump selector can be fenced by an unrelated
+                // younger owner. This running lane has one physical receiver:
+                // resume only its exact retained START before the broad pass.
+                let mut ticket = 0;
+                let mut step = 0;
+                let current = runtime::hold_snapshot().running.filter(|current|
+                    current.lane == running.lane && current.route == running.route
+                        && current.dispatch == running.dispatch);
+                if let Some(current) = current.as_ref() {
+                    if let Some(route) = current.route {
+                        if let Some(candidates) =
+                            crate::driver_launch::running_start_parent_candidates(current)
+                        {
+                            if let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent {
+                                ticket: selected, route,
+                            } = nt_driver_start::select_exact_running_start_parent(route, &candidates)
+                            {
+                                ticket = selected;
+                                step = match crate::driver_launch::run_one_exact_running_start_parent_step(
+                                    selected, route, current,
+                                    || !root_add_device_exclusive_pending()
+                                        && !root_queued_callback_exclusive_pending(),
+                                ) {
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Blocked => 1,
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Retained => 2,
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Returned => 3,
+                                };
+                            }
+                        }
+                    }
+                }
+                let generic = if crate::driver_launch::pending_start_parent_retryable() {
+                    crate::driver_launch::drive_kept_pumps()
+                } else { 0 };
+                trace_unreserved_running_start(2, ticket, step, generic as u64);
             }
             if let Some(turn) = add_device {
                 let _ = drive_exact_running_start_parent(running, handler, turn);
@@ -15275,6 +15312,20 @@ unsafe fn running_lane_gate(
         }
     }
     gate
+}
+
+/// Bounded root-gate receipt: queued callback refusal (stage 1), or exact START
+/// and generic kept-pump outcomes after callback and CONNECT settlement (stage 2).
+fn trace_unreserved_running_start(stage: u64, ticket: u64, step: u64, generic: u64) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    print_str(b"[running-start-gate] n/stage/ticket/step/generic=");
+    for value in [n, stage, ticket, step, generic] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
 }
 
 /// The running lane may belong to an ordinary retained START even while a
