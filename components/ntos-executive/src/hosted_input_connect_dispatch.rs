@@ -48,6 +48,7 @@ pub(super) struct PortLocalConnect {
     retained_buffers: Option<nt_io_manager::detached_file_irp::ExternalFileIrpBuffers>,
     child_steps: Vec<crate::service_sec_image::NestedChildStep>,
     phase: PortConnectPhase,
+    deferred_running: Option<component_scheduler::DeferredRunningLane>,
 }
 
 impl PortLocalConnect {
@@ -99,11 +100,19 @@ impl PortLocalConnect {
             retained_buffers: None,
             child_steps: Vec::new(),
             phase: PortConnectPhase::Prepared,
+            deferred_running: None,
         })
     }
 
     pub(super) const fn phase(&self) -> PortConnectPhase {
         self.phase
+    }
+
+    pub(super) fn deferred_running_lane(&self) -> Option<component_scheduler::DeferredRunningLane> {
+        let PortConnectPhase::PumpRestoreRetry(irp, key) = self.phase else { return None; };
+        let saved = self.deferred_running?;
+        (hosted_file_owners::suspended_pump_deferred_running_lane(irp, key) == Some(saved))
+            .then_some(saved)
     }
 
     pub(super) fn suspended_pump_selector(
@@ -163,6 +172,7 @@ impl PortLocalConnect {
                 if self.restore_retryable_selector() == Some((irp, key)) => (irp, key, false),
             _ => return self.phase,
         };
+        self.deferred_running = None;
         if first_restore {
             let Some(step) = self.child_steps.pop() else { return self.phase; };
             if let Err(step) = hosted_file_owners::record_suspended_pump_child_step(irp, key, step) {
@@ -195,6 +205,7 @@ impl PortLocalConnect {
                 self.phase = PortConnectPhase::PumpSuspended(irp_id, key)
             }
             hosted_file_owners::PortConnectPumpDrive::Retained => {
+                self.deferred_running = hosted_file_owners::suspended_pump_deferred_running_lane(irp, key);
                 self.phase = PortConnectPhase::PumpRestoreRetry(irp, key)
             }
             hosted_file_owners::PortConnectPumpDrive::Blocked => {

@@ -15147,7 +15147,55 @@ unsafe fn running_lane_gate(
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) { return; }
             crate::driver_launch::redrive_entered_hosted_connect_completions();
-            if !matches!(settle_suspended_connect_pumps(), ConnectPumpSettlement::Settled) {
+            let (connect, deferred_running) = settle_suspended_connect_pumps_with_defer();
+            if !matches!(&connect, ConnectPumpSettlement::Settled) {
+                // CONNECT may restore parent state before it defers a new receive.
+                // Re-read the physical owner and refuse a changed running dispatch.
+                let current_running = runtime::hold_snapshot().running.filter(|current|
+                    current.lane == running.lane && current.route == running.route
+                        && current.dispatch == running.dispatch);
+                let witness_matches = current_running.as_ref().is_some_and(|current|
+                    deferred_running.is_some_and(|owner| owner.matches_current(current)));
+                let mut candidate_count = 0u64;
+                let mut selected_ticket = 0u64;
+                let mut step_code = 0u64;
+                // A CONNECT on another route may have retained its exact Reply
+                // because this running lane owns execution. Only that typed
+                // no-new-receive defer can expose the current lane's uniquely
+                // authenticated START; broad Retained/Blocked cannot.
+                if matches!(&connect, ConnectPumpSettlement::Retained) {
+                    if let Some(current) = current_running.as_ref() {
+                        if let Some(route) = current.route {
+                            if let Some(candidates) =
+                                crate::driver_launch::running_start_parent_candidates(current)
+                            {
+                                candidate_count = candidates.iter()
+                                    .filter(|candidate| candidate.ticket != 0).count() as u64;
+                                if let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent {
+                                    ticket, route,
+                                } = nt_driver_start::select_running_start_after_cross_lane_defer(
+                                    add_device.is_none() && !root_add_device_exclusive_pending(),
+                                    deferred_running.is_some_and(|owner| owner.matches_current(current)),
+                                    route, &candidates,
+                                )
+                                {
+                                    selected_ticket = ticket;
+                                    step_code = match crate::driver_launch::run_one_exact_running_start_parent_step(
+                                        ticket, route, current,
+                                        || !root_add_device_exclusive_pending(),
+                                    ) {
+                                        crate::driver_launch::ExactStartPrerequisiteProgress::Blocked => 1,
+                                        crate::driver_launch::ExactStartPrerequisiteProgress::Retained => 2,
+                                        crate::driver_launch::ExactStartPrerequisiteProgress::Returned => 3,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                trace_cross_lane_running_start_refusal(
+                    connect, witness_matches, candidate_count, selected_ticket, step_code,
+                );
                 return;
             }
             // A retained START parent may still own this lane's next receive after its
@@ -15232,6 +15280,33 @@ fn trace_running_lane_gate(
     print_u64(passes);
     print_str(b" add-device-turn=");
     print_u64(u64::from(add_device));
+    print_str(b"\n");
+}
+
+/// Bounded observation only; the physical owner checks above remain authoritative.
+fn trace_cross_lane_running_start_refusal(
+    connect: ConnectPumpSettlement,
+    witness_matches: bool,
+    candidate_count: u64,
+    selected_ticket: u64,
+    step_code: u64,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let connect_code = match connect {
+        ConnectPumpSettlement::Settled => 0,
+        ConnectPumpSettlement::AwaitingLocalChild => 1,
+        ConnectPumpSettlement::RetryableRestore => 2,
+        ConnectPumpSettlement::Retained => 3,
+        ConnectPumpSettlement::Blocked => 4,
+    };
+    print_str(b"[cross-lane-start] n/connect/witness/candidates/ticket/step=");
+    for value in [n, connect_code, u64::from(witness_matches), candidate_count,
+        selected_ticket, step_code] {
+        print_u64(value);
+        print_str(b"/");
+    }
     print_str(b"\n");
 }
 
@@ -16089,12 +16164,23 @@ unsafe fn trace_connect_pump_progress(progress: &crate::driver_launch::PortConne
     let code = match progress {
         Progress::NoWork => 0, Progress::Returned => 1, Progress::Yielded => 2,
         Progress::Retained => 3, Progress::Blocked => 4,
+        Progress::DeferredRunning(_) => 5,
     };
     trace_connect_add_device_boundary(1, code);
 }
 
 unsafe fn settle_suspended_connect_pumps() -> ConnectPumpSettlement {
-    let result = settle_suspended_connect_pumps_inner();
+    settle_suspended_connect_pumps_with_defer().0
+}
+
+/// The ordinary settlement keeps its existing broad Retained result. Only the
+/// running-lane gate receives the separate, exact no-new-receive defer witness.
+unsafe fn settle_suspended_connect_pumps_with_defer() -> (
+    ConnectPumpSettlement,
+    Option<component_scheduler::DeferredRunningLane>,
+) {
+    let mut deferred_running = None;
+    let result = settle_suspended_connect_pumps_inner(&mut deferred_running);
     let code = match &result {
         ConnectPumpSettlement::Settled => 1,
         ConnectPumpSettlement::AwaitingLocalChild => 2,
@@ -16103,10 +16189,12 @@ unsafe fn settle_suspended_connect_pumps() -> ConnectPumpSettlement {
         ConnectPumpSettlement::Blocked => 4,
     };
     trace_connect_add_device_boundary(2, code);
-    result
+    (result, deferred_running)
 }
 
-unsafe fn settle_suspended_connect_pumps_inner() -> ConnectPumpSettlement {
+unsafe fn settle_suspended_connect_pumps_inner(
+    deferred_running: &mut Option<component_scheduler::DeferredRunningLane>,
+) -> ConnectPumpSettlement {
     use crate::driver_launch::PortConnectPumpProgress as Progress;
     crate::driver_launch::trace_port_connect_root_probe(80, 0);
     loop {
@@ -16126,12 +16214,20 @@ unsafe fn settle_suspended_connect_pumps_inner() -> ConnectPumpSettlement {
             match progress {
                 Progress::Blocked => return ConnectPumpSettlement::Blocked,
                 Progress::Retained => return ConnectPumpSettlement::Retained,
+                Progress::DeferredRunning(owner) => {
+                    *deferred_running = Some(owner);
+                    return ConnectPumpSettlement::Retained;
+                }
                 Progress::NoWork | Progress::Returned | Progress::Yielded => continue,
             }
         }
         match crate::driver_launch::redrive_retryable_connect_pump() {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
             Progress::Retained => return ConnectPumpSettlement::Retained,
+            Progress::DeferredRunning(owner) => {
+                *deferred_running = Some(owner);
+                return ConnectPumpSettlement::Retained;
+            }
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }
         let Some(selector) = crate::driver_launch::claim_suspended_port_connect_pump()
@@ -16172,6 +16268,10 @@ unsafe fn settle_suspended_connect_pumps_inner() -> ConnectPumpSettlement {
         match progress {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
             Progress::Retained => return ConnectPumpSettlement::Retained,
+            Progress::DeferredRunning(owner) => {
+                *deferred_running = Some(owner);
+                return ConnectPumpSettlement::Retained;
+            }
             Progress::Yielded if !ran_child => return ConnectPumpSettlement::AwaitingLocalChild,
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }

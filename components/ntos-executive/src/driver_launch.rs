@@ -273,19 +273,19 @@ pub(crate) unsafe fn run_one_exact_start_prerequisite_parent_step(
 }
 
 /// Continue only the retained START whose physical receive currently owns the
-/// running lane. A distinct parked AddDevice turn stays owned throughout. The
-/// caller selects the ticket with the exact turn; the backend rechecks route,
-/// dispatch and Reply before claiming the kept pump.
+/// running lane. A distinct parked AddDevice turn, when present, stays owned.
+/// The caller selects the ticket under its exact root-turn permit; the backend
+/// rechecks route, dispatch and Reply before claiming the kept pump.
 pub(crate) unsafe fn run_one_exact_running_start_parent_step(
     ticket: u64,
     route: nt_component_suspension::peer_registry::PeerRoute,
     running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
-    mut add_device_exact: impl FnMut() -> bool,
+    mut root_turn_permit: impl FnMut() -> bool,
 ) -> ExactStartPrerequisiteProgress {
     use ExactStartPrerequisiteProgress::*;
-    if !add_device_exact() || !hosted_backend_pumps::exact_start_resume_allowed()
+    if !root_turn_permit() || !hosted_backend_pumps::exact_start_resume_allowed()
         || !hosted_backend_pumps::exact_start_parent_retryable(ticket, route)
-        || !add_device_exact()
+        || !root_turn_permit()
     { return Blocked; }
     if hosted_backend_pumps::redrive_exact_running_start(ticket, route, running) {
         Returned
@@ -79595,6 +79595,10 @@ impl FileIrpPumpContinuation {
     /// The native pump is parked mid-receive after a scheduler yield; its lane still runs.
     pub(super) fn scheduler_yield_pending(&self) -> bool {
         self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::scheduler_yield_pending)
+    }
+
+    pub(super) fn deferred_running_lane(&self) -> Option<component_scheduler::DeferredRunningLane> {
+        self.pump.as_ref().and_then(component_scheduler::HostedPumpRestore::deferred_running_lane)
     }
 
     /// This dispatch retains a live owner wait, including an exact physical projection hold.

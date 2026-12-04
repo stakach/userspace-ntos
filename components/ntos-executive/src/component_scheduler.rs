@@ -218,6 +218,42 @@ pub(super) struct PendingChildWorkRestore {
     parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
     outer_restored: bool,
     retryable: bool,
+    /// This exact attempt stopped before its next receive because another lane
+    /// owned execution. Parent restores already performed remain in this row.
+    deferred_running: Option<DeferredRunningLane>,
+}
+
+/// A read-only causal witness for one child receive deferred by another running
+/// dispatch. It never grants Reply or receive authority; the root must still
+/// match the current physical START owner before driving that lane.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct DeferredRunningLane {
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+}
+
+impl DeferredRunningLane {
+    pub(crate) fn matches_current(
+        self,
+        running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+    ) -> bool {
+        running.route == Some(self.route)
+            && running.dispatch == Some(self.dispatch)
+            && running.lane == self.dispatch.lane()
+            && running.quarantined == Some(false)
+    }
+}
+
+unsafe fn other_running_lane(
+    pending_route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Option<DeferredRunningLane> {
+    let running = crate::spawn_hosts::shared_ingress::owner::runtime::hold_snapshot().running?;
+    let route = running.route?;
+    let dispatch = running.dispatch?;
+    if route == pending_route || running.lane != dispatch.lane()
+        || running.quarantined != Some(false)
+    { return None; }
+    Some(DeferredRunningLane { route, dispatch })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -326,6 +362,13 @@ pub(super) struct ChildWorkPhysicalIdentity {
 }
 
 impl HostedPumpRestore {
+    pub(crate) fn deferred_running_lane(&self) -> Option<DeferredRunningLane> {
+        match self {
+            Self::ChildWorkPending(pending) if pending.retryable => pending.deferred_running,
+            _ => None,
+        }
+    }
+
     pub(super) fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
         let (channel, dispatch, reply_cap) = match self {
             Self::ChildWorkReady { result, channel, dispatch, .. } =>
@@ -1003,6 +1046,7 @@ unsafe fn drive_entered_pump(
             inner_restored: false, inner_receipt: None,
             outer_restored: parent.is_none(), parent,
             retryable: exact_reply && result.nested_restore_yield.is_some(),
+            deferred_running: None,
         };
         if !pending.retryable { trace_connect_child_restore(17, &pending); }
         return HostedPumpRestore::ChildWorkPending(pending);
@@ -1436,6 +1480,7 @@ pub(super) unsafe fn resume_child_work(
         result, channel, dispatch, caller, inner_ticket,
         inner_restored: inner_ticket.is_none(), inner_receipt: None,
         outer_restored: parent.is_none(), parent, retryable: true,
+        deferred_running: None,
     }))
 }
 
@@ -1640,6 +1685,7 @@ pub(crate) fn trace_connect_child_receive_yield(
 
 unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    pending.deferred_running = None;
     trace_connect_child_restore(20, &pending);
     let route = match runtime::channel_route(&pending.channel) {
         Ok(Some(route)) if runtime::dispatch(route).ok() == Some(pending.dispatch) => route,
@@ -1731,6 +1777,9 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         ) {
             nt_component_suspension::NestedChildReceiveDisposition::Receive => {}
             nt_component_suspension::NestedChildReceiveDisposition::Defer => {
+                if another_execution_owner {
+                    pending.deferred_running = other_running_lane(route);
+                }
                 trace_nested_child_receive_defer(&pending, route);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
@@ -1750,6 +1799,9 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         };
         match nested_child_scheduler_turn(phase, another_execution_owner, false) {
             Turn::Defer(_) => {
+                if another_execution_owner {
+                    pending.deferred_running = other_running_lane(route);
+                }
                 trace_nested_child_receive_defer(&pending, route);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }

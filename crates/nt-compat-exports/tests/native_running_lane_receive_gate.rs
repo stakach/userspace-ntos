@@ -84,6 +84,69 @@ fn running_lane_gate_drives_retained_start_parent_before_idle_receive() {
         "a parent that cannot advance its physical receive must still be reported as undriven");
 }
 
+/// KVM 47306290642 had no AddDevice turn, yet lane 39 still ran behind retained
+/// START ticket 18. An unrelated CONNECT may refuse before the generic kept-pump
+/// pass, so the root must account for an exact running START owner on that
+/// early-return path before reporting the lane undriven.
+#[test]
+fn unsettled_connect_does_not_hide_an_exact_running_start_without_add_device() {
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
+        .split("\nfn trace_running_lane_gate(").next().unwrap();
+    let owner_pass = gate.split("|running| {").nth(1).unwrap()
+        .split("\n        },").next().unwrap();
+    let connect_refusal = owner_pass.split("let (connect, deferred_running) = settle_suspended_connect_pumps_with_defer();")
+        .nth(1).expect("typed CONNECT settlement gate")
+        .split("// A retained START parent").next().unwrap();
+    assert!(connect_refusal.contains("running_start_parent_candidates(")
+        && connect_refusal.contains("run_one_exact_running_start_parent_step(")
+        && connect_refusal.contains("select_running_start_after_cross_lane_defer(")
+        && connect_refusal.contains("runtime::hold_snapshot().running.filter(")
+        && connect_refusal.contains("current.dispatch == running.dispatch")
+        && connect_refusal.contains("deferred_running.is_some_and(|owner| owner.matches_current(current))")
+        && connect_refusal.contains("matches!(&connect, ConnectPumpSettlement::Retained)"),
+        "RED: unrelated CONNECT refusal must not hide the exact physical START owner before idle receive");
+}
+
+#[test]
+fn running_start_candidate_requires_exact_physical_identity_not_just_route() {
+    let backend = include_str!("../../../components/ntos-executive/src/hosted_backend_pumps.rs");
+    let candidates = backend.split("pub(super) unsafe fn running_start_parent_candidates(")
+        .nth(1).expect("exact running START candidate selector")
+        .split("\n}").next().unwrap();
+    assert!(candidates.contains("running_start_physical_matches(row, running, reply)"),
+        "a route-matched ticket cannot become a runnable candidate without a physical match");
+    let physical = backend.split("fn running_start_physical_matches(").nth(1)
+        .expect("exact retained START physical match")
+        .split("\n}").next().unwrap();
+    for guard in ["physical.dispatch == dispatch", "physical.reply_cap == reply",
+                  "physical.tcb == source.tcb", "physical.pml4 == source.pml4"] {
+        assert!(physical.contains(guard),
+            "route match cannot substitute for exact physical START authority: {guard}");
+    }
+}
+
+#[test]
+fn cross_lane_defer_witness_cannot_survive_a_new_attempt_or_foreign_dispatch() {
+    let scheduler = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
+    let deferred = scheduler.split("impl DeferredRunningLane {").nth(1)
+        .expect("typed cross-lane witness").split("unsafe fn other_running_lane(").next().unwrap();
+    for guard in ["running.route == Some(self.route)", "running.dispatch == Some(self.dispatch)",
+                  "running.quarantined == Some(false)"] {
+        assert!(deferred.contains(guard), "stale or quarantined running owner must refuse: {guard}");
+    }
+    let retry = scheduler.split("unsafe fn resume_pending_child_work(").nth(1)
+        .expect("retained CONNECT receive retry").split("fn trace_").next().unwrap();
+    assert!(retry.contains("pending.deferred_running = None;"),
+        "a later retry must not inherit an earlier cross-lane defer witness");
+    let port = include_str!("../../../components/ntos-executive/src/hosted_input_connect_dispatch.rs");
+    let access = port.split("pub(super) fn deferred_running_lane(&self)").nth(1)
+        .expect("exact retained CONNECT phase readback").split("pub(super) fn ").next().unwrap();
+    assert!(access.contains("PortConnectPhase::PumpRestoreRetry(irp, key)")
+        && access.contains("suspended_pump_deferred_running_lane(irp, key)"),
+        "a stale CONNECT phase or File owner key cannot grant the running witness");
+}
+
 /// KVM 46697330017 had a parked Disk AddDevice turn and a different retained START
 /// ticket on the exact running lane. The ordinary kept-pump pass is fenced under
 /// AddDevice, so the gate needs an exact START owner pass before deciding to exit.
