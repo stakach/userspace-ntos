@@ -24,7 +24,8 @@ pub use add_device_selection::{
     AwaitingBusPdo,
 };
 pub use add_device_start_prerequisite::{
-    select_add_device_start_prerequisite, select_running_lane_start_parent,
+    select_add_device_start_prerequisite, select_exact_running_start_parent,
+    select_running_lane_start_parent, select_running_start_after_cross_lane_defer,
     AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
 };
 pub use add_device_turn_call::{add_device_turn_call, AddDeviceTurnCall};
