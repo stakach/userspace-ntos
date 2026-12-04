@@ -142,6 +142,34 @@ pub(super) unsafe fn trace_enclosed_wait_readiness(
             u64::from(work.terminal.is_some()), u64::from(work.reply_entered), provider_ready] {
             print_str(b"/"); print_u64(value);
         }
+        // Only the matched Work may identify a provider. Missing catalog/primary-route evidence
+        // stays unknown; neither a badge nor a successful readiness default grants authority.
+        let provider_instance = work.provider_instance_if_exact();
+        let provider_route = provider_instance.and_then(hosted_ingress_sources::primary_route);
+        let admission = if work.initial_status.is_none() && !work.reply_entered
+            && work.prepared.is_none() {
+            provider_route.map(|route| runtime::local_admission_readiness(route))
+        } else { None };
+        let (admission_state, detail) = match admission {
+            Some(Ok(Ok(()))) => (1, 0),
+            Some(Ok(Err(refusal))) => (2, refusal as u8 as u64),
+            Some(Err(error)) => (3, error.diagnostic_code()),
+            None if provider_route.is_none() => (0, 0),
+            None => (4, 0),
+        };
+        let identity = provider_route.map(|route| route.identity());
+        print_str(b"\n[enclosed-lower-pnp-provider] sample/work-route/work-epoch/reply/token/instance-known/instance/route-known/route/domain/domain-gen/executor/lane/lane-gen/admission-state/detail=");
+        for value in [sample, route.badge(), dispatch.epoch(), reply, token,
+            u64::from(provider_instance.is_some()), provider_instance.map_or(0, |index| index as u64),
+            u64::from(provider_route.is_some()), provider_route.map_or(0, |route| route.badge()),
+            identity.map_or(0, |identity| identity.domain),
+            identity.map_or(0, |identity| identity.domain_generation),
+            identity.map_or(0, |identity| identity.executor),
+            identity.map_or(0, |identity| u64::from(identity.lane.index)),
+            identity.map_or(0, |identity| identity.lane.generation),
+            admission_state, detail] {
+            print_str(b"/"); print_u64(value);
+        }
     } else {
         // An absent exact Work row has no admissible provider readiness.
         for _ in 0..6 { print_str(b"/2"); }
