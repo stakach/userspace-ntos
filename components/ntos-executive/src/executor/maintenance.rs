@@ -1318,6 +1318,7 @@ pub(super) unsafe fn maintain(
             let census_before = CENSUS_PERIODIC_DUMPS.load(Ordering::Relaxed);
             census_tick_static(now);
             native_process_time_census::sample_after_census(&nt_handler);
+            start_menu_latency_trace::outer_runtime_sample(&nt_handler);
             installer_child_span_census::maybe_sample_gap(&nt_handler, now);
             installer_child_span_census::print_census(&nt_handler);
             if CENSUS_PERIODIC_DUMPS.load(Ordering::Relaxed) != census_before {

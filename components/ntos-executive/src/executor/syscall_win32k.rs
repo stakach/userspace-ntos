@@ -4541,6 +4541,34 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     }
+    // #620: only a complete copied-back Start request from the authenticated
+    // Explorer client can begin a timing observation. The numeric message is
+    // an application protocol witness, never authority for window or input policy.
+    if explorer_gui_client && ok && !sc.redirected_user_callback
+        && direct_outputs_settled && msg_returns_to_client
+        && direct_provider_output_len == WIN32K_MSG_BYTES as u32
+    {
+        let output = core::slice::from_raw_parts(d_a0 as *const u8, WIN32K_MSG_BYTES);
+        let message = u32::from_le_bytes(output[8..12].try_into().unwrap_or([0; 4]));
+        if message == nt_hosted_runtime::OPEN_START_MENU_MESSAGE
+            && nt_user_callback::message_dispatch_returned_message(lp.msg.m0, st)
+        {
+            let hwnd = u64::from_le_bytes(output[0..8].try_into().unwrap_or([0; 8]));
+            start_menu_latency_trace::copied_back_request(
+                &nt_handler, pi, current_tid, lp.msg.badge, hwnd,
+                dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id),
+            );
+        }
+    }
+    if explorer_gui_client && ok && st as u32 != 0
+        && lp.msg.m0 == NTUSER_SET_WINDOW_POS_SSN
+        && set_window_pos_stack_arg_count == set_window_pos_stack_args.len()
+    {
+        start_menu_latency_trace::positioned_window(
+            &nt_handler, pi, current_tid, lp.msg.badge, a0,
+            dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id),
+        );
+    }
     if msg_syscall && ok && !sc.redirected_user_callback {
         let n = GUI_MESSAGE_DIAG_N.fetch_add(1, Ordering::Relaxed);
         if n < 128 || n.is_power_of_two() {

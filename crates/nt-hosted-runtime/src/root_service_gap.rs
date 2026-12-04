@@ -123,9 +123,11 @@ impl<const N: usize> Default for RootServiceGapLedger<N> {
     fn default() -> Self { Self::new() }
 }
 
-fn observation(slot: usize, row: Row, observed_at_100ns: u64,
-    end: Option<RuntimeSample>) -> RootGapObservation {
-    let root = match (row.root, end) {
+/// Classify two cumulative reads without treating a missing or changed SC as
+/// elapsed CPU time. Bound and donated time remain separate counters.
+pub fn classify_runtime_delta(start: Option<RuntimeSample>, end: Option<RuntimeSample>)
+    -> RootRuntimeDelta {
+    match (start, end) {
         (Some(start), Some(end)) if start.sched_context != end.sched_context =>
             RootRuntimeDelta::ChangedContext,
         (Some(start), Some(end)) if end.bound_us < start.bound_us
@@ -134,7 +136,12 @@ fn observation(slot: usize, row: Row, observed_at_100ns: u64,
             RootRuntimeDelta::Classified { bound_us: end.bound_us - start.bound_us,
                 donated_us: end.donated_us - start.donated_us },
         _ => RootRuntimeDelta::Unavailable,
-    };
+    }
+}
+
+fn observation(slot: usize, row: Row, observed_at_100ns: u64,
+    end: Option<RuntimeSample>) -> RootGapObservation {
+    let root = classify_runtime_delta(row.root, end);
     RootGapObservation { slot, owner: row.owner, return_at_100ns: row.return_at_100ns,
         observed_at_100ns, root }
 }

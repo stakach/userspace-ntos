@@ -119,6 +119,8 @@ pub(crate) mod mounted_installer_file_trace;
 pub(crate) mod native_process_time_census;
 #[path = "installer_child_span_census.rs"]
 pub(crate) mod installer_child_span_census;
+#[path = "start_menu_latency_trace.rs"]
+pub(crate) mod start_menu_latency_trace;
 #[path = "root_service_gap_census.rs"]
 pub(crate) mod root_service_gap_census;
 #[path = "inline_file_retirement.rs"]
