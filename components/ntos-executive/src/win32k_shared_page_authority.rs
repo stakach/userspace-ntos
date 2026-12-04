@@ -166,6 +166,12 @@ pub(crate) fn parked_count() -> usize {
     transition(|authority| authority.parked_count())
 }
 
+/// Observe a callback rendezvous that has already parked the exact page. This is evidence
+/// only; the later receive still needs an exclusive authority reacquire.
+pub(crate) fn parked_snapshot(identity: SharedPageLeaseIdentity) -> Option<SharedPageSnapshot> {
+    transition(|authority| authority.parked_snapshot(identity))
+}
+
 /// Whether some dispatch holds the page (reserved, active, restoring or pinned).
 pub(crate) fn is_held() -> bool {
     transition(|authority| authority.is_held())
@@ -399,6 +405,36 @@ pub(crate) fn audit_settle(
         Settlement::Yielded(None) | Settlement::Completed => authority.audit_force_clear(id),
         Settlement::Retained => authority.audit_force_active(identity),
     });
+}
+
+/// Root's nested receive must know that its newly captured page was actually parked before
+/// releasing the scheduler turn. A report-only audit cannot authorize a later reacquire.
+pub(crate) fn park_exact(
+    identity: SharedPageLeaseIdentity,
+    snapshot: SharedPageSnapshot,
+    site: &[u8],
+) -> Result<(), SharedPageLeaseError> {
+    let result = transition(|authority| authority.settle(
+        identity, nt_user_callback::SharedPagePumpSettlement::Yielded(Some(snapshot)),
+    ));
+    if let Err(error) = result {
+        report(site, b"park", error_name(error), identity.dispatch.dispatch_id, identity.client);
+    }
+    result
+}
+
+/// A root-maintenance return may be classified only after its exact page transition was
+/// accepted. Unlike the diagnostic audit path, this never repairs or hides a refused result.
+pub(crate) fn settle_exact(
+    identity: SharedPageLeaseIdentity,
+    settlement: nt_user_callback::SharedPagePumpSettlement,
+    site: &[u8],
+) -> Result<(), SharedPageLeaseError> {
+    let result = transition(|authority| authority.settle(identity, settlement));
+    if let Err(error) = result {
+        report(site, b"settle", error_name(error), identity.dispatch.dispatch_id, identity.client);
+    }
+    result
 }
 
 /// A dispatch lends the page with its exact full publication (a nested child or source terminal

@@ -292,6 +292,18 @@ unsafe fn restore_physical(
 /// A native refusal retains the durable row and both Replies; it is never a provider result.
 pub(crate) unsafe fn run_root_maintenance(
     nt_handler: *mut ExecNtHandler,
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+) -> RootMaintenanceResumeOutcome {
+    root_maintenance_owner::clear_retry_defer(ticket);
+    let outcome = run_root_maintenance_inner(nt_handler, ticket);
+    if outcome == RootMaintenanceResumeOutcome::DeferredRetry {
+        root_maintenance_owner::defer_retry(ticket);
+    }
+    outcome
+}
+
+unsafe fn run_root_maintenance_inner(
+    nt_handler: *mut ExecNtHandler,
     mut ticket: root_maintenance_owner::RootMaintenanceTicket,
 ) -> RootMaintenanceResumeOutcome {
     if root_maintenance_owner::is_quarantined(ticket) {
@@ -451,6 +463,88 @@ pub(crate) unsafe fn run_root_maintenance(
     // No callback was yielded. The reserved payload has no native effect to retain.
     let _ = root_maintenance_owner::take_callback(ticket);
     match pump {
+        win32k_glue::RootMaintenancePumpCompletion::GuiCopyoutPending(_) => {
+            let Some(snapshot) = root_maintenance_owner::begin_gui_capture(ticket) else {
+                let _ = root_maintenance_owner::quarantine_gui_result(ticket);
+                trace_root_refusal(ticket, b"gui-capture-owner", 0);
+                return RootMaintenanceResumeOutcome::RetainedFailure;
+            };
+            let pump = match win32k_glue::resume_root_maintenance_gui_copyout_capture(snapshot) {
+                Ok(None) => {
+                    let _ = root_maintenance_owner::return_gui_capture_no_effect(ticket);
+                    return RootMaintenanceResumeOutcome::DeferredRetry;
+                }
+                Ok(Some(pump)) => pump,
+                Err(win32k_glue::RootGuiCaptureError::ForeignPage) => {
+                    let _ = root_maintenance_owner::fence_gui_capture(ticket);
+                    trace_root_refusal(ticket, b"gui-capture-foreign-page", 0);
+                    return RootMaintenanceResumeOutcome::RetainedFailure;
+                }
+                Err(win32k_glue::RootGuiCaptureError::Uncertain) => {
+                    let _ = root_maintenance_owner::fence_gui_capture(ticket);
+                    trace_root_refusal(ticket, b"gui-capture-uncertain", 0);
+                    return RootMaintenanceResumeOutcome::RetainedFailure;
+                }
+            };
+            let returned = win32k_glue::classify_root_maintenance_returned_pump(
+                pending, pump, snapshot.channel, win32k_glue::RootMaintenancePagePhase::Active,
+            );
+            match root_maintenance_owner::finish_gui_capture(ticket, returned) {
+                Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
+                Err(returned) => {
+                    let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
+                    RootMaintenanceResumeOutcome::RetainedFailure
+                }
+            }
+        }
+        win32k_glue::RootMaintenancePumpCompletion::GuiCopyoutReply(_) => {
+            let Some(snapshot) = root_maintenance_owner::begin_gui_reply(ticket) else {
+                let _ = root_maintenance_owner::quarantine_gui_result(ticket);
+                trace_root_refusal(ticket, b"gui-reply-owner", 0);
+                return RootMaintenanceResumeOutcome::RetainedFailure;
+            };
+            let claim = match crate::spawn_hosts::claim_gui_copyout_reply(
+                &snapshot.channel, &snapshot.pump, ticket.dispatch,
+            ) {
+                Ok(claim) => claim,
+                Err(crate::spawn_hosts::GuiCopyoutClaimError::BusyNoEffect) => {
+                    let _ = root_maintenance_owner::return_gui_reply_no_effect(ticket);
+                    return RootMaintenanceResumeOutcome::DeferredRetry;
+                }
+                Err(crate::spawn_hosts::GuiCopyoutClaimError::InvalidIdentity) => {
+                    let _ = root_maintenance_owner::fence_gui_reply(ticket);
+                    trace_root_refusal(ticket, b"gui-reply-identity", 0);
+                    return RootMaintenanceResumeOutcome::RetainedFailure;
+                }
+            };
+            let next = match win32k_glue::resume_root_maintenance_gui_copyout_reply(
+                snapshot, claim,
+            ) {
+                Ok(next) => next,
+                Err(win32k_glue::RootGuiReplyError::ForeignPage) => {
+                    let _ = root_maintenance_owner::fence_gui_reply(ticket);
+                    trace_root_refusal(ticket, b"gui-reply-foreign-page", 0);
+                    return RootMaintenanceResumeOutcome::RetainedFailure;
+                }
+                Err(win32k_glue::RootGuiReplyError::Uncertain) => {
+                    let _ = root_maintenance_owner::fence_gui_reply(ticket);
+                    trace_root_refusal(ticket, b"gui-reply-uncertain", 0);
+                    return RootMaintenanceResumeOutcome::RetainedFailure;
+                }
+            };
+            let mut channel = snapshot.channel;
+            channel.reply_cap = next.reply_cap;
+            let returned = win32k_glue::classify_root_maintenance_returned_pump(
+                pending, next, channel, win32k_glue::RootMaintenancePagePhase::Active,
+            );
+            match root_maintenance_owner::finish_gui_reply(ticket, returned) {
+                Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
+                Err(returned) => {
+                    let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
+                    RootMaintenanceResumeOutcome::RetainedFailure
+                }
+            }
+        }
         win32k_glue::RootMaintenancePumpCompletion::Restored(
             win32k_glue::ProviderWaitPumpCompletion::Completed(dispatch),
         ) => {
@@ -574,13 +668,25 @@ pub(crate) unsafe fn run_root_maintenance(
 unsafe fn redrive_nested_service(
     nt_handler: *mut ExecNtHandler,
     ticket: root_maintenance_owner::RootMaintenanceTicket,
-    pending: win32k_glue::PendingRootMaintenanceDispatch,
+    mut pending: win32k_glue::PendingRootMaintenanceDispatch,
 ) -> RootMaintenanceResumeOutcome {
     let Some(held) = root_maintenance_owner::take_nested(ticket) else {
         return RootMaintenanceResumeOutcome::DeferredRetry;
     };
-    match crate::driver_launch::retry_child_work(held) {
+    let mut page = win32k_glue::RootMaintenanceReceivePage::new(pending);
+    match crate::driver_launch::retry_root_nested_service(held, &mut page) {
         crate::driver_launch::HostedPumpRestore::Restored(pump) => {
+            if page.phase() == win32k_glue::RootMaintenancePagePhase::Parked {
+                pending.snapshot.shared_resume = page.snapshot();
+                if !root_maintenance_owner::update_nested_page(ticket, page.snapshot()) {
+                    let returned = win32k_glue::unclassified_root_maintenance_return(
+                        pending, pump, pending.snapshot.channel,
+                    );
+                    let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
+                    trace_root_refusal(ticket, b"nested-page-owner", 0);
+                    return RootMaintenanceResumeOutcome::RetainedFailure;
+                }
+            }
             let Some(mut channel) = root_maintenance_owner::finish_nested(ticket) else {
                 let returned = win32k_glue::unclassified_root_maintenance_return(
                     pending, pump, pending.snapshot.channel,
@@ -591,7 +697,7 @@ unsafe fn redrive_nested_service(
             };
             channel.reply_cap = pump.reply_cap;
             let returned = win32k_glue::classify_root_maintenance_returned_pump(
-                pending, pump, channel,
+                pending, pump, channel, page.phase(),
             );
             let ticket = match root_maintenance_owner::store_result(ticket, returned) {
                 Ok(ticket) => ticket,
@@ -605,6 +711,16 @@ unsafe fn redrive_nested_service(
             run_root_maintenance(nt_handler, ticket)
         }
         continued => {
+            if page.phase() == win32k_glue::RootMaintenancePagePhase::Active {
+                let _ = page.park_active();
+            }
+            if page.phase() != win32k_glue::RootMaintenancePagePhase::Parked
+                || !root_maintenance_owner::update_nested_page(ticket, page.snapshot())
+            {
+                let _ = root_maintenance_owner::retain_refused_nested(ticket, continued);
+                trace_root_refusal(ticket, b"nested-page-fenced", 0);
+                return RootMaintenanceResumeOutcome::RetainedFailure;
+            }
             let ready = continued.retryable_continuation() || continued.awaiting_own_wake();
             if let Err(continued) = root_maintenance_owner::return_nested(ticket, continued) {
                 if let Err(continued) = root_maintenance_owner::retain_refused_nested(ticket, continued) {

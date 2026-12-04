@@ -647,6 +647,13 @@ impl<const N: usize> SharedPageAuthority<N> {
     pub fn parked_count(&self) -> usize {
         self.parked.iter().flatten().count()
     }
+
+    /// Read the exact publication already parked by another rendezvous in this dispatch.
+    /// This grants no write or reacquire authority; the caller must still claim the page.
+    pub fn parked_snapshot(&self, identity: SharedPageLeaseIdentity) -> Option<SharedPageSnapshot> {
+        self.parked.iter().flatten().find_map(|(owner, snapshot)|
+            (*owner == identity).then_some(*snapshot))
+    }
 }
 
 /// How one pump run left the dispatch that held the page. Every return of a pump that was

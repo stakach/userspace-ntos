@@ -333,8 +333,8 @@ pub(super) unsafe fn drain_hosted_ready(handler: *mut ExecNtHandler) -> u64 {
                 RootMaintenanceResumeOutcome::Parked | RootMaintenanceResumeOutcome::Terminal => {
                     continue;
                 }
-                RootMaintenanceResumeOutcome::DeferredRetry
-                | RootMaintenanceResumeOutcome::RetainedFailure => break,
+                RootMaintenanceResumeOutcome::DeferredRetry => continue,
+                RootMaintenanceResumeOutcome::RetainedFailure => break,
             }
         }
         let t = begin();
@@ -379,7 +379,13 @@ fn runtime_ready(handler: *const ExecNtHandler) -> bool {
 pub(crate) unsafe fn next_deadline(pm: &nt_process::ProcessManager) -> Option<u64> {
     let nested = nested_restore_owner::next_deadline();
     let gui = win32k_glue::ordinary_gui_copyout_owner::next_deadline();
+    let root = root_maintenance_owner::next_deadline();
     let retained = match (nested, gui) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    };
+    let retained = match (retained, root) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
         (None, None) => None,
@@ -919,7 +925,7 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
                     progressed |= drain_terminals(handler);
                     continue;
                 }
-                RootMaintenanceResumeOutcome::DeferredRetry => break,
+                RootMaintenanceResumeOutcome::DeferredRetry => continue,
                 RootMaintenanceResumeOutcome::RetainedFailure => {
                     report_retained(nt_process::STATUS_UNSUCCESSFUL);
                     break;

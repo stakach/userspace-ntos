@@ -35,6 +35,8 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
     resume_root_ingress_after_unwind_receive,
     resume_suspended_nested_restore_receive, resume_nested_gui_copyout_capture,
     resume_nested_gui_copyout_reply,
+    resume_root_maintenance_gui_copyout_reply, RootGuiReplyError,
+    resume_root_maintenance_gui_copyout_capture, RootGuiCaptureError,
     NestedRestorePumpCompletion,
     settle_nested_restore_result};
 pub(crate) use pending_dispatch::{
@@ -42,6 +44,9 @@ pub(crate) use pending_dispatch::{
     select_and_restore_shared_resume_snapshot,
     select_and_restore_claimed_receive_snapshot,
     select_and_restore_shared_resume_snapshot_outcome, SharedResumeSelection,
+    RootMaintenanceReceivePage, RootMaintenancePagePhase, RootMaintenancePageError,
+    settle_root_maintenance_pump_page,
+    SuspendedPumpSnapshot,
     restore_shared_resume_snapshot_effect, SharedResumeRestoreEffect, SharedResumeSnapshot,
     take_pending_lpc_wait_dispatch, take_pending_provider_wait_dispatch,
     pending_yield_observation, fence_pending_yield,
@@ -69,7 +74,6 @@ use pending_dispatch::{
     capture_shared_resume_snapshot, park_callback_suspended_page, park_deferred_source_ioctl_page,
     reacquire_parked_callback_page,
     settle_pump_page, settle_service_wait_pump_page,
-    SuspendedPumpSnapshot,
     LPC_WAIT_LAST_PUMP_SUSPENDED, LPC_WAIT_PENDING_DISPATCH, PROVIDER_WAIT_LAST_PUMP_SUSPENDED,
     PROVIDER_WAIT_PENDING_DISPATCH,
     RECEIVE_PENDING_DISPATCH, ROOT_INGRESS_PENDING_DISPATCH,

@@ -208,7 +208,7 @@ pub(crate) use component_scheduler::{
 };
 pub(crate) use component_scheduler::handoff_exact_component_once;
 pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_service,
-    retry_child_work};
+    retry_child_work, retry_root_nested_service};
 pub(crate) use component_scheduler::service_continuation::with_services as with_service_continuations;
 pub(crate) use component_scheduler::service_continuation::{ServiceDelivery, ServiceStep};
 
