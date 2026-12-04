@@ -1047,3 +1047,7 @@ diagnosis-free failure.
 
 ## Distinguish Handler Entry From User-Mode Return
 - A serial line emitted inside `NtDisplayString` proves that the handler ran, but it does not prove its Reply reached the caller or that the caller entered the next syscall. Place the next fixture marker after the first call returns, and trace exact ingress before diagnosing the later route.
+
+## Do Not Treat Missing GitHub Job Steps As An Inert Runner
+- GitHub's jobs API reported zero steps and intermittent 502 responses for active CI and KVM workflows while tests, native build, disk migration, and guest boot were advancing. It still reported zero steps after CI succeeded, and a KVM evidence artifact appeared before the workflow finished. Cancelling on step count alone can interrupt a healthy boot.
+- Before stopping a remote validation owner, check run artifacts and their timestamps, live logs when available, and any guest or host progress receipts. If the API is inconsistent, keep the owner reserved until a terminal verdict or a separate trustworthy stall signal; never use a fixed zero-step timeout as proof of inactivity.
