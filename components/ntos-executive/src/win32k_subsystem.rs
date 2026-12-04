@@ -18043,6 +18043,29 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         handler_return = outcome.handler_return;
         outcome.result
     };
+    if ssn == nt_user_callback::NTUSER_BEGIN_PAINT_SSN && result != 0 && paint_stage_valid {
+        if let Some(entry) = resolve_user_handle_entry(a0).filter(|entry| {
+            entry.object_type == 1 && entry.object != 0 && entry.canonical == a0
+                && entry.owner == current_w32thread()
+                && user_handle_owner_process(*entry) == Some(current_w32process())
+        }) {
+            let mut client_rect = [0i32; 4];
+            for (index, coordinate) in client_rect.iter_mut().enumerate() {
+                *coordinate = read_volatile((entry.object + 0x80 + index as u64 * 4) as *const i32);
+            }
+            crate::explorer_text_paint_trace::publish_begin_paint(
+                crate::explorer_text_paint_trace::BeginPaintWitness {
+                    dispatch: header.dispatch_id,
+                    pi: client_pi as u32,
+                    generation,
+                    tid: thread_id,
+                    hwnd: entry.canonical,
+                    hdc: result,
+                    client_rect,
+                },
+            );
+        }
+    }
     if let Some(seeded) = last_error_view {
         let after = read_volatile(
             (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *const u32,

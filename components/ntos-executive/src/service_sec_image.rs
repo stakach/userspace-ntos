@@ -4113,7 +4113,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     }
     if let Some(context) = dispatch.dispatch_context {
         crate::explorer_text_paint_trace::settle(
-            nt_handler, dispatch.logical_caller, context.dispatch_id,
+            nt_handler, dispatch.logical_caller, context.dispatch_id, dispatch.ssn,
             nt_user_callback::GdiBatchFlushReceipt::unpack(dispatch.batch_records),
             dispatch.status,
         );

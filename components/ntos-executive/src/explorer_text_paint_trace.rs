@@ -28,6 +28,218 @@ static DROPPED_PRINTED: AtomicBool = AtomicBool::new(false);
 // rest of this bounded diagnostic run rather than join chars across a lost arm.
 static FIDELITY_POISONED: AtomicBool = AtomicBool::new(false);
 
+/// One physical-image slot. The win32k provider writes it without waiting for root; readers
+/// decline a contended or replaced witness. No provider-private WND pointer crosses the boundary.
+#[derive(Clone, Copy)]
+pub(crate) struct BeginPaintWitness {
+    pub dispatch: u64,
+    pub pi: u32,
+    pub generation: u64,
+    pub tid: u64,
+    pub hwnd: u64,
+    pub hdc: u64,
+    pub client_rect: [i32; 4],
+}
+
+struct WitnessSlot {
+    busy: AtomicBool,
+    value: UnsafeCell<Option<BeginPaintWitness>>,
+}
+unsafe impl Sync for WitnessSlot {}
+static BEGIN_PAINT: WitnessSlot = WitnessSlot {
+    busy: AtomicBool::new(false), value: UnsafeCell::new(None),
+};
+
+pub(crate) fn publish_begin_paint(witness: BeginPaintWitness) {
+    if BEGIN_PAINT.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    unsafe { *BEGIN_PAINT.value.get() = Some(witness); }
+    BEGIN_PAINT.busy.store(false, Ordering::Release);
+}
+
+fn begin_paint_witness() -> Option<BeginPaintWitness> {
+    BEGIN_PAINT.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+    let value = unsafe { *BEGIN_PAINT.value.get() };
+    BEGIN_PAINT.busy.store(false, Ordering::Release);
+    value
+}
+
+const MAX_SCANOUT_PIXELS: usize = (nt_video_miniport::scanout_roi::MAX_ROI_WIDTH
+    * nt_video_miniport::scanout_roi::MAX_ROI_HEIGHT) as usize;
+
+#[derive(Clone, Copy)]
+struct ProbeIdentity {
+    caller: TextTraceCaller,
+    dispatch: u64,
+    witness: BeginPaintWitness,
+    roi: nt_video_miniport::scanout_roi::ScanoutRoi,
+    geometry: (u64, u64, u64, u64),
+    scanout: u64,
+}
+
+struct ProbeMemory {
+    identity: Option<ProbeIdentity>,
+    before: [u32; MAX_SCANOUT_PIXELS],
+    after: [u32; MAX_SCANOUT_PIXELS],
+}
+
+struct ProbeSlot {
+    busy: AtomicBool,
+    attempted: AtomicBool,
+    memory: UnsafeCell<ProbeMemory>,
+}
+unsafe impl Sync for ProbeSlot {}
+static SCANOUT_PROBE: ProbeSlot = ProbeSlot {
+    busy: AtomicBool::new(false), attempted: AtomicBool::new(false),
+    memory: UnsafeCell::new(ProbeMemory {
+        identity: None, before: [0; MAX_SCANOUT_PIXELS], after: [0; MAX_SCANOUT_PIXELS],
+    }),
+};
+
+fn scanout_geometry() -> Option<((u64, u64, u64, u64), u64)> {
+    let geometry = crate::active_framebuffer_geometry()?;
+    let mapped = crate::FB_BAR_FRAME_COUNT.load(Ordering::Acquire).checked_mul(0x1000)?;
+    let offset = crate::FB_SCANOUT_BAR_OFFSET.load(Ordering::Acquire);
+    if crate::FB_BAR_FRAME_BASE.load(Ordering::Acquire) == 0
+        || crate::FB_BAR_PADDR.load(Ordering::Acquire) == 0
+        || offset % 4 != 0 || offset >= mapped || geometry.3 > mapped - offset { return None; }
+    let scanout = crate::FB_VADDR.checked_add(offset)?;
+    scanout.checked_add(geometry.3)?;
+    Some((geometry, scanout))
+}
+
+fn scanout_probe_pre(key: TextTraceCaller, dispatch: u64,
+                     candidate: TextTraceCandidate, hdc: u64) {
+    if SCANOUT_PROBE.attempted.swap(true, Ordering::AcqRel) { return; }
+    let Some(witness) = begin_paint_witness() else {
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=witness-unavailable", dispatch));
+        return;
+    };
+    if witness.pi != key.pi || witness.generation != key.process_generation
+        || witness.tid != key.tid || witness.hwnd != candidate.hwnd
+        || witness.hdc != hdc || witness.dispatch >= dispatch {
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=witness-mismatch", dispatch));
+        return;
+    }
+    let Some((geometry, scanout)) = scanout_geometry() else {
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=scanout-unavailable", dispatch));
+        return;
+    };
+    let Some(roi) = nt_video_miniport::scanout_roi::checked_scanout_roi(
+        witness.client_rect, geometry.0, geometry.1, geometry.2, geometry.3,
+    ) else {
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=client-rect-bounds", dispatch));
+        return;
+    };
+    if SCANOUT_PROBE.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=probe-busy", dispatch));
+        return;
+    }
+    let memory = unsafe { &mut *SCANOUT_PROBE.memory.get() };
+    let (width, height) = roi.dimensions();
+    for y in 0..height {
+        for x in 0..width {
+            let index = (y * width + x) as usize;
+            let Some(pixel) = roi.pixel_offset(x, y) else { continue; };
+            memory.before[index] = unsafe { core::ptr::read_volatile((scanout as *const u32).add(pixel)) };
+        }
+    }
+    let mut unstable = false;
+    for y in 0..height {
+        for x in 0..width {
+            let index = (y * width + x) as usize;
+            let Some(pixel) = roi.pixel_offset(x, y) else { continue; };
+            unstable |= memory.before[index]
+                != unsafe { core::ptr::read_volatile((scanout as *const u32).add(pixel)) };
+        }
+    }
+    if unstable {
+        memory.before.fill(0);
+        SCANOUT_PROBE.busy.store(false, Ordering::Release);
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=unstable-pre", dispatch));
+        return;
+    }
+    memory.identity = Some(ProbeIdentity { caller: key, dispatch, witness, roi, geometry, scanout });
+    SCANOUT_PROBE.busy.store(false, Ordering::Release);
+    emit(format_args!("[explorer-text-paint] phase=scanout-pre dispatch={} rect={:?} pixels={}",
+        dispatch, witness.client_rect, width * height));
+}
+
+fn scanout_probe_settle(key: TextTraceCaller, dispatch: u64, ssn: u64,
+                        receipt: GdiBatchFlushReceipt, status: u64) {
+    if SCANOUT_PROBE.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let memory = unsafe { &mut *SCANOUT_PROBE.memory.get() };
+    let Some(probe) = memory.identity.take() else {
+        SCANOUT_PROBE.busy.store(false, Ordering::Release);
+        return;
+    };
+    if probe.caller != key || probe.dispatch != dispatch || ssn != 0x1018
+        || status != 1 || receipt.failed_flushes != 0 || receipt.records == 0 {
+        if probe.dispatch != dispatch {
+            memory.identity = Some(probe);
+        } else {
+            memory.before.fill(0);
+        }
+        SCANOUT_PROBE.busy.store(false, Ordering::Release);
+        if probe.dispatch == dispatch {
+            emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=settlement-mismatch", dispatch));
+        }
+        return;
+    }
+    let witness = begin_paint_witness();
+    let current = scanout_geometry();
+    if witness.is_none_or(|w| w.dispatch != probe.witness.dispatch || w.pi != probe.witness.pi
+        || w.generation != probe.witness.generation || w.tid != probe.witness.tid
+        || w.hwnd != probe.witness.hwnd || w.hdc != probe.witness.hdc
+        || w.client_rect != probe.witness.client_rect)
+        || current != Some((probe.geometry, probe.scanout)) {
+        memory.before.fill(0);
+        SCANOUT_PROBE.busy.store(false, Ordering::Release);
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=slot-or-mode-changed", dispatch));
+        return;
+    }
+    let (width, height) = probe.roi.dimensions();
+    let (left, top) = probe.roi.origin();
+    let mut changes = 0u64;
+    let mut extent = [u64::MAX, u64::MAX, 0, 0];
+    for y in 0..height {
+        for x in 0..width {
+            let index = (y * width + x) as usize;
+            let Some(pixel) = probe.roi.pixel_offset(x, y) else { continue; };
+            let after = unsafe { core::ptr::read_volatile((probe.scanout as *const u32).add(pixel)) };
+            memory.after[index] = after;
+            if memory.before[index] != after {
+                changes += 1;
+                extent[0] = extent[0].min(left + x);
+                extent[1] = extent[1].min(top + y);
+                extent[2] = extent[2].max(left + x + 1);
+                extent[3] = extent[3].max(top + y + 1);
+            }
+        }
+    }
+    let mut unstable = false;
+    for y in 0..height {
+        for x in 0..width {
+            let index = (y * width + x) as usize;
+            let Some(pixel) = probe.roi.pixel_offset(x, y) else { continue; };
+            unstable |= memory.after[index]
+                != unsafe { core::ptr::read_volatile((probe.scanout as *const u32).add(pixel)) };
+        }
+    }
+    memory.before.fill(0);
+    memory.after.fill(0);
+    SCANOUT_PROBE.busy.store(false, Ordering::Release);
+    if unstable {
+        emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=unstable-settle", dispatch));
+    } else {
+        emit(format_args!("[explorer-text-paint] phase=scanout-settled dispatch={} changed={} extent={:?}",
+            dispatch, changes, if changes == 0 { None } else { Some(extent) }));
+    }
+}
+
 fn with_trace<R>(work: impl FnOnce(&mut TextPaintTrace) -> R) -> Option<R> {
     TRACE.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
     let result = work(unsafe { &mut *TRACE.trace.get() });
@@ -229,7 +441,7 @@ pub(crate) fn arm_retained(
 }
 
 pub(crate) fn batch_pre(
-    client: Win32kClientContext, handler: Option<*const ExecNtHandler>, dispatch: u64, hdc: u64,
+    client: Win32kClientContext, handler: Option<*const ExecNtHandler>, dispatch: u64, ssn: u64, hdc: u64,
     paint: GdiTextPaintMetadata, text: Option<&[u8]>, source: &'static str,
 ) {
     let Some(key) = client_key(client) else { return; };
@@ -260,6 +472,9 @@ pub(crate) fn batch_pre(
         let preflight = unsafe { preflight_candidate_dc(handler, client, hdc) };
         emit(format_args!("[explorer-text-paint] phase=pre-dispatch-dc-preflight scope=shared-table epoch={} ordinal={} dispatch={} hdc={:#x} result={}",
             candidate.epoch, candidate.ordinal, dispatch, hdc, preflight.as_str()));
+        if ssn == 0x1018 && preflight == GdiDcTablePreflight::Owned {
+            scanout_probe_pre(key, dispatch, candidate, hdc);
+        }
     }
 }
 
@@ -280,7 +495,7 @@ pub(crate) fn direct_pre(
 
 pub(crate) fn settle(
     handler: &ExecNtHandler, caller: Option<ProviderLogicalCaller>,
-    dispatch: u64, receipt: GdiBatchFlushReceipt, status: u64,
+    dispatch: u64, ssn: u64, receipt: GdiBatchFlushReceipt, status: u64,
 ) {
     let Some(caller) = caller else { return; };
     if !handler.validate_provider_logical_caller(caller)
@@ -288,6 +503,7 @@ pub(crate) fn settle(
             != Some(nt_exe_image::HostedProcessRole::InteractiveShell) { return; }
     let Some(key) = key(caller) else { return; };
     let now = monotonic_time_100ns();
+    scanout_probe_settle(key, dispatch, ssn, receipt, status);
     let Some(Some(settled)) = with_trace(|trace| trace.settle(key, dispatch, now, receipt)) else {
         return;
     };

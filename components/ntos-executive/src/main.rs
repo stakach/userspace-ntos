@@ -10731,6 +10731,7 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     handler: Option<*const ExecNtHandler>,
     teb_alias: u64,
     dispatch: u64,
+    ssn: u64,
     source: &'static str,
 ) -> u32 {
     if !GDI_USER_BATCH_FLUSH || client.teb == 0 || teb_alias == 0 {
@@ -10761,7 +10762,7 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
                 let end = (start as usize).checked_add((chars as usize).checked_mul(2)?)?;
                 records.get(start as usize..end)
             });
-            explorer_text_paint_trace::batch_pre(client, handler, dispatch, hdc, paint, text, source);
+            explorer_text_paint_trace::batch_pre(client, handler, dispatch, ssn, hdc, paint, text, source);
         }
         if let Some((chars, start)) = record.text {
             let want = nt_user_callback::LOGON_USERNAME.len();

@@ -4754,6 +4754,7 @@ unsafe fn observe_returned_user_callback_gdi_batch(
         None,
         teb_alias,
         dispatch,
+        0,
         "callback-return",
     );
 }

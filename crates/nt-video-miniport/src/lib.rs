@@ -10,6 +10,7 @@
 pub mod caller_aperture;
 pub mod caller_pool_map;
 pub mod dirty_rect;
+pub mod scanout_roi;
 #[cfg(test)]
 mod caller_pool_map_tests;
 pub mod caller_memory;

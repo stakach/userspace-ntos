@@ -3794,7 +3794,7 @@ pub(super) unsafe fn syscall_win32k_route(
             .unwrap_or(0);
         crate::observe_gdi_batch_before_dispatch(
             client, Some(nt_handler as *const ExecNtHandler),
-            gdi_teb_alias, dispatch_id, "syscall");
+            gdi_teb_alias, dispatch_id, lp.msg.m0, "syscall");
         let open_dcw_staged_stack =
             lp.msg.m0 == 0x10de && open_dcw_stack_arg_count == open_dcw_stack_args.len();
         let build_hwnd_list_staged_stack = lp.msg.m0
@@ -4848,7 +4848,7 @@ pub(super) unsafe fn syscall_win32k_route(
             );
         }
         crate::explorer_text_paint_trace::settle(
-            &nt_handler, dispatch_client.logical_caller, dispatch_id,
+            &nt_handler, dispatch_client.logical_caller, dispatch_id, lp.msg.m0,
             nt_user_callback::GdiBatchFlushReceipt::unpack(diagnostic_batch_receipt), st,
         );
     }
