@@ -14,6 +14,24 @@ const STATUS_INVALID_PARAMETER_LOCAL: i32 = 0xc000_000du32 as i32;
 const STATUS_INSUFFICIENT_RESOURCES_LOCAL: i32 = 0xc000_009au32 as i32;
 const STATUS_DEVICE_BUSY_LOCAL: i32 = nt_status::NtStatus::DEVICE_BUSY.raw();
 
+/// One exact worker-startup state already tried by this retained lower request. A stage change
+/// or the worker's own READY Call may authorize one more preparation attempt; an unchanged
+/// pending startup does not make nested work ready again.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct WorkerPreparationAttempt {
+    provider_instance: usize,
+    parent: nt_component_suspension::TransientNestedParent<
+        nt_component_suspension::peer_registry::PeerRoute,
+        nt_component_suspension::LaneDispatchIdentity,
+    >,
+    startup_phase: Option<component_scheduler::PendingSchedulerProgress>,
+    ready_receipt: Option<(
+        nt_component_suspension::peer_registry::PeerRoute,
+        nt_component_suspension::LaneDispatchIdentity,
+        u64,
+    )>,
+}
+
 struct Work {
     source: hosted_lower_pnp_capture::CapturedLowerPnpStart,
     source_instance: DriverInstance,
@@ -32,6 +50,7 @@ struct Work {
     ack: Option<RetainedAck>,
     source_released: bool,
     cancel_requested: bool,
+    worker_preparation_attempt: Option<WorkerPreparationAttempt>,
 }
 
 struct RetainedAck {
@@ -413,6 +432,7 @@ pub(super) unsafe fn submit(
         ack: None,
         source_released: false,
         cancel_requested: false,
+        worker_preparation_attempt: None,
     };
     let index = if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -551,19 +571,58 @@ impl Work {
         let Some(route) = hosted_ingress_sources::primary_route(index) else {
             return true;
         };
-        let ready = !matches!(runtime::ready_for_admission(route), Ok(false));
-        ready
+        if !matches!(runtime::ready_for_admission(route), Ok(false)) {
+            return true;
+        }
+        runtime::nested::transient_nested_parent(route).is_some()
+            && hosted_class_irp_lane::ordinary_ready(index)
+    }
+
+    unsafe fn worker_preparation_observation(&self) -> Option<WorkerPreparationAttempt> {
+        let index = self.provider_instance_if_exact()?;
+        let primary = hosted_ingress_sources::primary_route(index)?;
+        let parent = runtime::nested::transient_nested_parent(primary)?;
+        Some(WorkerPreparationAttempt {
+            provider_instance: index,
+            parent,
+            startup_phase: hosted_class_irp_lane::startup_retry_progress(index),
+            ready_receipt: hosted_class_irp_lane::startup_ready_receipt(index),
+        })
+    }
+
+    fn nested_progress_state(&self) -> (Option<i32>, bool, bool, bool, bool, bool, Option<bool>, bool) {
+        (self.initial_status, self.prepared.is_some(), self.discarded.is_some(),
+            self.retained.is_some(), self.terminal.is_some(), self.reply_entered,
+            self.ack.as_ref().map(|ack| ack.reply_entered), self.source_released)
+    }
+
+    unsafe fn worker_progress_state(&self) -> Option<(
+        usize, (u64, u64, u64, u64, u64),
+        Option<component_scheduler::PendingSchedulerProgress>,
+        Option<(
+            nt_component_suspension::peer_registry::PeerRoute,
+            nt_component_suspension::LaneDispatchIdentity,
+            u64,
+        )>, bool,
+    )> {
+        let index = self.provider_instance_if_exact()?;
+        Some((index, hosted_class_irp_lane::ordinary_pool_census(index),
+            hosted_class_irp_lane::startup_retry_progress(index),
+            hosted_class_irp_lane::startup_ready_receipt(index),
+            hosted_class_irp_lane::ordinary_ready(index)))
     }
 
     unsafe fn ready_for_nested_step(&self) -> bool {
         if let Some(ack) = &self.ack {
             return !ack.reply_entered;
         }
-        if self.reply_entered || self.prepared.is_some() {
+        if self.reply_entered {
             return false;
         }
-        if self.initial_status.is_none() {
-            return self.provider_dispatch_ready();
+        if self.initial_status.is_none() || self.prepared.is_some() {
+            return self.provider_dispatch_ready()
+                || self.worker_preparation_observation().is_some_and(|observation|
+                    self.worker_preparation_attempt != Some(observation));
         }
         if self.retained.is_some() {
             pump_io_manager();
@@ -855,10 +914,27 @@ impl Work {
         if runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token) {
             return self.advance_cancelled();
         }
-        if self.initial_status.is_none() {
+        if self.initial_status.is_none() || self.prepared.is_some() {
             if !self.provider_dispatch_ready() {
-                return false;
+                let Some(observation) = self.worker_preparation_observation() else {
+                    return false;
+                };
+                if self.worker_preparation_attempt == Some(observation) {
+                    return false;
+                }
+                self.worker_preparation_attempt = Some(observation);
+                // This attempt has exact provider authority and a parked physical primary.
+                // A pending startup owns its scheduler yield in the class lane; the lower
+                // Work still owns its source payload, actor and Reply until a real wake.
+                if hosted_class_irp_lane::prepare_available(observation.provider_instance).is_err() {
+                    return false;
+                }
+                if !self.provider_dispatch_ready() {
+                    return false;
+                }
             }
+        }
+        if self.initial_status.is_none() {
             self.dispatch_provider(handler, slot);
         }
         if self.prepared.is_some() && self.provider_dispatch_ready() {
@@ -938,7 +1014,11 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         work.source.source_irp_address(),
     ));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    let before = nested_ready_only.then(||
+        (work.nested_progress_state(), work.worker_progress_state()));
     let done = work.advance(handler, index);
+    let progressed = !nested_ready_only || done || before != Some((
+        work.nested_progress_state(), work.worker_progress_state()));
     if !done {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
     }
@@ -948,7 +1028,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             .map(|row| row.0),
         Some(index)
     );
-    true
+    progressed
 }
 
 pub(super) unsafe fn redrive(handler: *mut ExecNtHandler) {

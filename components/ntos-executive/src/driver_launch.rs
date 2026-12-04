@@ -80030,6 +80030,18 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             }
             lane == nt_hosted_runtime::OrdinaryIrpLane::Worker
         });
+    // A projected IRP normally uses the provider primary. When that exact primary is
+    // temporarily parked by an entered nested child, its physical Call and request bank
+    // remain owned by the parent. Only a separate, already prepared provider worker may
+    // receive this IRP. The lower Work owner prepares the worker before retrying here.
+    let projected_nested_primary = if dispatch_request.is_some() && provider_route.is_some() {
+        hosted_ingress_sources::primary_route(dispatch_index).filter(|route| {
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::transient_nested_parent(*route)
+                .is_some()
+        })
+    } else {
+        None
+    };
     // A copy, ACK or cancel of an IRP no worker has claimed. Its completion lives in the
     // instance's pending list, so an idle worker runs it when the primary is parked; it must
     // never wait on the dispatch that is waiting for it (#427).
@@ -80051,13 +80063,81 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 == nt_hosted_runtime::ControlLane::Worker
         });
     let class_selection = if class_hook_request || class_hook_control || connect_control
-        || nested_class_create || divertible_primary_worker || foreign_control {
-        if provider_route.is_some() {
+        || nested_class_create || divertible_primary_worker || foreign_control
+        || projected_nested_primary.is_some() {
+        if provider_route.is_some() && projected_nested_primary.is_none() {
             return Some(HostedIrpTransportResult::NotDispatched {
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         }
-        let selection = if divertible_primary_worker {
+        let selection = if let Some(primary_route) = projected_nested_primary {
+            use crate::spawn_hosts::shared_ingress::owner::runtime;
+            use nt_component_suspension::{IndependentDispatchWorker, RetainedReplyKind,
+                TransientNestedPrimary};
+
+            // `select_new` is read-only. Preparation may have yielded in the lower Work
+            // owner, so recheck the exact parent and both physical enrollments now.
+            (|| {
+                let selection = hosted_class_irp_lane::select_new(dispatch_index)?;
+                let parent = runtime::nested::transient_nested_parent(primary_route)?;
+                let primary_source = runtime::physical_source(primary_route).ok()?;
+                let worker_source = runtime::physical_source(selection.route).ok()?;
+                let primary_enrollment = hosted_ingress_sources::enrollment(primary_source)?;
+                let worker_enrollment = hosted_ingress_sources::enrollment(worker_source)?;
+                let provider_domain = instance_domain_identity(d)?;
+                let primary_reply = runtime::current_reply(primary_route).ok()?;
+                let worker_reply = runtime::current_reply(selection.route).ok()?;
+                if primary_source.kind != runtime::PhysicalSourceKind::Primary
+                    || primary_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
+                    || primary_source.tcb != d.tcb || primary_source.pml4 != d.pml4
+                    || !hosted_ingress_sources::verify(primary_source)
+                    || primary_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
+                    || primary_enrollment.route != Some(primary_route)
+                    || primary_enrollment.cnode != d.cnode
+                    || primary_enrollment.reply != primary_reply
+                    || !matches!(worker_source.kind, runtime::PhysicalSourceKind::DispatchWorker { .. })
+                    || worker_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
+                    || worker_source.tcb != selection.tcb || worker_source.pml4 != d.pml4
+                    || !hosted_ingress_sources::verify(worker_source)
+                    || worker_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
+                    || worker_enrollment.route != Some(selection.route)
+                    || worker_enrollment.cnode != selection.cnode
+                    || worker_enrollment.reply != worker_reply
+                {
+                    return None;
+                }
+                let primary_admission = runtime::admission_readiness(primary_route).ok()?;
+                let stored_admitted_reply = primary_admission.retained_reply_owner.is_some_and(|held| {
+                    held.kind == RetainedReplyKind::Stored
+                        && held.route == Some(primary_route) && held.admitted
+                });
+                let primary = TransientNestedPrimary {
+                    route: primary_route,
+                    dispatch: parent.dispatch,
+                    reply: primary_reply,
+                    scope_sequence: parent.scope_sequence,
+                    lane_phase: primary_admission.lane_phase?,
+                    physical_primary: true,
+                    stored_admitted_reply,
+                    executor_tcb: d.tcb,
+                    request_bank: d.exec_shared_va,
+                    capability_space: d.cnode,
+                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
+                };
+                let worker = IndependentDispatchWorker {
+                    route: selection.route,
+                    executor_tcb: selection.tcb,
+                    request_bank: selection.shared,
+                    capability_space: selection.cnode,
+                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
+                    authenticated: true,
+                    admissible: matches!(runtime::local_admission_readiness(selection.route), Ok(Ok(()))),
+                };
+                nt_component_suspension::transient_nested_primary_worker_divertible(
+                    primary, Some(parent), Some(worker),
+                ).then_some(selection)
+            })()
+        } else if divertible_primary_worker {
             // The selected worker must own another physical route and request bank. Recheck
             // the parent immediately before selection; startup preparation may have yielded.
             hosted_ingress_sources::primary_route(dispatch_index)

@@ -146,3 +146,60 @@ fn transient_parent_witness_uses_the_exact_native_row_and_scope() {
     assert!(!witness.contains("receive_trace"), "diagnostic stack cannot authorize a worker");
     assert!(!witness.contains("park_current("), "witness must not enter a native effect");
 }
+
+#[test]
+fn lower_pnp_nested_work_prepares_an_independent_worker_before_provider_entry() {
+    let ready = LOWER
+        .split("unsafe fn ready_for_nested_step(&self) -> bool {")
+        .nth(1)
+        .expect("lower PnP nested readiness")
+        .split("unsafe fn dispatch_provider(&mut self")
+        .next()
+        .unwrap();
+    let observation = LOWER
+        .split("unsafe fn worker_preparation_observation(&self)")
+        .nth(1)
+        .expect("lower Work's exact parent observation")
+        .split("fn nested_progress_state(&self)")
+        .next()
+        .unwrap();
+    assert!(observation.contains("runtime::nested::transient_nested_parent("),
+        "a worker attempt requires the exact parked primary");
+    assert!(ready.contains("self.worker_preparation_observation()"),
+        "an exact parked primary must make its lower Work eligible for a worker attempt");
+
+    let advance = LOWER
+        .split("unsafe fn advance(&mut self, handler: *mut ExecNtHandler, slot: usize) -> bool {")
+        .nth(1)
+        .expect("retained lower PnP owner")
+        .split("pub(super) unsafe fn redrive_nested_ready(")
+        .next()
+        .unwrap();
+    let prepare = advance.find("hosted_class_irp_lane::prepare_available(")
+        .expect("the owner prepares an independent provider worker");
+    let dispatch = advance.find("self.dispatch_provider(handler, slot)")
+        .expect("provider dispatch entry");
+    assert!(prepare < dispatch,
+        "worker preparation must precede source payload consumption and provider entry");
+    assert!(advance[prepare..dispatch].contains("return false"),
+        "pending worker startup must retain the Work, source, actor, and parked Reply");
+}
+
+#[test]
+fn provider_projected_irp_uses_only_an_exact_independent_worker() {
+    let dispatch = DRIVER
+        .split("unsafe fn dispatch_irp_for_instance_exact_inner(")
+        .nth(1)
+        .expect("projected IRP dispatch")
+        .split("\nimpl FileIrpPumpContinuation {")
+        .next()
+        .unwrap();
+    assert!(dispatch.contains("transient_nested_primary_worker_divertible("),
+        "provider projection needs the typed parent and independent-worker contract");
+    assert!(dispatch.contains("runtime::nested::transient_nested_parent("),
+        "provider selection must recheck the exact native parent");
+    assert!(!dispatch.contains("if provider_route.is_some() {\n            return Some(HostedIrpTransportResult::NotDispatched {\n                status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,"),
+        "an authenticated provider worker must not hit the blanket projection rejection");
+    assert!(dispatch.contains("selection.cnode"),
+        "selected worker projection must use its own capability space");
+}
