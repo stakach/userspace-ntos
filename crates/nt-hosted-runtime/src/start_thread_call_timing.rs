@@ -175,6 +175,24 @@ pub struct TimingSnapshot<const TOP: usize> {
     pub top: [Option<TimingInterval>; TOP],
 }
 
+/// Read-only state of a retained timing row. It describes observation only;
+/// the native Call and Reply remain with their existing owners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenCallPhase {
+    Entered,
+    HandlerReturned,
+    HandlerParked,
+    Settled(SettledState),
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenCallObservation {
+    pub token: CallToken,
+    pub phase: OpenCallPhase,
+    pub elapsed_100ns: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Span {
     owner: SpanOwner,
@@ -244,6 +262,43 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             confirmed_replies: 0,
             coverage_lost: false,
         }
+    }
+
+    /// Copy all retained observations for the exact Start request. Reading does
+    /// not advance its clock, free a row, or acknowledge a physical Reply.
+    pub fn open_calls_snapshot(
+        &self,
+        owner: SpanOwner,
+        badge: u64,
+        request_dispatch_id: u64,
+        at_100ns: u64,
+    ) -> Result<[Option<OpenCallObservation>; CALLS], TimingRefusal> {
+        let span = self.span.ok_or(TimingRefusal::Unarmed)?;
+        if span.owner != owner
+            || span.badge != badge
+            || span.request_dispatch_id != request_dispatch_id
+        {
+            return Err(TimingRefusal::WrongSpan);
+        }
+        if at_100ns < span.last_at_100ns {
+            return Err(TimingRefusal::ClockRegression);
+        }
+        let mut observations = [None; CALLS];
+        for (index, row) in self.calls.iter().enumerate() {
+            let Some(row) = row else { continue };
+            observations[index] = Some(OpenCallObservation {
+                token: row.token,
+                phase: match row.state {
+                    CallState::Entered => OpenCallPhase::Entered,
+                    CallState::HandlerReturned { .. } => OpenCallPhase::HandlerReturned,
+                    CallState::HandlerParked { .. } => OpenCallPhase::HandlerParked,
+                    CallState::Settled { outcome, .. } => OpenCallPhase::Settled(outcome),
+                    CallState::Uncertain => OpenCallPhase::Uncertain,
+                },
+                elapsed_100ns: at_100ns - row.entered_at_100ns,
+            });
+        }
+        Ok(observations)
     }
 
     pub fn arm(

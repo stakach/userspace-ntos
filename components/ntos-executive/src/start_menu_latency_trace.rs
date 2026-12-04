@@ -5,7 +5,7 @@
 use crate::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_hosted_runtime::{
-    CallToken, HandlerState, ReplyKey, ReplyReceipt, RuntimeSample, SettledState, SpanOwner, StartMenuPhase,
+    CallToken, HandlerState, OpenCallPhase, ReplyKey, ReplyReceipt, RuntimeSample, SettledState, SpanOwner, StartMenuPhase,
     StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuPositionObservation,
     StartMenuRequest, StartThreadCallTiming, TimingIntervalKind, TimingRefusal,
 };
@@ -42,6 +42,7 @@ static RUNTIME_READS_USED: AtomicU64 = AtomicU64::new(0);
 static POSITION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static CALL_ORDINALS: AtomicU64 = AtomicU64::new(0);
 static CALL_TIMING_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static CALL_CAPACITY_CENSUS_PRINTED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 pub(crate) struct StartCallTimingToken {
@@ -89,6 +90,51 @@ fn timing_refusal(stage: &'static [u8], refusal: TimingRefusal) {
     print_str(b"\n");
 }
 
+fn print_open_call_census(owner: SpanOwner, badge: u64, request_dispatch_id: u64, at_100ns: u64) {
+    if CALL_CAPACITY_CENSUS_PRINTED.fetch_add(1, Ordering::Relaxed) != 0 {
+        return;
+    }
+    let observations = unsafe { (&*core::ptr::addr_of!(CALL_TIMING))
+        .open_calls_snapshot(owner, badge, request_dispatch_id, at_100ns) };
+    let observations = match observations {
+        Ok(observations) => observations,
+        Err(refusal) => {
+            timing_refusal(b"capacity-census", refusal);
+            return;
+        }
+    };
+    print_str(b"[start-menu-call-census] owner pi/pgen/tid/tgen/badge/request-dispatch/at-100ns=");
+    for value in [owner.process_index as u64, owner.process_generation, owner.thread_id,
+        owner.thread_generation, badge, request_dispatch_id, at_100ns] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+    for observation in observations.iter().flatten() {
+        let token = observation.token;
+        print_str(b"[start-menu-call-census] row ordinal/ssn/admission/reply/phase/elapsed-ms=");
+        print_u64(token.ordinal());
+        print_str(b"/0x");
+        print_hex_u64(token.ssn() as u64);
+        print_str(b"/");
+        print_u64(token.reply_key().admission_sequence());
+        print_str(b"/0x");
+        print_hex_u64(token.reply_key().reply());
+        print_str(b"/");
+        print_str(match observation.phase {
+            OpenCallPhase::Entered => b"entered",
+            OpenCallPhase::HandlerReturned => b"handler-returned",
+            OpenCallPhase::HandlerParked => b"handler-parked",
+            OpenCallPhase::Settled(SettledState::Terminal) => b"settled-terminal",
+            OpenCallPhase::Settled(SettledState::Pending) => b"settled-pending",
+            OpenCallPhase::Settled(SettledState::Uncertain) | OpenCallPhase::Uncertain => b"uncertain",
+        });
+        print_str(b"/");
+        print_u64(observation.elapsed_100ns / 10_000);
+        print_str(b"\n");
+    }
+}
+
 /// The caller has already passed the common syscall's exact badge admission.
 /// This token is timing correlation only; the native Call and Reply remain with
 /// their existing owners.
@@ -113,11 +159,11 @@ pub(crate) fn entered_syscall(
         return None;
     }
     let owner = handler.observed_span_owner(pi, tid, badge)?;
-    if !unsafe { (&*core::ptr::addr_of!(RUNTIME)).iter().flatten().any(|row| {
-        row.owner == owner && row.badge == badge && row.completion.is_none()
-    }) } {
+    let Some(request_dispatch_id) = (unsafe { (&*core::ptr::addr_of!(RUNTIME)).iter().flatten()
+        .find(|row| row.owner == owner && row.badge == badge && row.completion.is_none())
+        .map(|row| row.request_dispatch_id) }) else {
         return None;
-    }
+    };
     let ordinal = CALL_ORDINALS.fetch_add(1, Ordering::Relaxed).checked_add(1)?;
     let Some(key) = (unsafe {
         crate::spawn_hosts::shared_ingress::owner::runtime::current_hosted_call_key(
@@ -132,13 +178,17 @@ pub(crate) fn entered_syscall(
         key.admission().reply()) else {
         return None;
     };
+    let now = monotonic_time_100ns();
     let result = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).enter(
-        owner, badge, ordinal, ssn, reply_key, monotonic_time_100ns(),
+        owner, badge, ordinal, ssn, reply_key, now,
     ) };
     match result {
         Ok(call) => Some(StartCallTimingToken { call, key }),
         Err(refusal) => {
             timing_refusal(b"enter", refusal);
+            if refusal == TimingRefusal::Capacity {
+                print_open_call_census(owner, badge, request_dispatch_id, now);
+            }
             None
         }
     }
@@ -506,6 +556,8 @@ pub(crate) fn copied_back_request(
             owner, badge, dispatch_id, now,
         ) } {
             timing_refusal(b"arm", refusal);
+        } else {
+            CALL_CAPACITY_CENSUS_PRINTED.store(0, Ordering::Relaxed);
         }
     } else {
         timing_refusal(b"runtime-capacity", TimingRefusal::Capacity);

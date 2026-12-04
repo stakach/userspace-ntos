@@ -1,5 +1,5 @@
 use nt_hosted_runtime::{
-    HandlerState, ReplyKey, ReplyReceipt, SettledState, SpanOwner, StartCallEnvelope,
+    HandlerState, OpenCallPhase, ReplyKey, ReplyReceipt, SettledState, SpanOwner, StartCallEnvelope,
     StartThreadCallTiming, TimingIntervalKind, TimingRefusal,
 };
 
@@ -680,4 +680,107 @@ fn overlapping_start_requests_refuse_a_false_complete_trace() {
     );
     let snapshot = timing.finish(OWNER, BADGE, REQUEST, 120).unwrap();
     assert!(snapshot.coverage_lost);
+}
+
+#[test]
+fn capacity_snapshot_identifies_exact_open_calls_without_consuming_or_acknowledging_them() {
+    let mut timing = StartThreadCallTiming::<16, 8>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let mut admitted = [None; 16];
+    for ordinal in 1..=16_u64 {
+        admitted[(ordinal - 1) as usize] = Some(
+            timing
+                .enter(
+                    OWNER,
+                    BADGE,
+                    ordinal,
+                    0x1000 + ordinal as u32,
+                    ReplyKey::new(ordinal, 0x200 + ordinal).unwrap(),
+                    100 + ordinal * 10,
+                )
+                .unwrap(),
+        );
+    }
+    let first = admitted[0].unwrap();
+    timing
+        .handler_return(first, HandlerState::Returned, 300)
+        .unwrap();
+    timing
+        .settle_returned(first, SettledState::Terminal, 310)
+        .unwrap();
+    assert_eq!(
+        timing.enter(
+            OWNER,
+            BADGE,
+            17,
+            0x1011,
+            ReplyKey::new(17, 0x211).unwrap(),
+            400,
+        ),
+        Err(TimingRefusal::Capacity)
+    );
+
+    let changed_owner = SpanOwner {
+        thread_generation: OWNER.thread_generation + 1,
+        ..OWNER
+    };
+    assert_eq!(
+        timing.open_calls_snapshot(changed_owner, BADGE, REQUEST, 500),
+        Err(TimingRefusal::WrongSpan)
+    );
+    let rows = timing
+        .open_calls_snapshot(OWNER, BADGE, REQUEST, 500)
+        .unwrap();
+    assert_eq!(rows.iter().flatten().count(), 16);
+    for ordinal in 1..=16_u64 {
+        let row = rows
+            .iter()
+            .flatten()
+            .find(|row| row.token.ordinal() == ordinal)
+            .unwrap();
+        assert_eq!(row.token.owner(), OWNER);
+        assert_eq!(row.token.badge(), BADGE);
+        assert_eq!(row.token.request_dispatch_id(), REQUEST);
+        assert_eq!(row.token.ssn(), 0x1000 + ordinal as u32);
+        assert_eq!(row.token.reply_key().admission_sequence(), ordinal);
+        assert_eq!(row.token.reply_key().reply(), 0x200 + ordinal);
+        assert_eq!(row.elapsed_100ns, 500 - (100 + ordinal * 10));
+        assert_eq!(
+            row.phase,
+            if ordinal == 1 {
+                OpenCallPhase::Settled(SettledState::Terminal)
+            } else {
+                OpenCallPhase::Entered
+            }
+        );
+    }
+    let later = timing
+        .open_calls_snapshot(OWNER, BADGE, REQUEST, 510)
+        .unwrap();
+    assert_eq!(later.iter().flatten().count(), 16);
+    assert_eq!(
+        later
+            .iter()
+            .flatten()
+            .find(|row| row.token == first)
+            .unwrap()
+            .elapsed_100ns,
+        400
+    );
+
+    timing
+        .confirm_reply(
+            first,
+            ReplyReceipt::NewlyAcknowledged(first.reply_key()),
+            520,
+        )
+        .unwrap();
+    let final_rows = timing
+        .open_calls_snapshot(OWNER, BADGE, REQUEST, 530)
+        .unwrap();
+    assert_eq!(final_rows.iter().flatten().count(), 15);
+    let final_snapshot = timing.finish(OWNER, BADGE, REQUEST, 540).unwrap();
+    assert_eq!(final_snapshot.confirmed_replies, 1);
+    assert_eq!(final_snapshot.open_calls, 15);
+    assert!(final_snapshot.coverage_lost);
 }

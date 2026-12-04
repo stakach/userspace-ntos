@@ -100,7 +100,7 @@ pub use root_service_gap::{CounterDelta, HotIoCost, HotProcessCost, HotProcessDe
     top_counter_deltas};
 pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPositionCompletion,
     StartMenuPositionEvent, StartMenuPositionObservation, StartMenuRequest};
-pub use start_thread_call_timing::{CallToken, HandlerState, ReplyKey, ReplyReceipt, SettledState,
+pub use start_thread_call_timing::{CallToken, HandlerState, OpenCallObservation, OpenCallPhase, ReplyKey, ReplyReceipt, SettledState,
     StartCallEnvelope, StartThreadCallTiming, TimingInterval, TimingIntervalKind, TimingRefusal,
     TimingSnapshot};
 pub use root_gap_route::{GapFileRoute, GapIoDisposition, GapIoKind, GapIoObservation,
