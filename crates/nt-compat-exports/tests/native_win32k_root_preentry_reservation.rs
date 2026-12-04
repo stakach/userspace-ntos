@@ -56,7 +56,8 @@ fn a_busy_root_ingress_returns_only_the_exact_witnessed_call() {
     let body = &refusal[refused..first_arg];
     assert!(body.contains("defer_hosted_win32k_delivery("),
         "only the exact win32k ticket may return the Call to its ingress owner");
-    assert!(body.contains("lp.msg.mi,lp.msg.m0,preentry.as_ref()"),
+    assert!(arm.contains("letpreentry_ticket=preentry.as_ref().ok();")
+        && body.contains("lp.msg.mi,lp.msg.m0,preentry_ticket"),
         "the current message and original pre-entry witness must both match");
     assert!(body.contains("trace_root_ingress_busy("), "the holder is named");
     let failure = body.find("ifletErr(refusal)=returned{")
