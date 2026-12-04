@@ -18052,29 +18052,6 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         handler_return = outcome.handler_return;
         outcome.result
     };
-    if ssn == nt_user_callback::NTUSER_BEGIN_PAINT_SSN && result != 0 && paint_stage_valid {
-        if let Some(entry) = resolve_user_handle_entry(a0).filter(|entry| {
-            entry.object_type == 1 && entry.object != 0 && entry.canonical == a0
-                && entry.owner == current_w32thread()
-                && user_handle_owner_process(*entry) == Some(current_w32process())
-        }) {
-            let mut client_rect = [0i32; 4];
-            for (index, coordinate) in client_rect.iter_mut().enumerate() {
-                *coordinate = read_volatile((entry.object + 0x80 + index as u64 * 4) as *const i32);
-            }
-            crate::explorer_text_paint_trace::publish_begin_paint(
-                crate::explorer_text_paint_trace::BeginPaintWitness {
-                    dispatch: header.dispatch_id,
-                    pi: client_pi as u32,
-                    generation,
-                    tid: thread_id,
-                    hwnd: entry.canonical,
-                    hdc: result,
-                    client_rect,
-                },
-            );
-        }
-    }
     if let Some(seeded) = last_error_view {
         let after = read_volatile(
             (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *const u32,
@@ -18146,6 +18123,41 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             (a1 + WIN32K_PAINT_STAGE_OUTPUT_LENGTH_OFFSET) as *mut u64,
             output_length,
         );
+        if ssn == nt_user_callback::NTUSER_BEGIN_PAINT_SSN
+            && result != 0
+            && output_length == u64::from(nt_user_callback::BEGIN_PAINT_OUTPUT_BYTES)
+            && crate::win32k_glue::win32k_paint_stage_is_leased(a1)
+        {
+            let mut stage = [0u8; nt_user_callback::BEGIN_PAINT_OUTPUT_BYTES as usize];
+            for (offset, byte) in stage.iter_mut().enumerate() {
+                *byte = read_volatile((a1 + offset as u64) as *const u8);
+            }
+            if let (Some(paint_rect), Some(entry)) = (
+                nt_user_callback::begin_paint_rect(&stage, result),
+                resolve_user_handle_entry(a0).filter(|entry| {
+                    entry.object_type == 1 && entry.object != 0 && entry.canonical == a0
+                        && entry.owner == current_w32thread()
+                        && user_handle_owner_process(*entry) == Some(current_w32process())
+                }),
+            ) {
+                let mut client_rect = [0i32; 4];
+                for (index, coordinate) in client_rect.iter_mut().enumerate() {
+                    *coordinate = read_volatile((entry.object + 0x80 + index as u64 * 4) as *const i32);
+                }
+                crate::explorer_text_paint_trace::publish_begin_paint(
+                    crate::explorer_text_paint_trace::BeginPaintWitness {
+                        dispatch: header.dispatch_id,
+                        pi: client_pi as u32,
+                        generation,
+                        tid: thread_id,
+                        hwnd: entry.canonical,
+                        hdc: result,
+                        client_rect,
+                        paint_rect,
+                    },
+                );
+            }
+        }
     }
     // A nested root call can restore an older page after the foreign handler returned. Carry
     // that handler's one-shot proof on this stack until the original page is current again.

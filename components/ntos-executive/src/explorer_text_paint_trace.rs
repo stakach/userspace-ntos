@@ -39,6 +39,7 @@ pub(crate) struct BeginPaintWitness {
     pub hwnd: u64,
     pub hdc: u64,
     pub client_rect: [i32; 4],
+    pub paint_rect: [i32; 4],
 }
 
 struct WitnessSlot {
@@ -211,8 +212,8 @@ fn scanout_probe_pre(key: TextTraceCaller, dispatch: u64,
     }
     memory.identity = Some(ProbeIdentity { caller: key, dispatch, witness, roi, geometry, scanout });
     SCANOUT_PROBE.busy.store(false, Ordering::Release);
-    emit(format_args!("[explorer-text-paint] phase=scanout-pre dispatch={} rect={:?} pixels={}",
-        dispatch, witness.client_rect, width * height));
+    emit(format_args!("[explorer-text-paint] phase=scanout-pre dispatch={} client-rect={:?} paint-rect={:?} pixels={}",
+        dispatch, witness.client_rect, witness.paint_rect, width * height));
 }
 
 fn scanout_probe_settle(key: TextTraceCaller, dispatch: u64, ssn: u64,
@@ -243,7 +244,8 @@ fn scanout_probe_settle(key: TextTraceCaller, dispatch: u64, ssn: u64,
     if witness.is_none_or(|w| w.dispatch != probe.witness.dispatch || w.pi != probe.witness.pi
         || w.generation != probe.witness.generation || w.tid != probe.witness.tid
         || w.hwnd != probe.witness.hwnd || w.hdc != probe.witness.hdc
-        || w.client_rect != probe.witness.client_rect)
+        || w.client_rect != probe.witness.client_rect
+        || w.paint_rect != probe.witness.paint_rect)
         || current != Some((probe.geometry, probe.scanout)) {
         memory.before.fill(0);
         SCANOUT_PROBE.busy.store(false, Ordering::Release);

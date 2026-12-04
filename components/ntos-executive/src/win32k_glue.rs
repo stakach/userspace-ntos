@@ -1654,6 +1654,21 @@ pub(crate) fn release_win32k_paint_stage(stage: nt_user_callback::DispatchOutput
     WIN32K_PAINT_STAGE_LEASES.fetch_and(!bit, Ordering::AcqRel) & bit != 0
 }
 
+/// The provider may diagnose a paint output only while the exact slot acquired
+/// by the caller remains leased. This read does not grant authority to publish
+/// an output; the completed dispatch and probe witness are checked separately.
+pub(crate) fn win32k_paint_stage_is_leased(pointer: u64) -> bool {
+    let Some(offset) = pointer.checked_sub(win32k_subsystem::WIN32K_PAINT_STAGE_BASE) else {
+        return false;
+    };
+    if offset % win32k_subsystem::WIN32K_PAINT_STAGE_SLOT_BYTES != 0 {
+        return false;
+    }
+    let index = offset / win32k_subsystem::WIN32K_PAINT_STAGE_SLOT_BYTES;
+    index < win32k_subsystem::WIN32K_PAINT_STAGE_SLOTS
+        && WIN32K_PAINT_STAGE_LEASES.load(Ordering::Acquire) & (1u64 << index) != 0
+}
+
 pub(crate) unsafe fn published_win32k_paint_output_length(
     stage: nt_user_callback::DispatchOutputStage,
 ) -> Option<u32> {

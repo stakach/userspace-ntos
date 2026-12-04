@@ -476,6 +476,26 @@ pub const NTUSER_BEGIN_PAINT_SSN: u64 = 0x1016;
 pub const NTUSER_GET_UPDATE_RECT_SSN: u64 = 0x1053;
 pub const BEGIN_PAINT_OUTPUT_BYTES: u32 = 72;
 pub const GET_UPDATE_RECT_OUTPUT_BYTES: u32 = 16;
+
+/// Decode the x64 PAINTSTRUCT copied into one exact BeginPaint output stage.
+/// The returned HDC must name the same DC as the staged structure; a successful
+/// handler return alone does not prove that the caller-owned output was copied.
+pub fn begin_paint_rect(stage: &[u8], returned_hdc: u64) -> Option<[i32; 4]> {
+    if stage.len() != BEGIN_PAINT_OUTPUT_BYTES as usize || returned_hdc == 0 {
+        return None;
+    }
+    let hdc = u64::from_le_bytes(stage[..8].try_into().ok()?);
+    if hdc != returned_hdc {
+        return None;
+    }
+    let mut rect = [0i32; 4];
+    for (index, coordinate) in rect.iter_mut().enumerate() {
+        let offset = 12 + index * 4;
+        *coordinate = i32::from_le_bytes(stage[offset..offset + 4].try_into().ok()?);
+    }
+    Some(rect)
+}
+
 pub const WM_QUIT: u32 = 0x0012;
 pub const DISPATCH_MESSAGE_OUTPUT_BYTES: u32 = 48;
 
@@ -4776,6 +4796,34 @@ mod message_result_tests {
             paint_dispatch_output_length(NTUSER_BEGIN_PAINT_SSN, 1, true, false, 72),
             None,
         );
+    }
+
+    #[test]
+    fn begin_paint_rect_requires_exact_output_and_returned_hdc() {
+        #[repr(C)]
+        struct PaintStructLayout {
+            hdc: u64,
+            erase: i32,
+            rect: [i32; 4],
+            restore: i32,
+            incremental_update: i32,
+            reserved: [u8; 32],
+        }
+        assert_eq!(core::mem::size_of::<PaintStructLayout>(), 72);
+        assert_eq!(core::mem::offset_of!(PaintStructLayout, rect), 12);
+        let mut stage = [0u8; BEGIN_PAINT_OUTPUT_BYTES as usize];
+        stage[..8].copy_from_slice(&0x0201_0182u64.to_le_bytes());
+        stage[8..12].copy_from_slice(&1u32.to_le_bytes()); // fErase is not a RECT.
+        for (index, value) in [19i32, 684, 208, 702].into_iter().enumerate() {
+            let offset = 12 + index * 4;
+            stage[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(begin_paint_rect(&stage, 0x0201_0182), Some([19, 684, 208, 702]));
+        assert_eq!(begin_paint_rect(&stage[..71], 0x0201_0182), None);
+        assert_eq!(begin_paint_rect(&stage, 0x0201_0183), None);
+        assert_eq!(begin_paint_rect(&stage, 0), None);
+        stage[..8].fill(0);
+        assert_eq!(begin_paint_rect(&stage, 0x0201_0182), None);
     }
 
     #[test]
