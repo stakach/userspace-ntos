@@ -16177,7 +16177,7 @@ unsafe fn settle_suspended_connect_pumps() -> ConnectPumpSettlement {
 /// running-lane gate receives the separate, exact no-new-receive defer witness.
 unsafe fn settle_suspended_connect_pumps_with_defer() -> (
     ConnectPumpSettlement,
-    Option<component_scheduler::DeferredRunningLane>,
+    Option<crate::driver_launch::DeferredRunningLane>,
 ) {
     let mut deferred_running = None;
     let result = settle_suspended_connect_pumps_inner(&mut deferred_running);
@@ -16193,7 +16193,7 @@ unsafe fn settle_suspended_connect_pumps_with_defer() -> (
 }
 
 unsafe fn settle_suspended_connect_pumps_inner(
-    deferred_running: &mut Option<component_scheduler::DeferredRunningLane>,
+    deferred_running: &mut Option<crate::driver_launch::DeferredRunningLane>,
 ) -> ConnectPumpSettlement {
     use crate::driver_launch::PortConnectPumpProgress as Progress;
     crate::driver_launch::trace_port_connect_root_probe(80, 0);
