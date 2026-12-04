@@ -1,0 +1,592 @@
+use nt_hosted_runtime::{
+    HandlerState, ReplyKey, ReplyReceipt, SettledState, SpanOwner, StartCallEnvelope,
+    StartThreadCallTiming, TimingIntervalKind, TimingRefusal,
+};
+
+const OWNER: SpanOwner = SpanOwner {
+    process_index: 24,
+    process_generation: 21,
+    thread_id: 620,
+    thread_generation: 1,
+};
+const BADGE: u64 = 46;
+const REQUEST: u64 = 16_027;
+
+#[test]
+fn retained_message_must_match_both_info_and_original_ssn() {
+    let ingress = StartCallEnvelope::new(0x19_0002, 0x1023);
+    assert!(ingress.matches_retained(0x19_0002, 0x1023));
+    assert!(!ingress.matches_retained(0x19_0003, 0x1023));
+    assert!(!ingress.matches_retained(0x19_0002, 0x1024));
+}
+
+#[test]
+fn idempotent_or_reused_reply_cannot_confirm_a_different_admitted_call() {
+    let mut timing = StartThreadCallTiming::<1, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let key = ReplyKey::new(11, 0x220).unwrap();
+    let call = timing.enter(OWNER, BADGE, 1, 0x55, key, 110).unwrap();
+    timing
+        .handler_return(call, HandlerState::Returned, 120)
+        .unwrap();
+    timing
+        .settle_returned(call, SettledState::Terminal, 130)
+        .unwrap();
+    assert_eq!(
+        timing.confirm_reply(call, ReplyReceipt::AlreadyAcknowledged, 140),
+        Err(TimingRefusal::UnprovenReply)
+    );
+    assert_eq!(
+        timing.confirm_reply(
+            call,
+            ReplyReceipt::NewlyAcknowledged(ReplyKey::new(12, 0x220).unwrap()),
+            150
+        ),
+        Err(TimingRefusal::UnprovenReply)
+    );
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 160).unwrap();
+    assert_eq!(snapshot.confirmed_replies, 0);
+    assert!(snapshot.coverage_lost);
+}
+
+#[test]
+fn an_early_direct_reply_is_counted_as_unobserved_without_exhausting_call_slots() {
+    let mut timing = StartThreadCallTiming::<1, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let first = timing
+        .enter(OWNER, BADGE, 1, 0x55, ReplyKey::new(1, 0x220).unwrap(), 110)
+        .unwrap();
+    timing.abandon_unobserved(first, 120).unwrap();
+    let second = timing
+        .enter(OWNER, BADGE, 2, 0x66, ReplyKey::new(2, 0x220).unwrap(), 130)
+        .unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 140).unwrap();
+    assert_eq!(snapshot.observed_calls, 2);
+    assert_eq!(snapshot.open_calls, 1);
+    assert!(snapshot.coverage_lost);
+    assert!(snapshot.top.iter().flatten().any(|interval| interval.kind
+        == TimingIntervalKind::UnobservedCall
+        && interval.token == first));
+    assert!(
+        snapshot
+            .top
+            .iter()
+            .flatten()
+            .any(|interval| interval.kind == TimingIntervalKind::OpenCall
+                && interval.token == second)
+    );
+}
+
+#[test]
+fn missing_exact_admission_fences_a_later_next_ingress_gap() {
+    let mut timing = StartThreadCallTiming::<1, 5>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    timing
+        .note_unobserved_ingress(OWNER, BADGE, 1, 110)
+        .unwrap();
+    let next = timing
+        .enter(OWNER, BADGE, 2, 0x66, ReplyKey::new(2, 0x220).unwrap(), 130)
+        .unwrap();
+    timing
+        .handler_return(next, HandlerState::Returned, 140)
+        .unwrap();
+    timing
+        .settle_returned(next, SettledState::Terminal, 150)
+        .unwrap();
+    timing
+        .confirm_reply(next, ReplyReceipt::NewlyAcknowledged(next.reply_key()), 160)
+        .unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 170).unwrap();
+    assert!(snapshot.coverage_lost);
+    assert_eq!(snapshot.observed_calls, 2);
+    assert!(
+        !snapshot
+            .top
+            .iter()
+            .flatten()
+            .any(|interval| interval.kind == TimingIntervalKind::NextIngressGap)
+    );
+}
+
+#[test]
+fn nested_calls_never_turn_a_handler_return_or_an_inner_reply_into_an_outer_gap() {
+    let mut timing = StartThreadCallTiming::<3, 8>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+
+    let outer = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x123,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    timing
+        .handler_return(outer, HandlerState::Terminal, 120)
+        .unwrap();
+    let inner = timing
+        .enter(
+            OWNER,
+            BADGE,
+            2,
+            0x456,
+            ReplyKey::new(2, 0x220 + 2).unwrap(),
+            130,
+        )
+        .unwrap();
+    timing
+        .handler_return(inner, HandlerState::Terminal, 140)
+        .unwrap();
+    timing
+        .confirm_reply(
+            inner,
+            ReplyReceipt::NewlyAcknowledged(inner.reply_key()),
+            150,
+        )
+        .unwrap();
+    timing
+        .confirm_reply(
+            outer,
+            ReplyReceipt::NewlyAcknowledged(outer.reply_key()),
+            170,
+        )
+        .unwrap();
+    let after = timing
+        .enter(
+            OWNER,
+            BADGE,
+            3,
+            0x789,
+            ReplyKey::new(3, 0x220 + 3).unwrap(),
+            200,
+        )
+        .unwrap();
+    timing
+        .handler_return(after, HandlerState::Terminal, 210)
+        .unwrap();
+    timing
+        .confirm_reply(
+            after,
+            ReplyReceipt::NewlyAcknowledged(after.reply_key()),
+            220,
+        )
+        .unwrap();
+
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 230).unwrap();
+    let gaps: Vec<_> = snapshot
+        .top
+        .iter()
+        .flatten()
+        .filter(|interval| interval.kind == TimingIntervalKind::NextIngressGap)
+        .collect();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!((gaps[0].from_100ns, gaps[0].to_100ns), (170, 200));
+    assert_eq!(gaps[0].token.ordinal(), 1);
+    assert_eq!(gaps[0].next.unwrap().ordinal(), 3);
+    assert!(!snapshot.coverage_lost);
+    assert_eq!(snapshot.open_calls, 0);
+}
+
+#[test]
+fn parked_call_needs_explicit_settlement_before_physical_reply_and_pending_stays_labeled() {
+    let mut timing = StartThreadCallTiming::<2, 8>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let parked = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x55,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    timing
+        .handler_return(parked, HandlerState::Parked, 120)
+        .unwrap();
+    assert_eq!(
+        timing.confirm_reply(
+            parked,
+            ReplyReceipt::NewlyAcknowledged(parked.reply_key()),
+            130
+        ),
+        Err(TimingRefusal::NotReplyable)
+    );
+    timing
+        .settle_parked(parked, SettledState::Pending, 190)
+        .unwrap();
+    timing
+        .confirm_reply(
+            parked,
+            ReplyReceipt::NewlyAcknowledged(parked.reply_key()),
+            200,
+        )
+        .unwrap();
+    let next = timing
+        .enter(
+            OWNER,
+            BADGE,
+            2,
+            0x66,
+            ReplyKey::new(2, 0x220 + 2).unwrap(),
+            250,
+        )
+        .unwrap();
+    timing
+        .handler_return(next, HandlerState::Terminal, 260)
+        .unwrap();
+    timing
+        .confirm_reply(next, ReplyReceipt::NewlyAcknowledged(next.reply_key()), 270)
+        .unwrap();
+
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 280).unwrap();
+    assert!(snapshot.top.iter().flatten().any(|interval| interval.kind
+        == TimingIntervalKind::Parked
+        && interval.token == parked
+        && (interval.from_100ns, interval.to_100ns) == (120, 190)
+        && interval.outcome == Some(SettledState::Pending)));
+    assert!(snapshot.top.iter().flatten().any(|interval| interval.kind
+        == TimingIntervalKind::NextIngressGap
+        && interval.token == parked
+        && interval.outcome == Some(SettledState::Pending)));
+}
+
+#[test]
+fn changed_generation_badge_ordinal_and_clock_cannot_claim_an_existing_call() {
+    let mut timing = StartThreadCallTiming::<2, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let changed = SpanOwner {
+        thread_generation: 2,
+        ..OWNER
+    };
+    assert_eq!(
+        timing.enter(
+            changed,
+            BADGE,
+            1,
+            0x77,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110
+        ),
+        Err(TimingRefusal::WrongSpan)
+    );
+    assert_eq!(
+        timing.enter(
+            OWNER,
+            BADGE + 1,
+            1,
+            0x77,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110
+        ),
+        Err(TimingRefusal::WrongSpan)
+    );
+    let token = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x77,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    assert_eq!(
+        timing.enter(
+            OWNER,
+            BADGE,
+            1,
+            0x77,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            111
+        ),
+        Err(TimingRefusal::NonmonotonicOrdinal)
+    );
+    assert_eq!(
+        timing.handler_return(token, HandlerState::Terminal, 109),
+        Err(TimingRefusal::ClockRegression)
+    );
+    timing
+        .handler_return(token, HandlerState::Terminal, 120)
+        .unwrap();
+    assert_eq!(
+        timing.confirm_reply(
+            token,
+            ReplyReceipt::NewlyAcknowledged(token.reply_key()),
+            119
+        ),
+        Err(TimingRefusal::ClockRegression)
+    );
+    timing
+        .confirm_reply(
+            token,
+            ReplyReceipt::NewlyAcknowledged(token.reply_key()),
+            130,
+        )
+        .unwrap();
+    assert_eq!(
+        timing.finish(changed, BADGE, REQUEST, 140),
+        Err(TimingRefusal::WrongSpan)
+    );
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 140).unwrap();
+    assert_eq!(snapshot.observed_calls, 1);
+}
+
+#[test]
+fn capacity_and_uncertainty_explicitly_make_coverage_incomplete() {
+    let mut timing = StartThreadCallTiming::<1, 2>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let first = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x99,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    assert_eq!(
+        timing.enter(
+            OWNER,
+            BADGE,
+            2,
+            0x99,
+            ReplyKey::new(2, 0x220 + 2).unwrap(),
+            120
+        ),
+        Err(TimingRefusal::Capacity)
+    );
+    timing
+        .handler_return(first, HandlerState::Uncertain, 130)
+        .unwrap();
+    assert_eq!(
+        timing.confirm_reply(
+            first,
+            ReplyReceipt::NewlyAcknowledged(first.reply_key()),
+            140
+        ),
+        Err(TimingRefusal::NotReplyable)
+    );
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 150).unwrap();
+    assert!(snapshot.coverage_lost);
+    assert_eq!(snapshot.open_calls, 1);
+    assert_eq!(snapshot.observed_calls, 1);
+}
+
+#[test]
+fn planned_position_cutoff_reports_an_open_reply_without_losing_prior_coverage() {
+    let mut timing = StartThreadCallTiming::<2, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let positioned = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x1023,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    timing
+        .handler_return(positioned, HandlerState::Parked, 120)
+        .unwrap();
+    timing
+        .settle_parked(positioned, SettledState::Terminal, 130)
+        .unwrap();
+
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 140).unwrap();
+    assert_eq!(snapshot.open_calls, 1);
+    assert!(!snapshot.coverage_lost);
+    assert_eq!(snapshot.confirmed_replies, 0);
+}
+
+#[test]
+fn first_ingress_and_no_ingress_have_distinct_request_gap_evidence() {
+    let mut timing = StartThreadCallTiming::<1, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let first = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x55,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            180,
+        )
+        .unwrap();
+    timing
+        .handler_return(first, HandlerState::Terminal, 190)
+        .unwrap();
+    timing
+        .confirm_reply(
+            first,
+            ReplyReceipt::NewlyAcknowledged(first.reply_key()),
+            200,
+        )
+        .unwrap();
+    let observed = timing.finish(OWNER, BADGE, REQUEST, 210).unwrap();
+    assert!(observed.top.iter().flatten().any(|interval| interval.kind
+        == TimingIntervalKind::RequestToFirstIngressGap
+        && (interval.from_100ns, interval.to_100ns) == (100, 180)
+        && interval.token == first));
+    assert_eq!(observed.request_without_ingress_100ns, None);
+
+    timing.arm(OWNER, BADGE, REQUEST + 1, 300).unwrap();
+    let absent = timing.finish(OWNER, BADGE, REQUEST + 1, 450).unwrap();
+    assert_eq!(absent.observed_calls, 0);
+    assert_eq!(absent.request_without_ingress_100ns, Some(150));
+    assert!(!absent.coverage_lost);
+}
+
+#[test]
+fn returned_handler_is_not_replyable_until_the_tail_proves_its_disposition() {
+    let mut timing = StartThreadCallTiming::<1, 5>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let call = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x1023,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    timing
+        .handler_return(call, HandlerState::Returned, 120)
+        .unwrap();
+    assert_eq!(
+        timing.confirm_reply(call, ReplyReceipt::NewlyAcknowledged(call.reply_key()), 130),
+        Err(TimingRefusal::NotReplyable)
+    );
+    timing
+        .settle_returned(call, SettledState::Terminal, 140)
+        .unwrap();
+    timing
+        .confirm_reply(call, ReplyReceipt::NewlyAcknowledged(call.reply_key()), 150)
+        .unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 160).unwrap();
+    assert!(
+        snapshot
+            .top
+            .iter()
+            .flatten()
+            .any(|interval| interval.kind == TimingIntervalKind::TailDecision
+                && (interval.from_100ns, interval.to_100ns) == (120, 140))
+    );
+    assert_eq!(snapshot.confirmed_replies, 1);
+    assert!(!snapshot.coverage_lost);
+}
+
+#[test]
+fn failed_physical_reply_is_uncertain_and_cannot_be_replayed_as_acknowledged() {
+    let mut timing = StartThreadCallTiming::<1, 5>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let call = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x55,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    timing
+        .handler_return(call, HandlerState::Returned, 120)
+        .unwrap();
+    timing
+        .settle_returned(call, SettledState::Terminal, 130)
+        .unwrap();
+    timing.mark_uncertain_reply(call, 140).unwrap();
+    assert_eq!(
+        timing.confirm_reply(call, ReplyReceipt::NewlyAcknowledged(call.reply_key()), 150),
+        Err(TimingRefusal::NotReplyable)
+    );
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 160).unwrap();
+    assert!(snapshot.coverage_lost);
+    assert_eq!(snapshot.confirmed_replies, 0);
+    assert_eq!(snapshot.open_calls, 1);
+}
+
+#[test]
+fn a_proven_callback_redirect_parks_the_returned_handler_until_settlement() {
+    let mut timing = StartThreadCallTiming::<1, 6>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let call = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x1023,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    timing
+        .handler_return(call, HandlerState::Returned, 120)
+        .unwrap();
+    timing.park_returned(call, 130).unwrap();
+    assert_eq!(
+        timing.confirm_reply(call, ReplyReceipt::NewlyAcknowledged(call.reply_key()), 140),
+        Err(TimingRefusal::NotReplyable)
+    );
+    timing
+        .settle_parked(call, SettledState::Terminal, 150)
+        .unwrap();
+    timing
+        .confirm_reply(call, ReplyReceipt::NewlyAcknowledged(call.reply_key()), 160)
+        .unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 170).unwrap();
+    assert!(
+        snapshot
+            .top
+            .iter()
+            .flatten()
+            .any(|interval| interval.kind == TimingIntervalKind::Parked
+                && (interval.from_100ns, interval.to_100ns) == (130, 150))
+    );
+}
+
+#[test]
+fn cutoff_keeps_the_duration_of_an_open_call_visible_without_losing_coverage() {
+    let mut timing = StartThreadCallTiming::<1, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let call = timing
+        .enter(
+            OWNER,
+            BADGE,
+            1,
+            0x504,
+            ReplyKey::new(1, 0x220 + 1).unwrap(),
+            110,
+        )
+        .unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 10110).unwrap();
+    assert_eq!(snapshot.open_calls, 1);
+    assert!(!snapshot.coverage_lost);
+    assert!(
+        snapshot
+            .top
+            .iter()
+            .flatten()
+            .any(|interval| interval.kind == TimingIntervalKind::OpenCall
+                && interval.token == call
+                && interval.duration_100ns() == 10000)
+    );
+}
+
+#[test]
+fn overlapping_start_requests_refuse_a_false_complete_trace() {
+    let mut timing = StartThreadCallTiming::<1, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    assert_eq!(
+        timing.arm(OWNER, BADGE, REQUEST + 1, 110),
+        Err(TimingRefusal::AlreadyArmed)
+    );
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 120).unwrap();
+    assert!(snapshot.coverage_lost);
+}

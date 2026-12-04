@@ -8,7 +8,7 @@
 //! direct calls.
 
 use super::loop_flow::*;
-use super::loop_receive::{receive, reply_receive};
+use super::loop_receive::{receive, reply_receive, reply_receive_observed};
 use super::*;
 use crate::executor::local;
 
@@ -20,6 +20,10 @@ pub(super) unsafe fn syscall_tail(
     sc: &mut SyscallOutcome,
 ) -> ControlFlow<Turn, core::convert::Infallible> {
     crate::hot_service_latency_census::tail_entered();
+    sc.start_timing_tail_entered = true;
+    if let Some(token) = sc.start_timing_token {
+        crate::start_menu_latency_trace::handler_returned(token);
+    }
     let mut nt_handler = &mut *lp.handler;
     let fault_ep = lp.ingress.fault_ep;
     let delay_queue = lp.ingress.delay_queue;
@@ -1408,6 +1412,9 @@ pub(super) unsafe fn syscall_tail(
         print_str(b"\n");
     }
     let ((nb, nmi, nm0, nm1, nm2, nm3), native_reply_delivered) = if redirected_user_control {
+        if let Some(token) = sc.start_timing_token {
+            crate::start_menu_latency_trace::callback_redirect_parked(token);
+        }
         let restarted = win32k_glue::restart_staged_user_callback_context(
             win32k_glue::StagedUserCallbackContext::installed(event_runtime.tcb),
             reply_main,
@@ -1441,19 +1448,32 @@ pub(super) unsafe fn syscall_tail(
         } else {
             let reply_badge = lp.msg.badge;
             let reply_ssn = lp.msg.m0;
-            let received =
-                reply_receive(
-                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || {
-                        // The pre-reply receive preparation has run; the Reply is sent next.
-                        if native_call_transport {
-                            crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
-                                b"reply-send", reply_badge, reply_main, reply_ssn, r0,
-                            );
-                        }
-                        crate::hot_service_latency_census::replying(reply_badge);
-                        (reply_main, len, r0, 0, 0, 0)
+            let start_timing_token = sc.start_timing_token;
+            if let Some(token) = start_timing_token {
+                crate::start_menu_latency_trace::normal_reply_ready(token, r0);
+            }
+            let reply_message = || {
+                // The pre-reply receive preparation has run; the Reply is sent next.
+                if native_call_transport {
+                    crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_call(
+                        b"reply-send", reply_badge, reply_main, reply_ssn, r0,
+                    );
+                }
+                crate::hot_service_latency_census::replying(reply_badge);
+                (reply_main, len, r0, 0, 0, 0)
+            };
+            let received = if let Some(token) = start_timing_token {
+                reply_receive_observed(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, reply_message,
+                    move |observation| {
+                        crate::start_menu_latency_trace::reply_send_result(token, observation);
                     },
-                )?;
+                )?
+            } else {
+                reply_receive(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, reply_message,
+                )?
+            };
             let delivered = received.0 != COMPOSITE_SEND_ERROR_BADGE;
             (received, delivered)
         }

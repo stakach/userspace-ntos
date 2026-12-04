@@ -5,12 +5,15 @@
 use crate::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_hosted_runtime::{
-    RuntimeSample, SpanOwner, StartMenuPhase, StartMenuPositionCompletion, StartMenuPositionEvent,
-    StartMenuPositionObservation, StartMenuRequest,
+    CallToken, HandlerState, ReplyKey, ReplyReceipt, RuntimeSample, SettledState, SpanOwner, StartMenuPhase,
+    StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuPositionObservation,
+    StartMenuRequest, StartThreadCallTiming, TimingIntervalKind, TimingRefusal,
 };
 
 const RUNTIME_ROWS: usize = 4;
 const RUNTIME_READ_LIMIT: u64 = 2 * RUNTIME_ROWS as u64;
+const CALL_SLOTS: usize = 16;
+const CALL_TOP: usize = 8;
 
 #[derive(Clone, Copy)]
 struct RuntimeStamp {
@@ -34,8 +37,278 @@ struct RuntimeRow {
 // provider, retains a Reply, or holds a borrow across a nested callback.
 static mut PHASES: StartMenuPhase<RUNTIME_ROWS> = StartMenuPhase::new();
 static mut RUNTIME: [Option<RuntimeRow>; RUNTIME_ROWS] = [None; RUNTIME_ROWS];
+static mut CALL_TIMING: StartThreadCallTiming<CALL_SLOTS, CALL_TOP> = StartThreadCallTiming::new();
 static RUNTIME_READS_USED: AtomicU64 = AtomicU64::new(0);
 static POSITION_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static CALL_ORDINALS: AtomicU64 = AtomicU64::new(0);
+static CALL_TIMING_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+pub(crate) struct StartCallTimingToken {
+    call: CallToken,
+    key: nt_user_host::root_handoff_readmission::HandoffKey<HostedThreadRole>,
+}
+
+/// A prelude can directly Reply, park, or reject before SyscallOutcome exists.
+/// Drop fences those paths as unobserved and releases their bounded timing row.
+pub(crate) struct EarlyCallTimingGuard(Option<StartCallTimingToken>);
+
+impl EarlyCallTimingGuard {
+    pub(crate) fn new(token: Option<StartCallTimingToken>) -> Self { Self(token) }
+    pub(crate) fn take(&mut self) -> Option<StartCallTimingToken> { self.0.take() }
+}
+
+impl Drop for EarlyCallTimingGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            abandon_unobserved(token);
+        }
+    }
+}
+
+fn timing_refusal(stage: &'static [u8], refusal: TimingRefusal) {
+    if CALL_TIMING_REFUSALS.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    print_str(b"[start-menu-call-timing] refusal stage/reason=");
+    print_str(stage);
+    print_str(b"/");
+    print_str(match refusal {
+        TimingRefusal::InvalidIdentity => b"invalid-identity",
+        TimingRefusal::AlreadyArmed => b"already-armed",
+        TimingRefusal::Unarmed => b"unarmed",
+        TimingRefusal::WrongSpan => b"wrong-span",
+        TimingRefusal::NonmonotonicOrdinal => b"ordinal-regression",
+        TimingRefusal::ClockRegression => b"clock-regression",
+        TimingRefusal::Capacity => b"capacity",
+        TimingRefusal::UnknownCall => b"unknown-call",
+        TimingRefusal::InvalidTransition => b"invalid-transition",
+        TimingRefusal::NotReplyable => b"not-replyable",
+        TimingRefusal::UnprovenReply => b"unproven-reply",
+    });
+    print_str(b"\n");
+}
+
+/// The caller has already passed the common syscall's exact badge admission.
+/// This token is timing correlation only; the native Call and Reply remain with
+/// their existing owners.
+pub(crate) fn entered_syscall(
+    handler: &ExecNtHandler,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    ssn: u32,
+    binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+    reply: u64,
+    info: u64,
+    raw_ssn: u64,
+) -> Option<StartCallTimingToken> {
+    if !crate::serial_records::is_root_executor() {
+        return None;
+    }
+    if !unsafe { (&*core::ptr::addr_of!(RUNTIME)).iter().flatten().any(|row| {
+        row.owner.process_index == pi && row.owner.thread_id == tid
+            && row.badge == badge && row.completion.is_none()
+    }) } {
+        return None;
+    }
+    let owner = handler.observed_span_owner(pi, tid, badge)?;
+    if !unsafe { (&*core::ptr::addr_of!(RUNTIME)).iter().flatten().any(|row| {
+        row.owner == owner && row.badge == badge && row.completion.is_none()
+    }) } {
+        return None;
+    }
+    let ordinal = CALL_ORDINALS.fetch_add(1, Ordering::Relaxed).checked_add(1)?;
+    let Some(key) = (unsafe {
+        crate::spawn_hosts::shared_ingress::owner::runtime::current_hosted_call_key(
+            binding, reply, info, raw_ssn)
+    }) else {
+        if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING))
+            .note_unobserved_ingress(owner, badge, ordinal, monotonic_time_100ns()) }
+        { timing_refusal(b"missing-admission", refusal); }
+        return None;
+    };
+    let Some(reply_key) = ReplyKey::new(key.admission().admission_sequence(),
+        key.admission().reply()) else {
+        return None;
+    };
+    let result = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).enter(
+        owner, badge, ordinal, ssn, reply_key, monotonic_time_100ns(),
+    ) };
+    match result {
+        Ok(call) => Some(StartCallTimingToken { call, key }),
+        Err(refusal) => {
+            timing_refusal(b"enter", refusal);
+            None
+        }
+    }
+}
+
+/// The selected handler returned to the root tail, but no Reply has been sent.
+pub(crate) fn handler_returned(token: StartCallTimingToken) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).handler_return(
+        token.call, HandlerState::Returned, monotonic_time_100ns(),
+    ) } {
+        if refusal != TimingRefusal::Unarmed {
+            timing_refusal(b"handler-return", refusal);
+        }
+    }
+}
+
+/// The callback redirect retains the original Reply for a later continuation.
+pub(crate) fn callback_redirect_parked(token: StartCallTimingToken) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).park_returned(
+        token.call, monotonic_time_100ns(),
+    ) } {
+        if refusal != TimingRefusal::Unarmed {
+            timing_refusal(b"callback-park", refusal);
+        }
+    }
+}
+
+/// Only the normal tail branch can classify a returned handler as about to
+/// send a terminal or STATUS_PENDING result. This is not an acknowledgment.
+pub(crate) fn normal_reply_ready(token: StartCallTimingToken, result: u64) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    let outcome = if result as u32 == nt_status::NtStatus::PENDING.raw() as u32 {
+        SettledState::Pending
+    } else {
+        SettledState::Terminal
+    };
+    if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).settle_returned(
+        token.call, outcome, monotonic_time_100ns(),
+    ) } {
+        if refusal != TimingRefusal::Unarmed {
+            timing_refusal(b"reply-ready", refusal);
+        }
+    }
+}
+
+/// Invoked by the physical send observer before the next Receive. A refused
+/// send is uncertain and cannot be replayed into a successful timing sample.
+pub(crate) fn reply_send_result(
+    token: StartCallTimingToken,
+    observation: crate::ClientReplyTimingObservation,
+) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    let timing = unsafe { &mut *core::ptr::addr_of_mut!(CALL_TIMING) };
+    let now = monotonic_time_100ns();
+    let result = match observation {
+        crate::ClientReplyTimingObservation::NewlyAcknowledged(key) if key == token.key =>
+            timing.confirm_reply(token.call,
+                ReplyReceipt::NewlyAcknowledged(token.call.reply_key()), now),
+        crate::ClientReplyTimingObservation::AlreadyAcknowledged =>
+            timing.confirm_reply(token.call, ReplyReceipt::AlreadyAcknowledged, now),
+        crate::ClientReplyTimingObservation::UnverifiedDelivered =>
+            timing.confirm_reply(token.call, ReplyReceipt::Unverified, now),
+        crate::ClientReplyTimingObservation::Refused =>
+            timing.mark_uncertain_reply(token.call, now),
+        crate::ClientReplyTimingObservation::NewlyAcknowledged(_) => {
+            timing_refusal(b"changed-admission", TimingRefusal::UnprovenReply);
+            timing.abandon_unobserved(token.call, now)
+        }
+    };
+    if result == Err(TimingRefusal::UnprovenReply) {
+        let _ = timing.abandon_unobserved(token.call, now);
+    }
+    if let Err(refusal) = result {
+        if refusal != TimingRefusal::Unarmed {
+            timing_refusal(b"physical-reply", refusal);
+        }
+    }
+}
+
+pub(crate) fn abandon_unobserved(token: StartCallTimingToken) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING))
+        .abandon_unobserved(token.call, monotonic_time_100ns()) }
+    {
+        if refusal != TimingRefusal::Unarmed {
+            timing_refusal(b"unobserved-exit", refusal);
+        }
+    }
+}
+
+fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
+    positioned_hwnd: u64, at_100ns: u64) {
+    let snapshot = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).finish(
+        owner, badge, request_dispatch_id, at_100ns,
+    ) };
+    let snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(refusal) => {
+            timing_refusal(b"cutoff", refusal);
+            return;
+        }
+    };
+    print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms=");
+    for value in [
+        owner.process_index as u64,
+        owner.process_generation,
+        owner.thread_id,
+        owner.thread_generation,
+        badge,
+        request_dispatch_id,
+        positioned_hwnd,
+        0, // Window role requires separate provider style/rect/paint corroboration.
+        snapshot.observed_calls,
+        snapshot.handler_returns,
+        snapshot.confirmed_replies,
+        snapshot.open_calls as u64,
+        u64::from(snapshot.coverage_lost),
+        snapshot.request_without_ingress_100ns.map_or(0, |gap| gap / 10_000),
+    ] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+    for (rank, interval) in snapshot.top.iter().flatten().enumerate() {
+        print_str(b"[start-menu-call-timing] top rank/kind/ssn/ordinal/next-ssn/next-ordinal/duration-ms/outcome=");
+        print_u64(rank as u64);
+        print_str(b"/");
+        print_str(match interval.kind {
+            TimingIntervalKind::RequestToFirstIngressGap => b"request-gap",
+            TimingIntervalKind::Handler => b"handler",
+            TimingIntervalKind::TailDecision => b"tail-decision",
+            TimingIntervalKind::Parked => b"parked",
+            TimingIntervalKind::ReplyDelay => b"reply-delay",
+            TimingIntervalKind::UncertainReply => b"uncertain-reply",
+            TimingIntervalKind::Call => b"call",
+            TimingIntervalKind::OpenCall => b"open-call",
+            TimingIntervalKind::UnobservedCall => b"unobserved-call",
+            TimingIntervalKind::NextIngressGap => b"next-gap",
+        });
+        print_str(b"/0x");
+        print_hex_u64(interval.token.ssn() as u64);
+        print_str(b"/");
+        print_u64(interval.token.ordinal());
+        print_str(b"/0x");
+        print_hex_u64(interval.next.map_or(0, |next| next.ssn()) as u64);
+        print_str(b"/");
+        print_u64(interval.next.map_or(0, |next| next.ordinal()));
+        print_str(b"/");
+        print_u64(interval.duration_100ns() / 10_000);
+        print_str(b"/");
+        print_str(match interval.outcome {
+            Some(SettledState::Terminal) => b"terminal\n",
+            Some(SettledState::Pending) => b"pending\n",
+            Some(SettledState::Uncertain) => b"uncertain\n",
+            None => b"unclassified\n",
+        });
+    }
+}
 
 /// Only outer root maintenance calls this: a native debug IPC inside a win32k
 /// callback could fault the provider while it owns the shared page.
@@ -226,6 +499,13 @@ pub(crate) fn copied_back_request(
                 completion: None,
             });
         }
+        if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).arm(
+            owner, badge, dispatch_id, now,
+        ) } {
+            timing_refusal(b"arm", refusal);
+        }
+    } else {
+        timing_refusal(b"runtime-capacity", TimingRefusal::Capacity);
     }
     print_str(b"[start-menu-phase] request pi/pgen/tid/tgen/badge/hwnd/dispatch/now-100ns=");
     for (index, value) in [
@@ -376,4 +656,6 @@ pub(crate) fn positioned_window(
         print_u64(value);
     }
     print_str(b"\n");
+    finish_call_timing(owner, badge, observation.request_dispatch_id,
+        positioned_hwnd, at_100ns);
 }

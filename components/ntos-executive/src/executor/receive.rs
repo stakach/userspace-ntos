@@ -168,6 +168,35 @@ pub(super) unsafe fn reply_receive(
     ep: u64,
     reply_message: impl FnOnce() -> (u64, u64, u64, u64, u64, u64),
 ) -> ControlFlow<Turn, Received> {
+    prepare_reply_receive(ingress, nt_handler, exit, ep)?;
+    let (reply, len, r0, r1, r2, r3) = reply_message();
+    settle(ingress, nt_handler, exit,
+        crate::executive_ingress::reply_receive(reply, len, r0, r1, r2, r3))
+}
+
+/// The value-only send result is observed before the next receive. The normal
+/// wrapper above preserves all other callers' existing path.
+#[track_caller]
+pub(super) unsafe fn reply_receive_observed(
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    ep: u64,
+    reply_message: impl FnOnce() -> (u64, u64, u64, u64, u64, u64),
+    on_send: impl FnOnce(crate::ClientReplyTimingObservation),
+) -> ControlFlow<Turn, Received> {
+    prepare_reply_receive(ingress, nt_handler, exit, ep)?;
+    let (reply, len, r0, r1, r2, r3) = reply_message();
+    settle(ingress, nt_handler, exit,
+        crate::executive_ingress::reply_receive_observed(reply, len, r0, r1, r2, r3, on_send))
+}
+
+unsafe fn prepare_reply_receive(
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    ep: u64,
+) -> ControlFlow<Turn, ()> {
     assert!(crate::executive_ingress::handles(ep));
     crate::hot_service_latency_census::reply_preparing();
     drive_running_lane(ingress, nt_handler, exit)?;
@@ -208,7 +237,5 @@ pub(super) unsafe fn reply_receive(
             return ControlFlow::Break(Turn::Exit);
         }
     }
-    let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive(reply, len, r0, r1, r2, r3))
+    ControlFlow::Continue(())
 }

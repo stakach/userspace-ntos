@@ -386,9 +386,32 @@ pub(crate) unsafe fn reply_receive(
     r2: u64,
     r3: u64,
 ) -> ReceiveOutcome {
+    let delivered = client_reply_on(reply_cptr, info, r0, r1, r2, r3);
+    receive_after_reply(reply_cptr, delivered)
+}
+
+/// The observer receives a typed Reply result immediately after the native
+/// operation and before receive admission. It cannot authorize a Reply; callers
+/// must match any new acknowledgment to their own exact admission key.
+pub(crate) unsafe fn reply_receive_observed(
+    reply_cptr: u64,
+    info: u64,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    on_send: impl FnOnce(crate::ClientReplyTimingObservation),
+) -> ReceiveOutcome {
     // One-way acknowledged reply separates outgoing ownership from receive admission. The
     // unified receiver retains arrivals between these operations, including hosted reentry.
-    if !client_reply_on(reply_cptr, info, r0, r1, r2, r3) {
+    let observation = client_reply_on_observed(reply_cptr, info, r0, r1, r2, r3);
+    on_send(observation);
+    receive_after_reply(reply_cptr, observation.delivered())
+}
+
+#[inline(always)]
+unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool) -> ReceiveOutcome {
+    if !delivered {
         // The retained hosted Call still owns its exact Reply after a refused or
         // indeterminate send. Quarantine that pool slot before accepting another Call;
         // never replay the old send. A non-hosted Reply has no such proved owner.

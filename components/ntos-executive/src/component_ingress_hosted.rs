@@ -2160,8 +2160,49 @@ unsafe fn preflight_root_ingress_settlement(row: &HostedCall) -> Result<(), Erro
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostedReplyTimingReceipt {
+    NewlyAcknowledged(HandoffKey<crate::HostedThreadRole>),
+    AlreadyAcknowledged,
+    Unverified,
+}
+
+/// Read-only identity of the currently delivered Call. A numeric Reply alone
+/// never identifies a timing sample across admission reuse.
+pub(crate) unsafe fn current_hosted_call_key(
+    binding: Binding,
+    reply: u64,
+    info: u64,
+    raw_ssn: u64,
+) -> Option<HandoffKey<crate::HostedThreadRole>> {
+    if reply == 0 || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != reply
+        || crate::service_sec_image::hosted_ingress_binding(binding.badge) != Some(binding)
+    { return None; }
+    let envelope = nt_hosted_runtime::StartCallEnvelope::new(info, raw_ssn);
+    let mut matches = (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding == binding && row.delivered && !row.released && row.completion.is_none()
+            && row.call.as_ref().is_some_and(|call| {
+                call.reply() == reply && call.executor() == binding.tcb
+                    && call.message().badge() == binding.badge
+                    && call.message().word(0).is_some_and(|retained_ssn|
+                        envelope.matches_retained(call.message().info(), retained_ssn))
+            })
+    });
+    let row = matches.next()?;
+    let key = HandoffKey::new(binding, row.call.as_ref()?.admission_key())?;
+    matches.next().is_none().then_some(key)
+}
+
 pub(crate) unsafe fn reply_hosted(reply: u64, info: u64, words: [u64; 4]) -> Result<(), Error> {
-    reply_hosted_inner(reply, info, words, None)
+    reply_hosted_inner(reply, info, words, None, false).map(|_| ())
+}
+
+pub(crate) unsafe fn reply_hosted_observed(
+    reply: u64,
+    info: u64,
+    words: [u64; 4],
+) -> Result<HostedReplyTimingReceipt, Error> {
+    reply_hosted_inner(reply, info, words, None, true)
 }
 
 pub(crate) unsafe fn reply_deferred_processor(
@@ -2171,7 +2212,7 @@ pub(crate) unsafe fn reply_deferred_processor(
     info: u64,
     words: [u64; 4],
 ) -> Result<(), Error> {
-    reply_hosted_inner(ticket.reply.cap(), info, words, Some((ticket, job, route)))
+    reply_hosted_inner(ticket.reply.cap(), info, words, Some((ticket, job, route)), false).map(|_| ())
 }
 
 unsafe fn reply_hosted_inner(
@@ -2180,7 +2221,8 @@ unsafe fn reply_hosted_inner(
     words: [u64; 4],
     deferred: Option<(ProcessorDeferredTicket, LiveJobId,
         &nt_user_host::processor_route::ProcessorReadRoute)>,
-) -> Result<(), Error> {
+    observe: bool,
+) -> Result<HostedReplyTimingReceipt, Error> {
     let records = &mut *core::ptr::addr_of_mut!(CALLS);
     let index = records
         .iter()
@@ -2223,7 +2265,7 @@ unsafe fn reply_hosted_inner(
         }) {
             return Err(Error::Retain);
         }
-        return Ok(());
+        return Ok(HostedReplyTimingReceipt::AlreadyAcknowledged);
     }
     let binding_matches = match deferred {
         Some((ticket, job, route)) => processor_ticket_matches_active_call(row, ticket, job, route),
@@ -2235,6 +2277,12 @@ unsafe fn reply_hosted_inner(
         return Err(Error::PhysicalIdentity);
     }
     preflight_root_ingress_settlement(row)?;
+    let key = if observe {
+        row.call.as_ref().and_then(|call| HandoffKey::new(row.binding, call.admission_key()))
+    } else {
+        None
+    };
+    let mut newly_acknowledged = false;
     if !row
         .call
         .as_ref()
@@ -2262,10 +2310,17 @@ unsafe fn reply_hosted_inner(
         if observation != IngressReplyObservation::Acknowledged {
             return Err(Error::Reply);
         }
+        newly_acknowledged = true;
         trace_query_value_row(b"reply-ack", row, words[0]);
     }
     trace_query_value_row(b"settle-enter", row, words[0]);
-    finish_acknowledged(row)
+    finish_acknowledged(row)?;
+    Ok(if newly_acknowledged {
+        key.map_or(HostedReplyTimingReceipt::Unverified,
+            HostedReplyTimingReceipt::NewlyAcknowledged)
+    } else {
+        HostedReplyTimingReceipt::AlreadyAcknowledged
+    })
 }
 
 /// Reconcile only a Reply whose send already has a positive acknowledgement. This never sends

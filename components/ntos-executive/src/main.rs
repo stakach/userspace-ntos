@@ -17010,7 +17010,6 @@ unsafe fn client_reply_on(
         return delivered;
     }
     if spawn_hosts::shared_ingress::owner::runtime::owns_ingress_reply(reply_cptr) {
-        // A stale legacy snapshot cannot send through a pooled or component-owned Reply.
         CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -17026,6 +17025,68 @@ unsafe fn client_reply_on(
         print_str(b"\n");
     }
     label == 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClientReplyTimingObservation {
+    NewlyAcknowledged(nt_user_host::root_handoff_readmission::HandoffKey<HostedThreadRole>),
+    AlreadyAcknowledged,
+    UnverifiedDelivered,
+    Refused,
+}
+
+impl ClientReplyTimingObservation {
+    pub(crate) const fn delivered(self) -> bool {
+        !matches!(self, Self::Refused)
+    }
+}
+
+unsafe fn client_reply_on_observed(
+    reply_cptr: u64,
+    msginfo: u64,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> ClientReplyTimingObservation {
+    if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(reply_cptr) {
+        let reply = spawn_hosts::shared_ingress::owner::runtime::reply_hosted_observed(
+            reply_cptr, msginfo, [r0, r1, r2, r3],
+        );
+        let delivered = reply.is_ok();
+        CLIENT_REPLY_BOUND.fetch_add(1, Ordering::Relaxed);
+        if !delivered { CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed); }
+        return match reply {
+            Ok(spawn_hosts::shared_ingress::owner::runtime::HostedReplyTimingReceipt::NewlyAcknowledged(key)) =>
+                ClientReplyTimingObservation::NewlyAcknowledged(key),
+            Ok(spawn_hosts::shared_ingress::owner::runtime::HostedReplyTimingReceipt::AlreadyAcknowledged) =>
+                ClientReplyTimingObservation::AlreadyAcknowledged,
+            Ok(spawn_hosts::shared_ingress::owner::runtime::HostedReplyTimingReceipt::Unverified) =>
+                ClientReplyTimingObservation::UnverifiedDelivered,
+            Err(_) => ClientReplyTimingObservation::Refused,
+        };
+    }
+    if spawn_hosts::shared_ingress::owner::runtime::owns_ingress_reply(reply_cptr) {
+        // A stale legacy snapshot cannot send through a pooled or component-owned Reply.
+        CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ClientReplyTimingObservation::Refused;
+    }
+    let label = reply_on(reply_cptr, msginfo, r0, r1, r2, r3);
+    CLIENT_REPLY_BOUND.fetch_add(1, Ordering::Relaxed);
+    if label != 0 && CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed) < 8 {
+        print_str(b"[client-reply] UNBOUND reply object cptr=");
+        print_u64(reply_cptr);
+        print_str(b" label=");
+        print_u64(label);
+        print_str(b" mi=");
+        print_u64(msginfo);
+        print_str(b"\n");
+    }
+    if label == 0 {
+        ClientReplyTimingObservation::UnverifiedDelivered
+    } else {
+        ClientReplyTimingObservation::Refused
+    }
 }
 
 /// Complete through the retained Reply capability with only the terminal status. The canonical
