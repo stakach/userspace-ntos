@@ -7,6 +7,8 @@ const INGRESS: &str =
     include_str!("../../../components/ntos-executive/src/component_shared_ingress.rs");
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const LOWER: &str = include_str!("../../../components/ntos-executive/src/hosted_lower_pnp_work.rs");
+const NESTED: &str =
+    include_str!("../../../components/ntos-executive/src/component_ingress_nested.rs");
 
 #[test]
 fn enclosed_wait_separates_owner_admission_from_receive_return() {
@@ -112,4 +114,35 @@ fn enclosed_lower_pnp_receipt_explains_primary_and_worker_admission() {
     ] {
         assert!(trace.contains(required), "missing exact provider admission receipt: {required}");
     }
+}
+
+#[test]
+fn transient_parent_witness_uses_the_exact_native_row_and_scope() {
+    let witness = NESTED
+        .split("pub(crate) unsafe fn transient_nested_parent(")
+        .nth(1)
+        .expect("transient native parent witness")
+        .split("/// Snapshot the current route")
+        .next()
+        .unwrap();
+    for required in [
+        "physical_source(route)",
+        "PhysicalSourceKind::Primary",
+        "source.tcb != route.identity().executor",
+        "parent.route == route",
+        "parents.next().is_some()",
+        "parent.dispatch != dispatch",
+        "parent.reply != reply",
+        "parent.phase != ParentPhase::Parked",
+        "parent.root_admission.is_some()",
+        "parent.physical.held()",
+        "parent.physical.canonical_pending()",
+        "scope.identity()",
+        "scope.is_consumed()",
+        "LanePhase::NestedExecution(sequence)",
+    ] {
+        assert!(witness.contains(required), "missing exact parked parent proof: {required}");
+    }
+    assert!(!witness.contains("receive_trace"), "diagnostic stack cannot authorize a worker");
+    assert!(!witness.contains("park_current("), "witness must not enter a native effect");
 }

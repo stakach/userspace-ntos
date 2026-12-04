@@ -66,7 +66,9 @@ pub use nested_child_redrive::{
 };
 pub use primary_wait::{primary_dispatch_parked, primary_dispatch_suspended_with_wait};
 pub use primary_child_work::{
-    primary_child_work_divertible, PrimaryChildWorkObservation, RetainedChildWorkParent,
+    primary_child_work_divertible, transient_nested_primary_worker_divertible,
+    IndependentDispatchWorker, PrimaryChildWorkObservation, RetainedChildWorkParent,
+    TransientNestedParent, TransientNestedPrimary,
 };
 pub use nested_child_receive::{
     nested_child_receive_disposition, nested_child_receive_refusal_bits,

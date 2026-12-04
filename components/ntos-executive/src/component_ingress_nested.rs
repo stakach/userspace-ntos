@@ -1571,6 +1571,58 @@ impl RetainedChildWorkCensus {
     pub(crate) const PARENT_REPLY_MATCH: u64 = 1 << 11;
 }
 
+/// Read-only witness for a hosted primary temporarily parked by an entered nested child.
+/// The exact native row and scope, rather than the diagnostic receive stack, supply identity.
+/// A caller must recheck this witness after any worker preparation before admitting its Call.
+pub(crate) unsafe fn transient_nested_parent(
+    route: PeerRoute,
+) -> Option<nt_component_suspension::TransientNestedParent<PeerRoute, LaneDispatchIdentity>> {
+    let source = physical_source(route).ok()?;
+    if source.kind != PhysicalSourceKind::Primary
+        || !matches!(source.domain, PhysicalDomain::Hosted(_))
+        || source.tcb != route.identity().executor
+    {
+        return None;
+    }
+    let dispatch = dispatch(route).ok()?;
+    let reply = current_reply(route).ok()?;
+    if reply == 0 { return None; }
+
+    // A second row for this route fences its physical executor even when its old dispatch
+    // differs. Do not infer one unique parent from the first matching slot alone.
+    let mut parents = (&*core::ptr::addr_of!(PARENTS))
+        .iter().flatten().filter(|parent| parent.route == route);
+    let parent = parents.next()?;
+    if parents.next().is_some()
+        || parent.dispatch != dispatch
+        || parent.reply != reply
+        || parent.phase != ParentPhase::Parked
+        || parent.child_work_retained
+        || parent.root_admission.is_some()
+        || parent.physical.route() != route
+        || !parent.physical.held()
+        || !parent.physical.canonical_pending()
+    {
+        return None;
+    }
+    let scope = parent.scope.as_ref()?;
+    let identity = scope.identity();
+    let sequence = identity.sequence();
+    if scope.is_consumed()
+        || identity.route() != route
+        || identity.dispatch() != dispatch
+        || sequence == 0
+        || lanes().phase(route.identity().lane).ok()?
+            != nt_component_suspension::LanePhase::NestedExecution(sequence)
+    {
+        return None;
+    }
+    Some(nt_component_suspension::TransientNestedParent {
+        route, dispatch, reply, scope_sequence: sequence, unique: true, parked: true,
+        physical_held: true, canonical_pending: true, root_admission_absent: true,
+    })
+}
+
 /// Snapshot the current route and its exact retained parent without changing eligibility or
 /// taking ownership. Call only from the serialized ingress owner, as for the gate below.
 pub(crate) unsafe fn retained_child_work_census(route: PeerRoute) -> RetainedChildWorkCensus {
