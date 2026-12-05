@@ -18026,6 +18026,9 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             crate::explorer_text_paint_trace::transform_probe_result(
                 header.dispatch_id, probe_gdi_world_to_device_transform(hdc, teb_context),
             );
+            crate::explorer_text_paint_trace::clip_probe_result(
+                header.dispatch_id, probe_gdi_get_app_clip_box(hdc, teb_context),
+            );
         }
     }
     trace_ntuser_real_return(b"owner", ssn, header.dispatch_id, 0,
@@ -18206,24 +18209,19 @@ unsafe fn dispatch_gdi_batch_flush_callout(client_pi: u64, client_teb: u64) -> u
     call_win32k_pe(routine, &[]) as u32 as u64
 }
 
-/// Read the exact paint DC's world-to-device matrix through LiberNT's registered
-/// NtGdiGetTransform service. This is a bounded diagnostic, never a draw receipt.
-unsafe fn probe_gdi_world_to_device_transform(
-    hdc: u64, teb_context: u64,
-) -> Result<[u32; 6], &'static str> {
-    const SSN_NT_GDI_GET_TRANSFORM: u64 = 0x10e0;
-    const GDI_WORLD_SPACE_TO_DEVICE_SPACE: u64 = 0x204;
-    if hdc == 0 || teb_context == 0 {
-        return Err("invalid-context");
-    }
+/// Resolve a diagnostic GDI service only through the provider's live table.
+/// The named slot is a candidate; bounds, arity and executable range decide it.
+unsafe fn checked_registered_gdi_probe_handler(
+    ssn: u64, argc: u64,
+) -> Result<u64, &'static str> {
     let Some((base, count, _)) = registered_win32k_service_metadata() else {
         return Err("service-table-unavailable");
     };
-    let Some(index) = SSN_NT_GDI_GET_TRANSFORM.checked_sub(WIN32K_SERVICE_BASE) else {
+    let Some(index) = ssn.checked_sub(WIN32K_SERVICE_BASE) else {
         return Err("service-index");
     };
     if index >= u64::from(count)
-        || registered_win32k_provider_argc(SSN_NT_GDI_GET_TRANSFORM) != Some(3) {
+        || registered_win32k_provider_argc(ssn) != Some(argc) {
         return Err("service-arity-or-bounds");
     }
     let Some(entry) = index.checked_mul(8).and_then(|offset| base.checked_add(offset)) else {
@@ -18234,6 +18232,20 @@ unsafe fn probe_gdi_world_to_device_transform(
         || read_volatile(WIN32K_SEH_FOREIGN_CALL16_VA as *const u64) == 0 {
         return Err("service-handler-unavailable");
     }
+    Ok(handler)
+}
+
+/// Read the exact paint DC's world-to-device matrix through LiberNT's registered
+/// NtGdiGetTransform service. This is a bounded diagnostic, never a draw receipt.
+unsafe fn probe_gdi_world_to_device_transform(
+    hdc: u64, teb_context: u64,
+) -> Result<[u32; 6], &'static str> {
+    const SSN_NT_GDI_GET_TRANSFORM: u64 = 0x10e0;
+    const GDI_WORLD_SPACE_TO_DEVICE_SPACE: u64 = 0x204;
+    if hdc == 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_TRANSFORM, 3)?;
     let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
     let saved_teb = read_volatile(teb_slot);
     if saved_teb != teb_context {
@@ -18260,6 +18272,46 @@ unsafe fn probe_gdi_world_to_device_transform(
         return Err("nonfinite-transform");
     }
     Ok(bits)
+}
+
+/// Inspect the selected paint DC's post-batch clip before EndPaint can release
+/// it. The four signed coordinates are a local RECT, never a drawing receipt.
+unsafe fn probe_gdi_get_app_clip_box(
+    hdc: u64, teb_context: u64,
+) -> Result<(u32, [i32; 4]), &'static str> {
+    // Pinned LiberNT amd64 service list: GdiGetAppClipBox(HDC, LPRECT).
+    const SSN_NT_GDI_GET_APP_CLIP_BOX: u64 = 0x1042;
+    if hdc == 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_APP_CLIP_BOX, 2)?;
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let mut rect: [i32; 4] = [0; 4];
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[hdc, rect.as_mut_ptr() as u64])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged {
+        return Err("teb-context-changed");
+    }
+    let complexity = u32::try_from(result).map_err(|_| "native-query-failed")?;
+    // A right-to-left DC can return reversed logical edges; preserve the
+    // provider's RECT and classify only the documented region complexity.
+    if !(1..=3).contains(&complexity) {
+        return Err("native-query-failed");
+    }
+    Ok((complexity, rect))
 }
 
 unsafe fn dispatch_win32_job_callout(job: u64, callout_type: u32, data: u64) -> u64 {

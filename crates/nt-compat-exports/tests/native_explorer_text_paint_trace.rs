@@ -7,6 +7,7 @@ const CALLBACK: &str = include_str!("../../../components/ntos-executive/src/win3
 const TRACE: &str = include_str!("../../../components/ntos-executive/src/explorer_text_paint_trace.rs");
 const EXEC: &str = include_str!("../../../components/ntos-executive/src/main.rs");
 const SECTION: &str = include_str!("../../../components/ntos-executive/src/provider_mm_section_objects.rs");
+const PROVIDER: &str = include_str!("../../../components/ntos-executive/src/win32k_subsystem.rs");
 
 fn ordered(source: &str, steps: &[&str]) {
     let mut cursor = 0;
@@ -82,4 +83,51 @@ fn dc_preflight_reads_only_the_authenticated_clients_live_shared_entry() {
     assert!(TRACE.contains("preflight_gdi_dc_table_entry(hdc, pid, size, Some(first), Some(second))"));
     assert!(IMMEDIATE.contains("client, Some(nt_handler as *const ExecNtHandler)"));
     assert!(CALLBACK.contains("win32k_client_context_from_callback_client(client),\n        None,"));
+}
+
+#[test]
+fn exact_owned_hdc_clip_box_is_read_after_batch_flush_before_end_paint() {
+    // Pinned LiberNT source revision and the ReactOS reference name
+    // GdiGetAppClipBox at 0x1042 with two arguments. The native wrapper must
+    // also check the live provider table before invoking that slot.
+    assert_eq!(core::mem::size_of::<[i32; 4]>(), 16);
+
+    let dispatch = PROVIDER.split("let mut flushed_records = 0u32;")
+        .nth(1).expect("user batch flush path")
+        .split("trace_ntuser_real_return(").next().expect("provider dispatch boundary");
+    ordered(dispatch, &["batch_witness_provider_pre(",
+        "dispatch_gdi_batch_flush_callout(",
+        "if user_origin && ssn == 0x1018 && flushed_records != 0",
+        "transform_probe_hdc(", "probe_gdi_get_app_clip_box("]);
+
+    let probe = PROVIDER.split("unsafe fn probe_gdi_get_app_clip_box(")
+        .nth(1).expect("scoped GDI clip-box query")
+        .split("unsafe fn ").next().expect("next provider helper");
+    let resolver = PROVIDER.split("unsafe fn checked_registered_gdi_probe_handler(")
+        .nth(1).expect("live registered GDI service resolver")
+        .split("unsafe fn probe_gdi_world_to_device_transform(")
+        .next().expect("resolver boundary");
+    ordered(resolver, &["registered_win32k_service_metadata()",
+        "registered_win32k_provider_argc(ssn) != Some(argc)",
+        "WIN32K_CODE_VA", "service-handler-unavailable"]);
+    ordered(probe, &["checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_APP_CLIP_BOX, 2)",
+        "current_kpcr_va()",
+        "[i32; 4]", "call_win32k_pe("]);
+    assert!(probe.contains("0x1042"), "registered amd64 GetAppClipBox slot");
+    assert!(probe.contains("teb-context-changed"));
+    assert!(probe.contains("Err("), "changed handler/TEB must refuse observation");
+    assert!(probe.contains("as_mut_ptr() as u64"), "only a bounded local RECT crosses to win32k");
+
+    let gate = TRACE.split("pub(crate) fn transform_probe_hdc(")
+        .nth(1).expect("exact owned-HDC gate")
+        .split("pub(crate) fn transform_probe_result(").next().expect("gate boundary");
+    for check in ["owner.dispatch_id == dispatch", "owner.client_pi == probe.caller.pi",
+        "owner.process_generation == probe.caller.process_generation",
+        "owner.thread_id == probe.caller.tid", "owner.client_badge == probe.caller.badge",
+        "probe.witness.hdc != 0", "witness == Some(probe.witness)"] {
+        assert!(gate.contains(check), "missing exact owner guard: {check}");
+    }
+    assert!(TRACE.contains("phase=clip-box"));
+    assert!(TRACE.contains("complexity"));
+    assert!(TRACE.contains("rect"));
 }

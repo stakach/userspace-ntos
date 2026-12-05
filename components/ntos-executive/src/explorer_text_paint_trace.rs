@@ -227,6 +227,20 @@ pub(crate) fn transform_probe_result(dispatch: u64, result: Result<[u32; 6], &'s
     }
 }
 
+pub(crate) fn clip_probe_result(
+    dispatch: u64, result: Result<(u32, [i32; 4]), &'static str>,
+) {
+    match result {
+        Ok((complexity, rect)) => emit(format_args!(
+            "[explorer-text-paint] phase=clip-box dispatch={} complexity={} rect=[{},{},{},{}]",
+            dispatch, complexity, rect[0], rect[1], rect[2], rect[3],
+        )),
+        Err(reason) => emit(format_args!(
+            "[explorer-text-paint] phase=clip-box-refused dispatch={} reason={}", dispatch, reason,
+        )),
+    }
+}
+
 fn scanout_geometry() -> Option<((u64, u64, u64, u64), u64)> {
     let geometry = crate::active_framebuffer_geometry()?;
     let mapped = crate::FB_BAR_FRAME_COUNT.load(Ordering::Acquire).checked_mul(0x1000)?;
