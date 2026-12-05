@@ -6,6 +6,144 @@
 
 use crate::SpanOwner;
 
+/// A settled creation receipt for the pinned LiberNT main Start menu. The native
+/// caller must validate the class and tray-owner names from captured data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMenuWindowIdentity {
+    pub owner: SpanOwner,
+    pub canonical_hwnd: u64,
+    pub native_window: u64,
+    pub canonical_tray_hwnd: u64,
+    pub create_dispatch_id: u64,
+}
+
+impl StartMenuWindowIdentity {
+    pub fn from_settled_creation(
+        owner: SpanOwner,
+        canonical_hwnd: u64,
+        native_window: u64,
+        canonical_tray_hwnd: u64,
+        create_dispatch_id: u64,
+        class_name: &[u16],
+        tray_class_name: &[u16],
+    ) -> Option<Self> {
+        if owner.process_index == 0 || owner.process_generation == 0
+            || owner.thread_id == 0 || owner.thread_generation == 0
+            || canonical_hwnd == 0 || native_window == 0
+            || canonical_tray_hwnd == 0 || create_dispatch_id == 0
+            || !ascii_class_equals(class_name, b"StartMenu2")
+            || !ascii_class_equals(tray_class_name, b"Shell_TrayWnd")
+        {
+            return None;
+        }
+        Some(Self { owner, canonical_hwnd, native_window, canonical_tray_hwnd,
+            create_dispatch_id })
+    }
+}
+
+fn ascii_class_equals(units: &[u16], name: &[u8]) -> bool {
+    units.len() == name.len()
+        && units.iter().zip(name).all(|(&unit, &ascii)| {
+            unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&ascii)
+        })
+}
+
+/// Fresh, live USER handle-table identity at one position completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMenuPositionWindow {
+    pub owner: SpanOwner,
+    pub canonical_hwnd: u64,
+    pub native_window: u64,
+    pub canonical_tray_hwnd: u64,
+}
+
+#[derive(Clone, Copy)]
+enum MenuRoleSlot {
+    Unique(StartMenuWindowIdentity),
+    Ambiguous { process_index: usize, process_generation: u64 },
+}
+
+impl MenuRoleSlot {
+    fn process(self) -> (usize, u64) {
+        match self {
+            Self::Unique(identity) =>
+                (identity.owner.process_index, identity.owner.process_generation),
+            Self::Ambiguous { process_index, process_generation } =>
+                (process_index, process_generation),
+        }
+    }
+}
+
+/// Bounded main-menu creation evidence independent of the later Start request.
+/// A distinct second main-menu creation in the same process makes role attribution
+/// ambiguous for this diagnostic lifetime; no numeric HWND is authority to reset it.
+pub struct StartMenuWindowRoles<const N: usize> {
+    slots: [Option<MenuRoleSlot>; N],
+}
+
+impl<const N: usize> StartMenuWindowRoles<N> {
+    pub const fn new() -> Self { Self { slots: [None; N] } }
+
+    /// A successful Explorer window creation whose class could not be proved
+    /// may have been another main menu. Never preserve a false unique claim.
+    pub fn lose_coverage(&mut self, owner: SpanOwner) {
+        let process = (owner.process_index, owner.process_generation);
+        if let Some(slot) = self.slots.iter_mut().flatten().find(|slot| slot.process() == process) {
+            *slot = MenuRoleSlot::Ambiguous {
+                process_index: process.0, process_generation: process.1,
+            };
+        } else if let Some(empty) = self.slots.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some(MenuRoleSlot::Ambiguous {
+                process_index: process.0, process_generation: process.1,
+            });
+        }
+    }
+
+    pub fn observe_creation(&mut self, created: StartMenuWindowIdentity) -> bool {
+        let process = (created.owner.process_index, created.owner.process_generation);
+        if let Some(slot) = self.slots.iter_mut().flatten().find(|slot| slot.process() == process) {
+            match slot {
+                MenuRoleSlot::Unique(existing) if *existing == created => true,
+                _ => {
+                    *slot = MenuRoleSlot::Ambiguous {
+                        process_index: process.0, process_generation: process.1,
+                    };
+                    false
+                }
+            }
+        } else if let Some(empty) = self.slots.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some(MenuRoleSlot::Unique(created));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn matches_position(&self, live: StartMenuPositionWindow) -> bool {
+        self.slots.iter().flatten().any(|slot| match slot {
+            MenuRoleSlot::Unique(created) => {
+                created.owner == live.owner
+                    && created.canonical_hwnd == live.canonical_hwnd
+                    && created.native_window == live.native_window
+                    && created.canonical_tray_hwnd == live.canonical_tray_hwnd
+            }
+            MenuRoleSlot::Ambiguous { .. } => false,
+        })
+    }
+
+    pub fn candidate_hwnd_for(&self, owner: SpanOwner) -> Option<u64> {
+        self.slots.iter().flatten().find_map(|slot| match slot {
+            MenuRoleSlot::Unique(created) if created.owner == owner =>
+                Some(created.canonical_hwnd),
+            _ => None,
+        })
+    }
+}
+
+impl<const N: usize> Default for StartMenuWindowRoles<N> {
+    fn default() -> Self { Self::new() }
+}
+
 /// ReactOS Explorer's `TWM_OPENSTARTMENU` (`WM_USER + 260`).
 pub const OPEN_START_MENU_MESSAGE: u32 = 0x504;
 

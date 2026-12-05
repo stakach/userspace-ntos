@@ -1,6 +1,7 @@
 use nt_hosted_runtime::{
     classify_runtime_delta, RootRuntimeDelta, RuntimeSample, SpanOwner, StartMenuPhase,
     StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuRequest,
+    StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow,
 };
 
 const OPEN_START_MENU: u32 = 0x504;
@@ -39,6 +40,97 @@ fn position(
         at_100ns,
         completion,
     }
+}
+
+fn created_menu(owner: SpanOwner, hwnd: u64, object: u64, dispatch: u64)
+    -> StartMenuWindowIdentity
+{
+    StartMenuWindowIdentity::from_settled_creation(
+        owner, hwnd, object, 0x200fa, dispatch,
+        &"StartMenu2".encode_utf16().collect::<Vec<_>>(),
+        &"Shell_TrayWnd".encode_utf16().collect::<Vec<_>>(),
+    ).expect("exact settled pinned main menu creation")
+}
+
+fn live_menu(owner: SpanOwner, hwnd: u64, object: u64) -> StartMenuPositionWindow {
+    StartMenuPositionWindow { owner, canonical_hwnd: hwnd, native_window: object,
+        canonical_tray_hwnd: 0x200fa }
+}
+
+#[test]
+fn unique_created_main_menu_only_claims_its_exact_settled_position() {
+    let exact = owner(21, 1);
+    let created = created_menu(exact, 0x30100, 0x1000_0100, 401);
+    let mut roles = StartMenuWindowRoles::<2>::new();
+    assert!(roles.observe_creation(created));
+    assert!(roles.observe_creation(created), "same receipt is idempotent");
+    let mut raw = StartMenuPhase::<1>::new();
+    let mut menu = StartMenuPhase::<1>::new();
+    assert!(raw.arm(request(exact, 100)));
+    assert!(menu.arm(request(exact, 100)));
+    let settled = StartMenuPositionCompletion::SettledImmediate { value: 1 };
+    let unrelated = StartMenuPositionEvent {
+        positioned_hwnd: 0x30102,
+        ..position(exact, 402, 130, settled)
+    };
+    assert_eq!(raw.observe_position(unrelated).unwrap().elapsed_100ns, 30);
+    assert!(!roles.matches_position(live_menu(exact, 0x30102, 0x1000_0200)));
+    let actual = position(exact, 403, 150, settled);
+    assert!(roles.matches_position(live_menu(exact, actual.positioned_hwnd, 0x1000_0100)));
+    let role = menu.observe_position(actual).expect("later exact menu role remains armed");
+    assert_eq!((role.positioned_hwnd, role.elapsed_100ns), (0x30100, 50));
+    assert!(menu.observe_position(actual).is_none());
+}
+
+#[test]
+fn duplicate_or_reused_main_menu_identity_cannot_claim_a_position() {
+    let exact = owner(21, 1);
+    let first = created_menu(exact, 0x30100, 0x1000_0100, 401);
+    let second = created_menu(SpanOwner { thread_id: 662, ..exact },
+        0x30102, 0x1000_0200, 402);
+    let mut roles = StartMenuWindowRoles::<2>::new();
+    assert!(roles.observe_creation(first));
+    assert!(!roles.matches_position(live_menu(exact, 0x40100, first.native_window)),
+        "reused low HWND with changed generation must fail");
+    assert!(!roles.matches_position(live_menu(exact, first.canonical_hwnd, 0x1000_0200)),
+        "same numeric HWND with changed physical WND must fail");
+    assert!(!roles.matches_position(live_menu(owner(22, 1), first.canonical_hwnd,
+        first.native_window)), "changed process generation must fail");
+    assert!(!roles.matches_position(live_menu(owner(21, 2), first.canonical_hwnd,
+        first.native_window)), "changed thread generation must fail");
+    assert!(!roles.observe_creation(second), "distinct main menu in same process is ambiguous");
+    assert!(!roles.matches_position(live_menu(exact, first.canonical_hwnd, first.native_window)));
+    assert!(!roles.matches_position(live_menu(second.owner, second.canonical_hwnd,
+        second.native_window)));
+}
+
+#[test]
+fn class_and_tray_owner_are_proven_before_creation_is_admitted() {
+    let exact = owner(21, 1);
+    let valid = created_menu(exact, 0x30100, 0x1000_0100, 401);
+    assert!(StartMenuWindowIdentity::from_settled_creation(exact, 0x30100,
+        0x1000_0100, 0x200fa, 401,
+        &"StartMenu2Flyout".encode_utf16().collect::<Vec<_>>(),
+        &"Shell_TrayWnd".encode_utf16().collect::<Vec<_>>()).is_none());
+    assert!(StartMenuWindowIdentity::from_settled_creation(exact, 0x30100,
+        0x1000_0100, 0x200fa, 401,
+        &"StartMenu2".encode_utf16().collect::<Vec<_>>(),
+        &"OtherWnd".encode_utf16().collect::<Vec<_>>()).is_none());
+    assert!(StartMenuWindowIdentity::from_settled_creation(exact, 0x30100,
+        0x1000_0100, 0x200fa, 0,
+        &"StartMenu2".encode_utf16().collect::<Vec<_>>(),
+        &"Shell_TrayWnd".encode_utf16().collect::<Vec<_>>()).is_none());
+    let mut roles = StartMenuWindowRoles::<1>::new();
+    assert!(roles.observe_creation(valid));
+    assert_eq!(roles.candidate_hwnd_for(exact), Some(valid.canonical_hwnd));
+    assert!(!roles.matches_position(StartMenuPositionWindow {
+        canonical_tray_hwnd: 0x300fa,
+        ..live_menu(exact, valid.canonical_hwnd, valid.native_window)
+    }));
+    roles.lose_coverage(exact);
+    assert_eq!(roles.candidate_hwnd_for(exact), None);
+    assert!(!roles.matches_position(live_menu(exact, valid.canonical_hwnd,
+        valid.native_window)));
 }
 
 #[test]
