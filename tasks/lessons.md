@@ -1068,3 +1068,6 @@ diagnosis-free failure.
 - A sampled refusal line still needs the exact caller identity and the outcome of physical handback. Record cleanup success separately from whether handback was attempted and succeeded, so a lease refusal cannot be mistaken for a stale ticket.
 - For a failed desktop OCR checkpoint, compare the original PPM pixels before concluding that the target vanished. In KVM 47512230463 the Start menu anchors and uncovered result row were unchanged; the measured arrow alone covered the Command Prompt glyphs. A transient pointer mask can permit further bounded observation, but cannot authorize a click until the live result and target position are proven again.
 - A successful native build does not enforce the executive static-layout rule. Run `scripts/check_executive_layout_statics.sh` before KVM validation; route-local diagnostic counters in `executor/` belong in `ExecutorLocal`.
+
+## Prune Stale Git References After Worktree Cleanup
+- Removing an inactive worktree does not remove its local branch. After confirming the branch is unoccupied, merged into the active history, and has no open PR, delete the stale local ref with `git branch -d`; preserve unique or unmerged work until its ownership is understood.
