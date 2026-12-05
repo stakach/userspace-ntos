@@ -671,6 +671,86 @@ fn cutoff_keeps_the_duration_of_an_open_call_visible_without_losing_coverage() {
 }
 
 #[test]
+fn position_cutoff_keeps_the_last_exact_acknowledged_reply_gap_outside_top_capacity() {
+    let mut timing = StartThreadCallTiming::<1, 0>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let call = timing
+        .enter(OWNER, BADGE, 1, 0x119, ReplyKey::new(7, 0x220).unwrap(), 110)
+        .unwrap();
+    timing.handler_return(call, HandlerState::Returned, 120).unwrap();
+    timing.settle_returned(call, SettledState::Pending, 130).unwrap();
+    timing
+        .confirm_reply(call, ReplyReceipt::NewlyAcknowledged(call.reply_key()), 140)
+        .unwrap();
+    let changed = SpanOwner { thread_generation: 2, ..OWNER };
+    assert_eq!(
+        timing.finish(changed, BADGE, REQUEST, 240),
+        Err(TimingRefusal::WrongSpan)
+    );
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 240).unwrap();
+    let gap = snapshot.last_confirmed_reply_to_position.unwrap();
+    assert_eq!(gap.token, call);
+    assert_eq!(gap.from_100ns, 140);
+    assert_eq!(gap.to_100ns, 240);
+    assert_eq!(gap.outcome, SettledState::Pending);
+    assert_eq!(snapshot.top, []);
+    assert_eq!(snapshot.open_calls, 0);
+    assert!(!snapshot.coverage_lost);
+}
+
+#[test]
+fn position_cutoff_cannot_classify_an_open_or_uncertain_reply_as_a_gap() {
+    let mut timing = StartThreadCallTiming::<2, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let confirmed = timing
+        .enter(OWNER, BADGE, 1, 0x119, ReplyKey::new(1, 0x220).unwrap(), 110)
+        .unwrap();
+    timing.handler_return(confirmed, HandlerState::Terminal, 120).unwrap();
+    timing
+        .confirm_reply(confirmed, ReplyReceipt::NewlyAcknowledged(confirmed.reply_key()), 130)
+        .unwrap();
+    let open = timing
+        .enter(OWNER, BADGE, 2, 0x91, ReplyKey::new(2, 0x221).unwrap(), 140)
+        .unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 240).unwrap();
+    assert_eq!(snapshot.open_calls, 1);
+    assert_eq!(snapshot.last_confirmed_reply_to_position, None);
+    assert!(snapshot.top.iter().flatten().any(|entry| entry.token == open));
+
+    timing.arm(OWNER, BADGE, REQUEST + 1, 300).unwrap();
+    let uncertain = timing
+        .enter(OWNER, BADGE, 1, 0x91, ReplyKey::new(3, 0x220).unwrap(), 310)
+        .unwrap();
+    timing.handler_return(uncertain, HandlerState::Terminal, 320).unwrap();
+    timing.mark_uncertain_reply(uncertain, 330).unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST + 1, 430).unwrap();
+    assert!(snapshot.coverage_lost);
+    assert_eq!(snapshot.last_confirmed_reply_to_position, None);
+}
+
+#[test]
+fn unobserved_exit_after_a_confirmed_reply_fences_the_position_gap() {
+    let mut timing = StartThreadCallTiming::<1, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let confirmed = timing
+        .enter(OWNER, BADGE, 1, 0x119, ReplyKey::new(1, 0x220).unwrap(), 110)
+        .unwrap();
+    timing.handler_return(confirmed, HandlerState::Terminal, 120).unwrap();
+    timing
+        .confirm_reply(confirmed, ReplyReceipt::NewlyAcknowledged(confirmed.reply_key()), 130)
+        .unwrap();
+    let unobserved = timing
+        .enter(OWNER, BADGE, 2, 0x91, ReplyKey::new(2, 0x221).unwrap(), 140)
+        .unwrap();
+    timing.abandon_unobserved(unobserved, 150).unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 240).unwrap();
+    assert_eq!(snapshot.confirmed_replies, 1);
+    assert_eq!(snapshot.early_exits, 1);
+    assert_eq!(snapshot.open_calls, 0);
+    assert_eq!(snapshot.last_confirmed_reply_to_position, None);
+}
+
+#[test]
 fn overlapping_start_requests_refuse_a_false_complete_trace() {
     let mut timing = StartThreadCallTiming::<1, 4>::new();
     timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();

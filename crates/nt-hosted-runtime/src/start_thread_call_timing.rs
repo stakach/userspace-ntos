@@ -153,6 +153,23 @@ impl TimingInterval {
     }
 }
 
+/// Time from the last exact physical Reply acknowledgement to the observed
+/// position cutoff. The endpoint is a window position, not proof of a visible
+/// Start menu or time spent running in user mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplyToPositionGap {
+    pub token: CallToken,
+    pub from_100ns: u64,
+    pub to_100ns: u64,
+    pub outcome: SettledState,
+}
+
+impl ReplyToPositionGap {
+    pub const fn duration_100ns(self) -> u64 {
+        self.to_100ns - self.from_100ns
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimingSnapshot<const TOP: usize> {
     pub owner: SpanOwner,
@@ -172,6 +189,9 @@ pub struct TimingSnapshot<const TOP: usize> {
     pub confirmed_replies: u64,
     pub open_calls: usize,
     pub coverage_lost: bool,
+    /// Separate from `top` so a short final interval survives any TOP bound.
+    /// Absent if an ingress, open Call, or uncertain observation breaks proof.
+    pub last_confirmed_reply_to_position: Option<ReplyToPositionGap>,
     pub top: [Option<TimingInterval>; TOP],
 }
 
@@ -209,6 +229,17 @@ struct ReplyStamp {
     token: CallToken,
     at_100ns: u64,
     outcome: SettledState,
+}
+
+impl ReplyStamp {
+    const fn until_position(self, at_100ns: u64) -> ReplyToPositionGap {
+        ReplyToPositionGap {
+            token: self.token,
+            from_100ns: self.at_100ns,
+            to_100ns: at_100ns,
+            outcome: self.outcome,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -756,6 +787,11 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             confirmed_replies: self.confirmed_replies,
             open_calls,
             coverage_lost: self.coverage_lost,
+            last_confirmed_reply_to_position: if open_calls == 0 && !self.coverage_lost {
+                span.last_reply.map(|reply| reply.until_position(at_100ns))
+            } else {
+                None
+            },
             top: self.top,
         };
         self.span = None;
