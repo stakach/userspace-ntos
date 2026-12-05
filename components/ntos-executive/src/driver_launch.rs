@@ -7874,6 +7874,21 @@ fn trace_hosted_device_api_refusal(
     print_str(b"/0x"); print_hex(status as u32); print_str(b"\n");
 }
 
+/// Root-side complement to the component's attach refusal. Stages identify the
+/// first failed admission, authentication, domain or canonical topology check.
+fn trace_root_hosted_device_attach_refusal(
+    stage: u64, reply: u64, pointers: [u64; 3], ids: [u64; 3], status: i32,
+) {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    if REFUSALS.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    print_str(b"[root-device-attach-refusal] stage/reply/source/target/lower/source-id/target-id/lower-id/status=");
+    for value in [stage, reply, pointers[0], pointers[1], pointers[2],
+                  ids[0], ids[1], ids[2]] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"/0x"); print_hex(status as u32); print_str(b"\n");
+}
+
 unsafe fn hosted_device_attach(source: u64, target: u64, lower: u64) -> i32 {
     hosted_device_mutation(HOSTED_DEVICE_OP_ATTACH, source, target, lower, true)
         .map_or_else(|status| status, |_| STATUS_SUCCESS)
@@ -64556,6 +64571,10 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_SET_START_IO_ATTRIBUTES
     ) {
         let Some((_, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
+            if op == HOSTED_DEVICE_OP_ATTACH {
+                trace_root_hosted_device_attach_refusal(
+                    1, active_reply_cap, [pdo_object, arg2, arg3], [0; 3], STATUS_ACCESS_DENIED);
+            }
             return (STATUS_ACCESS_DENIED, 0, 0, 0);
         };
         let domain = HostedDomainIdentity {
@@ -64563,6 +64582,10 @@ pub(crate) fn service_hosted_device(
             cookie: inst.hosted_domain_cookie,
         };
         if let Err(status) = unsafe { hosted_add_device_rollback::admit_mutation(domain, ch, active_reply_cap, caller_badge) } {
+            if op == HOSTED_DEVICE_OP_ATTACH {
+                trace_root_hosted_device_attach_refusal(
+                    2, active_reply_cap, [pdo_object, arg2, arg3], [0; 3], status.raw());
+            }
             return (status.raw(), 0, 0, 0);
         }
     }
@@ -64980,27 +65003,46 @@ pub(crate) fn service_hosted_device(
         };
     }
     if op == HOSTED_DEVICE_OP_ATTACH {
+        let pointers = [pdo_object, arg2, arg3];
         let (source_instance, _, source_id) =
             match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
                 Ok(resolved) => resolved,
-                Err(status) => return (status.raw(), 0, 0, 0),
+                Err(status) => {
+                    trace_root_hosted_device_attach_refusal(
+                        3, active_reply_cap, pointers, [0; 3], status.raw());
+                    return (status.raw(), 0, 0, 0);
+                }
             };
         let (target_instance, _, target_id) =
             match authenticated_hosted_device(ch, arg2, active_reply_cap) {
                 Ok(resolved) => resolved,
-                Err(status) => return (status.raw(), 0, 0, 0),
+                Err(status) => {
+                    trace_root_hosted_device_attach_refusal(
+                        4, active_reply_cap, pointers, [source_id.raw(), 0, 0], status.raw());
+                    return (status.raw(), 0, 0, 0);
+                }
             };
         let (lower_instance, _, expected_lower_id) =
             match authenticated_hosted_device(ch, arg3, active_reply_cap) {
                 Ok(resolved) => resolved,
-                Err(status) => return (status.raw(), 0, 0, 0),
+                Err(status) => {
+                    trace_root_hosted_device_attach_refusal(
+                        5, active_reply_cap, pointers,
+                        [source_id.raw(), target_id.raw(), 0], status.raw());
+                    return (status.raw(), 0, 0, 0);
+                }
             };
+        let ids = [source_id.raw(), target_id.raw(), expected_lower_id.raw()];
         if source_instance != target_instance || source_instance != lower_instance {
+            trace_root_hosted_device_attach_refusal(
+                6, active_reply_cap, pointers, ids, STATUS_ACCESS_DENIED);
             return (STATUS_ACCESS_DENIED, 0, 0, 0);
         }
         return match io_manager_mut().attach_device_to_stack(source_id, target_id) {
             Ok(lower_id) if lower_id == expected_lower_id => (STATUS_SUCCESS, lower_id.raw(), 0, 0),
             Ok(_) => {
+                trace_root_hosted_device_attach_refusal(
+                    7, active_reply_cap, pointers, ids, STATUS_INVALID_DEVICE_REQUEST);
                 io_manager_mut()
                     .detach_device_from_stack(source_id)
                     .unwrap_or_else(|status| {
@@ -65009,6 +65051,8 @@ pub(crate) fn service_hosted_device(
                 (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0)
             }
             Err(status) => {
+                trace_root_hosted_device_attach_refusal(
+                    8, active_reply_cap, pointers, ids, status.raw());
                 (status.raw(), 0, 0, 0)
             }
         };
