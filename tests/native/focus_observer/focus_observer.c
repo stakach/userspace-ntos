@@ -26,7 +26,8 @@ IMPORT HANDLE NTAPI GetShellWindow(void);
 IMPORT ULONG NTAPI GetWindowThreadProcessId(HANDLE, ULONG *);
 IMPORT int NTAPI GetClassNameW(HANDLE, WCHAR *, int);
 IMPORT int NTAPI GetWindowRect(HANDLE, RECT *);
-IMPORT HANDLE NTAPI GetParent(HANDLE);
+IMPORT HANDLE NTAPI GetWindow(HANDLE, ULONG);
+IMPORT HANDLE NTAPI FindWindowExW(HANDLE, HANDLE, const WCHAR *, const WCHAR *);
 IMPORT int NTAPI IsWindowVisible(HANDLE);
 IMPORT intptr_t NTAPI GetWindowLongPtrW(HANDLE, int);
 IMPORT int NTAPI GetLayeredWindowAttributes(HANDLE, ULONG *, uint8_t *, ULONG *);
@@ -45,6 +46,7 @@ IMPORT NTSTATUS NTAPI NtDelayExecution(unsigned char, int64_t *);
 #define TEXT_CAPACITY 64u
 #define QUERY_TIMEOUT_MS 75u
 #define GWL_EXSTYLE (-20)
+#define GW_OWNER 4u
 #define SAMPLE_INTERVAL_100NS (-1000000LL)
 #define MAX_BASELINE_ATTEMPTS 300u
 #define MAX_SAMPLES 12000u
@@ -80,21 +82,16 @@ typedef struct {
     MenuForegroundIdentity foreground;
 } MenuRead;
 
-static MenuIdentity menu_identity_now(HANDLE edit, HANDLE menu) {
-    MenuIdentity identity = {0};
+typedef struct {
+    ULONG_PTR first, second;
+} MenuDiscovery;
+
+static MenuPopupIdentity menu_popup_identity_now(HANDLE menu) {
+    MenuPopupIdentity identity = {0};
     HANDLE shell = GetShellWindow();
     identity.shell = (ULONG_PTR)shell;
     if (shell) GetWindowThreadProcessId(shell, &identity.shell_pid);
-    identity.edit = (ULONG_PTR)edit;
     identity.menu = (ULONG_PTR)menu;
-    if (edit) {
-        identity.parent = (ULONG_PTR)GetParent(edit);
-        identity.edit_tid = GetWindowThreadProcessId(edit, &identity.edit_pid);
-        WCHAR class_name[16] = {0};
-        int length = GetClassNameW(edit, class_name,
-                                   sizeof(class_name) / sizeof(class_name[0]));
-        identity.edit_class = length > 0 && focus_class_is_edit(class_name, (ULONG)length);
-    }
     if (menu) {
         identity.menu_tid = GetWindowThreadProcessId(menu, &identity.menu_pid);
         WCHAR class_name[16] = {0};
@@ -102,8 +99,47 @@ static MenuIdentity menu_identity_now(HANDLE edit, HANDLE menu) {
                                    sizeof(class_name) / sizeof(class_name[0]));
         identity.menu_class = length > 0 &&
             menu_class_is_start_menu2(class_name, (ULONG)length);
+        HANDLE owner = GetWindow(menu, GW_OWNER);
+        identity.owner = (ULONG_PTR)owner;
+        if (owner) {
+            identity.owner_tid = GetWindowThreadProcessId(owner, &identity.owner_pid);
+            length = GetClassNameW(owner, class_name,
+                                   sizeof(class_name) / sizeof(class_name[0]));
+            identity.owner_class = length > 0 &&
+                menu_class_is_shell_tray(class_name, (ULONG)length);
+        }
     }
     return identity;
+}
+
+static MenuPopupIdentity discover_menu_popup(MenuDiscovery *discovery) {
+    static const WCHAR menu_class[] = L"StartMenu2";
+    HANDLE first = FindWindowExW(0, 0, menu_class, 0);
+    HANDLE second = first ? FindWindowExW(0, first, menu_class, 0) : 0;
+    if (discovery) {
+        discovery->first = (ULONG_PTR)first;
+        discovery->second = (ULONG_PTR)second;
+    }
+    if (!menu_popup_unique((ULONG_PTR)first, (ULONG_PTR)second))
+        return (MenuPopupIdentity){0};
+    return menu_popup_identity_now(first);
+}
+
+static void emit_menu_discovery(ULONG sequence, MenuDiscovery found,
+                                MenuPopupIdentity candidate) {
+    char line[256], *out = append(line, "[menu-observer] DISCOVERY seq=");
+    out = decimal(out, sequence);
+    out = append(out, " reason=");
+    out = append(out, found.first == 0 ? "absent" :
+                      found.second != 0 ? "ambiguous" : "identity");
+    out = append(out, " first="); out = hex_pointer(out, found.first);
+    out = append(out, " second="); out = hex_pointer(out, found.second);
+    out = append(out, " owner="); out = hex_pointer(out, candidate.owner);
+    out = append(out, " shell_pid="); out = decimal(out, candidate.shell_pid);
+    out = append(out, " menu_pid="); out = decimal(out, candidate.menu_pid);
+    out = append(out, " owner_pid="); out = decimal(out, candidate.owner_pid);
+    *out = 0;
+    emit(line);
 }
 
 static MenuRead read_menu_state(HANDLE menu) {
@@ -152,18 +188,17 @@ static const char *menu_refusal_name(MenuRefusalReason reason) {
            reason == MENU_REFUSAL_API ? "api" : "none";
 }
 
-static void emit_menu_sample(ULONG sequence, MenuIdentity expected,
-                             MenuIdentity observed, MenuRead state,
+static void emit_menu_sample(ULONG sequence, MenuPopupIdentity expected,
+                             MenuPopupIdentity observed, MenuRead state,
                              MenuObservation result) {
     char line[512], *out = append(line, "[menu-observer] SAMPLE seq=");
     out = decimal(out, sequence);
     out = append(out, " menu="); out = hex_pointer(out, expected.menu);
-    out = append(out, " edit="); out = hex_pointer(out, expected.edit);
-    out = append(out, " parent="); out = hex_pointer(out, observed.parent);
+    out = append(out, " owner="); out = hex_pointer(out, observed.owner);
     out = append(out, " shell="); out = hex_pointer(out, observed.shell);
     out = append(out, " shell_pid="); out = decimal(out, observed.shell_pid);
     out = append(out, " menu_pid="); out = decimal(out, observed.menu_pid);
-    out = append(out, " edit_pid="); out = decimal(out, observed.edit_pid);
+    out = append(out, " owner_pid="); out = decimal(out, observed.owner_pid);
     out = append(out, " phase="); out = append(out, menu_phase_name(result.phase));
     out = append(out, " reason="); out = append(out, menu_refusal_name(result.reason));
     out = append(out, " visible=");
@@ -385,28 +420,23 @@ void WinMainCRTStartup(void) {
         Sample current = sample_gui(&policy, sequence);
         if (changed(current, previous) || sequence % PERIODIC_RECEIPT_SAMPLES == 0)
             emit_sample(sequence, current);
-        if (current.auth == AUTH_STABLE && current.focus &&
-            (!menu_policy.armed || current.focus != menu_policy.owner.edit ||
-             current.shell != menu_policy.owner.shell ||
-             current.shell_pid != menu_policy.owner.shell_pid)) {
-            HANDLE edit = (HANDLE)current.focus;
-            MenuIdentity candidate = menu_identity_now(edit, GetParent(edit));
-            if (candidate.shell == current.shell &&
-                candidate.shell_pid == current.shell_pid &&
-                candidate.edit == current.focus &&
-                candidate.edit_tid == current.focus_tid &&
-                candidate.edit_pid == current.focus_pid)
+        /* Popup discovery does not depend on the search EDIT receiving focus. */
+        if (sequence == 1 || sequence % MENU_RECEIPT_INTERVAL_SAMPLES == 0) {
+            MenuDiscovery found = {0};
+            MenuPopupIdentity candidate = discover_menu_popup(&found);
+            if (menu_popup_identity_valid(candidate))
                 menu_observer_retain(&menu_policy, candidate);
+            else
+                emit_menu_discovery(sequence, found, candidate);
         }
         if (menu_observer_sample_due(&menu_policy, sequence)) {
-            HANDLE edit = (HANDLE)menu_policy.owner.edit;
             HANDLE menu = (HANDLE)menu_policy.owner.menu;
-            MenuIdentity before = menu_identity_now(edit, menu);
+            MenuPopupIdentity before = discover_menu_popup(0);
             MenuRead state = {0};
-            MenuIdentity after = before;
-            if (menu_identity_stable(menu_policy.owner, before)) {
+            MenuPopupIdentity after = before;
+            if (menu_popup_identity_stable(menu_policy.owner, before)) {
                 state = read_menu_state(menu);
-                after = menu_identity_now(edit, menu);
+                after = discover_menu_popup(0);
                 HANDLE foreground_after = GetForegroundWindow();
                 MenuForegroundIdentity last_foreground = {
                     .hwnd = (ULONG_PTR)foreground_after,

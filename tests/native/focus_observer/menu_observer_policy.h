@@ -9,19 +9,36 @@
 #define MENU_LWA_ALPHA 0x00000002u
 #define MENU_RECEIPT_INTERVAL_SAMPLES 10u
 
+static inline uint16_t menu_ascii_lower(uint16_t character) {
+    return character >= 'A' && character <= 'Z' ? character + ('a' - 'A')
+                                                : character;
+}
+
 static inline int menu_class_is_start_menu2(const uint16_t *name, uint32_t length) {
     static const char start_menu2[] = "startmenu2";
     if (name == 0 || length != 10) return 0;
     for (uint32_t index = 0; index < 10; ++index)
-        if ((name[index] | 0x20u) != (uint16_t)start_menu2[index]) return 0;
+        if (menu_ascii_lower(name[index]) != (uint16_t)start_menu2[index]) return 0;
+    return 1;
+}
+
+static inline int menu_class_is_shell_tray(const uint16_t *name, uint32_t length) {
+    static const char shell_tray[] = "shell_traywnd";
+    if (name == 0 || length != 13) return 0;
+    for (uint32_t index = 0; index < 13; ++index)
+        if (menu_ascii_lower(name[index]) != (uint16_t)shell_tray[index]) return 0;
     return 1;
 }
 
 typedef struct {
-    uintptr_t shell, edit, menu, parent;
-    uint32_t shell_pid, edit_tid, edit_pid, menu_tid, menu_pid;
-    int edit_class, menu_class;
-} MenuIdentity;
+    uintptr_t shell, menu, owner;
+    uint32_t shell_pid, menu_tid, menu_pid, owner_tid, owner_pid;
+    int menu_class, owner_class;
+} MenuPopupIdentity;
+
+static inline int menu_popup_unique(uintptr_t first, uintptr_t second) {
+    return first != 0 && second == 0;
+}
 
 typedef struct {
     uintptr_t hwnd;
@@ -35,22 +52,23 @@ static inline int menu_foreground_stable(MenuForegroundIdentity before,
         && before.pid == after.pid;
 }
 
-static inline int menu_identity_valid(MenuIdentity identity) {
-    return identity.shell && identity.shell_pid && identity.edit_class == 1
-        && identity.menu_class == 1
-        && identity.edit && identity.edit_tid && identity.edit_pid == identity.shell_pid
-        && identity.menu && identity.menu != identity.edit
+static inline int menu_popup_identity_valid(MenuPopupIdentity identity) {
+    return identity.shell && identity.shell_pid
+        && identity.menu_class == 1 && identity.owner_class == 1
+        && identity.menu && identity.menu != identity.owner
         && identity.menu_tid && identity.menu_pid == identity.shell_pid
-        && identity.parent == identity.menu;
+        && identity.owner && identity.owner_tid
+        && identity.owner_pid == identity.shell_pid;
 }
 
-static inline int menu_identity_stable(MenuIdentity before, MenuIdentity after) {
-    return menu_identity_valid(before) && menu_identity_valid(after)
+static inline int menu_popup_identity_stable(MenuPopupIdentity before,
+                                              MenuPopupIdentity after) {
+    return menu_popup_identity_valid(before) && menu_popup_identity_valid(after)
         && before.shell == after.shell && before.shell_pid == after.shell_pid
-        && before.edit == after.edit && before.edit_tid == after.edit_tid
-        && before.edit_pid == after.edit_pid
         && before.menu == after.menu && before.menu_tid == after.menu_tid
-        && before.menu_pid == after.menu_pid && before.parent == after.parent;
+        && before.menu_pid == after.menu_pid
+        && before.owner == after.owner && before.owner_tid == after.owner_tid
+        && before.owner_pid == after.owner_pid;
 }
 
 typedef enum {
@@ -72,7 +90,7 @@ typedef enum {
 } MenuRefusalReason;
 
 typedef struct {
-    MenuIdentity owner;
+    MenuPopupIdentity owner;
     uint32_t zero_since, last_emit, last_sample;
     uint8_t previous_alpha;
     MenuPhase previous_phase;
@@ -86,9 +104,10 @@ typedef struct {
     int emit;
 } MenuObservation;
 
-static inline int menu_observer_retain(MenuObserverPolicy *policy, MenuIdentity owner) {
-    if (policy == 0 || !menu_identity_valid(owner)) return 0;
-    if (!policy->armed || !menu_identity_stable(policy->owner, owner)) {
+static inline int menu_observer_retain(MenuObserverPolicy *policy,
+                                       MenuPopupIdentity owner) {
+    if (policy == 0 || !menu_popup_identity_valid(owner)) return 0;
+    if (!policy->armed || !menu_popup_identity_stable(policy->owner, owner)) {
         *policy = (MenuObserverPolicy){0};
         policy->owner = owner;
         policy->armed = 1;
@@ -107,12 +126,12 @@ static inline int menu_observer_sample_due(const MenuObserverPolicy *policy,
 }
 
 static inline MenuObservation menu_observer_observe(
-    MenuObserverPolicy *policy, uint32_t sequence, MenuIdentity identity,
+    MenuObserverPolicy *policy, uint32_t sequence, MenuPopupIdentity identity,
     int api_ok, int visible, uint32_t exstyle, uint8_t alpha, uint32_t flags) {
     if (policy == 0) return (MenuObservation){MENU_REFUSED, MENU_REFUSAL_IDENTITY, 0};
     MenuPhase phase;
     MenuRefusalReason reason = MENU_REFUSAL_NONE;
-    if (!policy->armed || !menu_identity_stable(policy->owner, identity)) {
+    if (!policy->armed || !menu_popup_identity_stable(policy->owner, identity)) {
         phase = MENU_REFUSED;
         reason = MENU_REFUSAL_IDENTITY;
         policy->has_alpha = policy->zero_active = 0;

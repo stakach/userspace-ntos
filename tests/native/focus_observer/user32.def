@@ -6,7 +6,8 @@ WindowFromPoint
 GetWindowThreadProcessId
 GetClassNameW
 GetWindowRect
-GetParent
+GetWindow
+FindWindowExW
 IsWindowVisible
 GetWindowLongPtrW
 GetLayeredWindowAttributes

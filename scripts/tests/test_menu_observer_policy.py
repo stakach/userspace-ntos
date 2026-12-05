@@ -11,6 +11,63 @@ OBSERVER = ROOT / "tests" / "native" / "focus_observer"
 
 
 class MenuObserverPolicyTests(unittest.TestCase):
+    def test_unique_owned_popup_can_arm_without_focused_edit(self):
+        # KVM 47471728514 never focused EDIT, so the old menu observer stayed
+        # unarmed despite a positioned StartMenu2 HWND.
+        source = r"""
+#include "menu_observer_policy.h"
+
+int main(void) {
+    static const uint16_t tray_class[] = {
+        'S','h','e','l','l','_','T','r','a','y','W','n','d',0};
+    static const uint16_t other_class[] = {'S','h','e','l','l',0};
+    if (!menu_class_is_shell_tray(tray_class, 13) ||
+        menu_class_is_shell_tray(other_class, 5)) return 9;
+    MenuPopupIdentity popup = {
+        .shell = 0x2014e, .shell_pid = 628,
+        .menu = 0x30100, .menu_tid = 632, .menu_pid = 628,
+        .owner = 0x200fa, .owner_tid = 632, .owner_pid = 628,
+        .menu_class = 1, .owner_class = 1,
+    };
+    MenuObserverPolicy policy = {0};
+    if (!menu_popup_unique(popup.menu, 0)) return 1;
+    if (menu_popup_unique(popup.menu, 0x40100)) return 2;
+    if (menu_popup_unique(0, 0)) return 3;
+    if (!menu_observer_retain(&policy, popup)) return 4;
+    if (!menu_observer_sample_due(&policy, 100)) return 5;
+    MenuObservation hidden = menu_observer_observe(&policy, 100, popup,
+        1, 0, 0, 0, 0);
+    if (!hidden.emit || hidden.phase != MENU_HIDDEN) return 6;
+    MenuPopupIdentity foreign = popup;
+    foreign.owner_pid = 900;
+    if (menu_popup_identity_valid(foreign)) return 7;
+    foreign = popup;
+    foreign.owner_class = 0;
+    if (menu_popup_identity_valid(foreign)) return 10;
+    foreign = popup;
+    foreign.owner = 0x999;
+    MenuObservation refused = menu_observer_observe(&policy, 101, foreign,
+        1, 1, MENU_WS_EX_TOPMOST | MENU_WS_EX_LAYERED, 255, MENU_LWA_ALPHA);
+    if (!refused.emit || refused.phase != MENU_REFUSED ||
+        refused.reason != MENU_REFUSAL_IDENTITY) return 8;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            c_file = path / "pre_focus.c"
+            executable = path / "pre_focus"
+            c_file.write_text(source)
+            compiled = subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(OBSERVER), str(c_file), "-o", str(executable)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run([str(executable)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0,
+                             f"pre-focus popup failed at case {result.returncode}")
+
     def test_foreground_snapshot_requires_stable_hwnd_tid_and_pid(self):
         # Foreground can change while the menu's alpha/style APIs execute.
         # A reused HWND in a different thread must remain unknown too.
@@ -55,11 +112,11 @@ int main(void) {
 #include "menu_observer_policy.h"
 
 int main(void) {
-    MenuIdentity owner = {
+    MenuPopupIdentity owner = {
         .shell = 0x2014e, .shell_pid = 628,
-        .edit = 0x30102, .edit_tid = 632, .edit_pid = 628,
         .menu = 0x30100, .menu_tid = 632, .menu_pid = 628,
-        .parent = 0x30100, .edit_class = 1, .menu_class = 1,
+        .owner = 0x200fa, .owner_tid = 632, .owner_pid = 628,
+        .menu_class = 1, .owner_class = 1,
     };
     MenuObserverPolicy policy = {0};
     if (menu_observer_sample_due(&policy, 100)) return 1;
@@ -132,13 +189,13 @@ int main(void) {
     static const uint16_t other_class[] = {'S','t','a','r','t','M','e','n','u',0};
     if (!menu_class_is_start_menu2(menu_class, 10) ||
         menu_class_is_start_menu2(other_class, 9)) return 21;
-    MenuIdentity owner = {
+    MenuPopupIdentity owner = {
         .shell = 0x2014e, .shell_pid = 628,
-        .edit = 0x30102, .edit_tid = 632, .edit_pid = 628,
         .menu = 0x30100, .menu_tid = 632, .menu_pid = 628,
-        .parent = 0x30100, .edit_class = 1, .menu_class = 1,
+        .owner = 0x200fa, .owner_tid = 632, .owner_pid = 628,
+        .menu_class = 1, .owner_class = 1,
     };
-    if (!menu_identity_valid(owner)) return 1;
+    if (!menu_popup_identity_valid(owner)) return 1;
     MenuObserverPolicy policy = {0};
     if (!menu_observer_retain(&policy, owner)) return 2;
     MenuObservation first = menu_observer_observe(&policy, 1, owner,
@@ -155,22 +212,18 @@ int main(void) {
     MenuObservation failed = menu_observer_observe(&policy, 5, owner, 0, 1, 0, 0, 0);
     if (failed.phase != MENU_REFUSED || !failed.emit ||
         failed.reason != MENU_REFUSAL_API) return 7;
-    MenuIdentity changed = owner;
-    changed.parent = 0x999;
-    if (menu_identity_valid(changed)) return 8;
-    if (menu_identity_stable(owner, changed)) return 9;
+    MenuPopupIdentity changed = owner;
+    changed.owner = 0x999;
+    if (menu_popup_identity_stable(owner, changed)) return 9;
     changed = owner;
     changed.menu_pid = 777;
-    if (menu_identity_valid(changed)) return 10;
-    changed = owner;
-    changed.edit = 0x40102;
-    if (menu_identity_stable(owner, changed)) return 11;
+    if (menu_popup_identity_valid(changed)) return 10;
     changed = owner;
     changed.shell_pid = 777;
-    if (menu_identity_valid(changed)) return 12;
+    if (menu_popup_identity_valid(changed)) return 12;
     changed = owner;
     changed.menu_class = 0;
-    if (menu_identity_valid(changed)) return 20;
+    if (menu_popup_identity_valid(changed)) return 20;
     MenuObservation refused = menu_observer_observe(&policy, 6, changed,
         1, 1, MENU_WS_EX_TOPMOST | MENU_WS_EX_LAYERED, 255, MENU_LWA_ALPHA);
     if (refused.phase != MENU_REFUSED || !refused.emit ||
@@ -211,13 +264,15 @@ int main(void) {
 
     def test_native_observer_reads_menu_without_changing_it(self):
         source = (OBSERVER / "focus_observer.c").read_text()
-        for api in ("GetParent", "IsWindowVisible", "GetWindowLongPtrW",
-                    "GetLayeredWindowAttributes", "GetForegroundWindow"):
+        for api in ("FindWindowExW", "GetWindow", "IsWindowVisible",
+                    "GetWindowLongPtrW", "GetLayeredWindowAttributes",
+                    "GetForegroundWindow"):
             self.assertIn(api, source)
         self.assertIn("[menu-observer]", source)
         self.assertIn("menu_class_is_start_menu2(", source)
         self.assertIn("if (menu_observer_sample_due(&menu_policy, sequence))", source)
-        self.assertIn("current.focus != menu_policy.owner.edit", source)
+        self.assertIn("MenuPopupIdentity candidate = discover_menu_popup(&found)", source)
+        self.assertIn("[menu-observer] DISCOVERY", source)
         self.assertGreaterEqual(source.count("GetForegroundWindow()"), 2)
         self.assertIn("menu_foreground_stable(", source)
         self.assertIn('" foreground_tid="', source)
