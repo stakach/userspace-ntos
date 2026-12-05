@@ -438,6 +438,10 @@ pub(crate) fn abandon_unobserved(token: StartCallTimingToken) {
 /// this cannot authorize a Reply or change its native owner.
 fn print_cutoff_open_file_census(owner: SpanOwner, badge: u64,
     request_dispatch_id: u64, at_100ns: u64) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime::{
+        HostedFileReplyCompletion as FileCompletion,
+        HostedFileReplyOwnerSnapshot as PhysicalOwner,
+    };
     let observations = unsafe { (&*core::ptr::addr_of!(CALL_TIMING))
         .open_calls_snapshot(owner, badge, request_dispatch_id, at_100ns) };
     let observations = match observations {
@@ -467,9 +471,9 @@ fn print_cutoff_open_file_census(owner: SpanOwner, badge: u64,
                 == nt_user_host::process_identity::ProcessGeneration::Hosted(owner.process_generation)
             && candidate.key.binding().tid == owner.thread_id
             && candidate.key.binding().badge == badge;
-        let physical = if duplicate || !key_consistent { None } else { unsafe {
+        let physical = if duplicate || !key_consistent { None } else { Some(unsafe {
             crate::spawn_hosts::shared_ingress::owner::runtime::hosted_file_reply_owner_snapshot(token.key)
-        } };
+        }) };
         let binding = token.key.binding();
         let (generation_kind, generation) = match binding.process.generation {
             nt_user_host::process_identity::ProcessGeneration::Hosted(value) => (b"hosted".as_slice(), value),
@@ -512,24 +516,34 @@ fn print_cutoff_open_file_census(owner: SpanOwner, badge: u64,
             _ => b"unexpected",
         });
         print_str(b"/");
-        if let Some(physical) = physical {
-            print_str(b"retained/");
-            print_u64(u64::from(physical.delivered));
-            print_str(b"/");
-            print_u64(u64::from(physical.acknowledged));
-            print_str(b"/");
-            print_u64(u64::from(physical.can_park));
-            print_str(b"/");
-            print_str(match physical.completion {
-                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::None => b"none",
-                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Acknowledged => b"acknowledged",
-                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Cancelled => b"cancelled",
-                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Restarted => b"restarted",
-            });
-        } else {
-            print_str(if duplicate { b"duplicate/unknown/unknown/unknown/unknown" }
-                else if !key_consistent { b"key-mismatch/unknown/unknown/unknown/unknown" }
-                else { b"unknown/unknown/unknown/unknown/unknown" });
+        match physical {
+            Some(PhysicalOwner::Retained { delivered, acknowledged, can_park }) => {
+                print_str(b"retained/");
+                print_u64(u64::from(delivered));
+                print_str(b"/");
+                print_u64(u64::from(acknowledged));
+                print_str(b"/");
+                print_u64(u64::from(can_park));
+                print_str(b"/none");
+            }
+            Some(PhysicalOwner::Recycled(completion))
+            | Some(PhysicalOwner::Released(completion)) => {
+                print_str(if matches!(physical, Some(PhysicalOwner::Recycled(_))) {
+                    &b"recycled/unknown/unknown/unknown/"[..]
+                } else {
+                    &b"released/unknown/unknown/unknown/"[..]
+                });
+                print_str(match completion {
+                    FileCompletion::Acknowledged => b"acknowledged",
+                    FileCompletion::Cancelled => b"cancelled",
+                    FileCompletion::Restarted => b"restarted",
+                });
+            }
+            Some(PhysicalOwner::Absent) => print_str(b"absent/unknown/unknown/unknown/unknown"),
+            Some(PhysicalOwner::Duplicate) => print_str(b"duplicate/unknown/unknown/unknown/unknown"),
+            Some(PhysicalOwner::Unknown) => print_str(b"unknown/unknown/unknown/unknown/unknown"),
+            None => print_str(if duplicate { b"duplicate/unknown/unknown/unknown/unknown" }
+                else { b"key-mismatch/unknown/unknown/unknown/unknown" }),
         }
         print_str(b"\n");
     }

@@ -136,6 +136,9 @@ enum Completion {
 
 struct HostedCall {
     binding: Binding,
+    /// Immutable identity of the original Call after checked Free moves it to `recycled`.
+    /// This value is diagnostic provenance, not Reply or admission authority.
+    admission: ExternalAdmissionKey,
     call: Option<ExternalIngress<ReceivedMessage>>,
     delivered: bool,
     recycled: Option<ComponentIngress<ReceivedMessage>>,
@@ -753,8 +756,10 @@ pub(super) unsafe fn retain(
         binding, call.admission_sequence(), call.reply(), call.message().info(),
         call.message().registers()[0],
     );
+    let admission = call.admission_key();
     records[index] = Some(HostedCall {
         binding,
+        admission,
         call: Some(call),
         delivered: false,
         recycled: None,
@@ -2206,52 +2211,90 @@ pub(crate) unsafe fn current_hosted_call_key(
     matches.next().is_none().then_some(key)
 }
 
-/// Diagnostic-only view of the retained physical Call. The full binding and
-/// admission identify its owner; a recycled Reply cap cannot identify that Call.
+/// Diagnostic-only view of the original physical Call. The full binding and
+/// admission identify its row even after checked Free moves the Call to a
+/// recycled Reply. A numeric Reply alone cannot identify that row.
 #[derive(Clone, Copy)]
-pub(crate) struct HostedFileReplyOwnerSnapshot {
-    pub(crate) delivered: bool,
-    pub(crate) acknowledged: bool,
-    pub(crate) can_park: bool,
-    pub(crate) completion: HostedFileReplyCompletion,
+pub(crate) enum HostedFileReplyOwnerSnapshot {
+    Retained { delivered: bool, acknowledged: bool, can_park: bool },
+    Recycled(HostedFileReplyCompletion),
+    Released(HostedFileReplyCompletion),
+    Absent,
+    Duplicate,
+    Unknown,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum HostedFileReplyCompletion {
-    None,
     Acknowledged,
     Cancelled,
     Restarted,
 }
 
-/// Read only. An absent, duplicate, or recycled row is unknown, never a reason
-/// to infer ownership from a numeric Reply or to retry its send.
+fn hosted_file_reply_owner_phase(row: &HostedCall)
+    -> nt_user_host::hosted_reply_owner_classification::HostedReplyOwnerPhase {
+    use nt_user_host::hosted_reply_owner_classification::HostedReplyOwnerPhase;
+    match (row.call.as_ref(), row.recycled.as_ref(), row.completion) {
+        (Some(call), None, None) if !row.released
+            && call.admission_key() == row.admission => HostedReplyOwnerPhase::Retained,
+        (None, Some(_), Some(_)) if row.released => HostedReplyOwnerPhase::Released,
+        (None, Some(_), Some(_)) => HostedReplyOwnerPhase::Recycled,
+        _ => HostedReplyOwnerPhase::Unknown,
+    }
+}
+
+fn hosted_file_reply_completion(completion: Completion) -> HostedFileReplyCompletion {
+    match completion {
+        Completion::Acknowledged => HostedFileReplyCompletion::Acknowledged,
+        Completion::Cancelled => HostedFileReplyCompletion::Cancelled,
+        Completion::Restarted => HostedFileReplyCompletion::Restarted,
+    }
+}
+
+/// Read only. This copied classification never grants Reply authority. Once
+/// the row leaves CALLS entirely, historical completion is simply absent.
 pub(crate) unsafe fn hosted_file_reply_owner_snapshot(
     key: HandoffKey<crate::HostedThreadRole>,
-) -> Option<HostedFileReplyOwnerSnapshot> {
-    let mut matches = (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
-        row.binding == key.binding() && row.call.as_ref().is_some_and(|call| {
-            call.admission_key() == key.admission()
-        })
-    });
-    let row = matches
-        .next()
-        .filter(|row| !row.released && row.recycled.is_none())?;
-    if matches.next().is_some() {
-        return None;
+) -> HostedFileReplyOwnerSnapshot {
+    use nt_user_host::hosted_reply_owner_classification::{
+        classify_exact_hosted_reply_owner, HostedReplyOwnerCandidate,
+        HostedReplyOwnerClass,
+    };
+    let rows = &*core::ptr::addr_of!(CALLS);
+    let classification = classify_exact_hosted_reply_owner(key,
+        rows.iter().flatten().filter_map(|row| {
+            let row_key = HandoffKey::new(row.binding, row.admission)?;
+            Some(HostedReplyOwnerCandidate::new(row_key,
+                hosted_file_reply_owner_phase(row)))
+        }));
+    let row = || rows.iter().flatten().find(|row|
+        row.binding == key.binding() && row.admission == key.admission());
+    match classification {
+        HostedReplyOwnerClass::Retained => {
+            let Some(row) = row() else { return HostedFileReplyOwnerSnapshot::Unknown };
+            let Some(call) = row.call.as_ref() else {
+                return HostedFileReplyOwnerSnapshot::Unknown
+            };
+            HostedFileReplyOwnerSnapshot::Retained {
+                delivered: row.delivered,
+                acknowledged: call.is_acknowledged(),
+                can_park: call.can_park(),
+            }
+        }
+        HostedReplyOwnerClass::Recycled | HostedReplyOwnerClass::Released => {
+            let Some(completion) = row().and_then(|row| row.completion)
+                else { return HostedFileReplyOwnerSnapshot::Unknown };
+            let completion = hosted_file_reply_completion(completion);
+            if classification == HostedReplyOwnerClass::Released {
+                HostedFileReplyOwnerSnapshot::Released(completion)
+            } else {
+                HostedFileReplyOwnerSnapshot::Recycled(completion)
+            }
+        }
+        HostedReplyOwnerClass::Absent => HostedFileReplyOwnerSnapshot::Absent,
+        HostedReplyOwnerClass::Duplicate => HostedFileReplyOwnerSnapshot::Duplicate,
+        HostedReplyOwnerClass::Unknown => HostedFileReplyOwnerSnapshot::Unknown,
     }
-    let call = row.call.as_ref()?;
-    Some(HostedFileReplyOwnerSnapshot {
-        delivered: row.delivered,
-        acknowledged: call.is_acknowledged(),
-        can_park: call.can_park(),
-        completion: match row.completion {
-            None => HostedFileReplyCompletion::None,
-            Some(Completion::Acknowledged) => HostedFileReplyCompletion::Acknowledged,
-            Some(Completion::Cancelled) => HostedFileReplyCompletion::Cancelled,
-            Some(Completion::Restarted) => HostedFileReplyCompletion::Restarted,
-        },
-    })
 }
 
 pub(crate) unsafe fn reply_hosted(reply: u64, info: u64, words: [u64; 4]) -> Result<(), Error> {

@@ -49,6 +49,10 @@ mod returned_pump_owner_tests;
 mod retained_owner_table_tests;
 pub mod root_ingress_handoff;
 pub mod root_handoff_readmission;
+pub mod hosted_reply_owner_classification;
+#[cfg(test)]
+#[path = "hosted_reply_owner_classification_tests.rs"]
+mod hosted_reply_owner_classification_tests;
 pub mod root_executor_turn;
 #[cfg(test)]
 #[path = "root_executor_turn_tests.rs"]

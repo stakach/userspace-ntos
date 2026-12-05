@@ -187,18 +187,28 @@ fn cutoff_reports_each_exact_parked_file_owner_before_retiring_its_timing_key() 
     let owner = function(HOSTED, "pub(crate) unsafe fn hosted_file_reply_owner_snapshot(");
     assert!(HOSTED.contains("hosted_file_reply_owner_snapshot(\n    key: HandoffKey<"),
         "the native query must accept the full binding and admission identity");
+    let retain = function(HOSTED, "pub(super) unsafe fn retain(");
+    assert!(retain.contains("let admission = call.admission_key();")
+        && retain.contains("admission,")
+        && HOSTED.contains("admission: ExternalAdmissionKey,"),
+        "the original admission must survive checked Free as immutable row provenance");
     assert!(owner.contains("CALLS")
         && owner.contains("row.binding == key.binding()")
-        && owner.contains("call.admission_key() == key.admission()"),
-        "the native query must inspect only the exact retained physical Call");
-    assert!(owner.contains("matches.next().is_some()"),
-        "a duplicate native owner must be reported as unknown");
-    assert!(owner.contains("row.recycled.is_none()"),
-        "a recycled Reply must not masquerade as the original parked Call");
-    assert!(owner.contains("!row.released"),
-        "a released native row cannot witness the original parked Call");
+        && owner.contains("row.admission == key.admission()")
+        && owner.contains("classify_exact_hosted_reply_owner(key,"),
+        "the native query must classify only the exact original binding and admission");
+    let phase = function(HOSTED, "fn hosted_file_reply_owner_phase(");
+    assert!(phase.contains("call.admission_key() == row.admission")
+        && phase.contains("row.recycled.as_ref()")
+        && phase.contains("row.released"),
+        "retained, recycled and released states need distinct read-only observations");
     assert!(owner.contains("call.is_acknowledged()"),
         "ACK state must come from the retained physical Call, not its numeric Reply");
+    assert!(census.contains("PhysicalOwner::Recycled")
+        && census.contains("PhysicalOwner::Released")
+        && census.contains("PhysicalOwner::Absent")
+        && census.contains("PhysicalOwner::Duplicate"),
+        "cutoff must distinguish a completed row from an absent or duplicate row");
     for effect in ["reply_hosted(", "reply_on(", "reply_owned(",
         "finish_acknowledged(", "query_component_reply_binding("] {
         assert!(!owner.contains(effect), "read-only owner query must not enter {effect}");
