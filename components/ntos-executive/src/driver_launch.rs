@@ -7889,6 +7889,26 @@ fn trace_root_hosted_device_attach_refusal(
     print_str(b"/0x"); print_hex(status as u32); print_str(b"\n");
 }
 
+/// Name the exact canonical IRP that made a topology mutation Busy, if any.
+/// This does not authorize attachment or settle the IRP.
+unsafe fn trace_root_hosted_device_attach_busy(
+    reply: u64, source: nt_io_manager::DeviceId, target: nt_io_manager::DeviceId,
+) {
+    static BUSY_TRACES: AtomicU64 = AtomicU64::new(0);
+    if BUSY_TRACES.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    let io = io_manager_mut();
+    let top = io.device(target).map(|device| device.top_of_stack);
+    let source_irp = io.attachment_live_irp_witness(source);
+    let top_irp = top.and_then(|top| io.attachment_live_irp_witness(top));
+    print_str(b"[root-device-attach-busy] reply/source/target/current-top/source-irp/top-irp=");
+    for value in [reply, source.raw(), target.raw(), top.map_or(0, |id| id.raw()),
+                  source_irp.map_or(0, |id| id.raw()),
+                  top_irp.map_or(0, |id| id.raw())] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn hosted_device_attach(source: u64, target: u64, lower: u64) -> i32 {
     hosted_device_mutation(HOSTED_DEVICE_OP_ATTACH, source, target, lower, true)
         .map_or_else(|status| status, |_| STATUS_SUCCESS)
@@ -65053,6 +65073,12 @@ pub(crate) fn service_hosted_device(
             Err(status) => {
                 trace_root_hosted_device_attach_refusal(
                     8, active_reply_cap, pointers, ids, status.raw());
+                if status == nt_status::NtStatus::DEVICE_BUSY {
+                    unsafe {
+                        trace_root_hosted_device_attach_busy(
+                            active_reply_cap, source_id, target_id);
+                    }
+                }
                 (status.raw(), 0, 0, 0)
             }
         };
