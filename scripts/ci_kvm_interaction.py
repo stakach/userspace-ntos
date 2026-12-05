@@ -406,6 +406,7 @@ class InteractionRunner:
         self.search_result_rearms = 0
         self.start_rearms = 0
         self.start_attempts = 0
+        self.capture_generation = 0
         self._start_retry_deadline = None
         self._start_retry_started_at = None
         self.query_focus_absent = 0
@@ -699,6 +700,7 @@ class InteractionRunner:
 
     def _restart_at(self, start, frame, stale):
         """Reset only the invalidated visual gates before repeating a measured action."""
+        self.capture_generation += 1
         for name in stale:
             self.checkpoints.pop(name, None)
         self.query_focus_absent = 0
@@ -718,6 +720,8 @@ class InteractionRunner:
 
     def _step_capture_prefix(self, step):
         prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
+        if self.capture_generation:
+            prefix += f"-rearm-{self.capture_generation}"
         if step.name == "start-menu" and self.start_attempts > 1:
             suffix = (f"start-retry-{self.start_rearms}"
                       if self.start_attempts == 2 and self.start_rearms

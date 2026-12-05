@@ -1728,6 +1728,51 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertTrue(all("-probe-" in name for name in self.captured))
         self.assertEqual(len(self.performed), 1, "never type ver without Start proof")
 
+    def test_rearmed_visual_probe_preserves_each_receipt_frame(self):
+        # KVM 47489743776 rearmed search after a malformed query. Its first
+        # probe-09 receipt still named a file overwritten by the second attempt.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clock = [0.0]
+            captured = []
+            script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                                   "steps": [{"name": "visual-gate", "actions": [],
+                                              "wait_seconds": 10,
+                                              "readiness_poll_seconds": 1}]})
+
+            def capture(name):
+                captured.append(name)
+                (root / name).write_bytes(f"frame-{len(captured)}".encode())
+
+            def check(name):
+                digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
+                return VisualProof(False, error="gate not yet visible",
+                                   image_name=name, image_sha256=digest)
+
+            runner = InteractionRunner(script, lambda _batches: None, capture,
+                                       root / "interaction.jsonl", clock=lambda: clock[0],
+                                       checks={"visual-gate": check})
+            runner.arm(0)
+            runner.advance(0)
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            first = captured[-1]
+            runner._restart_at(0, first, ("visual-gate",))
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            runner.advance(clock[0])
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+
+            receipts = [json.loads(line) for line in
+                        (root / "interaction.jsonl").read_text().splitlines()
+                        if '"event": "checkpoint"' in line]
+            self.assertEqual(len(receipts), 2)
+            self.assertEqual(len(captured), len(set(captured)))
+            for receipt in receipts:
+                self.assertEqual(hashlib.sha256((root / receipt["file"]).read_bytes()).hexdigest(),
+                                 receipt["image_sha256"])
+
     def test_final_visual_probe_survives_one_boot_loop_tick_of_scheduling_slack(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [
