@@ -6,6 +6,27 @@
 use crate::root_handoff_readmission::HandoffKey;
 use nt_component_suspension::ReceivedMessage;
 
+/// Wire calls that the undelivered selector holds behind a busy shared publication.
+/// The selector separately checks row ownership, parkability, and Receive-child state.
+pub fn undelivered_shared_page_call(info: u64, service_number: u64, service_base: u64) -> bool {
+    info >> 12 == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
+        && service_number >= service_base
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::undelivered_shared_page_call;
+
+    #[test]
+    fn native_wire_win32k_call_keeps_the_existing_busy_selector_policy() {
+        let native = (nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL << 12) | 19;
+        assert!(undelivered_shared_page_call(native, 0x12ee, 0x1000));
+        assert!(!undelivered_shared_page_call(native, 0x0fee, 0x1000));
+        assert!(!undelivered_shared_page_call(0x2013, 0x12ee, 0x1000));
+        assert!(!undelivered_shared_page_call(0x3013, 0x12ee, 0x1000));
+    }
+}
+
 /// The original delivered Call, witnessed before any nested win32k prelude can run.
 #[must_use = "match the current message and retained row before any handback effect"]
 pub struct Win32kBusyTicket<R> {

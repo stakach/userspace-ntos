@@ -813,8 +813,9 @@ pub(crate) unsafe fn take_hosted_with(
                 let call = row.call.as_ref().filter(|call| call.can_park())?;
                 if !pending_receive
                     && crate::service_sec_image::component_shared_publication_is_busy()
-                    && is_win32k_native_call(
+                    && nt_user_host::win32k_busy_handback::undelivered_shared_page_call(
                         call.message().info(), call.message().registers()[0],
+                        crate::win32k_subsystem::WIN32K_SERVICE_BASE,
                     )
                 {
                     // The original Call and Reply stay in this undelivered row. Other hosted
