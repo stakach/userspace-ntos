@@ -530,11 +530,25 @@ def _start_menu_panel_visible(width, height, pixels):
             and all(panel_blue(x, y) for x, y in right_panel))
 
 
+def _search_edit_upper_visible(gray, top):
+    """The border and fill above the click row must belong to one visible edit."""
+    border = ([(x, top) for x in (12, 50, 100, 160, 200, 238)]
+              + [(x, top + dy) for x in (12, 238) for dy in (2, 12, 22)])
+    interior = ((13, top + 2), (13, top + 12), (13, top + 22),
+                (237, top + 2), (237, top + 12), (237, top + 22))
+    outside = ((11, top), (11, top + 12),
+               (239, top), (239, top + 12), (100, top - 1))
+    return (all(gray(x, y, 75, 115) for x, y in border)
+            and all(gray(x, y, 15, 55) for x, y in interior)
+            and all(gray(x, y, 30, 65) for x, y in outside))
+
+
 def locate_start_search_edit(width, height, pixels):
-    """Find one visible Start edit from its border, fill and surrounding panel.
+    """Find one clickable Start edit from its visible border, fill and panel.
 
     The top border was observed at y=678 and y=694 on the pinned desktop.
     A panel-colored row at the old click coordinate cannot authorize input.
+    The taskbar may cover the lower border while leaving the click row exposed.
     """
     if not _start_menu_panel_visible(width, height, pixels):
         return None
@@ -547,24 +561,63 @@ def locate_start_search_edit(width, height, pixels):
         rgb = pixel(x, y)
         return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
 
+    def taskbar_clips_bottom(bottom):
+        # The pinned taskbar draws one gray seam across the edit, menu and desktop,
+        # followed by a darker body. Find that transition near the missing lower
+        # border rather than accepting an arbitrary overlay over a partial edit.
+        seam = height - 48
+        return (bottom - 3 <= seam <= bottom
+                and all(gray(x, seam, 25, 55)
+                        and gray(x, seam + 1, 10, 25)
+                        and gray(x, seam + 2, 10, 25)
+                        for x in (100, 300, 500, 900)))
+
     matches = []
     for top in range(675, 701):
         bottom = top + 29
-        border = ([(x, top) for x in (12, 50, 100, 160, 200, 238)]
-                  + [(x, bottom) for x in (12, 50, 100, 160, 200, 238)]
-                  + [(x, top + dy) for x in (12, 238) for dy in (2, 12, 22, 27)])
-        interior = ((13, top + 2), (13, top + 12), (13, top + 27),
-                    (237, top + 2), (237, top + 12), (237, top + 27))
-        outside = ((11, top), (11, top + 12),
-                   (239, top), (239, top + 12),
-                   (100, top - 1), (100, bottom + 1))
         rect = (12, top, 239, top + 30)
-        if (all(gray(x, y, 75, 115) for x, y in border)
-                and all(gray(x, y, 15, 55) for x, y in interior)
-                and all(gray(x, y, 30, 65) for x, y in outside)
+        if not (_search_edit_upper_visible(gray, top)
                 and _search_click_point_visible(width, height, pixels, rect)):
+            continue
+        complete = (all(gray(x, bottom, 75, 115)
+                        for x in (12, 50, 100, 160, 200, 238))
+                    and all(gray(x, top + 27, 75, 115) for x in (12, 238))
+                    and all(gray(x, top + 27, 15, 55) for x in (13, 237))
+                    and gray(100, bottom + 1, 30, 65))
+        clipped = (not complete and taskbar_clips_bottom(bottom)
+                   and _contains_start_search_edit_surface(width, height, pixels, rect))
+        if complete or clipped:
             matches.append(rect)
     return matches[0] if len(matches) == 1 else None
+
+
+def _search_click_point_covered(width, height, pixels):
+    """Identify a foreign colored surface over an otherwise visible edit click row."""
+    if not _start_menu_panel_visible(width, height, pixels):
+        return False
+
+    def pixel(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def gray(x, y, low, high):
+        rgb = pixel(x, y)
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+
+    def foreign_patch(y):
+        left, right = pixel(95, y), pixel(105, y)
+        return (max(left) - min(left) > 15
+                and max(right) - min(right) > 15
+                and all(abs(a - b) <= 8 for a, b in zip(left, right)))
+
+    for top in range(675, 701):
+        rect = (12, top, 239, top + 30)
+        if (_search_edit_upper_visible(gray, top)
+                and _contains_start_search_edit_surface(width, height, pixels, rect)
+                and not _search_click_point_visible(width, height, pixels, rect)
+                and foreign_patch(top + 12)):
+            return True
+    return False
 
 
 def _search_query_crop(search_rect):
@@ -609,7 +662,7 @@ def prove_start_menu_search_box(image):
     search_rect = locate_start_search_edit(width, height, pixels)
     if search_rect is None:
         error = ("Start search click point covered"
-                 if _start_menu_panel_visible(width, height, pixels)
+                 if _search_click_point_covered(width, height, pixels)
                  else "Start menu search box not visible")
         return VisualProof(False, proof.ocr_text, error,
                            proof.image_name, proof.image_sha256)

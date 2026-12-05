@@ -776,6 +776,67 @@ class VisualProofTests(unittest.TestCase):
                         self.assertFalse(top < 690 < bottom,
                                          "the former text click is above the shifted edit")
 
+    def test_recorded_taskbar_clip_keeps_the_search_click_row_visible(self):
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_search_taskbar_clip_47523832773.ppm.gz")
+        frame = gzip.decompress(fixture.read_bytes())
+        self.assertEqual(hashlib.sha256(frame).hexdigest(),
+                         "a054dcc054415e84e975ece79c5af6238fe0de93755c4e06944819dad0650bae")
+        magic, dimensions, maximum, raw = frame.split(b"\n", 3)
+        self.assertEqual((magic, maximum), (b"P6", b"255"))
+        width, height = map(int, dimensions.split())
+        expected = (12, 694, 239, 724)
+        self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(width, height, raw),
+                         expected, "boot 2 has an unobscured click row above the taskbar")
+        self.assertTrue(ci_kvm_visual_proof._search_click_point_visible(
+            width, height, raw, expected))
+        self.assertTrue(ci_kvm_visual_proof._contains_start_search_edit_surface(
+            width, height, raw, expected))
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "boot2-start-menu.ppm"
+            image.write_bytes(frame)
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.side_effect = [
+                    subprocess.CompletedProcess([], 0, "All Programs\n", ""),
+                    subprocess.CompletedProcess([], 0, "Search programs and files\n", ""),
+                ]
+                proof = prove_start_menu_search_box(image)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.search_rect, expected)
+
+        def repaint(x0, x1, y0, y1, color, source=raw):
+            pixels = bytearray(source)
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    start = (y * width + x) * 3
+                    pixels[start:start + 3] = color
+            return pixels
+
+        for name, pixels, error in (
+            ("click row covered", repaint(95, 106, 704, 709, b"\0\x1e\x58"),
+             "Start search click point covered"),
+            ("top border absent", repaint(12, 239, 694, 695, b"+++"),
+             "Start menu search box not visible"),
+            ("taskbar seam absent", repaint(0, width, 720, 721, b"\0\x1e\x58"),
+             "Start menu search box not visible"),
+            ("foreign seam below taskbar", repaint(
+                0, width, 721, 722, b"+++",
+                repaint(0, width, 720, 721, b"\0\x1e\x58")),
+             "Start menu search box not visible"),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(ci_kvm_visual_proof.locate_start_search_edit(
+                    width, height, pixels))
+                with tempfile.TemporaryDirectory() as directory:
+                    image = Path(directory) / "unverified-edit.ppm"
+                    image.write_bytes(frame[:len(frame) - len(raw)] + pixels)
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                        ocr.return_value = subprocess.CompletedProcess(
+                            [], 0, "All Programs\nSearch programs and files\n", "")
+                        proof = prove_start_menu_search_box(image)
+                self.assertFalse(proof.passed)
+                self.assertEqual(proof.error, error)
+
     def test_small_foreground_overlay_at_search_click_point_is_rejected(self):
         fixture = (Path(__file__).parent / "fixtures" /
                    "start_menu_partial_47109683574.ppm.gz")
