@@ -5,6 +5,29 @@
 
 #define FOCUS_TEXT_QUERY_INTERVAL_SAMPLES 10u
 
+typedef struct { int32_t left, top, right, bottom; } FocusEditRect;
+typedef struct { int32_t x, y; } FocusEditPoint;
+
+/* The pinned shell creates a standard EDIT child. Match its class and choose
+ * a point inside the current child bounds, independent of menu row height. */
+static inline int focus_class_is_edit(const uint16_t *name, uint32_t length) {
+    static const char edit[] = "edit";
+    if (name == 0 || length != 4) return 0;
+    for (uint32_t index = 0; index < 4; ++index)
+        if ((name[index] | 0x20u) != (uint16_t)edit[index]) return 0;
+    return 1;
+}
+
+static inline int focus_edit_point(FocusEditRect rect, FocusEditPoint *point) {
+    int64_t width = (int64_t)rect.right - rect.left;
+    int64_t height = (int64_t)rect.bottom - rect.top;
+    if (point == 0 || width <= 0 || height <= 0 ||
+        width > 4096 || height > 4096) return 0;
+    point->x = (int32_t)((int64_t)rect.left + width / 2);
+    point->y = (int32_t)((int64_t)rect.top + height / 2);
+    return 1;
+}
+
 /* Keep the sampling decision independent of user32 calls and text receipt formatting. */
 typedef struct {
     uintptr_t baseline_target;
@@ -14,11 +37,12 @@ typedef struct {
     int initialized;
 } FocusSamplingPolicy;
 
-/* A text receipt belongs to the search edit only while the window under the
- * verified search point is focused and owned by the current shell process. */
+/* A text receipt belongs to the visible focused Edit child only while its
+ * current center hit and focus have the same shell-owned identity. */
 typedef struct {
     uintptr_t shell;
     uint32_t shell_pid;
+    int edit_class;
     uintptr_t target;
     uint32_t target_tid;
     uint32_t target_pid;
@@ -28,7 +52,7 @@ typedef struct {
 } FocusTextIdentity;
 
 static inline int focus_text_identity_valid(FocusTextIdentity identity) {
-    return identity.shell != 0 && identity.shell_pid != 0
+    return identity.shell != 0 && identity.shell_pid != 0 && identity.edit_class == 1
         && identity.target != 0 && identity.target == identity.focus
         && identity.target_tid != 0 && identity.target_tid == identity.focus_tid
         && identity.target_pid == identity.shell_pid

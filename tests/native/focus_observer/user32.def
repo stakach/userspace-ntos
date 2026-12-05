@@ -4,4 +4,6 @@ GetGUIThreadInfo
 GetShellWindow
 WindowFromPoint
 GetWindowThreadProcessId
+GetClassNameW
+GetWindowRect
 SendMessageTimeoutW

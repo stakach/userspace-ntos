@@ -19,4 +19,6 @@ IMPORT_ANCHOR GetGUIThreadInfo
 IMPORT_ANCHOR GetShellWindow
 IMPORT_ANCHOR WindowFromPoint
 IMPORT_ANCHOR GetWindowThreadProcessId
+IMPORT_ANCHOR GetClassNameW
+IMPORT_ANCHOR GetWindowRect
 IMPORT_ANCHOR SendMessageTimeoutW

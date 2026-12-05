@@ -2,8 +2,8 @@
 #include "fixture.h"
 #include "focus_sampling_policy.h"
 
-typedef struct { int32_t left, top, right, bottom; } RECT;
-typedef struct { int32_t x, y; } POINT;
+typedef FocusEditRect RECT;
+typedef FocusEditPoint POINT;
 typedef struct {
     ULONG cbSize;
     ULONG flags;
@@ -23,6 +23,8 @@ IMPORT int NTAPI GetGUIThreadInfo(ULONG, GUI_THREAD_INFO *);
 IMPORT HANDLE NTAPI WindowFromPoint(POINT);
 IMPORT HANDLE NTAPI GetShellWindow(void);
 IMPORT ULONG NTAPI GetWindowThreadProcessId(HANDLE, ULONG *);
+IMPORT int NTAPI GetClassNameW(HANDLE, WCHAR *, int);
+IMPORT int NTAPI GetWindowRect(HANDLE, RECT *);
 IMPORT intptr_t NTAPI SendMessageTimeoutW(HANDLE, ULONG, ULONG_PTR, intptr_t,
                                            ULONG, ULONG, ULONG_PTR *);
 IMPORT ULONG NTAPI GetLastError(void);
@@ -36,8 +38,6 @@ IMPORT NTSTATUS NTAPI NtDelayExecution(unsigned char, int64_t *);
 #define ERROR_TIMEOUT 1460u
 #define TEXT_CAPACITY 64u
 #define QUERY_TIMEOUT_MS 75u
-#define SEARCH_X 100
-#define SEARCH_Y 690
 #define SAMPLE_INTERVAL_100NS (-1000000LL)
 #define MAX_BASELINE_ATTEMPTS 300u
 #define MAX_SAMPLES 12000u
@@ -128,8 +128,22 @@ static FocusTextIdentity sample_identity(Sample *result) {
     }
     identity.focus_tid = result->focus_tid;
     identity.focus_pid = result->focus_pid;
-    POINT point = {SEARCH_X, SEARCH_Y};
-    HANDLE target = WindowFromPoint(point);
+    HANDLE target = shell;
+    if (result->gui_ok && info.hwndFocus && result->shell_pid &&
+        result->focus_pid == result->shell_pid) {
+        WCHAR class_name[16] = {0};
+        int class_length = GetClassNameW(info.hwndFocus, class_name,
+                                         sizeof(class_name) / sizeof(class_name[0]));
+        RECT rect = {0};
+        POINT point = {0};
+        if (class_length > 0 &&
+            focus_class_is_edit(class_name, (ULONG)class_length) &&
+            GetWindowRect(info.hwndFocus, &rect) &&
+            focus_edit_point(rect, &point)) {
+            identity.edit_class = 1;
+            target = WindowFromPoint(point);
+        }
+    }
     result->target = identity.target = (ULONG_PTR)target;
     if (target) result->target_tid = GetWindowThreadProcessId(target, &result->target_pid);
     identity.target_tid = result->target_tid;
