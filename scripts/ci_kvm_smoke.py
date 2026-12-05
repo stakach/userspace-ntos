@@ -2,6 +2,7 @@
 """Bounded CI KVM boot, gated on Explorer and a visible command result (#31, #440)."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -82,6 +83,60 @@ BOUND_REACHED_MARKER = ROOT / "native-kvm-bound-reached.txt"
 FILEBASIC_CHECKPOINTS = ("basicproof-baseline-readback", "basicproof-readback")
 KEYBOARD_RECEIPT_TIMEOUT = 10  # one missing event halts input; never replay uncertain effects
 MOUSE_RECEIPT_TIMEOUT = 10  # QMP ACK cannot authorize the next button transition
+
+
+def prove_recorded_ver_result(interaction, script, log_path, root):
+    """Prove the ver frame the current runner captured, including a rearmed name.
+
+    The runner deletes prior screenshots and its JSONL at boot start. A completed
+    step and its action/screenshot receipt bind the filename to this attempt; the
+    proof must identify and hash the same file it inspected.
+    """
+    ver_step = next(((number, step) for number, step in
+                     enumerate(script.steps, 1) if step.name == "ver"), None)
+    if ver_step is None:
+        return VisualProof(False, error="script has no ver step", fatal=True)
+    number, step = ver_step
+    if interaction.index < number or interaction.failures:
+        return VisualProof(False, error="ver interaction did not complete cleanly", fatal=True)
+    try:
+        receipts = [json.loads(line) for line in Path(log_path).read_text().splitlines()]
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"ver capture receipt unavailable: {error}", fatal=True)
+
+    acted = False
+    filename = None
+    for receipt in receipts:
+        if not isinstance(receipt, dict) or receipt.get("step") != number \
+                or receipt.get("name") != step.name:
+            continue
+        if receipt.get("event") == "action":
+            acted = True
+            filename = None
+        elif receipt.get("event") == "error":
+            filename = None
+        elif receipt.get("event") == "screenshot" and acted:
+            filename = receipt.get("file")
+    if not isinstance(filename, str):
+        return VisualProof(False, error="completed ver capture receipt absent", fatal=True)
+    base = screenshot_name(number, step).removesuffix(".ppm")
+    if (Path(filename).name != filename
+            or (filename != base + ".ppm" and not re.fullmatch(
+                re.escape(base) + r"-rearm-[1-9][0-9]*\.ppm", filename))):
+        return VisualProof(False, error="ver capture receipt names another frame", fatal=True)
+
+    image = Path(root) / filename
+    proof = prove_ver_result(image)
+    if not proof.passed:
+        return proof
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+    except OSError as error:
+        return VisualProof(False, error=f"ver screenshot unavailable: {error}", fatal=True)
+    if proof.image_name != filename or proof.image_sha256 != digest:
+        return VisualProof(False, error="ver proof does not match the captured frame",
+                           image_name=filename, image_sha256=digest, fatal=True)
+    return proof
 
 # Fixed 60-second QMP samples repeatedly hit the same clock-publication RIP,
 # while the guest's own cycle counter showed that path used only a few seconds.
@@ -1510,12 +1565,8 @@ def main():
         BOUND_REACHED_MARKER.write_text(f"ran the whole {args.seconds}s bound\n")
     visual_proof = None
     if interaction is not None:
-        ver_step = next(((number, step) for number, step in
-                         enumerate(interaction_script.steps, 1) if step.name == "ver"), None)
-        if ver_step is None:
-            visual_proof = VisualProof(False, error="script has no ver step")
-        else:
-            visual_proof = prove_ver_result(ROOT / screenshot_name(*ver_step))
+        visual_proof = prove_recorded_ver_result(
+            interaction, interaction_script, INTERACTION_LOG, ROOT)
         print("Visible command result: "
               + ("verified" if visual_proof.passed else visual_proof.error), flush=True)
     outcome = (InteractionOutcome(requested=False) if interaction is None else
