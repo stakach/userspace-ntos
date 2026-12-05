@@ -3821,12 +3821,20 @@ unsafe fn take_ready_deferred_user_callback_return() -> Option<(usize, DeferredC
     let table = &mut *core::ptr::addr_of_mut!(DEFERRED_CALLBACK_RETURNS);
     for index in 0..DEFERRED_CALLBACK_RETURN_N {
         let item = table[index];
-        if item.used && !item.processing && !item.quarantined
-            && win32k_glue::user_callback_return_readiness(item.pi, item.badge, item.tid)
-                == win32k_glue::UserCallbackReturnReadiness::Ready
-        {
-            table[index].processing = true;
-            return Some((index, item));
+        if item.used && !item.processing && !item.quarantined {
+            match win32k_glue::user_callback_return_readiness(item.pi, item.badge, item.tid) {
+                win32k_glue::UserCallbackReturnReadiness::Ready => {
+                    table[index].processing = true;
+                    return Some((index, item));
+                }
+                win32k_glue::UserCallbackReturnReadiness::Fenced => {
+                    // Keep the bound Reply, result source and frame for diagnosis. An
+                    // invalid/uncertain page cannot be polled as an ordinary Busy owner.
+                    table[index].quarantined = true;
+                }
+                win32k_glue::UserCallbackReturnReadiness::Deferred
+                | win32k_glue::UserCallbackReturnReadiness::Missing => {}
+            }
         }
     }
     None
@@ -4277,6 +4285,16 @@ unsafe fn drain_deferred_user_callback_returns(
             deferred.reply.resume_sp(),
             deferred.reply.resume_flags(),
         );
+        if let Some(win32k_glue::CompletedUserCallback::PageBusy) = completion {
+            // The Ready observation was only a hint. The physical page changed before
+            // restore; leave this exact row and Reply eligible for a later scheduler pass.
+            (&mut *core::ptr::addr_of_mut!(DEFERRED_CALLBACK_RETURNS))[slot].processing = false;
+            break;
+        }
+        if let Some(win32k_glue::CompletedUserCallback::PageFenced) = completion {
+            quarantine_deferred_user_callback_return(slot, deferred, None, None);
+            continue;
+        }
         let mut effects_ok;
         let mut outer_dispatch_completed = false;
         let mut retained_reply = false;
@@ -4294,6 +4312,10 @@ unsafe fn drain_deferred_user_callback_returns(
                 );
             }
             match completion {
+                win32k_glue::CompletedUserCallback::PageBusy
+                | win32k_glue::CompletedUserCallback::PageFenced => {
+                    unreachable!("page refusal is retained before callback side effects")
+                }
                 win32k_glue::CompletedUserCallback::CaptureRefused {
                     lane, callback_token, provider_reply_cap,
                 } => {

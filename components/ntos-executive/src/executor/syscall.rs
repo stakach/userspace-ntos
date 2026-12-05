@@ -559,6 +559,44 @@ pub(super) unsafe fn syscall(
                     sp,
                     flags,
                 );
+                if let Some(win32k_glue::CompletedUserCallback::PageBusy) = callback_completion {
+                    assert!(callback_reply_reservation.cancel_no_effects(),
+                        "Busy callback changed its unused Reply reservation");
+                    drop(wait_record_reservation);
+                    if defer_user_callback_return(
+                        pi as u32, lp.msg.badge, current_tid, get_recv_mr(9), lp.msg.m3,
+                        get_recv_mr(7), parked_syscall_reply,
+                    ) {
+                        procs[pi].faults = lp.exit.faults;
+                        procs[pi].first = lp.exit.first;
+                        procs[pi].ntfaults = lp.exit.ntfaults;
+                        pfilled[pi] = *filled_pages;
+                        let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
+                        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
+                        )?;
+                        lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
+                        lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+                        return ControlFlow::Break(Turn::Next);
+                    }
+                    let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
+                    reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
+                    let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
+                    )?;
+                    lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
+                    lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+                    return ControlFlow::Break(Turn::Next);
+                }
+                if let Some(win32k_glue::CompletedUserCallback::PageFenced) = callback_completion {
+                    assert!(callback_reply_reservation.cancel_no_effects(),
+                        "fenced callback changed its unused Reply reservation");
+                    drop(wait_record_reservation);
+                    return fence_uncertain_callback_completion(
+                        &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                        lp.msg.m0, b"callback-page-restore-uncertain",
+                    );
+                }
                 if let Some(completion) = callback_completion {
                     if let win32k_glue::CompletedUserCallback::CaptureRefused {
                         lane, callback_token, provider_reply_cap,
@@ -606,6 +644,10 @@ pub(super) unsafe fn syscall(
                     let staged_context = match completion {
                         win32k_glue::CompletedUserCallback::CaptureRefused { .. } => {
                             unreachable!("refused callback returns before context classification")
+                        }
+                        win32k_glue::CompletedUserCallback::PageBusy
+                        | win32k_glue::CompletedUserCallback::PageFenced => {
+                            unreachable!("page refusal returns before callback context classification")
                         }
                         win32k_glue::CompletedUserCallback::Completed {
                             outer_dispatch,
@@ -886,6 +928,12 @@ pub(super) unsafe fn syscall(
                     lp.msg.m3 = nm3;
                     return ControlFlow::Break(Turn::Next);
                 }
+            }
+            win32k_glue::UserCallbackReturnReadiness::Fenced => {
+                return fence_uncertain_callback_completion(
+                    &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                    lp.msg.m0, b"callback-page-readiness-fenced",
+                );
             }
             win32k_glue::UserCallbackReturnReadiness::Missing => {}
         }

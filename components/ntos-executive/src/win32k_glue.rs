@@ -1877,6 +1877,12 @@ impl StagedUserCallbackContext {
 
 #[derive(Clone, Copy)]
 pub(crate) enum CompletedUserCallback {
+    /// The exact callback page is parked, but another dispatch still holds the singleton.
+    /// The caller retains its callback frame and original NtCallbackReturn Reply for retry.
+    PageBusy,
+    /// The callback page or its physical restore could not be authenticated. No callback
+    /// result or Reply may be published from this attempt.
+    PageFenced,
     Completed {
         outer_dispatch: Option<CompletedWin32kDispatch>,
         callback_context: StagedUserCallbackContext,
@@ -1915,6 +1921,7 @@ pub(crate) enum UserCallbackReturnReadiness {
     Missing,
     Ready,
     Deferred,
+    Fenced,
 }
 
 /// The win32k dispatch currently being serviced. The dispatch a SUSPENDED callback belongs to is
@@ -2845,9 +2852,28 @@ pub(crate) unsafe fn user_callback_return_readiness(
     }
     let correlation = nt_user_callback::CallbackCorrelation::from_request(frame.request());
     match active.is_lane_top(correlation) {
-        Ok(true) if callback_frame_can_resume(frame) => UserCallbackReturnReadiness::Ready,
-        Ok(true) => UserCallbackReturnReadiness::Deferred,
-        Ok(false) => UserCallbackReturnReadiness::Deferred,
+        Ok(true) if callback_frame_can_resume(frame) => {
+            let Some(client) = callback_client_from_frame(*frame.request(), *frame) else {
+                return UserCallbackReturnReadiness::Fenced;
+            };
+            if frame.shared_publication().is_none() {
+                return UserCallbackReturnReadiness::Fenced;
+            }
+            let page_identity = nt_user_callback::SharedPageLeaseIdentity {
+                dispatch: *frame.dispatch_context(),
+                client: shared_page_client_identity(win32k_client_context_from_callback_client(client)),
+            };
+            match crate::win32k_shared_page_authority::reacquire_readiness(page_identity) {
+                Ok(nt_user_callback::SharedPageReacquireReadiness::Ready) => {
+                    UserCallbackReturnReadiness::Ready
+                }
+                Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)) => {
+                    UserCallbackReturnReadiness::Deferred
+                }
+                Err(_) => UserCallbackReturnReadiness::Fenced,
+            }
+        }
+        Ok(true) | Ok(false) => UserCallbackReturnReadiness::Deferred,
         Err(_) => UserCallbackReturnReadiness::Missing,
     }
 }
@@ -6165,6 +6191,40 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         abort_controlled_user_callbacks();
         return None;
     }
+    // The callback's saved publication must be restored before any access to the singleton
+    // callback payload. A lane-ready callback can still be blocked by another active dispatch.
+    let Some(saved_publication) = active_frame.shared_publication() else {
+        return Some(CompletedUserCallback::PageFenced);
+    };
+    let completed_context = win32k_client_context_from_callback_client(completed_client);
+    let page_identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch: *active_frame.dispatch_context(),
+        client: shared_page_client_identity(completed_context),
+    };
+    match crate::win32k_shared_page_authority::reacquire_readiness(page_identity) {
+        Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)) => {
+            return Some(CompletedUserCallback::PageBusy);
+        }
+        Ok(nt_user_callback::SharedPageReacquireReadiness::Ready) => {}
+        Err(_) => return Some(CompletedUserCallback::PageFenced),
+    }
+    match select_and_restore_shared_resume_snapshot_outcome(
+        SharedResumeSnapshot::from_callback_publication(request, saved_publication),
+        *active_frame.dispatch_context(), completed_context,
+    ) {
+        SharedResumeSelection::Applied => {}
+        SharedResumeSelection::RefusedNoEffect => {
+            return Some(match crate::win32k_shared_page_authority::reacquire_readiness(page_identity) {
+                Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)) => {
+                    CompletedUserCallback::PageBusy
+                }
+                _ => CompletedUserCallback::PageFenced,
+            });
+        }
+        SharedResumeSelection::Indeterminate { .. } => {
+            return Some(CompletedUserCallback::PageFenced);
+        }
+    }
     if result_length != 0 {
         if !copy_callback_result_to_shared(
             completed_client,
@@ -6316,17 +6376,6 @@ pub(crate) unsafe fn complete_controlled_user_callback(
             && callback_frame_can_resume(&active_frame)
     };
     if !frame_still_current {
-        return None;
-    }
-    let completed_client = callback_client_from_frame(request, active_frame)?;
-    let saved_publication = active_frame.shared_publication()?;
-    let completed_context = win32k_client_context_from_callback_client(completed_client);
-    if !select_and_restore_shared_resume_snapshot(
-        SharedResumeSnapshot::from_callback_publication(request, saved_publication),
-        *active_frame.dispatch_context(), completed_context,
-    ).1
-    {
-        abort_controlled_user_callbacks();
         return None;
     }
     let claim = reserve_callback_resume(active_frame)?;
