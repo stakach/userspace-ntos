@@ -8,7 +8,8 @@ mod arg_slot_pool;
 mod userconnect_output;
 mod gdi_batch_flush;
 mod gdi_batch_snapshot;
-pub use gdi_batch_snapshot::{GdiBatchSnapshot, GdiBatchSnapshotComparison};
+pub use gdi_batch_snapshot::{GdiBatchPostFlushComparison, GdiBatchSnapshot,
+    GdiBatchSnapshotComparison};
 mod gdi_dc_table_preflight;
 pub use gdi_dc_table_preflight::{gdi_dc_table_entry_offset, preflight_gdi_dc_table_entry,
     GdiDcTablePreflight,
@@ -4603,7 +4604,7 @@ mod gdi_batch_tests {
         }
         let mut second = alloc::vec![0u8; 0x20];
         second[0..2].copy_from_slice(&0x20u16.to_le_bytes());
-        second[2..4].copy_from_slice(&7u16.to_le_bytes()); // a second opaque batch command
+        second[2..4].copy_from_slice(&6u16.to_le_bytes()); // GdiBCSelObj, as in the live batch
         second[8] = 0x5a;
         buffer_of(&[draw, second])
     }
@@ -4673,6 +4674,93 @@ mod gdi_batch_tests {
             .copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(GdiBatchSnapshot::capture(exact_text_owner(), 43090, 0x140101db,
             2, offset, &malformed_text).is_none());
+    }
+
+    /// LiberNT's GdiBCTextOut consumes the same client TEB buffer in place. The
+    /// expected post-callout change is the GDIBS_NORECT bit at Options+0x20;
+    /// NtGdiFlushUserBatch also clears the TEB's count, offset, and HDC.
+    /// Keep the original record bounds from the captured image: the live TEB
+    /// offset is zero after the callout, so it cannot bound the old payload.
+    #[test]
+    fn exact_text_batch_post_flush_only_normalizes_norect() {
+        const CLIENT_TEB: u64 = 0x7ff6_0042_0000;
+        let (before, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture_with_teb(
+            exact_text_owner(), 43090, CLIENT_TEB, 0x140101db, 2, offset, &before,
+        ).expect("bounded exact-owner batch");
+        let mut after = before.clone();
+        after[0x20..0x24].copy_from_slice(&0x3000u32.to_le_bytes());
+
+        let compare = |bytes: &[u8]| root.compare_post_flush(
+            exact_provider_page(), CLIENT_TEB, 0, 0, 0, bytes,
+        );
+        assert_eq!(compare(&after), GdiBatchPostFlushComparison::Normalized);
+
+        // Losing ETO_PDY is a distinct clue from damaged Dx/string bytes.
+        let mut pdy_lost = after.clone();
+        pdy_lost[0x20..0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert_eq!(compare(&pdy_lost), GdiBatchPostFlushComparison::PdyLost);
+
+        let mut changed_advance = after.clone();
+        changed_advance[GDIBSTEXTOUT_STRING as usize + 8] ^= 1;
+        assert_eq!(compare(&changed_advance), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_text = after.clone();
+        changed_text[(GDIBSTEXTOUT_STRING + 56) as usize + 2] ^= 1;
+        assert_eq!(compare(&changed_text), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_count = after.clone();
+        changed_count[GDIBSTEXTOUT_CBCOUNT as usize] ^= 1;
+        assert_eq!(compare(&changed_count), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_dx_size = after.clone();
+        changed_dx_size[GDIBSTEXTOUT_DXSIZE as usize] ^= 1;
+        assert_eq!(compare(&changed_dx_size), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_record_size = after.clone();
+        changed_record_size[0] ^= 8;
+        assert_eq!(compare(&changed_record_size), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_other_option = after.clone();
+        changed_other_option[0x20] ^= 1;
+        assert_eq!(compare(&changed_other_option), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_second_record = after.clone();
+        changed_second_record[offset as usize - 0x20 + 8] ^= 1;
+        assert_eq!(compare(&changed_second_record), GdiBatchPostFlushComparison::PayloadChanged);
+    }
+
+    #[test]
+    fn exact_text_batch_post_flush_refuses_changed_owner_or_teb_state() {
+        const CLIENT_TEB: u64 = 0x7ff6_0042_0000;
+        let (before, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture_with_teb(
+            exact_text_owner(), 43090, CLIENT_TEB, 0x140101db, 2, offset, &before,
+        ).expect("bounded exact-owner batch");
+        let mut after = before.clone();
+        after[0x20..0x24].copy_from_slice(&0x3000u32.to_le_bytes());
+
+        let check = |page, teb, hdc, count, live_offset, bytes: &[u8]| {
+            root.compare_post_flush(page, teb, hdc, count, live_offset, bytes)
+        };
+        for page in [
+            ProviderPageIdentity { dispatch_id: 43091, ..exact_provider_page() },
+            ProviderPageIdentity { client_pi: 25, ..exact_provider_page() },
+            ProviderPageIdentity { process_id: 637, ..exact_provider_page() },
+            ProviderPageIdentity { process_generation: 22, ..exact_provider_page() },
+            ProviderPageIdentity { thread_id: 641, ..exact_provider_page() },
+            ProviderPageIdentity { client_badge: 47, ..exact_provider_page() },
+            ProviderPageIdentity { provider_domain: 0, ..exact_provider_page() },
+            ProviderPageIdentity { provider_generation: 0, ..exact_provider_page() },
+        ] {
+            assert_eq!(check(page, CLIENT_TEB, 0, 0, 0, &after),
+                GdiBatchPostFlushComparison::Refused);
+        }
+        let page = exact_provider_page();
+        assert_eq!(check(page, CLIENT_TEB + 0x1000, 0, 0, 0, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0x140101db, 0, 0, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0, 1, 0, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0, 0, offset, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0, 0, 0,
+            &after[..offset as usize - 1]), GdiBatchPostFlushComparison::Refused);
     }
 
     #[test]

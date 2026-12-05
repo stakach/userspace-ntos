@@ -133,6 +133,40 @@ fn exact_owned_hdc_clip_box_is_read_after_batch_flush_before_end_paint() {
 }
 
 #[test]
+fn post_flush_batch_observer_is_bounded_and_bound_to_the_same_provider_page() {
+    let dispatch = PROVIDER.split("let mut flushed_records = 0u32;")
+        .nth(1).expect("user batch flush path")
+        .split("let callback_flushes = ").next().expect("next dispatch stage");
+    ordered(dispatch, &["let pre_page = crate::explorer_text_paint_trace::batch_witness_provider_pre(",
+        "let status = dispatch_gdi_batch_flush_callout(",
+        "if status == 0", "if let Some(pre_page) = pre_page",
+        "batch_witness_provider_post(",
+        "write_volatile((current_kpcr_va() + 0x30) as *mut u64, teb_context)"]);
+    assert!(dispatch.contains("(current_kpcr_va() + 0x30) as *const u64) == client_teb"));
+
+    let pre = TRACE.split("pub(crate) unsafe fn batch_witness_provider_pre(")
+        .nth(1).expect("provider preflush witness")
+        .split("pub(crate) unsafe fn batch_witness_provider_post(")
+        .next().expect("provider postflush witness");
+    assert!(pre.contains("GdiBatchSnapshotComparison::Same"));
+    assert!(pre.contains("Some(owner)"));
+
+    let post = TRACE.split("pub(crate) unsafe fn batch_witness_provider_post(")
+        .nth(1).expect("provider postflush witness")
+        .split("pub(crate) fn publish_begin_paint(")
+        .next().expect("next trace stage");
+    ordered(post, &["post_owner != Some(pre_page)",
+        "snapshot.dispatch_id() != pre_page.dispatch_id",
+        "snapshot.original_offset()",
+        "TEB_GDI_TEB_BATCH_BUFFER",
+        "snapshot.compare_post_flush(",
+        "phase=batch-provider-post"]);
+    assert!(post.contains("GdiBatchPostFlushComparison::PdyLost"));
+    assert!(post.contains("GdiBatchPostFlushComparison::PayloadChanged"));
+    assert!(post.contains("if !teb_unchanged"));
+}
+
+#[test]
 fn bounded_surface_pixels_cross_only_the_exact_paint_probe_boundary() {
     // The pinned LiberNT amd64 table registers GdiGetPixel(HDC, INT, INT)
     // at 0x10c3. The provider may query its own DC, but only root may read

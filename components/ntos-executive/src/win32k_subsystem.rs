@@ -18019,9 +18019,17 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
                     nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
                 );
                 write_volatile((current_kpcr_va() + 0x30) as *mut u64, client_teb);
-                crate::explorer_text_paint_trace::batch_witness_provider_pre(
+                let pre_page = crate::explorer_text_paint_trace::batch_witness_provider_pre(
                     authenticated_page_owner(), client_teb, count);
                 let status = dispatch_gdi_batch_flush_callout(client_pi, client_teb);
+                if status == 0 {
+                    if let Some(pre_page) = pre_page {
+                        let teb_unchanged = read_volatile(
+                            (current_kpcr_va() + 0x30) as *const u64) == client_teb;
+                        crate::explorer_text_paint_trace::batch_witness_provider_post(
+                            pre_page, authenticated_page_owner(), client_teb, teb_unchanged);
+                    }
+                }
                 write_volatile((current_kpcr_va() + 0x30) as *mut u64, teb_context);
                 status
             };

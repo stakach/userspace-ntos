@@ -4,7 +4,8 @@
 use core::{cell::UnsafeCell, fmt::{self, Write}, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 use nt_user_callback::{GdiBatchFlushReceipt, GdiTextPaintMetadata, PublishedCharMessage,
     TextPaintTrace, TextTraceCaller, TextTraceCandidate, GdiDcTablePreflight,
-    GdiBatchSnapshot, GdiBatchSnapshotComparison, ProviderPageIdentity,
+    GdiBatchSnapshot, GdiBatchSnapshotComparison, GdiBatchPostFlushComparison,
+    ProviderPageIdentity,
     GDI_DC_TABLE_ENTRY_BYTES};
 use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
@@ -68,7 +69,8 @@ pub(crate) fn batch_witness_pre(
     count: u32, offset: u32, bytes: &[u8],
 ) {
     let Some(owner) = client_key(client) else { return; };
-    let Some(snapshot) = GdiBatchSnapshot::capture(owner, dispatch, hdc, count, offset, bytes)
+    let Some(snapshot) = GdiBatchSnapshot::capture_with_teb(
+        owner, dispatch, client.teb, hdc, count, offset, bytes)
     else {
         emit(format_args!("[explorer-text-paint] phase=batch-root-refused dispatch={} reason=bounds-or-owner", dispatch));
         return;
@@ -89,19 +91,19 @@ pub(crate) fn batch_witness_pre(
 /// routine consumes it. No raw text, pointer, or digest crosses into serial.
 pub(crate) unsafe fn batch_witness_provider_pre(
     owner: Option<ProviderPageIdentity>, client_teb: u64, count: u32,
-) {
-    let Some(owner) = owner.filter(|owner| owner.ssn == 0x1018) else { return; };
+) -> Option<ProviderPageIdentity> {
+    let Some(owner) = owner.filter(|owner| owner.ssn == 0x1018) else { return None; };
     if BATCH_WITNESS.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         emit(format_args!("[explorer-text-paint] phase=batch-provider-refused dispatch={} reason=busy", owner.dispatch_id));
-        return;
+        return None;
     }
     let snapshot = unsafe { *BATCH_WITNESS.value.get() };
     BATCH_WITNESS.busy.store(false, Ordering::Release);
-    let Some(snapshot) = snapshot else { return; };
-    if snapshot.dispatch_id() != owner.dispatch_id { return; }
+    let Some(snapshot) = snapshot else { return None; };
+    if snapshot.dispatch_id() != owner.dispatch_id { return None; }
     if client_teb == 0 || count == 0 {
         emit(format_args!("[explorer-text-paint] phase=batch-provider-refused dispatch={} reason=teb-or-count", owner.dispatch_id));
-        return;
+        return None;
     }
     let offset = core::ptr::read_volatile(
         (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_OFFSET) as *const u32);
@@ -109,7 +111,7 @@ pub(crate) unsafe fn batch_witness_provider_pre(
         (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_HDC) as *const u64);
     if offset > nt_user_callback::GDI_BATCH_BUF_SIZE {
         emit(format_args!("[explorer-text-paint] phase=batch-provider-refused dispatch={} reason=offset", owner.dispatch_id));
-        return;
+        return None;
     }
     let mut bytes = [0; nt_user_callback::GDI_BATCH_BUF_SIZE as usize];
     let source = (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_BUFFER) as *const u8;
@@ -129,6 +131,65 @@ pub(crate) unsafe fn batch_witness_provider_pre(
                 owner.dispatch_id, record.offset, record.size, record.command));
         });
     }
+    (result == GdiBatchSnapshotComparison::Same).then_some(owner)
+}
+
+/// Compare only the captured span while the same provider page and client TEB
+/// remain active. The guest callout has already completed; this observes no new
+/// guest effect and never treats a byte comparison as rendering proof.
+pub(crate) unsafe fn batch_witness_provider_post(
+    pre_page: ProviderPageIdentity,
+    post_owner: Option<ProviderPageIdentity>,
+    client_teb: u64,
+    teb_unchanged: bool,
+) {
+    if !teb_unchanged {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-post dispatch={} result=refused reason=teb-context-changed",
+            pre_page.dispatch_id));
+        return;
+    }
+    if post_owner != Some(pre_page) {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-post dispatch={} result=refused reason=page-changed",
+            pre_page.dispatch_id));
+        return;
+    }
+    if BATCH_WITNESS.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-post dispatch={} result=refused reason=busy",
+            pre_page.dispatch_id));
+        return;
+    }
+    let snapshot = unsafe { *BATCH_WITNESS.value.get() };
+    BATCH_WITNESS.busy.store(false, Ordering::Release);
+    let Some(snapshot) = snapshot else {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-post dispatch={} result=refused reason=no-snapshot",
+            pre_page.dispatch_id));
+        return;
+    };
+    if snapshot.dispatch_id() != pre_page.dispatch_id {
+        emit(format_args!("[explorer-text-paint] phase=batch-provider-post dispatch={} result=refused reason=snapshot-replaced",
+            pre_page.dispatch_id));
+        return;
+    }
+    let offset = snapshot.original_offset();
+    let mut bytes = [0; nt_user_callback::GDI_BATCH_BUF_SIZE as usize];
+    let source = (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_BUFFER) as *const u8;
+    for (index, byte) in bytes.iter_mut().take(offset as usize).enumerate() {
+        *byte = core::ptr::read_volatile(source.add(index));
+    }
+    let hdc = core::ptr::read_volatile(
+        (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_HDC) as *const u64);
+    let count = core::ptr::read_volatile(
+        (client_teb + nt_user_callback::TEB_GDI_BATCH_COUNT) as *const u32);
+    let live_offset = core::ptr::read_volatile(
+        (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_OFFSET) as *const u32);
+    let result = snapshot.compare_post_flush(pre_page, client_teb, hdc, count, live_offset, &bytes);
+    emit(format_args!("[explorer-text-paint] phase=batch-provider-post dispatch={} result={}",
+        pre_page.dispatch_id, match result {
+            GdiBatchPostFlushComparison::Normalized => "normalized",
+            GdiBatchPostFlushComparison::PdyLost => "pdy-lost",
+            GdiBatchPostFlushComparison::PayloadChanged => "payload-changed",
+            GdiBatchPostFlushComparison::Refused => "refused",
+        }));
 }
 
 pub(crate) fn publish_begin_paint(witness: BeginPaintWitness) {
