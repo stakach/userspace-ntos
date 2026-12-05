@@ -22,14 +22,30 @@ pub(crate) fn pending_is_page_holder(
         && win32k_glue::shared_page_client_identity(client) == identity.client
 }
 
+fn receive_page_frame_phase<R>(
+    phase: &nt_component_suspension::SuspensionPhase<R>,
+) -> nt_user_host::receive_page_progress::ReceivePageFramePhase {
+    use nt_component_suspension::SuspensionPhase;
+    use nt_user_host::receive_page_progress::ReceivePageFramePhase as Phase;
+    match phase {
+        SuspensionPhase::Waiting => Phase::Waiting,
+        SuspensionPhase::Selected { .. } => Phase::Selected,
+        SuspensionPhase::Resuming { .. } => Phase::Resuming,
+        SuspensionPhase::ResumingChildParked { .. } => Phase::ChildParked,
+        SuspensionPhase::ResumingChildQuarantined { .. }
+            | SuspensionPhase::ResumeRefused { .. } => Phase::Quarantined,
+        SuspensionPhase::Cancelled { .. } => Phase::Cancelled,
+        _ => Phase::Other,
+    }
+}
+
 /// Read-only evidence for one exact blocking page dispatch. Neither the current holder nor a
 /// matching lane number alone grants a retry; the host gate compares the whole receipt.
 unsafe fn receive_page_holder_receipt(
     identity: nt_user_callback::SharedPageLeaseIdentity,
 ) -> nt_user_host::receive_page_progress::ReceivePageProgressReceipt {
-    use nt_component_suspension::SuspensionPhase;
     use nt_user_host::receive_page_progress::{
-        ReceivePageFramePhase as Phase, ReceivePageFrameReceipt as Frame,
+        ReceivePageFrameReceipt as Frame,
         ReceivePageProgressReceipt as Receipt, ReceivePageTerminalReceipt as Terminal,
     };
     let holder = crate::win32k_shared_page_authority::current_holder();
@@ -38,16 +54,7 @@ unsafe fn receive_page_holder_receipt(
         let ComponentNativeContinuation::Hosted(hosted) = frame.continuation else { return None };
         if frame.owner.dispatch_id != identity.dispatch.dispatch_id
             || !pending_is_page_holder(hosted.pending, identity) { return None; }
-        let phase = match frame.phase {
-            SuspensionPhase::Waiting => Phase::Waiting,
-            SuspensionPhase::Selected { .. } => Phase::Selected,
-            SuspensionPhase::Resuming { .. } => Phase::Resuming,
-            SuspensionPhase::ResumingChildParked { .. } => Phase::ChildParked,
-            SuspensionPhase::ResumingChildQuarantined { .. }
-                | SuspensionPhase::ResumeRefused { .. } => Phase::Quarantined,
-            SuspensionPhase::Cancelled { .. } => Phase::Cancelled,
-            _ => Phase::Other,
-        };
+        let phase = receive_page_frame_phase(&frame.phase);
         Some(Frame { lane: identity.dispatch.lane, owner: frame.owner,
             key: frame.key, admission_sequence: frame.admission_sequence, phase })
     });
@@ -63,6 +70,86 @@ unsafe fn receive_page_holder_receipt(
     Receipt { holder, frame, terminal }
 }
 
+#[derive(Clone, Copy)]
+struct RawReceivePageTop {
+    owner: SuspensionOwner,
+    key: nt_component_suspension::SuspensionKey,
+    admission_sequence: u64,
+    phase: nt_user_host::receive_page_progress::ReceivePageFramePhase,
+    continuation_kind: u64,
+    pending_kind: u64,
+    reply_ready: bool,
+    client_ready: bool,
+    exact_pending: bool,
+}
+
+fn receive_page_pending_kind(pending: PendingComponentDispatch) -> u64 {
+    match pending {
+        PendingComponentDispatch::Provider(_) => 1,
+        PendingComponentDispatch::Lpc(_) => 2,
+        PendingComponentDispatch::Receive(_) => 3,
+        PendingComponentDispatch::ServiceWait(_) => 4,
+        PendingComponentDispatch::RootMaintenance(_) => 5,
+        PendingComponentDispatch::NestedRestore(_) => 6,
+        PendingComponentDispatch::GuiCopyout(_) => 7,
+    }
+}
+
+fn print_receive_page_words(label: &[u8], values: &[u64]) {
+    print_str(label);
+    for value in values {
+        print_str(b"/");
+        print_u64(*value);
+    }
+    print_str(b"\n");
+}
+
+fn print_receive_page_owner(owner: SuspensionOwner) {
+    let hosted = owner.hosted_client();
+    print_receive_page_words(b"[receive-page-holder-probe] owner domain/gen/dispatch/pi/pgen/tid/badge=",
+        &[owner.provider_domain, owner.provider_generation, owner.dispatch_id,
+          hosted.map_or(0, |client| u64::from(client.client_pi)),
+          hosted.map_or(0, |client| client.client_generation),
+          hosted.map_or(0, |client| client.client_tid),
+          hosted.map_or(0, |client| client.client_badge)]);
+}
+
+fn print_receive_page_frame(
+    label: &[u8],
+    frame: Option<nt_user_host::receive_page_progress::ReceivePageFrameReceipt>,
+) {
+    let Some(frame) = frame else { print_str(label); print_str(b"/absent\n"); return };
+    print_str(label);
+    print_receive_page_words(b" lane/gen/key-kind/key-id/admission/phase/owner-dispatch=",
+        &[u64::from(frame.lane.index), frame.lane.generation,
+          frame.key.kind as u64, frame.key.id, frame.admission_sequence,
+          frame.phase as u64, frame.owner.dispatch_id]);
+    print_receive_page_owner(frame.owner);
+}
+
+fn print_receive_page_terminal(
+    label: &[u8],
+    terminal: Option<nt_user_host::receive_page_progress::ReceivePageTerminalReceipt>,
+) {
+    use nt_component_suspension::TerminalPhase;
+    let Some(terminal) = terminal else { print_str(label); print_str(b"/absent\n"); return };
+    let (phase, stage, detail) = match terminal.phase {
+        TerminalPhase::Ready { stage, last_error } => (1, stage as u64, last_error.unwrap_or(0) as u64),
+        TerminalPhase::Invoking { stage, attempt } => (2, stage as u64, attempt),
+        TerminalPhase::Indeterminate { stage, status } => (3, stage as u64, u64::from(status)),
+        TerminalPhase::Acknowledged { local_error } =>
+            (4, 0, local_error.unwrap_or(0) as u64),
+    };
+    let identity = terminal.identity;
+    print_str(label);
+    print_receive_page_words(b" lane/gen/key-kind/key-id/token/phase/stage/detail/owner-dispatch=",
+        &[u64::from(identity.lane().index), identity.lane().generation,
+          identity.key().kind as u64, identity.key().id,
+          identity.external_token().unwrap_or(0), phase, stage, detail,
+          identity.owner().dispatch_id]);
+    print_receive_page_owner(identity.owner());
+}
+
 /// One selected, authenticated progress pass for the dispatch blocking a parked Receive's
 /// page. A different ready continuation can never run while the Receive parent is held.
 pub(crate) unsafe fn progress_receive_page_holder(
@@ -72,6 +159,25 @@ pub(crate) unsafe fn progress_receive_page_holder(
     let nt_user_callback::SharedPageCurrentHolder::Active(identity) =
         crate::win32k_shared_page_authority::current_holder() else { return None };
     let before = receive_page_holder_receipt(identity);
+    let raw_top = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .top(identity.dispatch.lane).ok().flatten().map(|frame| {
+            let (continuation_kind, pending_kind, reply_ready, client_ready, exact_pending) =
+                match frame.continuation {
+                    ComponentNativeContinuation::Hosted(hosted) =>
+                        (1, receive_page_pending_kind(hosted.pending),
+                         hosted.return_target.can_resume(),
+                         win32k_glue::win32k_client_context_is_admitted(hosted.pending.client()),
+                         pending_is_page_holder(hosted.pending, identity)),
+                    ComponentNativeContinuation::Kernel(_) => (2, 0, false, false, false),
+                    ComponentNativeContinuation::RootIngress(_) => (3, 0, false, false, false),
+                };
+            RawReceivePageTop {
+                owner: frame.owner, key: frame.key,
+                admission_sequence: frame.admission_sequence,
+                phase: receive_page_frame_phase(&frame.phase),
+                continuation_kind, pending_kind, reply_ready, client_ready, exact_pending,
+            }
+        });
     let resume = {
         let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
         lanes.next_resumable_if(|frame| {
@@ -82,6 +188,9 @@ pub(crate) unsafe fn progress_receive_page_holder(
                             && eligible(&(*handler).pm, frame.continuation))
         })
     };
+    let resume_found = resume.is_some();
+    let mut candidate_found = false;
+    let mut run_hosted_result = false;
     if let Some(resume) = resume.filter(|resume| resume.lane == identity.dispatch.lane) {
         if let Some(selected) = candidate(resume).filter(|candidate| {
             candidate.owner.dispatch_id == identity.dispatch.dispatch_id
@@ -89,22 +198,57 @@ pub(crate) unsafe fn progress_receive_page_holder(
                     ComponentNativeContinuation::Hosted(hosted)
                         if pending_is_page_holder(hosted.pending, identity))
         }) {
+            candidate_found = true;
             // A returned pump can rearm without parking the page. Only an exact changed
             // authority/frame/terminal receipt below may authorize the next root turn.
-            let _ = run_hosted(handler, selected);
+            run_hosted_result = run_hosted(handler, selected).is_some();
         }
     }
     // A pump may already have returned into a terminal row. Drain only this exact lane epoch
     // and win32k dispatch; the held Receive child excludes unrelated terminal delivery.
+    let mut terminal_drained = 0;
     if let (Ok(Some(dispatch)), Some(ctx)) = (
         (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
             .active_dispatch_identity(identity.dispatch.lane), (*handler).loop_ctx,
     ) {
-        let _ = component_terminal::drain_exact_page_holder(
+        terminal_drained = component_terminal::drain_exact_page_holder(
             &mut *handler, &mut *ctx.procs, &mut *ctx.pfilled, identity, dispatch,
         );
     }
-    Some((before, receive_page_holder_receipt(identity)))
+    let after = receive_page_holder_receipt(identity);
+    if (before == after || !candidate_found) {
+        static RECEIVE_PAGE_HOLDER_PROBES: AtomicU64 = AtomicU64::new(0);
+        let ordinal = RECEIVE_PAGE_HOLDER_PROBES.fetch_add(1, Ordering::Relaxed) + 1;
+        if trace_ordinal_sample(ordinal, 8) {
+            print_str(b"[receive-page-holder-probe] holder dispatch/lane/gen/pi/pid/pgen/tid/badge/tcb=");
+            print_receive_page_words(b"",
+                &[identity.dispatch.dispatch_id, u64::from(identity.dispatch.lane.index),
+                  identity.dispatch.lane.generation, u64::from(identity.client.pi),
+                  identity.client.pid, identity.client.generation, identity.client.tid,
+                  identity.client.badge, identity.client.tcb]);
+            if let Some(raw_top) = raw_top {
+                print_receive_page_words(
+                    b"[receive-page-holder-probe] raw_top key-kind/key-id/admission/phase/continuation/pending/reply/client/exact-pending=",
+                    &[raw_top.key.kind as u64, raw_top.key.id,
+                      raw_top.admission_sequence, raw_top.phase as u64,
+                      raw_top.continuation_kind, raw_top.pending_kind,
+                      u64::from(raw_top.reply_ready), u64::from(raw_top.client_ready),
+                      u64::from(raw_top.exact_pending)]);
+                print_receive_page_owner(raw_top.owner);
+            } else {
+                print_str(b"[receive-page-holder-probe] raw_top absent\n");
+            }
+            print_receive_page_frame(b"[receive-page-holder-probe] before.frame", before.frame);
+            print_receive_page_frame(b"[receive-page-holder-probe] after.frame", after.frame);
+            print_receive_page_terminal(b"[receive-page-holder-probe] before.terminal", before.terminal);
+            print_receive_page_terminal(b"[receive-page-holder-probe] after.terminal", after.terminal);
+            print_receive_page_words(
+                b"[receive-page-holder-probe] resume_found/candidate_found/run_hosted/terminal_drained=",
+                &[u64::from(resume_found), u64::from(candidate_found),
+                  u64::from(run_hosted_result), terminal_drained]);
+        }
+    }
+    Some((before, after))
 }
 
 /// Authenticate the selected Receive frame before its child permit or parent Reply moves.
