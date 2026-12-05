@@ -53,3 +53,27 @@ fn root_revalidates_exact_call_and_cancels_preentry_scopes_before_busy_handback(
     assert!(PAGE.contains("pub(crate) fn cancel_no_effect(")
         && PAGE.contains("authority.cancel_reservation(expected, SharedPageReservationEffect::NoEffect)"));
 }
+
+#[test]
+fn preentry_busy_receipt_is_sampled_without_losing_its_exact_fields() {
+    let start = ROOT.find("fn trace_win32k_preentry_busy(")
+        .expect("bounded native receipt helper");
+    let end = ROOT[start..].find("#[inline(never)]").unwrap() + start;
+    let helper = &ROOT[start..end];
+    assert!(helper.contains("WIN32K_PREENTRY_BUSY_RECEIPTS.fetch_add(1, Ordering::Relaxed)"));
+    assert!(helper.contains("count <= 8 || count.is_power_of_two()"));
+    assert!(helper.contains("[w32k-preentry-busy] stage/dispatch/ssn/pi/pid/gen/tid/badge/cleared/attempted/returned="));
+    for field in [
+        "stage as u64", "owner.dispatch_id", "owner.request_ssn", "owner.client.pi",
+        "owner.client.pid", "owner.client.generation", "owner.client.tid",
+        "owner.client.badge", "u64::from(cleared)", "u64::from(returned.is_some())",
+        "u64::from(returned == Some(true))",
+    ] {
+        assert!(helper.contains(field), "missing receipt field: {field}");
+    }
+    let call = ROOT.find("let mut r = dispatch_win32k_for_client_with_completion_args(").unwrap();
+    let after = &ROOT[call..];
+    assert!(after.find("defer_hosted_win32k_delivery(").unwrap()
+        < after.find("trace_win32k_preentry_busy(").unwrap(),
+        "the diagnostic must report the actual physical handback outcome");
+}

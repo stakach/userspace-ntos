@@ -105,6 +105,30 @@ unsafe fn trace_register_hotkey_route(
     print_str(b"\n");
 }
 
+static WIN32K_PREENTRY_BUSY_RECEIPTS: AtomicU64 = AtomicU64::new(0);
+
+fn trace_win32k_preentry_busy(
+    stage: win32k_glue::Win32kPreEntryBusyStage,
+    owner: nt_user_callback::SharedPageProvisionalIdentity,
+    cleared: bool,
+    returned: Option<bool>,
+) {
+    let count = WIN32K_PREENTRY_BUSY_RECEIPTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if !(count <= 8 || count.is_power_of_two()) {
+        return;
+    }
+    print_str(b"[w32k-preentry-busy] stage/dispatch/ssn/pi/pid/gen/tid/badge/cleared/attempted/returned=");
+    for value in [
+        stage as u64, owner.dispatch_id, owner.request_ssn, u64::from(owner.client.pi),
+        owner.client.pid, owner.client.generation, owner.client.tid, owner.client.badge,
+        u64::from(cleared), u64::from(returned.is_some()), u64::from(returned == Some(true)),
+    ] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 #[inline(never)]
 pub(super) unsafe fn syscall_win32k_route(
     lp: &mut LoopState<'_>,
@@ -3979,26 +4003,21 @@ pub(super) unsafe fn syscall_win32k_route(
             cleared &= root_page_reservation.as_mut()
                 .is_some_and(|reservation| reservation.cancel_no_effect(arg_owner).is_ok());
             drop(root_page_reservation.take());
-            print_str(b"[w32k-preentry-busy] stage/dispatch/ssn/cleared=");
-            for value in [stage as u64, dispatch_id, lp.msg.m0, u64::from(cleared)] {
-                print_u64(value);
-                print_str(b"/");
-            }
-            print_str(b"\n");
-            if cleared {
-                let returned = crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_win32k_delivery(
+            let returned = cleared.then(||
+                crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_win32k_delivery(
                     local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
                     lp.msg.mi, lp.msg.m0, preentry_ticket,
-                );
-                if returned.is_ok() {
-                    let fault_ep = lp.ingress.fault_ep;
-                    let received = receive(
-                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
-                        || local().reply_main_slot.load(Ordering::Relaxed),
-                    )?;
-                    (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
-                    return ControlFlow::Break(Turn::Next);
-                }
+                ));
+            trace_win32k_preentry_busy(stage, arg_owner, cleared,
+                returned.as_ref().map(Result::is_ok));
+            if returned.is_some_and(|result| result.is_ok()) {
+                let fault_ep = lp.ingress.fault_ep;
+                let received = receive(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
+                    || local().reply_main_slot.load(Ordering::Relaxed),
+                )?;
+                (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+                return ControlFlow::Break(Turn::Next);
             }
             // Any uncertain scope or stale physical ticket retains the Reply.
             let _ = fence_win32k_handoff_caller(
