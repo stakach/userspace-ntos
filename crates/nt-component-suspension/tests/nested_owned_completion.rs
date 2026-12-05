@@ -187,6 +187,15 @@ fn another_terminal_effect_with_parked_reply_does_not_invalidate_pending_close()
 }
 
 #[test]
+fn two_effect_owners_cannot_share_one_physical_reply() {
+    let rows = [FIRST_PENDING, EffectRow {
+        owner: Owner { reply: FIRST_PENDING.owner.reply, ..SECOND },
+        ..SECOND_PENDING
+    }];
+    assert_eq!(owned_rows(&rows, &rows, false), NestedChildRedrive::Uncertain);
+}
+
+#[test]
 fn another_reply_requires_exact_ack_before_it_can_coexist_with_pending_close() {
     let rows = [FIRST_PENDING, EffectRow {
         phase: NestedOwnedEffectPhase::ReplyEntered,

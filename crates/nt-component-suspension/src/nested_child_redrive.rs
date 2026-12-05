@@ -70,6 +70,34 @@ pub struct NestedOwnedEffectRow<Route, Dispatch, Kind> {
     pub reply_phase: NestedRetainedReplyPhase,
 }
 
+/// One directory publication retained across a nested broker pass. The reservation includes
+/// the native request identity when a backend effect has actually entered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NestedOwnedPublicationRow<Route, Dispatch, Canonical, Reservation> {
+    pub owner: NestedOwnedCompletion<Route, Dispatch>,
+    pub canonical_reservation: Canonical,
+    pub reservation: Reservation,
+    pub phase: NestedOwnedPublicationPhase,
+    pub reply_phase: NestedRetainedReplyPhase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedOwnedPublicationPhase {
+    Start,
+    BusyNoEffect,
+    PendingEffect,
+    ReadyReply,
+    ReplyEntered,
+    Indeterminate,
+}
+
+/// Evidence from the selected row's one native attempt, not a phase label inferred later.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedPublicationObservation {
+    CertifiedNoEffect,
+    PolledPendingEffect,
+}
+
 fn same_effect_identity<Route: Eq, Dispatch: Eq, Kind: Eq>(
     left: &NestedOwnedEffectRow<Route, Dispatch, Kind>,
     right: &NestedOwnedEffectRow<Route, Dispatch, Kind>,
@@ -102,6 +130,28 @@ fn owned_effect_reply_is_safe<Route, Dispatch, Kind>(
 /// observed Pending row must survive, every selected row must retain its object and physical
 /// completion owner, and no other row may hide an uncertain native effect or Reply send.
 /// Row order is irrelevant because the broker rotates its scan cursor.
+fn effect_rows_stable<Route: Eq, Dispatch: Eq, Kind: Eq>(
+    before: &[NestedOwnedEffectRow<Route, Dispatch, Kind>],
+    after: &[NestedOwnedEffectRow<Route, Dispatch, Kind>],
+) -> bool {
+    if before.len() != after.len() { return false; }
+    for (index, selected) in before.iter().enumerate() {
+        // A Reply or canonical object cannot be used as authority for two effect rows.
+        if before[index + 1..].iter().any(|other|
+            selected.owner == other.owner || selected.owner.reply == other.owner.reply
+                || selected.object_identity == other.object_identity)
+        {
+            return false;
+        }
+        let mut matches = after.iter().filter(|current| same_effect_identity(selected, current));
+        let Some(current) = matches.next() else { return false; };
+        if matches.next().is_some() || !owned_effect_reply_is_safe(selected, current) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn nested_child_redrive_for_owned_effect_rows<Route: Eq, Dispatch: Eq, Kind: Eq>(
     progressed: bool,
     refused_admission: bool,
@@ -112,7 +162,7 @@ pub fn nested_child_redrive_for_owned_effect_rows<Route: Eq, Dispatch: Eq, Kind:
 ) -> NestedChildRedrive {
     if progressed { return NestedChildRedrive::Progressed; }
     if refused_admission { return NestedChildRedrive::Waiting; }
-    if uncertain_publication || before.is_empty() || before.len() != after.len() {
+    if uncertain_publication || before.is_empty() || !effect_rows_stable(before, after) {
         return NestedChildRedrive::Uncertain;
     }
     let Some(observed) = observed else { return NestedChildRedrive::Uncertain; };
@@ -122,20 +172,68 @@ pub fn nested_child_redrive_for_owned_effect_rows<Route: Eq, Dispatch: Eq, Kind:
     {
         return NestedChildRedrive::Uncertain;
     }
+    NestedChildRedrive::OwnedPending
+}
+
+/// Classify a selected directory publication only after the broker has authenticated the
+/// canonical no-effect or pending-request receipt and its retained service Reply.
+pub fn nested_child_redrive_for_owned_publication_rows<
+    Route: Eq, Dispatch: Eq, Canonical: Eq, Reservation: Eq, Kind: Eq,
+>(
+    progressed: bool,
+    before: &[NestedOwnedPublicationRow<Route, Dispatch, Canonical, Reservation>],
+    after: &[NestedOwnedPublicationRow<Route, Dispatch, Canonical, Reservation>],
+    observed: Option<(NestedOwnedCompletion<Route, Dispatch>, NestedPublicationObservation)>,
+    effects_before: &[NestedOwnedEffectRow<Route, Dispatch, Kind>],
+    effects_after: &[NestedOwnedEffectRow<Route, Dispatch, Kind>],
+) -> NestedChildRedrive {
+    if progressed { return NestedChildRedrive::Progressed; }
+    if before.is_empty() || before.len() != after.len()
+        || !effect_rows_stable(effects_before, effects_after)
+    {
+        return NestedChildRedrive::Uncertain;
+    }
     for (index, selected) in before.iter().enumerate() {
-        // A Reply or canonical object cannot be used as authority for two effect rows.
         if before[index + 1..].iter().any(|other|
-            selected.owner == other.owner || selected.object_identity == other.object_identity)
+            selected.owner == other.owner || selected.owner.reply == other.owner.reply
+                || selected.canonical_reservation == other.canonical_reservation)
+            || effects_before.iter().any(|effect|
+                selected.owner == effect.owner || selected.owner.reply == effect.owner.reply)
         {
             return NestedChildRedrive::Uncertain;
         }
-        let mut matches = after.iter().filter(|current| same_effect_identity(selected, current));
+        let mut matches = after.iter().filter(|current|
+            selected.owner == current.owner
+                && selected.canonical_reservation == current.canonical_reservation
+                && selected.reservation == current.reservation);
         let Some(current) = matches.next() else { return NestedChildRedrive::Uncertain; };
-        if matches.next().is_some() || !owned_effect_reply_is_safe(selected, current) {
+        if matches.next().is_some() || selected.phase != current.phase
+            || selected.phase == NestedOwnedPublicationPhase::Indeterminate
+        {
             return NestedChildRedrive::Uncertain;
         }
+        let reply_safe = match selected.phase {
+            NestedOwnedPublicationPhase::ReplyEntered =>
+                matches!(selected.reply_phase, NestedRetainedReplyPhase::ReplyEntered
+                    | NestedRetainedReplyPhase::Acknowledged)
+                    && current.reply_phase == NestedRetainedReplyPhase::Acknowledged,
+            _ => selected.reply_phase == NestedRetainedReplyPhase::Parked
+                && current.reply_phase == NestedRetainedReplyPhase::Parked,
+        };
+        if !reply_safe { return NestedChildRedrive::Uncertain; }
     }
-    NestedChildRedrive::OwnedPending
+    let Some((owner, observation)) = observed else { return NestedChildRedrive::Uncertain; };
+    let phase = match observation {
+        NestedPublicationObservation::CertifiedNoEffect => NestedOwnedPublicationPhase::BusyNoEffect,
+        NestedPublicationObservation::PolledPendingEffect => NestedOwnedPublicationPhase::PendingEffect,
+    };
+    if !before.iter().any(|row| row.owner == owner && row.phase == phase) {
+        return NestedChildRedrive::Uncertain;
+    }
+    match observation {
+        NestedPublicationObservation::CertifiedNoEffect => NestedChildRedrive::Waiting,
+        NestedPublicationObservation::PolledPendingEffect => NestedChildRedrive::OwnedPending,
+    }
 }
 
 impl From<bool> for NestedChildRedrive {

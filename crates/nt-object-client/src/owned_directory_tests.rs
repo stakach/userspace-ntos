@@ -105,6 +105,7 @@ fn uncertain_directory_create_retains_exact_request_until_terminal_completion() 
         DirectoryOwnedOutcome::Indeterminate(pending) => pending,
         _ => panic!("request must remain retained"),
     };
+    let exact_request = pending.identity();
     assert_eq!(client.backend_mut().sent, 1);
     assert!(matches!(client.create_directory_handle_owned(None, &name,
         AccessMask::GENERIC_ALL, ObjAttrFlags::CASE_INSENSITIVE),
@@ -115,9 +116,11 @@ fn uncertain_directory_create_retains_exact_request_until_terminal_completion() 
         DirectoryOwnedOutcome::Indeterminate(pending) => pending,
         _ => panic!("other request must be retained"),
     };
+    assert_ne!(exact_request, other_pending.identity());
     assert!(other.poll_directory_handle_owned(&pending).is_none());
     assert!(client.poll_directory_handle_owned(&other_pending).is_none());
     assert!(client.poll_directory_handle_owned(&pending).is_none());
+    assert_eq!(pending.identity(), exact_request);
     assert_eq!(client.backend_mut().sent, 1);
     let result = match client.poll_directory_handle_owned(&pending).unwrap() {
         DirectoryOwnedTerminal::Success(result) => result,
@@ -127,6 +130,7 @@ fn uncertain_directory_create_retains_exact_request_until_terminal_completion() 
     assert!(result.created);
     assert_eq!(client.backend_mut().sent, 1);
     assert!(client.poll_directory_handle_owned(&pending).is_none());
+    assert_eq!(pending.identity(), exact_request);
 }
 
 #[test]
