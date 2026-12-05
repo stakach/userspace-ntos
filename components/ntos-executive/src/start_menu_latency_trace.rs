@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nt_hosted_runtime::{
     CallToken, HandlerState, OpenCallPhase, ReplyKey, ReplyReceipt, RuntimeSample, SettledState, SpanOwner, StartMenuPhase,
     StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuPositionObservation,
-    StartMenuRequest, StartThreadCallTiming, TimingIntervalKind, TimingRefusal,
+    StartMenuRequest, StartThreadCallTiming, TimingIntervalKind, TimingRefusal, TimingSnapshot,
 };
 
 const RUNTIME_ROWS: usize = 4;
@@ -567,6 +567,63 @@ fn print_cutoff_open_file_census(owner: SpanOwner, badge: u64,
     }
 }
 
+fn print_last_reply_to_position(snapshot: &TimingSnapshot<CALL_TOP>, positioned_hwnd: u64) {
+    let owner = snapshot.owner;
+    let badge = snapshot.badge;
+    let request_dispatch_id = snapshot.request_dispatch_id;
+    print_str(b"[start-menu-call-timing] last-reply-to-position pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd=");
+    for value in [
+        owner.process_index as u64,
+        owner.process_generation,
+        owner.thread_id,
+        owner.thread_generation,
+        badge,
+        request_dispatch_id,
+        positioned_hwnd,
+    ] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"menu-role-verified=0 classification=");
+    if let Some(gap) = snapshot.last_confirmed_reply_to_position
+        .filter(|gap| gap.outcome != SettledState::Uncertain)
+    {
+        let token = gap.token;
+        print_str(b"confirmed ssn=0x");
+        print_hex_u64(token.ssn() as u64);
+        print_str(b" ordinal=");
+        print_u64(token.ordinal());
+        print_str(b" admission=");
+        print_u64(token.reply_key().admission_sequence());
+        print_str(b" reply=0x");
+        print_hex_u64(token.reply_key().reply());
+        print_str(b" from-100ns=");
+        print_u64(gap.from_100ns);
+        print_str(b" to-100ns=");
+        print_u64(gap.to_100ns);
+        print_str(b" duration-ms=");
+        print_u64(gap.duration_100ns() / 10_000);
+        print_str(b" outcome=");
+        print_str(match gap.outcome {
+            SettledState::Terminal => b"terminal",
+            SettledState::Pending => b"pending",
+            SettledState::Uncertain => b"unclassified",
+        });
+    } else {
+        print_str(b"unclassified reason=");
+        print_str(if snapshot.open_calls != 0 {
+            b"open-call"
+        } else if snapshot.coverage_lost {
+            b"coverage-lost"
+        } else if snapshot.last_confirmed_reply_to_position.is_some() {
+            b"uncertain-outcome"
+        } else {
+            b"no-qualifying-final-reply"
+        });
+    }
+    print_str(b"\n");
+}
+
 fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
     positioned_hwnd: u64, at_100ns: u64) {
     print_cutoff_open_file_census(owner, badge, request_dispatch_id, at_100ns);
@@ -588,6 +645,7 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
             *entry = None;
         }
     }
+    print_last_reply_to_position(&snapshot, positioned_hwnd);
     print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms/missing-exact-admissions/early-exits=");
     for value in [
         owner.process_index as u64,
