@@ -1636,6 +1636,66 @@ class InteractionRunnerTests(unittest.TestCase):
                              for events, _ in batches for event in events),
                          "a Start retry never credits the absent search caret")
 
+    def test_kvm_47504608734_console_title_rearm_uses_captured_ocr(self):
+        # Probe 07 captured an absent Start search box and this exact OCR title
+        # while the original 60-second deadline still had time for one retry.
+        titles = (
+            ("‘C\\Windows\\system32\\cmd.exe", 1),
+            ("CAWindows\\system32\\cmd.exe", 1),
+            ("C:AWindows\\system32\\cmd.exe", 0),
+            ("C\\Windows\\system32\\notepad.exe", 0),
+        )
+        for title, expected_rearms in titles:
+            with self.subTest(title=title), tempfile.TemporaryDirectory() as directory:
+                clock = FakeClock()
+                performed, captured = [], []
+                log = Path(directory) / "interaction.jsonl"
+                script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                                       "steps": [
+                                           {"name": "baseline", "actions": [],
+                                            "wait_seconds": 0},
+                                           {"name": "start-menu", "actions": [
+                                               {"verified_click": [28, 743]}],
+                                            "wait_seconds": 60,
+                                            "readiness_poll_seconds": 2}]})
+
+                def perform(batches):
+                    performed.append(batches)
+                    clock.now += sum(pause for _events, pause in batches)
+
+                def absent(name):
+                    return VisualProof(False, title,
+                                       "Start menu search box not visible",
+                                       name, name + "-sha")
+
+                runner = InteractionRunner(
+                    script, perform, captured.append, log, clock,
+                    checks={"start-menu": absent},
+                    cursor_probe=lambda _before, name, target:
+                    CursorProof(target, name, name + "-sha", (11, 20), 90))
+                runner.arm(0)
+                runner.advance(0)
+                original_deadline = runner.step_deadline
+                clock.now = runner.next_at
+                runner.advance(clock.now)
+
+                self.assertLess(clock.now, original_deadline)
+                self.assertEqual(runner.start_rearms, expected_rearms)
+                receipts = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(sum(entry["event"] == "rearm" for entry in receipts),
+                                 expected_rearms)
+                self.assertEqual(sum(event["type"] == "btn" and event["data"]["down"]
+                                     for batches in performed for events, _ in batches
+                                     for event in events), 1,
+                                 "rearm must request a fresh measured Start click")
+                if expected_rearms:
+                    clock.now = runner.next_at
+                    runner.advance(clock.now)
+                    self.assertEqual(sum(event["type"] == "btn" and event["data"]["down"]
+                                         for batches in performed for events, _ in batches
+                                         for event in events), 2)
+                self.assertEqual(runner.step_deadline, original_deadline)
+
     def test_retried_start_without_visual_proof_halts_without_search_input(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [

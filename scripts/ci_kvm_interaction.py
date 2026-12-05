@@ -78,7 +78,8 @@ MAX_SEARCH_RESULT_REARMS = 1  # a scene change may invalidate the result once pe
 MAX_START_REARMS = 1  # one measured reopen after a console appears with no Start target
 SEARCH_RESULT_REARM_PAUSE = 0.3
 START_CONSOLE_TITLE = re.compile(
-    r"(?im)^[^\w\r\n]{0,3}[a-z]:?\\Windows\\system32\\cmd\.exe[ \t]*$"
+    # KVM 47504608734 OCR read the drive-root slash as `A` in `CAWindows`.
+    r"(?im)^[^\w\r\n]{0,3}[a-z](?::?\\|A)Windows\\system32\\cmd\.exe[ \t]*$"
 )
 # The Start search caret blinks. Sample the neutral, pre-click framebuffer for
 # a short finite interval before attempting a cursor measurement over its edit.
