@@ -157,12 +157,31 @@ struct ProbeIdentity {
     roi: nt_video_miniport::scanout_roi::ScanoutRoi,
     geometry: (u64, u64, u64, u64),
     scanout: u64,
+    surface_points: Option<[nt_video_miniport::scanout_roi::SurfaceProbePoint;
+        nt_video_miniport::scanout_roi::SURFACE_SAMPLE_COUNT]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PaintProbePermit {
+    pub(crate) hdc: u64,
+    pub(crate) dispatch: u64,
+    pub(crate) expected_origin: [i32; 2],
+    pub(crate) points: Option<[nt_video_miniport::scanout_roi::SurfaceProbePoint;
+        nt_video_miniport::scanout_roi::SURFACE_SAMPLE_COUNT]>,
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceReadback {
+    dispatch: u64,
+    hdc: u64,
+    colors: [Option<u32>; nt_video_miniport::scanout_roi::SURFACE_SAMPLE_COUNT],
 }
 
 struct ProbeMemory {
     identity: Option<ProbeIdentity>,
     before: [u32; MAX_SCANOUT_PIXELS],
     after: [u32; MAX_SCANOUT_PIXELS],
+    surface: Option<SurfaceReadback>,
 }
 
 struct ProbeSlot {
@@ -177,15 +196,16 @@ static SCANOUT_PROBE: ProbeSlot = ProbeSlot {
     transform_attempted: AtomicBool::new(false),
     memory: UnsafeCell::new(ProbeMemory {
         identity: None, before: [0; MAX_SCANOUT_PIXELS], after: [0; MAX_SCANOUT_PIXELS],
+        surface: None,
     }),
 };
 
 /// Only the root-authenticated, same-text, owned-HDC scanout slot may authorize a
-/// provider-local transform read. The provider independently certifies the physical
+/// provider-local paint read. The provider independently certifies the physical
 /// request owner; the two identities must agree before the HDC crosses this boundary.
 pub(crate) fn transform_probe_hdc(
     dispatch: u64, hwnd: u64, owner: Option<nt_user_callback::ProviderPageIdentity>,
-) -> Option<u64> {
+) -> Option<PaintProbePermit> {
     SCANOUT_PROBE.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
     let probe = unsafe { (*SCANOUT_PROBE.memory.get()).identity };
     let Some(probe) = probe.filter(|probe| probe.dispatch == dispatch) else {
@@ -216,7 +236,36 @@ pub(crate) fn transform_probe_hdc(
         }
         return None;
     }
-    Some(probe.witness.hdc)
+    Some(PaintProbePermit {
+        hdc: probe.witness.hdc, dispatch,
+        expected_origin: [probe.witness.client_rect[0], probe.witness.client_rect[1]],
+        points: probe.surface_points,
+    })
+}
+
+/// The provider writes only value results to the shared diagnostic slot. The
+/// root later compares them with its own framebuffer mapping at settlement.
+pub(crate) fn submit_surface_readback(
+    permit: PaintProbePermit,
+    colors: [Option<u32>; nt_video_miniport::scanout_roi::SURFACE_SAMPLE_COUNT],
+) {
+    if SCANOUT_PROBE.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let memory = unsafe { &mut *SCANOUT_PROBE.memory.get() };
+    if memory.identity.is_some_and(|probe| probe.dispatch == permit.dispatch
+        && probe.witness.hdc == permit.hdc && probe.surface_points == permit.points)
+        && memory.surface.is_none() {
+        memory.surface = Some(SurfaceReadback {
+            dispatch: permit.dispatch, hdc: permit.hdc, colors,
+        });
+    }
+    SCANOUT_PROBE.busy.store(false, Ordering::Release);
+}
+
+pub(crate) fn surface_probe_refusal(dispatch: u64, reason: &'static str) {
+    emit(format_args!("[explorer-text-paint] phase=surface-probe-refused dispatch={} reason={}",
+        dispatch, reason));
 }
 
 pub(crate) fn transform_probe_result(dispatch: u64, result: Result<[u32; 6], &'static str>) {
@@ -254,7 +303,8 @@ fn scanout_geometry() -> Option<((u64, u64, u64, u64), u64)> {
 }
 
 fn scanout_probe_pre(key: TextTraceCaller, dispatch: u64,
-                     candidate: TextTraceCandidate, hdc: u64) {
+                     candidate: TextTraceCandidate, hdc: u64,
+                     paint: GdiTextPaintMetadata) {
     if SCANOUT_PROBE.attempted.swap(true, Ordering::AcqRel) { return; }
     let Some(witness) = begin_paint_witness() else {
         emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=witness-unavailable", dispatch));
@@ -304,7 +354,22 @@ fn scanout_probe_pre(key: TextTraceCaller, dispatch: u64,
         emit(format_args!("[explorer-text-paint] phase=scanout-refused dispatch={} reason=unstable-pre", dispatch));
         return;
     }
-    memory.identity = Some(ProbeIdentity { caller: key, dispatch, witness, roi, geometry, scanout });
+    let surface_points = match paint.pdy_advances {
+        nt_user_callback::GdiPdyAdvances::Valid { count, pairs }
+            if u32::from(count) == paint.chars && paint.x >= 0
+                && paint.y == 0 && paint.viewport_origin == [0, 0]
+                && pairs.iter().take(count as usize).all(|pair| pair[0] > 0 && pair[1] == 0) => {
+            let width = pairs.iter().take(count as usize)
+                .try_fold(0u64, |sum, pair| sum.checked_add(pair[0] as u64));
+            width.and_then(|width| nt_video_miniport::scanout_roi::checked_surface_probe_points(
+                roi, paint.x as u64, width))
+        }
+        _ => None,
+    };
+    memory.identity = Some(ProbeIdentity {
+        caller: key, dispatch, witness, roi, geometry, scanout, surface_points,
+    });
+    memory.surface = None;
     SCANOUT_PROBE.busy.store(false, Ordering::Release);
     emit(format_args!("[explorer-text-paint] phase=scanout-pre dispatch={} client-rect={:?} paint-rect={:?} pixels={}",
         dispatch, witness.client_rect, witness.paint_rect, width * height));
@@ -320,10 +385,12 @@ fn scanout_probe_settle(key: TextTraceCaller, dispatch: u64, ssn: u64,
         SCANOUT_PROBE.busy.store(false, Ordering::Release);
         return;
     };
+    let surface = memory.surface.take();
     if probe.caller != key || probe.dispatch != dispatch || ssn != 0x1018
         || status != 1 || receipt.failed_flushes != 0 || receipt.records == 0 {
         if probe.dispatch != dispatch {
             memory.identity = Some(probe);
+            memory.surface = surface;
         } else {
             memory.before.fill(0);
         }
@@ -374,6 +441,24 @@ fn scanout_probe_settle(key: TextTraceCaller, dispatch: u64, ssn: u64,
                 != unsafe { core::ptr::read_volatile((probe.scanout as *const u32).add(pixel)) };
         }
     }
+    let surface_counts = surface.and_then(|surface| {
+        let points = probe.surface_points?;
+        if surface.dispatch != dispatch || surface.hdc != probe.witness.hdc {
+            return None;
+        }
+        let mut matched = 0u64;
+        let mut different = 0u64;
+        let mut unknown = 0u64;
+        for (point, color) in points.iter().zip(surface.colors) {
+            match color {
+                Some(color) if nt_video_miniport::scanout_roi::colorref_matches_xrgb(
+                    color, memory.after[point.roi_index]) => matched += 1,
+                Some(_) => different += 1,
+                None => unknown += 1,
+            }
+        }
+        Some((matched, different, unknown))
+    });
     memory.before.fill(0);
     memory.after.fill(0);
     SCANOUT_PROBE.busy.store(false, Ordering::Release);
@@ -382,6 +467,13 @@ fn scanout_probe_settle(key: TextTraceCaller, dispatch: u64, ssn: u64,
     } else {
         emit(format_args!("[explorer-text-paint] phase=scanout-settled dispatch={} changed={} extent={:?}",
             dispatch, changes, if changes == 0 { None } else { Some(extent) }));
+        if let Some((matched, different, unknown)) = surface_counts {
+            emit(format_args!("[explorer-text-paint] phase=surface-scanout dispatch={} sampled={} matched={} different={} unknown={}",
+                dispatch, nt_video_miniport::scanout_roi::SURFACE_SAMPLE_COUNT,
+                matched, different, unknown));
+        } else {
+            emit(format_args!("[explorer-text-paint] phase=surface-scanout-refused dispatch={} reason=no-exact-readback", dispatch));
+        }
     }
 }
 
@@ -618,7 +710,7 @@ pub(crate) fn batch_pre(
         emit(format_args!("[explorer-text-paint] phase=pre-dispatch-dc-preflight scope=shared-table epoch={} ordinal={} dispatch={} hdc={:#x} result={}",
             candidate.epoch, candidate.ordinal, dispatch, hdc, preflight.as_str()));
         if ssn == 0x1018 && preflight == GdiDcTablePreflight::Owned {
-            scanout_probe_pre(key, dispatch, candidate, hdc);
+            scanout_probe_pre(key, dispatch, candidate, hdc, paint);
             return true;
         }
     }

@@ -131,3 +131,54 @@ fn exact_owned_hdc_clip_box_is_read_after_batch_flush_before_end_paint() {
     assert!(TRACE.contains("complexity"));
     assert!(TRACE.contains("rect"));
 }
+
+#[test]
+fn bounded_surface_pixels_cross_only_the_exact_paint_probe_boundary() {
+    // The pinned LiberNT amd64 table registers GdiGetPixel(HDC, INT, INT)
+    // at 0x10c3. The provider may query its own DC, but only root may read
+    // the executive's framebuffer mapping and compare pixel values.
+    let dispatch = PROVIDER.split("let mut flushed_records = 0u32;")
+        .nth(1).expect("user batch flush path")
+        .split("trace_ntuser_real_return(").next().expect("provider dispatch boundary");
+    ordered(dispatch, &["dispatch_gdi_batch_flush_callout(",
+        "transform_probe_hdc(", "probe_gdi_dc_origin(", "probe_gdi_get_pixel(",
+        "trace_selected_win32k_return("]);
+
+    let origin = PROVIDER.split("unsafe fn probe_gdi_dc_origin(")
+        .nth(1).expect("provider-local origin witness")
+        .split("unsafe fn ").next().expect("next provider helper");
+    assert!(origin.contains("0x1073"));
+    assert!(origin.contains("checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_DC_POINT, 3)"));
+    assert!(origin.contains("GDI_GET_DC_ORG: u64 = 6"));
+    assert!(origin.contains("let mut origin = [0i32; 2]"));
+    assert!(origin.contains("origin.as_mut_ptr() as u64"));
+    assert!(!origin.contains("FB_VADDR"));
+    assert!(dispatch.contains("origin == permit.expected_origin"));
+    assert!(dispatch.contains("identity_transform"));
+    assert!(dispatch.contains("samples_in_clip"));
+
+    let probe = PROVIDER.split("unsafe fn probe_gdi_get_pixel(")
+        .nth(1).expect("scoped provider GetPixel query")
+        .split("unsafe fn ").next().expect("next provider helper");
+    assert!(probe.contains("0x10c3"));
+    assert!(probe.contains("checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_PIXEL, 3)"));
+    assert!(probe.contains("teb-context-changed"));
+    assert!(probe.contains("call_win32k_pe("));
+    assert!(!probe.contains("FB_VADDR"), "provider cannot read root-only framebuffer mapping");
+    assert!(PROVIDER.contains("matches!(clip, Ok((2, rect))"),
+        "a complex region's bounding box does not prove samples are visible");
+
+    let gate = TRACE.split("pub(crate) fn transform_probe_hdc(")
+        .nth(1).expect("exact owned-HDC gate")
+        .split("pub(crate) fn transform_probe_result(")
+        .next().expect("gate boundary");
+    for check in ["owner.dispatch_id == dispatch", "owner.client_pi == probe.caller.pi",
+        "owner.process_generation == probe.caller.process_generation",
+        "owner.thread_id == probe.caller.tid", "owner.client_badge == probe.caller.badge",
+        "witness == Some(probe.witness)"] {
+        assert!(gate.contains(check), "missing exact owner guard: {check}");
+    }
+    assert!(TRACE.contains("checked_surface_probe_points("));
+    assert!(TRACE.contains("phase=surface-scanout"));
+    assert!(TRACE.contains("SURFACE_SAMPLE_COUNT"));
+}

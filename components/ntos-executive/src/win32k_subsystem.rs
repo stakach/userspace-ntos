@@ -18047,15 +18047,50 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     let paint_window_valid = paint_stage_valid && resolve_window_handle(a0) != 0;
     let handler_owner = authenticated_page_owner();
     if user_origin && ssn == 0x1018 && flushed_records != 0 {
-        if let Some(hdc) = crate::explorer_text_paint_trace::transform_probe_hdc(
+        if let Some(permit) = crate::explorer_text_paint_trace::transform_probe_hdc(
             header.dispatch_id, a0, handler_owner,
         ) {
-            crate::explorer_text_paint_trace::transform_probe_result(
-                header.dispatch_id, probe_gdi_world_to_device_transform(hdc, teb_context),
-            );
-            crate::explorer_text_paint_trace::clip_probe_result(
-                header.dispatch_id, probe_gdi_get_app_clip_box(hdc, teb_context),
-            );
+            let transform = probe_gdi_world_to_device_transform(permit.hdc, teb_context);
+            let clip = probe_gdi_get_app_clip_box(permit.hdc, teb_context);
+            crate::explorer_text_paint_trace::transform_probe_result(header.dispatch_id, transform);
+            crate::explorer_text_paint_trace::clip_probe_result(header.dispatch_id, clip);
+            if let Some(points) = permit.points {
+                let identity_transform = matches!(transform,
+                    Ok([0x3f80_0000, 0, 0, 0x3f80_0000, 0, 0]));
+                // A complex region's bounding box can contain holes.
+                let samples_in_clip = matches!(clip, Ok((2, rect)) if
+                    points.iter().all(|point| point.logical_x >= rect[0]
+                        && point.logical_x < rect[2] && point.logical_y >= rect[1]
+                        && point.logical_y < rect[3]));
+                if !identity_transform || !samples_in_clip {
+                    crate::explorer_text_paint_trace::surface_probe_refusal(
+                        header.dispatch_id, "dc-transform-or-clip");
+                } else {
+                    match probe_gdi_dc_origin(permit.hdc, teb_context) {
+                        Ok(origin) if origin == permit.expected_origin => {
+                            let mut colors =
+                                [None; nt_video_miniport::scanout_roi::SURFACE_SAMPLE_COUNT];
+                            for (index, point) in points.iter().enumerate() {
+                                match probe_gdi_get_pixel(
+                                    permit.hdc, point.logical_x, point.logical_y, teb_context,
+                                ) {
+                                    Ok(color) => colors[index] = Some(color),
+                                    Err(reason) => {
+                                        crate::explorer_text_paint_trace::surface_probe_refusal(
+                                            header.dispatch_id, reason);
+                                        break;
+                                    }
+                                }
+                            }
+                            crate::explorer_text_paint_trace::submit_surface_readback(permit, colors);
+                        }
+                        Ok(_) => crate::explorer_text_paint_trace::surface_probe_refusal(
+                            header.dispatch_id, "dc-origin-mismatch"),
+                        Err(reason) => crate::explorer_text_paint_trace::surface_probe_refusal(
+                            header.dispatch_id, reason),
+                    }
+                }
+            }
         }
     }
     trace_selected_win32k_return(b"owner", ssn, header.dispatch_id, 0,
@@ -18344,6 +18379,80 @@ unsafe fn probe_gdi_get_app_clip_box(
         return Err("native-query-failed");
     }
     Ok((complexity, rect))
+}
+
+/// Certify that logical (0, 0) of this exact paint DC is the authenticated
+/// client rectangle's screen origin before comparing any surface pixel.
+unsafe fn probe_gdi_dc_origin(
+    hdc: u64, teb_context: u64,
+) -> Result<[i32; 2], &'static str> {
+    // Pinned LiberNT amd64 service list: GdiGetDCPoint(HDC, UINT, PPOINTL).
+    const SSN_NT_GDI_GET_DC_POINT: u64 = 0x1073;
+    const GDI_GET_DC_ORG: u64 = 6;
+    if hdc == 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_DC_POINT, 3)?;
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let mut origin = [0i32; 2];
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[hdc, GDI_GET_DC_ORG, origin.as_mut_ptr() as u64])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged || result == 0 {
+        return Err("native-query-failed");
+    }
+    Ok(origin)
+}
+
+/// Read a handful of points from the exact paint DC after its GDI batch was
+/// consumed. GetPixel allocates a temporary 1x1 surface, so the caller bounds
+/// the count and never retries an uncertain query. No framebuffer mapping is
+/// accessed from this provider lane.
+unsafe fn probe_gdi_get_pixel(
+    hdc: u64, x: i32, y: i32, teb_context: u64,
+) -> Result<u32, &'static str> {
+    // Pinned LiberNT amd64 service list: GdiGetPixel(HDC, INT, INT).
+    const SSN_NT_GDI_GET_PIXEL: u64 = 0x10c3;
+    if hdc == 0 || x < 0 || y < 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_PIXEL, 3)?;
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[hdc, x as u32 as u64, y as u32 as u64])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged {
+        return Err("teb-context-changed");
+    }
+    let color = result as u32;
+    if color == u32::MAX {
+        return Err("native-query-failed");
+    }
+    Ok(color)
 }
 
 unsafe fn dispatch_win32_job_callout(job: u64, callout_type: u32, data: u64) -> u64 {
