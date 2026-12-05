@@ -4553,14 +4553,20 @@ pub(super) unsafe fn syscall_win32k_route(
                     print_str(b"\n");
                 }
                 st = 0;
-            } else if explorer_gui_client {
-                published_char_output = nt_user_callback::published_char_message(
-                    lp.msg.m0, st, direct_provider_output_len, output,
+            } else {
+                trace_copied_mouse_move(
+                    &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                    dispatch_id, lp.msg.m0, st, direct_provider_output_len, output,
                 );
-                if published_char_output.is_some() {
-                    published_char_unit = nt_user_callback::published_char_code_unit(
+                if explorer_gui_client {
+                    published_char_output = nt_user_callback::published_char_message(
                         lp.msg.m0, st, direct_provider_output_len, output,
                     );
+                    if published_char_output.is_some() {
+                        published_char_unit = nt_user_callback::published_char_code_unit(
+                            lp.msg.m0, st, direct_provider_output_len, output,
+                        );
+                    }
                 }
             }
         }

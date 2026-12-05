@@ -36,6 +36,8 @@ mod irql;
 mod local_sync;
 #[path = "win32k_provider_wait_context.rs"]
 mod provider_wait_context;
+#[path = "win32k_cursor_probe.rs"]
+mod cursor_probe;
 #[path = "win32k_source_irp.rs"]
 mod source_irp;
 #[path = "win32k_source_irp_aux.rs"]
@@ -15388,7 +15390,6 @@ const USER32_CB_LOADDEFAULTCURSORS: u32 = 3;
 // LRESULT at Result (offset 0x38). See WINDOWPROC_CALLBACK_ARGUMENTS (callback.h:21): x64 layout is
 // Proc@0 IsAnsiProc@8 Wnd@0x10 Msg@0x18 wParam@0x20 lParam@0x28 lParamBufferSize@0x30 Result@0x38.
 const USER32_CB_WINDOWPROC: u32 = 0;
-#[cfg(any())]
 const WPCA_MSG: u64 = 0x18; // UINT Msg
 const WPCA_RESULT: u64 = 0x38; // LRESULT Result
                                // WINDOWPROC_CALLBACK_ARGUMENTS x64 layout invariant (callback.h:21): Proc@0 IsAnsiProc@8 Wnd@0x10
@@ -15502,6 +15503,17 @@ extern "win64" fn s_ke_user_mode_callback_rendezvous(
         let Some(callback_request_context) = callback_request_context_for_request(&request) else {
             return 0xC000_000Du32 as i32;
         };
+        let set_cursor_hwnd = if api == USER32_CB_WINDOWPROC && input_len >= 0x40
+            && read_unaligned(core::ptr::addr_of!((*frame).payload[WPCA_MSG as usize]) as *const u32) == 0x0020
+        {
+            Some(read_unaligned(core::ptr::addr_of!((*frame).payload[0x10]) as *const u64))
+        } else { None };
+        if let Some(hwnd) = set_cursor_hwnd {
+            cursor_probe::trace_set_cursor_callback(
+                nt_user_callback::CursorProbeStage::CallbackIntent,
+                callback_request_context, request.callback_id, hwnd, 0,
+            );
+        }
 
         // ★ THE NESTING SEAM, on the `Call` transport (`docs/transport-migration.md` §3.4).
         //
@@ -15576,6 +15588,13 @@ extern "win64" fn s_ke_user_mode_callback_rendezvous(
             && !flush_returned_callback_gdi_batch(callback_request_context, frame, request, reply)
         {
             return 0xC000_000Du32 as i32;
+        }
+        if let Some(hwnd) = set_cursor_hwnd.filter(|_| client_returned && reply.output_length >= 0x40) {
+            cursor_probe::trace_set_cursor_callback(
+                nt_user_callback::CursorProbeStage::ProviderResumed,
+                callback_request_context, request.callback_id, hwnd,
+                read_unaligned(core::ptr::addr_of!((*frame).payload[WPCA_RESULT as usize]) as *const u64),
+            );
         }
 
         let buf = core::ptr::addr_of!((*frame).payload) as u64;
@@ -18115,6 +18134,13 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     }
     trace_selected_win32k_return(b"owner", ssn, header.dispatch_id, 0,
                              handler_owner, false, None, false);
+    if ssn == 0x1019 && request_kind == WIN32K_REQUEST_SSDT {
+        cursor_probe::trace_set_cursor(
+            nt_user_callback::CursorProbeStage::SetEntered,
+            client_pi, process_id, generation, thread_id,
+            header.dispatch_id, a0, 0,
+        );
+    }
     let mut handler_return = None;
     let result = if ssn == SSN_WIN32_JOB_USER_HANDLE {
         dispatch_win32_job_user_handle(
@@ -18142,6 +18168,13 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         handler_return = outcome.handler_return;
         outcome.result
     };
+    if ssn == 0x1019 && request_kind == WIN32K_REQUEST_SSDT {
+        cursor_probe::trace_set_cursor(
+            nt_user_callback::CursorProbeStage::SetReturned,
+            client_pi, process_id, generation, thread_id,
+            header.dispatch_id, a0, result,
+        );
+    }
     if let Some(seeded) = last_error_view {
         let after = read_volatile(
             (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *const u32,
@@ -18197,6 +18230,13 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             (a0 + WIN32K_MESSAGE_STAGE_OUTPUT_LENGTH_OFFSET) as *mut u64,
             u64::from(output_length),
         );
+        if matches!(ssn, nt_user_callback::NTUSER_GET_MESSAGE_SSN
+            | nt_user_callback::NTUSER_PEEK_MESSAGE_SSN) {
+            cursor_probe::trace_message_handler_return(
+                ssn, result, output_length, a0, client_pi, process_id, generation,
+                thread_id, header.dispatch_id,
+            );
+        }
     }
     if paint_stage_valid {
         let probed_bytes = read_volatile(

@@ -3899,6 +3899,62 @@ fn live_gui_caller_role(
     nt_handler.live_execution_role(pi)
 }
 
+/// #605: a raw mouse-class receipt does not identify the USER queue that consumed a move.
+/// Observe only a complete Get/Peek MSG after its successful copyout to the same live caller.
+pub(crate) fn trace_copied_mouse_move(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    published_len: u32,
+    output: &[u8],
+) {
+    static TRACES: AtomicU64 = AtomicU64::new(0);
+    let Some(caller) = caller.filter(|caller| {
+        caller.pi() == pi && u64::from(caller.thread().thread_id()) == tid
+            && caller.badge() == badge
+    }) else { return };
+    if live_gui_caller_role(nt_handler, Some(caller), pi).is_none() {
+        return;
+    }
+    let Some(mouse) = nt_user_callback::published_mouse_move_message(
+        ssn, result, published_len, output,
+    ) else { return };
+    let process = caller.process();
+    let generation = match process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+        | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+    };
+    crate::cursor_owner_ledger::record(nt_user_callback::CursorProbeEvent {
+        key: nt_user_callback::CursorProbeKey {
+            pi: pi as u64, pid: process.pid as u64, generation, tid,
+            hwnd: mouse.hwnd, queue: 0, exact: false,
+        },
+        stage: if ssn == nt_user_callback::NTUSER_GET_MESSAGE_SSN {
+            nt_user_callback::CursorProbeStage::CopiedGetMove
+        } else {
+            nt_user_callback::CursorProbeStage::CopiedPeekMove
+        },
+        dispatch: dispatch_id, callback: 0, cursor: 0, value: mouse.time as u64,
+        auxiliary: (mouse.x as u32 as u64) | ((mouse.y as u32 as u64) << 32),
+    });
+    let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 512 && !n.is_power_of_two() {
+        return;
+    }
+    print_str(b"[cursor-owner-msg] copied n/ssn/pi/pid/gen/tid/badge/dispatch/hwnd/time/x/y=");
+    for value in [n, ssn, pi as u64, process.pid as u64, generation, tid, badge,
+        dispatch_id, mouse.hwnd, mouse.time as u64, mouse.x as u32 as u64,
+        mouse.y as u32 as u64] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn process_completed_user_callback_outer_dispatch(
     nt_handler: &mut ExecNtHandler,
     completion_pi: usize,
@@ -4002,6 +4058,14 @@ unsafe fn process_completed_user_callback_outer_dispatch(
                 print_str(b"\n");
             }
             return CompletedEffect::Uncertain;
+        }
+        if output_len != 0 {
+            trace_copied_mouse_move(
+                nt_handler, dispatch.logical_caller, completion_pi, completion_tid,
+                completion_badge, dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+                dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                &dispatch.arg_snapshot[..output_len],
+            );
         }
         if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
             copied_char_output = nt_user_callback::published_char_message(

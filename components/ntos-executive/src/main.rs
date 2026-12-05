@@ -118,6 +118,7 @@ mod ntoskrnl_classpnp_rtl;
 mod hosted_driver_nls_exports;
 mod server;
 mod service_sec_image;
+mod cursor_owner_ledger;
 mod wal_fold_cadence;
 mod volume_lazy_flush;
 mod outer_native_io;

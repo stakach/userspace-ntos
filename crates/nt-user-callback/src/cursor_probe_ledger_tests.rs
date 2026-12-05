@@ -1,0 +1,143 @@
+use crate::{CursorProbeEvent, CursorProbeKey, CursorProbeLedger, CursorProbeStage, CursorRecord};
+
+#[test]
+fn pinned_handle_generation_validation_refuses_changed_handle() {
+    use crate::cursor_probe_handle_generation_matches as matches;
+    let current = 0x0033_0020;
+    assert!(matches(current, current));
+    assert!(matches(0x0000_0020, current));
+    assert!(matches(0xffff_0020, current));
+    assert!(!matches(0x0032_0020, current));
+    assert!(!matches(0x0033_0022, current));
+    assert!(!matches(0x1_0033_0020, current));
+}
+
+#[test]
+fn exact_queue_snapshot_retains_cursor_object_beyond_raw_print_cap() {
+    let ledger = CursorProbeLedger::<1>::new();
+    let mut sample = event(exact());
+    sample.cursor = 0xdead_beef;
+    assert_eq!(ledger.try_record(sample), CursorRecord::Inserted);
+    assert_eq!(
+        ledger.snapshot().unwrap().rows[0].unwrap().event.cursor,
+        0xdead_beef
+    );
+}
+
+#[test]
+fn same_owner_keeps_last_message_callback_and_set_cursor_separately() {
+    let ledger = CursorProbeLedger::<3>::new();
+    for stage in [
+        CursorProbeStage::HandlerGetMove,
+        CursorProbeStage::CallbackReturned,
+        CursorProbeStage::SetReturned,
+    ] {
+        let mut sample = event(exact());
+        sample.stage = stage;
+        assert_eq!(ledger.try_record(sample), CursorRecord::Inserted);
+    }
+    let snapshot = ledger.snapshot().unwrap();
+    assert_eq!(snapshot.rows.iter().flatten().count(), 3);
+    assert_eq!(snapshot.evictions, 0);
+}
+
+fn event(key: CursorProbeKey) -> CursorProbeEvent {
+    CursorProbeEvent {
+        key,
+        stage: CursorProbeStage::CallbackReturned,
+        dispatch: 7,
+        callback: 9,
+        cursor: 0,
+        value: 1,
+        auxiliary: 2,
+    }
+}
+
+fn exact() -> CursorProbeKey {
+    CursorProbeKey {
+        pi: 25,
+        pid: 616,
+        generation: 21,
+        tid: 620,
+        hwnd: 0x10002_0033,
+        queue: 0x1000_8888,
+        exact: true,
+    }
+}
+
+#[test]
+fn changed_generation_thread_queue_or_handle_never_inherits_exact_cursor_owner() {
+    let first = exact();
+    for changed in [
+        CursorProbeKey {
+            generation: 22,
+            ..first
+        },
+        CursorProbeKey { tid: 684, ..first },
+        CursorProbeKey {
+            queue: 0x1000_9999,
+            ..first
+        },
+        CursorProbeKey {
+            hwnd: 0x20002_0033,
+            ..first
+        },
+        CursorProbeKey {
+            exact: false,
+            ..first
+        },
+    ] {
+        assert!(!first.same_exact_owner(changed));
+    }
+    let ledger = CursorProbeLedger::<8>::new();
+    assert_eq!(ledger.try_record(event(first)), CursorRecord::Inserted);
+    assert_eq!(
+        ledger.try_record(event(CursorProbeKey {
+            generation: 22,
+            ..first
+        })),
+        CursorRecord::Inserted
+    );
+    assert_eq!(
+        ledger.try_record(event(CursorProbeKey {
+            queue: 0x1000_9999,
+            ..first
+        })),
+        CursorRecord::Inserted
+    );
+    assert_eq!(
+        ledger.try_record(event(CursorProbeKey {
+            hwnd: 0x20002_0033,
+            ..first
+        })),
+        CursorRecord::Inserted
+    );
+    let snapshot = ledger.snapshot().unwrap();
+    assert_eq!(snapshot.rows.iter().flatten().count(), 4);
+    assert_eq!(snapshot.evictions, 0);
+}
+
+#[test]
+fn collision_eviction_and_invalid_owner_make_coverage_loss_explicit() {
+    let ledger = CursorProbeLedger::<1>::new();
+    assert_eq!(ledger.try_record(event(exact())), CursorRecord::Inserted);
+    let changed = CursorProbeKey {
+        hwnd: 0x20002_0033,
+        ..exact()
+    };
+    assert_eq!(ledger.try_record(event(changed)), CursorRecord::Evicted);
+    let invalid = CursorProbeKey {
+        generation: 0,
+        ..exact()
+    };
+    assert_eq!(ledger.try_record(event(invalid)), CursorRecord::Invalid);
+    ledger.force_busy_for_test();
+    assert_eq!(ledger.try_record(event(changed)), CursorRecord::Collision);
+    assert!(ledger.snapshot().is_none());
+    ledger.clear_busy_for_test();
+    let snapshot = ledger.snapshot().unwrap();
+    assert_eq!(snapshot.evictions, 1);
+    assert_eq!(snapshot.invalid, 1);
+    assert_eq!(snapshot.collisions, 1);
+    assert_eq!(snapshot.rows[0].unwrap().event.key, changed);
+}

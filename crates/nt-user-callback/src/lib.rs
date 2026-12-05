@@ -1,6 +1,12 @@
 #![no_std]
 
 mod message_output;
+mod cursor_probe_ledger;
+pub use cursor_probe_ledger::{cursor_probe_handle_generation_matches,
+    CursorProbeEvent, CursorProbeKey, CursorProbeLedger,
+    CursorProbeRow, CursorProbeSnapshot, CursorProbeStage, CursorRecord};
+#[cfg(test)]
+mod cursor_probe_ledger_tests;
 mod dispatch_return;
 mod deferred_completion;
 pub use deferred_completion::{decide_completed_callback, CompletedCallbackAction, CompletedEffect};
@@ -39,7 +45,8 @@ mod windowproc;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
     message_dispatch_returned_message, published_char_message, published_char_code_unit,
-    published_left_button_message,
+    published_left_button_message, published_mouse_move_message,
+    handler_returned_mouse_move_message,
     staged_dispatch_char_message, PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
 };
 mod text_paint_trace;

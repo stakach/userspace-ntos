@@ -22,7 +22,8 @@ fn immediate_char_arm_follows_exact_successful_client_copyback_and_arg_settlemen
     let copyback = IMMEDIATE.split("if ok && !sc.redirected_user_callback && msg_returns_to_client {")
         .nth(1).expect("direct MSG copyback");
     ordered(copyback, &["direct_provider_output_len as usize == WIN32K_MSG_BYTES",
-        "img_spawn::client_copyout_mapped(", "} else if explorer_gui_client {",
+        "img_spawn::client_copyout_mapped(", "} else {",
+        "trace_copied_mouse_move(", "if explorer_gui_client {",
         "published_char_message(", "published_char_code_unit("]);
     ordered(IMMEDIATE, &["published_char_message(",
         "crate::win32k_arg_capture::complete_dispatch(",
