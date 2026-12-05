@@ -23,6 +23,18 @@ typedef struct {
     int edit_class, menu_class;
 } MenuIdentity;
 
+typedef struct {
+    uintptr_t hwnd;
+    uint32_t tid, pid;
+} MenuForegroundIdentity;
+
+static inline int menu_foreground_stable(MenuForegroundIdentity before,
+                                         MenuForegroundIdentity after) {
+    return before.hwnd && before.tid && before.pid
+        && before.hwnd == after.hwnd && before.tid == after.tid
+        && before.pid == after.pid;
+}
+
 static inline int menu_identity_valid(MenuIdentity identity) {
     return identity.shell && identity.shell_pid && identity.edit_class == 1
         && identity.menu_class == 1

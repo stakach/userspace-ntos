@@ -11,6 +11,45 @@ OBSERVER = ROOT / "tests" / "native" / "focus_observer"
 
 
 class MenuObserverPolicyTests(unittest.TestCase):
+    def test_foreground_snapshot_requires_stable_hwnd_tid_and_pid(self):
+        # Foreground can change while the menu's alpha/style APIs execute.
+        # A reused HWND in a different thread must remain unknown too.
+        source = r"""
+#include "menu_observer_policy.h"
+
+int main(void) {
+    MenuForegroundIdentity console = {0x600fc, 784, 780};
+    MenuForegroundIdentity explorer = {0x30100, 632, 628};
+    MenuForegroundIdentity wrong_tid = {0x600fc, 785, 780};
+    MenuForegroundIdentity wrong_pid = {0x600fc, 784, 781};
+    MenuForegroundIdentity no_owner = {0x600fc, 0, 780};
+    MenuForegroundIdentity no_pid = {0x600fc, 784, 0};
+    MenuForegroundIdentity no_window = {0, 0, 0};
+    if (!menu_foreground_stable(console, console)) return 1;
+    if (menu_foreground_stable(console, explorer)) return 2;
+    if (menu_foreground_stable(console, wrong_tid)) return 3;
+    if (menu_foreground_stable(console, wrong_pid)) return 4;
+    if (menu_foreground_stable(console, no_owner)) return 5;
+    if (menu_foreground_stable(console, no_pid)) return 6;
+    if (menu_foreground_stable(no_window, no_window)) return 7;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            c_file = path / "foreground.c"
+            executable = path / "foreground"
+            c_file.write_text(source)
+            compiled = subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(OBSERVER), str(c_file), "-o", str(executable)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run([str(executable)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0,
+                             f"foreground identity failed at case {result.returncode}")
+
     def test_sampling_cadence_is_fast_only_during_zero_or_progress(self):
         source = r"""
 #include "menu_observer_policy.h"
@@ -179,6 +218,9 @@ int main(void) {
         self.assertIn("menu_class_is_start_menu2(", source)
         self.assertIn("if (menu_observer_sample_due(&menu_policy, sequence))", source)
         self.assertIn("current.focus != menu_policy.owner.edit", source)
+        self.assertGreaterEqual(source.count("GetForegroundWindow()"), 2)
+        self.assertIn("menu_foreground_stable(", source)
+        self.assertIn('" foreground_tid="', source)
         self.assertNotIn("SetLayeredWindowAttributes", source)
         self.assertNotIn("SetForegroundWindow", source)
 

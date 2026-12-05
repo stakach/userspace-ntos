@@ -74,11 +74,10 @@ typedef struct {
 } Sample;
 
 typedef struct {
-    int api_ok, visible, style_known, alpha_known;
+    int api_ok, visible, style_known, alpha_known, foreground_known;
     ULONG exstyle, flags;
     uint8_t alpha;
-    ULONG_PTR foreground;
-    ULONG foreground_pid;
+    MenuForegroundIdentity foreground;
 } MenuRead;
 
 static MenuIdentity menu_identity_now(HANDLE edit, HANDLE menu) {
@@ -110,9 +109,10 @@ static MenuIdentity menu_identity_now(HANDLE edit, HANDLE menu) {
 static MenuRead read_menu_state(HANDLE menu) {
     MenuRead state = {0};
     HANDLE foreground = GetForegroundWindow();
-    state.foreground = (ULONG_PTR)foreground;
+    state.foreground.hwnd = (ULONG_PTR)foreground;
     if (foreground)
-        GetWindowThreadProcessId(foreground, &state.foreground_pid);
+        state.foreground.tid = GetWindowThreadProcessId(
+            foreground, &state.foreground.pid);
     state.visible = IsWindowVisible(menu) != 0;
     if (!state.visible) {
         state.api_ok = 1;
@@ -179,11 +179,14 @@ static void emit_menu_sample(ULONG sequence, MenuIdentity expected,
     out = state.alpha_known && result.phase != MENU_REFUSED
         ? hex_pointer(out, state.flags) : append(out, "unknown");
     out = append(out, " foreground=");
-    out = result.phase == MENU_REFUSED ? append(out, "unknown")
-        : hex_pointer(out, state.foreground);
+    out = result.phase == MENU_REFUSED || !state.foreground_known
+        ? append(out, "unknown") : hex_pointer(out, state.foreground.hwnd);
+    out = append(out, " foreground_tid=");
+    out = result.phase == MENU_REFUSED || !state.foreground_known
+        ? append(out, "unknown") : decimal(out, state.foreground.tid);
     out = append(out, " foreground_pid=");
-    out = result.phase == MENU_REFUSED ? append(out, "unknown")
-        : decimal(out, state.foreground_pid);
+    out = result.phase == MENU_REFUSED || !state.foreground_known
+        ? append(out, "unknown") : decimal(out, state.foreground.pid);
     *out = 0;
     emit(line);
 }
@@ -404,6 +407,15 @@ void WinMainCRTStartup(void) {
             if (menu_identity_stable(menu_policy.owner, before)) {
                 state = read_menu_state(menu);
                 after = menu_identity_now(edit, menu);
+                HANDLE foreground_after = GetForegroundWindow();
+                MenuForegroundIdentity last_foreground = {
+                    .hwnd = (ULONG_PTR)foreground_after,
+                };
+                if (foreground_after)
+                    last_foreground.tid = GetWindowThreadProcessId(
+                        foreground_after, &last_foreground.pid);
+                state.foreground_known = menu_foreground_stable(
+                    state.foreground, last_foreground);
             }
             MenuObservation observation = menu_observer_observe(
                 &menu_policy, sequence, after, state.api_ok, state.visible,
