@@ -21,4 +21,9 @@ IMPORT_ANCHOR WindowFromPoint
 IMPORT_ANCHOR GetWindowThreadProcessId
 IMPORT_ANCHOR GetClassNameW
 IMPORT_ANCHOR GetWindowRect
+IMPORT_ANCHOR GetParent
+IMPORT_ANCHOR IsWindowVisible
+IMPORT_ANCHOR GetWindowLongPtrW
+IMPORT_ANCHOR GetLayeredWindowAttributes
+IMPORT_ANCHOR GetForegroundWindow
 IMPORT_ANCHOR SendMessageTimeoutW

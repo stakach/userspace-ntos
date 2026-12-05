@@ -6,4 +6,9 @@ WindowFromPoint
 GetWindowThreadProcessId
 GetClassNameW
 GetWindowRect
+GetParent
+IsWindowVisible
+GetWindowLongPtrW
+GetLayeredWindowAttributes
+GetForegroundWindow
 SendMessageTimeoutW

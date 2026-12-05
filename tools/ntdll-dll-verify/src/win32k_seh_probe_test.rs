@@ -34,6 +34,11 @@ fn focus_observer_contract() -> ImportContract {
         ("user32.dll", "GetWindowThreadProcessId"),
         ("user32.dll", "GetClassNameW"),
         ("user32.dll", "GetWindowRect"),
+        ("user32.dll", "GetParent"),
+        ("user32.dll", "IsWindowVisible"),
+        ("user32.dll", "GetWindowLongPtrW"),
+        ("user32.dll", "GetLayeredWindowAttributes"),
+        ("user32.dll", "GetForegroundWindow"),
         ("user32.dll", "SendMessageTimeoutW"),
     ]
     .into_iter()
@@ -141,13 +146,18 @@ mod tests {
     #[test]
     fn focus_observer_imports_only_proven_release_apis_and_our_ntdll() {
         let imports = focus_observer_contract();
-        assert_eq!(imports.len(), 13);
+        assert_eq!(imports.len(), 18);
         assert!(process_receipt_contract().is_subset(&imports));
         assert!(imports.contains(&("ntdll.dll", "NtDelayExecution")));
         assert!(imports.contains(&("user32.dll", "GetGUIThreadInfo")));
         assert!(imports.contains(&("user32.dll", "GetShellWindow")));
         assert!(imports.contains(&("user32.dll", "GetClassNameW")));
         assert!(imports.contains(&("user32.dll", "GetWindowRect")));
+        assert!(imports.contains(&("user32.dll", "GetParent")));
+        assert!(imports.contains(&("user32.dll", "IsWindowVisible")));
+        assert!(imports.contains(&("user32.dll", "GetWindowLongPtrW")));
+        assert!(imports.contains(&("user32.dll", "GetLayeredWindowAttributes")));
+        assert!(imports.contains(&("user32.dll", "GetForegroundWindow")));
         assert!(imports.contains(&("user32.dll", "SendMessageTimeoutW")));
         assert!(imports.contains(&("kernel32.dll", "GetLastError")));
         assert!(imports.contains(&("kernel32.dll", "SetLastError")));

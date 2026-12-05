@@ -1,6 +1,7 @@
-/* Windowless Explorer search diagnostic. It observes focus and text; it changes neither. */
+/* Windowless Explorer search diagnostic. It observes focus, text and menu state. */
 #include "fixture.h"
 #include "focus_sampling_policy.h"
+#include "menu_observer_policy.h"
 
 typedef FocusEditRect RECT;
 typedef FocusEditPoint POINT;
@@ -25,6 +26,11 @@ IMPORT HANDLE NTAPI GetShellWindow(void);
 IMPORT ULONG NTAPI GetWindowThreadProcessId(HANDLE, ULONG *);
 IMPORT int NTAPI GetClassNameW(HANDLE, WCHAR *, int);
 IMPORT int NTAPI GetWindowRect(HANDLE, RECT *);
+IMPORT HANDLE NTAPI GetParent(HANDLE);
+IMPORT int NTAPI IsWindowVisible(HANDLE);
+IMPORT intptr_t NTAPI GetWindowLongPtrW(HANDLE, int);
+IMPORT int NTAPI GetLayeredWindowAttributes(HANDLE, ULONG *, uint8_t *, ULONG *);
+IMPORT HANDLE NTAPI GetForegroundWindow(void);
 IMPORT intptr_t NTAPI SendMessageTimeoutW(HANDLE, ULONG, ULONG_PTR, intptr_t,
                                            ULONG, ULONG, ULONG_PTR *);
 IMPORT ULONG NTAPI GetLastError(void);
@@ -38,6 +44,7 @@ IMPORT NTSTATUS NTAPI NtDelayExecution(unsigned char, int64_t *);
 #define ERROR_TIMEOUT 1460u
 #define TEXT_CAPACITY 64u
 #define QUERY_TIMEOUT_MS 75u
+#define GWL_EXSTYLE (-20)
 #define SAMPLE_INTERVAL_100NS (-1000000LL)
 #define MAX_BASELINE_ATTEMPTS 300u
 #define MAX_SAMPLES 12000u
@@ -65,6 +72,121 @@ typedef struct {
     int exact;
     int gui_ok;
 } Sample;
+
+typedef struct {
+    int api_ok, visible, style_known, alpha_known;
+    ULONG exstyle, flags;
+    uint8_t alpha;
+    ULONG_PTR foreground;
+    ULONG foreground_pid;
+} MenuRead;
+
+static MenuIdentity menu_identity_now(HANDLE edit, HANDLE menu) {
+    MenuIdentity identity = {0};
+    HANDLE shell = GetShellWindow();
+    identity.shell = (ULONG_PTR)shell;
+    if (shell) GetWindowThreadProcessId(shell, &identity.shell_pid);
+    identity.edit = (ULONG_PTR)edit;
+    identity.menu = (ULONG_PTR)menu;
+    if (edit) {
+        identity.parent = (ULONG_PTR)GetParent(edit);
+        identity.edit_tid = GetWindowThreadProcessId(edit, &identity.edit_pid);
+        WCHAR class_name[16] = {0};
+        int length = GetClassNameW(edit, class_name,
+                                   sizeof(class_name) / sizeof(class_name[0]));
+        identity.edit_class = length > 0 && focus_class_is_edit(class_name, (ULONG)length);
+    }
+    if (menu) {
+        identity.menu_tid = GetWindowThreadProcessId(menu, &identity.menu_pid);
+        WCHAR class_name[16] = {0};
+        int length = GetClassNameW(menu, class_name,
+                                   sizeof(class_name) / sizeof(class_name[0]));
+        identity.menu_class = length > 0 &&
+            menu_class_is_start_menu2(class_name, (ULONG)length);
+    }
+    return identity;
+}
+
+static MenuRead read_menu_state(HANDLE menu) {
+    MenuRead state = {0};
+    HANDLE foreground = GetForegroundWindow();
+    state.foreground = (ULONG_PTR)foreground;
+    if (foreground)
+        GetWindowThreadProcessId(foreground, &state.foreground_pid);
+    state.visible = IsWindowVisible(menu) != 0;
+    if (!state.visible) {
+        state.api_ok = 1;
+        return state;
+    }
+    SetLastError(0);
+    intptr_t style = GetWindowLongPtrW(menu, GWL_EXSTYLE);
+    if (!style && GetLastError()) return state;
+    state.exstyle = (ULONG)style;
+    state.style_known = 1;
+    if (state.exstyle & MENU_WS_EX_LAYERED) {
+        ULONG color_key = 0;
+        if (!GetLayeredWindowAttributes(menu, &color_key, &state.alpha,
+                                        &state.flags)) return state;
+        state.alpha_known = 1;
+    }
+    state.api_ok = 1;
+    return state;
+}
+
+static const char *menu_phase_name(MenuPhase phase) {
+    switch (phase) {
+    case MENU_REFUSED: return "refused";
+    case MENU_HIDDEN: return "hidden";
+    case MENU_STYLE_MISMATCH: return "style-mismatch";
+    case MENU_ALPHA_ZERO: return "alpha-zero";
+    case MENU_ALPHA_ZERO_STALLED: return "alpha-zero-stalled";
+    case MENU_ALPHA_PROGRESS: return "alpha-progress";
+    case MENU_ALPHA_NONZERO: return "alpha-nonzero";
+    case MENU_OPAQUE: return "opaque";
+    default: return "unknown";
+    }
+}
+
+static const char *menu_refusal_name(MenuRefusalReason reason) {
+    return reason == MENU_REFUSAL_IDENTITY ? "identity" :
+           reason == MENU_REFUSAL_API ? "api" : "none";
+}
+
+static void emit_menu_sample(ULONG sequence, MenuIdentity expected,
+                             MenuIdentity observed, MenuRead state,
+                             MenuObservation result) {
+    char line[512], *out = append(line, "[menu-observer] SAMPLE seq=");
+    out = decimal(out, sequence);
+    out = append(out, " menu="); out = hex_pointer(out, expected.menu);
+    out = append(out, " edit="); out = hex_pointer(out, expected.edit);
+    out = append(out, " parent="); out = hex_pointer(out, observed.parent);
+    out = append(out, " shell="); out = hex_pointer(out, observed.shell);
+    out = append(out, " shell_pid="); out = decimal(out, observed.shell_pid);
+    out = append(out, " menu_pid="); out = decimal(out, observed.menu_pid);
+    out = append(out, " edit_pid="); out = decimal(out, observed.edit_pid);
+    out = append(out, " phase="); out = append(out, menu_phase_name(result.phase));
+    out = append(out, " reason="); out = append(out, menu_refusal_name(result.reason));
+    out = append(out, " visible=");
+    out = append(out, result.phase == MENU_REFUSED ? "unknown" :
+                      state.visible ? "1" : "0");
+    out = append(out, " exstyle=");
+    out = state.style_known && result.phase != MENU_REFUSED
+        ? hex_pointer(out, state.exstyle) : append(out, "unknown");
+    out = append(out, " alpha=");
+    out = state.alpha_known && result.phase != MENU_REFUSED
+        ? decimal(out, state.alpha) : append(out, "unknown");
+    out = append(out, " flags=");
+    out = state.alpha_known && result.phase != MENU_REFUSED
+        ? hex_pointer(out, state.flags) : append(out, "unknown");
+    out = append(out, " foreground=");
+    out = result.phase == MENU_REFUSED ? append(out, "unknown")
+        : hex_pointer(out, state.foreground);
+    out = append(out, " foreground_pid=");
+    out = result.phase == MENU_REFUSED ? append(out, "unknown")
+        : decimal(out, state.foreground_pid);
+    *out = 0;
+    emit(line);
+}
 
 static enum TextState failed_text_message(void) {
     return GetLastError() == ERROR_TIMEOUT ? TEXT_TIMEOUT : TEXT_ERROR;
@@ -254,11 +376,42 @@ void WinMainCRTStartup(void) {
     emit(ready);
     emit_sample(0, previous);
 
+    MenuObserverPolicy menu_policy = {0};
     for (ULONG sequence = 1; sequence < MAX_SAMPLES; ++sequence) {
         sleep_sample_interval();
         Sample current = sample_gui(&policy, sequence);
         if (changed(current, previous) || sequence % PERIODIC_RECEIPT_SAMPLES == 0)
             emit_sample(sequence, current);
+        if (current.auth == AUTH_STABLE && current.focus &&
+            (!menu_policy.armed || current.focus != menu_policy.owner.edit ||
+             current.shell != menu_policy.owner.shell ||
+             current.shell_pid != menu_policy.owner.shell_pid)) {
+            HANDLE edit = (HANDLE)current.focus;
+            MenuIdentity candidate = menu_identity_now(edit, GetParent(edit));
+            if (candidate.shell == current.shell &&
+                candidate.shell_pid == current.shell_pid &&
+                candidate.edit == current.focus &&
+                candidate.edit_tid == current.focus_tid &&
+                candidate.edit_pid == current.focus_pid)
+                menu_observer_retain(&menu_policy, candidate);
+        }
+        if (menu_observer_sample_due(&menu_policy, sequence)) {
+            HANDLE edit = (HANDLE)menu_policy.owner.edit;
+            HANDLE menu = (HANDLE)menu_policy.owner.menu;
+            MenuIdentity before = menu_identity_now(edit, menu);
+            MenuRead state = {0};
+            MenuIdentity after = before;
+            if (menu_identity_stable(menu_policy.owner, before)) {
+                state = read_menu_state(menu);
+                after = menu_identity_now(edit, menu);
+            }
+            MenuObservation observation = menu_observer_observe(
+                &menu_policy, sequence, after, state.api_ok, state.visible,
+                state.exstyle, state.alpha, state.flags);
+            if (observation.emit)
+                emit_menu_sample(sequence, menu_policy.owner, after, state,
+                                 observation);
+        }
         previous = current;
     }
     emit("[focus-observer] END SAMPLE-LIMIT");

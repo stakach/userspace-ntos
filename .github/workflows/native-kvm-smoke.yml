@@ -265,6 +265,7 @@ jobs:
       - name: Verify bounded QEMU runner contracts
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_smoke_*.py' -v
+          python3 -m unittest scripts/tests/test_focus_sampling_policy.py scripts/tests/test_menu_observer_policy.py
           python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_class_output_receipts.py' -v
       - name: Restore verified LiberNT archive cache
         id: libernt-archive-cache
