@@ -979,7 +979,7 @@ impl<P> IoManager<P> {
     }
 
     /// Identify the exact current top eligible for a new attachment before entering a native
-    /// AddDevice call. A live IRP keeps the topology fixed until its terminal acknowledgement.
+    /// AddDevice call. Existing IRPs retain their captured stack when a new top is attached.
     pub fn can_attach_new_device_above(&self, target: DeviceId) -> Result<DeviceId, NtStatus> {
         let lower = match self.device(target) {
             Some(device) if !device.delete_pending => self
@@ -991,9 +991,6 @@ impl<P> IoManager<P> {
         };
         if self.device(lower).is_some_and(|device| device.delete_pending) {
             return Err(NtStatus::DELETE_PENDING);
-        }
-        if self.device_has_live_irps(lower) {
-            return Err(NtStatus::DEVICE_BUSY);
         }
         Ok(lower)
     }
@@ -1128,7 +1125,7 @@ impl<P> IoManager<P> {
             .any(|(_, irp)| irp.stack.iter().any(|location| location.device_id == id))
     }
 
-    /// Diagnostic witness for a Device stack mutation blocked by a live IRP.
+    /// Diagnostic witness for a live IRP retaining this device in its captured stack.
     pub fn attachment_live_irp_witness(&self, id: DeviceId) -> Option<IrpId> {
         self.irps.iter().find_map(|(irp_id, irp)| {
             irp.stack
@@ -4456,11 +4453,12 @@ mod tests {
     }
 
     #[test]
-    fn lower_stack_owner_exclusively_completes_cancels_and_acknowledges() {
+    fn attaching_above_live_irp_preserves_old_route_and_uses_new_top() {
         let mut om = io();
         let (lower_driver, lower_state) = pending_stack_driver(&mut om, "\\Driver\\AsyncLower");
         let (middle_driver, middle_state) = pending_stack_driver(&mut om, "\\Driver\\AsyncMiddle");
         let (top_driver, top_state) = pending_stack_driver(&mut om, "\\Driver\\AsyncTop");
+        let (filter_driver, filter_state) = pending_stack_driver(&mut om, "\\Driver\\AsyncFilter");
         let lower = om
             .create_device(
                 lower_driver,
@@ -4493,7 +4491,7 @@ mod tests {
             .unwrap();
         let late_filter = om
             .create_device(
-                top_driver,
+                filter_driver,
                 None,
                 DeviceType::UNKNOWN,
                 DeviceCharacteristics::empty(),
@@ -4529,16 +4527,50 @@ mod tests {
             other => panic!("expected pending stack request, got {other:?}"),
         };
         assert_eq!(top_state.borrow().seen[0], (top_driver, top, 0, 3, irp));
+        assert_eq!(om.can_attach_new_device_above(lower), Ok(top));
+        assert_eq!(om.attach_device_to_stack(late_filter, lower), Ok(top));
         assert_eq!(
-            om.attach_device_to_stack(late_filter, lower),
-            Err(NtStatus::DEVICE_BUSY)
+            om.irp(irp)
+                .unwrap()
+                .stack
+                .iter()
+                .map(|location| (location.driver_id, location.device_id))
+                .collect::<std::vec::Vec<_>>(),
+            [(top_driver, top), (middle_driver, middle), (lower_driver, lower)]
         );
-        assert_eq!(
-            om.can_attach_new_device_above(lower),
-            Err(NtStatus::DEVICE_BUSY)
-        );
+        assert!(filter_state.borrow().seen.is_empty());
         assert_eq!(om.detach_device_from_stack(top), Err(NtStatus::DEVICE_BUSY));
+        assert_eq!(om.detach_device_from_stack(late_filter), Err(NtStatus::DEVICE_BUSY));
         assert_eq!(om.can_delete_device(lower), Err(NtStatus::DELETE_PENDING));
+
+        let mut new_buffer = [0u8; 4];
+        let new_irp = match om
+            .build_and_dispatch_external_to_device(
+                client,
+                lower,
+                None,
+                0,
+                100,
+                major::IRP_MJ_DEVICE_CONTROL,
+                IoParameters::DeviceControl(DeviceControlParameters {
+                    ioctl_code: 0x222000,
+                    input_len: 4,
+                    output_len: 4,
+                }),
+                4,
+                4,
+                &mut new_buffer,
+            )
+            .unwrap()
+        {
+            ExternalDispatchResult::Pending { irp_id } => irp_id,
+            other => panic!("expected pending new-top request, got {other:?}"),
+        };
+        assert_eq!(
+            filter_state.borrow().seen.as_slice(),
+            &[(filter_driver, late_filter, 0, 4, new_irp)]
+        );
+        assert_eq!(top_state.borrow().seen.as_slice(), &[(top_driver, top, 0, 3, irp)]);
 
         let middle_frame =
             IoStackLocation::new(middle_driver, major::IRP_MJ_DEVICE_CONTROL, middle, None);
@@ -4586,6 +4618,7 @@ mod tests {
         assert_eq!(lower_state.borrow().cancelled, [irp]);
         assert!(middle_state.borrow().cancelled.is_empty());
         assert!(top_state.borrow().cancelled.is_empty());
+        assert!(filter_state.borrow().cancelled.is_empty());
         assert_eq!(om.pump(), 1);
         let completed = om.completed_irp(irp).unwrap();
         assert_eq!(
@@ -4600,12 +4633,22 @@ mod tests {
             (lower_driver, lower)
         );
         om.acknowledge_completed_irp(irp).unwrap();
-        assert_eq!(om.can_attach_new_device_above(lower), Ok(top));
-        assert_eq!(om.attach_device_to_stack(late_filter, lower), Ok(top));
-        assert_eq!(om.detach_device_from_stack(late_filter), Ok(top));
         assert_eq!(lower_state.borrow().acknowledged, [irp]);
         assert!(middle_state.borrow().acknowledged.is_empty());
         assert!(top_state.borrow().acknowledged.is_empty());
+        assert!(filter_state.borrow().acknowledged.is_empty());
+
+        om.cancel(client, new_irp).unwrap();
+        assert_eq!(filter_state.borrow().cancelled, [new_irp]);
+        assert_eq!(om.pump(), 1);
+        let completed = om.completed_irp(new_irp).unwrap();
+        assert_eq!(
+            (completed.completion_driver_id, completed.completion_device_id),
+            (filter_driver, late_filter)
+        );
+        om.acknowledge_completed_irp(new_irp).unwrap();
+        assert_eq!(filter_state.borrow().acknowledged, [new_irp]);
+        assert_eq!(om.detach_device_from_stack(late_filter), Ok(top));
     }
 
     #[test]
