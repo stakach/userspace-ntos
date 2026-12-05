@@ -374,6 +374,8 @@ struct Work {
     resources_claimed: bool,
     resources_committed: bool,
     awaiting_page_handoff: bool,
+    /// A kernel job keeps the full parent page on its runner stack, outside Hosted ServiceWait.
+    kernel_job_owner: Option<nt_user_host::provider_kernel_activation::KernelProviderCaller>,
     indeterminate: bool,
 }
 
@@ -685,7 +687,7 @@ unsafe fn finish_capture(
         event_claimed: false, event_signaled: false, event_barrier: None, ack_claimed: false,
         cancel_requested: false, cancellation_terminal: false,
         resources_claimed: false, resources_committed: false,
-        awaiting_page_handoff: false, indeterminate: false,
+        awaiting_page_handoff: false, kernel_job_owner: None, indeterminate: false,
     };
     if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -1489,9 +1491,14 @@ impl Work {
 
     unsafe fn retire(&mut self) -> bool {
         if !self.resources_committed || !self.reply_acked { return false; }
-        runtime::retire_stopped_acknowledged_retained_service(
+        if runtime::retire_stopped_acknowledged_retained_service(
             self.route, self.dispatch, self.reply, self.token,
-        ).expect("source IOCTL Reply retirement");
+        ).is_err() {
+            // An unexpected service phase has no retirement effect. Retain the Work and
+            // validated ACK as uncertain rather than dropping ownership through a panic.
+            self.indeterminate = true;
+            return false;
+        }
         super::hosted_kernel_win32k_source_admission::retire(
             self.route, self.source_address, self.source_ticket, self.source_generation,
         );
@@ -1767,6 +1774,118 @@ pub(crate) unsafe fn inline_terminal_state(
     work.terminal.is_some().then_some(Terminal::Unacknowledged)
 }
 
+/// Bind only the direct Work for the kernel job's observed service wait. The returned full
+/// source identity is retained by the runner; a recycled Vec slot or Reply cannot grant it.
+pub(crate) unsafe fn bind_kernel_job_source_work(
+    wait: crate::win32k_glue::ServiceWaitYield,
+    caller: nt_user_host::provider_kernel_activation::KernelProviderCaller,
+) -> Option<NestedIoctlKey> {
+    if caller.dispatch() != wait.dispatch { return None; }
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    let mut selected = None;
+    for (index, row) in rows.iter().enumerate() {
+        if row.as_ref().is_some_and(|work| {
+            work.route == wait.route && work.dispatch == wait.dispatch
+                && work.reply == wait.reply && work.token == wait.token
+        }) {
+            if selected.replace(index).is_some() { return None; }
+        }
+    }
+    let index = selected?;
+    if (&*core::ptr::addr_of!(EXECUTING)).contains(&index) { return None; }
+    let work = rows[index].as_mut()?;
+    if work.pending || work.discarding || work.indeterminate || work.terminal.is_none()
+        || work.terminal_acknowledged || work.awaiting_page_handoff
+        || work.kernel_job_owner.is_some()
+    { return None; }
+    let key = work.nested_terminal_key()?;
+    work.kernel_job_owner = Some(caller);
+    Some(key)
+}
+
+/// A refused page lend had no effect; remove only the marker installed by the same job.
+pub(crate) unsafe fn unbind_kernel_job_source_work(
+    key: NestedIoctlKey,
+    caller: nt_user_host::provider_kernel_activation::KernelProviderCaller,
+) -> bool {
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    let mut matches = rows.iter_mut().flatten().filter(|work|
+        work.nested_terminal_key() == Some(key) && work.kernel_job_owner == Some(caller));
+    let Some(work) = matches.next() else { return false; };
+    if work.terminal_acknowledged || work.awaiting_page_handoff || work.indeterminate
+        || matches.next().is_some()
+    { return false; }
+    work.kernel_job_owner = None;
+    true
+}
+
+impl Work {
+    fn kernel_job_page_handoff_ready(
+        &self,
+        key: NestedIoctlKey,
+        caller: nt_user_host::provider_kernel_activation::KernelProviderCaller,
+    ) -> bool {
+        self.nested_terminal_key() == Some(key) && self.kernel_job_owner == Some(caller)
+            && self.awaiting_page_handoff && self.terminal_acknowledged
+            && self.terminal_ack_receipt.is_some() && self.reply_acked
+            && self.resources_committed && !self.pending && !self.discarding
+            && !self.cancellation_terminal && !self.indeterminate
+    }
+}
+
+/// Terminal ACK alone does not grant the runner its page: every source effect and the exact
+/// validated receipt must be retained before it can restore and retire the Work.
+pub(crate) unsafe fn kernel_job_source_work_page_ready(
+    key: NestedIoctlKey,
+    caller: nt_user_host::provider_kernel_activation::KernelProviderCaller,
+) -> nt_user_host::provider_kernel_pump::KernelSourceTerminal {
+    use nt_user_host::provider_kernel_pump::KernelSourceTerminal as Terminal;
+    let mut matching = (&*core::ptr::addr_of!(WORK)).iter().enumerate().filter(|(_, row)|
+        row.as_ref().is_some_and(|work| work.nested_terminal_key() == Some(key)));
+    let Some((index, Some(work))) = matching.next() else { return Terminal::Indeterminate; };
+    if matching.next().is_some() || work.kernel_job_owner != Some(caller) {
+        return Terminal::Indeterminate;
+    }
+    if work.indeterminate { return Terminal::Indeterminate; }
+    if (&*core::ptr::addr_of!(EXECUTING)).contains(&index) {
+        return Terminal::Unacknowledged;
+    }
+    if work.kernel_job_page_handoff_ready(key, caller) {
+        Terminal::Acknowledged
+    } else {
+        Terminal::Unacknowledged
+    }
+}
+
+/// The kernel runner has already restored its exact parked page. Retire only the Work it
+/// bound before lending that page; a missing or mismatched receipt fences the continuation.
+pub(crate) unsafe fn retire_kernel_job_source_work(
+    key: NestedIoctlKey,
+    caller: nt_user_host::provider_kernel_activation::KernelProviderCaller,
+) -> Result<(), u32> {
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    let mut selected = None;
+    for (index, row) in rows.iter().enumerate() {
+        if row.as_ref().is_some_and(|work| work.nested_terminal_key() == Some(key)) {
+            if selected.replace(index).is_some() { return Err(nt_process::STATUS_INVALID_PARAMETER); }
+        }
+    }
+    let index = selected.ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    if (&*core::ptr::addr_of!(EXECUTING)).contains(&index)
+        || !rows[index].as_ref().is_some_and(|work|
+            work.kernel_job_page_handoff_ready(key, caller))
+        || runtime::dispatch(key.route).ok() != Some(key.dispatch)
+        || runtime::current_reply(key.route).ok() != Some(key.reply)
+    { return Err(nt_process::STATUS_INVALID_PARAMETER); }
+    let mut work = rows[index].take().ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    if !work.retire() {
+        rows[index] = Some(work);
+        return Err(nt_process::STATUS_UNSUCCESSFUL);
+    }
+    trace_direct_terminal_done(&work, false);
+    Ok(())
+}
+
 /// Select the exact retained inline terminal before lending the parent's shared page. The
 /// selection owns Work identity, not a Vec index that can be recycled while the parent parks.
 pub(crate) unsafe fn next_nested_terminal_selection(
@@ -1779,6 +1898,7 @@ pub(crate) unsafe fn next_nested_terminal_selection(
         let work = row.as_ref()?;
         if work.route != route || work.dispatch != dispatch || work.reply != reply
             || work.pending || work.discarding || work.indeterminate
+            || work.kernel_job_owner.is_some()
             || work.terminal.is_none() || work.terminal_acknowledged
             || !work.ready_for_nested_step()
         { return None; }
@@ -1803,7 +1923,7 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
         return (selection, NestedIoctlTerminalStep::Indeterminate);
     }
     if !(&*core::ptr::addr_of!(WORK))[index].as_ref()
-        .is_some_and(|work| work.ready_for_nested_step()) {
+        .is_some_and(|work| work.kernel_job_owner.is_none() && work.ready_for_nested_step()) {
         return (selection, NestedIoctlTerminalStep::PreEntryRetained);
     }
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
@@ -1907,6 +2027,9 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             || work.discarding || work.cancellation_terminal
         {
             work.indeterminate = true;
+        } else if work.kernel_job_owner.is_some() {
+            // The kernel-job runner owns the page on its stack. Keep this Work and its
+            // validated ACK until that exact runner restores the page and retires it.
         } else if let (Some(key), Some(ack)) =
             (work.nested_terminal_key(), work.terminal_ack_receipt.take())
         {

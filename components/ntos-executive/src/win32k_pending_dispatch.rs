@@ -1062,13 +1062,13 @@ pub(crate) unsafe fn park_kernel_job_publication(
         return None;
     }
     let page = try_capture_exact_shared_resume_snapshot(job.dispatch, job.client)?;
-    crate::win32k_shared_page_authority::audit_park(
+    crate::win32k_shared_page_authority::park_exact(
         nt_user_callback::SharedPageLeaseIdentity {
             dispatch: job.dispatch, client: shared_page_client_identity(job.client),
         },
-        page.lease_snapshot(job.client),
+        page.lease_snapshot(job.client)?,
         b"kernel-job-lend",
-    );
+    ).ok()?;
     core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), job.previous);
     Some(page)
 }

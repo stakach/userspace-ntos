@@ -13,6 +13,8 @@ use spawn_hosts::shared_ingress::owner::runtime as ingress;
 #[must_use = "a parked kernel job retains its lent publication until it is resumed"]
 pub(super) struct ParkedSourceWork {
     wait: win32k_glue::ServiceWaitYield,
+    source: driver_launch::NestedIoctlKey,
+    caller: KernelProviderCaller,
     page: win32k_glue::SharedResumeSnapshot,
 }
 
@@ -22,12 +24,12 @@ impl ParkedSourceWork {
     /// provider's next Call is retained; the continued receive half then ends the wait itself.
     pub(super) unsafe fn terminal(&self) -> KernelSourceTerminal {
         let wait = self.wait;
-        match driver_launch::win32k_source_ioctl_inline_terminal(
-            wait.route, wait.dispatch, wait.reply, wait.token,
+        match driver_launch::hosted_kernel_win32k_source_ioctl::kernel_job_source_work_page_ready(
+            self.source, self.caller,
         ) {
-            Some(KernelSourceTerminal::Indeterminate) => KernelSourceTerminal::Indeterminate,
-            Some(KernelSourceTerminal::Unacknowledged) => KernelSourceTerminal::Unacknowledged,
-            Some(KernelSourceTerminal::Acknowledged) | None => {
+            KernelSourceTerminal::Indeterminate => KernelSourceTerminal::Indeterminate,
+            KernelSourceTerminal::Unacknowledged => KernelSourceTerminal::Unacknowledged,
+            KernelSourceTerminal::Acknowledged => {
                 match ingress::service_wait_resume_ready_exact(
                     wait.route, wait.dispatch, wait.reply, wait.token,
                 ) {
@@ -134,15 +136,29 @@ pub(super) unsafe fn park(
     caller: KernelProviderCaller,
     publication: win32k_glue::KernelJobPublication,
 ) -> Result<ParkedSourceWork, u32> {
+    if publication.dispatch.lane != caller.dispatch().lane()
+        || publication.dispatch.dispatch_id != caller.dispatch().epoch()
+    {
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    }
     let wait = (&*core::ptr::addr_of!(ACTIVATIONS))
         .recipient(caller)?
         .observation()
         .and_then(|pump| pump.service_wait_yield)
         .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
-    let page = win32k_glue::park_kernel_job_publication(publication)
-        .ok_or(nt_status::NtStatus::DEVICE_BUSY.raw() as u32)?;
+    let source = driver_launch::hosted_kernel_win32k_source_ioctl::bind_kernel_job_source_work(
+        wait, caller,
+    ).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    let Some(page) = win32k_glue::park_kernel_job_publication(publication) else {
+        if !driver_launch::hosted_kernel_win32k_source_ioctl::unbind_kernel_job_source_work(
+            source, caller,
+        ) {
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        }
+        return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32);
+    };
     trace_source_work(b"parked", caller, wait, 0);
-    Ok(ParkedSourceWork { wait, page })
+    Ok(ParkedSourceWork { wait, source, caller, page })
 }
 
 /// Continue the receive half once. The entry is claimed from the retained activation before
@@ -153,6 +169,7 @@ pub(super) unsafe fn resume(
     parked: ParkedSourceWork,
     publication: win32k_glue::KernelJobPublication,
 ) -> Result<Option<KernelJobOutcome>, u32> {
+    if parked.caller != caller { return Err(nt_process::STATUS_INVALID_PARAMETER); }
     let scope = driver_launch::ComponentSchedulerScope::enter();
     let terminal = parked.terminal();
     // A recorded return retires the recipient; keep its target for the final trace line.
@@ -180,6 +197,11 @@ pub(super) unsafe fn resume(
         return Err(retain_driver_entry_uncertain(
             caller, attempt, channel, None, None, nt_process::STATUS_INVALID_PARAMETER,
         ));
+    }
+    if let Err(status) = driver_launch::hosted_kernel_win32k_source_ioctl::retire_kernel_job_source_work(
+        parked.source, caller,
+    ) {
+        return Err(retain_driver_entry_uncertain(caller, attempt, channel, None, None, status));
     }
     trace_source_work(b"resuming", caller, parked.wait, 0);
     let mut attempt = attempt;
