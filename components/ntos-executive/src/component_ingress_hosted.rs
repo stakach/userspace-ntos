@@ -3585,6 +3585,7 @@ pub(super) unsafe fn recycle_completed() -> Result<(), Error> {
         let Some(ready) = row.recycled.as_ref() else {
             continue;
         };
+        let timing_key = HandoffKey::new(row.binding, row.admission);
         let reply = ready.reply();
         let _ = crate::REPLY_MAIN_SLOT.compare_exchange(
             reply,
@@ -3609,6 +3610,9 @@ pub(super) unsafe fn recycle_completed() -> Result<(), Error> {
                 |reply| crate::spawn_hosts::query_component_reply_binding(1, reply),
             )
             .map_err(|_| Error::Reply)?;
+        if let Some(key) = timing_key {
+            crate::start_menu_latency_trace::physical_call_recycled(key);
+        }
         *record = None;
     }
     Ok(())

@@ -214,3 +214,32 @@ fn cutoff_reports_each_exact_parked_file_owner_before_retiring_its_timing_key() 
         assert!(!owner.contains(effect), "read-only owner query must not enter {effect}");
     }
 }
+
+#[test]
+fn successful_physical_recycle_retires_only_its_exact_unobserved_timing_token() {
+    let recycle = function(HOSTED, "pub(super) unsafe fn recycle_completed(");
+    must_precede(recycle, ".insert_pending(",
+        "start_menu_latency_trace::physical_call_recycled(",
+        "the timing token must retire only after the replacement pool accepts the Reply");
+    must_precede(recycle, ".map_err(|_| Error::Reply)?;",
+        "start_menu_latency_trace::physical_call_recycled(",
+        "a failed pool transfer must retain the timing token");
+    must_precede(recycle, "start_menu_latency_trace::physical_call_recycled(",
+        "*record = None;",
+        "the exact key must be observed before the native row is removed");
+    assert!(recycle.contains("HandoffKey::new(row.binding, row.admission)"),
+        "the native retirement key must include binding and original admission");
+
+    let retired = function(TRACE, "pub(crate) fn physical_call_recycled(");
+    assert!(retired.contains("unique_parked_token(key)"));
+    let select = function(TRACE, "fn unique_parked_token(");
+    assert!(select.contains("candidate.key == key"),
+        "a reused numeric Reply with a different binding or admission must not select a token");
+    assert!(select.contains("exact.next().is_some()"),
+        "duplicate diagnostic keys must refuse attribution");
+    assert!(retired.contains("abandon_unobserved(token)"),
+        "a removed Call without a typed timing receipt frees capacity as unobserved");
+    for effect in ["reply_hosted(", "reply_on(", "reply_owned(", "finish_acknowledged("] {
+        assert!(!retired.contains(effect), "retirement cannot enter the guest Reply path: {effect}");
+    }
+}

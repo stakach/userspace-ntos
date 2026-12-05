@@ -280,6 +280,38 @@ pub(crate) fn has_parked_reply_candidate(reply: u64) -> bool {
     }
 }
 
+/// Select only one diagnostic token for the complete physical handoff key.
+/// The slot index is storage, never Reply authority. A duplicate remains
+/// unknown and cannot be used to report a confirmed or terminal interval.
+fn unique_parked_token(
+    key: nt_user_host::root_handoff_readmission::HandoffKey<HostedThreadRole>,
+) -> Result<Option<(usize, StartCallTimingToken)>, ()> {
+    let slots = unsafe { &*core::ptr::addr_of!(PARKED_CALL_TOKENS) };
+    let mut exact = slots.iter().enumerate().filter_map(|(index, entry)| {
+        entry.as_ref().filter(|candidate| candidate.key == key)
+            .map(|token| (index, *token))
+    });
+    let selected = exact.next();
+    if exact.next().is_some() { Err(()) } else { Ok(selected) }
+}
+
+/// The physical Call has left its completed native row after the replacement
+/// pool accepted its Reply. A leftover timing token has no typed send receipt;
+/// retire it as unobserved so it cannot occupy a bounded slot indefinitely.
+/// This observer does not infer a terminal File result or touch the Reply.
+pub(crate) fn physical_call_recycled(
+    key: nt_user_host::root_handoff_readmission::HandoffKey<HostedThreadRole>,
+) {
+    if !crate::serial_records::is_root_executor() {
+        return;
+    }
+    match unique_parked_token(key) {
+        Ok(Some((_, token))) => abandon_unobserved(token),
+        Ok(None) => {},
+        Err(()) => timing_refusal(b"file-recycle-duplicate", TimingRefusal::InvalidIdentity),
+    }
+}
+
 /// The shared hosted Reply path calls this after its physical send. A successful
 /// send names the exact retained Call; refused or unverified sends do not.
 pub(crate) fn observe_parked_reply(
@@ -298,22 +330,8 @@ pub(crate) fn observe_parked_reply(
     if key.admission().reply() != reply {
         return;
     }
-    let token = {
-        let slots = unsafe { &mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS) };
-        let mut exact = slots.iter().enumerate().filter_map(|(index, entry)| {
-            entry.as_ref().filter(|token| token.key == key)
-                .map(|token| (index, *token))
-        });
-        let Some((slot, token)) = exact.next() else {
-            return;
-        };
-        // Duplicate diagnostic rows for one physical admission are not authority.
-        if exact.next().is_some() {
-            return;
-        }
-        slots[slot] = None;
-        token
-    };
+    let Ok(Some((slot, token))) = unique_parked_token(key) else { return; };
+    unsafe { (&mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS))[slot] = None; }
     if !status_shape {
         // APC and wide retry envelopes carry no one-word terminal File status.
         abandon_unobserved(token);
