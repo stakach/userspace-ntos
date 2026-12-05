@@ -260,13 +260,24 @@ def pointer_batches(point, screen):
 
 
 def neutral_cursor_point(target, screen):
-    """Choose a corner whose cursor cannot overlap the target's probe area."""
+    """Choose a visible point outside the target probe, close to the pin corner."""
     width, height = screen
-    point = (width - 1 if target[0] < width // 2 else 0,
-             height - 1 if target[1] < height // 2 else 0)
-    if max(abs(point[0] - target[0]), abs(point[1] - target[1])) <= SEARCH_RADIUS + 40:
-        raise RuntimeError("frame too small to isolate the cursor before a verified click")
-    return point
+    # The old opposite-corner choice sent 256 four-pixel packets merely to
+    # reach a neutral Start frame. The guest consumed those packets after QMP
+    # had already acknowledged the next aim. Keep the arrow visible and avoid
+    # an unnecessary screen-width motion train.
+    inset = (min(16, width - 1), max(0, height - 22))
+    margin = SEARCH_RADIUS + 41
+    if max(abs(inset[0] - target[0]), abs(inset[1] - target[1])) >= margin:
+        return inset
+    vertical = -64 if target[1] >= 64 else 64
+    for point in ((target[0] + margin, target[1] + vertical),
+                  (target[0] - margin, target[1] + vertical),
+                  (target[0], target[1] - margin),
+                  (target[0], target[1] + margin)):
+        if (0 <= point[0] <= width - 11 and 0 <= point[1] <= height - 21):
+            return point
+    raise RuntimeError("frame too small to isolate the cursor before a verified click")
 
 
 def chord_batches(codes):

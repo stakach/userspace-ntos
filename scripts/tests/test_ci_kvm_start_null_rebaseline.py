@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from scripts.ci_kvm_cursor import CursorProof, prove_cursor_position, read_ppm
-from scripts.ci_kvm_interaction import InteractionRunner, parse_script
+from scripts.ci_kvm_interaction import InteractionRunner, neutral_cursor_point, parse_script
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "start_null_rebaseline_47517655014"
@@ -183,6 +183,9 @@ class StartNullRebaselineTests(unittest.TestCase):
                                "steps": [{"name": "start-menu", "actions": [
                                    {"verified_click": list(target)}],
                                    "wait_seconds": 60}]})
+        neutral = neutral_cursor_point(target, script.screen)
+        low_gain = tuple(round(start + (end - start) * 0.2)
+                         for start, end in zip(neutral, target))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             clock = [0.0]
@@ -201,7 +204,7 @@ class StartNullRebaselineTests(unittest.TestCase):
                 if "-rebaseline-1-" in after:
                     return CursorProof(target, after, "fresh-sha", (11, 21), 110)
                 if samples[0] <= 2:
-                    return CursorProof((824, 149), after, "low-gain-sha", (11, 21), 110)
+                    return CursorProof(low_gain, after, "low-gain-sha", (11, 21), 110)
                 if samples[0] == 3:
                     clock[0] = 35.0
                 return CursorProof(None, after, "lost-sha")
