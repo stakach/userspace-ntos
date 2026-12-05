@@ -19,13 +19,13 @@ import time
 try:
     from .ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                 CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
-                                SEARCH_RADIUS,
+                                SEARCH_RADIUS, busy_cursor_near_target,
                                 cursor_is_at_target, prove_moved_hover_arrow,
                                 prove_stable_hover_arrow)
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
-                               SEARCH_RADIUS,
+                               SEARCH_RADIUS, busy_cursor_near_target,
                                cursor_is_at_target, prove_moved_hover_arrow,
                                prove_stable_hover_arrow)
 
@@ -59,7 +59,6 @@ CURSOR_REBASELINE_MISSES = 3
 # no movement or button is allowed until two fresh arrow receipts recover.
 BUSY_CURSOR_SETTLE_SECONDS = 90
 BUSY_CURSOR_MAX_SAMPLES = 128
-BUSY_CURSOR_TARGET_RADIUS = 32
 # A pinned corner and two stable arrow receipts can measure a consistently low
 # guest gain. Only that mode sends larger staged movement, still remeasuring
 # after every stage and bounding the predicted guest movement to 128 pixels.
@@ -354,18 +353,6 @@ def measured_low_gain(neutral, target, position, footprint, achromatic_pixels):
             or abs(ratios[0] - ratios[1]) > max(0.03, gain * 0.2)):
         return None
     return gain
-
-
-def busy_cursor_near_target(proof, target):
-    """Recognize the bounded blue ring at a measured pointer target."""
-    if (proof.position is None or proof.footprint is None
-            or proof.achromatic_pixels != 0):
-        return False
-    width, height = proof.footprint
-    return (13 <= width <= 22 and 13 <= height <= 22
-            and max(abs(axis - requested)
-                    for axis, requested in zip(proof.position, target))
-            <= BUSY_CURSOR_TARGET_RADIUS)
 
 
 def held_click_batches():
@@ -1045,7 +1032,8 @@ class InteractionRunner:
             if (not busy_wait and (reference_footprint == CORRIDOR_ARROW_FOOTPRINT
                                    or (reference_footprint is None
                                        and step.name in ("desktop-pointer", "start-menu")))
-                    and not pointing and busy_cursor_near_target(proof, target)):
+                    and not pointing and busy_cursor_near_target(
+                        proof.position, proof.footprint, proof.achromatic_pixels, target)):
                 busy_wait = True
                 if _cursor_started_at is None:
                     settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
