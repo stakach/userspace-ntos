@@ -1,5 +1,10 @@
 # Lessons
 
+## Clean Worktrees Without Losing Shared Git Objects
+- Before deleting an inactive worktree, check its source status, submodule status, open file handles, and whether any surviving submodule object store names it in `objects/info/alternates`. A clean checkout can still be an object source for another checkout.
+- If a removed alternate is already missing, restore reachable objects from an independent remote clone, verify `git fsck --connectivity-only`, then remove the dead alternate. A normal fetch can fail with unresolved deltas while it trusts the missing alternate.
+- Local branch names do not need to survive disk cleanup when they are merged into the current mainline, unoccupied by a worktree, and have no open PR. Keep branches with unique commits or active work.
+
 ## Prove A Visual Target Is Geometrically Covered
 - A missing expected pixel at a click point proves the target is not visible there; it does not prove another window covers that coordinate. Compare the actual window bounds and detect the target surface before naming occlusion.
 - OCR of a foreground window title establishes that window is present in the frame, not that it overlaps the click point or caused a missing panel. Keep absent-menu, covered-target, and scene-change rearm decisions separate, and preserve the original interaction deadline.
