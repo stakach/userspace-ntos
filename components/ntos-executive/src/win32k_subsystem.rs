@@ -1338,30 +1338,39 @@ pub const SSN_NT_USER_INITIALIZE: u64 = 0x10FA;
 /// does `ObReferenceObjectByHandle(hPowerRequestEvent, *ExEventObjectType)`; the dispatch loop
 /// materializes real typed `Event` objects for the two event-handle args (see `dispatch_loop`).
 pub const SSN_NT_USER_INITIALIZE_REAL: u64 = 0x125A;
+/// Pinned LiberNT win32u service number used by Explorer during Start-menu dispatch.
+pub const SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT: u64 = 0x12EE;
 
 /// A bounded native receipt for the video imports reached by real NtUserInitialize.
 /// The shared dispatch identity and attached client distinguish a returned child call
 /// from a later, unrelated video request without changing the provider result.
 static VIDEO_INIT_IMPORT_TRACES: AtomicU64 = AtomicU64::new(0);
 static NTUSER_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
+static DPI_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
 
-/// Diagnose the real initialization handler's return across nested video calls.
+/// Diagnose selected handler returns across nested calls.
 /// These identities are observations only; the page and Reply owners remain authoritative.
-unsafe fn trace_ntuser_real_return(
+unsafe fn trace_selected_win32k_return(
     phase: &[u8], ssn: u64, dispatch_id: u64, result: u64,
     owner: Option<nt_user_callback::ProviderPageIdentity>,
     handler_return: bool, terminal_page: bool,
 ) {
-    if ssn != SSN_NT_USER_INITIALIZE_REAL
-        || NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24
-    {
+    let label = if ssn == SSN_NT_USER_INITIALIZE_REAL {
+        if NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
+        b"[ntuser-real-return] phase=".as_slice()
+    } else if ssn == SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
+        // #612: identify the first lost DPI handler proof before the later
+        // observer QueryWindow Busy flood. This is a diagnostic, not authority.
+        if DPI_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
+        b"[dpi-awareness-return] phase=".as_slice()
+    } else {
         return;
-    }
+    };
     let sh = WIN32K_SHARED_VADDR;
     let frame = (sh + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
     let current = read_volatile(core::ptr::addr_of!((*frame).header));
     let provider = registered_provider_wait_domain();
-    print_str(b"[ntuser-real-return] phase="); print_str(phase);
+    print_str(label); print_str(phase);
     print_str(b" dispatch/ssn/result/owner/handler/terminal=");
     for value in [dispatch_id, ssn, result, u64::from(owner.is_some()),
                   u64::from(handler_return), u64::from(terminal_page)] {
@@ -18031,7 +18040,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             );
         }
     }
-    trace_ntuser_real_return(b"owner", ssn, header.dispatch_id, 0,
+    trace_selected_win32k_return(b"owner", ssn, header.dispatch_id, 0,
                              handler_owner, false, false);
     let mut handler_return = None;
     let result = if ssn == SSN_WIN32_JOB_USER_HANDLE {
@@ -18174,7 +18183,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     } else {
         None
     };
-    trace_ntuser_real_return(b"terminal", ssn, header.dispatch_id, result,
+    trace_selected_win32k_return(b"terminal", ssn, header.dispatch_id, result,
                              handler_owner, handler_return.is_some(), terminal_page.is_some());
     if let (Some(mut returned), Some(current)) = (handler_return, terminal_page) {
         if let Some(receipt) = returned.take_for_terminal_page(current) {
@@ -19364,7 +19373,7 @@ unsafe fn dispatch_ssn(
     // win32k_dispatch has finished its own root copyout. Keep the real return on this stack.
     let foreign_owner = owner.filter(|owner| owner.dispatch_id == dispatch_id && owner.ssn == ssn);
     let outcome = Win32kSsnOutcome::from_foreign_handler(ret, foreign_owner);
-    trace_ntuser_real_return(b"foreign", ssn, dispatch_id, ret,
+    trace_selected_win32k_return(b"foreign", ssn, dispatch_id, ret,
                              foreign_owner, outcome.handler_return.is_some(), false);
     outcome
 }

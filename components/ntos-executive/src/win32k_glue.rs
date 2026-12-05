@@ -7678,11 +7678,17 @@ fn capture_win32k_dispatch_return(
     let outcome = receipt
         .ok_or(nt_user_callback::DispatchReturnError::Incomplete)
         .and_then(|receipt| receipt.authenticate(dispatch_id, ssn, result, completed));
-    if matches!(ssn, 0x1008 | win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL)
-        && outcome.is_err()
+    if outcome.is_err()
+        && matches!(ssn, 0x1008 | win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT | win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL)
     {
         static WIN32K_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
-        if WIN32K_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed) < 32 {
+        static DPI_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+        let ordinal = if ssn == win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
+            DPI_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed)
+        } else {
+            WIN32K_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed)
+        };
+        if ordinal < 32 {
             use core::fmt::Write;
             let mut record = nt_printf::record::RecordBuffer::<320>::new();
             let _ = writeln!(record,
