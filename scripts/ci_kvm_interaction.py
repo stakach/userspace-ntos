@@ -917,6 +917,10 @@ class InteractionRunner:
                 settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
                 candidate = None
                 calibration = None
+                # The last correction may land while the arrow is unmeasurable.
+                # Admit one fresh bounded correction epoch after busy recovery;
+                # busy_wait prevents a second reset under the same deadline.
+                corrections = 0
             receipt = {"event": "cursor-aim", "step": self.index + 1,
                        "attempt": attempt, "target": list(target),
                        "position": list(proof.position) if proof.position else None,

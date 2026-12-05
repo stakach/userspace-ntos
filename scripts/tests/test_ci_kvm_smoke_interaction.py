@@ -2245,6 +2245,111 @@ class InteractionRunnerTests(unittest.TestCase):
                             for proof_count, _at, batches in actions
                             if 0 < proof_count < busy_frames + 2))
 
+    def _replay_exhausted_desktop_corrections_then_busy(self, recovery, name):
+        # KVM 47451041420 spent seven corrections on these measured arrows,
+        # then showed a blue busy cursor before recovering at (930, 96).
+        target = (925, 100)
+        arrows = [(845, 157), (869, 140), (869, 140),
+                  (997, 48), (997, 48), (990, 53), (990, 53),
+                  (978, 62), (978, 62), (966, 71), (966, 71),
+                  (954, 79), (954, 79), (942, 88), (942, 88)]
+        observations = ([(position, (11, 21), 110) for position in arrows]
+                        + [((920, 85), (21, 16), 0)] * 53 + recovery)
+        proofs = iter(observations)
+        actions = []
+        seen = []
+        self.clock.now = 0.0
+
+        def perform(batches):
+            actions.append((len(seen), self.clock.now, batches))
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def probe(_before, after, _target):
+            position, footprint, ink = next(proofs)
+            seen.append((position, footprint, ink))
+            return CursorProof(position, after, f"{name}-frame-{len(seen)}",
+                               footprint, ink)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, self.captured.append,
+                                   self.log.with_name(f"{name}.jsonl"), self.clock,
+                                   cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        aim_started = actions[1][1] + sum(pause for _events, pause in actions[1][2])
+        return runner, actions, seen, aim_started
+
+    def test_verified_click_rebudgets_once_after_recorded_busy_cursor(self):
+        target = (925, 100)
+        short = ((930, 96), (11, 21), 110)
+        at_target = (target, (11, 21), 110)
+        runner, actions, seen, aim_started = (
+            self._replay_exhausted_desktop_corrections_then_busy(
+                [short, short, at_target, at_target], "post-busy-recovery"))
+
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.finished)
+        self.assertFalse(cursor_is_at_target(short[0], target),
+                         "the recovered arrow is outside the strict three-pixel margin")
+        corrections = [(count, rel_sum(batches)) for count, _at, batches in actions[2:]
+                       if rel_sum(batches) != (0, 0)]
+        self.assertEqual(len(corrections), 8)
+        self.assertEqual(corrections[-1], (70, (-5, 4)),
+                         "only two stable recovered arrows may admit a fresh correction")
+        self.assertFalse(any(15 < count < 70 and rel_sum(batches) != (0, 0)
+                             for count, _at, batches in actions))
+        buttons = [(count, at, event["data"]["down"])
+                   for count, at, batches in actions for events, _pause in batches
+                   for event in events if event["type"] == "btn"]
+        self.assertEqual([(count, down) for count, _at, down in buttons],
+                         [(72, True), (72, False)])
+        self.assertTrue(all(at - aim_started < 90 for _count, at, _down in buttons))
+        self.assertEqual(seen[-2:], [at_target, at_target])
+
+    def test_verified_click_post_busy_spinner_and_ambiguous_frames_never_press(self):
+        cases = {
+            "spinner": [((920, 85), (21, 16), 0)] * 120,
+            "ambiguous": [(None, None, 0)] * 120,
+        }
+        for name, recovery in cases.items():
+            with self.subTest(name=name):
+                runner, actions, _seen, aim_started = (
+                    self._replay_exhausted_desktop_corrections_then_busy(
+                        recovery, f"post-busy-{name}"))
+                self.assertTrue(runner.halted)
+                self.assertEqual(runner.last_failure["error"],
+                                 "guest cursor did not settle within bounded time")
+                self.assertGreaterEqual(self.clock.now - aim_started, 90)
+                self.assertFalse(any(event["type"] == "btn"
+                                     for _count, _at, batches in actions
+                                     for events, _pause in batches for event in events))
+                self.assertEqual(sum(rel_sum(batches) != (0, 0)
+                                     for _count, _at, batches in actions[2:]), 7)
+
+    def test_verified_click_post_busy_shortfall_exhausts_fresh_budget_without_press(self):
+        short = ((930, 96), (11, 21), 110)
+        spinner = ((920, 85), (21, 16), 0)
+        # A second busy interval must not grant another set of corrections.
+        recovery = [short, short, spinner, spinner] + [short] * 14
+        runner, actions, seen, aim_started = (
+            self._replay_exhausted_desktop_corrections_then_busy(
+                recovery, "post-busy-shortfall"))
+
+        self.assertTrue(runner.halted)
+        self.assertEqual(runner.last_failure["error"],
+                         "guest cursor missed target after bounded correction")
+        self.assertLess(self.clock.now - aim_started, 90)
+        self.assertEqual(len(seen), 68 + len(recovery))
+        self.assertEqual(sum(rel_sum(batches) != (0, 0)
+                             for _count, _at, batches in actions[2:]), 14)
+        self.assertFalse(any(event["type"] == "btn"
+                             for _count, _at, batches in actions
+                             for events, _pause in batches for event in events))
+
     def test_verified_click_adopts_stable_ibeam_after_arrow_enters_edit(self):
         target = (100, 690)
         proofs = iter((CursorProof((95, 678), "arrow.ppm", "arrow-sha", (11, 21), 110),
