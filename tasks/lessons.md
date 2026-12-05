@@ -1071,6 +1071,7 @@ diagnosis-free failure.
 
 ## Prune Stale Git References After Worktree Cleanup
 - Removing an inactive worktree does not remove its local branch. After confirming the branch is unoccupied, merged into the active history, and has no open PR, delete the stale local ref with `git branch -d`; preserve unique or unmerged work until its ownership is understood.
+- A local branch is also disposable when its tip is byte-for-byte the same commit as an occupied, retained branch. Verify both object IDs before deleting that duplicate. A squash-merged branch may require `git branch -D` after checking the PR's merged state and its worktree; do not keep a stale name only because `git branch -d` cannot follow squash ancestry.
 
 ## Keep Win32k Page and Provider Service Identities Separate
 - A Win32k `DispatchContext.dispatch_id` names the physical shared-page publication; a provider `LaneDispatchIdentity.epoch()` names a separate service dispatch. A Ps exit callout carried both, and equating them refused its valid parked source Work before page lending. Authenticate the service through its retained activation and exact wait, and authenticate the page through the checked physical lease transition. Do not join these namespaces by equal numeric IDs.
