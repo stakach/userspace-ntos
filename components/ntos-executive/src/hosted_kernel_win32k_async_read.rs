@@ -827,18 +827,10 @@ impl CapturedWork {
             .delivery
             .begin_output(&self.token)
             .expect("win32k read output claim");
+        let delivered_len = bytes.len();
         let input_record = if bytes.len() == 12 {
             Some((u16::from_le_bytes([bytes[2], bytes[3]]),
                   u16::from_le_bytes([bytes[4], bytes[5]])))
-        } else {
-            None
-        };
-        let mouse_record = if bytes.len() == 24 {
-            let buttons = u16::from_le_bytes([bytes[4], bytes[5]]);
-            (buttons & 0x0003 != 0).then_some((
-                u16::from_le_bytes([bytes[2], bytes[3]]),
-                buttons,
-            ))
         } else {
             None
         };
@@ -852,6 +844,39 @@ impl CapturedWork {
         self.delivery
             .confirm_output(&self.token)
             .expect("win32k read output publication");
+        // capture_terminal copied these exact source bytes into the retained completion.
+        // The source remains owned until retirement, so inspect every 24-byte input
+        // record only after the output copy is confirmed. Retain the exact File and
+        // Device identities: the layout alone does not identify the source driver.
+        let mut mouse_trace = false;
+        if let Some(records) = nt_io_abi::mouse_input::mouse_button_transitions(
+            &self.output[..delivered_len],
+        ) {
+            for record in records {
+                let sequence = MOUSE_INPUT_READ_TRACE.fetch_add(1, Ordering::Relaxed);
+                if sequence >= 512 {
+                    break;
+                }
+                mouse_trace = true;
+                print_str(b"[win32k-mouse-read] sequence=");
+                print_u64(sequence + 1);
+                print_str(b" token=");
+                print_u64(self.token);
+                print_str(b" file=");
+                print_u64(self.file.file_id());
+                print_str(b" device=");
+                print_u64(self.file.device_id());
+                print_str(b" index=");
+                print_u64(record.record_index as u64);
+                print_str(b" count=");
+                print_u64(record.record_count as u64);
+                print_str(b" flags=");
+                print_hex(record.flags as u32);
+                print_str(b" buttons=");
+                print_hex(record.buttons as u32);
+                print_str(b"\n");
+            }
+        }
         let input_trace = input_record.and_then(|(code, flags)| {
             let sequence = INPUT_READ_TRACE.fetch_add(1, Ordering::Relaxed);
             (sequence < 512).then_some((sequence + 1, code, flags))
@@ -867,23 +892,6 @@ impl CapturedWork {
             print_hex(code as u32);
             print_str(b" flags=");
             print_hex(flags as u32);
-            print_str(b"\n");
-        }
-        let mouse_trace = mouse_record.and_then(|(flags, buttons)| {
-            let sequence = MOUSE_INPUT_READ_TRACE.fetch_add(1, Ordering::Relaxed);
-            (sequence < 512).then_some((sequence + 1, flags, buttons))
-        });
-        if let Some((sequence, flags, buttons)) = mouse_trace {
-            print_str(b"[win32k-mouse-read] sequence=");
-            print_u64(sequence);
-            print_str(b" token=");
-            print_u64(self.token);
-            print_str(b" file=");
-            print_u64(self.file.file_id());
-            print_str(b" flags=");
-            print_hex(flags as u32);
-            print_str(b" buttons=");
-            print_hex(buttons as u32);
             print_str(b"\n");
         }
         let (status, information) = self
@@ -923,7 +931,7 @@ impl CapturedWork {
             print_u64(selected);
             print_str(b"\n");
         }
-        if mouse_trace.is_some() {
+        if mouse_trace {
             print_str(b"[win32k-mouse-read] file-event token=");
             print_u64(self.token);
             print_str(b" waits=");

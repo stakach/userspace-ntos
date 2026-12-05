@@ -309,6 +309,138 @@ impl SharedResumeSnapshot {
     }
 }
 
+/// The root maintenance row, not the generic scheduler, owns this page across a nested
+/// service-tail receive. It starts parked; an exact physical reacquire grants one receive
+/// slice, and a yielded slice must park a fresh exact snapshot before another root turn.
+pub(crate) struct RootMaintenanceReceivePage {
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    snapshot: SharedResumeSnapshot,
+    phase: RootMaintenancePagePhase,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RootMaintenancePagePhase { Parked, Active, Uncertain }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RootMaintenancePageError { RefusedNoEffect, Uncertain }
+
+pub(crate) struct RootMaintenanceDispatchScope {
+    previous: nt_user_callback::DispatchContext,
+}
+
+impl Drop for RootMaintenanceDispatchScope {
+    fn drop(&mut self) {
+        unsafe { core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH),
+            self.previous); }
+    }
+}
+
+impl RootMaintenanceReceivePage {
+    pub(crate) fn new(pending: PendingRootMaintenanceDispatch) -> Self {
+        let snapshot = pending.snapshot;
+        let identity = nt_user_callback::SharedPageLeaseIdentity {
+            dispatch: snapshot.dispatch, client: shared_page_client_identity(snapshot.client),
+        };
+        let phase = if snapshot.shared_resume.lease_snapshot(snapshot.client)
+            .is_some_and(|page| page.matches(identity)) {
+            RootMaintenancePagePhase::Parked
+        } else { RootMaintenancePagePhase::Uncertain };
+        Self { dispatch: snapshot.dispatch, client: snapshot.client,
+            snapshot: snapshot.shared_resume, phase }
+    }
+
+    pub(crate) fn phase(&self) -> RootMaintenancePagePhase { self.phase }
+    pub(crate) fn snapshot(&self) -> SharedResumeSnapshot { self.snapshot }
+
+    /// This is called only after the exact nested physical parent and projection are ready.
+    /// A busy authority refuses before any page write or receive and leaves the Reply owned.
+    pub(crate) unsafe fn prepare_receive(
+        &mut self,
+    ) -> Result<RootMaintenanceDispatchScope, RootMaintenancePageError> {
+        if self.phase != RootMaintenancePagePhase::Parked {
+            self.phase = RootMaintenancePagePhase::Uncertain;
+            return Err(RootMaintenancePageError::Uncertain);
+        }
+        match select_and_restore_shared_resume_snapshot_outcome(
+            self.snapshot, self.dispatch, self.client,
+        ) {
+            SharedResumeSelection::RefusedNoEffect =>
+                return Err(RootMaintenancePageError::RefusedNoEffect),
+            SharedResumeSelection::Indeterminate { .. } => {
+                self.phase = RootMaintenancePagePhase::Uncertain;
+                return Err(RootMaintenancePageError::Uncertain);
+            }
+            SharedResumeSelection::Applied => {}
+        }
+        self.phase = RootMaintenancePagePhase::Active;
+        let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+        core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), self.dispatch);
+        Ok(RootMaintenanceDispatchScope { previous })
+    }
+
+    /// Park only a fresh physical publication of the same dispatch. The retained historical
+    /// snapshot cannot itself prove a second park or authorize an unrelated page writer.
+    pub(crate) unsafe fn park_active(&mut self) -> Result<(), RootMaintenancePageError> {
+        if self.phase != RootMaintenancePagePhase::Active {
+            self.phase = RootMaintenancePagePhase::Uncertain;
+            return Err(RootMaintenancePageError::Uncertain);
+        }
+        let Some(snapshot) = try_capture_exact_shared_resume_snapshot(self.dispatch, self.client)
+        else {
+            self.phase = RootMaintenancePagePhase::Uncertain;
+            return Err(RootMaintenancePageError::Uncertain);
+        };
+        let Some(page) = snapshot.lease_snapshot(self.client) else {
+            self.phase = RootMaintenancePagePhase::Uncertain;
+            return Err(RootMaintenancePageError::Uncertain);
+        };
+        let identity = nt_user_callback::SharedPageLeaseIdentity {
+            dispatch: self.dispatch, client: shared_page_client_identity(self.client),
+        };
+        if !page.matches(identity)
+            || crate::win32k_shared_page_authority::park_exact(
+                identity, page, b"root-nested-receive",
+            ).is_err()
+        {
+            self.phase = RootMaintenancePagePhase::Uncertain;
+            return Err(RootMaintenancePageError::Uncertain);
+        }
+        self.snapshot = snapshot;
+        self.phase = RootMaintenancePagePhase::Parked;
+        Ok(())
+    }
+
+    /// A GUI copyout Reply stays active for its exact claimed Reply owner; every other yield
+    /// parks before scheduler work or another dispatch can reuse the physical page.
+    pub(crate) unsafe fn after_receive(
+        &mut self, pump: &crate::spawn_hosts::PumpResult,
+    ) -> Result<(), RootMaintenancePageError> {
+        if pump.gui_copyout_reply.is_some() || pump.gui_copyout_pending.is_some() {
+            return Ok(());
+        }
+        if pump.callback_suspended {
+            // The callback rendezvous parked this page inside the pump. Its saved publication,
+            // not a second settlement of the now unheld page, becomes this row's next witness.
+            let identity = nt_user_callback::SharedPageLeaseIdentity {
+                dispatch: self.dispatch, client: shared_page_client_identity(self.client),
+            };
+            let Some(parked) = crate::win32k_shared_page_authority::parked_snapshot(identity)
+            else {
+                self.phase = RootMaintenancePagePhase::Uncertain;
+                return Err(RootMaintenancePageError::Uncertain);
+            };
+            self.snapshot = SharedResumeSnapshot::from_lease_snapshot(parked);
+            self.phase = RootMaintenancePagePhase::Parked;
+            return Ok(());
+        }
+        if pump.scheduler_yielded || pump.page_yielded() {
+            self.park_active()?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn shared_page_client_identity(
     client: Win32kClientContext,
 ) -> nt_user_callback::SharedPageClientIdentity {
@@ -481,6 +613,48 @@ pub(crate) unsafe fn settle_pump_page(
     settle_pump_page_with_proof(
         dispatch, client, pump, site, nt_user_callback::SharedPageTerminalContract::Transport,
     );
+}
+
+/// Root maintenance must prove one exact settlement before interpreting a returned pump.
+/// A callback rendezvous already parked the page and supplies its own exact witness.
+pub(crate) unsafe fn settle_root_maintenance_pump_page(
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    pump: &crate::spawn_hosts::PumpResult,
+    snapshot: Option<SharedResumeSnapshot>,
+) -> Result<(), nt_user_callback::SharedPageLeaseError> {
+    use nt_user_callback::{SharedPageLeaseError, SharedPagePumpSettlement as Settlement};
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch, client: shared_page_client_identity(client),
+    };
+    if pump.callback_suspended {
+        return crate::win32k_shared_page_authority::parked_snapshot(identity)
+            .map(|_| ()).ok_or(SharedPageLeaseError::MissingSnapshot);
+    }
+    if pump.completed && snapshot.is_none() {
+        // A terminal transport receipt does not prove which physical client page is present.
+        // Pin the allegedly active owner rather than releasing a foreign publication.
+        return crate::win32k_shared_page_authority::settle_exact(
+            identity, Settlement::Yielded(None), b"root-maintenance-missing-terminal-page",
+        );
+    }
+    let settlement = if pump.provider_wait_capture_refusal.is_some() || pump.refused_before_entry {
+        Settlement::Retained
+    } else if pump.page_yielded() || pump.scheduler_yielded {
+        Settlement::Yielded(snapshot.and_then(|snapshot| snapshot.lease_snapshot(client)))
+    } else if pump.completed {
+        nt_user_callback::completed_pump_page_settlement(
+            nt_user_callback::SharedPageTerminalContract::Transport,
+            pump.dispatch_return_receipt, dispatch.dispatch_id, dispatch.ssn,
+            pump.result, pump.completed,
+        )
+    } else { Settlement::Retained };
+    if pump.completed && !matches!(settlement, Settlement::Completed) {
+        return Err(SharedPageLeaseError::RestoreNotApplied);
+    }
+    crate::win32k_shared_page_authority::settle_exact(
+        identity, settlement, b"root-maintenance-return",
+    )
 }
 
 /// A suspended SSDT service wait resumes the same handler. Its transport Call may finish
@@ -720,26 +894,89 @@ pub(crate) unsafe fn select_and_restore_shared_resume_snapshot_outcome(
         // the caller retains its pending owner.
         return SharedResumeSelection::RefusedNoEffect;
     };
+    let physical = restore_reacquired_shared_resume_snapshot(
+        snapshot, dispatch, client, identity, parked,
+    );
+    match physical {
+        SharedResumePhysicalEffect::Applied(page) => {
+            crate::win32k_shared_page_authority::audit_restored(identity, page, b"resume");
+            SharedResumeSelection::Applied
+        }
+        SharedResumePhysicalEffect::Indeterminate { selected } => {
+            crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume");
+            SharedResumeSelection::Indeterminate { selected }
+        }
+    }
+}
+
+/// The Receive boundary already took its exclusive page claim before moving the child permit
+/// and parent Reply. Consume that exact claim here; reacquiring would refuse our own Restoring
+/// state after the parent had already been physically restored.
+pub(crate) unsafe fn select_and_restore_claimed_receive_snapshot(
+    snapshot: SharedResumeSnapshot,
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    claim: &crate::win32k_shared_page_authority::ReceivePageClaim,
+) -> SharedResumeSelection {
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch, client: shared_page_client_identity(client),
+    };
+    let Some(expected) = snapshot.lease_snapshot(client) else {
+        // The physical parent has already been restored. The page claim must remain fenced;
+        // rolling it back as if no effect occurred would admit another writer too early.
+        return SharedResumeSelection::Indeterminate { selected: false };
+    };
+    if !claim.matches(identity, expected) {
+        return SharedResumeSelection::Indeterminate { selected: false };
+    }
+    match restore_reacquired_shared_resume_snapshot(
+        snapshot, dispatch, client, identity, claim.snapshot(),
+    ) {
+        SharedResumePhysicalEffect::Applied(Some(applied)) => {
+            match crate::win32k_shared_page_authority::acknowledge_restore(
+                identity, nt_user_callback::SharedPageRestoreEffect::Applied(applied),
+            ) {
+                Ok(()) => SharedResumeSelection::Applied,
+                Err(_) => SharedResumeSelection::Indeterminate { selected: true },
+            }
+        }
+        SharedResumePhysicalEffect::Applied(None) =>
+            SharedResumeSelection::Indeterminate { selected: true },
+        SharedResumePhysicalEffect::Indeterminate { selected } =>
+            SharedResumeSelection::Indeterminate { selected },
+    }
+}
+
+enum SharedResumePhysicalEffect {
+    Applied(Option<nt_user_callback::SharedPageSnapshot>),
+    Indeterminate { selected: bool },
+}
+
+/// Shared client selection and page write after one exclusive reacquire. The caller owns the
+/// claim; this helper never selects another writer or consumes a second authority transition.
+unsafe fn restore_reacquired_shared_resume_snapshot(
+    snapshot: SharedResumeSnapshot,
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    identity: nt_user_callback::SharedPageLeaseIdentity,
+    parked: nt_user_callback::SharedPageSnapshot,
+) -> SharedResumePhysicalEffect {
+    let retained_full = snapshot.lease_snapshot(client);
     let Some(parked) = nt_user_callback::select_authoritative_resume_snapshot(
         identity, snapshot.header, snapshot.request[0], retained_full, parked,
     ) else {
-        crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-identity");
-        return SharedResumeSelection::Indeterminate { selected: false };
+        return SharedResumePhysicalEffect::Indeterminate { selected: false };
     };
     let snapshot = SharedResumeSnapshot::from_lease_snapshot(parked);
     if !super::select_win32k_client_window(client) {
-        crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume-select");
-        return SharedResumeSelection::Indeterminate { selected: false };
+        return SharedResumePhysicalEffect::Indeterminate { selected: false };
     }
     match restore_shared_resume_snapshot_effect(snapshot, dispatch, client) {
         SharedResumeRestoreEffect::Applied(page) => {
-            crate::win32k_shared_page_authority::audit_restored(
-                identity, page.lease_snapshot(client), b"resume");
-            SharedResumeSelection::Applied
+            SharedResumePhysicalEffect::Applied(page.lease_snapshot(client))
         }
         SharedResumeRestoreEffect::NoPageWrite | SharedResumeRestoreEffect::Uncertain => {
-            crate::win32k_shared_page_authority::audit_restored(identity, None, b"resume");
-            SharedResumeSelection::Indeterminate { selected: true }
+            SharedResumePhysicalEffect::Indeterminate { selected: true }
         }
     }
 }

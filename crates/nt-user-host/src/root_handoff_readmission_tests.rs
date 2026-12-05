@@ -1,8 +1,10 @@
 use super::*;
 use crate::process_identity::{ProcessGeneration, ProcessIdentity};
+use crate::win32k_busy_handback::Win32kBusyTicket;
 use nt_component_suspension::{
     ComponentIngress, ComponentSuspensionLanes, IngressReceiveDisposition, IngressReceiver,
-    IngressReplyObservation, IngressReplyPool, ReplyBindingObservation,
+    IngressReplyObservation, IngressReplyPool, IpcBufferSnapshot, ReceivedMessage,
+    ReplyBindingObservation,
 };
 
 fn spare_free(_: u64) -> Result<ReplyBindingObservation, u8> {
@@ -68,6 +70,46 @@ fn key_requires_exact_caller_and_issued_admission() {
     let mut retired = binding();
     retired.process = ProcessIdentity::empty();
     assert!(HandoffKey::new(retired, held.call.admission_key()).is_none());
+}
+
+#[test]
+fn win32k_busy_ticket_requires_the_original_admission_and_both_message_views() {
+    let held = Held::new(127);
+    let other = Held::new(137);
+    let ticket = Win32kBusyTicket::new(held.key(), 0x2005, 0x1002);
+    let message = |info, service_number| ReceivedMessage::new(
+        binding().badge, info, [service_number, 0, 0, 0],
+        IpcBufferSnapshot::capture(|_| 0),
+    );
+    let original = message(0x2005, 0x1002);
+    assert!(ticket.matches(0x2005, 0x1002, held.key(), &original));
+    assert!(!ticket.matches(0x2005, 0x1002, other.key(), &original));
+    assert!(!ticket.matches(0x3005, 0x1002, held.key(), &original));
+    assert!(!ticket.matches(0x2005, 0x1003, held.key(), &original));
+    assert!(!ticket.matches(0x2005, 0x1002, held.key(), &message(0x2006, 0x1002)));
+    assert!(!ticket.matches(0x2005, 0x1002, held.key(), &message(0x2005, 0x1003)));
+    let wrong_badge = ReceivedMessage::new(
+        binding().badge + 1, 0x2005, [0x1002, 0, 0, 0],
+        IpcBufferSnapshot::capture(|_| 0),
+    );
+    assert!(!ticket.matches(0x2005, 0x1002, held.key(), &wrong_badge));
+}
+
+#[test]
+fn win32k_busy_ticket_matches_only_the_exact_native_relabel() {
+    let held = Held::new(127);
+    let wire = (nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL << 12) | 5;
+    let normalized = (2u64 << 12) | 5;
+    let ticket = Win32kBusyTicket::new(held.key(), wire, 0x1035);
+    let original = ReceivedMessage::new(
+        binding().badge, wire, [0x1035, 0, 0, 0],
+        IpcBufferSnapshot::capture(|_| 0),
+    );
+    assert!(ticket.matches(normalized, 0x1035, held.key(), &original));
+    assert!(!ticket.matches(wire, 0x1035, held.key(), &original));
+    assert!(!ticket.matches(normalized + 1, 0x1035, held.key(), &original));
+    assert!(!ticket.matches((3u64 << 12) | 5, 0x1035, held.key(), &original));
+    assert!(!ticket.matches(normalized, 0x1036, held.key(), &original));
 }
 
 #[test]

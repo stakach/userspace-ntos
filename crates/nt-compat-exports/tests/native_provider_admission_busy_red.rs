@@ -35,14 +35,15 @@ fn each_provider_busy_gate_has_a_bounded_exact_route_receipt() {
         "unsafe fn dispatch_irp_for_instance_exact_inner(",
         "// Wake the component (plain Send)");
     let ingress = between(dispatch,
-        "if !crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(ingress_route)",
+        "let ingress_readiness = crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(ingress_route)",
         "// Claim the exact physical request page");
     assert!(ingress.contains("trace_provider_irp_admission_busy(")
         && ingress.contains("ingress_route")
         && ingress.contains("canonical_irp_id")
         && ingress.contains("dispatch_index")
-        && ingress.contains("b\"ingress\""),
-        "route readiness Busy lacks a bounded exact route/IRP/provider receipt");
+        && ingress.contains("b\"ingress\"")
+        && ingress.contains("Some(refusal)"),
+        "route readiness Busy lacks a bounded exact route/IRP/provider/refusal receipt");
 
     let transfer = between(dispatch,
         "let transfer_guard = match enter_active_hosted_irp_transfer(",
@@ -51,7 +52,8 @@ fn each_provider_busy_gate_has_a_bounded_exact_route_receipt() {
         && transfer.contains("ingress_route")
         && transfer.contains("canonical_irp_id")
         && transfer.contains("dispatch_index")
-        && transfer.contains("b\"transfer\""),
+        && transfer.contains("b\"transfer\"")
+        && transfer.contains("provider_route.is_some(), None"),
         "transfer reservation Busy lacks a bounded exact route/IRP/provider receipt");
 
     let receipt = between(DISPATCH,
@@ -61,7 +63,9 @@ fn each_provider_busy_gate_has_a_bounded_exact_route_receipt() {
         "the receipt must count repeated no-entry attempts");
     assert!(receipt.contains("is_power_of_two()"),
         "a repeated Busy plateau must not flood serial output");
-    for identity in ["route", "irp", "provider", "stage"] {
+    assert!(receipt.contains("refusal.map_or(0, |reason| reason as u64)"),
+        "the receipt must emit the typed refusal code");
+    for identity in ["route", "irp", "provider", "stage", "domain_generation", "lane.generation", "refusal"] {
         assert!(receipt.contains(identity), "receipt omits {identity} identity");
     }
 }

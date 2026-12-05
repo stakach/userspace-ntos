@@ -545,39 +545,65 @@ impl OwnedHostedPnpStartBatch {
 
     /// The root selects a child only for the exact suspended AddDevice at the Ready cursor.
     pub(crate) fn needs_add_device_child_step(&self) -> bool {
-        self.pending_add_device.as_ref().is_some_and(|pending| {
-            !pending.blocked && !pending.child_step_recorded
-                && pending.quarantined_child_step.is_none()
-                && !driver_launch::unsettled_suspended_connect_pump()
-                && pending.devnode_index == self.coordinator.next_devnode()
-                && pending.continuation.child_work_ready()
-                && !pending.continuation.retry_without_new_child()
-        })
-            || self.pending_upper_filter.as_ref().is_some_and(|pending| {
-                !pending.blocked && !pending.child_step_recorded
-                    && pending.quarantined_child_step.is_none()
-                    && !driver_launch::unsettled_suspended_connect_pump()
-                    && pending.devnode_index == self.coordinator.next_devnode()
-                    && pending.continuation.child_work_ready()
-                    && !pending.continuation.retry_without_new_child()
-            })
+        matches!(self.root_add_device_disposition(),
+            Some(nt_driver_start::ParkedAddDeviceDisposition::RunChild))
     }
 
-    pub(crate) fn retry_add_device_without_new_child(&self) -> bool {
-        self.pending_add_device.as_ref().is_some_and(|pending| {
-            !pending.blocked && !pending.child_step_recorded
-                && pending.quarantined_child_step.is_none()
-                && pending.devnode_index == self.coordinator.next_devnode()
-                && pending.continuation.retry_without_new_child()
-                && !pending.continuation.awaiting_own_wake()
-        })
-            || self.pending_upper_filter.as_ref().is_some_and(|pending| {
-                !pending.blocked && !pending.child_step_recorded
-                    && pending.quarantined_child_step.is_none()
-                    && pending.devnode_index == self.coordinator.next_devnode()
-                    && pending.continuation.retry_without_new_child()
-                    && !pending.continuation.awaiting_own_wake()
+    /// Observe one exact retained parent. The low census bits retain their earlier meaning;
+    /// bit 7 is its own physical wake, 8 a CONNECT child, and 9 the upper-filter owner.
+    pub(crate) fn root_add_device_observation(&self)
+        -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
+    {
+        use nt_driver_start::{parked_add_device_disposition, ParkedAddDeviceReadiness};
+        let cursor = self.coordinator.next_devnode();
+        let connect = driver_launch::unsettled_suspended_connect_pump();
+        let (facts, at_cursor, upper) =
+            if let Some(pending) = self.pending_upper_filter.as_ref() {
+                (ParkedAddDeviceReadiness {
+                    blocked: pending.blocked,
+                    quarantined: pending.quarantined_child_step.is_some(),
+                    child_ready: pending.continuation.child_work_ready(),
+                    child_recorded: pending.child_step_recorded,
+                    retry_parent: pending.continuation.retry_without_new_child(),
+                    awaiting_own_wake: pending.continuation.awaiting_own_wake(),
+                    awaiting_connect: connect,
+                }, pending.devnode_index == cursor, true)
+            } else {
+                let pending = self.pending_add_device.as_ref()?;
+                (ParkedAddDeviceReadiness {
+                    blocked: pending.blocked,
+                    quarantined: pending.quarantined_child_step.is_some(),
+                    child_ready: pending.continuation.child_work_ready(),
+                    child_recorded: pending.child_step_recorded,
+                    retry_parent: pending.continuation.retry_without_new_child(),
+                    awaiting_own_wake: pending.continuation.awaiting_own_wake(),
+                    awaiting_connect: connect,
+                }, pending.devnode_index == cursor, false)
+            };
+        let bits = 1 | (u64::from(facts.blocked) << 1)
+            | (u64::from(facts.child_recorded) << 2)
+            | (u64::from(facts.quarantined) << 3)
+            | (u64::from(facts.child_ready) << 4)
+            | (u64::from(facts.retry_parent) << 5)
+            | (u64::from(at_cursor) << 6)
+            | (u64::from(facts.awaiting_own_wake) << 7)
+            | (u64::from(facts.awaiting_connect) << 8)
+            | (u64::from(upper) << 9);
+        let disposition = if at_cursor {
+            parked_add_device_disposition(ParkedAddDeviceReadiness {
+                child_ready: !facts.child_recorded && facts.child_ready,
+                ..facts
             })
+        } else {
+            nt_driver_start::ParkedAddDeviceDisposition::Uncertain
+        };
+        Some((disposition, bits))
+    }
+
+    pub(crate) fn root_add_device_disposition(&self)
+        -> Option<nt_driver_start::ParkedAddDeviceDisposition>
+    {
+        self.root_add_device_observation().map(|observation| observation.0)
     }
 
     /// What the root does for the parked AddDevice's ready child at lane-idle `epoch` (#420).
@@ -603,10 +629,8 @@ impl OwnedHostedPnpStartBatch {
     /// with its Reply, banks and resource plan in this batch; nothing is released, resumed or
     /// replayed, and no later devnode of this driver enters. Returns the failed devnode.
     pub(crate) fn fail_uncertain_add_device(&mut self) -> Option<&str> {
-        if self.fenced_add_device.is_some()
-            || self.needs_add_device_child_step()
-            || self.retry_add_device_without_new_child()
-        {
+        if self.fenced_add_device.is_some() || !matches!(self.root_add_device_disposition(),
+            Some(nt_driver_start::ParkedAddDeviceDisposition::Uncertain)) {
             return None;
         }
         let failure = nt_driver_start::UNCERTAIN_ADD_DEVICE;
@@ -627,28 +651,6 @@ impl OwnedHostedPnpStartBatch {
         let instance_id = &self.spec.devnodes[devnode_index].instance_id;
         print_add_device_failure(self.options.trace, &self.spec.service_name, instance_id, status);
         Some(instance_id)
-    }
-
-    /// Read-only census for the retained root AddDevice turn. Bit 0 is a present native
-    /// continuation; bits 1..5 are blocked, child receipt, quarantine, child ready, and
-    /// retry without a new child. Bit 6 means its devnode is still the Ready cursor.
-    pub(crate) fn root_add_device_probe_bits(&self) -> u64 {
-        if let Some(pending) = self.pending_upper_filter.as_ref() {
-            return 1 | (u64::from(pending.blocked) << 1)
-                | (u64::from(pending.child_step_recorded) << 2)
-                | (u64::from(pending.quarantined_child_step.is_some()) << 3)
-                | (u64::from(pending.continuation.child_work_ready()) << 4)
-                | (u64::from(pending.continuation.retry_without_new_child()) << 5)
-                | (u64::from(pending.devnode_index == self.coordinator.next_devnode()) << 6);
-        }
-        self.pending_add_device.as_ref().map_or(0, |pending| {
-            1 | (u64::from(pending.blocked) << 1)
-                | (u64::from(pending.child_step_recorded) << 2)
-                | (u64::from(pending.quarantined_child_step.is_some()) << 3)
-                | (u64::from(pending.continuation.child_work_ready()) << 4)
-                | (u64::from(pending.continuation.retry_without_new_child()) << 5)
-                | (u64::from(pending.devnode_index == self.coordinator.next_devnode()) << 6)
-        })
     }
 
     /// A child may have entered before this deposit. A refusal stays in this batch and fences
@@ -1521,16 +1523,10 @@ impl OwnedHostedPnpRebalance {
         self.add_device_wait_stage() && self.restart.needs_add_device_child_step()
     }
 
-    pub(crate) fn retry_add_device_without_new_child(&self) -> bool {
-        self.add_device_wait_stage() && self.restart.retry_add_device_without_new_child()
-    }
-
-    pub(crate) fn root_add_device_probe_bits(&self) -> u64 {
-        if self.add_device_wait_stage() {
-            self.restart.root_add_device_probe_bits()
-        } else {
-            0
-        }
+    pub(crate) fn root_add_device_observation(&self)
+        -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
+    {
+        self.add_device_wait_stage().then(|| self.restart.root_add_device_observation()).flatten()
     }
 
     pub(crate) fn record_add_device_child_step(

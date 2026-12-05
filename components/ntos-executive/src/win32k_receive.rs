@@ -110,11 +110,14 @@ pub(crate) unsafe fn stack_guard_fault_candidate(
 }
 
 pub(crate) enum ReceivePumpCompletion {
-    Restored(ProviderWaitPumpCompletion),
+    Restored(ProviderWaitPumpCompletion, crate::service_sec_image::GuiCallbackTransfer),
     Reparked(PendingReceiveDispatch),
     ServiceReparked(PendingServiceWaitDispatch),
-    CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
+    CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
+        crate::service_sec_image::GuiCallbackTransfer),
     Deferred(runtime::ReceiveSettlementBoundary),
+    /// Physical parent or page restoration has an uncertain effect; exact owners remain fenced.
+    Fenced,
 }
 
 pub(crate) enum ServiceWaitPumpCompletion {
@@ -132,6 +135,12 @@ pub(crate) enum RootMaintenancePumpCompletion {
     /// The receive returned after a service intercepted its adopted Reply. The complete
     /// returned pump remains owned while that exact service parent settles.
     NestedServiceTail(SuspendedPumpSnapshot),
+    /// The ready GUI Reply belongs to this exact root owner. Its page stays active until a
+    /// claimed physical Reply returns or is fenced; the owner cannot park it meanwhile.
+    GuiCopyoutReply(SuspendedPumpSnapshot),
+    /// The GUI service refused before entering its copyout effect. The same pump and Reply
+    /// remain owned while this root row retries only the pending capture.
+    GuiCopyoutPending(SuspendedPumpSnapshot),
     ServiceReparked(PendingServiceWaitDispatch),
     ReceiveReparked(PendingReceiveDispatch),
     MaintenanceReparked(PendingRootMaintenanceDispatch),
@@ -374,6 +383,77 @@ pub(crate) unsafe fn resume_nested_gui_copyout_reply(
     }
     result
 }
+
+/// The root maintenance row has already retained this pump and marked its one-use GUI Reply
+/// in flight. Page admission is still pre-effect; an absent or foreign page leaves the Reply
+/// untouched but fences this impossible active-page return. An entered error is uncertain.
+pub(crate) unsafe fn resume_root_maintenance_gui_copyout_reply(
+    snapshot: SuspendedPumpSnapshot,
+    claim: crate::spawn_hosts::GuiCopyoutReplyClaim,
+) -> Result<crate::spawn_hosts::PumpResult, RootGuiReplyError> {
+    let dispatch = snapshot.dispatch;
+    let client = snapshot.client;
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch, client: shared_page_client_identity(client),
+    };
+    let Some(reply) = snapshot.pump.gui_copyout_reply.filter(|reply|
+        reply.matches_channel(&snapshot.channel)) else {
+        return Err(RootGuiReplyError::ForeignPage);
+    };
+    let physical = try_capture_exact_shared_resume_snapshot(dispatch, client)
+        .and_then(|page| page.lease_snapshot(client));
+    if crate::win32k_shared_page_authority::admit_exact_reply(
+        identity, physical.as_ref(), reply,
+    ).is_err() || physical != snapshot.shared_resume.lease_snapshot(client) {
+        return Err(RootGuiReplyError::ForeignPage);
+    }
+    let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), dispatch);
+    let result = crate::spawn_hosts::component_pump_continue_claimed_gui_copyout_reply(
+        &snapshot.channel, &snapshot.pump, claim, true,
+    );
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
+    result.map_err(|_| RootGuiReplyError::Uncertain)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RootGuiReplyError { ForeignPage, Uncertain }
+
+/// Retry only the GUI capture that previously returned BusyNoEffect. The root row owns its
+/// pump and Reply before this service enters; a foreign physical page cannot authorize it.
+pub(crate) unsafe fn resume_root_maintenance_gui_copyout_capture(
+    snapshot: SuspendedPumpSnapshot,
+) -> Result<Option<crate::spawn_hosts::PumpResult>, RootGuiCaptureError> {
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch: snapshot.dispatch,
+        client: shared_page_client_identity(snapshot.client),
+    };
+    let physical = try_capture_exact_shared_resume_snapshot(
+        snapshot.dispatch, snapshot.client,
+    ).and_then(|page| page.lease_snapshot(snapshot.client));
+    let saved = snapshot.shared_resume.lease_snapshot(snapshot.client);
+    if crate::win32k_shared_page_authority::current_holder()
+            != nt_user_callback::SharedPageCurrentHolder::Active(identity)
+        || !physical.is_some_and(|physical| Some(physical) == saved)
+    { return Err(RootGuiCaptureError::ForeignPage); }
+    let mut pump = snapshot.pump;
+    let mut effect_entered = false;
+    let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), snapshot.dispatch);
+    let result = crate::spawn_hosts::resume_gui_copyout_capture(
+        &snapshot.channel, &mut pump, &mut effect_entered,
+    );
+    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
+    match result {
+        Ok(false) if !effect_entered => Ok(None),
+        Ok(true) => Ok(Some(pump)),
+        Err(_) if effect_entered => Err(RootGuiCaptureError::Uncertain),
+        _ => Err(RootGuiCaptureError::ForeignPage),
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RootGuiCaptureError { ForeignPage, Uncertain }
 
 static RECEIVE_PHASE_TRACES: AtomicU64 = AtomicU64::new(0);
 static RECEIVE_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
@@ -1187,9 +1267,10 @@ pub(crate) unsafe fn unclassified_root_maintenance_return(
         reply_cap: pump.reply_cap,
         completion: RootMaintenancePumpCompletion::Unclassified(SuspendedPumpSnapshot {
             pump, channel, callback_token: None,
-            shared_resume: capture_shared_resume_snapshot(
-                pending.snapshot.dispatch, pending.snapshot.client,
-            ),
+            // An unclassified return may follow a nested service that already parked this
+            // page. The physical page can now belong to another dispatch. Keep the exact
+            // previously captured publication as retained evidence; it grants no new page
+            // write, Reply or completion authority while this raw result is quarantined.
             ..pending.snapshot
         }),
     }
@@ -1223,7 +1304,8 @@ pub(crate) unsafe fn resume_suspended_root_maintenance_component(
             completion: RootMaintenancePumpCompletion::RetainedFailure(status), reply_cap: original_reply,
         },
     };
-    classify_root_maintenance_returned_pump(pending, pump, channel)
+    classify_root_maintenance_returned_pump(pending, pump, channel,
+        RootMaintenancePagePhase::Active)
 }
 
 /// Classify a returned receive exactly once, including a receive resumed after its nested
@@ -1232,10 +1314,28 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
     pending: PendingRootMaintenanceDispatch,
     pump: crate::spawn_hosts::PumpResult,
     channel: crate::spawn_hosts::PumpChannel,
+    page_phase: RootMaintenancePagePhase,
 ) -> RootMaintenancePumpReturn {
     let original_reply = pending.snapshot.pump.reply_cap;
-    settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
-        b"maintenance-resume");
+    if page_phase == RootMaintenancePagePhase::Uncertain {
+        return unclassified_root_maintenance_return(pending, pump, channel);
+    }
+    // The nested scheduler may already have parked the exact page before returning. A second
+    // settlement would lose that owner. A retained GUI Reply keeps the page active for its
+    // claimed, exact physical Reply and is settled only after that Reply returns.
+    let gui_reply = pump.gui_copyout_reply.is_some();
+    let gui_pending = pump.gui_copyout_pending.is_some();
+    let returned_snapshot = if page_phase == RootMaintenancePagePhase::Parked {
+        Some(pending.snapshot.shared_resume)
+    } else {
+        try_capture_exact_shared_resume_snapshot(pending.snapshot.dispatch,
+            pending.snapshot.client)
+    };
+    if page_phase == RootMaintenancePagePhase::Active && !gui_reply && !gui_pending
+        && settle_root_maintenance_pump_page(
+            pending.snapshot.dispatch, pending.snapshot.client, &pump, returned_snapshot,
+        ).is_err()
+    { return unclassified_root_maintenance_return(pending, pump, channel); }
     // A nested service may intercept the resumed receive and park its lane
     // without publishing a service_wait_yield. Record the raw returned shape
     // before classification so an owner-store refusal can distinguish it.
@@ -1281,6 +1381,22 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::CaptureRefused(pending, pump, channel) };
     }
+    if gui_reply {
+        let Some(shared_resume) = returned_snapshot.filter(|_| page_phase == RootMaintenancePagePhase::Active)
+        else { return unclassified_root_maintenance_return(pending, pump, channel); };
+        return RootMaintenancePumpReturn { reply_cap, completion:
+            RootMaintenancePumpCompletion::GuiCopyoutReply(SuspendedPumpSnapshot {
+                pump, channel, callback_token: None, shared_resume, ..pending.snapshot
+            }) };
+    }
+    if gui_pending {
+        let Some(shared_resume) = returned_snapshot.filter(|_| page_phase == RootMaintenancePagePhase::Active)
+        else { return unclassified_root_maintenance_return(pending, pump, channel); };
+        return RootMaintenancePumpReturn { reply_cap, completion:
+            RootMaintenancePumpCompletion::GuiCopyoutPending(SuspendedPumpSnapshot {
+                pump, channel, callback_token: None, shared_resume, ..pending.snapshot
+            }) };
+    }
     if pump.nested_restore_yield.is_some()
         && !pump.completed && !pump.scheduler_yielded
         && pump.nested_restore_quarantined.is_none()
@@ -1294,12 +1410,13 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
         && !pump.callback_suspended
         && pump.gui_copyout_reply.is_none() && pump.gui_copyout_pending.is_none()
     {
+        let Some(shared_resume) = returned_snapshot else {
+            return unclassified_root_maintenance_return(pending, pump, channel);
+        };
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::NestedServiceTail(SuspendedPumpSnapshot {
                 pump, channel, callback_token: None,
-                shared_resume: capture_shared_resume_snapshot(
-                    pending.snapshot.dispatch, pending.snapshot.client,
-                ),
+                shared_resume,
                 ..pending.snapshot
             }) };
     }
@@ -1321,14 +1438,15 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
         return unclassified_root_maintenance_return(pending, pump, channel);
     }
     if let Some(yielded) = pump.maintenance_yield {
+        let Some(shared_resume) = returned_snapshot else {
+            return unclassified_root_maintenance_return(pending, pump, channel);
+        };
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::MaintenanceReparked(PendingRootMaintenanceDispatch {
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, callback_token: None,
-                shared_resume: capture_shared_resume_snapshot(
-                    pending.snapshot.dispatch, pending.snapshot.client,
-                ),
+                shared_resume,
                 ..pending.snapshot
             },
         }) };
@@ -1345,14 +1463,15 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
         }) };
     }
     if let Some(yielded) = pump.service_wait_yield {
+        let Some(shared_resume) = returned_snapshot else {
+            return unclassified_root_maintenance_return(pending, pump, channel);
+        };
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, callback_token: None,
-                shared_resume: capture_shared_resume_snapshot(
-                    pending.snapshot.dispatch, pending.snapshot.client,
-                ),
+                shared_resume,
                 ..pending.snapshot
             },
         }) };
@@ -1491,30 +1610,90 @@ pub(crate) unsafe fn resume_root_ingress_after_unwind_receive(
     result
 }
 
+/// Restore the physical parent first, then borrow its exact page claim for one page effect.
+/// The Parent retains both resources through any refusal; only an acknowledged page write
+/// releases the pre-reserved callback transfer to the continuing pump.
+pub(crate) enum ReceivePageRestoreOutcome {
+    Ready(crate::service_sec_image::GuiCallbackTransfer),
+    Deferred(runtime::ReceiveSettlementBoundary),
+    Fenced,
+}
+
+unsafe fn restore_claimed_receive_page(
+    pending: &PendingReceiveDispatch,
+    mut boundary: runtime::ReceiveSettlementBoundary,
+) -> ReceivePageRestoreOutcome {
+    let key = boundary.key;
+    if key.parent != pending.yielded.parent || key.child != pending.yielded.child
+        || boundary.parent.as_ref().map(|parent| parent.identity()) != Some(key.parent)
+    {
+        if let Some(parent) = boundary.parent.as_ref() {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(parent.ticket());
+        }
+        return ReceivePageRestoreOutcome::Fenced;
+    }
+    let restore = if boundary.restore_pending {
+        match boundary.parent.as_ref() {
+            Some(parent) => runtime::nested::restore_pending_claimed_receive_parent(parent.ticket(), key),
+            None => return ReceivePageRestoreOutcome::Fenced,
+        }
+    } else {
+        runtime::nested::restore_claimed_receive_parent(&mut boundary.parent, key)
+    };
+    let ticket = match restore {
+        Ok(runtime::nested::ClaimedReceiveParentRestore::Restored(ticket)) => ticket,
+        Ok(runtime::nested::ClaimedReceiveParentRestore::NoEffectPending(_)) => {
+            boundary.restore_pending = true;
+            return ReceivePageRestoreOutcome::Deferred(boundary);
+        }
+        Ok(runtime::nested::ClaimedReceiveParentRestore::Fenced(ticket)) => {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(ticket);
+            return ReceivePageRestoreOutcome::Fenced;
+        }
+        Err(_) => {
+            if let Some(parent) = boundary.parent.as_ref() {
+                let _ = runtime::nested::quarantine_claimed_receive_parent(parent.ticket());
+            }
+            return ReceivePageRestoreOutcome::Fenced;
+        }
+    };
+    let page = runtime::nested::with_restored_receive_page_claim(ticket, key, |claim| {
+        select_and_restore_claimed_receive_snapshot(
+            pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
+            claim,
+        )
+    });
+    if !matches!(page, Ok(SharedResumeSelection::Applied)) {
+        if runtime::nested::quarantine_receive_page_restore(ticket, key).is_err() {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(ticket);
+        }
+        return ReceivePageRestoreOutcome::Fenced;
+    }
+    let resources = match runtime::nested::take_and_ack_restored_receive_resources(ticket, key) {
+        Ok(resources) => resources,
+        Err(_) => {
+            let _ = runtime::nested::quarantine_claimed_receive_parent(ticket);
+            return ReceivePageRestoreOutcome::Fenced;
+        }
+    };
+    ReceivePageRestoreOutcome::Ready(resources.callback_transfer)
+}
+
 pub(crate) unsafe fn resume_suspended_receive_component(
     pending: PendingReceiveDispatch,
-    mut boundary: runtime::ReceiveSettlementBoundary,
+    boundary: runtime::ReceiveSettlementBoundary,
 ) -> ReceivePumpCompletion {
-    if boundary.parent.as_ref().map(|parent| parent.identity()) != Some(pending.yielded.parent) {
-        return ReceivePumpCompletion::Deferred(boundary);
-    }
-    if runtime::nested::restore(&mut boundary.parent).is_err() {
-        return ReceivePumpCompletion::Deferred(boundary);
-    }
+    let callback_transfer = match restore_claimed_receive_page(&pending, boundary) {
+        ReceivePageRestoreOutcome::Ready(callback_transfer) => callback_transfer,
+        ReceivePageRestoreOutcome::Deferred(boundary) => return ReceivePumpCompletion::Deferred(boundary),
+        ReceivePageRestoreOutcome::Fenced => return ReceivePumpCompletion::Fenced,
+    };
     trace_receive_phase(
         b"parent-restored",
         pending.yielded.parent,
         pending.yielded.child,
         pending.yielded.owner,
     );
-    if !select_and_restore_shared_resume_snapshot(
-        pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
-    ).1
-    {
-        return ReceivePumpCompletion::Restored(ProviderWaitPumpCompletion::Failed(
-            nt_process::STATUS_INVALID_PARAMETER as i32,
-        ));
-    }
     let channel = pending.snapshot.channel;
     let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
     core::ptr::write(
@@ -1537,13 +1716,13 @@ pub(crate) unsafe fn resume_suspended_receive_component(
         Err(status) => {
             return ReceivePumpCompletion::Restored(ProviderWaitPumpCompletion::Failed(
                 status as i32,
-            ))
+            ), callback_transfer)
         }
     };
     settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
         b"receive-resume");
     if pump.provider_wait_capture_refusal.is_some() {
-        return ReceivePumpCompletion::CaptureRefused(pending, pump, channel);
+        return ReceivePumpCompletion::CaptureRefused(pending, pump, channel, callback_transfer);
     }
     if let Some(yielded) = pump.receive_yield() {
         return ReceivePumpCompletion::Reparked(PendingReceiveDispatch {
@@ -1611,7 +1790,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             pump,
         )
     };
-    ReceivePumpCompletion::Restored(completion)
+    ReceivePumpCompletion::Restored(completion, callback_transfer)
 }
 
 /// Continue a root-parked win32k syscall after its exact external service Reply and lane

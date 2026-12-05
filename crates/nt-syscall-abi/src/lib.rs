@@ -191,6 +191,7 @@ pub const NT_NATIVE_REQUEST_WORDS: usize =
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeSyscallRequest {
+    wire_info: u64,
     length: usize,
     words: [u64; NT_NATIVE_REQUEST_WORDS],
 }
@@ -215,7 +216,12 @@ impl NativeSyscallRequest {
                 read_tail(index)
             };
         }
-        Some(Self { length, words })
+        Some(Self { wire_info: info, length, words })
+    }
+
+    /// Original seL4 message info, before the executive's UnknownSyscall relabel.
+    pub const fn wire_info(&self) -> u64 {
+        self.wire_info
     }
 
     pub const fn length(&self) -> usize {

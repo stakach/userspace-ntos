@@ -45,18 +45,17 @@ SEARCH_RESULT_PREFIX = r"[ \t]*(?:[0-9]{1,2}[)\].][ \t]*)?[^\w\s]{0,3}[ \t]*"
 SEARCH_COMMAND_PROMPT = re.compile(r"(?im)^" + SEARCH_RESULT_PREFIX + r"Command Prompt[ \t]*$")
 # Sparse OCR may also join the painted Shut down word boundary.
 SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut[ \t]*down\.?[ \t]*$")
-# Pinned 1024x768 LiberNT Start edit interior. The full-frame sparse OCR has
-# misread its tiny text; a doubled crop reads the exact query on saved frames.
-SEARCH_QUERY_CROP = (17, 683, 210, 702)
-# Original pixels covering the foreground console in the pinned 1024x768
-# desktop. Full-frame sparse OCR may mix the older console and Start menu into
-# the new window; the cropped block OCR preserves its title, banner and prompt.
-READY_CONSOLE_CROP = (130, 130, 760, 610)
+# The Start edit can move vertically as the panel's content changes. Its
+# observed border, rather than a fixed screen row, owns click and text crops.
+# Original pixels covering each observed foreground console position on the
+# pinned 1024x768 desktop. Full-frame sparse OCR can mix the prior Start menu
+# with the new window. Each block crop must independently show the title,
+# banner and empty prompt; evidence cannot be joined across positions.
+READY_CONSOLE_CROPS = ((130, 130, 760, 610), (65, 65, 655, 525))
 # On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
-# caret at x=19, y=684..699 inside the Start search edit. Both successful
-# boots of KVM 46193293774 show it; the unfocused 46199510408 frame does not.
-SEARCH_CARET_X = 19
-SEARCH_CARET_ROWS = range(684, 700)
+# caret six through twenty-one rows below the edit's observed top border. It
+# begins at x=19 when empty and moves with the query.
+SEARCH_CARET_COLUMNS = range(19, 209)
 # The top console input row and the next returned prompt row in the pinned
 # 1024x768 FileBasic frame. Each crop is read from the original captured PPM.
 CREATE_INPUT_CROP = (70, 216, 600, 243)
@@ -106,6 +105,7 @@ class VisualProof:
     image_name: str = ""
     image_sha256: str = ""
     fatal: bool = False
+    search_rect: tuple[int, int, int, int] | None = None
 
 
 def contains_ver_result(text):
@@ -206,14 +206,23 @@ def contains_start_menu_search_box(text):
     return START_PROGRAMS.search(text) is not None and START_SEARCH_BOX.search(text) is not None
 
 
-def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0)):
+def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0),
+                                search_rect=None):
     """Require the Start edit border and insertion caret, not pointer position."""
-    left, top = origin
-    x = SEARCH_CARET_X - left
-    rows = [y - top for y in SEARCH_CARET_ROWS]
-    anchors = ((12, 690), (13, 690), (17, 678), (17, 680))
-    if not (1 <= x < width - 1 and rows[0] >= 0 and rows[-1] < height
-            and all(0 <= ax - left < width and 0 <= ay - top < height
+    left, origin_top = origin
+    if search_rect is None:
+        # Small recorded caret crops carry their original screen origin. Full
+        # frames must prove their own currently visible edit before focus.
+        search_rect = ((12, origin_top, 239, origin_top + 30) if origin != (0, 0)
+                       else locate_start_search_edit(width, height, pixels))
+    if search_rect is None:
+        return False
+    top = search_rect[1]
+    rows = [y - origin_top for y in range(top + 6, top + 22)]
+    anchors = ((12, top + 12), (13, top + 12),
+               (17, top), (17, top + 2))
+    if not (rows[0] >= 0 and rows[-1] < height
+            and all(0 <= ax - left < width and 0 <= ay - origin_top < height
                     for ax, ay in anchors)):
         return False
 
@@ -221,15 +230,23 @@ def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0)):
         offset = (row * width + column) * 3
         return pixels[offset:offset + 3]
 
-    border = (pixel(12 - left, 690 - top), pixel(17 - left, 678 - top))
-    interior = (pixel(13 - left, 690 - top), pixel(17 - left, 680 - top))
+    border = (pixel(12 - left, top + 12 - origin_top),
+              pixel(17 - left, top - origin_top))
+    interior = (pixel(13 - left, top + 12 - origin_top),
+                pixel(17 - left, top + 2 - origin_top))
     if (any(not 75 <= min(rgb) <= max(rgb) <= 110 for rgb in border)
             or any(max(rgb) > 50 for rgb in interior)):
         return False
-    bright = sum(min(pixel(x, row)) >= 170 for row in rows)
-    left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
-    right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)
-    return bright >= 14 and left_dark >= 14 and right_dark >= 14
+    for column in SEARCH_CARET_COLUMNS:
+        x = column - left
+        if not 1 <= x < width - 1:
+            continue
+        bright = sum(min(pixel(x, row)) >= 170 for row in rows)
+        left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
+        right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)
+        if bright >= 14 and left_dark >= 14 and right_dark >= 14:
+            return True
+    return False
 
 
 def contains_command_prompt_search_result(text):
@@ -280,29 +297,33 @@ def prove_ready_prompt(image):
                          "ready Command Prompt not visible")
     if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
         return proof
-    try:
-        frame = crop_ppm(image, *READY_CONSOLE_CROP)
-        result = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
-            input=frame, capture_output=True, timeout=20, check=False,
-        )
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        return VisualProof(False, proof.ocr_text, f"foreground OCR unavailable: {error}",
-                           proof.image_name, proof.image_sha256, fatal=True)
-    foreground = (result.stdout.decode("utf-8", errors="replace")
-                  if isinstance(result.stdout, bytes) else result.stdout)
-    transcript = proof.ocr_text + "\nforeground crop:\n" + foreground
-    if result.returncode != 0:
-        stderr = (result.stderr.decode("utf-8", errors="replace")
-                  if isinstance(result.stderr, bytes) else result.stderr)
-        return VisualProof(False, transcript,
-                           f"foreground OCR failed ({result.returncode}): {stderr.strip()}",
-                           proof.image_name, proof.image_sha256, fatal=True)
-    title = re.search(r"(?i)\bCommand Prompt\b", foreground)
-    banner = READY_BANNER.search(foreground, title.end()) if title else None
-    ready = READY_PROMPT.search(foreground, banner.end()) if banner else None
-    return VisualProof(ready is not None, transcript,
-                       "" if ready else proof.error,
+    transcript = proof.ocr_text
+    for crop in READY_CONSOLE_CROPS:
+        try:
+            frame = crop_ppm(image, *crop)
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+                input=frame, capture_output=True, timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return VisualProof(False, transcript,
+                               f"foreground OCR unavailable: {error}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        foreground = (result.stdout.decode("utf-8", errors="replace")
+                      if isinstance(result.stdout, bytes) else result.stdout)
+        transcript += f"\nforeground crop {crop}:\n" + foreground
+        if result.returncode != 0:
+            stderr = (result.stderr.decode("utf-8", errors="replace")
+                      if isinstance(result.stderr, bytes) else result.stderr)
+            return VisualProof(False, transcript,
+                               f"foreground OCR failed ({result.returncode}): {stderr.strip()}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        title = re.search(r"(?i)\bCommand Prompt\b", foreground)
+        banner = READY_BANNER.search(foreground, title.end()) if title else None
+        if banner and READY_PROMPT.search(foreground, banner.end()):
+            return VisualProof(True, transcript, image_name=proof.image_name,
+                               image_sha256=proof.image_sha256)
+    return VisualProof(False, transcript, proof.error,
                        proof.image_name, proof.image_sha256)
 
 
@@ -460,21 +481,216 @@ def prove_attrib_help_completion(image):
                         "attrib help tail and returned prompt not visible")
 
 
+def _search_click_point_visible(width, height, pixels, search_rect):
+    """Require edit fill at the click point, allowing its measured dark cursor.
+
+    Missing fill alone does not identify an overlay: the whole menu may be absent.
+    """
+    if search_rect is None:
+        return False
+    top = search_rect[1]
+    click_y = top + 12
+    if width <= 105 or height <= click_y:
+        return False
+
+    def rgb(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def edit_fill(color):
+        return (max(color) - min(color) <= 8
+                and 15 <= min(color) <= max(color) <= 55)
+
+    # At the edit's click row the recorded text cursor changes the center pixel to black,
+    # while the neighboring edit fill remains RGB 30. An opaque window over
+    # the intended click covers the neighboring pixels as well.
+    return (edit_fill(rgb(95, click_y)) and edit_fill(rgb(105, click_y))
+            and (edit_fill(rgb(100, click_y))
+                 or max(rgb(100, click_y)) <= 8))
+
+
+def _start_menu_panel_visible(width, height, pixels):
+    """Require the pinned Start panel on both sides of the search control."""
+    if (width, height) != (1024, 768):
+        return False
+
+    def pixel(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def gray(x, y, low, high):
+        rgb = pixel(x, y)
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+
+    def panel_blue(x, y):
+        red, green, blue = pixel(x, y)
+        return (35 <= red <= 65 and 10 <= green - red <= 25
+                and 10 <= blue - green <= 25)
+
+    left_panel = ((5, 300), (100, 300), (245, 300),
+                  (5, 650), (100, 650), (5, 718))
+    right_panel = ((250, 300), (300, 300), (425, 300),
+                   (250, 650), (300, 650), (425, 650), (300, 718))
+    return (all(gray(x, y, 30, 60) for x, y in left_panel)
+            and all(panel_blue(x, y) for x, y in right_panel))
+
+
+def _search_edit_upper_visible(gray, top):
+    """The border and fill above the click row must belong to one visible edit."""
+    border = ([(x, top) for x in (12, 50, 100, 160, 200, 238)]
+              + [(x, top + dy) for x in (12, 238) for dy in (2, 12, 22)])
+    interior = ((13, top + 2), (13, top + 12), (13, top + 22),
+                (237, top + 2), (237, top + 12), (237, top + 22))
+    outside = ((11, top), (11, top + 12),
+               (239, top), (239, top + 12), (100, top - 1))
+    return (all(gray(x, y, 75, 115) for x, y in border)
+            and all(gray(x, y, 15, 55) for x, y in interior)
+            and all(gray(x, y, 30, 65) for x, y in outside))
+
+
+def locate_start_search_edit(width, height, pixels):
+    """Find one clickable Start edit from its visible border, fill and panel.
+
+    The top border was observed at y=678 and y=694 on the pinned desktop.
+    A panel-colored row at the old click coordinate cannot authorize input.
+    The taskbar may cover the lower border while leaving the click row exposed.
+    """
+    if not _start_menu_panel_visible(width, height, pixels):
+        return None
+
+    def pixel(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def gray(x, y, low, high):
+        rgb = pixel(x, y)
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+
+    def taskbar_clips_bottom(bottom):
+        # The pinned taskbar draws one gray seam across the edit, menu and desktop,
+        # followed by a darker body. Find that transition near the missing lower
+        # border rather than accepting an arbitrary overlay over a partial edit.
+        seam = height - 48
+        return (bottom - 3 <= seam <= bottom
+                and all(gray(x, seam, 25, 55)
+                        and gray(x, seam + 1, 10, 25)
+                        and gray(x, seam + 2, 10, 25)
+                        for x in (100, 300, 500, 900)))
+
+    matches = []
+    for top in range(675, 701):
+        bottom = top + 29
+        rect = (12, top, 239, top + 30)
+        if not (_search_edit_upper_visible(gray, top)
+                and _search_click_point_visible(width, height, pixels, rect)):
+            continue
+        complete = (all(gray(x, bottom, 75, 115)
+                        for x in (12, 50, 100, 160, 200, 238))
+                    and all(gray(x, top + 27, 75, 115) for x in (12, 238))
+                    and all(gray(x, top + 27, 15, 55) for x in (13, 237))
+                    and gray(100, bottom + 1, 30, 65))
+        clipped = (not complete and taskbar_clips_bottom(bottom)
+                   and _contains_start_search_edit_surface(width, height, pixels, rect))
+        if complete or clipped:
+            matches.append(rect)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _search_click_point_covered(width, height, pixels):
+    """Identify a foreign colored surface over an otherwise visible edit click row."""
+    if not _start_menu_panel_visible(width, height, pixels):
+        return False
+
+    def pixel(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def gray(x, y, low, high):
+        rgb = pixel(x, y)
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+
+    def foreign_patch(y):
+        left, right = pixel(95, y), pixel(105, y)
+        return (max(left) - min(left) > 15
+                and max(right) - min(right) > 15
+                and all(abs(a - b) <= 8 for a, b in zip(left, right)))
+
+    for top in range(675, 701):
+        rect = (12, top, 239, top + 30)
+        if (_search_edit_upper_visible(gray, top)
+                and _contains_start_search_edit_surface(width, height, pixels, rect)
+                and not _search_click_point_visible(width, height, pixels, rect)
+                and foreign_patch(top + 12)):
+            return True
+    return False
+
+
+def _search_query_crop(search_rect):
+    top = search_rect[1]
+    return (17, top + 5, 210, top + 24)
+
+
+def _contains_start_search_edit_surface(width, height, pixels, search_rect):
+    """Recognize placeholder ink and glyph inside the observed edit."""
+    if search_rect is None:
+        return False
+
+    def pixel(x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset:offset + 3]
+
+    def gray(x, y, low, high):
+        rgb = pixel(x, y)
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+
+    def bright_ink(left, top, right, bottom):
+        return sum(gray(x, y, 110, 230)
+                   for y in range(top, bottom) for x in range(left, right))
+
+    top = search_rect[1]
+    return (bright_ink(18, top + 5, 208, top + 23) >= 80
+            and bright_ink(217, top + 5, 234, top + 24) >= 20)
+
+
 def prove_start_menu_search_box(image):
     """Require the original frame to show the Start menu search control."""
     proof = _prove_image(image, contains_start_menu_search_box,
                          "Start menu search box not visible")
-    if proof.passed or proof.fatal or START_PROGRAMS.search(proof.ocr_text) is None:
+    if proof.fatal:
         return proof
     try:
-        frame = crop_ppm(image, *SEARCH_QUERY_CROP, scale=2)
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, proof.ocr_text,
+                           f"Start screenshot pixels unavailable: {error}",
+                           proof.image_name, proof.image_sha256, fatal=True)
+    search_rect = locate_start_search_edit(width, height, pixels)
+    if search_rect is None:
+        error = ("Start search click point covered"
+                 if _search_click_point_covered(width, height, pixels)
+                 else "Start menu search box not visible")
+        return VisualProof(False, proof.ocr_text, error,
+                           proof.image_name, proof.image_sha256)
+    if proof.passed:
+        return VisualProof(True, proof.ocr_text, image_name=proof.image_name,
+                           image_sha256=proof.image_sha256, search_rect=search_rect)
+    surface = _contains_start_search_edit_surface(width, height, pixels, search_rect)
+    if START_PROGRAMS.search(proof.ocr_text) is None:
+        transcript = (proof.ocr_text + "\nsearch edit surface: visible"
+                      if surface else proof.ocr_text)
+        return VisualProof(surface, transcript, "" if surface else proof.error,
+                           proof.image_name, proof.image_sha256,
+                           search_rect=search_rect)
+    try:
+        frame = crop_ppm(image, *_search_query_crop(search_rect), scale=2)
         ocr = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
             input=frame, capture_output=True, timeout=20, check=False,
         )
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return VisualProof(False, proof.ocr_text, f"search crop OCR unavailable: {error}",
-                           proof.image_name, proof.image_sha256, fatal=True)
+                           proof.image_name, proof.image_sha256, fatal=True,
+                           search_rect=search_rect)
     cropped = (ocr.stdout.decode("utf-8", errors="replace")
                if isinstance(ocr.stdout, bytes) else ocr.stdout)
     transcript = proof.ocr_text + "\nsearch crop: " + cropped
@@ -482,10 +698,14 @@ def prove_start_menu_search_box(image):
         detail = (ocr.stderr.decode("utf-8", errors="replace")
                   if isinstance(ocr.stderr, bytes) else ocr.stderr)
         return VisualProof(False, transcript, f"search crop OCR failed ({ocr.returncode}): {detail.strip()}",
-                           proof.image_name, proof.image_sha256, fatal=True)
-    passed = START_SEARCH_BOX.search(cropped) is not None
+                           proof.image_name, proof.image_sha256, fatal=True,
+                           search_rect=search_rect)
+    text_visible = START_SEARCH_BOX.search(cropped) is not None
+    passed = text_visible or surface
+    if surface and not text_visible:
+        transcript += "\nsearch edit surface: visible"
     return VisualProof(passed, transcript, "" if passed else proof.error,
-                       proof.image_name, proof.image_sha256)
+                       proof.image_name, proof.image_sha256, search_rect=search_rect)
 
 
 def prove_search_focus(image):
@@ -501,16 +721,21 @@ def prove_search_focus(image):
     if (width, height) != (1024, 768):
         return VisualProof(False, error="unexpected search focus framebuffer dimensions",
                            image_name=image.name, image_sha256=digest, fatal=True)
-    focused = contains_search_focus_caret(width, height, pixels)
+    search_rect = locate_start_search_edit(width, height, pixels)
+    focused = (search_rect is not None
+               and contains_search_focus_caret(width, height, pixels,
+                                               search_rect=search_rect))
     return VisualProof(focused, error="" if focused else "search insertion caret absent",
-                       image_name=image.name, image_sha256=digest)
+                       image_name=image.name, image_sha256=digest,
+                       search_rect=search_rect)
 
 
-# Static Start panel and search-box border pixels. They are outside the text,
-# insertion caret and cursor, so a late foreground window can cover the shell
-# without making OCR of the whole menu a prerequisite for a safe focus retry.
-SEARCH_SURFACE_ANCHORS = ((2, 650), (12, 690), (240, 690), (263, 690),
-                          (410, 690), (20, 710), (200, 710), (420, 710))
+def _search_surface_anchors(search_rect):
+    """Stable panel and border pixels outside text, caret and pointer."""
+    top = search_rect[1]
+    return ((2, 650), (263, 690), (410, 690),
+            (50, top), (200, top), (12, top + 12),
+            (238, top + 12), (240, top + 12))
 
 
 def prove_same_start_search_surface(before, expected_before_sha256, image):
@@ -530,19 +755,33 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
             (width, height) != (1024, 768)):
         return VisualProof(False, error="search surface frame identity or dimensions changed",
                            image_name=image.name, image_sha256=digest, fatal=True)
-    same = all(
+    before_rect = locate_start_search_edit(before_width, before_height, before_pixels)
+    search_rect = locate_start_search_edit(width, height, pixels)
+    same = before_rect is not None and search_rect == before_rect and all(
         before_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
         == pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        for x, y in SEARCH_SURFACE_ANCHORS
+        for x, y in _search_surface_anchors(before_rect)
     )
     return VisualProof(same, error="" if same else "Start search panel changed or was covered",
-                       image_name=image.name, image_sha256=digest)
+                       image_name=image.name, image_sha256=digest,
+                       search_rect=search_rect if same else None)
 
 
 def _prove_exact_command_query(image, result):
     """Append exact edit-text OCR to an independently proven result frame."""
     try:
-        query_frame = crop_ppm(image, *SEARCH_QUERY_CROP, scale=2)
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, result.ocr_text,
+                           f"search query framebuffer unavailable: {error}",
+                           result.image_name, result.image_sha256, fatal=True)
+    search_rect = locate_start_search_edit(width, height, pixels)
+    if search_rect is None:
+        return VisualProof(False, result.ocr_text,
+                           "search edit surface absent or covered",
+                           result.image_name, result.image_sha256)
+    try:
+        query_frame = crop_ppm(image, *_search_query_crop(search_rect), scale=2)
         query = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
             input=query_frame, capture_output=True,
@@ -550,20 +789,22 @@ def _prove_exact_command_query(image, result):
         )
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return VisualProof(False, result.ocr_text, f"search query OCR unavailable: {error}",
-                           result.image_name, result.image_sha256, fatal=True)
+                           result.image_name, result.image_sha256, fatal=True,
+                           search_rect=search_rect)
     query_text = query.stdout.decode("utf-8", errors="replace").strip()
     transcript = result.ocr_text + "\nsearch query crop: " + query_text
     if query.returncode != 0:
         detail = query.stderr.decode("utf-8", errors="replace").strip()
         return VisualProof(False, transcript,
                            f"search query OCR failed ({query.returncode}): {detail}",
-                           result.image_name, result.image_sha256, fatal=True)
+                           result.image_name, result.image_sha256, fatal=True,
+                           search_rect=search_rect)
     if query_text.casefold() != "command":
         # The insertion caret beside the final `d` can join the 2x OCR as a
         # closing bracket. Confirm the same original pixels at a second scale;
         # never normalize or strip arbitrary punctuation from the observed text.
         try:
-            larger_frame = crop_ppm(image, *SEARCH_QUERY_CROP, scale=3)
+            larger_frame = crop_ppm(image, *_search_query_crop(search_rect), scale=3)
             larger = subprocess.run(
                 ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
                 input=larger_frame, capture_output=True,
@@ -571,19 +812,22 @@ def _prove_exact_command_query(image, result):
             )
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             return VisualProof(False, transcript, f"search query 3x OCR unavailable: {error}",
-                               result.image_name, result.image_sha256, fatal=True)
+                               result.image_name, result.image_sha256, fatal=True,
+                               search_rect=search_rect)
         larger_text = larger.stdout.decode("utf-8", errors="replace").strip()
         transcript += "\nsearch query crop 3x: " + larger_text
         if larger.returncode != 0:
             detail = larger.stderr.decode("utf-8", errors="replace").strip()
             return VisualProof(False, transcript,
                                f"search query 3x OCR failed ({larger.returncode}): {detail}",
-                               result.image_name, result.image_sha256, fatal=True)
+                               result.image_name, result.image_sha256, fatal=True,
+                               search_rect=search_rect)
         if larger_text.casefold() != "command":
             return VisualProof(False, transcript, "exact command query not visible",
-                               result.image_name, result.image_sha256)
+                               result.image_name, result.image_sha256,
+                               search_rect=search_rect)
     return VisualProof(True, transcript, image_name=result.image_name,
-                       image_sha256=result.image_sha256)
+                       image_sha256=result.image_sha256, search_rect=search_rect)
 
 
 def prove_command_prompt_search_result(image):
@@ -639,6 +883,80 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
     selected_result = VisualProof(True, "selected Command Prompt row and icon visible",
                                   image_name=image.name, image_sha256=surface.image_sha256)
     return _prove_exact_command_query(image, selected_result)
+
+
+def prove_pointer_masked_command_prompt_search_result(
+        before, expected_before_sha256, image, prior_cursor, current_cursor):
+    """Allow another aim sample when a measured arrow masks proven result text.
+
+    This is only a transient aiming receipt. It does not prove the selected
+    result or authorize a button press; the caller must reprove those later.
+    """
+    before, image = Path(before), Path(image)
+    surface = prove_same_start_search_surface(before, expected_before_sha256, image)
+    if not surface.passed:
+        return surface
+    prior = prove_command_prompt_search_result(before)
+    if not prior.passed or prior.image_sha256 != expected_before_sha256:
+        return VisualProof(False, error="prior exact search result not proven",
+                           image_name=image.name, image_sha256=surface.image_sha256,
+                           fatal=prior.fatal)
+    if (prior_cursor is None or current_cursor is None
+            or prior_cursor.image_name != before.name
+            or prior_cursor.image_sha256 != expected_before_sha256
+            or current_cursor.image_name != image.name
+            or current_cursor.image_sha256 != surface.image_sha256
+            or prior_cursor.position is None or current_cursor.position is None
+            or prior_cursor.footprint is None or current_cursor.footprint is None
+            or prior_cursor.achromatic_pixels < 30
+            or current_cursor.achromatic_pixels < 30):
+        return VisualProof(False, error="measured cursor/frame identity absent",
+                           image_name=image.name, image_sha256=surface.image_sha256)
+    for cursor in (prior_cursor, current_cursor):
+        x, y = cursor.position
+        width, height = cursor.footprint
+        if (not 1 <= width <= 24 or not 1 <= height <= 32
+                or not 65 <= x <= 190 or not 205 <= y <= 264):
+            return VisualProof(False, error="cursor outside bounded result region",
+                               image_name=image.name, image_sha256=surface.image_sha256)
+    try:
+        width, height, old = read_ppm(before)
+        new_width, new_height, new = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"result row unavailable: {error}",
+                           image_name=image.name, image_sha256=surface.image_sha256,
+                           fatal=True)
+    if (width, height) != (1024, 768) or (new_width, new_height) != (1024, 768):
+        return VisualProof(False, error="result row dimensions changed",
+                           image_name=image.name, image_sha256=surface.image_sha256,
+                           fatal=True)
+
+    def under_arrow(x, y):
+        return any((position[0] - 5 <= x < position[0] + footprint[0] + 5
+                    and position[1] - 5 <= y < position[1] + footprint[1] + 5)
+                   for position, footprint in ((prior_cursor.position, prior_cursor.footprint),
+                                               (current_cursor.position,
+                                                current_cursor.footprint)))
+
+    # The pinned LiberNT result row is x=[7,244), y=[232,264). A missing row,
+    # new foreground window, changed result, or hover highlight modifies pixels
+    # outside these two measured cursor footprints and cannot use this receipt.
+    obscured = False
+    for y in range(232, 264):
+        for x in range(7, 244):
+            offset = (y * width + x) * 3
+            if old[offset:offset + 3] == new[offset:offset + 3]:
+                continue
+            if not under_arrow(x, y):
+                return VisualProof(False, error="result row changed outside measured arrows",
+                                   image_name=image.name, image_sha256=surface.image_sha256)
+            obscured = True
+    if not obscured:
+        return VisualProof(False, error="no measured result-text obstruction",
+                           image_name=image.name, image_sha256=surface.image_sha256)
+    masked = VisualProof(True, "measured pointer masks prior exact result",
+                         image_name=image.name, image_sha256=surface.image_sha256)
+    return _prove_exact_command_query(image, masked)
 
 
 def prove_ver_result(image):

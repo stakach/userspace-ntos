@@ -1338,11 +1338,85 @@ pub const SSN_NT_USER_INITIALIZE: u64 = 0x10FA;
 /// does `ObReferenceObjectByHandle(hPowerRequestEvent, *ExEventObjectType)`; the dispatch loop
 /// materializes real typed `Event` objects for the two event-handle args (see `dispatch_loop`).
 pub const SSN_NT_USER_INITIALIZE_REAL: u64 = 0x125A;
+/// Pinned LiberNT win32u service number used by Explorer during Start-menu dispatch.
+pub const SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT: u64 = 0x12EE;
 
 /// A bounded native receipt for the video imports reached by real NtUserInitialize.
 /// The shared dispatch identity and attached client distinguish a returned child call
 /// from a later, unrelated video request without changing the provider result.
 static VIDEO_INIT_IMPORT_TRACES: AtomicU64 = AtomicU64::new(0);
+static NTUSER_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
+static DPI_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnose selected handler returns across nested calls.
+/// These identities are observations only; the page and Reply owners remain authoritative.
+unsafe fn trace_selected_win32k_return(
+    phase: &[u8], ssn: u64, dispatch_id: u64, result: u64,
+    owner: Option<nt_user_callback::ProviderPageIdentity>,
+    handler_return: bool,
+    terminal_page: Option<nt_user_callback::ProviderPageIdentity>,
+    published: bool,
+) {
+    let label = if ssn == SSN_NT_USER_INITIALIZE_REAL {
+        // A late physical-page mismatch is the #615 failure being diagnosed. Keep that
+        // terminal refusal even after the ordinary successful trace budget is exhausted.
+        let failed_terminal = phase == b"terminal" && !published;
+        if !failed_terminal
+            && NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24
+        { return; }
+        b"[ntuser-real-return] phase=".as_slice()
+    } else if ssn == SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
+        // #612: identify the first lost DPI handler proof before the later
+        // observer QueryWindow Busy flood. This is a diagnostic, not authority.
+        if DPI_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
+        b"[dpi-awareness-return] phase=".as_slice()
+    } else {
+        return;
+    };
+    let sh = WIN32K_SHARED_VADDR;
+    let frame = (sh + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
+    let current = read_volatile(core::ptr::addr_of!((*frame).header));
+    let provider = registered_provider_wait_domain();
+    print_str(label); print_str(phase);
+    print_str(b" dispatch/ssn/result/owner/handler/terminal/published=");
+    for value in [dispatch_id, ssn, result, u64::from(owner.is_some()),
+                  u64::from(handler_return), u64::from(terminal_page.is_some()),
+                  u64::from(published)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b" original-pi/pid/gen/tid/badge/domain/gen=");
+    for value in [owner.map_or(0, |owner| u64::from(owner.client_pi)),
+                  owner.map_or(0, |owner| owner.process_id),
+                  owner.map_or(0, |owner| owner.process_generation),
+                  owner.map_or(0, |owner| owner.thread_id),
+                  owner.map_or(0, |owner| owner.client_badge),
+                  owner.map_or(0, |owner| owner.provider_domain),
+                  owner.map_or(0, |owner| owner.provider_generation)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b" terminal-pi/pid/gen/tid/badge/domain/gen=");
+    for value in [terminal_page.map_or(0, |page| u64::from(page.client_pi)),
+                  terminal_page.map_or(0, |page| page.process_id),
+                  terminal_page.map_or(0, |page| page.process_generation),
+                  terminal_page.map_or(0, |page| page.thread_id),
+                  terminal_page.map_or(0, |page| page.client_badge),
+                  terminal_page.map_or(0, |page| page.provider_domain),
+                  terminal_page.map_or(0, |page| page.provider_generation)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b" current-id/ssn/pi/tid/badge/kind/domain/gen=");
+    for value in [current.dispatch_id,
+                  read_volatile((sh + SH_REQ_SSN) as *const u64),
+                  read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64),
+                  read_volatile((sh + SH_REQ_THREAD_ID) as *const u64),
+                  current.client_badge,
+                  read_volatile((sh + SH_REQ_KIND) as *const u64),
+                  provider.map_or(0, |provider| provider.domain),
+                  provider.map_or(0, |provider| provider.generation)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b"\n");
+}
 unsafe fn trace_video_init_import(
     phase: &[u8], device: u64, selector: u64, status: u64, information: u64,
 ) -> bool {
@@ -17903,6 +17977,46 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     if read_volatile(t as *const u64) == 0 {
         write_volatile(t as *mut u64, ethread);
     }
+    // Re-audit the shared page on each observation. The batch callout can nest;
+    // the entry header alone cannot prove the current request still belongs to it.
+    let authenticated_page_owner = || registered_provider_wait_domain().and_then(|provider| {
+        if !header.matches_dispatch_identity(
+            header.dispatch_id, header.client_pi, thread_id, header.client_badge,
+        ) || u64::from(header.client_pi) != client_pi
+            || !hosted_owner.is_none_or(|owner| {
+                let nt_provider_wait::SuspensionCaller::Hosted(caller) = owner.caller else {
+                    return false;
+                };
+                owner.dispatch_id == header.dispatch_id
+                    && owner.provider_domain == provider.domain
+                    && owner.provider_generation == provider.generation
+                    && caller.client_pi == header.client_pi
+                    && caller.client_generation == generation
+                    && caller.client_tid == thread_id
+                    && caller.client_badge == header.client_badge
+            })
+        {
+            return None;
+        }
+        let expected = nt_user_callback::ProviderPageIdentity {
+            dispatch_id: header.dispatch_id,
+            ssn,
+            client_pi: header.client_pi,
+            process_id,
+            process_generation: generation,
+            thread_id,
+            client_badge: header.client_badge,
+            provider_domain: provider.domain,
+            provider_generation: provider.generation,
+        };
+        let current = current_provider_page_identity(expected, request)?;
+        if current != expected || read_volatile(
+            (WIN32K_SHARED_VADDR + SH_REQ_CLIENT_TEB) as *const u64) != client_teb
+        {
+            return None;
+        }
+        Some(current)
+    });
     // KiSystemCallHandler flushes the current user's GDI batch before calling the requested
     // win32k SSDT entry. Both effects belong to one physical dispatch so a callback, fault, or
     // service wait retains the original syscall and Reply rather than an independent flush call.
@@ -17917,7 +18031,17 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
                     nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
                 );
                 write_volatile((current_kpcr_va() + 0x30) as *mut u64, client_teb);
+                let pre_page = crate::explorer_text_paint_trace::batch_witness_provider_pre(
+                    authenticated_page_owner(), client_teb, count);
                 let status = dispatch_gdi_batch_flush_callout(client_pi, client_teb);
+                if status == 0 {
+                    if let Some(pre_page) = pre_page {
+                        let teb_unchanged = read_volatile(
+                            (current_kpcr_va() + 0x30) as *const u64) == client_teb;
+                        crate::explorer_text_paint_trace::batch_witness_provider_post(
+                            pre_page, authenticated_page_owner(), client_teb, teb_unchanged);
+                    }
+                }
                 write_volatile((current_kpcr_va() + 0x30) as *mut u64, teb_context);
                 status
             };
@@ -17941,37 +18065,56 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     // are reported with this dispatch, not with a dispatch nested inside one of them.
     let callback_flushes = current_lane_callback_flushes().enter_dispatch();
     let paint_window_valid = paint_stage_valid && resolve_window_handle(a0) != 0;
-    let handler_owner = registered_provider_wait_domain().and_then(|provider| {
-        if !header.matches_dispatch_identity(
-            header.dispatch_id, header.client_pi, thread_id, header.client_badge,
-        ) || u64::from(header.client_pi) != client_pi
-            || !hosted_owner.is_none_or(|owner| {
-                let nt_provider_wait::SuspensionCaller::Hosted(caller) = owner.caller else {
-                    return false;
-                };
-                owner.dispatch_id == header.dispatch_id
-                    && owner.provider_domain == provider.domain
-                    && owner.provider_generation == provider.generation
-                    && caller.client_pi == header.client_pi
-                    && caller.client_generation == generation
-                    && caller.client_tid == thread_id
-                    && caller.client_badge == header.client_badge
-            })
-        {
-            return None;
+    let handler_owner = authenticated_page_owner();
+    if user_origin && ssn == 0x1018 && flushed_records != 0 {
+        if let Some(permit) = crate::explorer_text_paint_trace::transform_probe_hdc(
+            header.dispatch_id, a0, handler_owner,
+        ) {
+            let transform = probe_gdi_world_to_device_transform(permit.hdc, teb_context);
+            let clip = probe_gdi_get_app_clip_box(permit.hdc, teb_context);
+            crate::explorer_text_paint_trace::transform_probe_result(header.dispatch_id, transform);
+            crate::explorer_text_paint_trace::clip_probe_result(header.dispatch_id, clip);
+            if let Some(points) = permit.points {
+                let identity_transform = matches!(transform,
+                    Ok([0x3f80_0000, 0, 0, 0x3f80_0000, 0, 0]));
+                // A complex region's bounding box can contain holes.
+                let samples_in_clip = matches!(clip, Ok((2, rect)) if
+                    points.iter().all(|point| point.logical_x >= rect[0]
+                        && point.logical_x < rect[2] && point.logical_y >= rect[1]
+                        && point.logical_y < rect[3]));
+                if !identity_transform || !samples_in_clip {
+                    crate::explorer_text_paint_trace::surface_probe_refusal(
+                        header.dispatch_id, "dc-transform-or-clip");
+                } else {
+                    match probe_gdi_dc_origin(permit.hdc, teb_context) {
+                        Ok(origin) if origin == permit.expected_origin => {
+                            let mut colors =
+                                [None; nt_video_miniport::scanout_roi::SURFACE_SAMPLE_COUNT];
+                            for (index, point) in points.iter().enumerate() {
+                                match probe_gdi_get_pixel(
+                                    permit.hdc, point.logical_x, point.logical_y, teb_context,
+                                ) {
+                                    Ok(color) => colors[index] = Some(color),
+                                    Err(reason) => {
+                                        crate::explorer_text_paint_trace::surface_probe_refusal(
+                                            header.dispatch_id, reason);
+                                        break;
+                                    }
+                                }
+                            }
+                            crate::explorer_text_paint_trace::submit_surface_readback(permit, colors);
+                        }
+                        Ok(_) => crate::explorer_text_paint_trace::surface_probe_refusal(
+                            header.dispatch_id, "dc-origin-mismatch"),
+                        Err(reason) => crate::explorer_text_paint_trace::surface_probe_refusal(
+                            header.dispatch_id, reason),
+                    }
+                }
+            }
         }
-        Some(nt_user_callback::ProviderPageIdentity {
-            dispatch_id: header.dispatch_id,
-            ssn,
-            client_pi: header.client_pi,
-            process_id,
-            process_generation: generation,
-            thread_id,
-            client_badge: header.client_badge,
-            provider_domain: provider.domain,
-            provider_generation: provider.generation,
-        })
-    });
+    }
+    trace_selected_win32k_return(b"owner", ssn, header.dispatch_id, 0,
+                             handler_owner, false, None, false);
     let mut handler_return = None;
     let result = if ssn == SSN_WIN32_JOB_USER_HANDLE {
         dispatch_win32_job_user_handle(
@@ -18070,16 +18213,61 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             (a1 + WIN32K_PAINT_STAGE_OUTPUT_LENGTH_OFFSET) as *mut u64,
             output_length,
         );
-    }
-    // A nested root call can restore an older page after the foreign handler returned. Carry
-    // that handler's one-shot proof on this stack until the original page is current again.
-    if let (Some(mut returned), Some(owner)) = (handler_return, handler_owner) {
-        if let Some(current) = terminal_provider_page_identity(owner, request) {
-            if let Some(receipt) = returned.take_for_terminal_page(current) {
-                publish_win32k_handler_return(receipt);
+        if ssn == nt_user_callback::NTUSER_BEGIN_PAINT_SSN
+            && result != 0
+            && output_length == u64::from(nt_user_callback::BEGIN_PAINT_OUTPUT_BYTES)
+            && crate::win32k_glue::win32k_paint_stage_is_leased(a1)
+        {
+            let mut stage = [0u8; nt_user_callback::BEGIN_PAINT_OUTPUT_BYTES as usize];
+            for (offset, byte) in stage.iter_mut().enumerate() {
+                *byte = read_volatile((a1 + offset as u64) as *const u8);
+            }
+            if let (Some(paint_rect), Some(entry)) = (
+                nt_user_callback::begin_paint_rect(&stage, result),
+                resolve_user_handle_entry(a0).filter(|entry| {
+                    entry.object_type == 1 && entry.object != 0 && entry.canonical == a0
+                        && entry.owner == current_w32thread()
+                        && user_handle_owner_process(*entry) == Some(current_w32process())
+                }),
+            ) {
+                let mut client_rect = [0i32; 4];
+                for (index, coordinate) in client_rect.iter_mut().enumerate() {
+                    *coordinate = read_volatile((entry.object + 0x80 + index as u64 * 4) as *const i32);
+                }
+                crate::explorer_text_paint_trace::publish_begin_paint(
+                    crate::explorer_text_paint_trace::BeginPaintWitness {
+                        dispatch: header.dispatch_id,
+                        pi: client_pi as u32,
+                        generation,
+                        tid: thread_id,
+                        hwnd: entry.canonical,
+                        hdc: result,
+                        client_rect,
+                        paint_rect,
+                    },
+                );
             }
         }
     }
+    // A nested root call can restore an older page after the foreign handler returned. Carry
+    // that handler's one-shot proof on this stack until the original page is current again.
+    let terminal_page = if handler_return.is_some() {
+        handler_owner.and_then(|owner| current_provider_page_identity(owner, request))
+    } else {
+        None
+    };
+    let had_handler_return = handler_return.is_some();
+    let publication = if let (Some(mut returned), Some(current)) = (handler_return, terminal_page) {
+        returned.take_for_terminal_page(current)
+    } else {
+        None
+    };
+    if let Some(receipt) = publication {
+        publish_win32k_handler_return(receipt);
+    }
+    trace_selected_win32k_return(b"terminal", ssn, header.dispatch_id, result,
+                             handler_owner, had_handler_return, terminal_page,
+                             publication.is_some());
     // Publish only after the original SSN returns. A nested dispatch may use the same shared
     // slot while this stack is suspended; this final write restores the exact parent's batch.
     write_volatile(
@@ -18106,6 +18294,185 @@ unsafe fn dispatch_gdi_batch_flush_callout(client_pi: u64, client_teb: u64) -> u
     }
 
     call_win32k_pe(routine, &[]) as u32 as u64
+}
+
+/// Resolve a diagnostic GDI service only through the provider's live table.
+/// The named slot is a candidate; bounds, arity and executable range decide it.
+unsafe fn checked_registered_gdi_probe_handler(
+    ssn: u64, argc: u64,
+) -> Result<u64, &'static str> {
+    let Some((base, count, _)) = registered_win32k_service_metadata() else {
+        return Err("service-table-unavailable");
+    };
+    let Some(index) = ssn.checked_sub(WIN32K_SERVICE_BASE) else {
+        return Err("service-index");
+    };
+    if index >= u64::from(count)
+        || registered_win32k_provider_argc(ssn) != Some(argc) {
+        return Err("service-arity-or-bounds");
+    }
+    let Some(entry) = index.checked_mul(8).and_then(|offset| base.checked_add(offset)) else {
+        return Err("service-table-overflow");
+    };
+    let handler = read_volatile(entry as *const u64);
+    if handler == 0 || !(WIN32K_CODE_VA..WIN32K_CODE_VA + WIN32K_IMAGE_BYTES).contains(&handler)
+        || read_volatile(WIN32K_SEH_FOREIGN_CALL16_VA as *const u64) == 0 {
+        return Err("service-handler-unavailable");
+    }
+    Ok(handler)
+}
+
+/// Read the exact paint DC's world-to-device matrix through LiberNT's registered
+/// NtGdiGetTransform service. This is a bounded diagnostic, never a draw receipt.
+unsafe fn probe_gdi_world_to_device_transform(
+    hdc: u64, teb_context: u64,
+) -> Result<[u32; 6], &'static str> {
+    const SSN_NT_GDI_GET_TRANSFORM: u64 = 0x10e0;
+    const GDI_WORLD_SPACE_TO_DEVICE_SPACE: u64 = 0x204;
+    if hdc == 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_TRANSFORM, 3)?;
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let mut bits = [0u32; 6];
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[
+            hdc, GDI_WORLD_SPACE_TO_DEVICE_SPACE, bits.as_mut_ptr() as u64,
+        ])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged || result == 0 {
+        return Err("native-query-failed");
+    }
+    if !bits.iter().all(|bit| bit & 0x7f80_0000 != 0x7f80_0000) {
+        return Err("nonfinite-transform");
+    }
+    Ok(bits)
+}
+
+/// Inspect the selected paint DC's post-batch clip before EndPaint can release
+/// it. The four signed coordinates are a local RECT, never a drawing receipt.
+unsafe fn probe_gdi_get_app_clip_box(
+    hdc: u64, teb_context: u64,
+) -> Result<(u32, [i32; 4]), &'static str> {
+    // Pinned LiberNT amd64 service list: GdiGetAppClipBox(HDC, LPRECT).
+    const SSN_NT_GDI_GET_APP_CLIP_BOX: u64 = 0x1042;
+    if hdc == 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_APP_CLIP_BOX, 2)?;
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let mut rect: [i32; 4] = [0; 4];
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[hdc, rect.as_mut_ptr() as u64])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged {
+        return Err("teb-context-changed");
+    }
+    let complexity = u32::try_from(result).map_err(|_| "native-query-failed")?;
+    // A right-to-left DC can return reversed logical edges; preserve the
+    // provider's RECT and classify only the documented region complexity.
+    if !(1..=3).contains(&complexity) {
+        return Err("native-query-failed");
+    }
+    Ok((complexity, rect))
+}
+
+/// Certify that logical (0, 0) of this exact paint DC is the authenticated
+/// client rectangle's screen origin before comparing any surface pixel.
+unsafe fn probe_gdi_dc_origin(
+    hdc: u64, teb_context: u64,
+) -> Result<[i32; 2], &'static str> {
+    // Pinned LiberNT amd64 service list: GdiGetDCPoint(HDC, UINT, PPOINTL).
+    const SSN_NT_GDI_GET_DC_POINT: u64 = 0x1073;
+    const GDI_GET_DC_ORG: u64 = 6;
+    if hdc == 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_DC_POINT, 3)?;
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let mut origin = [0i32; 2];
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[hdc, GDI_GET_DC_ORG, origin.as_mut_ptr() as u64])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged || result == 0 {
+        return Err("native-query-failed");
+    }
+    Ok(origin)
+}
+
+/// Read a handful of points from the exact paint DC after its GDI batch was
+/// consumed. GetPixel allocates a temporary 1x1 surface, so the caller bounds
+/// the count and never retries an uncertain query. No framebuffer mapping is
+/// accessed from this provider lane.
+unsafe fn probe_gdi_get_pixel(
+    hdc: u64, x: i32, y: i32, teb_context: u64,
+) -> Result<u32, &'static str> {
+    // Pinned LiberNT amd64 service list: GdiGetPixel(HDC, INT, INT).
+    const SSN_NT_GDI_GET_PIXEL: u64 = 0x10c3;
+    if hdc == 0 || x < 0 || y < 0 || teb_context == 0 {
+        return Err("invalid-context");
+    }
+    let handler = checked_registered_gdi_probe_handler(SSN_NT_GDI_GET_PIXEL, 3)?;
+    let teb_slot = (current_kpcr_va() + 0x30) as *mut u64;
+    let saved_teb = read_volatile(teb_slot);
+    if saved_teb != teb_context {
+        return Err("teb-context-changed");
+    }
+    let last_error_slot = (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32;
+    let saved_last_error = read_volatile(last_error_slot);
+    let result = {
+        let _kernel_mode = thread_execution::PreviousModeScope::enter(
+            nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::KernelMode,
+        );
+        call_win32k_pe(handler, &[hdc, x as u32 as u64, y as u32 as u64])
+    };
+    let teb_unchanged = read_volatile(teb_slot) == saved_teb;
+    write_volatile(teb_slot, saved_teb);
+    write_volatile(last_error_slot, saved_last_error);
+    if !teb_unchanged {
+        return Err("teb-context-changed");
+    }
+    let color = result as u32;
+    if color == u32::MAX {
+        return Err("native-query-failed");
+    }
+    Ok(color)
 }
 
 unsafe fn dispatch_win32_job_callout(job: u64, callout_type: u32, data: u64) -> u64 {
@@ -18927,8 +19294,9 @@ impl Win32kSsnOutcome {
     }
 }
 
-/// Compare the restored physical page with the stack-local caller before writing a receipt.
-unsafe fn terminal_provider_page_identity(
+/// Read the current physical request page against the stack-local owner. The
+/// caller decides whether a matching page authorizes a diagnostic or a receipt.
+unsafe fn current_provider_page_identity(
     owner: nt_user_callback::ProviderPageIdentity,
     request: u64,
 ) -> Option<nt_user_callback::ProviderPageIdentity> {
@@ -19156,9 +19524,11 @@ unsafe fn dispatch_ssn(
 
     // The shared page may belong to a nested dispatch until this handler's enclosing
     // win32k_dispatch has finished its own root copyout. Keep the real return on this stack.
-    Win32kSsnOutcome::from_foreign_handler(
-        ret, owner.filter(|owner| owner.dispatch_id == dispatch_id && owner.ssn == ssn),
-    )
+    let foreign_owner = owner.filter(|owner| owner.dispatch_id == dispatch_id && owner.ssn == ssn);
+    let outcome = Win32kSsnOutcome::from_foreign_handler(ret, foreign_owner);
+    trace_selected_win32k_return(b"foreign", ssn, dispatch_id, ret,
+                             foreign_owner, outcome.handler_return.is_some(), None, false);
+    outcome
 }
 
 /// Select the executive's explicitly retained initialization caller without creating GUI state.

@@ -2,7 +2,11 @@
 //! Root receive must preserve that Reply and continue only with a fresh offered cap.
 
 const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
-const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+
+fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    source.split_once(signature).expect(signature).1
+        .split("\n}\n").next().expect("function end")
+}
 
 #[test]
 fn refused_hosted_release_quarantines_the_exact_reply_before_receive() {
@@ -20,17 +24,25 @@ fn refused_hosted_release_quarantines_the_exact_reply_before_receive() {
 
 #[test]
 fn uncertain_root_reply_quarantines_exact_owner_before_fresh_receive() {
-    let reply_receive = INGRESS
-        .split_once("pub(crate) unsafe fn reply_receive(")
-        .expect("root reply and receive")
-        .1;
-    assert!(!reply_receive.contains("assert!(\n        client_reply_on("),
-        "a refused or uncertain Reply is a recoverable retained outcome");
-    assert!(reply_receive.contains("if !client_reply_on(")
-        && reply_receive.contains("quarantine_current_hosted_reply()")
-        && reply_receive.contains("return receive(0)")
-        && reply_receive.contains("return ReceiveOutcome::RetainedFailure"),
-        "an exact hosted Reply should be quarantined while root ingress recovers on a fresh slot");
+    let ordinary = function_body(INGRESS, "pub(crate) unsafe fn reply_receive(");
+    let observed = function_body(INGRESS, "pub(crate) unsafe fn reply_receive_observed(");
+    let after_reply = function_body(INGRESS, "unsafe fn receive_after_reply(");
+
+    assert!(ordinary.contains("let delivered = client_reply_on(")
+        && ordinary.contains("receive_after_reply(reply_cptr, delivered)"));
+    assert!(observed.contains("let observation = client_reply_on_observed(")
+        && observed.contains("receive_after_reply(reply_cptr, observation.delivered())"));
+    let refusal = after_reply.split_once("if !delivered {")
+        .expect("refused Reply is handled before receiving").1;
+    let fresh_receive = refusal.find("return receive(0)").expect("fresh Reply slot");
+    for guard in ["runtime::owns_hosted_reply(reply_cptr)",
+        "REPLY_MAIN_SLOT.load(Ordering::Relaxed) == reply_cptr",
+        "quarantine_current_hosted_reply()"] {
+        assert!(refusal[..fresh_receive].contains(guard),
+            "a refused Reply must retain its exact owner before a fresh receive: {guard}");
+    }
+    assert!(refusal.contains("return ReceiveOutcome::RetainedFailure"),
+        "a refused Reply without a proven hosted owner must remain retained");
 }
 
 #[test]

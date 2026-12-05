@@ -3,6 +3,7 @@
 from pathlib import Path
 import gzip
 import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,8 @@ import unittest
 from unittest.mock import patch
 
 from scripts import ci_kvm_visual_proof
+from scripts.ci_kvm_cursor import CursorProof
+from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 from scripts.ci_kvm_ppm import crop_ppm
 from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          contains_basicproof_directory,
@@ -19,10 +22,33 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          prove_command_prompt_search_result,
                                          prove_readonly_attribute, prove_ready_prompt,
                                          prove_start_menu_search_box,
+                                         prove_same_start_search_surface,
                                          prove_ver_result)
 
 
 class SearchFocusFrameTests(unittest.TestCase):
+    def test_recorded_nonempty_edit_caret_moves_with_query(self):
+        # KVM 47333561119: the observer retained exact seven-character edit
+        # text and focus, while the scanout showed a partial query. The caret
+        # had moved to x=72; the fixed empty-edit x=19 probe misread it as lost.
+        # These crops preserve x=[12,210), y=[678,701) from original QMP frames.
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            ("search_focus_query_caret_47333561119.ppm.gz",
+             "b886525023c8668c3fecfa96ee6d944a6c3d8276e44a02a83e895cb0c1f42eaf", True),
+            ("search_focus_query_blink_47333561119.ppm.gz",
+             "8990a4b9840e8ce01794d538db3fe051a46044c2faf6684190ae581e0f018cf1", False),
+        )
+        for name, digest, focused in cases:
+            with self.subTest(frame=name):
+                crop = gzip.decompress((fixtures / name).read_bytes())
+                self.assertEqual(hashlib.sha256(crop).hexdigest(), digest)
+                magic, dimensions, maximum, pixels = crop.split(b"\n", 3)
+                self.assertEqual((magic, dimensions, maximum),
+                                 (b"P6", b"198 23", b"255"))
+                self.assertEqual(ci_kvm_visual_proof.contains_search_focus_caret(
+                    198, 23, pixels, origin=(12, 678)), focused)
+
     def test_recorded_late_caret_after_first_click(self):
         # KVM 46213514957: the 68.96 s post-click probe had no caret, but the
         # 84.18 s frame showed one before any second button packet was sent.
@@ -68,6 +94,76 @@ class SearchFocusFrameTests(unittest.TestCase):
 
 
 class HoveredSearchResultTests(unittest.TestCase):
+    def test_recorded_pointer_masked_result_is_transient_only(self):
+        # KVM 47512230463, boot 1: OCR lost the Command Prompt result at
+        # aim6 although the menu and query remained unchanged. Preserve only
+        # the left 550 pixels of each source frame; reconstruct the inert right
+        # side so this fixture stays small. Original full-frame SHA-256s:
+        # aim5 5aae1fe7b9b2f736ee9d9d1eef34243dee3989da29bcadaa52cf97b54224eebd
+        # aim6 3af58fb784a1a380203df6c685ed215e4b8a5ce75f523bee89d9d4ac91dfa1f8
+        fixture = Path(__file__).parent / "fixtures" / "search_result_pointer_mask_47512230463"
+        crops = {
+            "aim5": "b2f22ab3e5ff3e3127e7d06c9c5c65dacee281d684fabcd0946290087db68b42",
+            "aim6": "52a17653744efbb3994a8a50696ace4c3e754743eeb0a928aa36121c2ca86a21",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for label, digest in crops.items():
+                crop = gzip.decompress((fixture / f"{label}-left550.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(crop).hexdigest(), digest)
+                pixels = crop.split(b"\n", 3)[3]
+                rows = [pixels[y * 550 * 3:(y + 1) * 550 * 3] + b"\0" * (474 * 3)
+                        for y in range(768)]
+                frame = Path(directory) / f"{label}.ppm"
+                frame.write_bytes(b"P6\n1024 768\n255\n" + b"".join(rows))
+                frames[label] = frame
+            before, after = frames["aim5"], frames["aim6"]
+            before_sha = hashlib.sha256(before.read_bytes()).hexdigest()
+            after_sha = hashlib.sha256(after.read_bytes()).hexdigest()
+            self.assertTrue(prove_command_prompt_search_result(before).passed)
+            self.assertFalse(prove_command_prompt_search_result(after).passed)
+            prior = CursorProof((108, 224), before.name, before_sha, (10, 18), 80)
+            current = CursorProof((105, 234), after.name, after_sha, (11, 22), 116)
+            proof = ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, prior, current)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.image_sha256, after_sha)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, "0" * 64, after, prior, current).passed)
+            stale_cursor = CursorProof(prior.position, prior.image_name, "0" * 64,
+                                       prior.footprint, prior.achromatic_pixels)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, stale_cursor, current).passed)
+            low_prior = CursorProof(prior.position, prior.image_name, before_sha,
+                                    prior.footprint, 0)
+            low_current = CursorProof(current.position, current.image_name, after_sha,
+                                      current.footprint, 0)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, low_prior, current).passed)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, prior, low_current).passed)
+            changed = bytearray(after.read_bytes())
+            header = len(b"P6\n1024 768\n255\n")
+            offset = header + (250 * 1024 + 200) * 3
+            changed[offset:offset + 3] = b"\xff\xff\xff"
+            covered = Path(directory) / "covered.ppm"
+            covered.write_bytes(changed)
+            altered_cursor = CursorProof(current.position, covered.name,
+                                         hashlib.sha256(changed).hexdigest(),
+                                         current.footprint, current.achromatic_pixels)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, covered, prior, altered_cursor).passed)
+            changed = bytearray(after.read_bytes())
+            offset = header + (690 * 1024 + 410) * 3
+            changed[offset:offset + 3] = b"\xff\xff\xff"
+            hidden = Path(directory) / "hidden.ppm"
+            hidden.write_bytes(changed)
+            hidden_cursor = CursorProof(current.position, hidden.name,
+                                         hashlib.sha256(changed).hexdigest(),
+                                         current.footprint, current.achromatic_pixels)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, hidden, prior, hidden_cursor).passed)
+
     def test_recorded_pointer_over_result_keeps_exact_frame_and_query_gate(self):
         # KVM 46932383017: the measured arrow crossed the selected result
         # letters between these frames. OCR loses "Prompt" in the latter.
@@ -127,6 +223,69 @@ RECORDED_BOOT2_VER_OCR = (Path(__file__).with_name("fixtures") /
 
 
 class VisualProofTests(unittest.TestCase):
+    def test_recorded_lost_start_target_rearms_without_claiming_coverage(self):
+        # KVM 47371163319 probe 07: cmd.exe is visible at x=132..801,
+        # y=132..565, while the Start search target (100,690) is wallpaper.
+        # The exact x=0..439, y=248..719 crop retains the expected Start panel
+        # and edit pixels plus the console client; OCR supplies the recorded
+        # console title from outside this bounded crop. Original full PPM SHA-256:
+        # 70df1c6e80018393c48e0ad8d7f47ca2cbf228ce994703c1f8a8b7ac7d75f2c5.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_menu_absent_47371163319.ppm.gz")
+        crop = gzip.decompress(fixture.read_bytes())
+        self.assertEqual(hashlib.sha256(crop).hexdigest(),
+                         "0ac8542d5c7d4009c547ccba85129dd7ffe886c34ed48fd46fd801e2de11e062")
+        magic, dimensions, maximum, pixels = crop.split(b"\n", 3)
+        self.assertEqual((magic, dimensions, maximum),
+                         (b"P6", b"440 472", b"255"))
+        frame = bytearray(1024 * 768 * 3)
+        for y in range(472):
+            source = y * 440 * 3
+            target = (y + 248) * 1024 * 3
+            frame[target:target + 440 * 3] = pixels[source:source + 440 * 3]
+        for x in (95, 100, 105):
+            offset = (690 * 1024 + x) * 3
+            self.assertEqual(tuple(frame[offset:offset + 3])[:2],
+                             (0 if x != 95 else 1, 30))
+
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "start-absent.ppm"
+            image.write_bytes(b"P6\n1024 768\n255\n" + bytes(frame))
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.return_value = subprocess.CompletedProcess(
+                    [], 0, "‘C\\Windows\\system32\\cmd.exe\n", "")
+                proof = prove_start_menu_search_box(image)
+            self.assertFalse(proof.passed)
+            self.assertEqual(proof.error, "Start menu search box not visible")
+            self.assertEqual(ocr.call_count, 1)
+
+            script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                                   "steps": [{"name": "start-menu",
+                                              "actions": [{"verified_click": [28, 743]}],
+                                              "wait_seconds": 60,
+                                              "readiness_poll_seconds": 2}]})
+            performed = []
+            runner = InteractionRunner(script, performed.append,
+                                       lambda _name: None,
+                                       Path(directory) / "interaction.jsonl",
+                                       lambda: 44.34)
+            runner.step_started_at = 0
+            runner.step_deadline = 60
+            self.assertTrue(runner._rearm_lost_start(
+                script.steps[0], image.name, proof, 44.34),
+                "a visible console may trigger one measured Start reopen")
+            self.assertEqual(runner.start_rearms, 1)
+            self.assertEqual(runner._start_retry_deadline, 60)
+            self.assertEqual(performed, [], "rearm alone must not send a button")
+            entries = [json.loads(line) for line in
+                       (Path(directory) / "interaction.jsonl").read_text().splitlines()]
+            reason = next(entry["reason"] for entry in entries
+                          if entry["event"] == "rearm").lower()
+            self.assertIn("absent", reason)
+            self.assertIn("console", reason)
+            self.assertNotIn("cover", reason)
+            self.assertNotIn("stole", reason)
+
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_recorded_command_search_accepts_exact_query_with_end_caret(self):
         # KVM 46778547221 visibly shows Command Prompt and `command` in the edit;
@@ -500,6 +659,235 @@ class VisualProofTests(unittest.TestCase):
             self.assertIn("search crop: lsearch programs and files", proof.ocr_text)
             self.assertEqual(ocr.call_count, 2)
 
+    def test_saved_partially_drawn_search_edit_has_independent_visual_witness(self):
+        # KVM 47109683574: Start and its bordered search edit were visible,
+        # but the placeholder had gaps. Full OCR read "Ise rh" and the edit
+        # crop read "Se r h programs and files", so exact text OCR rejected it.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_menu_partial_47109683574.ppm.gz")
+        digest = "26d1a393c7c8a4ed389cf4a0c81ba6eebb1df71790585a8505aff49079f6f2a2"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "partial-start.ppm"
+            image.write_bytes(gzip.decompress(fixture.read_bytes()))
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+            def partial_ocr(path):
+                with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                    ocr.side_effect = (
+                        subprocess.CompletedProcess([], 0,
+                            "All Programs\nIse rh programs and files\n", ""),
+                        subprocess.CompletedProcess([], 0,
+                            "Se r h programs and files\n", ""),
+                    )
+                    return prove_start_menu_search_box(path)
+
+            proof = partial_ocr(image)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.image_sha256, digest)
+            self.assertIn("Se r h programs and files", proof.ocr_text)
+            self.assertIn("search edit surface: visible", proof.ocr_text)
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.return_value = subprocess.CompletedProcess([], 0, "unreadable\n", "")
+                independent = prove_start_menu_search_box(image)
+            self.assertTrue(independent.passed, independent.error)
+            self.assertEqual(ocr.call_count, 1)
+
+            header = image.read_bytes().split(b"\n", 3)
+            self.assertEqual(header[:3], [b"P6", b"1024 768", b"255"])
+            for name, rectangle, color in (
+                ("covered", (10, 675, 241, 710), (0, 0, 0)),
+                ("broken-panel", (250, 300, 251, 301), (0, 0, 0)),
+                ("broken-border", (12, 678, 239, 679), (43, 43, 43)),
+                ("missing-search-glyph", (217, 683, 234, 702), (30, 30, 30)),
+                ("ambiguous-empty-edit", (18, 683, 208, 701), (30, 30, 30)),
+            ):
+                with self.subTest(name=name):
+                    pixels = bytearray(header[3])
+                    left, top, right, bottom = rectangle
+                    for y in range(top, bottom):
+                        for x in range(left, right):
+                            offset = (y * 1024 + x) * 3
+                            pixels[offset:offset + 3] = bytes(color)
+                    candidate = Path(directory) / f"{name}.ppm"
+                    candidate.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+                    self.assertFalse(partial_ocr(candidate).passed)
+
+            covered_fixture = (Path(__file__).parent / "fixtures" /
+                               "start_search_occlusion_47092037439" /
+                               "search-occluded.ppm.gz")
+            covered = Path(directory) / "prior-covered.ppm"
+            covered.write_bytes(gzip.decompress(covered_fixture.read_bytes()))
+            self.assertFalse(partial_ocr(covered).passed)
+
+    def test_saved_shifted_start_search_edit_requires_its_real_visible_surface(self):
+        # KVM 47460221596 probe 05: the full Start panel and search edit are
+        # visible, but the edit moved from y678..707 to y694..723. The recorded
+        # OCR read the placeholder as "\\s a ch" and the old crop as "~".
+        fixtures = Path(__file__).parent / "fixtures"
+        shifted_fixture = fixtures / "start_menu_shifted_47460221596.ppm.gz"
+        old_fixture = fixtures / "start_menu_partial_47109683574.ppm.gz"
+        covered_fixture = (fixtures / "start_search_occlusion_47092037439" /
+                           "search-occluded.ppm.gz")
+        with tempfile.TemporaryDirectory() as directory:
+            for label, fixture, digest, full_ocr, crop_ocr, expected in (
+                ("shifted", shifted_fixture,
+                 "2b59d95150c64a2f1c89d63dddd775ba81e13e137ae19ce827c348496a6233c0",
+                 "All Programs\n\\s a ch programs and files\n", "~\n", True),
+                ("old", old_fixture,
+                 "26d1a393c7c8a4ed389cf4a0c81ba6eebb1df71790585a8505aff49079f6f2a2",
+                 "All Programs\nIse rh programs and files\n",
+                 "Se r h programs and files\n", True),
+                ("console-covered", covered_fixture, None,
+                 "All Programs\nSearch programs and files\n",
+                 "Search programs and files\n", False),
+            ):
+                with self.subTest(frame=label):
+                    image = Path(directory) / f"{label}.ppm"
+                    image.write_bytes(gzip.decompress(fixture.read_bytes()))
+                    if digest is not None:
+                        self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                        ocr.side_effect = [
+                            subprocess.CompletedProcess([], 0, full_ocr, ""),
+                            subprocess.CompletedProcess([], 0, crop_ocr, ""),
+                        ]
+                        proof = prove_start_menu_search_box(image)
+                    self.assertEqual(proof.passed, expected, proof.error)
+
+    def test_saved_start_search_edit_geometry_owns_the_next_click(self):
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            ("start_menu_shifted_47460221596.ppm.gz", (12, 694, 239, 724)),
+            ("start_menu_partial_47109683574.ppm.gz", (12, 678, 239, 708)),
+            ("start_search_occlusion_47092037439/search-occluded.ppm.gz", None),
+        )
+        locate = getattr(ci_kvm_visual_proof, "locate_start_search_edit", None)
+        self.assertIsNotNone(locate, "the visual owner must locate the real edit")
+        for name, expected in cases:
+            with self.subTest(frame=name):
+                data = gzip.decompress((fixtures / name).read_bytes())
+                _, dimensions, _, pixels = data.split(b"\n", 3)
+                width, height = map(int, dimensions.split())
+                rect = locate(width, height, pixels)
+                self.assertEqual(rect, expected)
+                if rect is not None:
+                    left, top, right, bottom = rect
+                    self.assertTrue(left < 100 < right and top < top + 12 < bottom)
+                    if top == 694:
+                        self.assertFalse(top < 690 < bottom,
+                                         "the former text click is above the shifted edit")
+
+    def test_recorded_taskbar_clip_keeps_the_search_click_row_visible(self):
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_search_taskbar_clip_47523832773.ppm.gz")
+        frame = gzip.decompress(fixture.read_bytes())
+        self.assertEqual(hashlib.sha256(frame).hexdigest(),
+                         "a054dcc054415e84e975ece79c5af6238fe0de93755c4e06944819dad0650bae")
+        magic, dimensions, maximum, raw = frame.split(b"\n", 3)
+        self.assertEqual((magic, maximum), (b"P6", b"255"))
+        width, height = map(int, dimensions.split())
+        expected = (12, 694, 239, 724)
+        self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(width, height, raw),
+                         expected, "boot 2 has an unobscured click row above the taskbar")
+        self.assertTrue(ci_kvm_visual_proof._search_click_point_visible(
+            width, height, raw, expected))
+        self.assertTrue(ci_kvm_visual_proof._contains_start_search_edit_surface(
+            width, height, raw, expected))
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "boot2-start-menu.ppm"
+            image.write_bytes(frame)
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.side_effect = [
+                    subprocess.CompletedProcess([], 0, "All Programs\n", ""),
+                    subprocess.CompletedProcess([], 0, "Search programs and files\n", ""),
+                ]
+                proof = prove_start_menu_search_box(image)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.search_rect, expected)
+
+        def repaint(x0, x1, y0, y1, color, source=raw):
+            pixels = bytearray(source)
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    start = (y * width + x) * 3
+                    pixels[start:start + 3] = color
+            return pixels
+
+        for name, pixels, error in (
+            ("click row covered", repaint(95, 106, 704, 709, b"\0\x1e\x58"),
+             "Start search click point covered"),
+            ("top border absent", repaint(12, 239, 694, 695, b"+++"),
+             "Start menu search box not visible"),
+            ("taskbar seam absent", repaint(0, width, 720, 721, b"\0\x1e\x58"),
+             "Start menu search box not visible"),
+            ("foreign seam below taskbar", repaint(
+                0, width, 721, 722, b"+++",
+                repaint(0, width, 720, 721, b"\0\x1e\x58")),
+             "Start menu search box not visible"),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(ci_kvm_visual_proof.locate_start_search_edit(
+                    width, height, pixels))
+                with tempfile.TemporaryDirectory() as directory:
+                    image = Path(directory) / "unverified-edit.ppm"
+                    image.write_bytes(frame[:len(frame) - len(raw)] + pixels)
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                        ocr.return_value = subprocess.CompletedProcess(
+                            [], 0, "All Programs\nSearch programs and files\n", "")
+                        proof = prove_start_menu_search_box(image)
+                self.assertFalse(proof.passed)
+                self.assertEqual(proof.error, error)
+
+    def test_small_foreground_overlay_at_search_click_point_is_rejected(self):
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_menu_partial_47109683574.ppm.gz")
+        frame = gzip.decompress(fixture.read_bytes())
+        header = frame.split(b"\n", 3)
+        digest = hashlib.sha256(frame).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            visible = Path(directory) / "visible.ppm"
+            visible.write_bytes(frame)
+            pixels = bytearray(header[3])
+            for y in range(685, 696):
+                for x in range(95, 106):
+                    offset = (y * 1024 + x) * 3
+                    pixels[offset:offset + 3] = bytes((0, 30, 88))
+            covered = Path(directory) / "center-covered.ppm"
+            covered.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+            for full_text, crop_text in (
+                ("unreadable\n", None),
+                ("All Programs\nSearch programs and files\n", None),
+                ("All Programs\nIse rh programs and files\n",
+                 "Search programs and files\n"),
+            ):
+                with self.subTest(full_text=full_text, crop_text=crop_text), \
+                     patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                    texts = [full_text] + ([crop_text] if crop_text else [])
+                    ocr.side_effect = [subprocess.CompletedProcess([], 0, text, "")
+                                       for text in texts]
+                    self.assertFalse(prove_start_menu_search_box(covered).passed)
+
+            # Repaint the recorded 46747425432 I-beam's changed pixels at
+            # their original screen coordinates, rather than inventing a
+            # cursor color or footprint for the positive aim-frame case.
+            cursor_fixture = Path(__file__).parent / "fixtures"
+            before_crop = gzip.decompress((cursor_fixture /
+                "search_focus_precheck5_46747425432.ppm.gz").read_bytes()).split(b"\n", 3)[3]
+            aim_crop = gzip.decompress((cursor_fixture /
+                "search_focus_aim2_46747425432.ppm.gz").read_bytes()).split(b"\n", 3)[3]
+            cursor = bytearray(header[3])
+            for y in range(8, 24):
+                for x in range(87, 94):
+                    crop_offset = (y * 120 + x) * 3
+                    if before_crop[crop_offset:crop_offset + 3] != aim_crop[crop_offset:crop_offset + 3]:
+                        offset = ((675 + y) * 1024 + 10 + x) * 3
+                        cursor[offset:offset + 3] = aim_crop[crop_offset:crop_offset + 3]
+            aim = Path(directory) / "cursor-aim.ppm"
+            aim.write_bytes(b"\n".join(header[:3]) + b"\n" + cursor)
+            self.assertTrue(prove_same_start_search_surface(
+                visible, digest, aim).passed)
+            self.assertFalse(prove_same_start_search_surface(
+                visible, digest, covered).passed)
+
     def test_start_menu_crop_cannot_replace_missing_menu_or_placeholder(self):
         frame = b"P6\n1 1\n255\n\0\0\0"
         with tempfile.TemporaryDirectory() as directory:
@@ -513,7 +901,7 @@ class VisualProofTests(unittest.TestCase):
                 )
                 rejected = prove_start_menu_search_box(image)
                 self.assertFalse(rejected.passed)
-                self.assertEqual(ocr.call_count, 2)
+                self.assertEqual(ocr.call_count, 1)
             with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess(
                     [], 0, "Igearch programs and files\n", "")
@@ -537,15 +925,27 @@ class VisualProofTests(unittest.TestCase):
     def test_shell_search_proofs_retain_original_frame_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / "native-kvm-interact-03-command-prompt-search.ppm"
-            image.write_bytes(b"P6\n1 1\n255\n\0\0\0")
+            image.write_bytes(gzip.decompress((Path(__file__).parent / "fixtures" /
+                "search_command_46778547221.ppm.gz").read_bytes()))
             expected_sha = hashlib.sha256(image.read_bytes()).hexdigest()
+            invalid_image = Path(directory) / "invalid-command-prompt-search.ppm"
+            invalid_image.write_bytes(b"P6\n1 1\n255\n\0\0\0")
+            menu_image = Path(directory) / "native-kvm-interact-03-start-menu.ppm"
+            menu_image.write_bytes(gzip.decompress((Path(__file__).parent / "fixtures" /
+                "start_menu_partial_47109683574.ppm.gz").read_bytes()))
+            menu_sha = hashlib.sha256(menu_image.read_bytes()).hexdigest()
             with patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=b"P6\n1 1\n255\n\0\0\0") as crop, \
                     patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess(
                     [], 0, "All Programs\nSearch programs and files\n", "")
-                menu = prove_start_menu_search_box(image)
+                menu = prove_start_menu_search_box(menu_image)
                 self.assertTrue(menu.passed)
-                self.assertEqual(menu.image_sha256, expected_sha)
+                self.assertEqual(menu.image_sha256, menu_sha)
+                # OCR alone cannot authorize a query crop from a frame with
+                # no visible, pixel-backed Start search edit.
+                ocr.return_value = subprocess.CompletedProcess(
+                    [], 0, "2) Command Prompt\nUser\nShut down\n", "")
+                self.assertFalse(prove_command_prompt_search_result(invalid_image).passed)
                 ocr.side_effect = [
                     # Full-frame OCR from run 45446936802 mangled the tiny
                     # edit text, while the same frame's crop reads command.
@@ -668,6 +1068,7 @@ class VisualProofTests(unittest.TestCase):
                         ocr.side_effect = (
                             subprocess.CompletedProcess([], 0, sparse, ""),
                             subprocess.CompletedProcess([], 0, foreground, ""),
+                            subprocess.CompletedProcess([], 0, foreground, ""),
                         )
                         proof = prove_ready_prompt(image)
                     self.assertEqual(proof.passed, expected)
@@ -678,6 +1079,40 @@ class VisualProofTests(unittest.TestCase):
                         self.assertEqual(ocr.call_args_list[1].kwargs["input"],
                                          crop_ppm(image, 130, 130, 760, 610))
                         self.assertIn("C:\\Users\\User>", proof.ocr_text)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_saved_top_left_ready_console_proves_prompt(self):
+        # KVM 47527280586 probe 15 has a real foreground ready console whose
+        # title and banner are above the older fallback crop. The CI runner's
+        # sparse OCR differed from this host's version, so replay its exact
+        # transcript while OCRing every crop from original saved pixels.
+        fixtures = Path(__file__).parent / "fixtures"
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.ppm"
+            before.write_bytes(gzip.decompress(
+                (fixtures / "command_prompt_search_before_46576041183.ppm.gz").read_bytes()))
+            self.assertFalse(prove_ready_prompt(before).passed)
+
+            image = Path(directory) / "ready.ppm"
+            image.write_bytes(gzip.decompress(
+                (fixtures / "command_prompt_top_left_ready_47527280586.ppm.gz").read_bytes()))
+            sparse = (fixtures / "command_prompt_top_left_sparse_47527280586.txt").read_text()
+            original_run = subprocess.run
+
+            def recorded_sparse_then_live_crop(*args, **kwargs):
+                if kwargs.get("input") == image.read_bytes():
+                    return subprocess.CompletedProcess(args[0], 0, sparse.encode(), b"")
+                return original_run(*args, **kwargs)
+
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run",
+                       side_effect=recorded_sparse_then_live_crop):
+                proof = prove_ready_prompt(image)
+            self.assertTrue(proof.passed, proof.ocr_text)
+            self.assertEqual(
+                proof.image_sha256,
+                "9b3badc53564e70cd54c9806befdda896352460d8d52660569bdbb9c3fce34ea",
+            )
+            self.assertIn("C:\\Users\\User>", proof.ocr_text)
 
     def test_cropped_old_or_typed_prompt_cannot_prove_ready(self):
         image_bytes = b"P6\n1 1\n255\n\0\0\0"
@@ -695,8 +1130,26 @@ class VisualProofTests(unittest.TestCase):
                     ocr.side_effect = (
                         subprocess.CompletedProcess([], 0, sparse, ""),
                         subprocess.CompletedProcess([], 0, foreground, ""),
+                        subprocess.CompletedProcess([], 0, foreground, ""),
                     )
                     self.assertFalse(prove_ready_prompt(image).passed)
+
+    def test_ready_title_banner_and_prompt_must_share_one_crop(self):
+        image_bytes = b"P6\n1 1\n255\n\0\0\0"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "console.ppm"
+            image.write_bytes(image_bytes)
+            with patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=image_bytes), \
+                 patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.side_effect = (
+                    subprocess.CompletedProcess([], 0, "Command Prompt\n", ""),
+                    subprocess.CompletedProcess([], 0,
+                                            "Command Prompt\nLiberNT [Version 0.4]\n", ""),
+                    subprocess.CompletedProcess([], 0, "C:\\Users\\User>\n", ""),
+                )
+                proof = prove_ready_prompt(image)
+            self.assertFalse(proof.passed)
+            self.assertEqual(len(ocr.call_args_list), 3)
 
     def test_recorded_boot_one_result_is_visible_but_obscured_boot_two_is_not(self):
         self.assertTrue(contains_ver_result(BOOT1_OCR))

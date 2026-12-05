@@ -206,9 +206,10 @@ pub(crate) use component_scheduler::{
     ComponentSchedulerScope, SchedulerServiceRefusal, SchedulerYieldStep, scheduler_yield_step,
     retry_scheduler_yield_restore, drive_kept_pumps, intercept_service_reply, take_service_reply,
 };
+pub(crate) use component_scheduler::DeferredRunningLane;
 pub(crate) use component_scheduler::handoff_exact_component_once;
 pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_service,
-    retry_child_work};
+    retry_child_work, retry_root_nested_service};
 pub(crate) use component_scheduler::service_continuation::with_services as with_service_continuations;
 pub(crate) use component_scheduler::service_continuation::{ServiceDelivery, ServiceStep};
 
@@ -273,19 +274,19 @@ pub(crate) unsafe fn run_one_exact_start_prerequisite_parent_step(
 }
 
 /// Continue only the retained START whose physical receive currently owns the
-/// running lane. A distinct parked AddDevice turn stays owned throughout. The
-/// caller selects the ticket with the exact turn; the backend rechecks route,
-/// dispatch and Reply before claiming the kept pump.
+/// running lane. A distinct parked AddDevice turn, when present, stays owned.
+/// The caller selects the ticket under its exact root-turn permit; the backend
+/// rechecks route, dispatch and Reply before claiming the kept pump.
 pub(crate) unsafe fn run_one_exact_running_start_parent_step(
     ticket: u64,
     route: nt_component_suspension::peer_registry::PeerRoute,
     running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
-    mut add_device_exact: impl FnMut() -> bool,
+    mut root_turn_permit: impl FnMut() -> bool,
 ) -> ExactStartPrerequisiteProgress {
     use ExactStartPrerequisiteProgress::*;
-    if !add_device_exact() || !hosted_backend_pumps::exact_start_resume_allowed()
+    if !root_turn_permit() || !hosted_backend_pumps::exact_start_resume_allowed()
         || !hosted_backend_pumps::exact_start_parent_retryable(ticket, route)
-        || !add_device_exact()
+        || !root_turn_permit()
     { return Blocked; }
     if hosted_backend_pumps::redrive_exact_running_start(ticket, route, running) {
         Returned
@@ -7852,6 +7853,62 @@ unsafe fn hosted_device_create(device: u64, driver: u64, extension_size: u64) ->
     }
 }
 
+/// Read-only failure receipt for the native device API boundary. A failed Disk claim
+/// retry is downstream of the first post-claim failure; retain its actual cause.
+fn trace_hosted_device_api_refusal(
+    api: &[u8], stage: u64, a0: u64, a1: u64, a2: u64, status: i32,
+) {
+    static CREATE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+    static ATTACH_REFUSALS: AtomicU64 = AtomicU64::new(0);
+    let count = if api == b"attach" {
+        ATTACH_REFUSALS.fetch_add(1, Ordering::Relaxed)
+    } else {
+        CREATE_REFUSALS.fetch_add(1, Ordering::Relaxed)
+    };
+    if count >= 128 { return; }
+    print_str(b"[hosted-device-api-refusal] api="); print_str(api);
+    print_str(b" stage/a0/a1/a2/status=");
+    for value in [stage, a0, a1, a2] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"/0x"); print_hex(status as u32); print_str(b"\n");
+}
+
+/// Root-side complement to the component's attach refusal. Stages identify the
+/// first failed admission, authentication, domain or canonical topology check.
+fn trace_root_hosted_device_attach_refusal(
+    stage: u64, reply: u64, pointers: [u64; 3], ids: [u64; 3], status: i32,
+) {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    if REFUSALS.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    print_str(b"[root-device-attach-refusal] stage/reply/source/target/lower/source-id/target-id/lower-id/status=");
+    for value in [stage, reply, pointers[0], pointers[1], pointers[2],
+                  ids[0], ids[1], ids[2]] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"/0x"); print_hex(status as u32); print_str(b"\n");
+}
+
+/// Name the exact canonical IRP that made a topology mutation Busy, if any.
+/// This does not authorize attachment or settle the IRP.
+unsafe fn trace_root_hosted_device_attach_busy(
+    reply: u64, source: nt_io_manager::DeviceId, target: nt_io_manager::DeviceId,
+) {
+    static BUSY_TRACES: AtomicU64 = AtomicU64::new(0);
+    if BUSY_TRACES.fetch_add(1, Ordering::Relaxed) >= 128 { return; }
+    let io = io_manager_mut();
+    let top = io.device(target).map(|device| device.top_of_stack);
+    let source_irp = io.attachment_live_irp_witness(source);
+    let top_irp = top.and_then(|top| io.attachment_live_irp_witness(top));
+    print_str(b"[root-device-attach-busy] reply/source/target/current-top/source-irp/top-irp=");
+    for value in [reply, source.raw(), target.raw(), top.map_or(0, |id| id.raw()),
+                  source_irp.map_or(0, |id| id.raw()),
+                  top_irp.map_or(0, |id| id.raw())] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn hosted_device_attach(source: u64, target: u64, lower: u64) -> i32 {
     hosted_device_mutation(HOSTED_DEVICE_OP_ATTACH, source, target, lower, true)
         .map_or_else(|status| status, |_| STATUS_SUCCESS)
@@ -8685,6 +8742,8 @@ extern "win64" fn s_io_create_device(
 ) -> i32 {
     unsafe {
         if drv == 0 || dev_out == 0 {
+            trace_hosted_device_api_refusal(
+                b"create", 1, drv, name, u64::from(ext_size), STATUS_INVALID_PARAMETER);
             return STATUS_INVALID_PARAMETER;
         }
         write_unaligned(dev_out as *mut u64, 0);
@@ -8695,7 +8754,12 @@ extern "win64" fn s_io_create_device(
         } else if name != 0 {
             match unicode_string_parts(name) {
                 Some(parts) => Some(parts),
-                None => return 0xC000_000Du32 as i32, // STATUS_INVALID_PARAMETER
+                None => {
+                    let status = 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
+                    trace_hosted_device_api_refusal(
+                        b"create", 2, drv, name, u64::from(ext_size), status);
+                    return status;
+                }
             }
         } else {
             None
@@ -8719,6 +8783,8 @@ extern "win64" fn s_io_create_device(
         ) {
             Ok(projection) => projection,
             Err(status) => {
+                trace_hosted_device_api_refusal(
+                    b"create", 3, drv, name, u64::from(ext_size), status);
                 clear_shared_path_len(SH_DEVICE_NAME_LEN);
                 return status;
             }
@@ -8726,13 +8792,12 @@ extern "win64" fn s_io_create_device(
         let dev = projection.device_object();
         let (status, canonical_device_id) = hosted_device_create(dev, drv, ext_size as u64);
         if status < 0 || canonical_device_id == 0 {
+            let failure_status = if status < 0 { status } else { STATUS_INVALID_DEVICE_REQUEST };
+            trace_hosted_device_api_refusal(
+                b"create", 4, drv, dev, canonical_device_id, failure_status);
             crate::hosted_driver_projection::delete_hosted_device_projection(projection, pool_free);
             clear_shared_path_len(SH_DEVICE_NAME_LEN);
-            return if status < 0 {
-                status
-            } else {
-                STATUS_INVALID_DEVICE_REQUEST
-            };
+            return failure_status;
         }
         write_unaligned(dev_out as *mut u64, dev);
         let mut v = read_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *const u32) | V_DEVICE;
@@ -9500,9 +9565,15 @@ extern "win64" fn s_io_attach_device_to_device_stack(source: u64, target: u64) -
             source, target,
         ) {
             Some(lower) => lower,
-            None => return 0,
+            None => {
+                trace_hosted_device_api_refusal(
+                    b"attach", 1, source, target, 0, STATUS_INVALID_PARAMETER);
+                return 0;
+            }
         };
-        if hosted_device_attach(source, target, lower) != STATUS_SUCCESS {
+        let status = hosted_device_attach(source, target, lower);
+        if status != STATUS_SUCCESS {
+            trace_hosted_device_api_refusal(b"attach", 2, source, target, lower, status);
             crate::hosted_driver_projection::detach_hosted_device_projection(lower);
             return 0;
         }
@@ -64520,6 +64591,10 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_SET_START_IO_ATTRIBUTES
     ) {
         let Some((_, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
+            if op == HOSTED_DEVICE_OP_ATTACH {
+                trace_root_hosted_device_attach_refusal(
+                    1, active_reply_cap, [pdo_object, arg2, arg3], [0; 3], STATUS_ACCESS_DENIED);
+            }
             return (STATUS_ACCESS_DENIED, 0, 0, 0);
         };
         let domain = HostedDomainIdentity {
@@ -64527,6 +64602,10 @@ pub(crate) fn service_hosted_device(
             cookie: inst.hosted_domain_cookie,
         };
         if let Err(status) = unsafe { hosted_add_device_rollback::admit_mutation(domain, ch, active_reply_cap, caller_badge) } {
+            if op == HOSTED_DEVICE_OP_ATTACH {
+                trace_root_hosted_device_attach_refusal(
+                    2, active_reply_cap, [pdo_object, arg2, arg3], [0; 3], status.raw());
+            }
             return (status.raw(), 0, 0, 0);
         }
     }
@@ -64944,27 +65023,46 @@ pub(crate) fn service_hosted_device(
         };
     }
     if op == HOSTED_DEVICE_OP_ATTACH {
+        let pointers = [pdo_object, arg2, arg3];
         let (source_instance, _, source_id) =
             match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
                 Ok(resolved) => resolved,
-                Err(status) => return (status.raw(), 0, 0, 0),
+                Err(status) => {
+                    trace_root_hosted_device_attach_refusal(
+                        3, active_reply_cap, pointers, [0; 3], status.raw());
+                    return (status.raw(), 0, 0, 0);
+                }
             };
         let (target_instance, _, target_id) =
             match authenticated_hosted_device(ch, arg2, active_reply_cap) {
                 Ok(resolved) => resolved,
-                Err(status) => return (status.raw(), 0, 0, 0),
+                Err(status) => {
+                    trace_root_hosted_device_attach_refusal(
+                        4, active_reply_cap, pointers, [source_id.raw(), 0, 0], status.raw());
+                    return (status.raw(), 0, 0, 0);
+                }
             };
         let (lower_instance, _, expected_lower_id) =
             match authenticated_hosted_device(ch, arg3, active_reply_cap) {
                 Ok(resolved) => resolved,
-                Err(status) => return (status.raw(), 0, 0, 0),
+                Err(status) => {
+                    trace_root_hosted_device_attach_refusal(
+                        5, active_reply_cap, pointers,
+                        [source_id.raw(), target_id.raw(), 0], status.raw());
+                    return (status.raw(), 0, 0, 0);
+                }
             };
+        let ids = [source_id.raw(), target_id.raw(), expected_lower_id.raw()];
         if source_instance != target_instance || source_instance != lower_instance {
+            trace_root_hosted_device_attach_refusal(
+                6, active_reply_cap, pointers, ids, STATUS_ACCESS_DENIED);
             return (STATUS_ACCESS_DENIED, 0, 0, 0);
         }
         return match io_manager_mut().attach_device_to_stack(source_id, target_id) {
             Ok(lower_id) if lower_id == expected_lower_id => (STATUS_SUCCESS, lower_id.raw(), 0, 0),
             Ok(_) => {
+                trace_root_hosted_device_attach_refusal(
+                    7, active_reply_cap, pointers, ids, STATUS_INVALID_DEVICE_REQUEST);
                 io_manager_mut()
                     .detach_device_from_stack(source_id)
                     .unwrap_or_else(|status| {
@@ -64973,6 +65071,14 @@ pub(crate) fn service_hosted_device(
                 (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0)
             }
             Err(status) => {
+                trace_root_hosted_device_attach_refusal(
+                    8, active_reply_cap, pointers, ids, status.raw());
+                if status == nt_status::NtStatus::DEVICE_BUSY {
+                    unsafe {
+                        trace_root_hosted_device_attach_busy(
+                            active_reply_cap, source_id, target_id);
+                    }
+                }
                 (status.raw(), 0, 0, 0)
             }
         };
@@ -66647,13 +66753,6 @@ unsafe fn copy_hosted_io_port_caps_to_cnode(
     Ok(())
 }
 
-unsafe fn copy_hosted_io_port_caps_to_instance(
-    inst: DriverInstance,
-    state: HostedDeviceResourceState,
-) -> Result<(), nt_status::NtStatus> {
-    copy_hosted_io_port_caps_to_cnode(inst.cnode, state)
-}
-
 unsafe fn write_hosted_resource_state_projection(
     sh: u64,
     state: HostedDeviceResourceState,
@@ -66893,7 +66992,7 @@ unsafe fn restore_hosted_device_resource_state(
 unsafe fn project_provider_device_dispatch_state(
     binding: HostedDeviceBinding,
     dependent_sh: u64,
-    provider_inst: DriverInstance,
+    provider_cnode: u64,
     provider_sh: u64,
 ) -> Result<(), nt_status::NtStatus> {
     let state = hosted_device_resource_state_by_device_id(binding.device_id)
@@ -66901,10 +67000,10 @@ unsafe fn project_provider_device_dispatch_state(
     if state.driver_id != binding.driver_id || state.instance != binding.instance {
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }
-    if hosted_io_port_cap_effect_pending(binding, provider_inst.cnode) {
+    if hosted_io_port_cap_effect_pending(binding, provider_cnode) {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    copy_hosted_io_port_caps_to_instance(provider_inst, state)?;
+    copy_hosted_io_port_caps_to_cnode(provider_cnode, state)?;
     write_hosted_resource_state_projection(provider_sh, state, false);
     provider_dma_allocation_records_valid(binding, dependent_sh)?;
     Ok(())
@@ -68216,6 +68315,7 @@ fn trace_ordinary_irp_lane(instance: usize, major: u64, irp: u64, stage: u64,
 fn trace_provider_irp_admission_busy(
     stage: &[u8], route: nt_component_suspension::peer_registry::PeerRoute,
     irp: u64, provider: usize, major: u64, routed_provider: bool,
+    refusal: Option<nt_component_suspension::AdmissionRefusal>,
 ) {
     static INGRESS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
     static TRANSFER: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
@@ -68226,11 +68326,15 @@ fn trace_provider_irp_admission_busy(
     let parent = unsafe {
         crate::spawn_hosts::shared_ingress::owner::runtime::nested::retained_child_work_census(route)
     };
-    print_str(b"[provider-irp-admission-busy] n/stage/provider/routed/major/irp/route/executor/dispatch/reply/parents/exact/phase/parent-reply/flags=");
+    print_str(b"[provider-irp-admission-busy] n/stage/provider/routed/major/irp/route/domain/domain-gen/lane/lane-gen/executor/dispatch/reply/parents/exact/phase/parent-reply/flags/refusal=");
     print_u64(n); print_str(b"/"); print_str(stage); print_str(b"/");
     print_u64(provider as u64); print_str(b"/"); print_u64(u64::from(routed_provider));
     print_str(b"/"); print_hex_u64(major); print_str(b"/0x"); print_hex_u64(irp);
     print_str(b"/"); print_u64(route.badge());
+    print_str(b"/"); print_u64(route.identity().domain);
+    print_str(b"/"); print_u64(route.identity().domain_generation);
+    print_str(b"/"); print_u64(u64::from(route.identity().lane.index));
+    print_str(b"/"); print_u64(route.identity().lane.generation);
     print_str(b"/"); print_u64(route.identity().executor);
     print_str(b"/"); print_u64(parent.current_dispatch.map_or(0, |dispatch| dispatch.epoch()));
     print_str(b"/0x"); print_hex_u64(parent.current_reply.unwrap_or(0));
@@ -68239,6 +68343,7 @@ fn trace_provider_irp_admission_busy(
     print_str(b"/"); print_u64(parent.parent_phase);
     print_str(b"/0x"); print_hex_u64(parent.parent_reply);
     print_str(b"/0x"); print_hex_u64(parent.flags);
+    print_str(b"/"); print_u64(refusal.map_or(0, |reason| reason as u64));
     print_str(b"\n");
 }
 
@@ -73209,10 +73314,36 @@ pub(crate) unsafe fn nested_hosted_lower_pnp_ready() -> bool {
         || hosted_lower_power_work::nested_work_ready()
 }
 
-pub(crate) unsafe fn redrive_nested_hosted_lower_pnp(handler: *mut ExecNtHandler) -> bool {
-    hosted_lower_pnp_work::redrive_nested_ready(handler)
-        || hosted_filter_fdo_work::redrive_nested_ready(handler)
-        || hosted_lower_power_work::redrive_nested_ready()
+pub(crate) unsafe fn trace_enclosed_lower_pnp_wait_readiness(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64, token: u64, sample: u64,
+) {
+    hosted_lower_pnp_work::trace_enclosed_wait_readiness(
+        route, dispatch, reply, token, sample);
+}
+
+pub(crate) unsafe fn redrive_nested_hosted_lower_pnp(
+    handler: *mut ExecNtHandler,
+) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::{fold_nested_child_redrive, NestedChildRedrive as Outcome};
+    let mut pass = None;
+    if hosted_lower_pnp_work::nested_work_ready() {
+        let outcome = hosted_lower_pnp_work::redrive_nested_ready(handler);
+        if outcome == Outcome::Progressed { return outcome; }
+        pass = fold_nested_child_redrive(pass, outcome);
+    }
+    if hosted_filter_fdo_work::nested_work_ready() {
+        let outcome = Outcome::from(hosted_filter_fdo_work::redrive_nested_ready(handler));
+        if outcome == Outcome::Progressed { return outcome; }
+        pass = fold_nested_child_redrive(pass, outcome);
+    }
+    if hosted_lower_power_work::nested_work_ready() {
+        let outcome = Outcome::from(hosted_lower_power_work::redrive_nested_ready());
+        if outcome == Outcome::Progressed { return outcome; }
+        pass = fold_nested_child_redrive(pass, outcome);
+    }
+    pass.unwrap_or(Outcome::Uncertain)
 }
 
 pub(crate) unsafe fn nested_hosted_start_fdo_ready() -> bool {
@@ -79589,6 +79720,10 @@ impl FileIrpPumpContinuation {
         self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::scheduler_yield_pending)
     }
 
+    pub(super) fn deferred_running_lane(&self) -> Option<component_scheduler::DeferredRunningLane> {
+        self.pump.as_ref().and_then(component_scheduler::HostedPumpRestore::deferred_running_lane)
+    }
+
     /// This dispatch retains a live owner wait, including an exact physical projection hold.
     pub(super) fn awaiting_own_wake(&self) -> bool {
         self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::awaiting_own_wake)
@@ -79648,6 +79783,7 @@ impl FileIrpPumpContinuation {
             None => return Ok(()),
         };
         let binding = context.projection_binding(self.shared_va)?;
+        let cnode = self.class_selection.as_ref().map_or(self.d.cnode, |selection| selection.cnode);
         if let Some(provider) = self.provider_binding {
             if provider != binding {
                 return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
@@ -79655,14 +79791,10 @@ impl FileIrpPumpContinuation {
             project_provider_device_dispatch_state(
                 binding,
                 self.dependent_inst.exec_shared_va,
-                self.d,
+                cnode,
                 self.shared_va,
             )
         } else {
-            let cnode = self
-                .class_selection
-                .as_ref()
-                .map_or(self.d.cnode, |selection| selection.cnode);
             restore_hosted_device_resource_state(binding, self.shared_va, cnode, false).map(|_| ())
         }
     }
@@ -80025,6 +80157,18 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             }
             lane == nt_hosted_runtime::OrdinaryIrpLane::Worker
         });
+    // A projected IRP normally uses the provider primary. When that exact primary is
+    // temporarily parked by an entered nested child, its physical Call and request bank
+    // remain owned by the parent. Only a separate, already prepared provider worker may
+    // receive this IRP. The lower Work owner prepares the worker before retrying here.
+    let projected_nested_primary = if dispatch_request.is_some() && provider_route.is_some() {
+        hosted_ingress_sources::primary_route(dispatch_index).filter(|route| {
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::transient_nested_parent(*route)
+                .is_some()
+        })
+    } else {
+        None
+    };
     // A copy, ACK or cancel of an IRP no worker has claimed. Its completion lives in the
     // instance's pending list, so an idle worker runs it when the primary is parked; it must
     // never wait on the dispatch that is waiting for it (#427).
@@ -80046,13 +80190,81 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 == nt_hosted_runtime::ControlLane::Worker
         });
     let class_selection = if class_hook_request || class_hook_control || connect_control
-        || nested_class_create || divertible_primary_worker || foreign_control {
-        if provider_route.is_some() {
+        || nested_class_create || divertible_primary_worker || foreign_control
+        || projected_nested_primary.is_some() {
+        if provider_route.is_some() && projected_nested_primary.is_none() {
             return Some(HostedIrpTransportResult::NotDispatched {
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         }
-        let selection = if divertible_primary_worker {
+        let selection = if let Some(primary_route) = projected_nested_primary {
+            use crate::spawn_hosts::shared_ingress::owner::runtime;
+            use nt_component_suspension::{IndependentDispatchWorker, RetainedReplyKind,
+                TransientNestedPrimary};
+
+            // `select_new` is read-only. Preparation may have yielded in the lower Work
+            // owner, so recheck the exact parent and both physical enrollments now.
+            (|| {
+                let selection = hosted_class_irp_lane::select_new(dispatch_index)?;
+                let parent = runtime::nested::transient_nested_parent(primary_route)?;
+                let primary_source = runtime::physical_source(primary_route).ok()?;
+                let worker_source = runtime::physical_source(selection.route).ok()?;
+                let primary_enrollment = hosted_ingress_sources::enrollment(primary_source)?;
+                let worker_enrollment = hosted_ingress_sources::enrollment(worker_source)?;
+                let provider_domain = instance_domain_identity(d)?;
+                let primary_reply = runtime::current_reply(primary_route).ok()?;
+                let worker_reply = runtime::current_reply(selection.route).ok()?;
+                if primary_source.kind != runtime::PhysicalSourceKind::Primary
+                    || primary_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
+                    || primary_source.tcb != d.tcb || primary_source.pml4 != d.pml4
+                    || !hosted_ingress_sources::verify(primary_source)
+                    || primary_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
+                    || primary_enrollment.route != Some(primary_route)
+                    || primary_enrollment.cnode != d.cnode
+                    || primary_enrollment.reply != primary_reply
+                    || !matches!(worker_source.kind, runtime::PhysicalSourceKind::DispatchWorker { .. })
+                    || worker_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
+                    || worker_source.tcb != selection.tcb || worker_source.pml4 != d.pml4
+                    || !hosted_ingress_sources::verify(worker_source)
+                    || worker_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
+                    || worker_enrollment.route != Some(selection.route)
+                    || worker_enrollment.cnode != selection.cnode
+                    || worker_enrollment.reply != worker_reply
+                {
+                    return None;
+                }
+                let primary_admission = runtime::admission_readiness(primary_route).ok()?;
+                let stored_admitted_reply = primary_admission.retained_reply_owner.is_some_and(|held| {
+                    held.kind == RetainedReplyKind::Stored
+                        && held.route == Some(primary_route) && held.admitted
+                });
+                let primary = TransientNestedPrimary {
+                    route: primary_route,
+                    dispatch: parent.dispatch,
+                    reply: primary_reply,
+                    scope_sequence: parent.scope_sequence,
+                    lane_phase: primary_admission.lane_phase?,
+                    physical_primary: true,
+                    stored_admitted_reply,
+                    executor_tcb: d.tcb,
+                    request_bank: d.exec_shared_va,
+                    capability_space: d.cnode,
+                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
+                };
+                let worker = IndependentDispatchWorker {
+                    route: selection.route,
+                    executor_tcb: selection.tcb,
+                    request_bank: selection.shared,
+                    capability_space: selection.cnode,
+                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
+                    authenticated: true,
+                    admissible: matches!(runtime::local_admission_readiness(selection.route), Ok(Ok(()))),
+                };
+                nt_component_suspension::transient_nested_primary_worker_divertible(
+                    primary, Some(parent), Some(worker),
+                ).then_some(selection)
+            })()
+        } else if divertible_primary_worker {
             // The selected worker must own another physical route and request bank. Recheck
             // the parent immediately before selection; startup preparation may have yielded.
             hosted_ingress_sources::primary_route(dispatch_index)
@@ -80098,12 +80310,12 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             class_selection.as_ref().map_or(d.tcb, |selection| selection.tcb),
             dispatch_index as u64);
     }
-    if !crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(ingress_route)
-        .ok()?
-    {
+    let ingress_readiness = crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(ingress_route)
+        .ok()?;
+    if let Err(refusal) = ingress_readiness {
         trace_provider_irp_admission_busy(
             b"ingress", ingress_route, canonical_irp_id, dispatch_index, major,
-            provider_route.is_some(),
+            provider_route.is_some(), Some(refusal),
         );
         return Some(HostedIrpTransportResult::NotDispatched {
             status: nt_status::NtStatus::DEVICE_BUSY,
@@ -80157,14 +80369,15 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             if status == nt_status::NtStatus::DEVICE_BUSY {
                 trace_provider_irp_admission_busy(
                     b"transfer", ingress_route, canonical_irp_id, dispatch_index, major,
-                    provider_route.is_some(),
+                    provider_route.is_some(), None,
                 );
             }
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     };
+    let cnode = class_selection.as_ref().map_or(d.cnode, |selection| selection.cnode);
     if let Some(binding) = provider_binding {
-        project_provider_device_dispatch_state(binding, dependent_inst.exec_shared_va, d, sh)
+        project_provider_device_dispatch_state(binding, dependent_inst.exec_shared_va, cnode, sh)
         .ok()?;
     } else if let Some(binding) = dispatch_binding {
         // Every lane's dispatch projects its device's resources into that lane's own bank
@@ -80180,7 +80393,6 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         };
-        let cnode = class_selection.as_ref().map_or(d.cnode, |selection| selection.cnode);
         if let Err(status) = restore_hosted_device_resource_state(binding, bank, cnode, false) {
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }

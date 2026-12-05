@@ -179,6 +179,60 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         Ok(())
     }
 
+    /// Read-only preflight for the exact Waiting Receive child. This is an observation, not a
+    /// permit: `begin_receive_restore` rechecks it before changing the frame. Native callers
+    /// can use it before claiming a singleton page or consuming the child settlement.
+    pub fn receive_restore_readiness(
+        &self,
+        scope: &NestedExecutionScope,
+        key: SuspensionKey,
+        owner: SuspensionOwner,
+        child: ExternalAdmissionKey,
+    ) -> Result<(), LaneError> {
+        self.receive_restore_epoch(scope, key, owner, child).map(|_| ())
+    }
+
+    fn receive_restore_epoch(
+        &self,
+        scope: &NestedExecutionScope,
+        key: SuspensionKey,
+        owner: SuspensionOwner,
+        child: ExternalAdmissionKey,
+    ) -> Result<u64, LaneError> {
+        self.validate_receive_scope(scope)?;
+        if self.execution_busy()
+            || self.slots.iter().any(|slot| {
+                slot.lane.as_ref().is_some_and(|lane| {
+                    matches!(lane.phase, LanePhase::NestedExecution(sequence)
+                        if sequence > scope.identity().sequence())
+                })
+            })
+        {
+            return Err(LaneError::Busy);
+        }
+        let lane = self.lane(scope.dispatch().lane())?;
+        let frame = lane.suspensions.top()
+            .ok_or(LaneError::Suspension(SuspensionError::NotFound))?;
+        if frame.key != key {
+            return Err(LaneError::Suspension(SuspensionError::NotTop));
+        }
+        if key.kind != SuspensionKind::Receive
+            || frame.owner != owner
+            || frame.nested_child != Some(NestedChildAdmission {
+                kind: SuspensionKind::Receive,
+                scope: scope.identity(),
+                child,
+                restored: false,
+            })
+        {
+            return Err(LaneError::WrongBinding);
+        }
+        if !matches!(frame.phase, SuspensionPhase::Waiting) {
+            return Err(LaneError::InvalidPhase);
+        }
+        lane.resume_epoch.checked_add(1).ok_or(LaneError::NoCapacity)
+    }
+
     /// Publish only into pre-reserved capacity; rejection returns the original continuation.
     pub fn admit_receive_owned(
         &mut self,
@@ -305,45 +359,15 @@ impl<C, R: Clone, T> ComponentSuspensionLanes<C, R, T> {
         settlement: &ExternalSettlement,
         completion: R,
     ) -> Result<SuspensionResume<R>, LaneError> {
-        self.validate_receive_scope(scope)?;
-        if self.execution_busy()
-            || self.slots.iter().any(|slot| {
-                slot.lane.as_ref().is_some_and(|lane| {
-                    matches!(lane.phase, LanePhase::NestedExecution(sequence)
-                if sequence > scope.identity().sequence())
-                })
-            })
-        {
-            return Err(LaneError::Busy);
-        }
+        let epoch = self.receive_restore_epoch(
+            scope, key, owner, settlement.admission_key(),
+        )?;
         let lane = self.lane_mut(scope.dispatch().lane())?;
         let frame = lane
             .suspensions
             .frames
             .last_mut()
-            .ok_or(LaneError::Suspension(SuspensionError::NotFound))?;
-        if frame.key != key {
-            return Err(LaneError::Suspension(SuspensionError::NotTop));
-        }
-        if key.kind != SuspensionKind::Receive
-            || frame.owner != owner
-            || frame.nested_child
-                != Some(NestedChildAdmission {
-                    kind: SuspensionKind::Receive,
-                    scope: scope.identity(),
-                    child: settlement.admission_key(),
-                    restored: false,
-                })
-        {
-            return Err(LaneError::WrongBinding);
-        }
-        if !matches!(frame.phase, SuspensionPhase::Waiting) {
-            return Err(LaneError::InvalidPhase);
-        }
-        let epoch = lane
-            .resume_epoch
-            .checked_add(1)
-            .ok_or(LaneError::NoCapacity)?;
+            .expect("receive restore readiness verified the exact top frame");
         frame.phase = SuspensionPhase::Resuming {
             completion: completion.clone(),
             cancelled: false,

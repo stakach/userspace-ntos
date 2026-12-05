@@ -112,6 +112,9 @@ struct RootIngressOwner {
 /// Single-use outer-loop delivery. The parent row already retains the sealed settlement permit.
 pub(crate) struct ReceiveSettlementBoundary {
     pub(crate) parent: Option<super::nested::ParkedParentHandle>,
+    pub(crate) key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
+    /// The physical Parent row validates this hint before an exact restore-only retry.
+    pub(crate) restore_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +136,9 @@ enum Completion {
 
 struct HostedCall {
     binding: Binding,
+    /// Immutable identity of the original Call after checked Free moves it to `recycled`.
+    /// This value is diagnostic provenance, not Reply or admission authority.
+    admission: ExternalAdmissionKey,
     call: Option<ExternalIngress<ReceivedMessage>>,
     delivered: bool,
     recycled: Option<ComponentIngress<ReceivedMessage>>,
@@ -148,6 +154,7 @@ struct HostedCall {
 }
 static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
+static WIN32K_PREENTRY_REFUSAL_COUNT: AtomicU64 = AtomicU64::new(0);
 static QUERY_VALUE_CALL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostic-only observation of the original hosted Call at a native syscall boundary.
@@ -291,15 +298,9 @@ pub(crate) unsafe fn trace_ifeo_root_receive() {
     }
 }
 
-/// Equality witness for one delivered win32k Call. The move-only `ExternalIngress` and its
-/// physical Reply remain in `CALLS`; possession of this ticket grants no Reply authority.
-#[must_use = "revalidate the original Call before entering or deferring win32k"]
-pub(crate) struct HostedWin32kPreentryTicket {
-    binding: Binding,
-    admission: ExternalAdmissionKey,
-    info: u64,
-    service_number: u64,
-}
+/// The physical Reply remains in CALLS; this typed witness grants no Reply authority.
+pub(crate) type HostedWin32kPreentryTicket =
+    nt_user_host::win32k_busy_handback::Win32kBusyTicket<crate::HostedThreadRole>;
 
 /// Read the original, still-delivered native Call before any win32k argument staging. The
 /// message and Reply binding are checked together because a badge or numeric cap alone is not
@@ -327,7 +328,7 @@ unsafe fn exact_delivered_win32k_preentry(
         || !call.can_park() || call.executor() != row.binding.tcb
         || call.message().badge() != badge
         || call.message().word(0) != Some(service_number)
-        || !is_win32k_native_call(info, service_number)
+        || !is_win32k_preentry_call(info, service_number)
         || crate::service_sec_image::hosted_ingress_binding(badge) != Some(row.binding)
     {
         return Err(Error::Admission);
@@ -346,9 +347,82 @@ pub(crate) unsafe fn mint_hosted_win32k_preentry_ticket(
     badge: u64,
     service_number: u64,
 ) -> Result<HostedWin32kPreentryTicket, Error> {
-    let (binding, admission, info) =
-        exact_delivered_win32k_preentry(reply, badge, service_number)?;
-    Ok(HostedWin32kPreentryTicket { binding, admission, info, service_number })
+    exact_delivered_win32k_preentry(reply, badge, service_number)
+        .and_then(|(binding, admission, info)| {
+            HandoffKey::new(binding, admission)
+                .map(|key| HostedWin32kPreentryTicket::new(key, info, service_number))
+                .ok_or(Error::Admission)
+        })
+}
+
+/// Audit only the retained row and published binding after a failed ticket mint. This
+/// receipt grants no handback authority and does not query or change the physical Reply.
+pub(crate) unsafe fn trace_win32k_preentry_refusal(
+    reply: u64,
+    badge: u64,
+    service_number: u64,
+    error: &Error,
+) {
+    let sample = WIN32K_PREENTRY_REFUSAL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let canonical = crate::service_sec_image::hosted_ingress_binding(badge);
+    let mut badge_rows = 0u64;
+    let mut exact_rows = 0u64;
+    let mut row_sample = None;
+    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding.badge == badge
+    }) {
+        badge_rows += 1;
+        let exact_reply = row.call.as_ref().is_some_and(|call| call.reply() == reply);
+        if exact_reply {
+            exact_rows += 1;
+            row_sample = Some(row);
+        } else if row_sample.is_none() {
+            row_sample = Some(row);
+        }
+    }
+    print_str(b"[win32k-preentry-refusal] sample/error/reply/main/badge/ssn/badge-rows/exact-rows/canonical-pi/pid/pgen/tid/tcb=");
+    for value in [
+        sample, error.diagnostic_code(), reply,
+        crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed), badge, service_number,
+        badge_rows, exact_rows,
+        canonical.map_or(0, |binding| binding.pi as u64),
+        canonical.map_or(0, |binding| u64::from(binding.process.pid)),
+        canonical.map_or(0, |binding| match binding.process.generation {
+            nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+            | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+        }),
+        canonical.map_or(0, |binding| binding.tid),
+        canonical.map_or(0, |binding| binding.tcb),
+    ] {
+        print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+    if let Some(row) = row_sample {
+        let call = row.call.as_ref();
+        print_str(b"[win32k-preentry-row] sample/pi/pid/pgen/tid/tcb/canonical/seq/reply/info/ssn/delivered/ack/completion/released/receive/root/quarantine/can-park=");
+        for value in [
+            sample, row.binding.pi as u64, u64::from(row.binding.process.pid),
+            match row.binding.process.generation {
+                nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+                | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+            },
+            row.binding.tid, row.binding.tcb, u64::from(canonical == Some(row.binding)),
+            call.map_or(0, |call| call.admission_sequence()),
+            call.map_or(0, |call| call.reply()),
+            call.map_or(0, |call| call.message().info()),
+            call.and_then(|call| call.message().word(0)).unwrap_or(u64::MAX),
+            u64::from(row.delivered), call.is_some_and(|call| call.is_acknowledged()) as u64,
+            u64::from(row.completion.is_some()), u64::from(row.released),
+            u64::from(row.receive_settlement.is_some()),
+            u64::from(row.root_ingress.is_some()),
+            u64::from(row.handoff_quarantine.is_some()),
+            u64::from(call.is_some_and(|call| call.can_park())),
+        ] {
+            print_u64(value); print_str(b"/");
+        }
+        print_str(b"\n");
+    }
 }
 
 pub(crate) unsafe fn revalidate_hosted_win32k_preentry_ticket(
@@ -359,8 +433,9 @@ pub(crate) unsafe fn revalidate_hosted_win32k_preentry_ticket(
 ) -> Result<(), Error> {
     let (binding, admission, info) =
         exact_delivered_win32k_preentry(reply, badge, service_number)?;
-    if binding != ticket.binding || admission != ticket.admission
-        || info != ticket.info || service_number != ticket.service_number
+    let key = HandoffKey::new(binding, admission).ok_or(Error::Admission)?;
+    if key != ticket.key()
+        || info != ticket.info() || service_number != ticket.service_number()
     {
         return Err(Error::Admission);
     }
@@ -405,6 +480,15 @@ fn trace_defer_physical_refusal(
 /// before staging mutable fault-frame or shared-page words, using the retained Call message.
 pub(crate) fn is_win32k_native_call(info: u64, ssn: u64) -> bool {
     (info >> 12) == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
+        && ssn >= crate::win32k_subsystem::WIN32K_SERVICE_BASE
+}
+
+/// Both an actual UnknownSyscall fault and the native Call transport can reach the win32k
+/// root route. The ticket mint additionally requires an exact, still-delivered preentry Call;
+/// the undelivered selector holds either wire label behind a busy shared publication.
+fn is_win32k_preentry_call(info: u64, ssn: u64) -> bool {
+    let label = info >> 12;
+    (label == 2 || label == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL)
         && ssn >= crate::win32k_subsystem::WIN32K_SERVICE_BASE
 }
 
@@ -672,8 +756,10 @@ pub(super) unsafe fn retain(
         binding, call.admission_sequence(), call.reply(), call.message().info(),
         call.message().registers()[0],
     );
+    let admission = call.admission_key();
     records[index] = Some(HostedCall {
         binding,
+        admission,
         call: Some(call),
         delivered: false,
         recycled: None,
@@ -727,9 +813,11 @@ pub(crate) unsafe fn take_hosted_with(
                 let call = row.call.as_ref().filter(|call| call.can_park())?;
                 if !pending_receive
                     && crate::service_sec_image::component_shared_publication_is_busy()
-                    && is_win32k_native_call(
-                        call.message().info(), call.message().registers()[0],
-                    )
+                    && call.message().word(0).is_some_and(|service_number|
+                        nt_user_host::win32k_busy_handback::undelivered_shared_page_call(
+                            call.message().info(), service_number,
+                            crate::win32k_subsystem::WIN32K_SERVICE_BASE,
+                        ))
                 {
                     // The original Call and Reply stay in this undelivered row. Other hosted
                     // work can still run while the shared publication is being settled.
@@ -1188,7 +1276,29 @@ pub(crate) unsafe fn deferred_queued_ingress_selected(
 /// Return an unexecuted root delivery to its existing physical ingress owner. No syscall has
 /// been admitted yet, so replay restores the original full message rather than captured argv.
 pub(crate) unsafe fn defer_hosted_delivery(reply: u64, badge: u64) -> Result<(), Error> {
-    defer_hosted_delivery_inner(reply, badge, None).map(|_| ())
+    defer_hosted_delivery_inner(reply, badge, None, None).map(|_| ())
+}
+
+/// Return this win32k Call only when the original prelude witness still names the exact
+/// retained row and the root's current message. A missing witness has no handback effect.
+pub(crate) unsafe fn defer_hosted_win32k_delivery(
+    reply: u64,
+    badge: u64,
+    current_info: u64,
+    current_service_number: u64,
+    ticket: Option<&HostedWin32kPreentryTicket>,
+) -> Result<(), Error> {
+    let ticket = ticket.ok_or(Error::Admission)?;
+    defer_hosted_delivery_inner(
+        reply, badge, None,
+        Some(Win32kBusyHandback { ticket, current_info, current_service_number }),
+    ).map(|_| ())
+}
+
+struct Win32kBusyHandback<'a> {
+    ticket: &'a HostedWin32kPreentryTicket,
+    current_info: u64,
+    current_service_number: u64,
 }
 
 enum ParkedRootParentProof<'a> {
@@ -1248,7 +1358,7 @@ pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
     badge: u64,
     permit: &crate::service_sec_image::ParkedRootAddDevicePermit<'_>,
 ) -> Result<DeferredParkedIngress, Error> {
-    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::AddDevice(permit)))
+    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::AddDevice(permit)), None)
 }
 
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted
@@ -1258,13 +1368,14 @@ pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
     badge: u64,
     permit: &crate::service_sec_image::ParkedRootQueuedCallbackPermit,
 ) -> Result<DeferredParkedIngress, Error> {
-    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::QueuedCallback(permit)))
+    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::QueuedCallback(permit)), None)
 }
 
 unsafe fn defer_hosted_delivery_inner(
     reply: u64,
     badge: u64,
     parked_parent: Option<ParkedRootParentProof<'_>>,
+    win32k: Option<Win32kBusyHandback<'_>>,
 ) -> Result<DeferredParkedIngress, Error> {
     if parked_parent.as_ref().is_some_and(|proof| !proof.is_exact()) {
         trace_defer_physical_refusal(b"parent-proof", reply, badge, 0, 0, 0, false);
@@ -1285,7 +1396,19 @@ unsafe fn defer_hosted_delivery_inner(
                     && row
                         .call
                         .as_ref()
-                        .is_some_and(|call| call.reply() == reply && call.can_park())
+                        .is_some_and(|call| {
+                            call.reply() == reply && call.can_park()
+                                && win32k.as_ref().is_none_or(|handback| {
+                                    row.receive_settlement.is_none()
+                                        && row.root_ingress.is_none()
+                                        && HandoffKey::new(row.binding, call.admission_key())
+                                        .is_some_and(|key| handback.ticket.matches(
+                                            handback.current_info,
+                                            handback.current_service_number,
+                                            key, call.message(),
+                                        ))
+                                })
+                        })
             })
         })
         .ok_or(Error::Retain)?;
@@ -1296,13 +1419,21 @@ unsafe fn defer_hosted_delivery_inner(
     let admission_sequence = (&*core::ptr::addr_of!(CALLS))[index]
         .as_ref().and_then(|row| row.call.as_ref())
         .ok_or(Error::Retain)?.admission_sequence();
-    let busy_win32k = crate::service_sec_image::component_shared_publication_is_busy()
+    // The exact ticket was selected only after a no-effect page reservation refusal. The
+    // current holder can park before this handback; a later Ready observation cannot revoke
+    // the original Call's retained owner. Ordinary deferrals retain their live busy check.
+    let busy_win32k = (win32k.is_some()
+        || crate::service_sec_image::component_shared_publication_is_busy())
         && (&*core::ptr::addr_of!(CALLS))[index]
             .as_ref()
             .and_then(|row| row.call.as_ref())
             .is_some_and(|call| {
                 call.message().word(0).is_some_and(|service_number| {
-                    is_win32k_native_call(call.message().info(), service_number)
+                    if win32k.is_some() {
+                        is_win32k_preentry_call(call.message().info(), service_number)
+                    } else {
+                        is_win32k_native_call(call.message().info(), service_number)
+                    }
                 })
             });
     // A Receive child can become selected while root redrives an already delivered,
@@ -1312,6 +1443,20 @@ unsafe fn defer_hosted_delivery_inner(
         && !busy_win32k
         && parked_parent.is_none()
     {
+        let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref().unwrap();
+        let call = row.call.as_ref().unwrap();
+        print_str(b"[hosted-defer-row-refusal] info/m0/reply/seq/delivered/ack/receive/root/page-held=");
+        for value in [
+            call.message().info(), call.message().word(0).unwrap_or(u64::MAX),
+            call.reply(), call.admission_sequence(), u64::from(row.delivered),
+            u64::from(call.is_acknowledged()), u64::from(row.receive_settlement.is_some()),
+            u64::from(row.root_ingress.is_some()),
+            u64::from(crate::service_sec_image::component_shared_publication_is_busy()),
+        ] {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
         trace_defer_physical_refusal(b"no-handback-owner", reply, badge,
             binding.tcb, admission_sequence, 0, busy_win32k);
         return Err(Error::PhysicalIdentity);
@@ -2035,8 +2180,135 @@ unsafe fn preflight_root_ingress_settlement(row: &HostedCall) -> Result<(), Erro
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostedReplyTimingReceipt {
+    NewlyAcknowledged(HandoffKey<crate::HostedThreadRole>),
+    AlreadyAcknowledged,
+    Unverified,
+}
+
+/// Read-only identity of the currently delivered Call. A numeric Reply alone
+/// never identifies a timing sample across admission reuse.
+pub(crate) unsafe fn current_hosted_call_key(
+    binding: Binding,
+    reply: u64,
+    info: u64,
+    raw_ssn: u64,
+) -> Option<HandoffKey<crate::HostedThreadRole>> {
+    if reply == 0 || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != reply
+        || crate::service_sec_image::hosted_ingress_binding(binding.badge) != Some(binding)
+    { return None; }
+    let envelope = nt_hosted_runtime::StartCallEnvelope::new(info, raw_ssn);
+    let mut matches = (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding == binding && row.delivered && !row.released && row.completion.is_none()
+            && row.call.as_ref().is_some_and(|call| {
+                call.reply() == reply && call.executor() == binding.tcb
+                    && call.message().badge() == binding.badge
+                    && call.message().word(0).is_some_and(|retained_ssn|
+                        envelope.matches_retained(call.message().info(), retained_ssn))
+            })
+    });
+    let row = matches.next()?;
+    let key = HandoffKey::new(binding, row.call.as_ref()?.admission_key())?;
+    matches.next().is_none().then_some(key)
+}
+
+/// Diagnostic-only view of the original physical Call. The full binding and
+/// admission identify its row even after checked Free moves the Call to a
+/// recycled Reply. A numeric Reply alone cannot identify that row.
+#[derive(Clone, Copy)]
+pub(crate) enum HostedFileReplyOwnerSnapshot {
+    Retained { delivered: bool, acknowledged: bool, can_park: bool },
+    Recycled(HostedFileReplyCompletion),
+    Released(HostedFileReplyCompletion),
+    Absent,
+    Duplicate,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HostedFileReplyCompletion {
+    Acknowledged,
+    Cancelled,
+    Restarted,
+}
+
+fn hosted_file_reply_owner_phase(row: &HostedCall)
+    -> nt_user_host::hosted_reply_owner_classification::HostedReplyOwnerPhase {
+    use nt_user_host::hosted_reply_owner_classification::HostedReplyOwnerPhase;
+    match (row.call.as_ref(), row.recycled.as_ref(), row.completion) {
+        (Some(call), None, None) if !row.released
+            && call.admission_key() == row.admission => HostedReplyOwnerPhase::Retained,
+        (None, Some(_), Some(_)) if row.released => HostedReplyOwnerPhase::Released,
+        (None, Some(_), Some(_)) => HostedReplyOwnerPhase::Recycled,
+        _ => HostedReplyOwnerPhase::Unknown,
+    }
+}
+
+fn hosted_file_reply_completion(completion: Completion) -> HostedFileReplyCompletion {
+    match completion {
+        Completion::Acknowledged => HostedFileReplyCompletion::Acknowledged,
+        Completion::Cancelled => HostedFileReplyCompletion::Cancelled,
+        Completion::Restarted => HostedFileReplyCompletion::Restarted,
+    }
+}
+
+/// Read only. This copied classification never grants Reply authority. Once
+/// the row leaves CALLS entirely, historical completion is simply absent.
+pub(crate) unsafe fn hosted_file_reply_owner_snapshot(
+    key: HandoffKey<crate::HostedThreadRole>,
+) -> HostedFileReplyOwnerSnapshot {
+    use nt_user_host::hosted_reply_owner_classification::{
+        classify_exact_hosted_reply_owner, HostedReplyOwnerCandidate,
+        HostedReplyOwnerClass,
+    };
+    let rows = &*core::ptr::addr_of!(CALLS);
+    let classification = classify_exact_hosted_reply_owner(key,
+        rows.iter().flatten().filter_map(|row| {
+            let row_key = HandoffKey::new(row.binding, row.admission)?;
+            Some(HostedReplyOwnerCandidate::new(row_key,
+                hosted_file_reply_owner_phase(row)))
+        }));
+    let row = || rows.iter().flatten().find(|row|
+        row.binding == key.binding() && row.admission == key.admission());
+    match classification {
+        HostedReplyOwnerClass::Retained => {
+            let Some(row) = row() else { return HostedFileReplyOwnerSnapshot::Unknown };
+            let Some(call) = row.call.as_ref() else {
+                return HostedFileReplyOwnerSnapshot::Unknown
+            };
+            HostedFileReplyOwnerSnapshot::Retained {
+                delivered: row.delivered,
+                acknowledged: call.is_acknowledged(),
+                can_park: call.can_park(),
+            }
+        }
+        HostedReplyOwnerClass::Recycled | HostedReplyOwnerClass::Released => {
+            let Some(completion) = row().and_then(|row| row.completion)
+                else { return HostedFileReplyOwnerSnapshot::Unknown };
+            let completion = hosted_file_reply_completion(completion);
+            if classification == HostedReplyOwnerClass::Released {
+                HostedFileReplyOwnerSnapshot::Released(completion)
+            } else {
+                HostedFileReplyOwnerSnapshot::Recycled(completion)
+            }
+        }
+        HostedReplyOwnerClass::Absent => HostedFileReplyOwnerSnapshot::Absent,
+        HostedReplyOwnerClass::Duplicate => HostedFileReplyOwnerSnapshot::Duplicate,
+        HostedReplyOwnerClass::Unknown => HostedFileReplyOwnerSnapshot::Unknown,
+    }
+}
+
 pub(crate) unsafe fn reply_hosted(reply: u64, info: u64, words: [u64; 4]) -> Result<(), Error> {
-    reply_hosted_inner(reply, info, words, None)
+    reply_hosted_inner(reply, info, words, None, false).map(|_| ())
+}
+
+pub(crate) unsafe fn reply_hosted_observed(
+    reply: u64,
+    info: u64,
+    words: [u64; 4],
+) -> Result<HostedReplyTimingReceipt, Error> {
+    reply_hosted_inner(reply, info, words, None, true)
 }
 
 pub(crate) unsafe fn reply_deferred_processor(
@@ -2046,7 +2318,7 @@ pub(crate) unsafe fn reply_deferred_processor(
     info: u64,
     words: [u64; 4],
 ) -> Result<(), Error> {
-    reply_hosted_inner(ticket.reply.cap(), info, words, Some((ticket, job, route)))
+    reply_hosted_inner(ticket.reply.cap(), info, words, Some((ticket, job, route)), false).map(|_| ())
 }
 
 unsafe fn reply_hosted_inner(
@@ -2055,7 +2327,8 @@ unsafe fn reply_hosted_inner(
     words: [u64; 4],
     deferred: Option<(ProcessorDeferredTicket, LiveJobId,
         &nt_user_host::processor_route::ProcessorReadRoute)>,
-) -> Result<(), Error> {
+    observe: bool,
+) -> Result<HostedReplyTimingReceipt, Error> {
     let records = &mut *core::ptr::addr_of_mut!(CALLS);
     let index = records
         .iter()
@@ -2098,7 +2371,7 @@ unsafe fn reply_hosted_inner(
         }) {
             return Err(Error::Retain);
         }
-        return Ok(());
+        return Ok(HostedReplyTimingReceipt::AlreadyAcknowledged);
     }
     let binding_matches = match deferred {
         Some((ticket, job, route)) => processor_ticket_matches_active_call(row, ticket, job, route),
@@ -2110,6 +2383,12 @@ unsafe fn reply_hosted_inner(
         return Err(Error::PhysicalIdentity);
     }
     preflight_root_ingress_settlement(row)?;
+    let key = if observe {
+        row.call.as_ref().and_then(|call| HandoffKey::new(row.binding, call.admission_key()))
+    } else {
+        None
+    };
+    let mut newly_acknowledged = false;
     if !row
         .call
         .as_ref()
@@ -2137,10 +2416,17 @@ unsafe fn reply_hosted_inner(
         if observation != IngressReplyObservation::Acknowledged {
             return Err(Error::Reply);
         }
+        newly_acknowledged = true;
         trace_query_value_row(b"reply-ack", row, words[0]);
     }
     trace_query_value_row(b"settle-enter", row, words[0]);
-    finish_acknowledged(row)
+    finish_acknowledged(row)?;
+    Ok(if newly_acknowledged {
+        key.map_or(HostedReplyTimingReceipt::Unverified,
+            HostedReplyTimingReceipt::NewlyAcknowledged)
+    } else {
+        HostedReplyTimingReceipt::AlreadyAcknowledged
+    })
 }
 
 /// Reconcile only a Reply whose send already has a positive acknowledgement. This never sends
@@ -2951,7 +3237,10 @@ pub(crate) unsafe fn bind_receive_settlement(
 /// Read-only: whether `take_outer_boundary` would hand the root a receive settlement boundary.
 /// That boundary is the continuation the root drives next, before any native receive.
 pub(crate) unsafe fn outer_boundary_ready() -> bool {
-    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| row.receive_settlement.as_ref()
+    // This is only a scheduling hint for the running-lane gate. A held page lets that gate
+    // drive its current owner; take_outer_boundary still makes the exclusive claim itself.
+    !crate::win32k_shared_page_authority::is_held()
+        && (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| row.receive_settlement.as_ref()
         .is_some_and(|receive| !receive.transferred)
         && row.completion == Some(Completion::Acknowledged))
 }
@@ -2968,10 +3257,49 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
             return Err(Error::Admission);
         }
         let parent = receive.parent.as_ref().ok_or(Error::Admission)?;
-        super::nested::consume_receive_settlement(parent, &mut receive.barrier)?;
+        // Reserve the storage needed after physical restoration while no one-shot child or
+        // page authority has moved. An allocation refusal cannot strand the page claim.
+        let callback_transfer = crate::service_sec_image::GuiCallbackTransfer::reserve()
+            .map_err(|_| Error::Retain)?;
+        let key = nt_user_host::receive_page_progress::ReceivePageProgressKey {
+            parent: parent.identity(), child: receive.barrier.admission_key(),
+        };
+        // The Ready observation is a scheduling hint. Claim the exact parked publication
+        // before consuming the one-shot child permit or transferring its physical parent.
+        let page_claim = crate::component_resume::claim_receive_page(
+            parent, receive.barrier.admission_key(),
+        )?;
+        let resources = super::nested::ReceiveResources { page_claim, callback_transfer };
+        if let Err((error, resources)) = super::nested::install_receive_resources(parent, key, resources) {
+            let super::nested::ReceiveResources { page_claim, callback_transfer } = resources;
+            return match page_claim.return_no_effect() {
+                Ok(()) => Err(error),
+                Err((_rollback, page_claim)) => {
+                    // Keep the exact move-only claim even when its parent rejected
+                    // installation and no-effect rollback could not be certified.
+                    let resources = super::nested::ReceiveResources {
+                        page_claim, callback_transfer,
+                    };
+                    let _ = super::nested::quarantine_uninstalled_receive_resources(
+                        parent, key, resources,
+                    );
+                    Err(Error::Retain)
+                }
+            };
+        }
+        if let Err(error) = super::nested::consume_receive_settlement(parent, &mut receive.barrier) {
+            // begin_restore validates before consuming its permit. No parent or page effect
+            // occurred, so only the installed exact owner can return its parked authority.
+            return match super::nested::rollback_unsettled_receive_resources(parent, key) {
+                Ok(()) => Err(error),
+                Err(_) => Err(Error::Retain),
+            };
+        }
         receive.transferred = true;
         return Ok(Some(ReceiveSettlementBoundary {
             parent: receive.parent.take(),
+            key,
+            restore_pending: false,
         }));
     }
     Ok(None)
@@ -3259,6 +3587,7 @@ pub(super) unsafe fn recycle_completed() -> Result<(), Error> {
         let Some(ready) = row.recycled.as_ref() else {
             continue;
         };
+        let timing_key = HandoffKey::new(row.binding, row.admission);
         let reply = ready.reply();
         let _ = crate::REPLY_MAIN_SLOT.compare_exchange(
             reply,
@@ -3283,6 +3612,9 @@ pub(super) unsafe fn recycle_completed() -> Result<(), Error> {
                 |reply| crate::spawn_hosts::query_component_reply_binding(1, reply),
             )
             .map_err(|_| Error::Reply)?;
+        if let Some(key) = timing_key {
+            crate::start_menu_latency_trace::physical_call_recycled(key);
+        }
         *record = None;
     }
     Ok(())

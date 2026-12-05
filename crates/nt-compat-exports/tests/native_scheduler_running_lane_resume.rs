@@ -24,7 +24,7 @@ fn retained_scheduler_resume_distinguishes_its_own_running_lane() {
         .find("\n/// An ordinary File dispatch stopped")
         .expect("native retained scheduler resume end") + start;
     let native = &SCHEDULER[start..end];
-    syn::parse_str::<syn::ItemFn>(native).expect("complete native resume function");
+    syn::parse_file(native).expect("complete native resume functions");
 
     let fixture = format!("{SUPPORT}\nmod native {{ use super::*; {native} }}\n{RUNNER}");
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
@@ -116,11 +116,22 @@ struct EnteredPump {
 }
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
-    waiting_for_projection: bool,
+    waiting_for_projection: bool, waiting_for_page: bool,
 }
 enum HostedPumpRestore {
     SchedulerYieldRetained(PendingSchedulerYield),
     Restored(PumpResult),
+    Unattributed(PumpResult),
+}
+mod win32k_glue {
+    use super::PumpResult;
+    pub struct RootMaintenanceReceivePage;
+    pub enum RootMaintenancePageError { RefusedNoEffect, Uncertain }
+    impl RootMaintenanceReceivePage {
+        pub fn prepare_receive(&mut self) -> Result<(), RootMaintenancePageError> { Ok(()) }
+        pub fn park_active(&mut self) -> Result<(), RootMaintenancePageError> { Ok(()) }
+        pub fn after_receive(&mut self, _: &PumpResult) -> Result<(), RootMaintenancePageError> { Ok(()) }
+    }
 }
 struct ComponentSchedulerScope;
 impl ComponentSchedulerScope { fn enter() -> Self { Self } }
@@ -194,6 +205,7 @@ mod refusal {
 }
 unsafe fn drive_entered_pump(
     _: &ComponentSchedulerScope, entered: EnteredPump, _: Option<()>, _: Option<()>,
+    _: Option<&mut win32k_glue::RootMaintenanceReceivePage>,
 ) -> HostedPumpRestore {
     assert_eq!(entered.route, Some(ROUTE));
     assert_eq!(entered.channel.tcb, 240_101);
@@ -224,6 +236,7 @@ fn pending(post_receive: bool) -> PendingSchedulerYield {
         origin: if post_receive { SchedulerYieldOrigin::PostReceive }
             else { SchedulerYieldOrigin::ServiceRefused },
         waiting_for_projection: false,
+        waiting_for_page: false,
     }
 }
 

@@ -119,6 +119,8 @@ pub(crate) mod mounted_installer_file_trace;
 pub(crate) mod native_process_time_census;
 #[path = "installer_child_span_census.rs"]
 pub(crate) mod installer_child_span_census;
+#[path = "start_menu_latency_trace.rs"]
+pub(crate) mod start_menu_latency_trace;
 #[path = "root_service_gap_census.rs"]
 pub(crate) mod root_service_gap_census;
 #[path = "inline_file_retirement.rs"]
@@ -3899,6 +3901,8 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     completion_scratch_base: u64,
 ) -> nt_user_callback::CompletedEffect {
     use nt_user_callback::CompletedEffect;
+    let mut copied_char_output = None;
+    let mut copied_char_unit = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -3908,8 +3912,15 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             context, completion_pi as u32, requester_generation,
             dispatch.dispatch_return, dispatch.status,
         ) {
-            if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
-                print_str(b"[ntuser-real-output] stage=bulk-map-refused dispatch=");
+            if win32k_staged_output::trace_retained_output_failure(dispatch.ssn)
+                && win32k_staged_output::allow_retained_output_failure_trace(
+                    dispatch.ssn, win32k_staged_output::FailureTraceSite::BulkMap)
+            {
+                print_str(if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
+                    &b"[ntuser-real-output] stage=bulk-map-refused dispatch="[..]
+                } else {
+                    &b"[win32k-output-refusal] stage=bulk-map-refused dispatch="[..]
+                });
                 print_u64(context.dispatch_id);
                 print_str(b"\n");
             }
@@ -3982,6 +3993,18 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             }
             return CompletedEffect::Uncertain;
         }
+        if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
+            copied_char_output = nt_user_callback::published_char_message(
+                dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                &dispatch.arg_snapshot[..output_len],
+            );
+            if copied_char_output.is_some() {
+                copied_char_unit = nt_user_callback::published_char_code_unit(
+                    dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                    &dispatch.arg_snapshot[..output_len],
+                );
+            }
+        }
         let trace = CALLBACK_MESSAGE_COMPLETION_TRACE.fetch_add(1, Ordering::Relaxed);
         if trace < 32 {
             let hwnd = (output_len != 0)
@@ -4000,8 +4023,12 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             print_hex_u64(hwnd);
             print_str(b" message=0x");
             print_hex(message.unwrap_or(0));
-            print_str(b" wParam=0x");
-            print_hex_u64(wparam);
+            if message == Some(nt_user_callback::WM_CHAR) {
+                print_str(b" wParam=<private>");
+            } else {
+                print_str(b" wParam=0x");
+                print_hex_u64(wparam);
+            }
             print_str(b"\n");
         }
         if winlogon_completion
@@ -4020,8 +4047,15 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             dispatch.dispatch_return, completion_pi, completion_scratch_base,
         );
         if output_effect != CompletedEffect::Settled {
-            if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
-                print_str(b"[ntuser-real-output] stage=staged-output-refused dispatch=");
+            if win32k_staged_output::trace_retained_output_failure(dispatch.ssn)
+                && win32k_staged_output::allow_retained_output_failure_trace(
+                    dispatch.ssn, win32k_staged_output::FailureTraceSite::StagedOutput)
+            {
+                print_str(if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
+                    &b"[ntuser-real-output] stage=staged-output-refused dispatch="[..]
+                } else {
+                    &b"[win32k-output-refusal] stage=staged-output-refused dispatch="[..]
+                });
                 print_u64(context.dispatch_id);
                 print_str(b"\n");
             }
@@ -4074,6 +4108,56 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     observe_completed_gdi_batch_flush(nt_handler, dispatch.logical_caller, dispatch.batch_records);
     observe_completed_desktop_dispatch(nt_handler, dispatch.logical_caller,
         dispatch.ssn, dispatch.args, dispatch.status, dispatch.dispatch_return);
+    // The entire parked completion has settled, including all staged outputs.
+    // A provider result or a copied snapshot alone cannot arm the edit epoch.
+    if let (Some(caller), Some(message), Some(context)) = (
+        dispatch.logical_caller, copied_char_output, dispatch.dispatch_context,
+    ) {
+        crate::explorer_text_paint_trace::arm_retained(
+            nt_handler, caller, message, copied_char_unit, context.dispatch_id,
+        );
+    }
+    if let Some(context) = dispatch.dispatch_context {
+        crate::explorer_text_paint_trace::settle(
+            nt_handler, dispatch.logical_caller, context.dispatch_id, dispatch.ssn,
+            nt_user_callback::GdiBatchFlushReceipt::unpack(dispatch.batch_records),
+            dispatch.status,
+        );
+    }
+    if dispatch.ssn == NTUSER_SET_WINDOW_POS_SSN {
+        let original = dispatch.logical_caller;
+        let (pi, tid, badge) = original.map(|caller| (
+            caller.pi(), u64::from(caller.thread().thread_id()), caller.badge(),
+        )).unwrap_or((completion_pi, completion_tid, completion_badge));
+        let refusal = if live_gui_caller_role(nt_handler, original, completion_pi)
+            != Some(nt_exe_image::HostedProcessRole::InteractiveShell)
+        {
+            Some(b"retained-caller-not-live".as_slice())
+        } else if dispatch.dispatch_context.is_none_or(|context| context.dispatch_id == 0) {
+            Some(b"retained-dispatch-missing".as_slice())
+        } else if dispatch.dispatch_return
+            .and_then(nt_user_callback::DispatchReturn::handler_value) != Some(dispatch.status)
+        {
+            Some(b"retained-handler-return-missing".as_slice())
+        } else if dispatch.status == 0 || dispatch.args[0] == 0 {
+            Some(b"retained-zero-result".as_slice())
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            start_menu_latency_trace::position_refusal(
+                pi, tid, badge, dispatch.dispatch_context.map_or(0, |ctx| ctx.dispatch_id),
+                reason,
+            );
+        } else if let Some(context) = dispatch.dispatch_context {
+            start_menu_latency_trace::positioned_window(
+                nt_handler, original, pi, tid, badge, dispatch.args[0], context.dispatch_id,
+                nt_hosted_runtime::StartMenuPositionCompletion::SettledRetained {
+                    value: dispatch.status,
+                },
+            );
+        }
+    }
     CompletedEffect::Settled
 }
 
@@ -8666,10 +8750,12 @@ unsafe fn trace_nested_child_readiness(stage: u64) {
 
 /// Evidence for one outer-loop child pass under a retained physical parent. A ready runner
 /// that reports no progress may have made an uncertain native effect, so it cannot authorize
-/// parent restoration. The no-ready case checks only owner readiness and enters no runner.
+/// parent restoration without an exact owned completion. The no-ready case checks only owner
+/// readiness and enters no runner.
 enum NestedChildStepOutcome {
     NoReady,
     Progressed,
+    OwnedPending,
     Indeterminate,
 }
 
@@ -8693,7 +8779,8 @@ impl NestedChildStep {
 
     pub(crate) fn into_decision(self) -> NestedChildStepDecision {
         match self.outcome {
-            NestedChildStepOutcome::NoReady | NestedChildStepOutcome::Progressed =>
+            NestedChildStepOutcome::NoReady | NestedChildStepOutcome::Progressed
+            | NestedChildStepOutcome::OwnedPending =>
                 NestedChildStepDecision::RestoreParent,
             NestedChildStepOutcome::Indeterminate => NestedChildStepDecision::Quarantine,
         }
@@ -8724,6 +8811,7 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     let outcome = match pass.unwrap_or(nt_component_suspension::NestedChildRedrive::Uncertain) {
         nt_component_suspension::NestedChildRedrive::Progressed => NestedChildStepOutcome::Progressed,
         nt_component_suspension::NestedChildRedrive::Waiting => NestedChildStepOutcome::NoReady,
+        nt_component_suspension::NestedChildRedrive::OwnedPending => NestedChildStepOutcome::OwnedPending,
         nt_component_suspension::NestedChildRedrive::Uncertain => NestedChildStepOutcome::Indeterminate,
     };
     if observe && matches!(outcome, NestedChildStepOutcome::Indeterminate) {
@@ -8751,6 +8839,7 @@ fn trace_uncertain_nested_child_pass(
         Some(nt_component_suspension::NestedChildRedrive::Waiting) => 1,
         Some(nt_component_suspension::NestedChildRedrive::Uncertain) => 2,
         Some(nt_component_suspension::NestedChildRedrive::Progressed) => 3,
+        Some(nt_component_suspension::NestedChildRedrive::OwnedPending) => 4,
     };
     print_str(b"[nested-child-uncertain] site/pass/ready-before/ready-after/refused-before/refused-after/admitted-before/admitted-after=");
     print_u64(site); print_str(b"/"); print_u64(pass_code);
@@ -8831,7 +8920,7 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
     if nested_runner(&mut pass, provider_file_objects::device_name_nested_ready(),
         || unsafe { provider_file_objects::redrive_device_name() }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_directory_broker::nested_work_ready(),
-        || unsafe { crate::provider_directory_broker::redrive_nested_ready(handler) }) { return (pass, true); }
+        || unsafe { crate::provider_directory_broker::redrive_nested_ready_outcome(handler) }) { return (pass, true); }
     crate::provider_mm_section_objects::redrive(handler);
     (pass, false)
 }
@@ -8852,22 +8941,22 @@ pub(crate) unsafe fn nested_ready_pass<R: Into<nt_component_suspension::NestedRo
 }
 
 /// Try one ready nested runner and fold the row attempts it recorded into `pass` (#427). A
-/// runner without row passes contributes only its own progress, or uncertainty.
+/// runner without row passes contributes its typed progress, owned wait, or uncertainty.
 #[track_caller]
-fn nested_runner(
+fn nested_runner<R: Into<nt_component_suspension::NestedChildRedrive>>(
     pass: &mut Option<nt_component_suspension::NestedChildRedrive>,
     ready: bool,
-    redrive: impl FnOnce() -> bool,
+    redrive: impl FnOnce() -> R,
 ) -> bool {
     if !ready { return false; }
     // Nested passes may recur inside a provider; each runner sees only its own attempts.
     let outer = unsafe { (*core::ptr::addr_of_mut!(NESTED_ROW_ATTEMPTS)).take() };
-    let progressed = redrive();
+    let outcome = redrive().into();
+    let progressed = outcome == nt_component_suspension::NestedChildRedrive::Progressed;
     let recorded = unsafe {
         core::mem::replace(&mut *core::ptr::addr_of_mut!(NESTED_ROW_ATTEMPTS), outer)
     };
-    let runner = recorded
-        .unwrap_or_else(|| nt_component_suspension::nested_child_redrive(progressed, false));
+    let runner = recorded.unwrap_or(outcome);
     if runner == nt_component_suspension::NestedChildRedrive::Uncertain {
         let _ = NESTED_UNCERTAIN_RUNNER_SITE.compare_exchange(
             0, u64::from(core::panic::Location::caller().line()),
@@ -9293,6 +9382,7 @@ unsafe fn dispatch_win32k_for_client_with_completion_args(
     paint_output: Option<nt_user_callback::PaintOutputClaim>,
     client: win32k_glue::Win32kClientContext,
     dispatch_return: &mut Option<nt_user_callback::DispatchReturn>,
+    pre_entry_busy: &mut Option<win32k_glue::Win32kPreEntryBusyReceipt>,
     dispatch_entered: &mut bool,
     dispatch_context: &mut Option<nt_user_callback::DispatchContext>,
 ) -> (u64, bool) {
@@ -9313,7 +9403,13 @@ unsafe fn dispatch_win32k_for_client_with_completion_args(
         dispatch_context,
     );
     *dispatch_return = result.dispatch_return;
+    *pre_entry_busy = result.pre_entry_busy;
     let win32k_glue::Win32kDispatchOutcome::Known { value, completed } = result.outcome;
+    if result.pre_entry_busy.is_some() {
+        // No provider entered and no win32k context changed. Preserve the exact
+        // refusal so root can return its retained physical Call and Reply.
+        return (value, completed);
+    }
     if sync_win32k_context_to_process_manager(
         nt_handler,
         client.pi as usize,
@@ -12468,6 +12564,8 @@ pub(crate) unsafe fn service_sec_image(
             fault_ep,
             delay_queue,
             receive_boundary: None,
+            receive_restore_step: None,
+            receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
             root_add_device_turn,
             root_start_prerequisite,
             add_device_selection_evidence,
@@ -14843,6 +14941,80 @@ static ROOT_QUEUED_CALLBACK_EXCLUSIVE: AtomicBool = AtomicBool::new(false);
 static ROOT_QUEUED_CALLBACK_RETRY_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static ROOT_QUEUED_CALLBACK_FAILURE_TRACE: AtomicU64 = AtomicU64::new(0);
 
+/// A claimed Receive Parent owns the root while its exact restore remains pending.
+static ROOT_RECEIVE_RESTORE_RETRY_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static ROOT_RECEIVE_RESTORE_UNCHANGED_WAKES: AtomicU64 = AtomicU64::new(0);
+const ROOT_RECEIVE_RESTORE_RETRY_100NS: u64 = 1_000_000;
+
+pub(crate) fn trace_receive_restore_stage(
+    previous: Option<nt_user_host::physical_execution_restore::RestoreStep>,
+    current: nt_user_host::physical_execution_restore::RestoreStep,
+) {
+    let unchanged = previous == Some(current);
+    let wakes = if unchanged {
+        ROOT_RECEIVE_RESTORE_UNCHANGED_WAKES.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        ROOT_RECEIVE_RESTORE_UNCHANGED_WAKES.store(0, Ordering::Relaxed);
+        0
+    };
+    if !unchanged || wakes <= 4 || wakes.is_power_of_two() {
+        print_str(b"[receive-restore] stage=");
+        print_u64(current as u64);
+        print_str(b" unchanged-wakes=");
+        print_u64(wakes);
+        print_str(b"\n");
+    }
+}
+
+pub(crate) fn root_receive_restore_retry_deadline() -> Option<u64> {
+    let deadline = ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.load(Ordering::Acquire);
+    (deadline != u64::MAX).then_some(deadline)
+}
+
+pub(crate) fn root_receive_restore_retry_wake_due(now: u64) -> u64 {
+    let Some(deadline) = root_receive_restore_retry_deadline() else { return 0 };
+    if now < deadline { return 0 }
+    u64::from(ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.compare_exchange(
+        deadline, u64::MAX, Ordering::AcqRel, Ordering::Acquire,
+    ).is_ok())
+}
+
+pub(crate) fn clear_root_receive_restore_retry() {
+    ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
+}
+
+/// Only the root notification may wake this retained Parent; it never receives an endpoint Call.
+unsafe fn prepare_parked_receive_restore_retry() -> bool {
+    let deadline = monotonic_time_100ns()
+        .saturating_add(ROOT_RECEIVE_RESTORE_RETRY_100NS)
+        .min(u64::MAX - 1);
+    ROOT_RECEIVE_RESTORE_RETRY_DEADLINE.store(deadline, Ordering::Release);
+    if delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY) {
+        true
+    } else {
+        clear_root_receive_restore_retry();
+        false
+    }
+}
+
+/// Retain every receipt while the Parent is held. IRQ dispatch and other timer owners can
+/// enter providers, so both remain deferred until physical restoration has completed.
+unsafe fn service_parked_receive_restore_notification(
+    badge: u64,
+) -> Result<(), nt_status::NtStatus> {
+    if badge == COMPOSITE_SEND_ERROR_BADGE
+        || (!badge_has_delay_timer(badge) && hosted_irq_lines_from_badge(badge) == 0)
+    {
+        return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    }
+    let _ = driver_launch::latch_hosted_irq_badge(badge);
+    if badge_has_delay_timer(badge) {
+        ack_parked_receive_restore_retry_timer()?;
+        DELAY_TIMER_TICKS_PENDING.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(())
+}
+
 /// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow
 /// only the exact selector that claim's own row yields now; the turn keeps its deferred
 /// ingress tickets, retry deadline, and single retirement watch.
@@ -15020,22 +15192,118 @@ unsafe fn running_lane_gate(
             passes += 1;
             trace_running_lane_gate(running, passes, add_device.is_some());
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) { return; }
+            if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) {
+                trace_unreserved_running_start(1, 0, 0, 0);
+                return;
+            }
             crate::driver_launch::redrive_entered_hosted_connect_completions();
-            if !matches!(settle_suspended_connect_pumps(), ConnectPumpSettlement::Settled) {
+            let (connect, deferred_running) = settle_suspended_connect_pumps_with_defer();
+            if !matches!(&connect, ConnectPumpSettlement::Settled) {
+                // CONNECT may restore parent state before it defers a new receive.
+                // Re-read the physical owner and refuse a changed running dispatch.
+                let current_running = runtime::hold_snapshot().running.filter(|current|
+                    current.lane == running.lane && current.route == running.route
+                        && current.dispatch == running.dispatch);
+                let witness_matches = current_running.as_ref().is_some_and(|current|
+                    deferred_running.is_some_and(|owner| owner.matches_current(current)));
+                let mut candidate_count = 0u64;
+                let mut selected_ticket = 0u64;
+                let mut step_code = 0u64;
+                // A CONNECT on another route may have retained its exact Reply
+                // because this running lane owns execution. Only that typed
+                // no-new-receive defer can expose the current lane's uniquely
+                // authenticated START; broad Retained/Blocked cannot.
+                if matches!(&connect, ConnectPumpSettlement::Retained) {
+                    if let Some(current) = current_running.as_ref() {
+                        if let Some(route) = current.route {
+                            if let Some(candidates) =
+                                crate::driver_launch::running_start_parent_candidates(current)
+                            {
+                                candidate_count = candidates.iter()
+                                    .filter(|candidate| candidate.ticket != 0).count() as u64;
+                                if let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent {
+                                    ticket, route,
+                                } = nt_driver_start::select_running_start_after_cross_lane_defer(
+                                    add_device.is_none() && !root_add_device_exclusive_pending(),
+                                    deferred_running.is_some_and(|owner| owner.matches_current(current)),
+                                    route, &candidates,
+                                )
+                                {
+                                    selected_ticket = ticket;
+                                    step_code = match crate::driver_launch::run_one_exact_running_start_parent_step(
+                                        ticket, route, current,
+                                        || !root_add_device_exclusive_pending(),
+                                    ) {
+                                        crate::driver_launch::ExactStartPrerequisiteProgress::Blocked => 1,
+                                        crate::driver_launch::ExactStartPrerequisiteProgress::Retained => 2,
+                                        crate::driver_launch::ExactStartPrerequisiteProgress::Returned => 3,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                trace_cross_lane_running_start_refusal(
+                    connect, witness_matches, candidate_count, selected_ticket, step_code,
+                );
                 return;
             }
             // A retained START parent may still own this lane's next receive after its
             // first root redrive returned no completed ticket. Drive that exact kept
             // owner before the gate decides whether an idle receive is safe (#494).
-            if add_device.is_none() && crate::driver_launch::pending_start_parent_retryable() {
-                let _ = crate::driver_launch::drive_kept_pumps();
+            if add_device.is_none() {
+                // The generic kept-pump selector can be fenced by an unrelated
+                // younger owner. This running lane has one physical receiver:
+                // resume only its exact retained START before the broad pass.
+                let mut ticket = 0;
+                let mut step = 0;
+                let mut exact_resumed = false;
+                let current = runtime::hold_snapshot().running.filter(|current|
+                    current.lane == running.lane && current.route == running.route
+                        && current.dispatch == running.dispatch);
+                if let Some(current) = current.as_ref() {
+                    if let Some(route) = current.route {
+                        if let Some(candidates) =
+                            crate::driver_launch::running_start_parent_candidates(current)
+                        {
+                            if let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent {
+                                ticket: selected, route,
+                            } = nt_driver_start::select_exact_running_start_parent(route, &candidates)
+                            {
+                                ticket = selected;
+                                step = match crate::driver_launch::run_one_exact_running_start_parent_step(
+                                    selected, route, current,
+                                    || !root_add_device_exclusive_pending()
+                                        && !root_queued_callback_exclusive_pending(),
+                                ) {
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Blocked => 1,
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Retained => {
+                                        exact_resumed = true;
+                                        2
+                                    }
+                                    crate::driver_launch::ExactStartPrerequisiteProgress::Returned => {
+                                        exact_resumed = true;
+                                        3
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+                // A resumed exact parent can publish a younger owner. Recheck
+                // that owner on the next pass. A pre-effect Blocked result must
+                // still let the generic pass clear its possible File fence.
+                let generic = if !exact_resumed && crate::driver_launch::pending_start_parent_retryable() {
+                    crate::driver_launch::drive_kept_pumps()
+                } else { 0 };
+                trace_unreserved_running_start(2, ticket, step, generic as u64);
             }
             if let Some(turn) = add_device {
                 let _ = drive_exact_running_start_parent(running, handler, turn);
             }
             if let Some(owner) = add_device_owner {
-                if root_add_device_retry_without_new_child(handler, owner) {
+                if matches!(root_add_device_disposition(handler, owner),
+                    Some((nt_driver_start::ParkedAddDeviceDisposition::RetryParent, _))) {
                     redrive_flat_root_add_device_selected(handler, owner);
                 }
             }
@@ -15065,6 +15333,20 @@ unsafe fn running_lane_gate(
         }
     }
     gate
+}
+
+/// Bounded root-gate receipt: queued callback refusal (stage 1), or exact START
+/// and generic kept-pump outcomes after callback and CONNECT settlement (stage 2).
+fn trace_unreserved_running_start(stage: u64, ticket: u64, step: u64, generic: u64) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    print_str(b"[running-start-gate] n/stage/ticket/step/generic=");
+    for value in [n, stage, ticket, step, generic] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
 }
 
 /// The running lane may belong to an ordinary retained START even while a
@@ -15106,6 +15388,33 @@ fn trace_running_lane_gate(
     print_u64(passes);
     print_str(b" add-device-turn=");
     print_u64(u64::from(add_device));
+    print_str(b"\n");
+}
+
+/// Bounded observation only; the physical owner checks above remain authoritative.
+fn trace_cross_lane_running_start_refusal(
+    connect: ConnectPumpSettlement,
+    witness_matches: bool,
+    candidate_count: u64,
+    selected_ticket: u64,
+    step_code: u64,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let connect_code = match connect {
+        ConnectPumpSettlement::Settled => 0,
+        ConnectPumpSettlement::AwaitingLocalChild => 1,
+        ConnectPumpSettlement::RetryableRestore => 2,
+        ConnectPumpSettlement::Retained => 3,
+        ConnectPumpSettlement::Blocked => 4,
+    };
+    print_str(b"[cross-lane-start] n/connect/witness/candidates/ticket/step=");
+    for value in [n, connect_code, u64::from(witness_matches), candidate_count,
+        selected_ticket, step_code] {
+        print_u64(value);
+        print_str(b"/");
+    }
     print_str(b"\n");
 }
 
@@ -15169,7 +15478,7 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
             return Ok(());
         }
     }
-    let arrival = ingress::receive(nt_component_suspension::IngressExecutionOwner::Idle, 1, true)
+    let arrival = ingress::receive(nt_component_suspension::IngressExecutionOwner::Idle, 1, true, false)
         .map_err(|_| RootPassError::Transport)?;
     if let ingress::Arrival::Notification(message) = arrival {
         crate::spawn_hosts::pump_handle_executive_event_badge(message.badge());
@@ -15540,31 +15849,17 @@ fn root_add_device_owner_exact_present(
     }
 }
 
-fn root_add_device_retry_without_new_child(
-    handler: &ExecNtHandler, owner: RootAddDeviceOwner,
-) -> bool {
+fn root_add_device_disposition(handler: &ExecNtHandler, owner: RootAddDeviceOwner)
+    -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
+{
     match owner {
         RootAddDeviceOwner::DriverStart(reservation) => handler.pending_driver_starts
-            .get_exact(reservation).is_some_and(|pending|
-                pending.batch.retry_add_device_without_new_child()),
+            .get_exact(reservation).and_then(|pending|
+                pending.batch.root_add_device_observation()),
         RootAddDeviceOwner::PnpRebalance(reservation) => handler.pending_pnp_operations
-            .get_exact(reservation).is_some_and(|pending| match &pending.operation {
-                OwnedPendingPnpOperation::Rebalance(batch) =>
-                    batch.retry_add_device_without_new_child(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => false,
-            }),
-    }
-}
-
-fn root_add_device_probe_bits(handler: &ExecNtHandler, owner: RootAddDeviceOwner) -> u64 {
-    match owner {
-        RootAddDeviceOwner::DriverStart(reservation) => handler.pending_driver_starts
-            .get_exact(reservation).map_or(0, |pending|
-                pending.batch.root_add_device_probe_bits()),
-        RootAddDeviceOwner::PnpRebalance(reservation) => handler.pending_pnp_operations
-            .get_exact(reservation).map_or(0, |pending| match &pending.operation {
-                OwnedPendingPnpOperation::Rebalance(batch) => batch.root_add_device_probe_bits(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => 0,
+            .get_exact(reservation).and_then(|pending| match &pending.operation {
+                OwnedPendingPnpOperation::Rebalance(batch) => batch.root_add_device_observation(),
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
             }),
     }
 }
@@ -15664,6 +15959,43 @@ fn trace_add_device_child_wait(stage: &[u8], epoch: u64) {
     print_str(stage);
     print_str(b" epoch=");
     print_u64(epoch);
+    print_str(b"\n");
+}
+
+/// Bounded receipt at the exact root failure decision. Codes: 0 missing exact owner,
+/// 1 child, 2 retry, 3 physical own-wake, 4 CONNECT wait, 5 uncertain. The census
+/// includes the exact Ready cursor and owner kind. Badge/consumed and CONNECT origin
+/// correlate the decision with physical root events and child progress probes.
+fn trace_add_device_failure_decision(
+    handler: &ExecNtHandler, owner: RootAddDeviceOwner,
+    observation: Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>,
+    badge: u64, event_consumed: bool, connect_origin: u64,
+) {
+    use nt_driver_start::ParkedAddDeviceDisposition as Disposition;
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let (code, bits) = match observation {
+        None => (0, 0),
+        Some((Disposition::RunChild, bits)) => (1, bits),
+        Some((Disposition::RetryParent, bits)) => (2, bits),
+        Some((Disposition::AwaitOwnWake, bits)) => (3, bits),
+        Some((Disposition::AwaitConnect, bits)) => (4, bits),
+        Some((Disposition::Uncertain, bits)) => (5, bits),
+    };
+    print_str(b"[add-device-decision] owner=");
+    print_root_add_device_owner(handler, owner);
+    let generation = match owner {
+        RootAddDeviceOwner::DriverStart(reservation)
+        | RootAddDeviceOwner::PnpRebalance(reservation) => reservation.diagnostic_generation(),
+    };
+    print_str(b" gen="); print_u64(generation);
+    print_str(b" n/code/bits/badge/consumed/connect=");
+    print_u64(n); print_str(b"/"); print_u64(code);
+    print_str(b"/"); print_u64(bits);
+    print_str(b"/"); print_u64(badge);
+    print_str(b"/"); print_u64(u64::from(event_consumed));
+    print_str(b"/"); print_u64(connect_origin);
     print_str(b"\n");
 }
 
@@ -15940,12 +16272,23 @@ unsafe fn trace_connect_pump_progress(progress: &crate::driver_launch::PortConne
     let code = match progress {
         Progress::NoWork => 0, Progress::Returned => 1, Progress::Yielded => 2,
         Progress::Retained => 3, Progress::Blocked => 4,
+        Progress::DeferredRunning(_) => 5,
     };
     trace_connect_add_device_boundary(1, code);
 }
 
 unsafe fn settle_suspended_connect_pumps() -> ConnectPumpSettlement {
-    let result = settle_suspended_connect_pumps_inner();
+    settle_suspended_connect_pumps_with_defer().0
+}
+
+/// The ordinary settlement keeps its existing broad Retained result. Only the
+/// running-lane gate receives the separate, exact no-new-receive defer witness.
+unsafe fn settle_suspended_connect_pumps_with_defer() -> (
+    ConnectPumpSettlement,
+    Option<crate::driver_launch::DeferredRunningLane>,
+) {
+    let mut deferred_running = None;
+    let result = settle_suspended_connect_pumps_inner(&mut deferred_running);
     let code = match &result {
         ConnectPumpSettlement::Settled => 1,
         ConnectPumpSettlement::AwaitingLocalChild => 2,
@@ -15954,10 +16297,12 @@ unsafe fn settle_suspended_connect_pumps() -> ConnectPumpSettlement {
         ConnectPumpSettlement::Blocked => 4,
     };
     trace_connect_add_device_boundary(2, code);
-    result
+    (result, deferred_running)
 }
 
-unsafe fn settle_suspended_connect_pumps_inner() -> ConnectPumpSettlement {
+unsafe fn settle_suspended_connect_pumps_inner(
+    deferred_running: &mut Option<crate::driver_launch::DeferredRunningLane>,
+) -> ConnectPumpSettlement {
     use crate::driver_launch::PortConnectPumpProgress as Progress;
     crate::driver_launch::trace_port_connect_root_probe(80, 0);
     loop {
@@ -15977,12 +16322,20 @@ unsafe fn settle_suspended_connect_pumps_inner() -> ConnectPumpSettlement {
             match progress {
                 Progress::Blocked => return ConnectPumpSettlement::Blocked,
                 Progress::Retained => return ConnectPumpSettlement::Retained,
+                Progress::DeferredRunning(owner) => {
+                    *deferred_running = Some(owner);
+                    return ConnectPumpSettlement::Retained;
+                }
                 Progress::NoWork | Progress::Returned | Progress::Yielded => continue,
             }
         }
         match crate::driver_launch::redrive_retryable_connect_pump() {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
             Progress::Retained => return ConnectPumpSettlement::Retained,
+            Progress::DeferredRunning(owner) => {
+                *deferred_running = Some(owner);
+                return ConnectPumpSettlement::Retained;
+            }
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }
         let Some(selector) = crate::driver_launch::claim_suspended_port_connect_pump()
@@ -16023,6 +16376,10 @@ unsafe fn settle_suspended_connect_pumps_inner() -> ConnectPumpSettlement {
         match progress {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
             Progress::Retained => return ConnectPumpSettlement::Retained,
+            Progress::DeferredRunning(owner) => {
+                *deferred_running = Some(owner);
+                return ConnectPumpSettlement::Retained;
+            }
             Progress::Yielded if !ran_child => return ConnectPumpSettlement::AwaitingLocalChild,
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }

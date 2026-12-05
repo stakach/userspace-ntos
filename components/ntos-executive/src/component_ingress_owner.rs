@@ -343,6 +343,7 @@ impl NativeSharedIngress {
         execution: IngressExecutionOwner,
         probe_tcb: u64,
         blocking: bool,
+        trace_enclosed: bool,
     ) -> Result<u64, super::ReceiveError> {
         if !self.ready {
             return Err(super::ReceiveError::Ownership(
@@ -355,6 +356,7 @@ impl NativeSharedIngress {
             execution,
             probe_tcb,
             blocking,
+            trace_enclosed,
         )
     }
 

@@ -206,6 +206,7 @@ pub(crate) unsafe fn receive(route: PeerRoute) {
             ingress::receive_owner(route).expect("fixture receive owner"),
             route.identity().executor,
             true,
+            false,
         )
         .expect("fixture receive")
         {

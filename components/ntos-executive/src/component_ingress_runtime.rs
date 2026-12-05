@@ -39,6 +39,7 @@ pub(crate) use services::{
     retained_service_owner_stopped, retained_service_owner_stopped_at_broker,
     retained_service_reply_acknowledged,
     retained_service_reply_not_entered, retained_service_resume_next_deadline,
+    retained_service_reply_owned_phase,
     retire_stopped_acknowledged_retained_service, wake_file_create_service,
     wake_query_path_rejected_service, wake_query_path_service, wake_hosted_forward_service, wake_registry_service,
     wake_directory_service, wake_section_create_service, wake_section_map_service,
@@ -58,18 +59,22 @@ pub(crate) use retirement::retire;
 mod hosted;
 pub(crate) use hosted::{
     can_park_hosted_reply, cancel_hosted, cancel_hosted_caller, defer_hosted_delivery,
+    defer_hosted_win32k_delivery,
     current_unexecuted_hosted_delivery, CurrentUnexecutedHostedDelivery,
     defer_hosted_delivery_for_add_device,
     defer_hosted_delivery_for_queued_callback,
     deferred_parked_ingress_is_exact,
     mint_hosted_win32k_preentry_ticket, revalidate_hosted_win32k_preentry_ticket,
+    trace_win32k_preentry_refusal,
     deferred_queued_ingress_selected,
     DeferredParkedIngress,
     is_win32k_native_call,
     parkable_hosted_reply_binding,
     finish_acknowledged_hosted_reply, hosted_can_resume, hosted_cancellation_census,
     hosted_cancellation_proven,
-    hosted_reply_cancelled, owns_hosted_reply, release_hosted_reply, reply_hosted, restart_hosted, can_restart_hosted,
+    hosted_reply_cancelled, owns_hosted_reply, release_hosted_reply, reply_hosted, reply_hosted_observed,
+    current_hosted_call_key, hosted_file_reply_owner_snapshot, HostedFileReplyCompletion,
+    HostedFileReplyOwnerSnapshot, HostedReplyTimingReceipt, restart_hosted, can_restart_hosted,
     stop_and_cancel_hosted, stop_hosted_caller, take_hosted_with,
     HostedHandoffRefused, quarantine_refused_handoff, fail_quarantined_native_call,
     take_selected_root_hosted_with, reconcile_root_ingress_import_no_effect,
@@ -110,6 +115,10 @@ pub(crate) use hosted::{trace_ifeo_open_miss, trace_ifeo_miss_census, trace_ifeo
 const RETAINED_CALL_CAPACITY: usize = 256;
 const PEER_CAPACITY: usize = 256;
 
+/// Equality witness for the selected child whose page claim was refused. The host contract
+/// owns its retry identity; the retained native row still owns admission and Reply authority.
+pub(crate) type ReceivePageBlocker = nt_user_host::receive_page_progress::ReceivePageProgressKey;
+
 #[derive(Debug)]
 pub(crate) enum Error {
     Initialization,
@@ -124,9 +133,36 @@ pub(crate) enum Error {
     Protocol,
     Fault,
     Admission,
+    /// The selected Receive owns its child, but another exact dispatch holds the page.
+    PageBusy(ReceivePageBlocker),
     Reply,
     Retirement,
     Adoption,
+}
+
+impl Error {
+    /// Stable diagnostic ordering from the original fieldless error, with page contention
+    /// appended. Keeping the mapping explicit lets PageBusy carry its exact child identity.
+    pub(crate) fn diagnostic_code(&self) -> u64 {
+        match self {
+            Self::Initialization => 0,
+            Self::Source => 1,
+            Self::Capacity => 2,
+            Self::Publication => 3,
+            Self::UnknownPeer => 4,
+            Self::PhysicalIdentity => 5,
+            Self::Startup => 6,
+            Self::Receive => 7,
+            Self::Retain => 8,
+            Self::Protocol => 9,
+            Self::Fault => 10,
+            Self::Admission => 11,
+            Self::Reply => 12,
+            Self::Retirement => 13,
+            Self::Adoption => 14,
+            Self::PageBusy(_) => 15,
+        }
+    }
 }
 
 /// The adoption result is diagnostic evidence. In particular, recycling a
@@ -696,7 +732,7 @@ pub(crate) unsafe fn ready_protocol(
     }
     let mut faults = 0;
     loop {
-        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true)? {
+        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true, false)? {
             Arrival::Hosted => {}
             Arrival::Notification(message) => {
                 if !crate::spawn_hosts::pump_handle_executive_event_badge(message.badge()).0 {
@@ -814,6 +850,7 @@ pub(crate) unsafe fn receive(
     execution: IngressExecutionOwner,
     probe_tcb: u64,
     blocking: bool,
+    trace_enclosed: bool,
 ) -> Result<Arrival, Error> {
     // `recycle_completed` borrows this same ingress owner and lane table. Inspect the journal
     // without retaining a reference, then finish recycling before taking either mutable borrow.
@@ -850,7 +887,7 @@ pub(crate) unsafe fn receive(
         }
     } else {
         let reply = owner.receiver.as_ref().ok_or(Error::Initialization)?.reply();
-        match owner.receive(lanes, execution, probe_tcb, blocking) {
+        match owner.receive(lanes, execution, probe_tcb, blocking, trace_enclosed) {
             Ok(sequence) => {
                 if execution != IngressExecutionOwner::Idle {
                     LANE_RECEIVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -970,7 +1007,7 @@ pub(crate) unsafe fn ready_worker(
     }
     let mut faults = 0;
     loop {
-        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true)? {
+        match receive(IngressExecutionOwner::Startup(route), channel.tcb, true, false)? {
             Arrival::Hosted => {}
             Arrival::Notification(message) => {
                 if !crate::spawn_hosts::pump_handle_executive_event_badge(message.badge()).0 {
@@ -1048,13 +1085,21 @@ pub(crate) unsafe fn running_lane() -> Option<nt_component_suspension::LaneHandl
 
 /// Scheduling hint only; `admit` still owns the final physical Reply check.
 pub(crate) unsafe fn ready_for_admission(route: PeerRoute) -> Result<bool, Error> {
+    Ok(local_admission_readiness(route)?.is_ok())
+}
+
+/// The pool's read-only local refusal for an already authenticated physical route. A successful
+/// hint is not an admission receipt; the mutating admission still checks native Reply bindings.
+pub(crate) unsafe fn local_admission_readiness(
+    route: PeerRoute,
+) -> Result<Result<(), nt_component_suspension::AdmissionRefusal>, Error> {
     if resolve(route, false).is_none() {
         return Err(Error::PhysicalIdentity);
     }
     let ingress = owner();
     let receiver = ingress.receiver.as_ref().ok_or(Error::Initialization)?;
     let replacements = ingress.replacements.as_ref().ok_or(Error::Initialization)?;
-    Ok(replacements.ready_for_admission(receiver, route, lanes()))
+    Ok(replacements.admission_readiness(receiver, route, lanes()))
 }
 
 /// A primary's own parked or acknowledged service wait permits an independent

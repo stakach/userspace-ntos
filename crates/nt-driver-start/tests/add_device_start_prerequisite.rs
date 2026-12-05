@@ -6,9 +6,179 @@ use nt_component_suspension::{
     LaneHandle,
 };
 use nt_driver_start::{
-    select_add_device_start_prerequisite, select_running_lane_start_parent, AddDeviceRootTurn,
-    AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
+    select_add_device_start_prerequisite, select_exact_running_start_parent,
+    select_running_lane_start_parent, select_running_start_after_cross_lane_defer,
+    AddDeviceRootTurn, AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite,
+    StartChildCandidate,
 };
+
+/// KVM 47306290642: an unrelated CONNECT deferred while a different lane ran.
+/// Without an AddDevice turn, only one already-authenticated physical START
+/// candidate may be selected for that lane; ambiguity or a child wait keeps it parked.
+#[test]
+fn unreserved_running_lane_selects_only_one_retryable_physical_start() {
+    let running = route(7);
+    let foreign = route(8);
+    let owned = StartChildCandidate {
+        ticket: 18,
+        route: running,
+        child_ready: false,
+        parent_retryable: true,
+        refused_at_epoch: None,
+    };
+    let selected = AddDeviceStartPrerequisite::DriveExactStartParent {
+        ticket: 18,
+        route: running,
+    };
+    assert_eq!(
+        select_exact_running_start_parent(running, &[owned]),
+        selected
+    );
+    assert_eq!(
+        select_exact_running_start_parent(
+            running,
+            &[
+                StartChildCandidate {
+                    route: foreign,
+                    ..owned
+                },
+                owned
+            ]
+        ),
+        selected
+    );
+    for candidates in [
+        vec![],
+        vec![StartChildCandidate {
+            route: foreign,
+            ..owned
+        }],
+        vec![StartChildCandidate {
+            parent_retryable: false,
+            ..owned
+        }],
+        vec![StartChildCandidate {
+            child_ready: true,
+            ..owned
+        }],
+        vec![owned, owned],
+    ] {
+        assert_eq!(
+            select_exact_running_start_parent(running, &candidates),
+            AddDeviceStartPrerequisite::AwaitLaneIdle
+        );
+    }
+}
+
+/// KVM 47416232429 kept START ticket 18 on running lane 39 after its AddDevice
+/// turn had ended. The root's settled CONNECT path must drive that exact parent
+/// before an idle receive, even when another START remains kept on another route.
+#[test]
+fn unreserved_root_gate_drives_exact_running_start_before_idle_receive() {
+    let running = route(39);
+    let owned = StartChildCandidate {
+        ticket: 18,
+        route: running,
+        child_ready: false,
+        parent_retryable: true,
+        refused_at_epoch: None,
+    };
+    let unrelated = StartChildCandidate {
+        ticket: 17,
+        route: route(17),
+        ..owned
+    };
+    assert_eq!(
+        select_exact_running_start_parent(running, &[unrelated, owned]),
+        AddDeviceStartPrerequisite::DriveExactStartParent {
+            ticket: 18,
+            route: running
+        },
+    );
+    assert_eq!(
+        select_exact_running_start_parent(running, &[unrelated, owned, owned]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle,
+        "ambiguous physical owners must never be selected",
+    );
+
+    let backend = include_str!("../../../components/ntos-executive/src/hosted_backend_pumps.rs");
+    let physical = backend
+        .split("fn running_start_physical_matches(")
+        .nth(1)
+        .expect("native exact START candidate guard")
+        .split("\n}")
+        .next()
+        .expect("guard body");
+    for check in [
+        "physical.dispatch == dispatch",
+        "physical.reply_cap == reply",
+        "physical.tcb == source.tcb",
+        "physical.pml4 == source.pml4",
+    ] {
+        assert!(
+            physical.contains(check),
+            "changed physical identity must refuse: {check}"
+        );
+    }
+
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let gate = service
+        .split("unsafe fn running_lane_gate(")
+        .nth(1)
+        .expect("native running-lane gate")
+        .split("\nfn trace_running_lane_gate(")
+        .next()
+        .expect("gate body");
+    let settled_unreserved = gate
+        .split("// A retained START parent may still own this lane")
+        .nth(1)
+        .expect("settled CONNECT branch")
+        .split("if let Some(turn) = add_device {")
+        .next()
+        .expect("unreserved branch");
+    assert!(settled_unreserved.contains("running_start_parent_candidates(")
+        && settled_unreserved.contains("select_exact_running_start_parent(")
+        && settled_unreserved.contains("run_one_exact_running_start_parent_step("),
+        "RED: settled, unreserved root must drive the unique exact running START before idle receive");
+    assert!(settled_unreserved.contains(
+        "if !exact_resumed && crate::driver_launch::pending_start_parent_retryable()"),
+        "RED: a retained or returned exact START must get its own gate pass before generic redrive can retry it or cross a newly published younger owner");
+}
+
+#[test]
+fn cross_lane_connect_defer_is_required_before_unreserved_start_selection() {
+    let running = route(7);
+    let owned = StartChildCandidate {
+        ticket: 18,
+        route: running,
+        child_ready: false,
+        parent_retryable: true,
+        refused_at_epoch: None,
+    };
+    let selected = AddDeviceStartPrerequisite::DriveExactStartParent {
+        ticket: 18,
+        route: running,
+    };
+    assert_eq!(
+        select_running_start_after_cross_lane_defer(true, true, running, &[owned]),
+        selected
+    );
+    for (unreserved, same_dispatch) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(
+            select_running_start_after_cross_lane_defer(
+                unreserved,
+                same_dispatch,
+                running,
+                &[owned]
+            ),
+            AddDeviceStartPrerequisite::AwaitLaneIdle
+        );
+    }
+    assert_eq!(
+        select_running_start_after_cross_lane_defer(true, true, running, &[owned, owned]),
+        AddDeviceStartPrerequisite::AwaitLaneIdle
+    );
+}
 
 #[test]
 fn running_lane_selects_only_its_retryable_start_while_add_device_is_parked() {

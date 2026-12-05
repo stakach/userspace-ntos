@@ -15,12 +15,44 @@
 //! `DispatchOutputStage`; they are not staged here.
 
 use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nt_kernel_exec::gdi_text_metrics::{TextMetricsCall, TextMetricsSummary};
 use nt_kernel_exec::user_window_list::BuildHwndListCall;
 use nt_kernel_exec::win32k_staged_output::{
     OutputRange, ParkedStagedOutputs, StageBytes, StageWindow, StageWindows, StagedOutputPlan,
     TakeError,
 };
+
+/// Only retained output failures for these services emit the diagnostic.
+/// This policy has no bearing on copyback, page ownership, or Reply settlement.
+pub(crate) const fn trace_retained_output_failure(ssn: u64) -> bool {
+    matches!(ssn, win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
+        | win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT | 0x11d9)
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum FailureTraceSite {
+    BulkMap,
+    StagedOutput,
+    Copyback,
+    Terminal,
+}
+
+static DPI_OUTPUT_FAILURE_SAMPLES: [AtomicU64; 4] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+/// Repeated uncertain DPI terminals retain their owner. Bound only the added
+/// diagnostics at each failure site; existing services keep their trace policy.
+pub(crate) fn allow_retained_output_failure_trace(ssn: u64, site: FailureTraceSite) -> bool {
+    if ssn != win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
+        return true;
+    }
+    let sample = DPI_OUTPUT_FAILURE_SAMPLES[site as usize]
+        .fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    sample <= 32 || sample.is_power_of_two()
+}
 
 /// The shared argument frames, mapped in both the executive and win32k.
 const SHARED_STAGE: StageWindow = StageWindow {
@@ -366,15 +398,28 @@ pub(crate) unsafe fn copy_back_completed(
     scratch_base: u64,
 ) -> nt_user_callback::CompletedEffect {
     use nt_user_callback::CompletedEffect;
+    let trace_refusal = |reason: &[u8]| {
+        if trace_retained_output_failure(ssn)
+            && allow_retained_output_failure_trace(ssn, FailureTraceSite::Copyback) {
+            print_str(b"[win32k-output-refusal] stage=staged-copyback reason=");
+            print_str(reason);
+            print_str(b" dispatch=");
+            print_u64(dispatch_id);
+            print_str(b"\n");
+        }
+    };
     if parked().failed_retention() {
+        trace_refusal(b"failed-retention");
         return CompletedEffect::Uncertain;
     }
     if parked().is_quarantined(dispatch_id) {
+        trace_refusal(b"quarantined");
         return CompletedEffect::Uncertain;
     }
     // A scalar status alone is not proof that this provider lane returned. Do not enter a
     // caller write until its physical completion receipt matches the value being copied.
     if returned.and_then(nt_user_callback::DispatchReturn::handler_value) != Some(result) {
+        trace_refusal(b"return-mismatch");
         let _ = parked().quarantine(dispatch_id);
         return CompletedEffect::Uncertain;
     }
@@ -389,10 +434,17 @@ pub(crate) unsafe fn copy_back_completed(
                 Err(_) if matches!(plan,
                     StagedOutput::ClassInfo(_) | StagedOutput::ClassName(_) | StagedOutput::AtomName(_)) =>
                     CompletedEffect::ClassOutputWriteEntered,
-                Err(_) => CompletedEffect::Uncertain,
+                Err(error) => {
+                    trace_refusal(match error {
+                        CopyBackFailed::BeforeClientWrite => b"before-client-write",
+                        CopyBackFailed::WriteEntered => b"client-write-entered",
+                    });
+                    CompletedEffect::Uncertain
+                }
             }
         }
         Some(Err(TakeError::Uncaptured | TakeError::Quarantined | TakeError::AdmissionFailed)) => {
+            trace_refusal(b"capture-missing");
             print_str(b"[win32k-staged-output] completed dispatch lost its staged output id=");
             print_u64(dispatch_id);
             print_str(b" pi=");

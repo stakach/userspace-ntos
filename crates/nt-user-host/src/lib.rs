@@ -28,6 +28,10 @@ pub mod provider_wait_selection;
 pub mod pending_caller;
 pub mod hosted_return_target;
 pub mod receive_child_barrier;
+pub mod receive_page_progress;
+pub mod receive_page_claim_owner;
+#[cfg(test)]
+mod receive_page_progress_tests;
 pub mod receive_child_pagein;
 pub mod root_ingress_pass;
 pub mod retained_owner_table;
@@ -45,6 +49,10 @@ mod returned_pump_owner_tests;
 mod retained_owner_table_tests;
 pub mod root_ingress_handoff;
 pub mod root_handoff_readmission;
+pub mod hosted_reply_owner_classification;
+#[cfg(test)]
+#[path = "hosted_reply_owner_classification_tests.rs"]
+mod hosted_reply_owner_classification_tests;
 pub mod root_executor_turn;
 #[cfg(test)]
 #[path = "root_executor_turn_tests.rs"]
@@ -124,6 +132,7 @@ pub mod slot_recycle;
 pub mod frame_recycle;
 pub mod syscall_caller;
 pub mod thread_binding;
+pub mod win32k_busy_handback;
 pub mod hosted_priority;
 pub mod thread_priority_transition;
 pub mod thread_physical_placement;

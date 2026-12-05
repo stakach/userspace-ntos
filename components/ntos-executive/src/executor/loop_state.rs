@@ -114,6 +114,10 @@ pub(super) struct Ingress {
     /// address is kept across nested driver dispatch.
     pub(super) delay_queue: *mut crate::ServiceDelayQueue,
     pub(super) receive_boundary: Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>,
+    /// The exact physical stage retained across a notification-gated no-effect retry.
+    pub(super) receive_restore_step: Option<nt_user_host::physical_execution_restore::RestoreStep>,
+    /// Finite retry budget bound to the exact blocked Receive child and parent.
+    pub(super) receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate,
     pub(super) root_add_device_turn: Option<RootAddDeviceTurn>,
     /// Exact START selected by one certified AddDevice no-entry refusal. This is
     /// selection metadata; the kept START row still owns its physical Reply.

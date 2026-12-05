@@ -160,6 +160,19 @@ const INTERNAL_DELETE_ACCESS: u32 = 0x0001_0000;
 impl<O: Copy + Eq, L: Copy + Eq, H: Copy + Eq, P> CanonicalDirectoryBackings<O, L, H, P> {
     pub const fn new() -> Self { Self { rows: Vec::new() } }
 
+    /// Read-only publication receipts. A staged `Pending` label alone cannot distinguish a
+    /// refused admission from a backend request that was actually submitted.
+    pub fn reserved_for_publish(&self, owner: O) -> bool {
+        self.rows.iter().any(|row| row.owner == owner
+            && matches!(row.phase, Phase::Reserved))
+    }
+
+    pub fn pending_publish(&self, owner: O) -> Option<&P> {
+        self.rows.iter().find(|row| row.owner == owner).and_then(|row| {
+            if let Phase::Creating(pending) = &row.phase { Some(pending) } else { None }
+        })
+    }
+
     pub fn reserve(&mut self, owner: O, action: DirectoryAction, path: &[u16],
         desired_access: u32, attributes: u32) -> Result<(), BackingError> {
         if path.is_empty() || path.iter().any(|&unit| unit == 0 || unit > 0x7f) {

@@ -58,12 +58,18 @@ pub use nested_receive_classification::{
     classify_nested_receive_yield, NestedReceiveDisposition, NestedReceiveYields,
 };
 pub use nested_child_redrive::{
-    combine_nested_child_redrives, fold_nested_child_redrive, nested_child_redrive, nested_rows_pass,
-    AdmissionCounts, NestedChildDecision, NestedChildRedrive, NestedRowAttempt,
+    combine_nested_child_redrives, fold_nested_child_redrive, nested_child_redrive,
+    nested_child_redrive_for_owned_effect_rows, nested_child_redrive_for_owned_publication_rows,
+    nested_rows_pass, AdmissionCounts, NestedChildDecision, NestedChildRedrive,
+    NestedOwnedCompletion, NestedOwnedEffectPhase, NestedOwnedEffectRow,
+    NestedOwnedPublicationPhase, NestedOwnedPublicationRow, NestedPublicationObservation,
+    NestedRetainedReplyPhase, NestedRowAttempt,
 };
 pub use primary_wait::{primary_dispatch_parked, primary_dispatch_suspended_with_wait};
 pub use primary_child_work::{
-    primary_child_work_divertible, PrimaryChildWorkObservation, RetainedChildWorkParent,
+    primary_child_work_divertible, transient_nested_primary_worker_divertible,
+    IndependentDispatchWorker, PrimaryChildWorkObservation, RetainedChildWorkParent,
+    TransientNestedParent, TransientNestedPrimary,
 };
 pub use nested_child_receive::{
     nested_child_receive_disposition, nested_child_receive_refusal_bits,

@@ -12,11 +12,15 @@ fn source(name: &str) -> String {
 #[test]
 fn busy_page_keeps_undelivered_win32k_call_in_its_original_owner() {
     let hosted = source("component_ingress_hosted.rs");
-    let classifier = hosted.split("fn is_win32k_native_call(").nth(1).unwrap();
-    let classifier = classifier.split('}').next().unwrap();
-    assert!(classifier.contains("NT_NATIVE_SYSCALL_LABEL"),
-        "ordinary fault ingress must remain independently deliverable");
-    assert!(classifier.contains("WIN32K_SERVICE_BASE"),
-        "use the same shadow-table boundary as native dispatch");
+    let selector = hosted.split("pub(crate) unsafe fn take_hosted_with(").nth(1).unwrap();
+    let selector = selector.split("let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index]")
+        .next().unwrap();
+    assert!(selector.contains("component_shared_publication_is_busy()")
+        && selector.contains("win32k_busy_handback::undelivered_shared_page_call(")
+        && selector.contains("WIN32K_SERVICE_BASE"),
+        "the undelivered selector must use the tested wire classifier behind the busy page");
+    assert!(selector.contains("call.message().word(0)")
+        && !selector.contains("call.message().registers()[0]"),
+        "a zero-word Call cannot be held using stale MR0 contents");
 }
 

@@ -70,6 +70,67 @@ fn call(owner: &mut IngressReceiver<u64>, lanes: &Lanes) {
 }
 
 #[test]
+fn read_only_admission_refusal_names_the_first_local_gate_without_consuming_reply() {
+    let (mut lanes, mut peers, route, mut owner, _) = setup();
+    let mut pool = IngressReplyPool::new(20, 2).unwrap();
+    assert_eq!(pool.admission_readiness(&owner, route, &lanes),
+        Err(AdmissionRefusal::NoRetainedCall));
+    assert!(!pool.ready_for_admission(&owner, route, &lanes));
+
+    call(&mut owner, &lanes);
+    pool.insert(ComponentIngress::new(20, 41).unwrap(), &owner, &lanes, free)
+        .ok().unwrap();
+    pool.retain(&mut owner, &lanes, &mut peers, route.badge(), free, bound)
+        .unwrap();
+    assert_eq!(pool.admission_readiness(&owner, route, &lanes), Ok(()));
+    let exact = owner.next_unadmitted(route).unwrap().0;
+    let canonical = lanes.binding(route.identity().lane).unwrap().reply_object;
+    assert_eq!((exact, canonical), (40, 30));
+
+    let first = pool.admit(&mut owner, route, &mut lanes, &peers, 1, 2,
+        |_, reply| Ok::<_, u8>(if reply == 30 {
+            ReplyBindingObservation::Free
+        } else {
+            ReplyBindingObservation::BoundToTarget
+        })).unwrap();
+    assert_eq!(pool.admission_readiness(&owner, route, &lanes),
+        Err(AdmissionRefusal::LaneNotIdle));
+    assert_eq!(lanes.active_dispatch_identity(first.lane), Ok(Some(first)));
+    assert!(owner.excludes_reply(exact));
+    assert!(pool.excludes_reply(canonical));
+}
+
+#[test]
+fn read_only_admission_refusal_distinguishes_capacity_phase_alias_and_endpoint() {
+    let (lanes, _peers, route, mut owner, mut pool) = setup();
+    assert_eq!(IngressReplyPool::<u64>::new(21, 1).unwrap()
+        .admission_readiness(&owner, route, &lanes),
+        Err(AdmissionRefusal::WrongEndpoint));
+    pool.insert(ComponentIngress::new(20, 41).unwrap(), &owner, &lanes, free)
+        .ok().unwrap();
+    assert_eq!(pool.admission_readiness(&owner, route, &lanes),
+        Err(AdmissionRefusal::ReplacementPoolFull));
+    owner.begin_receive(&lanes).unwrap();
+    assert_eq!(pool.admission_readiness(&owner, route, &lanes),
+        Err(AdmissionRefusal::ReceiveInProgress));
+
+    let mut alias_lanes = Lanes::new(1, 2);
+    let alias_lane = alias_lanes.allocate(LaneBinding {
+        executor_id: 10, receive_endpoint: 20, reply_object: 40,
+    }).unwrap();
+    let mut alias_peers = PeerRegistry::new(20, 1);
+    let mut registration = alias_peers.stage_lane(1, 2, &alias_lanes, alias_lane).unwrap();
+    let alias_route = alias_peers.publish_lane(&mut registration, 1, 2, &alias_lanes).unwrap();
+    let alias_owner = IngressReceiver::<u64>::new(20, 40, 2).unwrap();
+    let alias_pool = IngressReplyPool::<u64>::new(20, 2).unwrap();
+    assert_eq!(alias_pool.admission_readiness(&alias_owner, alias_route, &alias_lanes),
+        Err(AdmissionRefusal::ReplyAliased));
+    // The read-only probes above must not change a lane or consume a stored Call.
+    assert_eq!(lanes.phase(route.identity().lane), Ok(LanePhase::Idle));
+    assert!(owner.next_unadmitted(route).is_none());
+}
+
+#[test]
 fn admission_keeps_call_stored_and_recycles_only_displaced_reply() {
     let (mut lanes, mut peers, route, mut owner, mut pool) = setup();
     pool.insert(ComponentIngress::new(20, 41).unwrap(), &owner, &lanes, free)

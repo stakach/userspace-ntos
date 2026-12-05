@@ -22,8 +22,23 @@ const EXECUTOR: &[(&str, &str)] = &[
     ("vm_fault.rs", include_str!("../../../components/ntos-executive/src/executor/vm_fault.rs")),
 ];
 
-/// Every direct native ingress receive in the executor is preceded, within its function, by
-/// the running-lane gate. All other receives go through `receive`/`reply_receive`.
+fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    source.split_once(signature).expect(signature).1
+        .split("\n}\n").next().expect("function end")
+}
+
+fn reply_prepare_gates_before_receive(source: &str) {
+    let prepare = function_body(source, "unsafe fn prepare_reply_receive(");
+    let gate = prepare.find("drive_running_lane(ingress, nt_handler, exit)?;")
+        .expect("running-lane gate in shared reply preparation");
+    let receive_preparation = prepare.find("root_add_device_exclusive_pending()")
+        .expect("reply receive preparation");
+    assert!(gate < receive_preparation,
+        "running-lane gate must precede reply receive preparation");
+}
+
+/// Every direct native ingress receive in the executor is preceded by the running-lane gate,
+/// either locally or through the shared reply preparation function.
 #[test]
 fn every_executor_ingress_receive_passes_the_running_lane_gate() {
     let mut sites = 0;
@@ -31,30 +46,38 @@ fn every_executor_ingress_receive_passes_the_running_lane_gate() {
         for (at, _) in text.match_indices("crate::executive_ingress::") {
             let call = &text[at..];
             if !(call.starts_with("crate::executive_ingress::receive(")
-                || call.starts_with("crate::executive_ingress::reply_receive("))
+                || call.starts_with("crate::executive_ingress::reply_receive(")
+                || call.starts_with("crate::executive_ingress::reply_receive_observed("))
             {
                 continue;
             }
             sites += 1;
             let function_start = text[..at].rfind("fn ").expect("enclosing function");
             let prefix = &text[function_start..at];
-            assert!(prefix.contains("drive_running_lane("),
+            assert!(prefix.contains("drive_running_lane(")
+                || prefix.contains("prepare_reply_receive(ingress, nt_handler, exit, ep)?;"),
                 "{file}: ingress receive at byte {at} bypasses the running-lane gate");
         }
     }
-    assert_eq!(sites, 4, "enumerated executor ingress receive sites changed; review the gate");
+    assert_eq!(sites, 5, "enumerated executor ingress receive sites changed; review the gate");
+    let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
+    reply_prepare_gates_before_receive(receive);
 }
 
 #[test]
 fn the_gate_drives_owners_and_never_waits_on_a_running_lane() {
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
-    for entry in ["pub(super) unsafe fn receive(", "pub(super) unsafe fn reply_receive("] {
-        let body = receive.split(entry).nth(1).unwrap();
-        let body = body.split("\n}\n").next().unwrap();
-        let gate = body.find("drive_running_lane(ingress, nt_handler, exit)?;").expect("gate");
-        let prepare = body.find("root_add_device_exclusive_pending()").unwrap();
-        assert!(gate < prepare, "{entry}: the gate runs before any receive preparation");
+    let direct = function_body(receive, "pub(super) unsafe fn receive(");
+    let gate = direct.find("drive_running_lane(ingress, nt_handler, exit)?;").expect("gate");
+    let prepare = direct.find("root_add_device_exclusive_pending()").unwrap();
+    assert!(gate < prepare, "direct receive must gate before any preparation");
+    for entry in ["pub(super) unsafe fn reply_receive(",
+        "pub(super) unsafe fn reply_receive_observed("] {
+        let body = function_body(receive, entry);
+        assert!(body.contains("prepare_reply_receive(ingress, nt_handler, exit, ep)?;"),
+            "{entry}: reply receives must share the running-lane preparation");
     }
+    reply_prepare_gates_before_receive(receive);
     assert!(receive.contains("exit.record(b\"idle-receive-running-lane\")"));
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
@@ -84,6 +107,69 @@ fn running_lane_gate_drives_retained_start_parent_before_idle_receive() {
         "a parent that cannot advance its physical receive must still be reported as undriven");
 }
 
+/// KVM 47306290642 had no AddDevice turn, yet lane 39 still ran behind retained
+/// START ticket 18. An unrelated CONNECT may refuse before the generic kept-pump
+/// pass, so the root must account for an exact running START owner on that
+/// early-return path before reporting the lane undriven.
+#[test]
+fn unsettled_connect_does_not_hide_an_exact_running_start_without_add_device() {
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
+        .split("\nfn trace_running_lane_gate(").next().unwrap();
+    let owner_pass = gate.split("|running| {").nth(1).unwrap()
+        .split("\n        },").next().unwrap();
+    let connect_refusal = owner_pass.split("let (connect, deferred_running) = settle_suspended_connect_pumps_with_defer();")
+        .nth(1).expect("typed CONNECT settlement gate")
+        .split("// A retained START parent").next().unwrap();
+    assert!(connect_refusal.contains("running_start_parent_candidates(")
+        && connect_refusal.contains("run_one_exact_running_start_parent_step(")
+        && connect_refusal.contains("select_running_start_after_cross_lane_defer(")
+        && connect_refusal.contains("runtime::hold_snapshot().running.filter(")
+        && connect_refusal.contains("current.dispatch == running.dispatch")
+        && connect_refusal.contains("deferred_running.is_some_and(|owner| owner.matches_current(current))")
+        && connect_refusal.contains("matches!(&connect, ConnectPumpSettlement::Retained)"),
+        "RED: unrelated CONNECT refusal must not hide the exact physical START owner before idle receive");
+}
+
+#[test]
+fn running_start_candidate_requires_exact_physical_identity_not_just_route() {
+    let backend = include_str!("../../../components/ntos-executive/src/hosted_backend_pumps.rs");
+    let candidates = backend.split("pub(super) unsafe fn running_start_parent_candidates(")
+        .nth(1).expect("exact running START candidate selector")
+        .split("\n}").next().unwrap();
+    assert!(candidates.contains("running_start_physical_matches(row, running, reply)"),
+        "a route-matched ticket cannot become a runnable candidate without a physical match");
+    let physical = backend.split("fn running_start_physical_matches(").nth(1)
+        .expect("exact retained START physical match")
+        .split("\n}").next().unwrap();
+    for guard in ["physical.dispatch == dispatch", "physical.reply_cap == reply",
+                  "physical.tcb == source.tcb", "physical.pml4 == source.pml4"] {
+        assert!(physical.contains(guard),
+            "route match cannot substitute for exact physical START authority: {guard}");
+    }
+}
+
+#[test]
+fn cross_lane_defer_witness_cannot_survive_a_new_attempt_or_foreign_dispatch() {
+    let scheduler = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
+    let deferred = scheduler.split("impl DeferredRunningLane {").nth(1)
+        .expect("typed cross-lane witness").split("unsafe fn other_running_lane(").next().unwrap();
+    for guard in ["running.route == Some(self.route)", "running.dispatch == Some(self.dispatch)",
+                  "running.quarantined == Some(false)"] {
+        assert!(deferred.contains(guard), "stale or quarantined running owner must refuse: {guard}");
+    }
+    let retry = scheduler.split("unsafe fn resume_pending_child_work(").nth(1)
+        .expect("retained CONNECT receive retry").split("fn trace_").next().unwrap();
+    assert!(retry.contains("pending.deferred_running = None;"),
+        "a later retry must not inherit an earlier cross-lane defer witness");
+    let port = include_str!("../../../components/ntos-executive/src/hosted_input_connect_dispatch.rs");
+    let access = port.split("pub(super) fn deferred_running_lane(&self)").nth(1)
+        .expect("exact retained CONNECT phase readback").split("pub(super) fn ").next().unwrap();
+    assert!(access.contains("PortConnectPhase::PumpRestoreRetry(irp, key)")
+        && access.contains("suspended_pump_deferred_running_lane(irp, key)"),
+        "a stale CONNECT phase or File owner key cannot grant the running witness");
+}
+
 /// KVM 46697330017 had a parked Disk AddDevice turn and a different retained START
 /// ticket on the exact running lane. The ordinary kept-pump pass is fenced under
 /// AddDevice, so the gate needs an exact START owner pass before deciding to exit.
@@ -96,8 +182,10 @@ fn parked_add_device_gate_drives_only_the_exact_running_start_owner() {
         .split("\n        },").next().unwrap();
     assert!(owner_pass.contains("drive_exact_running_start_parent("),
         "a parked AddDevice must not hide an exact retained START on the running lane");
-    assert!(owner_pass.contains("root_add_device_retry_without_new_child(handler, owner)"),
-        "the AddDevice turn must remain parked under its own owner");
+    assert!(owner_pass.contains("root_add_device_disposition(handler, owner)"),
+        "the AddDevice turn must use its exact retained owner's disposition");
+    assert!(owner_pass.contains("ParkedAddDeviceDisposition::RetryParent"),
+        "only an exact retryable AddDevice parent may be redriven");
     assert!(service.contains("nt_driver_start::select_running_lane_start_parent("),
         "the native adapter must select one exact route-matched START");
     let backend = include_str!("../../../components/ntos-executive/src/hosted_backend_pumps.rs");

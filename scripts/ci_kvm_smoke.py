@@ -2,6 +2,7 @@
 """Bounded CI KVM boot, gated on Explorer and a visible command result (#31, #440)."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ if __package__:
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
+    from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                      neutral_cursor_point, screenshot_name)
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
@@ -31,6 +33,7 @@ if __package__:
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
                                       prove_hovered_command_prompt_search_result,
+                                      prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_search_box,
                                       prove_ver_result)
 else:
@@ -38,6 +41,7 @@ else:
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
+    from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                     neutral_cursor_point, screenshot_name)
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
@@ -52,6 +56,7 @@ else:
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
                                     prove_hovered_command_prompt_search_result,
+                                    prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_search_box,
                                     prove_ver_result)
 
@@ -59,6 +64,7 @@ else:
 ROOT = Path(__file__).resolve().parent.parent
 MICRO = ROOT / "rust-micro"
 LOG = ROOT / "native-kvm-smoke.log"
+QEMU_STDERR_LOG = ROOT / "native-kvm-qemu-stderr.log"
 SCREENSHOT = ROOT / "native-kvm-smoke.ppm"
 QMP_SOCKET = ROOT / "native-kvm-smoke-qmp.sock"
 INTERRUPT_TRACE = MICRO / "native-kvm-qemu-int.log"
@@ -79,6 +85,60 @@ BOUND_REACHED_MARKER = ROOT / "native-kvm-bound-reached.txt"
 FILEBASIC_CHECKPOINTS = ("basicproof-baseline-readback", "basicproof-readback")
 KEYBOARD_RECEIPT_TIMEOUT = 10  # one missing event halts input; never replay uncertain effects
 MOUSE_RECEIPT_TIMEOUT = 10  # QMP ACK cannot authorize the next button transition
+
+
+def prove_recorded_ver_result(interaction, script, log_path, root):
+    """Prove the ver frame the current runner captured, including a rearmed name.
+
+    The runner deletes prior screenshots and its JSONL at boot start. A completed
+    step and its action/screenshot receipt bind the filename to this attempt; the
+    proof must identify and hash the same file it inspected.
+    """
+    ver_step = next(((number, step) for number, step in
+                     enumerate(script.steps, 1) if step.name == "ver"), None)
+    if ver_step is None:
+        return VisualProof(False, error="script has no ver step", fatal=True)
+    number, step = ver_step
+    if interaction.index < number or interaction.failures:
+        return VisualProof(False, error="ver interaction did not complete cleanly", fatal=True)
+    try:
+        receipts = [json.loads(line) for line in Path(log_path).read_text().splitlines()]
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"ver capture receipt unavailable: {error}", fatal=True)
+
+    acted = False
+    filename = None
+    for receipt in receipts:
+        if not isinstance(receipt, dict) or receipt.get("step") != number \
+                or receipt.get("name") != step.name:
+            continue
+        if receipt.get("event") == "action":
+            acted = True
+            filename = None
+        elif receipt.get("event") == "error":
+            filename = None
+        elif receipt.get("event") == "screenshot" and acted:
+            filename = receipt.get("file")
+    if not isinstance(filename, str):
+        return VisualProof(False, error="completed ver capture receipt absent", fatal=True)
+    base = screenshot_name(number, step).removesuffix(".ppm")
+    if (Path(filename).name != filename
+            or (filename != base + ".ppm" and not re.fullmatch(
+                re.escape(base) + r"-rearm-[1-9][0-9]*\.ppm", filename))):
+        return VisualProof(False, error="ver capture receipt names another frame", fatal=True)
+
+    image = Path(root) / filename
+    proof = prove_ver_result(image)
+    if not proof.passed:
+        return proof
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+    except OSError as error:
+        return VisualProof(False, error=f"ver screenshot unavailable: {error}", fatal=True)
+    if proof.image_name != filename or proof.image_sha256 != digest:
+        return VisualProof(False, error="ver proof does not match the captured frame",
+                           image_name=filename, image_sha256=digest, fatal=True)
+    return proof
 
 # Fixed 60-second QMP samples repeatedly hit the same clock-publication RIP,
 # while the guest's own cycle counter showed that path used only a few seconds.
@@ -1082,6 +1142,15 @@ def stop_process_group(process, deadline=None):
     process.wait(timeout=10)
 
 
+def launch_guest(command, cwd, guest_serial, host_stderr):
+    """Keep guest serial bytes separate from launcher and QEMU diagnostics."""
+    if guest_serial.fileno() == host_stderr.fileno():
+        raise ValueError("guest serial and host stderr must use separate files")
+    return subprocess.Popen(command, cwd=cwd, env=os.environ.copy(),
+                            stdout=guest_serial, stderr=host_stderr,
+                            start_new_session=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=180)
@@ -1089,6 +1158,9 @@ def main():
     parser.add_argument("--expect-persisted-basicproof", action="store_true",
                         help="on a proven same-disk second FileBasic boot, require the existing "
                              "directory result before the directory-list checkpoint")
+    parser.add_argument("--require-focus-observer", action="store_true",
+                        help="diagnostic profile: require the no-window observer READY receipt "
+                             "before Start-menu input")
     parser.add_argument("--interact", nargs="?", const=DEFAULT_SCRIPT, type=Path,
                             metavar="STEPS_JSON",
                         help="after the sealed Explorer desktop, drive guest input from a step "
@@ -1113,6 +1185,9 @@ def main():
         required_checkpoints = FILEBASIC_CHECKPOINTS
     if args.expect_persisted_basicproof and required_checkpoints != FILEBASIC_CHECKPOINTS:
         parser.error("--expect-persisted-basicproof requires the FileBasic interaction script")
+    if args.require_focus_observer and (interaction_script is None or not any(
+            step.name == "start-menu" for step in interaction_script.steps)):
+        parser.error("--require-focus-observer needs a Start-menu interaction step")
     QMP_SOCKET.unlink(missing_ok=True)
     SCREENSHOT.unlink(missing_ok=True)
     INTERRUPT_TRACE.unlink(missing_ok=True)
@@ -1129,6 +1204,7 @@ def main():
     PHASE_TIMING.unlink(missing_ok=True)
     VERDICT.unlink(missing_ok=True)
     BOUND_REACHED_MARKER.unlink(missing_ok=True)
+    QEMU_STDERR_LOG.unlink(missing_ok=True)
     for stale in ROOT.glob("native-kvm-interact-*.ppm"):
         stale.unlink()
     command = [
@@ -1146,15 +1222,8 @@ def main():
         command += ["-cpu", cpu_model]
     if args.trace_interrupts:
         command += ["-d", "int,cpu_reset", "-D", str(INTERRUPT_TRACE)]
-    with LOG.open("wb") as log:
-        process = subprocess.Popen(
-            command,
-            cwd=MICRO,
-            env=os.environ.copy(),
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    with LOG.open("wb") as log, QEMU_STDERR_LOG.open("wb") as host_stderr:
+        process = launch_guest(command, MICRO, log, host_stderr)
         started = time.monotonic()
         deadline = started + args.seconds
         next_capture = started + 10
@@ -1174,6 +1243,7 @@ def main():
         stationary_reason = None
         previous_sample = None
         interaction = seal_detector = busy_pointer_probe = None
+        focus_observer = FocusObserverTracker() if args.require_focus_observer else None
         desktop_sealed = False
         if interaction_script is not None:
             checks = {
@@ -1201,7 +1271,12 @@ def main():
                 search_hover=lambda before, digest, after:
                     prove_hovered_command_prompt_search_result(
                         ROOT / before, digest, ROOT / after),
+                search_pointer_masked=lambda before, digest, after, prior, current:
+                    prove_pointer_masked_command_prompt_search_result(
+                        ROOT / before, digest, ROOT / after, prior, current),
                 serial_offset=lambda: LOG.stat().st_size,
+                focus_observer_ready=(None if focus_observer is None else
+                                      lambda: focus_observer.poll(LOG)),
                 cursor_probe=lambda before, after, target: prove_cursor_position(
                     ROOT / before, ROOT / after, target,
                     neutral=neutral_cursor_point(target, interaction_script.screen)),
@@ -1495,12 +1570,8 @@ def main():
         BOUND_REACHED_MARKER.write_text(f"ran the whole {args.seconds}s bound\n")
     visual_proof = None
     if interaction is not None:
-        ver_step = next(((number, step) for number, step in
-                         enumerate(interaction_script.steps, 1) if step.name == "ver"), None)
-        if ver_step is None:
-            visual_proof = VisualProof(False, error="script has no ver step")
-        else:
-            visual_proof = prove_ver_result(ROOT / screenshot_name(*ver_step))
+        visual_proof = prove_recorded_ver_result(
+            interaction, interaction_script, INTERACTION_LOG, ROOT)
         print("Visible command result: "
               + ("verified" if visual_proof.passed else visual_proof.error), flush=True)
     outcome = (InteractionOutcome(requested=False) if interaction is None else

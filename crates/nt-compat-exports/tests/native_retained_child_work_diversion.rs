@@ -48,7 +48,7 @@ fn native_retained_parent_is_the_only_child_work_diversion_authority() {
 
 const SUPPORT: &str = r#"
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LanePhase { Running, Suspended, Terminal }
+enum LanePhase { Running, NestedExecution(u64), Suspended, Terminal }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PeerRoute { id: u64, lane: u64 }
 impl PeerRoute { fn identity(self) -> RouteIdentity { RouteIdentity { lane: self.lane } } }

@@ -5,7 +5,7 @@ const LIVE: &str = include_str!("../../../components/ntos-executive/src/hosted_c
 
 #[test]
 fn repeated_yield_without_a_child_cannot_spin_the_root_loop() {
-    let maintenance = SERVICE.split_once("unsafe fn settle_suspended_connect_pumps_inner()")
+    let maintenance = SERVICE.split_once("unsafe fn settle_suspended_connect_pumps_inner(")
         .expect("shared flat-root CONNECT settlement").1;
     let maintenance = maintenance.split_once("unsafe fn pending_driver_start_redrive_all")
         .expect("CONNECT settlement function boundary").0;

@@ -2894,7 +2894,7 @@ unsafe fn hosted_irq_recv(
             Err(_) => return PumpMessage::transport_wall(),
         }
         let Ok(dispatch) = runtime::dispatch(route) else { return PumpMessage::transport_wall(); };
-        match runtime::receive(nt_component_suspension::IngressExecutionOwner::Dispatch(dispatch), ch.tcb, true) {
+        match runtime::receive(nt_component_suspension::IngressExecutionOwner::Dispatch(dispatch), ch.tcb, true, false) {
             Ok(runtime::Arrival::Hosted) => {}
             Ok(runtime::Arrival::Call { .. }) => {}
             Ok(runtime::Arrival::Notification(message)) => {

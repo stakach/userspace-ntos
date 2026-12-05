@@ -9679,6 +9679,30 @@ impl ExecNtHandler {
             .then_some(runtime.mechanism.sched_context)
     }
 
+    /// Read-only exact owner for diagnostic spans. A badge or TID alone can be reused;
+    /// require the live process generation and thread lifetime before sampling its SC.
+    pub(crate) fn observed_span_owner(
+        &self,
+        pi: usize,
+        tid: u64,
+        badge: u64,
+    ) -> Option<nt_hosted_runtime::SpanOwner> {
+        if self.hosted_thread_pi_for_badge(badge) != Some(pi)
+            || self.hosted_thread_tid_for_badge(badge) != Some(tid) {
+            return None;
+        }
+        let process = self.capture_thread_process_identity(pi, tid)?;
+        let generation = self.hosted_process_generation(pi)?;
+        let nt_user_host::process_identity::ProcessGeneration::Hosted(actual_generation) =
+            process.generation else { return None; };
+        if generation != actual_generation { return None; }
+        let lifetime = self.pm.thread_lifetime(u32::try_from(tid).ok()?)?;
+        if lifetime.process_id() != process.pid { return None; }
+        Some(nt_hosted_runtime::SpanOwner { process_index: pi,
+            process_generation: generation, thread_id: tid,
+            thread_generation: lifetime.generation() })
+    }
+
     pub(crate) fn hosted_thread_quiesce_records_for_pi(
         &self,
         pi: usize,

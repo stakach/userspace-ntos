@@ -7,6 +7,13 @@ pub use deferred_completion::{decide_completed_callback, CompletedCallbackAction
 mod arg_slot_pool;
 mod userconnect_output;
 mod gdi_batch_flush;
+mod gdi_batch_snapshot;
+pub use gdi_batch_snapshot::{GdiBatchPostFlushComparison, GdiBatchSnapshot,
+    GdiBatchSnapshotComparison};
+mod gdi_dc_table_preflight;
+pub use gdi_dc_table_preflight::{gdi_dc_table_entry_offset, preflight_gdi_dc_table_entry,
+    GdiDcTablePreflight,
+    GDI_DC_TABLE_ENTRY_BYTES, GDI_DC_TABLE_MAX_BYTES, GDI_DC_TABLE_MIN_BYTES};
 pub use arg_slot_pool::{ArgSlotError, ArgSlotLease, ArgSlotPool};
 pub use userconnect_output::{capture_userconnect_output, UserconnectOutputClaim,
                              USERCONNECT_BYTES, USERCONNECT_SLOT_BYTES};
@@ -31,9 +38,14 @@ pub use dispatch_return::{DispatchReturn, DispatchReturnError, DispatchReturnRec
 mod windowproc;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
-    message_dispatch_returned_message, published_left_button_message,
-    staged_dispatch_char_message, PublishedMouseMessage, StagedCharMessage,
+    message_dispatch_returned_message, published_char_message, published_char_code_unit,
+    published_left_button_message,
+    staged_dispatch_char_message, PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
 };
+mod text_paint_trace;
+pub use text_paint_trace::{TextPaintTrace, TextTraceArm, TextTraceCaller, TextTraceFidelity,
+    TextTraceCandidate, TextTraceSettlement, TEXT_TRACE_MAX_AGE_100NS,
+    TEXT_TRACE_MAX_CANDIDATES};
 pub use windowproc::windowproc_lparam_span;
 
 #[cfg(test)]
@@ -467,6 +479,26 @@ pub const NTUSER_BEGIN_PAINT_SSN: u64 = 0x1016;
 pub const NTUSER_GET_UPDATE_RECT_SSN: u64 = 0x1053;
 pub const BEGIN_PAINT_OUTPUT_BYTES: u32 = 72;
 pub const GET_UPDATE_RECT_OUTPUT_BYTES: u32 = 16;
+
+/// Decode the x64 PAINTSTRUCT copied into one exact BeginPaint output stage.
+/// The returned HDC must name the same DC as the staged structure; a successful
+/// handler return alone does not prove that the caller-owned output was copied.
+pub fn begin_paint_rect(stage: &[u8], returned_hdc: u64) -> Option<[i32; 4]> {
+    if stage.len() != BEGIN_PAINT_OUTPUT_BYTES as usize || returned_hdc == 0 {
+        return None;
+    }
+    let hdc = u64::from_le_bytes(stage[..8].try_into().ok()?);
+    if hdc != returned_hdc {
+        return None;
+    }
+    let mut rect = [0i32; 4];
+    for (index, coordinate) in rect.iter_mut().enumerate() {
+        let offset = 12 + index * 4;
+        *coordinate = i32::from_le_bytes(stage[offset..offset + 4].try_into().ok()?);
+    }
+    Some(rect)
+}
+
 pub const WM_QUIT: u32 = 0x0012;
 pub const DISPATCH_MESSAGE_OUTPUT_BYTES: u32 = 48;
 
@@ -2603,6 +2635,31 @@ pub const GDIBSTEXTOUT_DXSIZE: u32 = 0x3C;
 /// `GDIBSTEXTOUT.String` — the inline UTF-16 text, after the Dx array (`objects/text.c:632`).
 pub const GDIBSTEXTOUT_STRING: u32 = 0x54;
 
+/// Maximum number of paired advances retained by the diagnostic.
+pub const GDI_PDY_ADVANCE_LIMIT: usize = 8;
+
+/// Paired x/y advances are meaningful only for an exact, record-bounded ETO_PDY array.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GdiPdyAdvances {
+    NotPdy,
+    Invalid,
+    OverLimit { chars: u32 },
+    Valid { count: u8, pairs: [[i32; 2]; GDI_PDY_ADVANCE_LIMIT] },
+}
+
+/// Geometry and layout of a bounded batched text record; no glyph bytes are retained.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GdiTextPaintMetadata {
+    pub chars: u32,
+    pub x: i32,
+    pub y: i32,
+    pub options: u32,
+    pub rect: Option<[i32; 4]>,
+    pub dx_bytes: u32,
+    pub viewport_origin: [i32; 2],
+    pub pdy_advances: GdiPdyAdvances,
+}
+
 /// One record found by [`walk_gdi_batch`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GdiBatchRecord {
@@ -2615,6 +2672,51 @@ pub struct GdiBatchRecord {
     /// For [`GDI_BC_TEXT_OUT`]: the character count and the buffer-relative byte offset of the
     /// inline UTF-16 string. `None` for every other command (and for a malformed text record).
     pub text: Option<(u32, u32)>,
+    pub paint: Option<GdiTextPaintMetadata>,
+}
+
+/// Locate inline UTF-16 only within this record, never in a following batch record.
+fn gdi_text_span(record: &[u8], record_offset: u32)
+    -> Option<((u32, u32), GdiTextPaintMetadata)> {
+    if record.len() < GDIBSTEXTOUT_SIZE as usize {
+        return None;
+    }
+    let read = |field: u32| -> u32 {
+        let at = field as usize;
+        u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+    };
+    let chars = read(GDIBSTEXTOUT_CBCOUNT);
+    let dx = read(GDIBSTEXTOUT_DXSIZE);
+    let start = GDIBSTEXTOUT_STRING.checked_add(dx)?;
+    let end = start.checked_add(chars.checked_mul(2)?)?;
+    if end as usize > record.len() {
+        return None;
+    }
+    let signed = |field: usize| -> i32 {
+        i32::from_le_bytes(record[field..field + 4].try_into().unwrap())
+    };
+    let options = read(0x20);
+    let rect = (options & 0x8000_0000 == 0).then(||
+        [signed(0x24), signed(0x28), signed(0x2c), signed(0x30)]);
+    const ETO_PDY: u32 = 0x2000;
+    let pdy_advances = if options & ETO_PDY == 0 {
+        GdiPdyAdvances::NotPdy
+    } else if chars > GDI_PDY_ADVANCE_LIMIT as u32 {
+        GdiPdyAdvances::OverLimit { chars }
+    } else if chars.checked_mul(8) != Some(dx) {
+        GdiPdyAdvances::Invalid
+    } else {
+        let mut pairs = [[0; 2]; GDI_PDY_ADVANCE_LIMIT];
+        for (index, pair) in pairs.iter_mut().take(chars as usize).enumerate() {
+            let at = GDIBSTEXTOUT_STRING as usize + index * 8;
+            *pair = [signed(at), signed(at + 4)];
+        }
+        GdiPdyAdvances::Valid { count: chars as u8, pairs }
+    };
+    Some(((chars, record_offset.checked_add(start)?), GdiTextPaintMetadata {
+        chars, x: signed(0x18), y: signed(0x1c), options, rect, dx_bytes: dx,
+        viewport_origin: [signed(0x4c), signed(0x50)], pdy_advances,
+    }))
 }
 
 /// Walk the `count` records `gdi32` appended to `buffer` (the first `offset` bytes of
@@ -2640,35 +2742,18 @@ pub fn walk_gdi_batch(
         if size < 4 || cursor + size > limit {
             break;
         }
-        let text = if command == GDI_BC_TEXT_OUT && size >= GDIBSTEXTOUT_SIZE {
-            let read = |field: u32| -> u32 {
-                let at = base + field as usize;
-                u32::from_le_bytes([buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3]])
-            };
-            let chars = read(GDIBSTEXTOUT_CBCOUNT);
-            let dx = read(GDIBSTEXTOUT_DXSIZE);
-            let start = cursor
-                .checked_add(GDIBSTEXTOUT_STRING)
-                .and_then(|start| start.checked_add(dx));
-            match start {
-                Some(start)
-                    if chars
-                        .checked_mul(2)
-                        .and_then(|bytes| start.checked_add(bytes))
-                        .is_some_and(|end| end <= limit) =>
-                {
-                    Some((chars, start))
-                }
-                _ => None,
-            }
+        let (text, paint) = if command == GDI_BC_TEXT_OUT {
+            gdi_text_span(&buffer[base..base + size as usize], cursor)
+                .map_or((None, None), |(text, paint)| (Some(text), Some(paint)))
         } else {
-            None
+            (None, None)
         };
         visit(GdiBatchRecord {
             offset: cursor,
             size,
             command,
             text,
+            paint,
         });
         cursor += size;
         walked += 1;
@@ -4409,6 +4494,73 @@ mod gdi_batch_tests {
     }
 
     #[test]
+    fn text_paint_metadata_is_record_bounded_without_reading_glyphs() {
+        let mut record = text_out_record(&[0x61, 0x62, 0x63], 8);
+        record[0x18..0x1c].copy_from_slice(&(-12i32).to_le_bytes());
+        record[0x1c..0x20].copy_from_slice(&(34i32).to_le_bytes());
+        record[0x20..0x24].copy_from_slice(&(0x200u32).to_le_bytes());
+        for (index, value) in [1i32, 2, 30, 40].iter().enumerate() {
+            let at = 0x24 + index * 4;
+            record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let (buffer, offset) = buffer_of(&[record]);
+        let mut paint = None;
+        walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint);
+        assert_eq!(paint, Some(GdiTextPaintMetadata {
+            chars: 3, x: -12, y: 34, options: 0x200,
+            rect: Some([1, 2, 30, 40]), dx_bytes: 8,
+            viewport_origin: [0, 0], pdy_advances: GdiPdyAdvances::NotPdy,
+        }));
+    }
+
+    #[test]
+    fn text_paint_metadata_keeps_viewport_and_bounded_paired_advances() {
+        let mut record = text_out_record(&[0x61; 7], 56);
+        record[0x20..0x24].copy_from_slice(&0x8000_3000u32.to_le_bytes());
+        record[0x4c..0x50].copy_from_slice(&(-19i32).to_le_bytes());
+        record[0x50..0x54].copy_from_slice(&7i32.to_le_bytes());
+        let pairs: [[i32; 2]; 7] = [[3, 0], [4, -1], [5, 1], [6, 0], [7, 0], [8, 0], [9, 0]];
+        for (index, pair) in pairs.iter().enumerate() {
+            for (axis, value) in pair.iter().enumerate() {
+                let at = GDIBSTEXTOUT_STRING as usize + index * 8 + axis * 4;
+                record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let (buffer, offset) = buffer_of(&[record]);
+        let mut paint = None;
+        assert_eq!(walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint), 1);
+        let paint = paint.expect("bounded text record");
+        assert_eq!(paint.viewport_origin, [-19, 7]);
+        assert_eq!(paint.pdy_advances, GdiPdyAdvances::Valid {
+            count: 7,
+            pairs: [[3, 0], [4, -1], [5, 1], [6, 0], [7, 0], [8, 0], [9, 0], [0, 0]],
+        });
+        assert_eq!(paint.rect, None);
+    }
+
+    #[test]
+    fn paired_advances_report_invalid_and_over_limit_without_reading_glyphs() {
+        for (chars, dx_bytes, expected) in [
+            (2usize, 8u32, GdiPdyAdvances::Invalid),
+            (9usize, 72u32, GdiPdyAdvances::OverLimit { chars: 9 }),
+        ] {
+            let mut record = text_out_record(&alloc::vec![0x61; chars], dx_bytes);
+            record[0x20..0x24].copy_from_slice(&0x2000u32.to_le_bytes());
+            let (buffer, offset) = buffer_of(&[record]);
+            let mut paint = None;
+            assert_eq!(walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint), 1);
+            assert_eq!(paint.expect("bounded record").pdy_advances, expected);
+        }
+        let mut record = text_out_record(&[0x61; GDI_PDY_ADVANCE_LIMIT], 64);
+        record[0x20..0x24].copy_from_slice(&0x2000u32.to_le_bytes());
+        let (buffer, offset) = buffer_of(&[record]);
+        let mut paint = None;
+        assert_eq!(walk_gdi_batch(&buffer, offset, 1, |item| paint = item.paint), 1);
+        assert_eq!(paint.expect("eight pairs fit").pdy_advances,
+            GdiPdyAdvances::Valid { count: 8, pairs: [[0, 0]; GDI_PDY_ADVANCE_LIMIT] });
+    }
+
+    #[test]
     fn walk_finds_every_record_and_locates_the_inline_string() {
         let first: alloc::vec::Vec<u16> = "Administrator".encode_utf16().collect();
         let second: alloc::vec::Vec<u16> = "ok".encode_utf16().collect();
@@ -4440,6 +4592,177 @@ mod gdi_batch_tests {
             1
         );
         assert_eq!(commands, alloc::vec![7u16]);
+    }
+
+    fn exact_text_batch() -> (alloc::vec::Vec<u8>, u32) {
+        let text: alloc::vec::Vec<u16> = "command".encode_utf16().collect();
+        let mut draw = text_out_record(&text, 56);
+        draw[0x20..0x24].copy_from_slice(&0x8000_3000u32.to_le_bytes());
+        for (index, advance) in [6i32, 7, 10, 10, 6, 7, 7].iter().enumerate() {
+            let at = GDIBSTEXTOUT_STRING as usize + index * 8;
+            draw[at..at + 4].copy_from_slice(&advance.to_le_bytes());
+        }
+        let mut second = alloc::vec![0u8; 0x20];
+        second[0..2].copy_from_slice(&0x20u16.to_le_bytes());
+        second[2..4].copy_from_slice(&6u16.to_le_bytes()); // GdiBCSelObj, as in the live batch
+        second[8] = 0x5a;
+        buffer_of(&[draw, second])
+    }
+
+    fn exact_text_owner() -> TextTraceCaller {
+        TextTraceCaller { pi: 24, pid: 636, process_generation: 21,
+            tid: 640, thread_generation: 1, badge: 46, tcb: 0x662b4 }
+    }
+
+    fn exact_provider_page() -> ProviderPageIdentity {
+        ProviderPageIdentity { dispatch_id: 43090, ssn: 0x1018,
+            client_pi: 24, process_id: 636, process_generation: 21,
+            thread_id: 640, client_badge: 46,
+            provider_domain: 1, provider_generation: 1 }
+    }
+
+    #[test]
+    fn exact_provider_batch_snapshot_compares_all_record_bytes_not_just_text() {
+        let (root_bytes, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture(
+            exact_text_owner(), 43090, 0x140101db, 2, offset, &root_bytes,
+        ).expect("bounded root snapshot");
+        let compare = |bytes: &[u8]| root.compare_provider(
+            exact_provider_page(), 0x140101db, 2, offset, bytes,
+        );
+        assert_eq!(compare(&root_bytes), GdiBatchSnapshotComparison::Same);
+
+        let mut changed_text = root_bytes.clone();
+        let text_start = (GDIBSTEXTOUT_STRING + 56) as usize;
+        changed_text[text_start + 2] ^= 1;
+        assert_eq!(compare(&changed_text), GdiBatchSnapshotComparison::Different);
+
+        let mut changed_advance = root_bytes.clone();
+        changed_advance[GDIBSTEXTOUT_STRING as usize + 8] ^= 1;
+        assert_eq!(compare(&changed_advance), GdiBatchSnapshotComparison::Different);
+
+        let mut changed_second_record = root_bytes.clone();
+        changed_second_record[offset as usize - 0x20 + 8] ^= 1;
+        assert_eq!(compare(&changed_second_record), GdiBatchSnapshotComparison::Different);
+    }
+
+    #[test]
+    fn exact_provider_batch_snapshot_refuses_changed_identity_or_malformed_bounds() {
+        let (bytes, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture(
+            exact_text_owner(), 43090, 0x140101db, 2, offset, &bytes,
+        ).expect("bounded root snapshot");
+        for page in [
+            ProviderPageIdentity { dispatch_id: 43091, ..exact_provider_page() },
+            ProviderPageIdentity { process_generation: 22, ..exact_provider_page() },
+        ] {
+            assert_eq!(root.compare_provider(page, 0x140101db, 2, offset, &bytes),
+                GdiBatchSnapshotComparison::Refused);
+        }
+        assert_eq!(root.compare_provider(exact_provider_page(), 0x140101dc, 2, offset, &bytes),
+            GdiBatchSnapshotComparison::Different);
+        assert_eq!(root.compare_provider(exact_provider_page(), 0x140101db, 2,
+            GDI_BATCH_BUF_SIZE + 1, &bytes), GdiBatchSnapshotComparison::Refused);
+        assert_eq!(root.compare_provider(exact_provider_page(), 0x140101db, 3,
+            offset, &bytes), GdiBatchSnapshotComparison::Refused);
+        assert!(GdiBatchSnapshot::capture(exact_text_owner(), 43090, 0x140101db,
+            2, GDI_BATCH_BUF_SIZE + 1, &bytes).is_none());
+        assert!(GdiBatchSnapshot::capture(exact_text_owner(), 43090, 0x140101db,
+            3, offset, &bytes).is_none());
+        let mut malformed_text = bytes.clone();
+        malformed_text[GDIBSTEXTOUT_CBCOUNT as usize..GDIBSTEXTOUT_CBCOUNT as usize + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(GdiBatchSnapshot::capture(exact_text_owner(), 43090, 0x140101db,
+            2, offset, &malformed_text).is_none());
+    }
+
+    /// LiberNT's GdiBCTextOut consumes the same client TEB buffer in place. The
+    /// expected post-callout change is the GDIBS_NORECT bit at Options+0x20;
+    /// NtGdiFlushUserBatch also clears the TEB's count, offset, and HDC.
+    /// Keep the original record bounds from the captured image: the live TEB
+    /// offset is zero after the callout, so it cannot bound the old payload.
+    #[test]
+    fn exact_text_batch_post_flush_only_normalizes_norect() {
+        const CLIENT_TEB: u64 = 0x7ff6_0042_0000;
+        let (before, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture_with_teb(
+            exact_text_owner(), 43090, CLIENT_TEB, 0x140101db, 2, offset, &before,
+        ).expect("bounded exact-owner batch");
+        let mut after = before.clone();
+        after[0x20..0x24].copy_from_slice(&0x3000u32.to_le_bytes());
+
+        let compare = |bytes: &[u8]| root.compare_post_flush(
+            exact_provider_page(), CLIENT_TEB, 0, 0, 0, bytes,
+        );
+        assert_eq!(compare(&after), GdiBatchPostFlushComparison::Normalized);
+        assert_eq!(compare(&before), GdiBatchPostFlushComparison::NorectUncleared,
+            "LiberNT can skip a text record without clearing its NORECT bit");
+
+        // Losing ETO_PDY is a distinct clue from damaged Dx/string bytes.
+        let mut pdy_lost = after.clone();
+        pdy_lost[0x20..0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert_eq!(compare(&pdy_lost), GdiBatchPostFlushComparison::PdyLost);
+
+        let mut changed_advance = after.clone();
+        changed_advance[GDIBSTEXTOUT_STRING as usize + 8] ^= 1;
+        assert_eq!(compare(&changed_advance), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_text = after.clone();
+        changed_text[(GDIBSTEXTOUT_STRING + 56) as usize + 2] ^= 1;
+        assert_eq!(compare(&changed_text), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_count = after.clone();
+        changed_count[GDIBSTEXTOUT_CBCOUNT as usize] ^= 1;
+        assert_eq!(compare(&changed_count), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_dx_size = after.clone();
+        changed_dx_size[GDIBSTEXTOUT_DXSIZE as usize] ^= 1;
+        assert_eq!(compare(&changed_dx_size), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_record_size = after.clone();
+        changed_record_size[0] ^= 8;
+        assert_eq!(compare(&changed_record_size), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_other_option = after.clone();
+        changed_other_option[0x20] ^= 1;
+        assert_eq!(compare(&changed_other_option), GdiBatchPostFlushComparison::PayloadChanged);
+        let mut changed_second_record = after.clone();
+        changed_second_record[offset as usize - 0x20 + 8] ^= 1;
+        assert_eq!(compare(&changed_second_record), GdiBatchPostFlushComparison::PayloadChanged);
+    }
+
+    #[test]
+    fn exact_text_batch_post_flush_refuses_changed_owner_or_teb_state() {
+        const CLIENT_TEB: u64 = 0x7ff6_0042_0000;
+        let (before, offset) = exact_text_batch();
+        let root = GdiBatchSnapshot::capture_with_teb(
+            exact_text_owner(), 43090, CLIENT_TEB, 0x140101db, 2, offset, &before,
+        ).expect("bounded exact-owner batch");
+        let mut after = before.clone();
+        after[0x20..0x24].copy_from_slice(&0x3000u32.to_le_bytes());
+
+        let check = |page, teb, hdc, count, live_offset, bytes: &[u8]| {
+            root.compare_post_flush(page, teb, hdc, count, live_offset, bytes)
+        };
+        for page in [
+            ProviderPageIdentity { dispatch_id: 43091, ..exact_provider_page() },
+            ProviderPageIdentity { client_pi: 25, ..exact_provider_page() },
+            ProviderPageIdentity { process_id: 637, ..exact_provider_page() },
+            ProviderPageIdentity { process_generation: 22, ..exact_provider_page() },
+            ProviderPageIdentity { thread_id: 641, ..exact_provider_page() },
+            ProviderPageIdentity { client_badge: 47, ..exact_provider_page() },
+            ProviderPageIdentity { provider_domain: 0, ..exact_provider_page() },
+            ProviderPageIdentity { provider_generation: 0, ..exact_provider_page() },
+        ] {
+            assert_eq!(check(page, CLIENT_TEB, 0, 0, 0, &after),
+                GdiBatchPostFlushComparison::Refused);
+        }
+        let page = exact_provider_page();
+        assert_eq!(check(page, CLIENT_TEB + 0x1000, 0, 0, 0, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0x140101db, 0, 0, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0, 1, 0, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0, 0, offset, &after),
+            GdiBatchPostFlushComparison::Refused);
+        assert_eq!(check(page, CLIENT_TEB, 0, 0, 0,
+            &after[..offset as usize - 1]), GdiBatchPostFlushComparison::Refused);
     }
 
     #[test]
@@ -4478,6 +4801,26 @@ mod gdi_batch_tests {
             records += 1;
         });
         assert_eq!(records, 1);
+    }
+
+    #[test]
+    fn a_text_record_cannot_borrow_string_or_dx_bytes_from_the_next_record() {
+        for (claimed_chars, dx_bytes) in [(3u32, 0u32), (1, 4)] {
+            let mut first = text_out_record(&[b'A' as u16], 0);
+            let first_size = first.len() as u32;
+            first[GDIBSTEXTOUT_CBCOUNT as usize..GDIBSTEXTOUT_CBCOUNT as usize + 4]
+                .copy_from_slice(&claimed_chars.to_le_bytes());
+            first[GDIBSTEXTOUT_DXSIZE as usize..GDIBSTEXTOUT_DXSIZE as usize + 4]
+                .copy_from_slice(&dx_bytes.to_le_bytes());
+            let (buffer, offset) = buffer_of(&[first, text_out_record(&[b'B' as u16], 0)]);
+            let mut text = alloc::vec::Vec::new();
+            let walked = walk_gdi_batch(&buffer, offset, 2, |record| text.push(record.text));
+            assert_eq!(walked, 2);
+            assert_eq!(
+                text,
+                alloc::vec![None, Some((1, first_size + GDIBSTEXTOUT_STRING))]
+            );
+        }
     }
 }
 
@@ -4627,6 +4970,34 @@ mod message_result_tests {
             paint_dispatch_output_length(NTUSER_BEGIN_PAINT_SSN, 1, true, false, 72),
             None,
         );
+    }
+
+    #[test]
+    fn begin_paint_rect_requires_exact_output_and_returned_hdc() {
+        #[repr(C)]
+        struct PaintStructLayout {
+            hdc: u64,
+            erase: i32,
+            rect: [i32; 4],
+            restore: i32,
+            incremental_update: i32,
+            reserved: [u8; 32],
+        }
+        assert_eq!(core::mem::size_of::<PaintStructLayout>(), 72);
+        assert_eq!(core::mem::offset_of!(PaintStructLayout, rect), 12);
+        let mut stage = [0u8; BEGIN_PAINT_OUTPUT_BYTES as usize];
+        stage[..8].copy_from_slice(&0x0201_0182u64.to_le_bytes());
+        stage[8..12].copy_from_slice(&1u32.to_le_bytes()); // fErase is not a RECT.
+        for (index, value) in [19i32, 684, 208, 702].into_iter().enumerate() {
+            let offset = 12 + index * 4;
+            stage[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(begin_paint_rect(&stage, 0x0201_0182), Some([19, 684, 208, 702]));
+        assert_eq!(begin_paint_rect(&stage[..71], 0x0201_0182), None);
+        assert_eq!(begin_paint_rect(&stage, 0x0201_0183), None);
+        assert_eq!(begin_paint_rect(&stage, 0), None);
+        stage[..8].fill(0);
+        assert_eq!(begin_paint_rect(&stage, 0x0201_0182), None);
     }
 
     #[test]

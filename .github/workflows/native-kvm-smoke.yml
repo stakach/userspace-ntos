@@ -17,7 +17,7 @@ on:
         description: Source-built acceptance fixture profile; production uses only the released userspace and our ntdll
         type: choice
         default: production
-        options: [production, win32k-seh-probe, processor-probe, class-output-probe]
+        options: [production, win32k-seh-probe, processor-probe, class-output-probe, focus-observer]
       resume_run_id:
         description: Exact KVM workflow run whose published writable disk should continue (blank builds fresh)
         type: string
@@ -131,19 +131,17 @@ jobs:
             echo 'class-output-probe image requires the class-output interaction' >&2
             exit 1
           fi
+          if [ "$IMAGE_PROFILE" = focus-observer ] && { [ -z "$INTERACT" ] || [ "$INTERACTION_PROFILE" != desktop ]; }; then
+            echo 'focus-observer image requires the desktop interaction' >&2
+            exit 1
+          fi
       - name: Validate disk continuation mode
         env:
-          IMAGE_PROFILE: ${{ inputs.image_profile || 'production' }}
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
           RESUME_RUN_ATTEMPT: ${{ inputs.resume_run_attempt }}
           MIGRATE_RUN_ID: ${{ inputs.migrate_run_id }}
           MIGRATE_RUN_ATTEMPT: ${{ inputs.migrate_run_attempt }}
         run: |
-          if [ "$IMAGE_PROFILE" != production ] && [ "$IMAGE_PROFILE" != processor-probe ] \
-             && [ -n "$MIGRATE_RUN_ID" ]; then
-            echo 'this image profile has no cross-commit migration contract' >&2
-            exit 1
-          fi
           if [ -n "$RESUME_RUN_ID" ] && [ -n "$MIGRATE_RUN_ID" ]; then
             echo 'exact-head continuation and cross-commit migration are exclusive' >&2
             exit 1
@@ -267,6 +265,7 @@ jobs:
       - name: Verify bounded QEMU runner contracts
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_smoke_*.py' -v
+          python3 -m unittest scripts/tests/test_focus_sampling_policy.py scripts/tests/test_menu_observer_policy.py
           python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_class_output_receipts.py' -v
       - name: Restore verified LiberNT archive cache
         id: libernt-archive-cache
@@ -379,6 +378,7 @@ jobs:
           REQUIRE_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
           REQUIRE_PROCESSOR_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '' }}
           REQUIRE_TIMER_WORKER: ${{ inputs.executor_timer_worker_probe && '1' || '' }}
+          REQUIRE_FOCUS_OBSERVER: ${{ inputs.image_profile == 'focus-observer' && '1' || '' }}
         run: |
           set -euo pipefail
           probe_args=()
@@ -386,6 +386,8 @@ jobs:
           if [ -n "$REQUIRE_FAULT_SUPERVISOR_PROBE" ]; then probe_args+=(--require-supervisor); fi
           if [ -n "$REQUIRE_PROCESSOR_ROUTE" ]; then probe_args+=(--require-processor-route); fi
           if [ -n "$REQUIRE_TIMER_WORKER" ]; then probe_args+=(--require-timer-worker); fi
+          focus_args=()
+          if [ -n "$REQUIRE_FOCUS_OBSERVER" ]; then focus_args+=(--require-focus-observer); fi
           interact_args=()
           if [ -n "$INTERACT" ]; then
             case "$INTERACTION_PROFILE" in
@@ -398,7 +400,7 @@ jobs:
           fi
           boot_status=0
           rm -f native-kvm-qemu-stopped
-          python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${interact_args[@]}" || boot_status=$?
+          python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
           if [ "${#probe_args[@]}" -ne 0 ] \
             && ! python3 scripts/ci_kvm_probe_markers.py native-kvm-smoke.log "${probe_args[@]}"; then
             boot_status=1
@@ -413,7 +415,7 @@ jobs:
               exit "$boot_status"
             fi
             boot1_status=$boot_status
-            for path in native-kvm-smoke.log native-kvm-smoke.ppm native-kvm-qemu-int-tail.log native-kvm-guest-reset-state.json native-kvm-stall-state.json native-kvm-volume-dispatch-state.json native-kvm-cpu-samples.jsonl native-kvm-blockstats.jsonl native-kvm-phase-timing.jsonl native-kvm-stationary.txt native-kvm-post-setup-idle.txt native-kvm-verdict.json native-kvm-bound-reached.txt; do
+            for path in native-kvm-smoke.log native-kvm-qemu-stderr.log native-kvm-smoke.ppm native-kvm-qemu-int-tail.log native-kvm-guest-reset-state.json native-kvm-stall-state.json native-kvm-volume-dispatch-state.json native-kvm-cpu-samples.jsonl native-kvm-blockstats.jsonl native-kvm-phase-timing.jsonl native-kvm-stationary.txt native-kvm-post-setup-idle.txt native-kvm-verdict.json native-kvm-bound-reached.txt; do
               if [ -f "$path" ]; then
                 cp "$path" "${path%.*}-boot1.${path##*.}"
               fi
@@ -434,7 +436,7 @@ jobs:
               boot2_args=(--expect-persisted-basicproof)
             fi
             rm -f native-kvm-qemu-stopped
-            python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${boot2_args[@]}" "${interact_args[@]}" || boot_status=$?
+            python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${boot2_args[@]}" "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
             if [ "${#probe_args[@]}" -ne 0 ] \
               && ! python3 scripts/ci_kvm_probe_markers.py native-kvm-smoke.log "${probe_args[@]}"; then
               boot_status=1
@@ -485,6 +487,16 @@ jobs:
               exit 1
             }
           printf 'PASS class-output final boot\n' >> native-kvm-class-output-proof.txt
+      - name: Preserve bounded focus and edit-state receipts
+        if: always() && inputs.image_profile == 'focus-observer'
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.boot_runs || '1' }}" = '2' ] && [ -s native-kvm-smoke-boot1.log ]; then
+            python3 scripts/ci_kvm_focus_observer.py native-kvm-smoke-boot1.log \
+              > native-kvm-focus-observer-boot1.json
+          fi
+          python3 scripts/ci_kvm_focus_observer.py native-kvm-smoke.log \
+            > native-kvm-focus-observer.json
       # A disk is published from a boot that passed the desktop gate, or from a failed boot the
       # runner marked as worth continuing: it went idle after setup completed and a user logged
       # on, or it ran its whole bound without a fault. The manifest records
@@ -522,14 +534,18 @@ jobs:
           path: |
             native-kvm-build.log
             native-kvm-smoke.log
+            native-kvm-qemu-stderr.log
             native-kvm-smoke.ppm
             native-kvm-installer-phase.json
             native-kvm-smoke-boot1.log
+            native-kvm-qemu-stderr-boot1.log
             native-kvm-smoke-boot1.ppm
             native-kvm-installer-phase-boot1.json
             native-kvm-win32k-seh-proof.txt
             native-kvm-class-output-proof.txt
             native-kvm-class-output-proof-boot1.txt
+            native-kvm-focus-observer.json
+            native-kvm-focus-observer-boot1.json
             native-kvm-qemu-int-tail.log
             native-kvm-qemu-int-tail-boot1.log
             native-kvm-guest-reset-state.json

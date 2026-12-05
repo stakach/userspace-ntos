@@ -225,6 +225,7 @@ pub(super) unsafe fn retain_capture_refused(
 }
 
 static DELIVERY_FAILURES: AtomicU64 = AtomicU64::new(0);
+static HOSTED_OUTPUT_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
 static SHARED_RETURN_FAILURE_TRACES: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_BITBLT_OUTPUT_TRACES: AtomicU64 = AtomicU64::new(0);
 static RETIRED: AtomicU64 = AtomicU64::new(0);
@@ -378,10 +379,17 @@ unsafe fn publish_root_maintenance_shared_return(
 }
 
 pub(super) unsafe fn drain_shared_returns() -> u64 {
+    drain_shared_returns_for(None)
+}
+
+/// When a Receive child is retained, only its exact blocking lane may make progress.
+unsafe fn drain_shared_returns_for(exact: Option<(LaneDispatchIdentity, u64)>) -> u64 {
     let mut completed = 0;
     for index in 0..COMPONENT_EXECUTION_LANE_CAPACITY {
         let Some(pending) = (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].as_ref()
         else { continue };
+        if exact.is_some_and(|(dispatch, reply)|
+            pending.dispatch != dispatch || pending.reply != reply) { continue; }
         if !pending.ready {
             let maintenance_ticket = pending.maintenance_ticket;
             let nested_ticket = pending.nested_ticket;
@@ -677,6 +685,7 @@ unsafe fn process_output(
     terminal: &mut NativeTerminal,
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
+    completion_effect: &mut Option<nt_user_callback::CompletedEffect>,
 ) -> Result<(), u32> {
     if continuation.return_target.is_abandoned()
         && !matches!(continuation.destination, HostedContinuationDestination::InitialThread(_)) {
@@ -787,14 +796,22 @@ unsafe fn process_output(
         }
         _ => nt_user_callback::CompletedEffect::Uncertain,
     };
-    if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
-        && effect != nt_user_callback::CompletedEffect::Settled
+    *completion_effect = Some(effect);
+    if effect != nt_user_callback::CompletedEffect::Settled
+        && win32k_staged_output::trace_retained_output_failure(dispatch.ssn)
+        && win32k_staged_output::allow_retained_output_failure_trace(
+            dispatch.ssn, win32k_staged_output::FailureTraceSite::Terminal)
     {
         let mut record = nt_printf::record::RecordBuffer::<256>::new();
+        let label = if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
+            "ntuser-real-output"
+        } else {
+            "win32k-output-refusal"
+        };
         let _ = writeln!(record,
-            "[ntuser-real-output] dispatch={} status=0x{:x} return={:?} effect={:?} arg-lease={}",
+            "[{label}] dispatch={} ssn=0x{:x} status=0x{:x} return={:?} effect={:?} arg-lease={}",
             dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
-            dispatch.status, dispatch.dispatch_return, effect,
+            dispatch.ssn, dispatch.status, dispatch.dispatch_return, effect,
             dispatch.arg_lease().is_some(),
         );
         sel4_rt::print_record(record.bytes());
@@ -866,13 +883,43 @@ pub(super) unsafe fn drain(
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
 ) -> u64 {
-    let mut retired = drain_shared_returns();
+    drain_for(nt_handler, procs, pfilled, None)
+}
+
+pub(super) unsafe fn drain_exact_page_holder(
+    nt_handler: &mut ExecNtHandler,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    page: nt_user_callback::SharedPageLeaseIdentity,
+    dispatch: LaneDispatchIdentity,
+) -> u64 {
+    drain_for(nt_handler, procs, pfilled, Some((page, dispatch)))
+}
+
+unsafe fn drain_for(
+    nt_handler: &mut ExecNtHandler,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    exact: Option<(nt_user_callback::SharedPageLeaseIdentity, LaneDispatchIdentity)>,
+) -> u64 {
+    // A preexisting shared-return row has no page/client identity, so an exact Receive
+    // blocker may not infer its ownership from a lane epoch alone.
+    let mut retired = if exact.is_some() { 0 } else { drain_shared_returns_for(None) };
     let mut cursor = None;
     while let Some(identity) =
         (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).next_terminal_if(|identity, terminal| {
             terminal.frame.continuation.hosted().is_some_and(|hosted| {
                 hosted.return_target.can_resume()
             })
+                && exact.is_none_or(|(page, dispatch)| {
+                    identity.lane() == page.dispatch.lane
+                        && (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+                            .active_dispatch_identity(identity.lane()) == Ok(Some(dispatch))
+                        && terminal.frame.owner.dispatch_id == page.dispatch.dispatch_id
+                        && terminal.frame.continuation.hosted().is_some_and(|hosted| {
+                            crate::component_resume::pending_is_page_holder(hosted.pending, page)
+                        })
+                })
                 && cursor.is_none_or(|cursor| {
                     (terminal.frame.admission_sequence, identity.lane().index) > cursor
                 })
@@ -967,8 +1014,34 @@ pub(super) unsafe fn drain(
                     continue;
                 }
                 if stage == TerminalStage::Output {
-                    let result = process_output(nt_handler, continuation, &mut payload, procs, pfilled);
+                    let mut completion_effect = None;
+                    let result = process_output(nt_handler, continuation, &mut payload,
+                        procs, pfilled, &mut completion_effect);
                     if let Err(status) = result {
+                        let trace = HOSTED_OUTPUT_FAILURE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if trace <= 16 || trace.is_power_of_two() {
+                            let mut record = nt_printf::record::RecordBuffer::<512>::new();
+                            let client = continuation.pending.client();
+                            let (dispatch_id, ssn, provider_status, returned, arg_lease) =
+                                match payload.returned {
+                                    NativeReturn::Hosted(dispatch) => (
+                                        dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+                                        dispatch.ssn, dispatch.status,
+                                        dispatch.dispatch_return.and_then(nt_user_callback::DispatchReturn::handler_value),
+                                        dispatch.arg_lease().is_some(),
+                                    ),
+                                    _ => (0, 0, 0, None, false),
+                                };
+                            let _ = writeln!(record,
+                                "[component-terminal-output-refused] sample={} lane/gen={}/{} dispatch={} ssn=0x{:x} pi/tid/tcb={}/{}/{} lane-reply={} client-reply={} status=0x{:x} provider-status=0x{:x} returned={:?} effect={:?} arg-lease={}",
+                                trace, identity.lane().index, identity.lane().generation,
+                                dispatch_id, ssn, client.pi, client.tid, client.tcb,
+                                reply_object,
+                                continuation.return_target.delivery().map_or(0, |reply| reply.reply_cap()),
+                                status, provider_status, returned, completion_effect, arg_lease,
+                            );
+                            sel4_rt::print_record(record.bytes());
+                        }
                         let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
                         lanes.with_terminal_payload(&attempt, reply_object, |retained| *retained = payload)
                             .expect("terminal output lost its retained payload");
@@ -1304,7 +1377,10 @@ pub(super) unsafe fn drain(
                 RETIRED.fetch_add(1, Ordering::Relaxed);
                 retired += 1;
                 if shared.is_some() {
-                    retired += drain_shared_returns();
+                    // The exact terminal above just published this row. Its physical Reply
+                    // and lane dispatch bind the immediate post-publication drain to it.
+                    retired += drain_shared_returns_for(
+                        exact.map(|(_, dispatch)| (dispatch, reply_object)));
                 }
                 cursor = Some(order);
             }

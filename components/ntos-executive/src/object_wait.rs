@@ -1,6 +1,7 @@
 //! Native dispatcher-wait records; storage identities are owned by nt-user-host.
 
 use super::{ExecNtHandler, WaitObject, HOSTED_THREAD_WAIT_INITIAL_RESERVE};
+use crate::start_menu_latency_trace::StartCallTimingToken;
 use nt_user_host::object_wait::{ObjectWaitLatencyStamp, ObjectWaiterIdentity, ObjectWaiterTable};
 
 /// The waiter queue: each record parks one blocked caller.
@@ -29,6 +30,8 @@ pub(super) struct ObjectWaiterRecord {
     pub(super) wait_all: bool,
     pub(super) alertable: bool,
     pub(super) reply_cap: u64,
+    /// Value-only correlation for the exact Call retained by this waiter.
+    pub(super) start_timing_token: Option<StartCallTimingToken>,
     pub(super) tid: u64,
     pub(super) pi: usize,
     pub(super) badge: u64,
@@ -55,6 +58,7 @@ impl ObjectWaiterRecord {
             wait_all: false,
             alertable: false,
             reply_cap: 0,
+            start_timing_token: None,
             tid: 0,
             pi: 0,
             badge: 0,
@@ -84,6 +88,7 @@ impl ObjectWaiterRecord {
         wait_all: bool,
         alertable: bool,
         reply_cap: u64,
+        start_timing_token: Option<StartCallTimingToken>,
         resume_ip: u64,
         resume_sp: u64,
         resume_flags: u64,
@@ -104,6 +109,7 @@ impl ObjectWaiterRecord {
         record.wait_all = wait_all;
         record.alertable = alertable;
         record.reply_cap = reply_cap;
+        record.start_timing_token = start_timing_token;
         record.tid = u64::from(caller.thread().thread_id());
         record.pi = caller.pi();
         record.badge = caller.badge();
