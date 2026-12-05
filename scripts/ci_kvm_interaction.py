@@ -414,6 +414,10 @@ class InteractionRunner:
         self.capture_generation = 0
         self._start_retry_deadline = None
         self._start_retry_started_at = None
+        self._search_focus_precheck = None
+        self._search_focus_click_skipped = False
+        self._search_focus_absent = 0
+        self._search_focus_retry_deadline = None
         self.query_focus_absent = 0
         self._rearmed = False
 
@@ -472,6 +476,13 @@ class InteractionRunner:
                     self._fail(step, "readiness", RuntimeError("polled step has no visual check"))
                     self.halted = True
                     break
+                if (step.name in ("start-menu", "search-focus")
+                        and self._search_focus_retry_deadline is not None
+                        and self.clock() >= self._search_focus_retry_deadline):
+                    self._fail(step, "readiness",
+                               RuntimeError("search focus retry exceeded original deadline"))
+                    self.halted = True
+                    break
                 prior_failures = self.failures
                 self._act(step)
                 if self._rearmed:
@@ -489,8 +500,15 @@ class InteractionRunner:
                 else:
                     self.step_started_at = acted_at
                     self.step_deadline = acted_at + step.wait_seconds
+                if (step.name in ("start-menu", "search-focus")
+                        and self._search_focus_retry_deadline is not None):
+                    self.step_deadline = min(self.step_deadline,
+                                             self._search_focus_retry_deadline)
                 if acted_at > self.step_deadline:
-                    self._fail(step, "readiness", RuntimeError("Start retry exceeded original deadline"))
+                    reason = ("search focus retry exceeded original deadline"
+                              if self._search_focus_retry_deadline is not None
+                              else "Start retry exceeded original deadline")
+                    self._fail(step, "readiness", RuntimeError(reason))
                     self.halted = True
                     break
                 self.poll_attempt = 0
@@ -553,6 +571,10 @@ class InteractionRunner:
                             if self._rearm_lost_start(step, name, proof, completed_at):
                                 self._rearmed = False
                                 break
+                            if self._rearm_skipped_search_focus(
+                                    step, name, proof, completed_at):
+                                self._rearmed = False
+                                break
                             if (not polling or proof.fatal
                                     or completed_at >= self.step_deadline):
                                 if not self._rearm_lost_search_focus(step, name, proof):
@@ -575,6 +597,8 @@ class InteractionRunner:
             if step.name == "start-menu":
                 self._start_retry_deadline = None
                 self._start_retry_started_at = None
+            if step.name == "search-focus":
+                self._search_focus_retry_deadline = None
             self.index += 1
             self.acted = False
             now = self.clock()
@@ -596,6 +620,8 @@ class InteractionRunner:
                         return
                     if self.halted:
                         return
+                    if step.name == "search-focus":
+                        self._search_focus_click_skipped = button_sent is False
                     self._record({"event": "action", "step": self.index + 1,
                                   "name": step.name, "action": number,
                                   "kind": action[0], "argument": list(action[1]),
@@ -703,12 +729,44 @@ class InteractionRunner:
                                     "search edit occluded before measured click",
                                     close_menu=True)
 
+    def _rearm_skipped_search_focus(self, step, frame, proof, completed_at):
+        """Repair only a skipped focus click after two failed caret observations."""
+        if (step.name != "search-focus" or not self._search_focus_click_skipped
+                or proof.fatal or self._search_focus_precheck is None):
+            return False
+        if proof.image_name != frame or not proof.image_sha256.strip():
+            raise RuntimeError("search focus failure has no exact frame identity")
+        self._search_focus_absent += 1
+        if self._search_focus_absent < 2:
+            return False  # One absent caret can be its normal blink phase.
+        prior_frame, prior_sha, prior_rect = self._search_focus_precheck
+        if prior_rect is None or self.search_surface is None:
+            return False
+        surface = self.search_surface(prior_frame, prior_sha, frame)
+        if (surface.fatal or surface.image_name != frame
+                or surface.image_sha256 != proof.image_sha256):
+            raise RuntimeError("search focus surface proof changed captured frame")
+        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
+            raise RuntimeError("search focus lost after bounded rearm")
+        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
+                    else min(self.step_deadline, self._search_focus_retry_deadline))
+        if completed_at + SEARCH_RESULT_REARM_PAUSE >= deadline:
+            raise RuntimeError("search focus retry exceeded original deadline")
+        self._search_focus_retry_deadline = deadline
+        same_edit = surface.passed and surface.search_rect == prior_rect
+        self._rearm_search_sequence(
+            frame, "search-focus" if same_edit else "start-menu",
+            "search caret absent on unchanged edit" if same_edit
+            else "search edit occluded after skipped focus click",
+            close_menu=not same_edit)
+        return True
+
     def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu):
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
             raise RuntimeError("search target disappeared after bounded rearm")
         start = next((index for index, step in enumerate(self.script.steps)
                       if step.name == restart_at), None)
-        if start is None or start >= self.index:
+        if start is None or start > self.index:
             raise RuntimeError(f"search result has no earlier {restart_at} step to rearm")
         if close_menu:
             # The result was occluded before its click. Close any partly visible
@@ -730,6 +788,9 @@ class InteractionRunner:
         for name in stale:
             self.checkpoints.pop(name, None)
         self.query_focus_absent = 0
+        self._search_focus_precheck = None
+        self._search_focus_click_skipped = False
+        self._search_focus_absent = 0
         self.search_result_reference = None
         self.search_result_reference_cursor = None
         self.hover_result_active = False
@@ -882,6 +943,9 @@ class InteractionRunner:
                 if proof.passed:
                     # The ordinary post-step readiness capture must still
                     # prove focus again before the query can be typed.
+                    if step.name == "search-focus":
+                        self._search_focus_precheck = (
+                            baseline, proof.image_sha256, proof.search_rect)
                     return False
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
@@ -1078,6 +1142,11 @@ class InteractionRunner:
                 if (step.name == "start-menu" and self._start_retry_deadline is not None
                         and self.clock() + CLICK_HOLD + BUTTON_PAUSE > self._start_retry_deadline):
                     raise RuntimeError("Start retry pointer settled after original deadline")
+                if (step.name in ("start-menu", "search-focus")
+                        and self._search_focus_retry_deadline is not None
+                        and self.clock() + CLICK_HOLD + BUTTON_PAUSE
+                        > self._search_focus_retry_deadline):
+                    raise RuntimeError("search focus retry pointer settled after original deadline")
                 self.perform(held_click_batches())
                 return True
             correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None
