@@ -1358,7 +1358,12 @@ unsafe fn trace_selected_win32k_return(
     published: bool,
 ) {
     let label = if ssn == SSN_NT_USER_INITIALIZE_REAL {
-        if NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
+        // A late physical-page mismatch is the #615 failure being diagnosed. Keep that
+        // terminal refusal even after the ordinary successful trace budget is exhausted.
+        let failed_terminal = phase == b"terminal" && !published;
+        if !failed_terminal
+            && NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24
+        { return; }
         b"[ntuser-real-return] phase=".as_slice()
     } else if ssn == SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
         // #612: identify the first lost DPI handler proof before the later

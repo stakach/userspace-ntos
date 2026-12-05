@@ -133,6 +133,88 @@ static USER_CALLBACK_NESTED_SSN_1298: AtomicU64 = AtomicU64::new(0);
 static WIN32K_WINDOW_EXTRA_INGRESS_TRACES: AtomicU64 = AtomicU64::new(0);
 static WIN32K_BUSY_INGRESS_TRACES: AtomicU64 = AtomicU64::new(0);
 static SOURCE_IOCTL_PAGE_TRACES: AtomicU64 = AtomicU64::new(0);
+static SOURCE_IOCTL_HANDOFF_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only evidence. These words never authorize a page write or Reply.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceIoctlPageObservation {
+    header_dispatch: u64,
+    request_kind: u64,
+    request_ssn: u64,
+    client_pi: u64,
+    client_tid: u64,
+    client_badge: u64,
+    holder_kind: u64,
+    holder_dispatch: u64,
+    holder_lane_generation: u64,
+    holder_client_generation: u64,
+}
+
+impl SourceIoctlPageObservation {
+    pub(crate) fn words(self) -> [u64; 10] {
+        [self.header_dispatch, self.request_kind, self.request_ssn,
+            self.client_pi, self.client_tid, self.client_badge,
+            self.holder_kind, self.holder_dispatch,
+            self.holder_lane_generation, self.holder_client_generation]
+    }
+}
+
+pub(crate) unsafe fn source_ioctl_page_observation() -> SourceIoctlPageObservation {
+    use nt_user_callback::SharedPageCurrentHolder as Holder;
+    let (holder_kind, holder_dispatch, holder_lane_generation, holder_client_generation) =
+        match crate::win32k_shared_page_authority::current_holder() {
+            Holder::None => (0, 0, 0, 0),
+            Holder::Reserved(owner) =>
+                (1, owner.dispatch_id, 0, owner.client.generation),
+            Holder::Active(owner) => (2, owner.dispatch.dispatch_id,
+                owner.dispatch.lane.generation, owner.client.generation),
+            Holder::Restoring(owner) => (3, owner.dispatch.dispatch_id,
+                owner.dispatch.lane.generation, owner.client.generation),
+            Holder::Uncertain(owner) => (4, owner.dispatch.dispatch_id,
+                owner.dispatch.lane.generation, owner.client.generation),
+            Holder::UncertainReservation(owner) =>
+                (5, owner.dispatch_id, 0, owner.client.generation),
+        };
+    let sh = win32k_subsystem::WIN32K_SHARED_VADDR;
+    let frame = (sh + win32k_subsystem::SH_USER_CALLBACK)
+        as *const nt_user_callback::CallbackFrame;
+    let header = core::ptr::read_volatile(core::ptr::addr_of!((*frame).header));
+    SourceIoctlPageObservation {
+        header_dispatch: header.dispatch_id,
+        request_kind: core::ptr::read_volatile((sh + win32k_subsystem::SH_REQ_KIND) as *const u64),
+        request_ssn: core::ptr::read_volatile((sh + win32k_subsystem::SH_REQ_SSN) as *const u64),
+        client_pi: header.client_pi as u64,
+        client_tid: header.client_tid,
+        client_badge: header.client_badge,
+        holder_kind, holder_dispatch, holder_lane_generation, holder_client_generation,
+    }
+}
+
+fn source_ioctl_handoff_sample() -> Option<u64> {
+    let sample = SOURCE_IOCTL_HANDOFF_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    (sample <= 2048 || sample.is_power_of_two()).then_some(sample)
+}
+
+unsafe fn trace_source_ioctl_handoff(
+    stage: &[u8], dispatch_id: u64, packet: u64, length: u64,
+    prior_dispatch: u64, parent_selected: bool, parent_restored: bool,
+    completed: bool,
+    before: SourceIoctlPageObservation, after: SourceIoctlPageObservation,
+) {
+    let Some(sample) = source_ioctl_handoff_sample() else { return; };
+    print_str(b"[source-ioctl-handoff] stage/sample/child-dispatch/packet/length/prior/parent-selected/parent-restored/completed=");
+    print_str(stage);
+    for value in [sample, dispatch_id, packet, length, prior_dispatch,
+        u64::from(parent_selected), u64::from(parent_restored),
+        u64::from(completed)] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b" before-id/kind/ssn/pi/tid/badge/holder-kind/id/lane-gen/client-gen=");
+    for value in before.words() { print_str(b"/"); print_hex_u64(value); }
+    print_str(b" after-id/kind/ssn/pi/tid/badge/holder-kind/id/lane-gen/client-gen=");
+    for value in after.words() { print_str(b"/"); print_hex_u64(value); }
+    print_str(b"\n");
+}
 
 /// #615: observe the physical source-terminal child and its page authority separately from
 /// packet preparation. The child is named by its exact dispatch/client/lane identity; the
@@ -143,28 +225,16 @@ unsafe fn trace_source_ioctl_page(
     page_yielded: bool, restored: bool,
 ) {
     let sample = SOURCE_IOCTL_PAGE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
-    if sample > 96 && !sample.is_power_of_two() { return; }
-    use nt_user_callback::SharedPageCurrentHolder as Holder;
-    let (holder_kind, holder_dispatch) = match crate::win32k_shared_page_authority::current_holder() {
-        Holder::None => (0, 0),
-        Holder::Reserved(owner) => (1, owner.dispatch_id),
-        Holder::Active(owner) => (2, owner.dispatch.dispatch_id),
-        Holder::Restoring(owner) => (3, owner.dispatch.dispatch_id),
-        Holder::Uncertain(owner) => (4, owner.dispatch.dispatch_id),
-        Holder::UncertainReservation(owner) => (5, owner.dispatch_id),
-    };
-    let sh = win32k_subsystem::WIN32K_SHARED_VADDR;
-    let frame = (sh + win32k_subsystem::SH_USER_CALLBACK)
-        as *const nt_user_callback::CallbackFrame;
-    let page = core::ptr::read_volatile(core::ptr::addr_of!((*frame).header));
-    let page_kind = core::ptr::read_volatile((sh + win32k_subsystem::SH_REQ_KIND) as *const u64);
+    let restore_refusal = stage == b"displaced-parent" && completed && !restored;
+    if !restore_refusal && sample > 96 && !sample.is_power_of_two() { return; }
+    let page = source_ioctl_page_observation();
     print_str(b"[source-ioctl-page] stage/sample/dispatch/ssn/lane/lane-gen/pi/pid/pgen/tid/badge/prior/packet-hint/completed/yielded/local-restore/page-id/page-kind/holder-kind/holder-id=");
     print_str(stage);
     for value in [sample, dispatch.dispatch_id, dispatch.ssn,
         dispatch.lane.index as u64, dispatch.lane.generation, client.pi as u64,
         client.pid, client.generation, client.tid, client.badge, prior_dispatch, packet_hint,
         u64::from(completed), u64::from(page_yielded), u64::from(restored),
-        page.dispatch_id, page_kind, holder_kind, holder_dispatch] {
+        page.header_dispatch, page.request_kind, page.holder_kind, page.holder_dispatch] {
         print_str(b"/"); print_hex_u64(value);
     }
     print_str(b"\n");
@@ -8166,6 +8236,10 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         return (0xC000_0001u64, false).into();
     }
     let active_parent = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+    let source_before_page = if request_kind ==
+        win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        Some(source_ioctl_page_observation())
+    } else { None };
     let displaced_parent = match crate::nested_restore_owner::capture_displaced_shared_resume(
         active_parent,
     ) {
@@ -8821,6 +8895,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         trace_source_ioctl_page(b"pump-settled", dispatch, client,
             previous_dispatch.dispatch_id, a0, pr.completed, pr.page_yielded(), false);
     }
+    let mut source_parent_restored = false;
     if let Some(ticket) = displaced_parent {
         let child_suspended = pr.page_yielded();
         // These paths published a full PumpResult into a pending owner above. Callback,
@@ -8837,6 +8912,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         let parent_restored = crate::nested_restore_owner::finish_displacing_child(
             ticket, dispatch, client, terminal, yielded,
         );
+        source_parent_restored = parent_restored;
         if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
             trace_source_ioctl_page(b"displaced-parent", dispatch, client,
                 previous_dispatch.dispatch_id, a0, pr.completed, child_suspended, parent_restored);
@@ -8923,6 +8999,13 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         trace_source_ioctl_page(b"return", dispatch, client,
             previous_dispatch.dispatch_id, a0, pr.completed, pr.page_yielded(),
             displaced_parent.is_some());
+        if let Some(before) = source_before_page {
+            trace_source_ioctl_handoff(
+                b"return", dispatch_id, a0, a1, active_parent.dispatch_id,
+                displaced_parent.is_some(), source_parent_restored, pr.completed,
+                before, source_ioctl_page_observation(),
+            );
+        }
     }
     (pr.result, pr.completed).into()
 }

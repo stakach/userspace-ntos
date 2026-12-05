@@ -25,7 +25,13 @@ fn trace_source_ioctl_child_step(source: &SourceIoctlParent, stage: &[u8]) {
     let sample = SOURCE_IOCTL_CHILD_STEP_TRACES.fetch_add(
         1, core::sync::atomic::Ordering::Relaxed,
     ) + 1;
-    if sample > 64 && !sample.is_power_of_two() { return; }
+    // The selected path's ACK and restore result must survive a long boot's
+    // ordinary sampling budget. These are terminal transitions, not retries.
+    let terminal = stage == b"settled" || stage == b"checkpoint-ack"
+        || stage == b"page-reacquired" || stage == b"page-reacquire-refused"
+        || stage == b"page-write-applied" || stage == b"page-write-refused"
+        || stage == b"page-write-uncertain";
+    if !terminal && sample > 64 && !sample.is_power_of_two() { return; }
     crate::print_str(b"[source-ioctl-child-step] stage/sample/parent-dispatch/parent-ssn/lane/lane-gen/pi/pgen/tid/badge/child-dispatch/nonce/ticket/checkpoint=");
     crate::print_str(stage);
     for value in [sample, source.dispatch.dispatch_id, source.dispatch.ssn,

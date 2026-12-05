@@ -378,6 +378,7 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static TERMINAL_OWNER_TRACES: AtomicU64 = AtomicU64::new(0);
+static DIRECT_TERMINAL_DONE_TRACES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 enum CapturePhase { Request, IrpHeader, IrpFull, SystemBuffer, Mdl, Admit, ReadyReply, ReplyEntered }
@@ -1838,6 +1839,34 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
     (selection, step)
 }
 
+/// A direct Work can retire without the selected path's move-only Settled receipt. Record
+/// its terminal ACK and exact source owner before the Work is dropped; this is never authority
+/// to restore a parent page or publish a Reply.
+unsafe fn trace_direct_terminal_done(
+    work: &Work, nested_ready_only: bool,
+) {
+    let sample = DIRECT_TERMINAL_DONE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 2048 && !sample.is_power_of_two() { return; }
+    let route = work.route.identity();
+    let after = crate::win32k_glue::source_ioctl_page_observation();
+    print_str(b"[source-ioctl-direct-done] sample/route-domain/route-gen/executor/lane/lane-gen/epoch/reply/nonce/token/source/ticket/source-gen/code/packet/terminal-ack/ack-receipt/reply-acked/resources-committed/indeterminate/nested-ready=");
+    for value in [sample, route.domain, route.domain_generation, route.executor,
+        work.dispatch.lane().index as u64, work.dispatch.lane().generation,
+        work.dispatch.epoch(), work.reply, work.nonce, work.token,
+        work.source_address, work.source_ticket, work.source_generation,
+        u64::from(work.code),
+        work.terminal_packet.as_ref().and_then(|packet| packet.packet_address()).unwrap_or(0),
+        u64::from(work.terminal_acknowledged),
+        u64::from(work.terminal_ack_receipt.is_some()),
+        u64::from(work.reply_acked), u64::from(work.resources_committed),
+        u64::from(work.indeterminate), u64::from(nested_ready_only)] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b" page-id/kind/ssn/pi/tid/badge/holder-kind/id/lane-gen/client-gen=");
+    for value in after.words() { print_str(b"/"); print_hex_u64(value); }
+    print_str(b"\n");
+}
+
 unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {
     if runtime::nested::source_ioctl_parent_retained() { return false; }
     let _durable = crate::allocator::enter_durable();
@@ -1860,6 +1889,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     let before = work.progress_state();
     let done = work.advance(handler);
     let progressed = done || before != work.progress_state();
+    if done { trace_direct_terminal_done(&work, nested_ready_only); }
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop(), Some(index));
     progressed
