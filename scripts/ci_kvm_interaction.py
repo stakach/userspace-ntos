@@ -10,6 +10,7 @@ Interaction is evidence, never a verdict: failures are recorded, not raised.
 """
 
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -879,11 +880,15 @@ class InteractionRunner:
         return True
 
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False,
-                        _rebaseline=0):
+                        _rebaseline=0, _cursor_started_at=None,
+                        _cursor_budget=None, _samples_used=0):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         if text_edit and self.text_cursor_probe is None:
             raise RuntimeError("verified text click requires a text cursor probe")
+        if (_cursor_started_at is not None
+                and self.clock() >= _cursor_started_at + _cursor_budget):
+            raise RuntimeError("guest cursor did not settle within bounded time")
         # The prior frame can contain the old cursor inside the target's search region
         # (Start button and search edit are close together). Move without clicking and
         # capture a baseline with the old cursor safely outside that region.
@@ -949,9 +954,13 @@ class InteractionRunner:
                     return False
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
+        if (_cursor_started_at is not None
+                and self.clock() >= _cursor_started_at + _cursor_budget):
+            raise RuntimeError("guest cursor did not settle within bounded time")
         self.perform(pointer_batches(target, self.script.screen))
-        aim_started_at = self.clock()
-        settle_budget = MAX_CURSOR_SETTLE_SECONDS
+        aim_started_at = self.clock() if _cursor_started_at is None else _cursor_started_at
+        settle_budget = (_cursor_budget if _cursor_budget is not None
+                         else MAX_CURSOR_SETTLE_SECONDS)
         corrections = 0
         candidate = None
         calibration = None
@@ -962,8 +971,12 @@ class InteractionRunner:
         measured_arrow = None
         last_off_target = None
         missing_after_off_target = 0
+        initial_nulls = 0
+        previous_null_sha = None
         for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
-            if attempt > MAX_CURSOR_SAMPLES and not busy_wait:
+            total_samples = _samples_used + attempt
+            if total_samples > BUSY_CURSOR_MAX_SAMPLES or (
+                    total_samples > MAX_CURSOR_SAMPLES and not busy_wait):
                 raise RuntimeError("guest cursor did not settle within bounded samples")
             if self.clock() > aim_started_at + settle_budget:
                 raise RuntimeError("guest cursor did not settle within bounded time")
@@ -1023,7 +1036,8 @@ class InteractionRunner:
                                        and step.name == "desktop-pointer"))
                     and not pointing and busy_cursor_near_target(proof, target)):
                 busy_wait = True
-                settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
+                if _cursor_started_at is None:
+                    settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
                 candidate = None
                 calibration = None
                 # The last correction may land while the arrow is unmeasurable.
@@ -1072,10 +1086,50 @@ class InteractionRunner:
                                   "missing_frames": missing_after_off_target})
                     return self._verified_click(
                         step, target, skip_if_ready=skip_if_ready,
-                        text_edit=text_edit, _rebaseline=_rebaseline + 1)
+                        text_edit=text_edit, _rebaseline=_rebaseline + 1,
+                        _cursor_started_at=aim_started_at,
+                        _cursor_budget=settle_budget,
+                        _samples_used=total_samples)
             else:
                 last_off_target = None
                 missing_after_off_target = 0
+            # The initial arrow can be lost if the console repaints between
+            # the neutral capture and the first aim. Require three null proofs
+            # and two byte-identical, independently identified frames before
+            # spending the existing one-time neutral recapture. Nothing in the
+            # old frames can authorize a correction or button.
+            if (step.name == "start-menu" and _rebaseline < MAX_CURSOR_REBASELINES
+                    and not busy_wait and corrections == 0
+                    and proof.position is None and proof.footprint is None):
+                try:
+                    current_sha = hashlib.sha256(
+                        (self.log_path.parent / name).read_bytes()).hexdigest()
+                except OSError:
+                    current_sha = None
+                if (current_sha is not None and proof.image_name == name
+                        and proof.image_sha256 == current_sha):
+                    initial_nulls += 1
+                    if initial_nulls >= CURSOR_REBASELINE_MISSES and (
+                            previous_null_sha == current_sha):
+                        self._record({"event": "cursor-rebaseline", "step": self.index + 1,
+                                      "prior_baseline_file": baseline,
+                                      "stable_frame_file": name,
+                                      "stable_frame_sha256": current_sha,
+                                      "missing_frames": initial_nulls,
+                                      "reason": "initial cursor unmeasurable after repaint"})
+                        return self._verified_click(
+                            step, target, skip_if_ready=skip_if_ready,
+                            text_edit=text_edit, _rebaseline=_rebaseline + 1,
+                            _cursor_started_at=aim_started_at,
+                            _cursor_budget=settle_budget,
+                            _samples_used=total_samples)
+                    previous_null_sha = current_sha
+                else:
+                    initial_nulls = 0
+                    previous_null_sha = None
+            else:
+                initial_nulls = 0
+                previous_null_sha = None
             if (busy_wait and pointing and not text_verified
                     and proof.footprint != (reference_footprint
                                             or CORRIDOR_ARROW_FOOTPRINT)):
@@ -1092,7 +1146,7 @@ class InteractionRunner:
                     and low_gain is None):
                 low_gain = measured_low_gain(neutral, target, proof.position,
                                              proof.footprint, proof.achromatic_pixels)
-                if low_gain is not None:
+                if low_gain is not None and _cursor_started_at is None:
                     settle_budget = max(settle_budget, LOW_GAIN_SETTLE_SECONDS)
             if low_gain is not None and shape_changed and not text_verified:
                 raise RuntimeError("low-gain cursor shape changed before click")
