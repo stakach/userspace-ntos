@@ -105,15 +105,13 @@ unsafe fn trace_register_hotkey_route(
     print_str(b"\n");
 }
 
-static WIN32K_PREENTRY_BUSY_RECEIPTS: AtomicU64 = AtomicU64::new(0);
-
 fn trace_win32k_preentry_busy(
     stage: win32k_glue::Win32kPreEntryBusyStage,
     owner: nt_user_callback::SharedPageProvisionalIdentity,
     cleared: bool,
     returned: Option<bool>,
 ) {
-    let count = WIN32K_PREENTRY_BUSY_RECEIPTS.fetch_add(1, Ordering::Relaxed) + 1;
+    let count = local().win32k_preentry_busy_receipts.fetch_add(1, Ordering::Relaxed) + 1;
     if !(count <= 8 || count.is_power_of_two()) {
         return;
     }

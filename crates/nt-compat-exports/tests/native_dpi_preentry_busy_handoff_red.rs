@@ -7,6 +7,7 @@ const SERVICE: &str = include_str!("../../../components/ntos-executive/src/servi
 const ROOT: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_win32k.rs");
 const ARG: &str = include_str!("../../../components/ntos-executive/src/win32k_arg_capture.rs");
 const PAGE: &str = include_str!("../../../components/ntos-executive/src/win32k_shared_page_authority.rs");
+const EXECUTOR_LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 
 #[test]
 fn native_preentry_busy_receipt_is_emitted_only_before_provider_publication() {
@@ -60,7 +61,9 @@ fn preentry_busy_receipt_is_sampled_without_losing_its_exact_fields() {
         .expect("bounded native receipt helper");
     let end = ROOT[start..].find("#[inline(never)]").unwrap() + start;
     let helper = &ROOT[start..end];
-    assert!(helper.contains("WIN32K_PREENTRY_BUSY_RECEIPTS.fetch_add(1, Ordering::Relaxed)"));
+    assert!(helper.contains("local().win32k_preentry_busy_receipts.fetch_add(1, Ordering::Relaxed)"));
+    assert!(EXECUTOR_LOCAL.contains("win32k_preentry_busy_receipts: AtomicU64")
+        && EXECUTOR_LOCAL.contains("win32k_preentry_busy_receipts: AtomicU64::new(0)"));
     assert!(helper.contains("count <= 8 || count.is_power_of_two()"));
     assert!(helper.contains("[w32k-preentry-busy] stage/dispatch/ssn/pi/pid/gen/tid/badge/cleared/attempted/returned="));
     for field in [
