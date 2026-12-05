@@ -47,10 +47,11 @@ SEARCH_COMMAND_PROMPT = re.compile(r"(?im)^" + SEARCH_RESULT_PREFIX + r"Command 
 SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut[ \t]*down\.?[ \t]*$")
 # The Start edit can move vertically as the panel's content changes. Its
 # observed border, rather than a fixed screen row, owns click and text crops.
-# Original pixels covering the foreground console in the pinned 1024x768
-# desktop. Full-frame sparse OCR may mix the older console and Start menu into
-# the new window; the cropped block OCR preserves its title, banner and prompt.
-READY_CONSOLE_CROP = (130, 130, 760, 610)
+# Original pixels covering each observed foreground console position on the
+# pinned 1024x768 desktop. Full-frame sparse OCR can mix the prior Start menu
+# with the new window. Each block crop must independently show the title,
+# banner and empty prompt; evidence cannot be joined across positions.
+READY_CONSOLE_CROPS = ((130, 130, 760, 610), (65, 65, 655, 525))
 # On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
 # caret six through twenty-one rows below the edit's observed top border. It
 # begins at x=19 when empty and moves with the query.
@@ -296,29 +297,33 @@ def prove_ready_prompt(image):
                          "ready Command Prompt not visible")
     if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
         return proof
-    try:
-        frame = crop_ppm(image, *READY_CONSOLE_CROP)
-        result = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
-            input=frame, capture_output=True, timeout=20, check=False,
-        )
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        return VisualProof(False, proof.ocr_text, f"foreground OCR unavailable: {error}",
-                           proof.image_name, proof.image_sha256, fatal=True)
-    foreground = (result.stdout.decode("utf-8", errors="replace")
-                  if isinstance(result.stdout, bytes) else result.stdout)
-    transcript = proof.ocr_text + "\nforeground crop:\n" + foreground
-    if result.returncode != 0:
-        stderr = (result.stderr.decode("utf-8", errors="replace")
-                  if isinstance(result.stderr, bytes) else result.stderr)
-        return VisualProof(False, transcript,
-                           f"foreground OCR failed ({result.returncode}): {stderr.strip()}",
-                           proof.image_name, proof.image_sha256, fatal=True)
-    title = re.search(r"(?i)\bCommand Prompt\b", foreground)
-    banner = READY_BANNER.search(foreground, title.end()) if title else None
-    ready = READY_PROMPT.search(foreground, banner.end()) if banner else None
-    return VisualProof(ready is not None, transcript,
-                       "" if ready else proof.error,
+    transcript = proof.ocr_text
+    for crop in READY_CONSOLE_CROPS:
+        try:
+            frame = crop_ppm(image, *crop)
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+                input=frame, capture_output=True, timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return VisualProof(False, transcript,
+                               f"foreground OCR unavailable: {error}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        foreground = (result.stdout.decode("utf-8", errors="replace")
+                      if isinstance(result.stdout, bytes) else result.stdout)
+        transcript += f"\nforeground crop {crop}:\n" + foreground
+        if result.returncode != 0:
+            stderr = (result.stderr.decode("utf-8", errors="replace")
+                      if isinstance(result.stderr, bytes) else result.stderr)
+            return VisualProof(False, transcript,
+                               f"foreground OCR failed ({result.returncode}): {stderr.strip()}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        title = re.search(r"(?i)\bCommand Prompt\b", foreground)
+        banner = READY_BANNER.search(foreground, title.end()) if title else None
+        if banner and READY_PROMPT.search(foreground, banner.end()):
+            return VisualProof(True, transcript, image_name=proof.image_name,
+                               image_sha256=proof.image_sha256)
+    return VisualProof(False, transcript, proof.error,
                        proof.image_name, proof.image_sha256)
 
 

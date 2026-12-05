@@ -1068,6 +1068,7 @@ class VisualProofTests(unittest.TestCase):
                         ocr.side_effect = (
                             subprocess.CompletedProcess([], 0, sparse, ""),
                             subprocess.CompletedProcess([], 0, foreground, ""),
+                            subprocess.CompletedProcess([], 0, foreground, ""),
                         )
                         proof = prove_ready_prompt(image)
                     self.assertEqual(proof.passed, expected)
@@ -1078,6 +1079,40 @@ class VisualProofTests(unittest.TestCase):
                         self.assertEqual(ocr.call_args_list[1].kwargs["input"],
                                          crop_ppm(image, 130, 130, 760, 610))
                         self.assertIn("C:\\Users\\User>", proof.ocr_text)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_saved_top_left_ready_console_proves_prompt(self):
+        # KVM 47527280586 probe 15 has a real foreground ready console whose
+        # title and banner are above the older fallback crop. The CI runner's
+        # sparse OCR differed from this host's version, so replay its exact
+        # transcript while OCRing every crop from original saved pixels.
+        fixtures = Path(__file__).parent / "fixtures"
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.ppm"
+            before.write_bytes(gzip.decompress(
+                (fixtures / "command_prompt_search_before_46576041183.ppm.gz").read_bytes()))
+            self.assertFalse(prove_ready_prompt(before).passed)
+
+            image = Path(directory) / "ready.ppm"
+            image.write_bytes(gzip.decompress(
+                (fixtures / "command_prompt_top_left_ready_47527280586.ppm.gz").read_bytes()))
+            sparse = (fixtures / "command_prompt_top_left_sparse_47527280586.txt").read_text()
+            original_run = subprocess.run
+
+            def recorded_sparse_then_live_crop(*args, **kwargs):
+                if kwargs.get("input") == image.read_bytes():
+                    return subprocess.CompletedProcess(args[0], 0, sparse.encode(), b"")
+                return original_run(*args, **kwargs)
+
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run",
+                       side_effect=recorded_sparse_then_live_crop):
+                proof = prove_ready_prompt(image)
+            self.assertTrue(proof.passed, proof.ocr_text)
+            self.assertEqual(
+                proof.image_sha256,
+                "9b3badc53564e70cd54c9806befdda896352460d8d52660569bdbb9c3fce34ea",
+            )
+            self.assertIn("C:\\Users\\User>", proof.ocr_text)
 
     def test_cropped_old_or_typed_prompt_cannot_prove_ready(self):
         image_bytes = b"P6\n1 1\n255\n\0\0\0"
@@ -1095,8 +1130,26 @@ class VisualProofTests(unittest.TestCase):
                     ocr.side_effect = (
                         subprocess.CompletedProcess([], 0, sparse, ""),
                         subprocess.CompletedProcess([], 0, foreground, ""),
+                        subprocess.CompletedProcess([], 0, foreground, ""),
                     )
                     self.assertFalse(prove_ready_prompt(image).passed)
+
+    def test_ready_title_banner_and_prompt_must_share_one_crop(self):
+        image_bytes = b"P6\n1 1\n255\n\0\0\0"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "console.ppm"
+            image.write_bytes(image_bytes)
+            with patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=image_bytes), \
+                 patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.side_effect = (
+                    subprocess.CompletedProcess([], 0, "Command Prompt\n", ""),
+                    subprocess.CompletedProcess([], 0,
+                                            "Command Prompt\nLiberNT [Version 0.4]\n", ""),
+                    subprocess.CompletedProcess([], 0, "C:\\Users\\User>\n", ""),
+                )
+                proof = prove_ready_prompt(image)
+            self.assertFalse(proof.passed)
+            self.assertEqual(len(ocr.call_args_list), 3)
 
     def test_recorded_boot_one_result_is_visible_but_obscured_boot_two_is_not(self):
         self.assertTrue(contains_ver_result(BOOT1_OCR))
