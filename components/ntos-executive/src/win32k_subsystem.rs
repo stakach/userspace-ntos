@@ -1353,7 +1353,9 @@ static DPI_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
 unsafe fn trace_selected_win32k_return(
     phase: &[u8], ssn: u64, dispatch_id: u64, result: u64,
     owner: Option<nt_user_callback::ProviderPageIdentity>,
-    handler_return: bool, terminal_page: bool,
+    handler_return: bool,
+    terminal_page: Option<nt_user_callback::ProviderPageIdentity>,
+    published: bool,
 ) {
     let label = if ssn == SSN_NT_USER_INITIALIZE_REAL {
         if NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
@@ -1371,14 +1373,30 @@ unsafe fn trace_selected_win32k_return(
     let current = read_volatile(core::ptr::addr_of!((*frame).header));
     let provider = registered_provider_wait_domain();
     print_str(label); print_str(phase);
-    print_str(b" dispatch/ssn/result/owner/handler/terminal=");
+    print_str(b" dispatch/ssn/result/owner/handler/terminal/published=");
     for value in [dispatch_id, ssn, result, u64::from(owner.is_some()),
-                  u64::from(handler_return), u64::from(terminal_page)] {
+                  u64::from(handler_return), u64::from(terminal_page.is_some()),
+                  u64::from(published)] {
         print_str(b"/"); print_win32k_hex64(value);
     }
-    print_str(b" original-domain/gen=");
-    for value in [owner.map_or(0, |owner| owner.provider_domain),
+    print_str(b" original-pi/pid/gen/tid/badge/domain/gen=");
+    for value in [owner.map_or(0, |owner| u64::from(owner.client_pi)),
+                  owner.map_or(0, |owner| owner.process_id),
+                  owner.map_or(0, |owner| owner.process_generation),
+                  owner.map_or(0, |owner| owner.thread_id),
+                  owner.map_or(0, |owner| owner.client_badge),
+                  owner.map_or(0, |owner| owner.provider_domain),
                   owner.map_or(0, |owner| owner.provider_generation)] {
+        print_str(b"/"); print_win32k_hex64(value);
+    }
+    print_str(b" terminal-pi/pid/gen/tid/badge/domain/gen=");
+    for value in [terminal_page.map_or(0, |page| u64::from(page.client_pi)),
+                  terminal_page.map_or(0, |page| page.process_id),
+                  terminal_page.map_or(0, |page| page.process_generation),
+                  terminal_page.map_or(0, |page| page.thread_id),
+                  terminal_page.map_or(0, |page| page.client_badge),
+                  terminal_page.map_or(0, |page| page.provider_domain),
+                  terminal_page.map_or(0, |page| page.provider_generation)] {
         print_str(b"/"); print_win32k_hex64(value);
     }
     print_str(b" current-id/ssn/pi/tid/badge/kind/domain/gen=");
@@ -18041,7 +18059,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         }
     }
     trace_selected_win32k_return(b"owner", ssn, header.dispatch_id, 0,
-                             handler_owner, false, false);
+                             handler_owner, false, None, false);
     let mut handler_return = None;
     let result = if ssn == SSN_WIN32_JOB_USER_HANDLE {
         dispatch_win32_job_user_handle(
@@ -18183,13 +18201,18 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     } else {
         None
     };
-    trace_selected_win32k_return(b"terminal", ssn, header.dispatch_id, result,
-                             handler_owner, handler_return.is_some(), terminal_page.is_some());
-    if let (Some(mut returned), Some(current)) = (handler_return, terminal_page) {
-        if let Some(receipt) = returned.take_for_terminal_page(current) {
-            publish_win32k_handler_return(receipt);
-        }
+    let had_handler_return = handler_return.is_some();
+    let publication = if let (Some(mut returned), Some(current)) = (handler_return, terminal_page) {
+        returned.take_for_terminal_page(current)
+    } else {
+        None
+    };
+    if let Some(receipt) = publication {
+        publish_win32k_handler_return(receipt);
     }
+    trace_selected_win32k_return(b"terminal", ssn, header.dispatch_id, result,
+                             handler_owner, had_handler_return, terminal_page,
+                             publication.is_some());
     // Publish only after the original SSN returns. A nested dispatch may use the same shared
     // slot while this stack is suspended; this final write restores the exact parent's batch.
     write_volatile(
@@ -19374,7 +19397,7 @@ unsafe fn dispatch_ssn(
     let foreign_owner = owner.filter(|owner| owner.dispatch_id == dispatch_id && owner.ssn == ssn);
     let outcome = Win32kSsnOutcome::from_foreign_handler(ret, foreign_owner);
     trace_selected_win32k_return(b"foreign", ssn, dispatch_id, ret,
-                             foreign_owner, outcome.handler_return.is_some(), false);
+                             foreign_owner, outcome.handler_return.is_some(), None, false);
     outcome
 }
 
