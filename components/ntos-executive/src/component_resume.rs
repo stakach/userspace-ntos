@@ -177,6 +177,55 @@ pub(super) struct Candidate {
     pub(super) continuation: ComponentNativeContinuation,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PageResumeAdmission {
+    Ready,
+    /// Another exact dispatch owns the singleton publication. The selected frame and Reply
+    /// remain untouched, so a later pass can retry after that owner parks or completes.
+    Busy,
+    /// A missing/stale/uncertain page is handled by the existing physical refusal path.
+    Refused,
+}
+
+/// Scheduling observes the exact parked owner without consuming a page claim. The check is
+/// repeated just before begin_resume; the subsequent physical reacquire remains authoritative.
+unsafe fn page_resume_admission(pending: PendingComponentDispatch) -> PageResumeAdmission {
+    use nt_user_callback::{SharedPageReacquireReadiness as Readiness, SharedPageLeaseIdentity};
+    use PageResumeAdmission::{Busy, Ready, Refused};
+    let (dispatch, client, snapshot) = match pending {
+        PendingComponentDispatch::Provider(pending) =>
+            (pending.dispatch, pending.client, pending.shared_resume),
+        PendingComponentDispatch::Lpc(pending) =>
+            (pending.dispatch, pending.client, pending.shared_resume),
+        PendingComponentDispatch::ServiceWait(pending) => {
+            if !matches!(pending.direct_page_restore, win32k_glue::DirectSourcePageRestore::None) {
+                return if crate::service_sec_image::direct_source_page::restored_page_is_current(pending) {
+                    Ready
+                } else {
+                    Refused
+                };
+            }
+            (pending.snapshot.dispatch, pending.snapshot.client,
+                Some(pending.snapshot.shared_resume))
+        }
+        _ => return Ready,
+    };
+    let identity = SharedPageLeaseIdentity {
+        dispatch, client: win32k_glue::shared_page_client_identity(client),
+    };
+    // An older retained copy may predate a nested publication. It must still name the same
+    // owner; the physical reacquire chooses the authority's latest full parked snapshot.
+    if !snapshot.and_then(|page| page.lease_snapshot(client))
+        .is_some_and(|page| page.matches(identity)) {
+        return Refused;
+    }
+    match crate::win32k_shared_page_authority::reacquire_readiness(identity) {
+        Ok(Readiness::Ready) => Ready,
+        Ok(Readiness::Busy(_)) => Busy,
+        Err(_) => Refused,
+    }
+}
+
 unsafe fn eligible(
     pm: &nt_process::ProcessManager,
     continuation: ComponentNativeContinuation,
@@ -204,6 +253,7 @@ unsafe fn eligible(
                 }
             }
             reply_ready && client_ready
+                && page_resume_admission(hosted.pending) != PageResumeAdmission::Busy
         }
         ComponentNativeContinuation::Kernel(capture) => {
             kernel_provider_activation::wait_resume_is_eligible(pm, capture)

@@ -118,6 +118,10 @@ pub(crate) unsafe fn run_hosted(
             u64::from(reply_ready) | (u64::from(client_ready) << 1));
         return None;
     }
+    if page_resume_admission(continuation.pending) == PageResumeAdmission::Busy {
+        trace_preclaim_refusal(b"page-busy", trace_lane, trace_key, trace_owner, 0);
+        return None;
+    }
     // Reserve all handoff storage before entering a provider that may yield a callback.
     // Refusal leaves the selected source wait and its reply authority unchanged.
     let Ok(callback_transfer) = component_callback_transfer::CallbackTransfer::reserve() else {

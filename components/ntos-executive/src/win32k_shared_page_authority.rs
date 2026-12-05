@@ -172,6 +172,13 @@ pub(crate) fn parked_snapshot(identity: SharedPageLeaseIdentity) -> Option<Share
     transition(|authority| authority.parked_snapshot(identity))
 }
 
+/// Read-only scheduling hint. The physical restore must still reacquire under the lock.
+pub(crate) fn reacquire_readiness(
+    identity: SharedPageLeaseIdentity,
+) -> Result<nt_user_callback::SharedPageReacquireReadiness, SharedPageLeaseError> {
+    transition(|authority| authority.reacquire_readiness(identity))
+}
+
 /// Whether some dispatch holds the page (reserved, active, restoring or pinned).
 pub(crate) fn is_held() -> bool {
     transition(|authority| authority.is_held())
