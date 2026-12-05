@@ -7853,6 +7853,27 @@ unsafe fn hosted_device_create(device: u64, driver: u64, extension_size: u64) ->
     }
 }
 
+/// Read-only failure receipt for the native device API boundary. A failed Disk claim
+/// retry is downstream of the first post-claim failure; retain its actual cause.
+fn trace_hosted_device_api_refusal(
+    api: &[u8], stage: u64, a0: u64, a1: u64, a2: u64, status: i32,
+) {
+    static CREATE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+    static ATTACH_REFUSALS: AtomicU64 = AtomicU64::new(0);
+    let count = if api == b"attach" {
+        ATTACH_REFUSALS.fetch_add(1, Ordering::Relaxed)
+    } else {
+        CREATE_REFUSALS.fetch_add(1, Ordering::Relaxed)
+    };
+    if count >= 128 { return; }
+    print_str(b"[hosted-device-api-refusal] api="); print_str(api);
+    print_str(b" stage/a0/a1/a2/status=");
+    for value in [stage, a0, a1, a2] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"/0x"); print_hex(status as u32); print_str(b"\n");
+}
+
 unsafe fn hosted_device_attach(source: u64, target: u64, lower: u64) -> i32 {
     hosted_device_mutation(HOSTED_DEVICE_OP_ATTACH, source, target, lower, true)
         .map_or_else(|status| status, |_| STATUS_SUCCESS)
@@ -8686,6 +8707,8 @@ extern "win64" fn s_io_create_device(
 ) -> i32 {
     unsafe {
         if drv == 0 || dev_out == 0 {
+            trace_hosted_device_api_refusal(
+                b"create", 1, drv, name, u64::from(ext_size), STATUS_INVALID_PARAMETER);
             return STATUS_INVALID_PARAMETER;
         }
         write_unaligned(dev_out as *mut u64, 0);
@@ -8696,7 +8719,12 @@ extern "win64" fn s_io_create_device(
         } else if name != 0 {
             match unicode_string_parts(name) {
                 Some(parts) => Some(parts),
-                None => return 0xC000_000Du32 as i32, // STATUS_INVALID_PARAMETER
+                None => {
+                    let status = 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
+                    trace_hosted_device_api_refusal(
+                        b"create", 2, drv, name, u64::from(ext_size), status);
+                    return status;
+                }
             }
         } else {
             None
@@ -8720,6 +8748,8 @@ extern "win64" fn s_io_create_device(
         ) {
             Ok(projection) => projection,
             Err(status) => {
+                trace_hosted_device_api_refusal(
+                    b"create", 3, drv, name, u64::from(ext_size), status);
                 clear_shared_path_len(SH_DEVICE_NAME_LEN);
                 return status;
             }
@@ -8727,13 +8757,12 @@ extern "win64" fn s_io_create_device(
         let dev = projection.device_object();
         let (status, canonical_device_id) = hosted_device_create(dev, drv, ext_size as u64);
         if status < 0 || canonical_device_id == 0 {
+            let failure_status = if status < 0 { status } else { STATUS_INVALID_DEVICE_REQUEST };
+            trace_hosted_device_api_refusal(
+                b"create", 4, drv, dev, canonical_device_id, failure_status);
             crate::hosted_driver_projection::delete_hosted_device_projection(projection, pool_free);
             clear_shared_path_len(SH_DEVICE_NAME_LEN);
-            return if status < 0 {
-                status
-            } else {
-                STATUS_INVALID_DEVICE_REQUEST
-            };
+            return failure_status;
         }
         write_unaligned(dev_out as *mut u64, dev);
         let mut v = read_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *const u32) | V_DEVICE;
@@ -9501,9 +9530,15 @@ extern "win64" fn s_io_attach_device_to_device_stack(source: u64, target: u64) -
             source, target,
         ) {
             Some(lower) => lower,
-            None => return 0,
+            None => {
+                trace_hosted_device_api_refusal(
+                    b"attach", 1, source, target, 0, STATUS_INVALID_PARAMETER);
+                return 0;
+            }
         };
-        if hosted_device_attach(source, target, lower) != STATUS_SUCCESS {
+        let status = hosted_device_attach(source, target, lower);
+        if status != STATUS_SUCCESS {
+            trace_hosted_device_api_refusal(b"attach", 2, source, target, lower, status);
             crate::hosted_driver_projection::detach_hosted_device_projection(lower);
             return 0;
         }
