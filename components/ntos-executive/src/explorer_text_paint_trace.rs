@@ -186,6 +186,7 @@ pub(crate) unsafe fn batch_witness_provider_post(
     emit(format_args!("[explorer-text-paint] phase=batch-provider-post dispatch={} result={}",
         pre_page.dispatch_id, match result {
             GdiBatchPostFlushComparison::Normalized => "normalized",
+            GdiBatchPostFlushComparison::NorectUncleared => "norect-uncleared",
             GdiBatchPostFlushComparison::PdyLost => "pdy-lost",
             GdiBatchPostFlushComparison::PayloadChanged => "payload-changed",
             GdiBatchPostFlushComparison::Refused => "refused",

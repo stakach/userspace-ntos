@@ -4695,6 +4695,8 @@ mod gdi_batch_tests {
             exact_provider_page(), CLIENT_TEB, 0, 0, 0, bytes,
         );
         assert_eq!(compare(&after), GdiBatchPostFlushComparison::Normalized);
+        assert_eq!(compare(&before), GdiBatchPostFlushComparison::NorectUncleared,
+            "LiberNT can skip a text record without clearing its NORECT bit");
 
         // Losing ETO_PDY is a distinct clue from damaged Dx/string bytes.
         let mut pdy_lost = after.clone();

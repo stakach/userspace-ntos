@@ -134,6 +134,17 @@ fn exact_owned_hdc_clip_box_is_read_after_batch_flush_before_end_paint() {
 
 #[test]
 fn post_flush_batch_observer_is_bounded_and_bound_to_the_same_provider_page() {
+    let owner = PROVIDER.split("let authenticated_page_owner = ||")
+        .nth(1).expect("provider page authority")
+        .split("let mut flushed_records = 0u32;")
+        .next().expect("batch boundary");
+    ordered(owner, &["header.matches_dispatch_identity(",
+        "let expected = nt_user_callback::ProviderPageIdentity",
+        "current_provider_page_identity(expected, request)",
+        "current != expected",
+        "SH_REQ_CLIENT_TEB",
+        "Some(current)"]);
+
     let dispatch = PROVIDER.split("let mut flushed_records = 0u32;")
         .nth(1).expect("user batch flush path")
         .split("let callback_flushes = ").next().expect("next dispatch stage");

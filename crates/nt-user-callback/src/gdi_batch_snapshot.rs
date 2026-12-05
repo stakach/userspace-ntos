@@ -16,6 +16,7 @@ pub enum GdiBatchSnapshotComparison {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GdiBatchPostFlushComparison {
     Normalized,
+    NorectUncleared,
     PdyLost,
     PayloadChanged,
     Refused,
@@ -172,6 +173,7 @@ impl GdiBatchSnapshot {
         const ETO_PDY: u32 = 0x2000;
         const OPTIONS_OFFSET: usize = 0x20;
         let mut text_seen = false;
+        let mut norect_uncleared = false;
         let mut payload_changed = false;
         let mut pdy_lost = false;
         walk_gdi_batch(&self.bytes, self.offset, self.count, |record| {
@@ -194,7 +196,9 @@ impl GdiBatchSnapshot {
             if observed_options == normalized {
                 return;
             }
-            if original_options & ETO_PDY != 0 && observed_options == normalized & !ETO_PDY {
+            if observed_options == original_options && original_options & GDIBS_NORECT != 0 {
+                norect_uncleared = true;
+            } else if original_options & ETO_PDY != 0 && observed_options == normalized & !ETO_PDY {
                 pdy_lost = true;
             } else {
                 payload_changed = true;
@@ -206,6 +210,8 @@ impl GdiBatchSnapshot {
             GdiBatchPostFlushComparison::PayloadChanged
         } else if pdy_lost {
             GdiBatchPostFlushComparison::PdyLost
+        } else if norect_uncleared {
+            GdiBatchPostFlushComparison::NorectUncleared
         } else {
             GdiBatchPostFlushComparison::Normalized
         }

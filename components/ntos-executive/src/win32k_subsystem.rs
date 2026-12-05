@@ -17972,8 +17972,8 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     if read_volatile(t as *const u64) == 0 {
         write_volatile(t as *mut u64, ethread);
     }
-    // Recheck this same physical owner after the batch callout as before. A preflush
-    // diagnostic may inspect it, but cannot authorize the later handler dispatch.
+    // Re-audit the shared page on each observation. The batch callout can nest;
+    // the entry header alone cannot prove the current request still belongs to it.
     let authenticated_page_owner = || registered_provider_wait_domain().and_then(|provider| {
         if !header.matches_dispatch_identity(
             header.dispatch_id, header.client_pi, thread_id, header.client_badge,
@@ -17993,7 +17993,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         {
             return None;
         }
-        Some(nt_user_callback::ProviderPageIdentity {
+        let expected = nt_user_callback::ProviderPageIdentity {
             dispatch_id: header.dispatch_id,
             ssn,
             client_pi: header.client_pi,
@@ -18003,7 +18003,14 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             client_badge: header.client_badge,
             provider_domain: provider.domain,
             provider_generation: provider.generation,
-        })
+        };
+        let current = current_provider_page_identity(expected, request)?;
+        if current != expected || read_volatile(
+            (WIN32K_SHARED_VADDR + SH_REQ_CLIENT_TEB) as *const u64) != client_teb
+        {
+            return None;
+        }
+        Some(current)
     });
     // KiSystemCallHandler flushes the current user's GDI batch before calling the requested
     // win32k SSDT entry. Both effects belong to one physical dispatch so a callback, fault, or
@@ -18240,7 +18247,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     // A nested root call can restore an older page after the foreign handler returned. Carry
     // that handler's one-shot proof on this stack until the original page is current again.
     let terminal_page = if handler_return.is_some() {
-        handler_owner.and_then(|owner| terminal_provider_page_identity(owner, request))
+        handler_owner.and_then(|owner| current_provider_page_identity(owner, request))
     } else {
         None
     };
@@ -19282,8 +19289,9 @@ impl Win32kSsnOutcome {
     }
 }
 
-/// Compare the restored physical page with the stack-local caller before writing a receipt.
-unsafe fn terminal_provider_page_identity(
+/// Read the current physical request page against the stack-local owner. The
+/// caller decides whether a matching page authorizes a diagnostic or a receipt.
+unsafe fn current_provider_page_identity(
     owner: nt_user_callback::ProviderPageIdentity,
     request: u64,
 ) -> Option<nt_user_callback::ProviderPageIdentity> {
