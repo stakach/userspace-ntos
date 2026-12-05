@@ -649,16 +649,22 @@ class InteractionRunner:
         else:
             if self.search_surface is None:
                 raise RuntimeError("verified search edit click has no surface check")
-            previous, digest = baseline
+            previous, digest, _rect = baseline
             proof = self.search_surface(previous, digest, frame)
         self._require_exact_target_frame(proof, frame, "search-edit")
+        if proof.passed and proof.search_rect is None:
+            raise RuntimeError("search-edit proof has no pixel geometry")
+        same_rect = baseline is None or proof.search_rect == baseline[2]
+        visible = proof.passed and same_rect
+        error = (proof.error if same_rect else "search edit geometry changed")
         self._record({"event": "target-visibility", "step": self.index + 1,
                       "target": "search-edit", "file": frame,
-                      "passed": proof.passed, "image_sha256": proof.image_sha256,
-                      "error": proof.error})
+                      "passed": visible, "image_sha256": proof.image_sha256,
+                      "search_rect": list(proof.search_rect) if proof.search_rect else None,
+                      "error": error})
         if proof.fatal:
             raise RuntimeError(proof.error or "search-edit proof failed")
-        return proof.passed, proof.image_sha256
+        return visible, proof.image_sha256, proof.search_rect if visible else None
 
     def _rearm_command_prompt_search(self, frame):
         self._rearm_search_sequence(frame, "start-menu",
@@ -802,11 +808,17 @@ class InteractionRunner:
             return None
         search_edit_baseline = None
         if step.name == "search-focus":
-            visible, digest = self._search_edit_visible(baseline)
+            visible, digest, rect = self._search_edit_visible(baseline)
             if not visible:
                 self._rearm_search_edit(baseline)
                 return None
-            search_edit_baseline = (baseline, digest)
+            search_edit_baseline = (baseline, digest, rect)
+            if text_edit:
+                left, top, right, bottom = rect
+                if not (left + 4 <= target[0] < right - 4
+                        and top + 12 < bottom - 4):
+                    raise RuntimeError("search edit has no safe click point")
+                target = (target[0], top + 12)
         if skip_if_ready:
             if step.name not in self.checks:
                 raise RuntimeError("conditional click requires a visual readiness check")
@@ -820,7 +832,7 @@ class InteractionRunner:
                     baseline = f"{prefix}-focus-precheck-{attempt}.ppm"
                     self.capture(baseline)
                 if search_edit_baseline is not None and attempt > 1:
-                    visible, _digest = self._search_edit_visible(
+                    visible, _digest, _rect = self._search_edit_visible(
                         baseline, search_edit_baseline)
                     if not visible:
                         self._rearm_search_edit(baseline)
@@ -865,7 +877,7 @@ class InteractionRunner:
                 self._rearm_command_prompt_search(name)
                 return None
             if search_edit_baseline is not None:
-                visible, _digest = self._search_edit_visible(name, search_edit_baseline)
+                visible, _digest, _rect = self._search_edit_visible(name, search_edit_baseline)
                 if not visible:
                     self._rearm_search_edit(name)
                     return None

@@ -647,6 +647,64 @@ class VisualProofTests(unittest.TestCase):
             covered.write_bytes(gzip.decompress(covered_fixture.read_bytes()))
             self.assertFalse(partial_ocr(covered).passed)
 
+    def test_saved_shifted_start_search_edit_requires_its_real_visible_surface(self):
+        # KVM 47460221596 probe 05: the full Start panel and search edit are
+        # visible, but the edit moved from y678..707 to y694..723. The recorded
+        # OCR read the placeholder as "\\s a ch" and the old crop as "~".
+        fixtures = Path(__file__).parent / "fixtures"
+        shifted_fixture = fixtures / "start_menu_shifted_47460221596.ppm.gz"
+        old_fixture = fixtures / "start_menu_partial_47109683574.ppm.gz"
+        covered_fixture = (fixtures / "start_search_occlusion_47092037439" /
+                           "search-occluded.ppm.gz")
+        with tempfile.TemporaryDirectory() as directory:
+            for label, fixture, digest, full_ocr, crop_ocr, expected in (
+                ("shifted", shifted_fixture,
+                 "2b59d95150c64a2f1c89d63dddd775ba81e13e137ae19ce827c348496a6233c0",
+                 "All Programs\n\\s a ch programs and files\n", "~\n", True),
+                ("old", old_fixture,
+                 "26d1a393c7c8a4ed389cf4a0c81ba6eebb1df71790585a8505aff49079f6f2a2",
+                 "All Programs\nIse rh programs and files\n",
+                 "Se r h programs and files\n", True),
+                ("console-covered", covered_fixture, None,
+                 "All Programs\nSearch programs and files\n",
+                 "Search programs and files\n", False),
+            ):
+                with self.subTest(frame=label):
+                    image = Path(directory) / f"{label}.ppm"
+                    image.write_bytes(gzip.decompress(fixture.read_bytes()))
+                    if digest is not None:
+                        self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                        ocr.side_effect = [
+                            subprocess.CompletedProcess([], 0, full_ocr, ""),
+                            subprocess.CompletedProcess([], 0, crop_ocr, ""),
+                        ]
+                        proof = prove_start_menu_search_box(image)
+                    self.assertEqual(proof.passed, expected, proof.error)
+
+    def test_saved_start_search_edit_geometry_owns_the_next_click(self):
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            ("start_menu_shifted_47460221596.ppm.gz", (12, 694, 239, 724)),
+            ("start_menu_partial_47109683574.ppm.gz", (12, 678, 239, 708)),
+            ("start_search_occlusion_47092037439/search-occluded.ppm.gz", None),
+        )
+        locate = getattr(ci_kvm_visual_proof, "locate_start_search_edit", None)
+        self.assertIsNotNone(locate, "the visual owner must locate the real edit")
+        for name, expected in cases:
+            with self.subTest(frame=name):
+                data = gzip.decompress((fixtures / name).read_bytes())
+                _, dimensions, _, pixels = data.split(b"\n", 3)
+                width, height = map(int, dimensions.split())
+                rect = locate(width, height, pixels)
+                self.assertEqual(rect, expected)
+                if rect is not None:
+                    left, top, right, bottom = rect
+                    self.assertTrue(left < 100 < right and top < top + 12 < bottom)
+                    if top == 694:
+                        self.assertFalse(top < 690 < bottom,
+                                         "the former text click is above the shifted edit")
+
     def test_small_foreground_overlay_at_search_click_point_is_rejected(self):
         fixture = (Path(__file__).parent / "fixtures" /
                    "start_menu_partial_47109683574.ppm.gz")
@@ -735,8 +793,11 @@ class VisualProofTests(unittest.TestCase):
     def test_shell_search_proofs_retain_original_frame_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / "native-kvm-interact-03-command-prompt-search.ppm"
-            image.write_bytes(b"P6\n1 1\n255\n\0\0\0")
+            image.write_bytes(gzip.decompress((Path(__file__).parent / "fixtures" /
+                "search_command_46778547221.ppm.gz").read_bytes()))
             expected_sha = hashlib.sha256(image.read_bytes()).hexdigest()
+            invalid_image = Path(directory) / "invalid-command-prompt-search.ppm"
+            invalid_image.write_bytes(b"P6\n1 1\n255\n\0\0\0")
             menu_image = Path(directory) / "native-kvm-interact-03-start-menu.ppm"
             menu_image.write_bytes(gzip.decompress((Path(__file__).parent / "fixtures" /
                 "start_menu_partial_47109683574.ppm.gz").read_bytes()))
@@ -748,6 +809,11 @@ class VisualProofTests(unittest.TestCase):
                 menu = prove_start_menu_search_box(menu_image)
                 self.assertTrue(menu.passed)
                 self.assertEqual(menu.image_sha256, menu_sha)
+                # OCR alone cannot authorize a query crop from a frame with
+                # no visible, pixel-backed Start search edit.
+                ocr.return_value = subprocess.CompletedProcess(
+                    [], 0, "2) Command Prompt\nUser\nShut down\n", "")
+                self.assertFalse(prove_command_prompt_search_result(invalid_image).passed)
                 ocr.side_effect = [
                     # Full-frame OCR from run 45446936802 mangled the tiny
                     # edit text, while the same frame's crop reads command.
