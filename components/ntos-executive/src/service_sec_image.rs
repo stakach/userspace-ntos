@@ -61,6 +61,8 @@ use hosted_quiesce::dump_all_hosted_thread_quiesce;
 
 #[path = "component_continuation.rs"]
 mod component_continuation;
+#[path = "component_direct_source_page.rs"]
+pub(crate) mod direct_source_page;
 pub(crate) use component_continuation::HostedContinuationDestination;
 use component_continuation::{HostedNativeContinuation,
     PendingComponentDispatch, PendingNestedTerminalDispatch,

@@ -43,7 +43,7 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
 pub(crate) use pending_dispatch::{
     shared_page_client_identity, try_capture_exact_shared_resume_snapshot,
     select_and_restore_shared_resume_snapshot,
-    select_and_restore_claimed_receive_snapshot,
+    select_and_restore_claimed_page_snapshot,
     select_and_restore_shared_resume_snapshot_outcome, SharedResumeSelection,
     RootMaintenanceReceivePage, RootMaintenancePagePhase, RootMaintenancePageError,
     settle_root_maintenance_pump_page,
@@ -62,6 +62,7 @@ pub(crate) use pending_dispatch::{
     TakenRootIngressDispatch,
     take_pending_root_ingress_dispatch, restore_pending_root_ingress_dispatch,
     PendingServiceWaitDispatch, ServiceWaitYield, take_pending_service_wait_dispatch,
+    DirectSourcePageRestore,
     KernelJobPublication, park_kernel_job_publication, restore_kernel_job_publication,
     restore_pending_service_wait_dispatch,
     PendingRootMaintenanceDispatch, RootMaintenanceYield, take_pending_root_maintenance_dispatch,
@@ -5254,6 +5255,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, dispatch: pending.dispatch, client: pending.client,
@@ -5394,6 +5396,7 @@ pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, shared_resume: capture_shared_resume_snapshot(dispatch, client), ..snapshot
@@ -5566,6 +5569,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return LpcWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, dispatch: pending.dispatch, client: pending.client,
@@ -6527,6 +6531,7 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         };
         let callback_token = completed_frame.external_token();
         let pending = PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump: component, channel, dispatch: dispatch_context,
@@ -8771,6 +8776,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
         core::ptr::write(core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH),
             Some(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
                 yielded,
                 snapshot: SuspendedPumpSnapshot {
                     pump: pr, channel: ch,

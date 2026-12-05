@@ -64,7 +64,7 @@ struct Claim;
 struct CallbackTransfer;
 
 enum SharedResumeSelection { Applied, RefusedNoEffect, Indeterminate { selected: bool } }
-fn select_and_restore_claimed_receive_snapshot(
+fn select_and_restore_claimed_page_snapshot(
     _snapshot: u64, _dispatch: u64, _client: u64, _claim: &Claim,
 ) -> SharedResumeSelection {
     CLAIM_READS.fetch_add(1, Ordering::SeqCst);

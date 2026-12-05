@@ -862,7 +862,7 @@ pub(crate) mod hosted_sync_relations;
 #[path = "hosted_kernel_win32k_buffered_ioctl.rs"]
 mod hosted_kernel_win32k_buffered_ioctl;
 #[path = "hosted_kernel_win32k_source_ioctl.rs"]
-mod hosted_kernel_win32k_source_ioctl;
+pub(crate) mod hosted_kernel_win32k_source_ioctl;
 pub(crate) use hosted_kernel_win32k_source_ioctl::{
     NestedIoctlKey, NestedIoctlSelection, NestedIoctlTerminalStep,
     selected_nested_terminal_dispatch_matches,

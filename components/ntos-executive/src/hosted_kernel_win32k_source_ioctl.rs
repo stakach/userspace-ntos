@@ -93,8 +93,9 @@ pub(crate) enum NestedIoctlTerminalStep {
     Indeterminate,
 }
 
-/// The source Work retired its Reply and resource owners after a validated terminal ACK.
-/// Only this move-only result can be considered a completed local child by a parent checkpoint.
+/// A move-only validated terminal ACK after the source Work committed its Reply and resources.
+/// Selected nested Work retires before handing this to its parent checkpoint; direct Work keeps
+/// its service owner until the exact parked page is restored and acknowledged.
 pub(crate) struct SettledIoctlTerminal {
     key: NestedIoctlKey,
     ack: super::hosted_source_terminal_packet::ValidatedTerminalAck,
@@ -102,15 +103,16 @@ pub(crate) struct SettledIoctlTerminal {
 
 impl SettledIoctlTerminal {
     pub(crate) fn key(&self) -> NestedIoctlKey { self.key }
+    fn into_ack(self) -> super::hosted_source_terminal_packet::ValidatedTerminalAck { self.ack }
     pub(crate) fn packet(&self) -> nt_io_manager::source_terminal::TerminalPacketIdentity {
         self.ack.packet()
     }
 }
 
-// SAFETY: the only constructor is in exact redrive after `Work::advance` returns done. For an
-// inline IOCTL, that requires a decoded matching terminal ACK, origin commit, Reply ACK, resource
-// release, and retirement of the same route/dispatch/Reply/token/source ticket. The ACK alone
-// never implements this trait and cannot authorize parent restoration.
+// SAFETY: the selected nested path constructs this only after `Work::advance` returns done.
+// That path requires a decoded matching terminal ACK, origin commit, Reply ACK, resource release,
+// and retirement of the same route/dispatch/Reply/token/source ticket. The direct path constructs
+// it before retirement and passes it only to the separate exact ServiceWait page boundary.
 unsafe impl nt_component_suspension::NestedPreEntryChildReceipt<NestedIoctlKey>
     for SettledIoctlTerminal
 {
@@ -371,6 +373,7 @@ struct Work {
     cancellation_terminal: bool,
     resources_claimed: bool,
     resources_committed: bool,
+    awaiting_page_handoff: bool,
     indeterminate: bool,
 }
 
@@ -681,7 +684,8 @@ unsafe fn finish_capture(
         origin_committed: false, discarding: false,
         event_claimed: false, event_signaled: false, event_barrier: None, ack_claimed: false,
         cancel_requested: false, cancellation_terminal: false,
-        resources_claimed: false, resources_committed: false, indeterminate: false,
+        resources_claimed: false, resources_committed: false,
+        awaiting_page_handoff: false, indeterminate: false,
     };
     if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -1638,7 +1642,11 @@ impl Work {
         true
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool) -> bool {
+        // A direct child with a validated terminal cannot retire its service owner until the
+        // exact parked parent's page has been physically restored. The selected nested path
+        // carries its own move-only parent checkpoint and is unaffected.
+        if self.awaiting_page_handoff { return false; }
         if runtime::retained_service_owner_stopped(self.route, self.dispatch, self.reply, self.token) {
             return self.finish_stopped(handler);
         }
@@ -1732,6 +1740,10 @@ impl Work {
             || !self.accept_terminal_ack() || !self.commit_terminal(handler)) {
             return false;
         }
+        if direct && self.terminal_ack_receipt.is_some() {
+            self.awaiting_page_handoff = true;
+            return false;
+        }
         self.retire()
     }
 }
@@ -1808,7 +1820,7 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
         .expect("preflight nested Work exclusion");
     let before_attempt = work.terminal_packet.as_ref()
         .map_or(0, |packet| packet.dispatch_observation().0);
-    let done = work.advance(handler);
+    let done = work.advance(handler, false);
     let observation = work.terminal_packet.as_ref().map(|packet| packet.dispatch_observation());
     let step = if work.indeterminate
         || work.terminal_packet.as_ref().is_some_and(|packet| packet.indeterminate()) {
@@ -1839,9 +1851,8 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
     (selection, step)
 }
 
-/// A direct Work can retire without the selected path's move-only Settled receipt. Record
-/// its terminal ACK and exact source owner before the Work is dropped; this is never authority
-/// to restore a parent page or publish a Reply.
+/// Record a direct Work only after its exact child settlement restored the retained parent
+/// page and permitted source-owner retirement. The ACK has moved to that handoff by then.
 unsafe fn trace_direct_terminal_done(
     work: &Work, nested_ready_only: bool,
 ) {
@@ -1887,7 +1898,40 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push(index);
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     let before = work.progress_state();
-    let done = work.advance(handler);
+    let mut done = if work.awaiting_page_handoff { false }
+        else { work.advance(handler, true) };
+    if work.awaiting_page_handoff && !work.indeterminate {
+        // The Work's physical effects are finished, but its service owner is not retired.
+        // A Busy page claim retains this same Work and ACK; no retry may re-enter advance.
+        if !work.terminal_acknowledged || !work.reply_acked || !work.resources_committed
+            || work.discarding || work.cancellation_terminal
+        {
+            work.indeterminate = true;
+        } else if let (Some(key), Some(ack)) =
+            (work.nested_terminal_key(), work.terminal_ack_receipt.take())
+        {
+            let settled = SettledIoctlTerminal { key, ack };
+            match crate::service_sec_image::direct_source_page::settle_direct_source_ioctl_terminal(
+                settled,
+            ) {
+                crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Applied => {
+                    work.awaiting_page_handoff = false;
+                    done = work.retire();
+                }
+                crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Retry(
+                    settled,
+                ) => work.terminal_ack_receipt = Some(settled.into_ack()),
+                crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Fenced(
+                    settled,
+                ) => {
+                    work.terminal_ack_receipt = Some(settled.into_ack());
+                    work.indeterminate = true;
+                }
+            }
+        } else {
+            work.indeterminate = true;
+        }
+    }
     let progressed = done || before != work.progress_state();
     if done { trace_direct_terminal_done(&work, nested_ready_only); }
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }

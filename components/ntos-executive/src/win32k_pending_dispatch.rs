@@ -65,10 +65,21 @@ pub(crate) struct SuspendedPumpSnapshot {
     pub arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DirectSourcePageRestore {
+    None,
+    /// The exact Work retains its one-shot ACK while this parent owns the restore attempt.
+    InFlight(crate::driver_launch::hosted_kernel_win32k_source_ioctl::NestedIoctlKey),
+    /// The physical saved page was restored and acknowledged before the Work retired.
+    Applied(crate::driver_launch::hosted_kernel_win32k_source_ioctl::NestedIoctlKey),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PendingServiceWaitDispatch {
     pub yielded: ServiceWaitYield,
     pub snapshot: SuspendedPumpSnapshot,
+    /// A later ServiceWait resume must use the already active publication once, not reacquire it.
+    pub direct_page_restore: DirectSourcePageRestore,
 }
 
 pub(super) static mut SERVICE_WAIT_PENDING_DISPATCH: Option<PendingServiceWaitDispatch> = None;
@@ -909,14 +920,13 @@ pub(crate) unsafe fn select_and_restore_shared_resume_snapshot_outcome(
     }
 }
 
-/// The Receive boundary already took its exclusive page claim before moving the child permit
-/// and parent Reply. Consume that exact claim here; reacquiring would refuse our own Restoring
-/// state after the parent had already been physically restored.
-pub(crate) unsafe fn select_and_restore_claimed_receive_snapshot(
+/// The caller already took an exclusive page claim before moving its child settlement or
+/// parent Reply. Consume that exact claim here; reacquiring would refuse our own Restoring state.
+pub(crate) unsafe fn select_and_restore_claimed_page_snapshot(
     snapshot: SharedResumeSnapshot,
     dispatch: nt_user_callback::DispatchContext,
     client: Win32kClientContext,
-    claim: &crate::win32k_shared_page_authority::ReceivePageClaim,
+    claim: &crate::win32k_shared_page_authority::ParkedPageClaim,
 ) -> SharedResumeSelection {
     let identity = nt_user_callback::SharedPageLeaseIdentity {
         dispatch, client: shared_page_client_identity(client),

@@ -295,6 +295,7 @@ pub(crate) unsafe fn run_hosted(
                 },
                 win32k_glue::ServiceWaitPumpCompletion::ResumeRefused(status) =>
                     ComponentPumpCompletion::ResumeRefused(status),
+                win32k_glue::ServiceWaitPumpCompletion::Fenced => return None,
                 win32k_glue::ServiceWaitPumpCompletion::ServiceReparked(pending) =>
                     ComponentPumpCompletion::Reparked(PendingComponentDispatch::ServiceWait(pending)),
                 win32k_glue::ServiceWaitPumpCompletion::ReceiveReparked(pending) =>

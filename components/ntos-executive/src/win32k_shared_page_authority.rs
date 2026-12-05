@@ -58,15 +58,15 @@ pub(crate) fn reacquire(
     transition(|authority| authority.reacquire(identity))
 }
 
-/// A parked Receive's exclusive page claim. Keeping this value means the authority remains
+/// An exact parked dispatch's exclusive page claim. Keeping this value means the authority remains
 /// Restoring; dropping it cannot silently release a page after an uncertain native effect.
-#[must_use = "carry the exact page claim through the Receive boundary"]
-pub(crate) struct ReceivePageClaim {
+#[must_use = "carry the exact page claim through the restore boundary"]
+pub(crate) struct ParkedPageClaim {
     identity: SharedPageLeaseIdentity,
     snapshot: SharedPageSnapshot,
 }
 
-impl ReceivePageClaim {
+impl ParkedPageClaim {
     pub(crate) fn identity(&self) -> SharedPageLeaseIdentity { self.identity }
     pub(crate) fn snapshot(&self) -> SharedPageSnapshot { self.snapshot }
     pub(crate) fn into_snapshot(self) -> SharedPageSnapshot { self.snapshot }
@@ -88,13 +88,13 @@ impl ReceivePageClaim {
     }
 }
 
-// Only one Receive may own the physical page. If a snapshot mismatch cannot be returned to
+// Only one dispatch may own the physical page. If a snapshot mismatch cannot be returned to
 // Parked, retain its exact claim here so a refused admission never drops the restoring owner.
-static mut FENCED_RECEIVE_CLAIM: Option<ReceivePageClaim> = None;
+static mut FENCED_PARKED_PAGE_CLAIM: Option<ParkedPageClaim> = None;
 
-fn retain_fenced_receive_claim(claim: ReceivePageClaim) {
+pub(crate) fn fence_page_claim(claim: ParkedPageClaim) {
     let _guard = AuthorityGuard::acquire();
-    let fenced = unsafe { &mut *core::ptr::addr_of_mut!(FENCED_RECEIVE_CLAIM) };
+    let fenced = unsafe { &mut *core::ptr::addr_of_mut!(FENCED_PARKED_PAGE_CLAIM) };
     if fenced.is_none() {
         *fenced = Some(claim);
     } else {
@@ -107,33 +107,33 @@ fn retain_fenced_receive_claim(claim: ReceivePageClaim) {
 /// Busy is normal page contention. Rejected has no claim; Fenced means a claim was taken but
 /// the exact no-effect rollback failed, so no caller may attempt another page write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReceivePageClaimRefusal {
+pub(crate) enum ParkedPageClaimRefusal {
     Busy,
     Rejected(SharedPageLeaseError),
     Fenced(SharedPageLeaseError),
 }
 
-/// Take the exact parked Receive page before consuming its child settlement or parent handle.
+/// Take the exact parked page before consuming child settlement or parent return authority.
 /// A mismatched saved publication is returned only after an exact no-effect rollback; an
 /// uncertain rollback leaves the authority fenced and is reported separately.
-pub(crate) fn claim_parked_receive(
+pub(crate) fn claim_parked_page(
     identity: SharedPageLeaseIdentity,
     expected: SharedPageSnapshot,
-) -> Result<ReceivePageClaim, ReceivePageClaimRefusal> {
+) -> Result<ParkedPageClaim, ParkedPageClaimRefusal> {
     let snapshot = match reacquire(identity) {
         Ok(snapshot) => snapshot,
-        Err(SharedPageLeaseError::NotTop) => return Err(ReceivePageClaimRefusal::Busy),
-        Err(error) => return Err(ReceivePageClaimRefusal::Rejected(error)),
+        Err(SharedPageLeaseError::NotTop) => return Err(ParkedPageClaimRefusal::Busy),
+        Err(error) => return Err(ParkedPageClaimRefusal::Rejected(error)),
     };
-    let claim = ReceivePageClaim { identity, snapshot };
+    let claim = ParkedPageClaim { identity, snapshot };
     if claim.matches(identity, expected) && snapshot.matches(identity) {
         return Ok(claim);
     }
     match claim.return_no_effect() {
-        Ok(()) => Err(ReceivePageClaimRefusal::Rejected(SharedPageLeaseError::WrongSnapshot)),
+        Ok(()) => Err(ParkedPageClaimRefusal::Rejected(SharedPageLeaseError::WrongSnapshot)),
         Err((error, claim)) => {
-            retain_fenced_receive_claim(claim);
-            Err(ReceivePageClaimRefusal::Fenced(error))
+            fence_page_claim(claim);
+            Err(ParkedPageClaimRefusal::Fenced(error))
         }
     }
 }

@@ -896,7 +896,7 @@ pub(crate) unsafe fn undelivered_root_parent_candidate(
 /// settlement. Neither resource can be recreated after the Receive frame starts resuming.
 #[must_use = "retain with the physical Receive parent until page restoration acknowledges"]
 pub(crate) struct ReceiveResources {
-    pub(crate) page_claim: crate::win32k_shared_page_authority::ReceivePageClaim,
+    pub(crate) page_claim: crate::win32k_shared_page_authority::ParkedPageClaim,
     pub(crate) callback_transfer: crate::service_sec_image::GuiCallbackTransfer,
 }
 
@@ -1455,7 +1455,7 @@ pub(crate) unsafe fn quarantine_claimed_receive_parent(
 pub(crate) unsafe fn with_restored_receive_page_claim<T>(
     ticket: NestedRestoreTicket,
     key: ReceivePageProgressKey,
-    use_claim: impl FnOnce(&crate::win32k_shared_page_authority::ReceivePageClaim) -> T,
+    use_claim: impl FnOnce(&crate::win32k_shared_page_authority::ParkedPageClaim) -> T,
 ) -> Result<T, Error> {
     let parent = (&*core::ptr::addr_of!(PARENTS))
         .get(ticket.index).and_then(Option::as_ref).ok_or(Error::Admission)?;

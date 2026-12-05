@@ -127,6 +127,8 @@ pub(crate) enum ServiceWaitPumpCompletion {
     CaptureRefused(PendingServiceWaitDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     /// The continuation's authority was refused before anything reached the provider.
     ResumeRefused(i32),
+    /// A direct source child or physical restore has an uncertain effect. Keep both owners.
+    Fenced,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +230,7 @@ pub(crate) unsafe fn settle_nested_restore_result(
                     nt_process::STATUS_INVALID_PARAMETER);
             };
             return NestedRestorePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
                 yielded,
                 snapshot: SuspendedPumpSnapshot {
                     shared_resume: snapshot.shared_resume,
@@ -1468,6 +1471,7 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
         };
         return RootMaintenancePumpReturn { reply_cap, completion:
             RootMaintenancePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, callback_token: None,
@@ -1564,6 +1568,7 @@ pub(crate) unsafe fn classify_root_ingress_unwind_result(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return Ok(RootIngressUnwindPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, callback_token: None,
@@ -1658,7 +1663,7 @@ unsafe fn restore_claimed_receive_page(
         }
     };
     let page = runtime::nested::with_restored_receive_page_claim(ticket, key, |claim| {
-        select_and_restore_claimed_receive_snapshot(
+        select_and_restore_claimed_page_snapshot(
             pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
             claim,
         )
@@ -1736,6 +1741,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return ReceivePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel,
@@ -1825,6 +1831,7 @@ pub(crate) unsafe fn trace_callback_service_wait_resumed(
         ServiceWaitPumpCompletion::Restored(Provider::Failed(_)) => 8,
         ServiceWaitPumpCompletion::Restored(Provider::NestedSourceDeferred) => 9,
         ServiceWaitPumpCompletion::ResumeRefused(_) => 10,
+        ServiceWaitPumpCompletion::Fenced => 11,
     };
     print_str(b"[callback-return-service-wait] stage=resumed sample/dispatch/ssn/pi/tid/lane/service-token/callback-token/outcome=");
     for value in [sample, dispatch.dispatch_id, dispatch.ssn, client.pi as u64, client.tid,
@@ -1836,7 +1843,7 @@ pub(crate) unsafe fn trace_callback_service_wait_resumed(
 }
 
 pub(crate) unsafe fn resume_suspended_service_wait_component(
-    pending: PendingServiceWaitDispatch,
+    mut pending: PendingServiceWaitDispatch,
 ) -> ServiceWaitPumpCompletion {
     let nested = pending.snapshot.callback_token.is_some();
     // Authenticate before selecting a client window or restoring the shared page, so a stale
@@ -1854,9 +1861,21 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
         }
         return ServiceWaitPumpCompletion::ResumeRefused(status as i32);
     }
-    let (selected, restored) = select_and_restore_shared_resume_snapshot(
-        pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
-    );
+    let (selected, restored) = match pending.direct_page_restore {
+        DirectSourcePageRestore::None => select_and_restore_shared_resume_snapshot(
+            pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
+        ),
+        DirectSourcePageRestore::Applied(_) => {
+            if !crate::service_sec_image::direct_source_page::restored_page_is_current(pending) {
+                return ServiceWaitPumpCompletion::Fenced;
+            }
+            // The one-shot direct restore is consumed by this actual continuation entry.
+            // Any later repark captures a new physical page and must restore it separately.
+            pending.direct_page_restore = DirectSourcePageRestore::None;
+            (true, true)
+        }
+        DirectSourcePageRestore::InFlight(_) => return ServiceWaitPumpCompletion::Fenced,
+    };
     if !restored {
         static SERVICE_RESTORE_FAILURES: AtomicU64 = AtomicU64::new(0);
         if SERVICE_RESTORE_FAILURES.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1907,6 +1926,7 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return ServiceWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, callback_token: pending.snapshot.callback_token,

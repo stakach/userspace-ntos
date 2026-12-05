@@ -44,12 +44,12 @@ fn ordinary_redrive_cannot_consume_a_claimed_receive() {
 
 #[test]
 fn failed_preclaim_rollback_retains_the_exact_page_claim() {
-    let begin = AUTHORITY.find("fn claim_parked_receive(").unwrap();
+    let begin = AUTHORITY.find("fn claim_parked_page(").unwrap();
     let end = AUTHORITY[begin..].find("pub(crate) fn acknowledge_restore(").unwrap() + begin;
     let claim = &AUTHORITY[begin..end];
-    assert!(claim.contains("retain_fenced_receive_claim(claim)"),
+    assert!(claim.contains("fence_page_claim(claim)"),
         "a failed exact rollback may not drop the move-only Restoring claim");
-    assert!(AUTHORITY.contains("static mut FENCED_RECEIVE_CLAIM: Option<ReceivePageClaim>"));
+    assert!(AUTHORITY.contains("static mut FENCED_PARKED_PAGE_CLAIM: Option<ParkedPageClaim>"));
 }
 
 #[test]

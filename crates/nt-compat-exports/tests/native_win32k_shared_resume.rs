@@ -197,7 +197,7 @@ fn receive_and_service_wait_restore_their_own_shared_publication_before_receivin
     let shared_restore = function(&pending, "restore_reacquired_shared_resume_snapshot");
     assert!(call_position(shared_restore, "select_authoritative_resume_snapshot").is_some(),
         "both restore paths must use the exact retained publication selector");
-    let claimed_restore = function(&pending, "select_and_restore_claimed_receive_snapshot");
+    let claimed_restore = function(&pending, "select_and_restore_claimed_page_snapshot");
     assert!(call_position(claimed_restore, "restore_reacquired_shared_resume_snapshot").is_some(),
         "the Receive page claim must feed the common physical restore");
     assert!(call_position(claimed_restore, "acknowledge_restore").is_some(),
@@ -211,7 +211,7 @@ fn receive_and_service_wait_restore_their_own_shared_publication_before_receivin
         .expect("Receive must continue its retained pump");
     assert!(receive_restore < receive_next);
     let receive_helper = function(&resume, "restore_claimed_receive_page");
-    assert!(call_position(receive_helper, "select_and_restore_claimed_receive_snapshot").is_some(),
+    assert!(call_position(receive_helper, "select_and_restore_claimed_page_snapshot").is_some(),
         "Receive page helper must consume the exact retained publication");
     for (name, restore_name, continuation) in [
         ("resume_suspended_service_wait_component", "select_and_restore_shared_resume_snapshot",

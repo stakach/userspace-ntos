@@ -112,7 +112,7 @@ pub(crate) unsafe fn progress_receive_page_holder(
 pub(crate) unsafe fn claim_receive_page(
     parent: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
     child: nt_component_suspension::ExternalAdmissionKey,
-) -> Result<crate::win32k_shared_page_authority::ReceivePageClaim,
+) -> Result<crate::win32k_shared_page_authority::ParkedPageClaim,
             crate::spawn_hosts::shared_ingress::owner::runtime::Error> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let (identity, saved) = runtime::nested::with_receive_scope(parent, |scope| {
@@ -155,15 +155,15 @@ pub(crate) unsafe fn claim_receive_page(
         }
         Ok((identity, saved))
     })?;
-    match crate::win32k_shared_page_authority::claim_parked_receive(identity, saved) {
+    match crate::win32k_shared_page_authority::claim_parked_page(identity, saved) {
         Ok(claim) => Ok(claim),
-        Err(crate::win32k_shared_page_authority::ReceivePageClaimRefusal::Busy) =>
+        Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Busy) =>
             Err(runtime::Error::PageBusy(runtime::ReceivePageBlocker {
                 parent: parent.identity(), child,
             })),
-        Err(crate::win32k_shared_page_authority::ReceivePageClaimRefusal::Rejected(_)) =>
+        Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Rejected(_)) =>
             Err(runtime::Error::Admission),
-        Err(crate::win32k_shared_page_authority::ReceivePageClaimRefusal::Fenced(_)) =>
+        Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Fenced(_)) =>
             Err(runtime::Error::Retain),
     }
 }
