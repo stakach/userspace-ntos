@@ -3912,8 +3912,10 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             context, completion_pi as u32, requester_generation,
             dispatch.dispatch_return, dispatch.status,
         ) {
-            if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
-                || dispatch.ssn == 0x11d9 {
+            if win32k_staged_output::trace_retained_output_failure(dispatch.ssn)
+                && win32k_staged_output::allow_retained_output_failure_trace(
+                    dispatch.ssn, win32k_staged_output::FailureTraceSite::BulkMap)
+            {
                 print_str(if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
                     &b"[ntuser-real-output] stage=bulk-map-refused dispatch="[..]
                 } else {
@@ -4045,8 +4047,10 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             dispatch.dispatch_return, completion_pi, completion_scratch_base,
         );
         if output_effect != CompletedEffect::Settled {
-            if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
-                || dispatch.ssn == 0x11d9 {
+            if win32k_staged_output::trace_retained_output_failure(dispatch.ssn)
+                && win32k_staged_output::allow_retained_output_failure_trace(
+                    dispatch.ssn, win32k_staged_output::FailureTraceSite::StagedOutput)
+            {
                 print_str(if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
                     &b"[ntuser-real-output] stage=staged-output-refused dispatch="[..]
                 } else {

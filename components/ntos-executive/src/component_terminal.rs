@@ -798,8 +798,9 @@ unsafe fn process_output(
     };
     *completion_effect = Some(effect);
     if effect != nt_user_callback::CompletedEffect::Settled
-        && (dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
-            || dispatch.ssn == 0x11d9)
+        && win32k_staged_output::trace_retained_output_failure(dispatch.ssn)
+        && win32k_staged_output::allow_retained_output_failure_trace(
+            dispatch.ssn, win32k_staged_output::FailureTraceSite::Terminal)
     {
         let mut record = nt_printf::record::RecordBuffer::<256>::new();
         let label = if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL {
