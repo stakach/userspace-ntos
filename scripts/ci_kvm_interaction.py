@@ -54,7 +54,7 @@ MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before rem
 # remains off target. Re-pin once and require fresh measurements before a press.
 MAX_CURSOR_REBASELINES = 1
 CURSOR_REBASELINE_MISSES = 3
-# Explorer may show its animated busy ring at the desktop pointer target before
+# Explorer may show its animated busy ring at the desktop or Start target before
 # the first arrow, or after a measured arrow. Extend only passive observation;
 # no movement or button is allowed until two fresh arrow receipts recover.
 BUSY_CURSOR_SETTLE_SECONDS = 90
@@ -357,7 +357,7 @@ def measured_low_gain(neutral, target, position, footprint, achromatic_pixels):
 
 
 def busy_cursor_near_target(proof, target):
-    """Recognize the bounded blue ring seen after a verified arrow correction."""
+    """Recognize the bounded blue ring at a measured pointer target."""
     if (proof.position is None or proof.footprint is None
             or proof.achromatic_pixels != 0):
         return False
@@ -1044,7 +1044,7 @@ class InteractionRunner:
                              and proof.footprint != reference_footprint)
             if (not busy_wait and (reference_footprint == CORRIDOR_ARROW_FOOTPRINT
                                    or (reference_footprint is None
-                                       and step.name == "desktop-pointer"))
+                                       and step.name in ("desktop-pointer", "start-menu")))
                     and not pointing and busy_cursor_near_target(proof, target)):
                 busy_wait = True
                 if _cursor_started_at is None:
@@ -1141,10 +1141,15 @@ class InteractionRunner:
             else:
                 initial_nulls = 0
                 previous_null_sha = None
-            if (busy_wait and pointing and not text_verified
-                    and proof.footprint != (reference_footprint
-                                            or CORRIDOR_ARROW_FOOTPRINT)):
-                raise RuntimeError("busy cursor recovered with a different pointing shape")
+            if busy_wait and pointing and not text_verified:
+                if reference_footprint is not None:
+                    recovered_shapes = (reference_footprint,)
+                elif step.name == "start-menu":
+                    recovered_shapes = (CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT)
+                else:
+                    recovered_shapes = (CORRIDOR_ARROW_FOOTPRINT,)
+                if proof.footprint not in recovered_shapes:
+                    raise RuntimeError("busy cursor recovered with a different pointing shape")
             if not pointing or not stable:
                 # A QMP movement ACK is not proof that the guest consumed every
                 # PS/2 packet. Wait for two same-shape, still pointing frames;
