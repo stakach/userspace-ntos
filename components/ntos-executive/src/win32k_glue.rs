@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 use nt_component_suspension::{NestedRestoreChain, NestedRestoreResultKey};
 use nt_time::CoalescedRetryWake;
 pub(crate) use nt_user_host::win32k_dispatch_outcome::{
-    Win32kDispatchOutcome, Win32kDispatchWithReceipt, Win32kProcessCreateResult,
+    Win32kDispatchOutcome, Win32kDispatchWithReceipt, Win32kPreEntryBusyReceipt,
+    Win32kPreEntryBusyStage, Win32kProcessCreateResult,
 };
 
 #[path = "win32k_pending_dispatch.rs"]
@@ -7360,7 +7361,7 @@ unsafe fn dispatch_source_terminal(
     let Win32kDispatchOutcome::Known { value: result, completed } = win32k_dispatch_wide_observed_inner(
         dispatch_id, 0, packet_va, len, 0, 0, 0, &[], [packet_va, len, 0, 0],
         None, None, executive_win32k_client(), request_kind,
-        false, Some(&mut entered), None, None, None, None, DispatchMode::Source(&mut retained),
+        false, Some(&mut entered), None, None, None, None, None, DispatchMode::Source(&mut retained),
     );
     if let Some(owner) = retained { return SourcePnpTerminalDispatch::Retained(owner); }
     if selected_ioctl {
@@ -7663,12 +7664,14 @@ pub(crate) unsafe fn win32k_dispatch_wide_with_return_receipt(
     dispatch_context: &mut Option<nt_user_callback::DispatchContext>,
 ) -> Win32kDispatchWithReceipt {
     let mut dispatch_return = None;
+    let mut pre_entry_busy = None;
     let outcome = win32k_dispatch_wide_observed_inner(
         dispatch_id, ssn, a0, a1, a2, a3, caller_sp, stack_args, completion_args, output_stage,
         paint_output, client, win32k_subsystem::WIN32K_REQUEST_SSDT, true,
-        Some(entered), None, Some(&mut dispatch_return), None, Some(dispatch_context), DispatchMode::Standard,
+        Some(entered), None, Some(&mut dispatch_return), None, Some(dispatch_context),
+        Some(&mut pre_entry_busy), DispatchMode::Standard,
     );
-    Win32kDispatchWithReceipt { outcome, dispatch_return }
+    Win32kDispatchWithReceipt { outcome, dispatch_return, pre_entry_busy }
 }
 
 fn capture_win32k_dispatch_return(
@@ -7772,7 +7775,7 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
             dispatch_id, 0, command, expected_provider_state, flags, 0, 0, &[],
             [command, expected_provider_state, flags, 0], None, None,
             client, win32k_subsystem::WIN32K_REQUEST_PS_RETIREMENT, true,
-            Some(&mut entered), Some(&mut execute), None, None, None, DispatchMode::Standard,
+            Some(&mut entered), Some(&mut execute), None, None, None, None, DispatchMode::Standard,
         );
     }
     win32k_dispatch_wide_with_completion_args_and_kind(
@@ -7807,7 +7810,7 @@ pub(crate) unsafe fn win32k_create_process_before_loader(
     let outcome = win32k_dispatch_wide_observed_inner(
         dispatch_id, 0, command, 0, 0, 0, 0, &[], [command, 0, 0, 0], None, None,
         client, win32k_subsystem::WIN32K_REQUEST_PS_PROVIDER, true, Some(&mut entered),
-        None, None, Some(&mut suspended), None, DispatchMode::Standard,
+        None, None, Some(&mut suspended), None, None, DispatchMode::Standard,
     );
     match outcome.process_create(entered, suspended) {
         Win32kProcessCreateResult::NotEntered(nt_process::STATUS_DEVICE_BUSY) =>
@@ -7893,7 +7896,7 @@ unsafe fn win32k_dispatch_wide_observed(
     };
     win32k_dispatch_wide_observed_inner(
         dispatch_id, ssn, a0, a1, a2, a3, caller_sp, stack_args, completion_args, output_stage,
-        paint_output, client, request_kind, attach_client, entered, None, None, None, None, DispatchMode::Standard,
+        paint_output, client, request_kind, attach_client, entered, None, None, None, None, None, DispatchMode::Standard,
     )
 }
 
@@ -7925,7 +7928,7 @@ unsafe fn win32k_dispatch_kernel_job_observed(
     win32k_dispatch_wide_observed_inner(
         dispatch_id, 0, arguments[0], arguments[1], arguments[2], arguments[3], 0, &[],
         [0; 4], None, None, client, request_kind, false, Some(entered),
-        Some(&mut execute), None, None, None, DispatchMode::Standard,
+        Some(&mut execute), None, None, None, None, DispatchMode::Standard,
     )
 }
 
@@ -8103,6 +8106,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     dispatch_return_out: Option<&mut Option<nt_user_callback::DispatchReturn>>,
     mut suspended_out: Option<&mut bool>,
     dispatch_context_out: Option<&mut Option<nt_user_callback::DispatchContext>>,
+    mut pre_entry_busy_out: Option<&mut Option<Win32kPreEntryBusyReceipt>>,
     mut mode: DispatchMode<'_>,
 ) -> Win32kDispatchOutcome {
     let source_kind = matches!(request_kind,
@@ -8112,6 +8116,9 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     if source_kind != matches!(&mode, DispatchMode::Source(_)) {
         return (nt_process::STATUS_INVALID_PARAMETER as u64, false).into();
     }
+    let provisional = nt_user_callback::SharedPageProvisionalIdentity {
+        dispatch_id, client: shared_page_client_identity(client), request_ssn: ssn, request_kind,
+    };
     // Reject before attachment or shared request writes, not only at later lane acquisition.
     if ssn == nt_user_callback::NTUSER_SET_WINDOW_LONG_PTR_SSN
         && nt_kernel_exec::service_arg::ulong(a1) < 64
@@ -8141,6 +8148,11 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     }
     if shared_busy {
         // This shared publication has another retained owner. No provider effect was entered.
+        if let Some(out) = pre_entry_busy_out.as_deref_mut() {
+            *out = Some(Win32kPreEntryBusyReceipt {
+                identity: provisional, stage: Win32kPreEntryBusyStage::FreshPublication,
+            });
+        }
         return (nt_process::STATUS_DEVICE_BUSY as u64, false).into();
     }
     if crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_child_blocks_fresh_dispatch(
@@ -8165,17 +8177,21 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     // #419: hold the singleton page before any client selection, grant or request write. Root
     // ingress may already have reserved it for this dispatch; otherwise reserve it here. A
     // busy page refuses with no effect; a later local refusal drops the reservation unused.
-    let page_reservation = nt_user_callback::SharedPageProvisionalIdentity {
-        dispatch_id, client: shared_page_client_identity(client), request_ssn: ssn, request_kind,
-    };
+    let page_reservation = provisional;
     let (page_reservation, _funnel_page_reservation) =
         match crate::win32k_shared_page_authority::root_reservation(dispatch_id) {
             Some(root) => (root, None),
             None => match crate::win32k_shared_page_authority::reserve(page_reservation) {
                 Ok(held) => (page_reservation, Some(held)),
                 Err(_) if crate::win32k_shared_page_authority::ENFORCING => {
-                    if let Some(ticket) = displaced_parent {
-                        let _ = crate::nested_restore_owner::abort_displaced_shared_resume(ticket);
+                    let parent_restored = displaced_parent.is_none_or(|ticket|
+                        crate::nested_restore_owner::abort_displaced_shared_resume(ticket));
+                    if parent_restored {
+                        if let Some(out) = pre_entry_busy_out.as_deref_mut() {
+                            *out = Some(Win32kPreEntryBusyReceipt {
+                                identity: provisional, stage: Win32kPreEntryBusyStage::PageReservation,
+                            });
+                        }
                     }
                     return (nt_process::STATUS_DEVICE_BUSY as u64, false).into();
                 }

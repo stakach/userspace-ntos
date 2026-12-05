@@ -202,6 +202,21 @@ fn repair(f: impl FnOnce(&mut SharedPageAuthority<MAX_PARKED>)) {
 /// effect. Once promoted, dropping it does nothing: the dispatch's settlement owns the page.
 pub(crate) struct PageReservation(SharedPageProvisionalIdentity);
 
+impl PageReservation {
+    /// Checked cancellation for a root Call that never entered the provider.
+    /// The caller must prove no request write before using this method.
+    pub(crate) fn cancel_no_effect(
+        &mut self,
+        expected: SharedPageProvisionalIdentity,
+    ) -> Result<(), SharedPageLeaseError> {
+        if self.0 != expected {
+            return Err(SharedPageLeaseError::InvalidIdentity);
+        }
+        transition(|authority|
+            authority.cancel_reservation(expected, SharedPageReservationEffect::NoEffect))
+    }
+}
+
 impl Drop for PageReservation {
     fn drop(&mut self) {
         let identity = self.0;

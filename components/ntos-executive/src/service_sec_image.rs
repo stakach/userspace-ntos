@@ -9382,6 +9382,7 @@ unsafe fn dispatch_win32k_for_client_with_completion_args(
     paint_output: Option<nt_user_callback::PaintOutputClaim>,
     client: win32k_glue::Win32kClientContext,
     dispatch_return: &mut Option<nt_user_callback::DispatchReturn>,
+    pre_entry_busy: &mut Option<win32k_glue::Win32kPreEntryBusyReceipt>,
     dispatch_entered: &mut bool,
     dispatch_context: &mut Option<nt_user_callback::DispatchContext>,
 ) -> (u64, bool) {
@@ -9402,7 +9403,13 @@ unsafe fn dispatch_win32k_for_client_with_completion_args(
         dispatch_context,
     );
     *dispatch_return = result.dispatch_return;
+    *pre_entry_busy = result.pre_entry_busy;
     let win32k_glue::Win32kDispatchOutcome::Known { value, completed } = result.outcome;
+    if result.pre_entry_busy.is_some() {
+        // No provider entered and no win32k context changed. Preserve the exact
+        // refusal so root can return its retained physical Call and Reply.
+        return (value, completed);
+    }
     if sync_win32k_context_to_process_manager(
         nt_handler,
         client.pi as usize,

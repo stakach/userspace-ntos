@@ -1055,3 +1055,7 @@ diagnosis-free failure.
 ## Do Not Treat Missing GitHub Job Steps As An Inert Runner
 - GitHub's jobs API reported zero steps and intermittent 502 responses for active CI and KVM workflows while tests, native build, disk migration, and guest boot were advancing. It still reported zero steps after CI succeeded, and a KVM evidence artifact appeared before the workflow finished. Cancelling on step count alone can interrupt a healthy boot.
 - Before stopping a remote validation owner, check run artifacts and their timestamps, live logs when available, and any guest or host progress receipts. If the API is inconsistent, keep the owner reserved until a terminal verdict or a separate trustworthy stall signal; never use a fixed zero-step timeout as proof of inactivity.
+
+## Read The Fatal Syscall Wall Before Classifying A Scalar Return
+- A successful `NtUserGetThreadDpiAwarenessContext` return of `0x6011` did not explain Explorer's boot failure. The later `0x80000011` WALL on the same service number led directly to an unrecoverable unhandled-syscall park. Search the full boot trace for terminal WALL and park receipts before concluding that a sampled successful scalar is the final result.
+- A numeric Busy status alone does not prove a provider was never entered. Carry a typed receipt from the exact pre-write branch, validate the dispatch identity and absent return/context, cancel each pre-entry lease, then revalidate the original physical Call and Reply before handback.

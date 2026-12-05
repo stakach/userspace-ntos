@@ -388,7 +388,7 @@ pub(super) unsafe fn syscall_win32k_route(
         request_ssn: effective_ssn,
         request_kind: win32k_subsystem::WIN32K_REQUEST_SSDT,
     };
-    let _root_page_reservation = if sc.wl_milestone_park {
+    let mut root_page_reservation = if sc.wl_milestone_park {
         None // An intentional park dispatches nothing.
     } else {
         match crate::win32k_shared_page_authority::reserve(arg_owner) {
@@ -437,7 +437,7 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     };
-    let mut arg_capture = CaptureScope::new(_root_page_reservation.as_ref().map(|_| arg_owner));
+    let mut arg_capture = CaptureScope::new(root_page_reservation.as_ref().map(|_| arg_owner));
     W32_CLIENT_PI.store(pi as u64, Ordering::Relaxed);
     // Count every win32k dispatch for census/gate evidence. This is deliberately not a
     // liveness policy: real GUI clients can make thousands of win32k calls while still
@@ -3363,6 +3363,7 @@ pub(super) unsafe fn syscall_win32k_route(
         }
     }
     let mut dispatch_return = None;
+    let mut pre_entry_busy = None;
     let mut dispatch_entered = false;
     let mut dispatch_context = None;
     let mut uncertain_immediate_class_output = None;
@@ -3955,9 +3956,63 @@ pub(super) unsafe fn syscall_win32k_route(
             paint_output_claim,
             client,
             &mut dispatch_return,
+            &mut pre_entry_busy,
             &mut dispatch_entered,
             &mut dispatch_context,
         );
+        let no_effect_busy = win32k_glue::Win32kDispatchWithReceipt {
+            outcome: (r.0, r.1).into(), dispatch_return, pre_entry_busy,
+        }.no_effect_busy_for(arg_owner, dispatch_entered, dispatch_context.is_some());
+        if let Some(stage) = no_effect_busy {
+            // The provider never saw the request. Cancel every root-owned pre-entry
+            // scope before handing back the original physical Call and Reply.
+            let mut cleared = arg_capture.cancel_no_effect(arg_owner).is_ok();
+            if let Some(output) = message_output_stage {
+                cleared &= win32k_glue::release_win32k_message_stage(output);
+            }
+            if let Some(output) = paint_output_stage {
+                cleared &= win32k_glue::release_win32k_paint_stage(output);
+            }
+            if let Some(output) = bulk_stage.take() {
+                cleared &= win32k_bulk_mapping::settle(output, false, false);
+            }
+            cleared &= root_page_reservation.as_mut()
+                .is_some_and(|reservation| reservation.cancel_no_effect(arg_owner).is_ok());
+            drop(root_page_reservation.take());
+            print_str(b"[w32k-preentry-busy] stage/dispatch/ssn/cleared=");
+            for value in [stage as u64, dispatch_id, lp.msg.m0, u64::from(cleared)] {
+                print_u64(value);
+                print_str(b"/");
+            }
+            print_str(b"\n");
+            if cleared {
+                let returned = crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_win32k_delivery(
+                    local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
+                    lp.msg.mi, lp.msg.m0, preentry_ticket,
+                );
+                if returned.is_ok() {
+                    let fault_ep = lp.ingress.fault_ep;
+                    let received = receive(
+                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
+                        || local().reply_main_slot.load(Ordering::Relaxed),
+                    )?;
+                    (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+                    return ControlFlow::Break(Turn::Next);
+                }
+            }
+            // Any uncertain scope or stale physical ticket retains the Reply.
+            let _ = fence_win32k_handoff_caller(
+                b"preentry-busy-handoff-refused", pi, current_tid, lp.msg.m0,
+            );
+            procs[pi].faults = lp.exit.faults;
+            procs[pi].first = lp.exit.first;
+            procs[pi].ntfaults = lp.exit.ntfaults;
+            pfilled[pi] = *filled_pages;
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = lp.msg.m0;
+            lp.exit.record(b"win32k-preentry-busy-retained");
+            return ControlFlow::Break(Turn::Exit);
+        }
         authenticated_handler_result = dispatch_return
             .and_then(nt_user_callback::DispatchReturn::handler_value);
         if explorer_gui_client && lp.msg.m0 == NTUSER_SET_WINDOW_POS_SSN && !r.1 {
