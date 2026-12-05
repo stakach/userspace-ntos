@@ -374,7 +374,8 @@ class InteractionRunner:
 
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
-                 search_surface=None, search_hover=None, focus_observer_ready=None):
+                 search_surface=None, search_hover=None, search_pointer_masked=None,
+                 focus_observer_ready=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -394,11 +395,14 @@ class InteractionRunner:
         self.text_cursor_probe = text_cursor_probe
         self.search_surface = search_surface
         self.search_hover = search_hover
+        self.search_pointer_masked = search_pointer_masked
         self.focus_observer_ready = focus_observer_ready
         self.focus_observer_wait_since = None
         self.focus_observer_admitted = False
         self.search_result_reference = None
+        self.search_result_reference_cursor = None
         self.hover_result_active = False
+        self.pointer_masked_active = False
         self.serial_offset = serial_offset
         self.cursor_receipts = []
         self.last_capture = None
@@ -608,13 +612,14 @@ class InteractionRunner:
                 self.halted = True
                 return
 
-    def _search_result_visible(self, frame, *, allow_hover=False):
+    def _search_result_visible(self, frame, *, allow_hover=False, cursor=None):
         check = self.checks.get("command-prompt-search")
         if check is None:
             raise RuntimeError("verified result click has no search-result check")
         proof = check(frame)
         self._require_exact_target_frame(proof, frame, "search-result")
         self.hover_result_active = False
+        self.pointer_masked_active = False
         if (not proof.passed and not proof.fatal and allow_hover
                 and self.search_hover is not None and self.search_result_reference is not None):
             previous, digest = self.search_result_reference
@@ -627,12 +632,32 @@ class InteractionRunner:
             if hovered.passed:
                 proof = hovered
                 self.hover_result_active = True
-        if proof.passed and not self.hover_result_active:
+        if (not proof.passed and not proof.fatal and allow_hover
+                and self.search_pointer_masked is not None
+                and self.search_result_reference is not None
+                and self.search_result_reference_cursor is not None
+                and cursor is not None):
+            previous, digest = self.search_result_reference
+            masked = self.search_pointer_masked(
+                previous, digest, frame, self.search_result_reference_cursor, cursor)
+            if (masked.image_name != frame or not masked.image_sha256.strip()
+                    or masked.image_sha256 != proof.image_sha256):
+                raise RuntimeError("pointer-masked search proof does not identify the captured frame")
+            if masked.fatal:
+                raise RuntimeError(masked.error or "pointer-masked search proof failed")
+            if masked.passed:
+                proof = masked
+                self.pointer_masked_active = True
+        if proof.passed and not self.hover_result_active and not self.pointer_masked_active:
             self.search_result_reference = (frame, proof.image_sha256)
+            self.search_result_reference_cursor = cursor
         self._record({"event": "target-visibility", "step": self.index + 1,
-                      "file": frame, "passed": proof.passed,
-                      "image_sha256": proof.image_sha256, "error": proof.error,
-                      "hovered": self.hover_result_active})
+                      "file": frame, "passed": proof.passed and not self.pointer_masked_active,
+                      "image_sha256": proof.image_sha256,
+                      "error": ("pointer masks result glyphs" if self.pointer_masked_active
+                                else proof.error),
+                      "hovered": self.hover_result_active,
+                      "pointer_masked": self.pointer_masked_active})
         if proof.fatal:
             raise RuntimeError(proof.error or "search-result proof failed")
         return proof.passed
@@ -706,7 +731,9 @@ class InteractionRunner:
             self.checkpoints.pop(name, None)
         self.query_focus_absent = 0
         self.search_result_reference = None
+        self.search_result_reference_cursor = None
         self.hover_result_active = False
+        self.pointer_masked_active = False
         self.index = start
         self.acted = False
         self.step_started_at = None
@@ -808,6 +835,7 @@ class InteractionRunner:
         self.capture(baseline)
         if step.name == "command-prompt":
             self.search_result_reference = None
+            self.search_result_reference_cursor = None
         if step.name == "command-prompt" and not self._search_result_visible(baseline):
             self._rearm_command_prompt_search(baseline)
             return None
@@ -877,8 +905,9 @@ class InteractionRunner:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
+            proof = self.cursor_probe(baseline, name, target)
             if step.name == "command-prompt" and not self._search_result_visible(
-                    name, allow_hover=True):
+                    name, allow_hover=True, cursor=proof):
                 self._rearm_command_prompt_search(name)
                 return None
             if search_edit_baseline is not None:
@@ -886,7 +915,6 @@ class InteractionRunner:
                 if not visible:
                     self._rearm_search_edit(name)
                     return None
-            proof = self.cursor_probe(baseline, name, target)
             hover_arrow = False
             if (not text_edit and proof.position is None
                     and measured_arrow is not None):
@@ -1041,6 +1069,12 @@ class InteractionRunner:
             if self.clock() > aim_started_at + settle_budget:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             if cursor_is_at_target(proof.position, target):
+                if step.name == "command-prompt" and self.pointer_masked_active:
+                    # A measured arrow can temporarily cover the result glyphs.
+                    # Continue observing under the same bound; only a fresh
+                    # selected-row or exact OCR proof may authorize the click.
+                    self.perform([([], CURSOR_SHAPE_SETTLE)])
+                    continue
                 if (step.name == "start-menu" and self._start_retry_deadline is not None
                         and self.clock() + CLICK_HOLD + BUTTON_PAUSE > self._start_retry_deadline):
                     raise RuntimeError("Start retry pointer settled after original deadline")

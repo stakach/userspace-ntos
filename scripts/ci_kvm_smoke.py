@@ -33,6 +33,7 @@ if __package__:
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
                                       prove_hovered_command_prompt_search_result,
+                                      prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_search_box,
                                       prove_ver_result)
 else:
@@ -55,6 +56,7 @@ else:
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
                                     prove_hovered_command_prompt_search_result,
+                                    prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_search_box,
                                     prove_ver_result)
 
@@ -1269,6 +1271,9 @@ def main():
                 search_hover=lambda before, digest, after:
                     prove_hovered_command_prompt_search_result(
                         ROOT / before, digest, ROOT / after),
+                search_pointer_masked=lambda before, digest, after, prior, current:
+                    prove_pointer_masked_command_prompt_search_result(
+                        ROOT / before, digest, ROOT / after, prior, current),
                 serial_offset=lambda: LOG.stat().st_size,
                 focus_observer_ready=(None if focus_observer is None else
                                       lambda: focus_observer.poll(LOG)),

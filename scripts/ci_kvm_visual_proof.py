@@ -827,6 +827,80 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
     return _prove_exact_command_query(image, selected_result)
 
 
+def prove_pointer_masked_command_prompt_search_result(
+        before, expected_before_sha256, image, prior_cursor, current_cursor):
+    """Allow another aim sample when a measured arrow masks proven result text.
+
+    This is only a transient aiming receipt. It does not prove the selected
+    result or authorize a button press; the caller must reprove those later.
+    """
+    before, image = Path(before), Path(image)
+    surface = prove_same_start_search_surface(before, expected_before_sha256, image)
+    if not surface.passed:
+        return surface
+    prior = prove_command_prompt_search_result(before)
+    if not prior.passed or prior.image_sha256 != expected_before_sha256:
+        return VisualProof(False, error="prior exact search result not proven",
+                           image_name=image.name, image_sha256=surface.image_sha256,
+                           fatal=prior.fatal)
+    if (prior_cursor is None or current_cursor is None
+            or prior_cursor.image_name != before.name
+            or prior_cursor.image_sha256 != expected_before_sha256
+            or current_cursor.image_name != image.name
+            or current_cursor.image_sha256 != surface.image_sha256
+            or prior_cursor.position is None or current_cursor.position is None
+            or prior_cursor.footprint is None or current_cursor.footprint is None
+            or prior_cursor.achromatic_pixels < 30
+            or current_cursor.achromatic_pixels < 30):
+        return VisualProof(False, error="measured cursor/frame identity absent",
+                           image_name=image.name, image_sha256=surface.image_sha256)
+    for cursor in (prior_cursor, current_cursor):
+        x, y = cursor.position
+        width, height = cursor.footprint
+        if (not 1 <= width <= 24 or not 1 <= height <= 32
+                or not 65 <= x <= 190 or not 205 <= y <= 264):
+            return VisualProof(False, error="cursor outside bounded result region",
+                               image_name=image.name, image_sha256=surface.image_sha256)
+    try:
+        width, height, old = read_ppm(before)
+        new_width, new_height, new = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"result row unavailable: {error}",
+                           image_name=image.name, image_sha256=surface.image_sha256,
+                           fatal=True)
+    if (width, height) != (1024, 768) or (new_width, new_height) != (1024, 768):
+        return VisualProof(False, error="result row dimensions changed",
+                           image_name=image.name, image_sha256=surface.image_sha256,
+                           fatal=True)
+
+    def under_arrow(x, y):
+        return any((position[0] - 5 <= x < position[0] + footprint[0] + 5
+                    and position[1] - 5 <= y < position[1] + footprint[1] + 5)
+                   for position, footprint in ((prior_cursor.position, prior_cursor.footprint),
+                                               (current_cursor.position,
+                                                current_cursor.footprint)))
+
+    # The pinned LiberNT result row is x=[7,244), y=[232,264). A missing row,
+    # new foreground window, changed result, or hover highlight modifies pixels
+    # outside these two measured cursor footprints and cannot use this receipt.
+    obscured = False
+    for y in range(232, 264):
+        for x in range(7, 244):
+            offset = (y * width + x) * 3
+            if old[offset:offset + 3] == new[offset:offset + 3]:
+                continue
+            if not under_arrow(x, y):
+                return VisualProof(False, error="result row changed outside measured arrows",
+                                   image_name=image.name, image_sha256=surface.image_sha256)
+            obscured = True
+    if not obscured:
+        return VisualProof(False, error="no measured result-text obstruction",
+                           image_name=image.name, image_sha256=surface.image_sha256)
+    masked = VisualProof(True, "measured pointer masks prior exact result",
+                         image_name=image.name, image_sha256=surface.image_sha256)
+    return _prove_exact_command_query(image, masked)
+
+
 def prove_ver_result(image):
     """Require the typed command and its response in the final original PPM."""
     return _prove_image(image, contains_ver_result,

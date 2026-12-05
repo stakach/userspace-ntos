@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import ci_kvm_visual_proof
+from scripts.ci_kvm_cursor import CursorProof
 from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 from scripts.ci_kvm_ppm import crop_ppm
 from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
@@ -93,6 +94,76 @@ class SearchFocusFrameTests(unittest.TestCase):
 
 
 class HoveredSearchResultTests(unittest.TestCase):
+    def test_recorded_pointer_masked_result_is_transient_only(self):
+        # KVM 47512230463, boot 1: OCR lost the Command Prompt result at
+        # aim6 although the menu and query remained unchanged. Preserve only
+        # the left 550 pixels of each source frame; reconstruct the inert right
+        # side so this fixture stays small. Original full-frame SHA-256s:
+        # aim5 5aae1fe7b9b2f736ee9d9d1eef34243dee3989da29bcadaa52cf97b54224eebd
+        # aim6 3af58fb784a1a380203df6c685ed215e4b8a5ce75f523bee89d9d4ac91dfa1f8
+        fixture = Path(__file__).parent / "fixtures" / "search_result_pointer_mask_47512230463"
+        crops = {
+            "aim5": "b2f22ab3e5ff3e3127e7d06c9c5c65dacee281d684fabcd0946290087db68b42",
+            "aim6": "52a17653744efbb3994a8a50696ace4c3e754743eeb0a928aa36121c2ca86a21",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for label, digest in crops.items():
+                crop = gzip.decompress((fixture / f"{label}-left550.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(crop).hexdigest(), digest)
+                pixels = crop.split(b"\n", 3)[3]
+                rows = [pixels[y * 550 * 3:(y + 1) * 550 * 3] + b"\0" * (474 * 3)
+                        for y in range(768)]
+                frame = Path(directory) / f"{label}.ppm"
+                frame.write_bytes(b"P6\n1024 768\n255\n" + b"".join(rows))
+                frames[label] = frame
+            before, after = frames["aim5"], frames["aim6"]
+            before_sha = hashlib.sha256(before.read_bytes()).hexdigest()
+            after_sha = hashlib.sha256(after.read_bytes()).hexdigest()
+            self.assertTrue(prove_command_prompt_search_result(before).passed)
+            self.assertFalse(prove_command_prompt_search_result(after).passed)
+            prior = CursorProof((108, 224), before.name, before_sha, (10, 18), 80)
+            current = CursorProof((105, 234), after.name, after_sha, (11, 22), 116)
+            proof = ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, prior, current)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.image_sha256, after_sha)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, "0" * 64, after, prior, current).passed)
+            stale_cursor = CursorProof(prior.position, prior.image_name, "0" * 64,
+                                       prior.footprint, prior.achromatic_pixels)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, stale_cursor, current).passed)
+            low_prior = CursorProof(prior.position, prior.image_name, before_sha,
+                                    prior.footprint, 0)
+            low_current = CursorProof(current.position, current.image_name, after_sha,
+                                      current.footprint, 0)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, low_prior, current).passed)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, after, prior, low_current).passed)
+            changed = bytearray(after.read_bytes())
+            header = len(b"P6\n1024 768\n255\n")
+            offset = header + (250 * 1024 + 200) * 3
+            changed[offset:offset + 3] = b"\xff\xff\xff"
+            covered = Path(directory) / "covered.ppm"
+            covered.write_bytes(changed)
+            altered_cursor = CursorProof(current.position, covered.name,
+                                         hashlib.sha256(changed).hexdigest(),
+                                         current.footprint, current.achromatic_pixels)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, covered, prior, altered_cursor).passed)
+            changed = bytearray(after.read_bytes())
+            offset = header + (690 * 1024 + 410) * 3
+            changed[offset:offset + 3] = b"\xff\xff\xff"
+            hidden = Path(directory) / "hidden.ppm"
+            hidden.write_bytes(changed)
+            hidden_cursor = CursorProof(current.position, hidden.name,
+                                         hashlib.sha256(changed).hexdigest(),
+                                         current.footprint, current.achromatic_pixels)
+            self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
+                before, before_sha, hidden, prior, hidden_cursor).passed)
+
     def test_recorded_pointer_over_result_keeps_exact_frame_and_query_gate(self):
         # KVM 46932383017: the measured arrow crossed the selected result
         # letters between these frames. OCR loses "Prompt" in the latter.

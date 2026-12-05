@@ -82,6 +82,96 @@ def recorded_start_search_edit_proof(path, visible_frame):
 
 
 class RecordedMovedHoverArrowTests(unittest.TestCase):
+    def test_pointer_masked_result_continues_aim_but_never_authorizes_button(self):
+        # KVM 47512230463: the aim5 result was proven; aim6's measured arrow
+        # masked its glyphs at (105,234) while still 27 px short of the click.
+        target = (100, 261)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "command-prompt", "actions": [
+                                   {"verified_click": list(target)}], "wait_seconds": 0}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            batches = []
+            receipts = []
+
+            def capture(name):
+                (root / name).write_bytes(name.encode())
+
+            def digest(name):
+                return hashlib.sha256((root / name).read_bytes()).hexdigest()
+
+            def visible(name):
+                masked = name.endswith("-aim-2.ppm") or name.endswith("-aim-3.ppm")
+                return VisualProof(not masked, error="result text masked" if masked else "",
+                                   image_name=name, image_sha256=digest(name))
+
+            def cursor(_before, after, _target):
+                position, footprint = (
+                    ((108, 224), (11, 22)) if after.endswith("-aim-1.ppm") else
+                    ((105, 234), (11, 22)) if after.endswith("-aim-2.ppm") else
+                    ((100, 261), (11, 22)))
+                return CursorProof(position, after, digest(after), footprint, 110)
+
+            def masked(before, before_sha, after, previous, current):
+                buttons = sum(event["type"] == "btn" for batch in batches
+                              for events, _pause in batch for event in events)
+                receipts.append((before, before_sha, after, previous, current, buttons))
+                return VisualProof(True, image_name=after, image_sha256=digest(after))
+
+            runner = InteractionRunner(
+                script, batches.append, capture, root / "interaction.jsonl",
+                clock=lambda: 0.0, checks={"command-prompt-search": visible},
+                cursor_probe=cursor, search_pointer_masked=masked)
+            runner.last_capture = "prior.ppm"
+            self.assertTrue(runner._verified_click(script.steps[0], target))
+            self.assertEqual(len(receipts), 2)
+            self.assertEqual(receipts[0][0].split("-aim-")[-1], "1.ppm")
+            self.assertEqual(receipts[0][4].position, (105, 234))
+            self.assertEqual([receipt[5] for receipt in receipts], [0, 0])
+            entries = [json.loads(line) for line in
+                       (root / "interaction.jsonl").read_text().splitlines()]
+            masked_entries = [e for e in entries if e.get("pointer_masked")]
+            self.assertEqual(len(masked_entries), 2)
+            self.assertTrue(all(not e["passed"] for e in masked_entries))
+            self.assertEqual(sum(event["type"] == "btn" for batch in batches
+                                 for events, _pause in batch for event in events), 2)
+            self.assertEqual(runner.search_result_rearms, 0)
+
+    def test_pointer_mask_at_target_still_refuses_button_without_live_result(self):
+        target = (100, 261)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "command-prompt", "actions": [
+                                   {"verified_click": list(target)}], "wait_seconds": 0}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            batches = []
+
+            def capture(name):
+                (root / name).write_bytes(name.encode())
+
+            def digest(name):
+                return hashlib.sha256((root / name).read_bytes()).hexdigest()
+
+            def visible(name):
+                passed = name.endswith("-neutral.ppm") or name.endswith("-aim-1.ppm")
+                return VisualProof(passed, image_name=name, image_sha256=digest(name))
+
+            def cursor(_before, after, _target):
+                position = (108, 224) if after.endswith("-aim-1.ppm") else target
+                return CursorProof(position, after, digest(after), (11, 22), 110)
+
+            runner = InteractionRunner(
+                script, batches.append, capture, root / "interaction.jsonl",
+                clock=lambda: 0.0, checks={"command-prompt-search": visible},
+                cursor_probe=cursor,
+                search_pointer_masked=lambda _before, _digest, after, _prior, _current:
+                    VisualProof(True, image_name=after, image_sha256=digest(after)))
+            runner.last_capture = "prior.ppm"
+            with self.assertRaisesRegex(RuntimeError, "bounded samples"):
+                runner._verified_click(script.steps[0], target)
+            self.assertFalse(any(event["type"] == "btn" for batch in batches
+                                 for events, _pause in batch for event in events))
+
     def test_pointer_crossing_highlight_keeps_exact_measured_arrow(self):
         # KVM 46932383017: the result-row repaint makes neutral-to-aim2
         # differencing ambiguous, although aim1 contains a measured arrow.
