@@ -28,9 +28,8 @@ fn kernel_job_parks_an_exact_source_work_owner() {
         "RED: park must bind the exact direct Work to the retained kernel job, so generic redrive cannot hand its ACK to a Hosted continuation");
     assert!(park.contains("park_kernel_job_publication("),
         "the kernel job still owns and lends its full page snapshot");
-    assert!(park.contains("publication.dispatch.lane != caller.dispatch().lane()")
-        && park.contains("publication.dispatch.dispatch_id != caller.dispatch().epoch()"),
-        "the lent publication must be the exact physical dispatch of this kernel job");
+    assert!(!park.contains("publication.dispatch.dispatch_id != caller.dispatch().epoch()"),
+        "RED: the win32k publication ID and provider service epoch are distinct identities; an equality check refused the live Ps exit callout");
 }
 
 #[test]

@@ -136,11 +136,9 @@ pub(super) unsafe fn park(
     caller: KernelProviderCaller,
     publication: win32k_glue::KernelJobPublication,
 ) -> Result<ParkedSourceWork, u32> {
-    if publication.dispatch.lane != caller.dispatch().lane()
-        || publication.dispatch.dispatch_id != caller.dispatch().epoch()
-    {
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
-    }
+    // The Win32k page dispatch and the provider service wait have independent IDs. The
+    // retained activation authenticates the wait; the checked page lend authenticates the
+    // publication against the current physical page without equating those namespaces.
     let wait = (&*core::ptr::addr_of!(ACTIVATIONS))
         .recipient(caller)?
         .observation()
