@@ -433,8 +433,111 @@ pub(crate) fn abandon_unobserved(token: StartCallTimingToken) {
     }
 }
 
+/// Read the exact File handoff owners while the timing span and its full keys
+/// still exist. A missing or duplicate diagnostic association remains unknown;
+/// this cannot authorize a Reply or change its native owner.
+fn print_cutoff_open_file_census(owner: SpanOwner, badge: u64,
+    request_dispatch_id: u64, at_100ns: u64) {
+    let observations = unsafe { (&*core::ptr::addr_of!(CALL_TIMING))
+        .open_calls_snapshot(owner, badge, request_dispatch_id, at_100ns) };
+    let observations = match observations {
+        Ok(observations) => observations,
+        Err(refusal) => {
+            timing_refusal(b"cutoff-file-census", refusal);
+            return;
+        }
+    };
+    for observation in observations.iter().flatten() {
+        if !matches!(observation.phase, OpenCallPhase::HandlerParked
+            | OpenCallPhase::Settled(_) | OpenCallPhase::Uncertain) {
+            continue;
+        }
+        let mut exact = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS))
+            .iter().flatten().filter(|candidate| candidate.call == observation.token) };
+        let Some(candidate) = exact.next() else {
+            continue; // A non-File park has no File handoff key.
+        };
+        let token = *candidate;
+        let duplicate = exact.next().is_some();
+        let key_consistent = candidate.key.admission().admission_sequence()
+            == observation.token.reply_key().admission_sequence()
+            && candidate.key.admission().reply() == observation.token.reply_key().reply()
+            && candidate.key.binding().pi == owner.process_index
+            && candidate.key.binding().process.generation
+                == nt_user_host::process_identity::ProcessGeneration::Hosted(owner.process_generation)
+            && candidate.key.binding().tid == owner.thread_id
+            && candidate.key.binding().badge == badge;
+        let physical = if duplicate || !key_consistent { None } else { unsafe {
+            crate::spawn_hosts::shared_ingress::owner::runtime::hosted_file_reply_owner_snapshot(token.key)
+        } };
+        let binding = token.key.binding();
+        let (generation_kind, generation) = match binding.process.generation {
+            nt_user_host::process_identity::ProcessGeneration::Hosted(value) => (b"hosted".as_slice(), value),
+            nt_user_host::process_identity::ProcessGeneration::Temporary(value) => (b"temporary".as_slice(), value),
+        };
+        print_str(b"[start-menu-file-owner] ordinal/ssn/pi/pgen-kind/pgen/pid/tid/tgen/badge/tcb/admission/reply/at-100ns/age-ms/phase/owner/delivered/ack/can-park/completion=");
+        print_u64(observation.token.ordinal());
+        print_str(b"/0x");
+        print_hex_u64(observation.token.ssn() as u64);
+        print_str(b"/");
+        print_u64(binding.pi as u64);
+        print_str(b"/");
+        print_str(generation_kind);
+        print_str(b"/");
+        print_u64(generation);
+        print_str(b"/");
+        print_u64(u64::from(binding.process.pid));
+        print_str(b"/");
+        print_u64(binding.tid);
+        print_str(b"/");
+        print_u64(observation.token.owner().thread_generation);
+        print_str(b"/");
+        print_u64(binding.badge);
+        print_str(b"/");
+        print_u64(binding.tcb);
+        print_str(b"/");
+        print_u64(token.key.admission().admission_sequence());
+        print_str(b"/0x");
+        print_hex_u64(token.key.admission().reply());
+        print_str(b"/");
+        print_u64(at_100ns);
+        print_str(b"/");
+        print_u64(observation.elapsed_100ns / 10_000);
+        print_str(b"/");
+        print_str(match observation.phase {
+            OpenCallPhase::HandlerParked => b"handler-parked",
+            OpenCallPhase::Settled(SettledState::Terminal) => b"settled-terminal",
+            OpenCallPhase::Settled(SettledState::Pending) => b"settled-pending",
+            OpenCallPhase::Settled(SettledState::Uncertain) | OpenCallPhase::Uncertain => b"uncertain",
+            _ => b"unexpected",
+        });
+        print_str(b"/");
+        if let Some(physical) = physical {
+            print_str(b"retained/");
+            print_u64(u64::from(physical.delivered));
+            print_str(b"/");
+            print_u64(u64::from(physical.acknowledged));
+            print_str(b"/");
+            print_u64(u64::from(physical.can_park));
+            print_str(b"/");
+            print_str(match physical.completion {
+                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::None => b"none",
+                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Acknowledged => b"acknowledged",
+                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Cancelled => b"cancelled",
+                crate::spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Restarted => b"restarted",
+            });
+        } else {
+            print_str(if duplicate { b"duplicate/unknown/unknown/unknown/unknown" }
+                else if !key_consistent { b"key-mismatch/unknown/unknown/unknown/unknown" }
+                else { b"unknown/unknown/unknown/unknown/unknown" });
+        }
+        print_str(b"\n");
+    }
+}
+
 fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
     positioned_hwnd: u64, at_100ns: u64) {
+    print_cutoff_open_file_census(owner, badge, request_dispatch_id, at_100ns);
     let snapshot = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).finish(
         owner, badge, request_dispatch_id, at_100ns,
     ) };

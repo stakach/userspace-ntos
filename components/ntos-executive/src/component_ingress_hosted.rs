@@ -2206,6 +2206,54 @@ pub(crate) unsafe fn current_hosted_call_key(
     matches.next().is_none().then_some(key)
 }
 
+/// Diagnostic-only view of the retained physical Call. The full binding and
+/// admission identify its owner; a recycled Reply cap cannot identify that Call.
+#[derive(Clone, Copy)]
+pub(crate) struct HostedFileReplyOwnerSnapshot {
+    pub(crate) delivered: bool,
+    pub(crate) acknowledged: bool,
+    pub(crate) can_park: bool,
+    pub(crate) completion: HostedFileReplyCompletion,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HostedFileReplyCompletion {
+    None,
+    Acknowledged,
+    Cancelled,
+    Restarted,
+}
+
+/// Read only. An absent, duplicate, or recycled row is unknown, never a reason
+/// to infer ownership from a numeric Reply or to retry its send.
+pub(crate) unsafe fn hosted_file_reply_owner_snapshot(
+    key: HandoffKey<crate::HostedThreadRole>,
+) -> Option<HostedFileReplyOwnerSnapshot> {
+    let mut matches = (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding == key.binding() && row.call.as_ref().is_some_and(|call| {
+            call.admission_key() == key.admission()
+        })
+    });
+    let row = matches
+        .next()
+        .filter(|row| !row.released && row.recycled.is_none())?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let call = row.call.as_ref()?;
+    Some(HostedFileReplyOwnerSnapshot {
+        delivered: row.delivered,
+        acknowledged: call.is_acknowledged(),
+        can_park: call.can_park(),
+        completion: match row.completion {
+            None => HostedFileReplyCompletion::None,
+            Some(Completion::Acknowledged) => HostedFileReplyCompletion::Acknowledged,
+            Some(Completion::Cancelled) => HostedFileReplyCompletion::Cancelled,
+            Some(Completion::Restarted) => HostedFileReplyCompletion::Restarted,
+        },
+    })
+}
+
 pub(crate) unsafe fn reply_hosted(reply: u64, info: u64, words: [u64; 4]) -> Result<(), Error> {
     reply_hosted_inner(reply, info, words, None, false).map(|_| ())
 }

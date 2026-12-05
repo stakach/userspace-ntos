@@ -152,3 +152,55 @@ fn pre_tail_file_apc_retires_unclassifiable_start_timing_before_the_tail_park() 
         && interrupted.contains("start_menu_latency_trace::abandon_unobserved(token)"),
         "a pre-tail APC send has no one-word status and must retire only its diagnostic row");
 }
+
+#[test]
+fn cutoff_reports_each_exact_parked_file_owner_before_retiring_its_timing_key() {
+    let cutoff = function(TRACE, "fn finish_call_timing(");
+    must_precede(cutoff,
+        "print_cutoff_open_file_census(owner, badge, request_dispatch_id, at_100ns)",
+        ".finish(",
+        "the exact open File rows must be observed before the timing span is finished");
+    must_precede(cutoff,
+        "print_cutoff_open_file_census(owner, badge, request_dispatch_id, at_100ns)",
+        "PARKED_CALL_TOKENS",
+        "the full physical handoff keys must remain available for cutoff attribution");
+
+    let census = function(TRACE, "fn print_cutoff_open_file_census(");
+    assert!(census.contains(".open_calls_snapshot(owner, badge, request_dispatch_id, at_100ns)"),
+        "cutoff must read only the exact owner, badge and Start request");
+    assert!(census.contains("OpenCallPhase::HandlerParked"),
+        "only a File Call parked across the handoff may be attributed to the retained Reply");
+    assert!(census.contains("candidate.call == observation.token")
+        && census.contains("candidate.key"),
+        "the open timing row must join to its full retained CallToken and HandoffKey");
+    assert!(census.contains("exact.next().is_some()"),
+        "duplicate timing keys must produce an unknown observation, not a guessed owner");
+    assert!(census.contains("hosted_file_reply_owner_snapshot(token.key)"),
+        "the diagnostic must query the physical Call owner by its full key");
+    assert!(census.contains("elapsed_100ns"),
+        "each open File row must report monotonic age at the cutoff");
+    for effect in ["reply_hosted(", "reply_on(", "reply_owned(",
+        "finish_acknowledged(", "settle_parked(", "abandon_unobserved("] {
+        assert!(!census.contains(effect), "cutoff census must not enter {effect}");
+    }
+
+    let owner = function(HOSTED, "pub(crate) unsafe fn hosted_file_reply_owner_snapshot(");
+    assert!(HOSTED.contains("hosted_file_reply_owner_snapshot(\n    key: HandoffKey<"),
+        "the native query must accept the full binding and admission identity");
+    assert!(owner.contains("CALLS")
+        && owner.contains("row.binding == key.binding()")
+        && owner.contains("call.admission_key() == key.admission()"),
+        "the native query must inspect only the exact retained physical Call");
+    assert!(owner.contains("matches.next().is_some()"),
+        "a duplicate native owner must be reported as unknown");
+    assert!(owner.contains("row.recycled.is_none()"),
+        "a recycled Reply must not masquerade as the original parked Call");
+    assert!(owner.contains("!row.released"),
+        "a released native row cannot witness the original parked Call");
+    assert!(owner.contains("call.is_acknowledged()"),
+        "ACK state must come from the retained physical Call, not its numeric Reply");
+    for effect in ["reply_hosted(", "reply_on(", "reply_owned(",
+        "finish_acknowledged(", "query_component_reply_binding("] {
+        assert!(!owner.contains(effect), "read-only owner query must not enter {effect}");
+    }
+}
