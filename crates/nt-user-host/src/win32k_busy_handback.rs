@@ -6,10 +6,12 @@
 use crate::root_handoff_readmission::HandoffKey;
 use nt_component_suspension::ReceivedMessage;
 
-/// Wire calls that the undelivered selector holds behind a busy shared publication.
+/// Win32k wire calls that the undelivered selector holds behind a busy shared publication.
+/// Both a native Call and an UnknownSyscall fault can carry the same shadow-table service.
 /// The selector separately checks row ownership, parkability, and Receive-child state.
 pub fn undelivered_shared_page_call(info: u64, service_number: u64, service_base: u64) -> bool {
-    info >> 12 == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
+    let label = info >> 12;
+    (label == 2 || label == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL)
         && service_number >= service_base
 }
 
@@ -18,11 +20,13 @@ mod selector_tests {
     use super::undelivered_shared_page_call;
 
     #[test]
-    fn native_wire_win32k_call_keeps_the_existing_busy_selector_policy() {
+    fn returned_fault_wire_call_waits_for_the_same_busy_page_as_native_wire() {
         let native = (nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL << 12) | 19;
         assert!(undelivered_shared_page_call(native, 0x12ee, 0x1000));
         assert!(!undelivered_shared_page_call(native, 0x0fee, 0x1000));
-        assert!(!undelivered_shared_page_call(0x2013, 0x12ee, 0x1000));
+        assert!(undelivered_shared_page_call(0x2013, 0x12ee, 0x1000),
+            "KVM 47520311977 redelivered conhost's exact returned fault Call 65,536 times");
+        assert!(!undelivered_shared_page_call(0x2013, 0x0fee, 0x1000));
         assert!(!undelivered_shared_page_call(0x3013, 0x12ee, 0x1000));
     }
 }

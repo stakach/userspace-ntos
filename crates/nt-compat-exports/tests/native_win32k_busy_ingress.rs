@@ -19,5 +19,8 @@ fn busy_page_keeps_undelivered_win32k_call_in_its_original_owner() {
         && selector.contains("win32k_busy_handback::undelivered_shared_page_call(")
         && selector.contains("WIN32K_SERVICE_BASE"),
         "the undelivered selector must use the tested wire classifier behind the busy page");
+    assert!(selector.contains("call.message().word(0)")
+        && !selector.contains("call.message().registers()[0]"),
+        "a zero-word Call cannot be held using stale MR0 contents");
 }
 

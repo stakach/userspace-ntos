@@ -484,8 +484,8 @@ pub(crate) fn is_win32k_native_call(info: u64, ssn: u64) -> bool {
 }
 
 /// Both an actual UnknownSyscall fault and the native Call transport can reach the win32k
-/// root route. This classifies only an exact, still-delivered preentry Call; it does not grant
-/// the native-only undelivered busy policy to fault messages.
+/// root route. The ticket mint additionally requires an exact, still-delivered preentry Call;
+/// the undelivered selector holds either wire label behind a busy shared publication.
 fn is_win32k_preentry_call(info: u64, ssn: u64) -> bool {
     let label = info >> 12;
     (label == 2 || label == nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL)
@@ -813,10 +813,11 @@ pub(crate) unsafe fn take_hosted_with(
                 let call = row.call.as_ref().filter(|call| call.can_park())?;
                 if !pending_receive
                     && crate::service_sec_image::component_shared_publication_is_busy()
-                    && nt_user_host::win32k_busy_handback::undelivered_shared_page_call(
-                        call.message().info(), call.message().registers()[0],
-                        crate::win32k_subsystem::WIN32K_SERVICE_BASE,
-                    )
+                    && call.message().word(0).is_some_and(|service_number|
+                        nt_user_host::win32k_busy_handback::undelivered_shared_page_call(
+                            call.message().info(), service_number,
+                            crate::win32k_subsystem::WIN32K_SERVICE_BASE,
+                        ))
                 {
                     // The original Call and Reply stay in this undelivered row. Other hosted
                     // work can still run while the shared publication is being settled.
