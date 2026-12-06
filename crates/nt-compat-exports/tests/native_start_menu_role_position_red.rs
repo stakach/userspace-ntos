@@ -29,22 +29,49 @@ fn function<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn native_start_position_requires_the_live_exact_menu_role_before_timing_completion() {
     let position = function(TRACE, "pub(crate) fn positioned_window(");
-    let role = position.find("matches_position(")
-        .expect("live exact StartMenu2 role check");
-    let menu_completion = position.find("addr_of_mut!(MENU_PHASES)).observe_position(")
-        .expect("role-verified timing endpoint");
+    let role = position.find("observe_role_position(")
+        .expect("pure exact StartMenu2 role and phase check");
     let raw_completion = position.find("addr_of_mut!(PHASES)).observe_position(")
         .expect("independent first-Explorer-position metric");
-    assert!(role < menu_completion,
-        "an unrelated first Explorer HWND must not consume the Start request");
-    assert!(TRACE.contains("StartMenuPositionWindow"),
-        "the role check needs a fresh canonical HWND, native WND and tray identity");
-    assert!(menu_completion < raw_completion,
+    assert!(role < raw_completion,
         "the raw first-position metric must remain independent of menu attribution");
     assert!(TRACE.contains("StartMenuWindowRoles")
         && TRACE.contains("StartMenuWindowIdentity::from_settled_creation")
         && TRACE.contains(".observe_creation("),
         "native creation must feed the bounded unique-role contract");
+}
+
+#[test]
+fn native_role_path_stages_authenticated_provisional_and_reports_terminal_refusal() {
+    let source = std::env::var("NTOS_ROLE_TRACE_SOURCE")
+        .map(|path| std::fs::read_to_string(path).expect("alternate native source"))
+        .unwrap_or_else(|_| TRACE.to_owned());
+    let position = function(&source, "pub(crate) fn positioned_window(");
+    let witness = position.find("let witness = window_witness(")
+        .expect("provider witness is read for each position phase");
+    let peek = position.find("!matches!(completion, StartMenuPositionCompletion::Provisional")
+        .expect("provisional must peek and retain witness for later settlement");
+    let verify = position.find("observe_role_position(")
+        .expect("both provisional and settled events reach the pure role phase");
+    let raw = position.find("addr_of_mut!(PHASES)).observe_position(event)")
+        .expect("raw phase remains independent");
+    let terminal = position.find("completion, refusal, true)")
+        .expect("first raw cutoff prints typed role refusal outside the sample budget");
+    let complete = position.find("row.completion = Some(observation)")
+        .expect("the raw completion remains recorded");
+    assert!(witness < peek && peek < verify && verify < raw && raw < terminal
+        && terminal < complete);
+    let role_refusal = function(&source, "fn role_position_refusal(");
+    assert!(role_refusal.contains("[start-menu-role] refusal")
+        && role_refusal.contains("ROLE_POSITION_REFUSALS.fetch_add")
+        && role_refusal.contains("!first_raw_position")
+        && role_refusal.contains("pending_dispatch_id"),
+        "sampled prior calls cannot silence the first raw cutoff reason");
+    assert!(DIRECT.contains("StartMenuPositionCompletion::Provisional")
+        && DIRECT.contains("start_menu_latency_trace::positioned_window(")
+        && RETAINED.contains("StartMenuPositionCompletion::SettledRetained")
+        && RETAINED.contains("start_menu_latency_trace::positioned_window("),
+        "the native call sites must feed both halves of a retained position");
 }
 
 #[test]
