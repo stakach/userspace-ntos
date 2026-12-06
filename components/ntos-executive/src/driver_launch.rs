@@ -68347,6 +68347,121 @@ fn trace_provider_irp_admission_busy(
     print_str(b"\n");
 }
 
+/// Read-only #601 selection receipt. This runs before ingress admission, including
+/// a missing-worker Busy. A retained START is attributed only when its unique
+/// physical source still matches the current route, dispatch, Reply and TCB.
+fn trace_provider_irp_selection(
+    stage: &[u8], provider: usize, major: u64, irp: u64,
+    routed_provider: bool,
+    selected_route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+    selection: Option<&hosted_class_irp_lane::Selection>,
+) {
+    use nt_hosted_runtime::{classify_start_selection, ProviderSelectionSource,
+        RetainedStartCandidate, RetainedStartCandidates, StartSelectionAttribution};
+    static SELECTED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    static NONE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let counters = if stage == b"selection-none" { &NONE } else { &SELECTED };
+    let Some(counter) = counters.get(provider) else { return; };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+
+    let primary_route = unsafe { hosted_ingress_sources::primary_route(provider) };
+    let primary = primary_route.and_then(|route| unsafe {
+        provider_selection_source(provider, route, None)
+    });
+    let retained = primary_route.map(hosted_backend_pumps::retained_start_route_snapshot);
+    let candidates = retained.as_ref().map_or(
+        RetainedStartCandidates { count: 0, first: None },
+        |snapshot| RetainedStartCandidates {
+            count: snapshot.count,
+            first: snapshot.first.as_ref().map(|first| RetainedStartCandidate {
+                ticket: first.ticket, irp: first.irp_id,
+                physical: first.physical.map(|physical| ProviderSelectionSource {
+                    route: physical.route.badge(),
+                    domain: physical.route.identity().domain,
+                    domain_generation: physical.route.identity().domain_generation,
+                    lane: u64::from(physical.route.identity().lane.index),
+                    lane_generation: physical.route.identity().lane.generation,
+                    executor: physical.tcb,
+                    dispatch: physical.dispatch.epoch(),
+                    reply: physical.reply_cap,
+                    pml4: physical.pml4,
+                    shared: physical.shared_va,
+                }),
+            }),
+        });
+    let attribution = classify_start_selection(primary, candidates);
+    let worker = selection.and_then(|selected| unsafe {
+        provider_selection_source(provider, selected.route, Some(selected))
+    });
+    let (consistent, reason, parent_ticket, parent_irp, parent_dispatch, parent_reply) =
+        match attribution {
+            StartSelectionAttribution::Consistent { ticket, irp, dispatch, reply } =>
+                (1, 0, ticket, irp, dispatch, reply),
+            StartSelectionAttribution::Unknown(reason) => (0, reason as u64, 0, 0, 0, 0),
+        };
+    print_str(b"[provider-irp-selection] n/stage/provider/routed/major/irp/selected-route/primary-route/domain/domain-gen/lane/lane-gen/executor/dispatch/reply/start-parents/start-consistent/reason/parent-ticket/parent-irp/parent-dispatch/parent-reply/worker/worker-route/worker-executor/worker-dispatch/worker-reply=");
+    print_u64(n); print_str(b"/"); print_str(stage); print_str(b"/");
+    for value in [
+        provider as u64, u64::from(routed_provider), major, irp,
+        selected_route.map_or(0, |route| route.badge()),
+        primary.map_or(0, |source| source.route),
+        primary.map_or(0, |source| source.domain),
+        primary.map_or(0, |source| source.domain_generation),
+        primary.map_or(0, |source| source.lane),
+        primary.map_or(0, |source| source.lane_generation),
+        primary.map_or(0, |source| source.executor),
+        primary.map_or(0, |source| source.dispatch),
+        primary.map_or(0, |source| source.reply),
+        candidates.count, consistent, reason, parent_ticket, parent_irp,
+        parent_dispatch, parent_reply, u64::from(worker.is_some()),
+        worker.map_or(0, |source| source.route),
+        worker.map_or(0, |source| source.executor),
+        worker.map_or(0, |source| source.dispatch),
+        worker.map_or(0, |source| source.reply),
+    ] {
+        print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
+/// Current physical source used only for the diagnostic above. The caller is
+/// serialized at root ingress; enrollment and live route are checked again here.
+unsafe fn provider_selection_source(
+    provider: usize, route: nt_component_suspension::peer_registry::PeerRoute,
+    selected: Option<&hosted_class_irp_lane::Selection>,
+) -> Option<nt_hosted_runtime::ProviderSelectionSource> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let inst = instance(provider)?;
+    let domain = instance_domain_identity(inst)?;
+    let source = runtime::physical_source(route).ok()?;
+    let reply = runtime::current_reply(route).ok()?;
+    let dispatch = runtime::dispatch(route).ok()?;
+    let enrollment = hosted_ingress_sources::enrollment(source)?;
+    let (kind_valid, tcb, shared, cnode) = match selected {
+        Some(selected) => (
+            matches!(source.kind, runtime::PhysicalSourceKind::DispatchWorker { .. }),
+            selected.tcb, selected.shared, selected.cnode),
+        None => (source.kind == runtime::PhysicalSourceKind::Primary,
+            inst.tcb, inst.exec_shared_va, inst.cnode),
+    };
+    if !kind_valid || source.domain != runtime::PhysicalDomain::Hosted(domain)
+        || source.tcb != tcb || source.tcb != route.identity().executor
+        || source.pml4 != inst.pml4 || !hosted_ingress_sources::verify(source)
+        || enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
+        || enrollment.route != Some(route) || enrollment.cnode != cnode
+        || enrollment.reply != reply || reply == 0
+    { return None; }
+    Some(nt_hosted_runtime::ProviderSelectionSource {
+        route: route.badge(), domain: route.identity().domain,
+        domain_generation: route.identity().domain_generation,
+        lane: u64::from(route.identity().lane.index),
+        lane_generation: route.identity().lane.generation,
+        executor: source.tcb, dispatch: dispatch.epoch(), reply,
+        pml4: source.pml4, shared,
+    })
+}
+
 /// Bounded evidence when worker preparation returns ready but the exact primary owner changed
 /// before admission. The census is diagnostic only; it never relaxes the final gate.
 fn trace_ordinary_primary_transition(
@@ -80288,6 +80403,10 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         match selection {
             Some(selection) => Some(selection),
             None => {
+                trace_provider_irp_selection(
+                    b"selection-none", dispatch_index, major, canonical_irp_id,
+                    provider_route.is_some(), None, None,
+                );
                 return Some(HostedIrpTransportResult::NotDispatched {
                     status: nt_status::NtStatus::DEVICE_BUSY,
                 });
@@ -80298,6 +80417,10 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         Some(selection) => selection.route,
         None => hosted_ingress_sources::primary_route(dispatch_index)?,
     };
+    trace_provider_irp_selection(
+        b"selected", dispatch_index, major, canonical_irp_id,
+        provider_route.is_some(), Some(ingress_route), class_selection.as_ref(),
+    );
     let trace_connect_pump = dispatch_request.as_ref().is_some_and(|request| {
         hosted_file_owners::port_connect_dispatch_for_trace(
             nt_io_manager::IrpId(canonical_irp_id),
