@@ -209,6 +209,7 @@ unsafe fn print_sample(
         cursor: sample.map_or(0, |sample| sample.cursor),
         value: input,
         auxiliary: result,
+        pump: None,
     });
     if !admit_trace() {
         return;
@@ -324,6 +325,9 @@ pub(super) unsafe fn trace_message_handler_return(
     tid: u64,
     dispatch_id: u64,
 ) {
+    trace_message_pump_handler_return(
+        ssn, result, output_length, pi, pid, generation, tid, dispatch_id,
+    );
     if output_length != nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES {
         return;
     }
@@ -355,5 +359,36 @@ pub(super) unsafe fn trace_message_handler_return(
         mouse.hwnd,
         mouse.time as u64,
         queue,
+    );
+}
+
+unsafe fn trace_message_pump_handler_return(
+    ssn: u64,
+    result: u64,
+    output_length: u32,
+    pi: u64,
+    pid: u64,
+    generation: u64,
+    tid: u64,
+    dispatch_id: u64,
+) {
+    if !crate::boot_progress_sealed() {
+        return;
+    }
+    crate::cursor_owner_ledger::trace_message_pump(
+        CursorProbeStage::PumpHandler,
+        CursorProbeKey {
+            pi, pid, generation, tid,
+            hwnd: 0,
+            queue: 0,
+            exact: false,
+        },
+        None,
+        dispatch_id,
+        ssn,
+        result,
+        output_length,
+        None,
+        false,
     );
 }

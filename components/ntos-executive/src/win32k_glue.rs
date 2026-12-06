@@ -3761,6 +3761,7 @@ fn trace_cursor_set_callback_selected(
         stage: nt_user_callback::CursorProbeStage::CallbackIntent,
         dispatch: request.dispatch_id, callback: request.callback_id as u64, cursor: 0,
         value: window_owner_pi.unwrap_or(0) as u64, auxiliary: 0,
+        pump: None,
     });
     let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 128 && !n.is_power_of_two() { return; }
@@ -3789,6 +3790,7 @@ fn trace_cursor_set_callback_returned(
         stage: nt_user_callback::CursorProbeStage::CallbackReturned,
         dispatch: request.dispatch_id, callback: request.callback_id as u64, cursor: 0,
         value: result, auxiliary: status as u32 as u64,
+        pump: None,
     });
     let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 128 && !n.is_power_of_two() { return; }

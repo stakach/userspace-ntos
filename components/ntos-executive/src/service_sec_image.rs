@@ -3899,6 +3899,105 @@ fn live_gui_caller_role(
     nt_handler.live_execution_role(pi)
 }
 
+/// Attribute a Get/Peek stage only to the exact still-live logical caller. A zero-length
+/// result remains a result receipt; it never claims client MSG copyout.
+fn trace_message_pump_root(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    output_len: u32,
+    message: Option<u32>,
+    copied: bool,
+    stage: nt_user_callback::CursorProbeStage,
+) {
+    if !crate::boot_progress_sealed()
+        || !matches!(ssn, nt_user_callback::NTUSER_GET_MESSAGE_SSN
+            | nt_user_callback::NTUSER_PEEK_MESSAGE_SSN)
+    {
+        return;
+    }
+    let Some(caller) = caller.filter(|caller| {
+        caller.pi() == pi && u64::from(caller.thread().thread_id()) == tid
+            && caller.badge() == badge
+    }) else { return };
+    let process = caller.process();
+    if nt_handler.capture_process_identity(pi) != Some(process)
+        || !nt_handler.validate_provider_logical_caller(caller)
+    {
+        return;
+    }
+    let generation = match process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+        | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+    };
+    crate::cursor_owner_ledger::trace_message_pump(
+        stage,
+        nt_user_callback::CursorProbeKey {
+            pi: pi as u64, pid: process.pid as u64, generation, tid,
+            hwnd: 0, queue: 0, exact: false,
+        },
+        Some(badge), dispatch_id, ssn, result, output_len, message, copied,
+    );
+}
+
+pub(crate) fn trace_message_pump_ingress(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+) {
+    trace_message_pump_root(
+        nt_handler, caller, pi, tid, badge, dispatch_id, ssn, 0, 0, None, false,
+        nt_user_callback::CursorProbeStage::PumpIngress,
+    );
+}
+
+pub(crate) fn trace_message_pump_direct_completion(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    output_len: u32,
+    message: Option<u32>,
+) {
+    trace_message_pump_root(
+        nt_handler, caller, pi, tid, badge, dispatch_id, ssn, result, output_len, message,
+        output_len == nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES,
+        nt_user_callback::CursorProbeStage::PumpDirect,
+    );
+}
+
+pub(crate) fn trace_message_pump_retained_completion(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    output_len: u32,
+    message: Option<u32>,
+) {
+    trace_message_pump_root(
+        nt_handler, caller, pi, tid, badge, dispatch_id, ssn, result, output_len, message,
+        output_len == nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES,
+        nt_user_callback::CursorProbeStage::PumpRetained,
+    );
+}
+
 /// #605: a raw mouse-class receipt does not identify the USER queue that consumed a move.
 /// Observe only a complete Get/Peek MSG after its successful copyout to the same live caller.
 pub(crate) fn trace_copied_mouse_move(
@@ -3941,6 +4040,7 @@ pub(crate) fn trace_copied_mouse_move(
         },
         dispatch: dispatch_id, callback: 0, cursor: 0, value: mouse.time as u64,
         auxiliary: (mouse.x as u32 as u64) | ((mouse.y as u32 as u64) << 32),
+        pump: None,
     });
     let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 512 && !n.is_power_of_two() {
@@ -3969,6 +4069,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     use nt_user_callback::CompletedEffect;
     let mut copied_char_output = None;
     let mut copied_char_unit = None;
+    let mut message_pump_completion = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -4059,6 +4160,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             }
             return CompletedEffect::Uncertain;
         }
+        message_pump_completion = Some((dispatch.provider_output_len, message));
         if output_len != 0 {
             trace_copied_mouse_move(
                 nt_handler, dispatch.logical_caller, completion_pi, completion_tid,
@@ -4135,6 +4237,13 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             }
             return output_effect;
         }
+    }
+    if let Some((output_len, message)) = message_pump_completion {
+        trace_message_pump_retained_completion(
+            nt_handler, dispatch.logical_caller, completion_pi, completion_tid, completion_badge,
+            dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+            dispatch.ssn, dispatch.status, output_len, message,
+        );
     }
     if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE && dispatch.status == 0 {
         let blen = dispatch.args[2].min(win32k_subsystem::WIN32K_ARG_GENERAL_BYTES);

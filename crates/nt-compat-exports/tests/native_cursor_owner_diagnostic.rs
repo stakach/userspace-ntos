@@ -9,6 +9,36 @@ fn executive(name: &str) -> String {
 }
 
 #[test]
+fn get_peek_probe_names_exact_caller_before_and_after_provider_dispatch() {
+    let root = executive("executor/syscall_win32k.rs");
+    let provider = executive("win32k_cursor_probe.rs");
+    let retained = executive("service_sec_image.rs");
+
+    let ingress = root
+        .split("let Some(dispatch_id) = win32k_glue::next_win32k_dispatch_id()")
+        .nth(1)
+        .expect("dispatch identity");
+    let request = ingress.find("trace_message_pump_ingress(").expect("Get/Peek ingress receipt");
+    let stage = ingress.find("let msg_syscall =").expect("MSG staging");
+    assert!(request < stage, "ingress receipt must precede provider staging");
+
+    let handler = provider
+        .split("pub(super) unsafe fn trace_message_handler_return(")
+        .nth(1)
+        .expect("provider return probe");
+    let receipt = handler.find("trace_message_pump_handler_return(")
+        .expect("every Get/Peek handler result must be attributed");
+    let mouse_only = handler.find("if output_length !=").expect("mouse-only filter");
+    assert!(receipt < mouse_only, "zero-output and nonmouse results must be visible");
+
+    assert!(root.contains("trace_message_pump_direct_completion("));
+    assert!(retained.contains("trace_message_pump_retained_completion("));
+    for source in [&root, &retained] {
+        assert!(source.contains("trace_copied_mouse_move("));
+    }
+}
+
+#[test]
 fn cursor_probe_samples_both_authoritative_message_copyout_paths() {
     let direct = executive("executor/syscall_win32k.rs");
     let retained = executive("service_sec_image.rs");

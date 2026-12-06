@@ -61,6 +61,19 @@ pub enum CursorProbeStage {
     ProviderResumed,
     SetEntered,
     SetReturned,
+    PumpIngress,
+    PumpHandler,
+    PumpDirect,
+    PumpRetained,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PumpMessageReceipt {
+    pub output_len: u32,
+    /// `Some(0)` is a published message ID; `None` means no MSG was published.
+    pub message: Option<u32>,
+    /// True only after the complete MSG reached the client output buffer.
+    pub copied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +86,8 @@ pub struct CursorProbeEvent {
     pub cursor: u64,
     pub value: u64,
     pub auxiliary: u64,
+    /// Present only for a Get/Peek stage. Retained in the census after raw print sampling.
+    pub pump: Option<PumpMessageReceipt>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

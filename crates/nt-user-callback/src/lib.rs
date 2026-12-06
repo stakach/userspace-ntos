@@ -4,7 +4,7 @@ mod message_output;
 mod cursor_probe_ledger;
 pub use cursor_probe_ledger::{cursor_probe_handle_generation_matches,
     CursorProbeEvent, CursorProbeKey, CursorProbeLedger,
-    CursorProbeRow, CursorProbeSnapshot, CursorProbeStage, CursorRecord};
+    CursorProbeRow, CursorProbeSnapshot, CursorProbeStage, CursorRecord, PumpMessageReceipt};
 #[cfg(test)]
 mod cursor_probe_ledger_tests;
 mod dispatch_return;

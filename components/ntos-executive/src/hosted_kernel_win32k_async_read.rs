@@ -83,6 +83,7 @@ static INPUT_READ_TRACE: AtomicU64 = AtomicU64::new(0);
 // Relative motion can be frequent; retain the first bounded button-transition
 // reads so a missing RIT click can be localized after class consumption.
 static MOUSE_INPUT_READ_TRACE: AtomicU64 = AtomicU64::new(0);
+static MOUSE_READ_BATCH_TRACE: AtomicU64 = AtomicU64::new(0);
 
 fn wire_status(error: wire::AsyncReadWireError) -> i32 {
     match error {
@@ -844,6 +845,55 @@ impl CapturedWork {
         self.delivery
             .confirm_output(&self.token)
             .expect("win32k read output publication");
+        // A class callback's consumed count does not prove that RIT read the same records or
+        // identify the USER queue. This is a shape-only receipt after the exact retained File,
+        // IRP requestor, source and output publication checks; it changes no read effect.
+        if crate::boot_progress_sealed() {
+            if let Some(summary) = nt_io_abi::mouse_input::mouse_input_summary(
+                &self.output[..delivered_len],
+            ) {
+                let sequence = MOUSE_READ_BATCH_TRACE.fetch_add(1, Ordering::Relaxed) + 1;
+                if sequence <= 512 || sequence.is_power_of_two() {
+                    let source = {
+                        let io = io_manager_mut();
+                        io.file(FileId(self.file.file_id()))
+                            .filter(|file| {
+                                file.device_id.raw() == self.file.device_id()
+                                    && file.driver_context.unwrap_or(0) == self.file.fs_context()
+                            })
+                            .and_then(|file| io.device(file.device_id))
+                            .filter(|device| !device.delete_pending)
+                            .map(|device| (device.driver_id.raw(), device.name.is_some()))
+                    };
+                    let owner = self.caller.original_thread();
+                    print_str(b"[win32k-mouse-batch-shape] sequence/token/file/device/driver/source-known/named/pid/tid/tgen/effective-pid/records/moving/left/first-x/first-y/last-x/last-y=");
+                    for value in [
+                        sequence,
+                        self.token,
+                        self.file.file_id(),
+                        self.file.device_id(),
+                        source.map_or(0, |(driver, _)| driver),
+                        u64::from(source.is_some()),
+                        u64::from(source.is_some_and(|(_, named)| named)),
+                        u64::from(owner.process_id()),
+                        u64::from(owner.thread_id()),
+                        owner.generation(),
+                        u64::from(self.caller.effective_process()),
+                        summary.records as u64,
+                        summary.moving as u64,
+                        summary.left_button_transitions as u64,
+                        summary.first_motion.map_or(0, |(x, _)| x as u32 as u64),
+                        summary.first_motion.map_or(0, |(_, y)| y as u32 as u64),
+                        summary.last_motion.map_or(0, |(x, _)| x as u32 as u64),
+                        summary.last_motion.map_or(0, |(_, y)| y as u32 as u64),
+                    ] {
+                        print_str(b"/");
+                        print_hex_u64(value);
+                    }
+                    print_str(b"\n");
+                }
+            }
+        }
         // capture_terminal copied these exact source bytes into the retained completion.
         // The source remains owned until retirement, so inspect every 24-byte input
         // record only after the output copy is confirmed. Retain the exact File and

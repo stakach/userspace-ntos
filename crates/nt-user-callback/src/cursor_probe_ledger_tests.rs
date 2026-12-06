@@ -25,6 +25,30 @@ fn exact_queue_snapshot_retains_cursor_object_beyond_raw_print_cap() {
 }
 
 #[test]
+fn pump_snapshot_retains_copied_message_and_zero_output_distinctly() {
+    let ledger = CursorProbeLedger::<2>::new();
+    let mut copied = event(exact());
+    copied.stage = CursorProbeStage::PumpDirect;
+    copied.pump = Some(crate::PumpMessageReceipt {
+        output_len: 48,
+        message: Some(0),
+        copied: true,
+    });
+    assert_eq!(ledger.try_record(copied), CursorRecord::Inserted);
+    let mut empty = event(exact());
+    empty.stage = CursorProbeStage::PumpRetained;
+    empty.pump = Some(crate::PumpMessageReceipt {
+        output_len: 0,
+        message: None,
+        copied: false,
+    });
+    assert_eq!(ledger.try_record(empty), CursorRecord::Inserted);
+    let rows = ledger.snapshot().unwrap().rows;
+    assert!(rows.iter().flatten().any(|row| row.event.pump == copied.pump));
+    assert!(rows.iter().flatten().any(|row| row.event.pump == empty.pump));
+}
+
+#[test]
 fn same_owner_keeps_last_message_callback_and_set_cursor_separately() {
     let ledger = CursorProbeLedger::<3>::new();
     for stage in [
@@ -50,6 +74,7 @@ fn event(key: CursorProbeKey) -> CursorProbeEvent {
         cursor: 0,
         value: 1,
         auxiliary: 2,
+        pump: None,
     }
 }
 
