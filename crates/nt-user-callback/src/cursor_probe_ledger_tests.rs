@@ -1,6 +1,106 @@
 use crate::{CursorProbeEvent, CursorProbeKey, CursorProbeLedger, CursorProbeStage, CursorRecord};
 
 #[test]
+fn cursor_resource_identity_requires_exact_live_handle_and_numeric_resource() {
+    use crate::{classify_cursor_resource, CursorResourceName, CursorResourceSnapshot};
+
+    let valid = CursorResourceSnapshot {
+        queue_cursor: 0x1004_a01a_8c0,
+        entry_index: 7,
+        entry_object: 0x1004_a01a_8c0,
+        entry_type: 3,
+        entry_flags: 0,
+        entry_generation: 5,
+        object_handle: 0x0005_002e,
+        resource_name: 32514,
+        resource_type: 1,
+        resource_flags: 1 | 2,
+        module_atom: 0xc123,
+    };
+    let identity = classify_cursor_resource(valid).expect("exact live cursor resource");
+    assert_eq!(identity.name, CursorResourceName::Wait);
+    assert_eq!(identity.resource_id, 32514);
+    assert_eq!(identity.module_atom, 0xc123);
+
+    for invalid in [
+        CursorResourceSnapshot {
+            entry_object: 0x1004_a01a_9c0,
+            ..valid
+        },
+        CursorResourceSnapshot {
+            entry_type: 1,
+            ..valid
+        },
+        CursorResourceSnapshot {
+            entry_flags: 2,
+            ..valid
+        },
+        CursorResourceSnapshot {
+            entry_generation: 6,
+            ..valid
+        },
+        CursorResourceSnapshot {
+            object_handle: 0x0005_0030,
+            ..valid
+        },
+        CursorResourceSnapshot {
+            resource_name: 0x10000,
+            ..valid
+        },
+        CursorResourceSnapshot {
+            resource_type: 3,
+            ..valid
+        },
+        CursorResourceSnapshot {
+            resource_flags: 0,
+            ..valid
+        },
+    ] {
+        assert_eq!(classify_cursor_resource(invalid), None);
+    }
+}
+
+#[test]
+fn cursor_resource_identity_keeps_queue_and_physical_shape_separate() {
+    use crate::{classify_cursor_resource, CursorResourceName, CursorResourceSnapshot};
+
+    let arrow = CursorResourceSnapshot {
+        queue_cursor: 0x1004_a01a_8c0,
+        entry_index: 7,
+        entry_object: 0x1004_a01a_8c0,
+        entry_type: 3,
+        entry_flags: 0,
+        entry_generation: 5,
+        object_handle: 0x0005_002e,
+        resource_name: 32512,
+        resource_type: 1,
+        resource_flags: 1 | 2,
+        module_atom: 0xc123,
+    };
+    assert_eq!(
+        classify_cursor_resource(arrow).unwrap().name,
+        CursorResourceName::Arrow
+    );
+    assert_eq!(
+        classify_cursor_resource(CursorResourceSnapshot {
+            resource_name: 32650,
+            ..arrow
+        })
+        .unwrap()
+        .name,
+        CursorResourceName::AppStarting
+    );
+    assert_eq!(
+        classify_cursor_resource(CursorResourceSnapshot {
+            resource_name: 0x1_0000_7f02,
+            ..arrow
+        }),
+        None,
+        "named pointer is not an INTRESOURCE"
+    );
+}
+
+#[test]
 fn pinned_handle_generation_validation_refuses_changed_handle() {
     use crate::cursor_probe_handle_generation_matches as matches;
     let current = 0x0033_0020;

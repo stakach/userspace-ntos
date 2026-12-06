@@ -2,6 +2,10 @@
 
 mod message_output;
 mod cursor_probe_ledger;
+mod cursor_resource;
+pub use cursor_resource::{
+    classify_cursor_resource, CursorResourceIdentity, CursorResourceName, CursorResourceSnapshot,
+};
 pub use cursor_probe_ledger::{cursor_probe_handle_generation_matches,
     CursorProbeEvent, CursorProbeKey, CursorProbeLedger,
     CursorProbeRow, CursorProbeSnapshot, CursorProbeStage, CursorRecord, PumpMessageReceipt};

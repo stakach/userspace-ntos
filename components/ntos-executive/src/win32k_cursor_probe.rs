@@ -6,11 +6,22 @@
 
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nt_user_callback::{CursorProbeEvent, CursorProbeKey, CursorProbeStage};
+use nt_user_callback::{
+    classify_cursor_resource, CursorProbeEvent, CursorProbeKey, CursorProbeStage,
+    CursorResourceIdentity, CursorResourceName, CursorResourceSnapshot,
+};
 
 // Pinned LiberNT msgqueue.h:46-93, x64 layout. The released win32k.sys independently reads
 // THREADINFO.MessageQueue@+0x60 and queue.CursorObject@+0x168 at VMA 0x75ab2/0x75ab6.
 const CURSOR_OBJECT_OFF: u64 = 0x168;
+// Pinned LiberNT CURICON_OBJECT (cursoricon.h) x64: PROCMARKHEAD, pcurNext,
+// UNICODE_STRING strName, atomModName, rt, CURSORF_flags. Only scalars are read.
+const CURSOR_HEAD_HANDLE_OFF: u64 = 0;
+const CURSOR_RESOURCE_NAME_OFF: u64 = 0x30;
+const CURSOR_MODULE_ATOM_OFF: u64 = 0x38;
+const CURSOR_RESOURCE_TYPE_OFF: u64 = 0x3a;
+const CURSOR_RESOURCE_FLAGS_OFF: u64 = 0x3c;
+const CURSOR_OBJECT_SPAN: u64 = 0x40;
 static TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -18,7 +29,88 @@ struct QueueSample {
     pti: u64,
     queue: u64,
     cursor: u64,
+    resource: Option<CursorResourceIdentity>,
     owner_tid: u64,
+}
+
+/// All four allocations (queue, cursor, table and entry) are pinned by the caller or here.
+/// The queue's CursorObject is rechecked by sample_queue before any identity is published.
+unsafe fn sample_cursor_resource(cursor: u64) -> Option<CursorResourceIdentity> {
+    if cursor == 0 {
+        return None;
+    }
+    let (_, cursor_pin) =
+        with_provider_allocations(|catalog| catalog.pin_containing(cursor, CURSOR_OBJECT_SPAN))?
+            .ok()?;
+    let result = (|| {
+        let handle = read_volatile((cursor + CURSOR_HEAD_HANDLE_OFF) as *const u64);
+        if handle > u32::MAX as u64 {
+            return None;
+        }
+        let low = handle & 0xffff;
+        if !(FIRST_USER_HANDLE..=LAST_USER_HANDLE).contains(&low)
+            || (low - FIRST_USER_HANDLE) & 1 != 0
+        {
+            return None;
+        }
+        let index = (low - FIRST_USER_HANDLE) >> 1;
+        let table = read_volatile((WIN32K_SHARED_VADDR + SH_SAS_AHELIST) as *const u64);
+        if table == 0 {
+            return None;
+        }
+        let (_, table_pin) =
+            with_provider_allocations(|catalog| catalog.pin_containing(table, 0x18))?.ok()?;
+        let result = (|| {
+            let entries = read_volatile(table as *const u64);
+            let count = read_volatile((table + 0x10) as *const u32) as u64;
+            if entries == 0 || index >= count {
+                return None;
+            }
+            let address = entries.checked_add(index.checked_mul(USER_HANDLE_ENTRY_SIZE)?)?;
+            let (_, entry_pin) = with_provider_allocations(|catalog| {
+                catalog.pin_containing(address, USER_HANDLE_ENTRY_SIZE)
+            })?
+            .ok()?;
+            let result = (|| {
+                let snapshot = read_pinned_cursor_resource(cursor, address, index);
+                let identity = classify_cursor_resource(snapshot)?;
+                // Pins keep allocations alive, but USER can mutate entry and resource fields.
+                // A changed field or table replacement makes the observation uncertain.
+                (read_volatile((WIN32K_SHARED_VADDR + SH_SAS_AHELIST) as *const u64) == table
+                    && read_volatile(table as *const u64) == entries
+                    && read_volatile((table + 0x10) as *const u32) as u64 > index
+                    && read_pinned_cursor_resource(cursor, address, index) == snapshot)
+                    .then_some(identity)
+            })();
+            release_provider_allocation_pin_or_park(entry_pin);
+            result
+        })();
+        release_provider_allocation_pin_or_park(table_pin);
+        result
+    })();
+    release_provider_allocation_pin_or_park(cursor_pin);
+    result
+}
+
+/// The caller holds the exact cursor and handle-entry pins.
+unsafe fn read_pinned_cursor_resource(
+    cursor: u64,
+    entry: u64,
+    index: u64,
+) -> CursorResourceSnapshot {
+    CursorResourceSnapshot {
+        queue_cursor: cursor,
+        entry_index: index,
+        entry_object: read_volatile(entry as *const u64),
+        entry_type: read_volatile((entry + USER_HANDLE_ENTRY_TYPE_OFF) as *const u8),
+        entry_flags: read_volatile((entry + USER_HANDLE_ENTRY_FLAGS_OFF) as *const u8),
+        entry_generation: read_volatile((entry + USER_HANDLE_ENTRY_GENERATION_OFF) as *const u16),
+        object_handle: read_volatile((cursor + CURSOR_HEAD_HANDLE_OFF) as *const u64),
+        resource_name: read_volatile((cursor + CURSOR_RESOURCE_NAME_OFF) as *const u64),
+        resource_type: read_volatile((cursor + CURSOR_RESOURCE_TYPE_OFF) as *const u16),
+        resource_flags: read_volatile((cursor + CURSOR_RESOURCE_FLAGS_OFF) as *const u32),
+        module_atom: read_volatile((cursor + CURSOR_MODULE_ATOM_OFF) as *const u16),
+    }
 }
 
 unsafe fn exact_thread_index(
@@ -64,13 +156,16 @@ unsafe fn sample_queue(
     };
     let result = queue_pin.as_ref().and_then(|_| {
         let cursor = read_volatile((queue + CURSOR_OBJECT_OFF) as *const u64);
+        let resource = sample_cursor_resource(cursor);
         (read_volatile((pti + THREADINFO_MESSAGE_QUEUE_OFF) as *const u64) == queue
+            && read_volatile((queue + CURSOR_OBJECT_OFF) as *const u64) == cursor
             && exact_thread_index(pti, pi, pid, generation, tid) == Some(index)
             && still_owner())
         .then_some(QueueSample {
             pti,
             queue,
             cursor,
+            resource,
             owner_tid: thread_ctx_tid(index),
         })
     });
@@ -251,6 +346,41 @@ unsafe fn print_sample(
         print_str(b"/");
         print_hex_u64(value);
     }
+    print_str(b" resource-h/id/atom/flags/valid=");
+    let [resource_handle, resource_id, resource_atom, resource_flags, resource_valid] = sample
+        .and_then(|sample| sample.resource)
+        .map_or([0; 5], |resource| {
+            [
+                resource.handle,
+                resource.resource_id as u64,
+                resource.module_atom as u64,
+                resource.flags as u64,
+                1,
+            ]
+        });
+    for value in [
+        resource_handle,
+        resource_id,
+        resource_atom,
+        resource_flags,
+        resource_valid,
+    ] {
+        print_str(b"/");
+        print_hex_u64(value);
+    }
+    print_str(b" resource-name=");
+    print_str(
+        match sample
+            .and_then(|sample| sample.resource)
+            .map(|resource| resource.name)
+        {
+            Some(CursorResourceName::Arrow) => b"IDC_ARROW".as_slice(),
+            Some(CursorResourceName::Wait) => b"IDC_WAIT".as_slice(),
+            Some(CursorResourceName::AppStarting) => b"IDC_APPSTARTING".as_slice(),
+            Some(CursorResourceName::Other(_)) => b"other".as_slice(),
+            None => b"unknown".as_slice(),
+        },
+    );
     print_str(b"\n");
 }
 
