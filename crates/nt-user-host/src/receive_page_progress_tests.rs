@@ -1,16 +1,17 @@
 use crate::receive_page_progress::{
     ReceivePageFramePhase, ReceivePageFrameReceipt, ReceivePageProgressDecision as Decision,
-    ReceivePageProgressGate, ReceivePageProgressKey, ReceivePageProgressReceipt,
-    ReceivePageTerminalReceipt, ServiceWaitReadiness, ServiceWaitReadinessEvidence,
-    ServiceWaitReadinessIdentity, MAX_SAME_CHILD_PROGRESS_PASSES,
+    ReceivePageHolderIngressGate, ReceivePageProgressGate, ReceivePageProgressKey,
+    ReceivePageProgressReceipt, ReceivePageTerminalReceipt, ServiceWaitReadiness,
+    ServiceWaitReadinessEvidence, ServiceWaitReadinessIdentity,
+    MAX_HOLDER_INGRESS_ACQUISITIONS, MAX_SAME_CHILD_PROGRESS_PASSES,
 };
 use crate::receive_page_claim_owner::{
     ClaimedReceiveOwner, ClaimedReceivePhase, ClaimedReceiveRollbackRefusal,
 };
-use nt_component_suspension::peer_registry::PeerRegistry;
+use nt_component_suspension::peer_registry::{PeerRegistry, PeerRoute};
 use nt_component_suspension::{
     ComponentIngress, ComponentSuspensionLanes, IngressReceiveDisposition, IngressReceiver,
-    IngressReplyPool, LaneBinding, ReplyBindingObservation, SuspensionCaller,
+    IngressReplyPool, LaneBinding, LaneDispatchIdentity, ReplyBindingObservation, SuspensionCaller,
     SuspensionHostedClient, SuspensionKey, SuspensionOwner, TerminalPhase, TerminalStage,
 };
 use nt_user_callback::{
@@ -154,6 +155,129 @@ fn receipt(
             phase: ReceivePageFramePhase::Selected,
         }),
         terminal,
+    }
+}
+
+fn service_wait_identity(
+    domain: u64,
+    domain_generation: u64,
+) -> ServiceWaitReadinessIdentity<PeerRoute, LaneDispatchIdentity> {
+    let mut lanes = ComponentSuspensionLanes::<(), (), ()>::new(1, 1);
+    let mut peers = PeerRegistry::new(50, 1);
+    let binding = LaneBinding {
+        executor_id: 100, receive_endpoint: 50, reply_object: 200,
+    };
+    let (_, mut registration) = lanes.allocate_shared_staged(
+        &mut peers, domain, domain_generation, binding,
+    ).unwrap();
+    let route = peers.publish_lane(&mut registration, domain, domain_generation, &lanes).unwrap();
+    let dispatch = lanes.begin_bootstrap_dispatch(route, &peers, free).unwrap();
+    ServiceWaitReadinessIdentity { route, dispatch, reply: 200, token: 2040 }
+}
+
+fn waiting_service_wait_receipt(
+    holder: SharedPageCurrentHolder,
+    token: u64,
+) -> ReceivePageProgressReceipt {
+    let mut current = receipt(holder, 1, None);
+    let frame = current.frame.as_mut().unwrap();
+    frame.key = SuspensionKey::service_wait(token);
+    frame.phase = ReceivePageFramePhase::Waiting;
+    current
+}
+
+#[test]
+fn exact_acknowledged_page_holder_gets_a_bounded_ingress_acquisition() {
+    let child = key(60);
+    let (holder, _) = holder_and_terminal();
+    // KVM #612: the ServiceWait's physical source 42/43 differs from the
+    // shared page holder's logical provider 17/1.
+    let wait = service_wait_identity(42, 43);
+    let evidence = ServiceWaitReadinessEvidence {
+        expected: wait, observed: Ok(Some(wait)), acknowledged: Some(true),
+        can_resume: Some(true), next_call: Some(false),
+    };
+    let mut gate = ReceivePageHolderIngressGate::new();
+    let permit = gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
+        .expect("exact ACKed holder must be allowed to acquire its missing Call");
+    assert_eq!(permit.into_parts(), (child, wait));
+    for _ in 1..MAX_HOLDER_INGRESS_ACQUISITIONS {
+        assert!(gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
+            .is_some());
+    }
+    assert!(gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
+        .is_none(), "the same selected child cannot acquire ingress forever");
+    gate.clear();
+    assert!(gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
+        .is_some(), "an explicit finished-child reset restores the budget");
+}
+
+#[test]
+fn page_holder_ingress_rejects_changed_wait_identity_and_uncertain_readiness() {
+    let child = key(60);
+    let (holder, _) = holder_and_terminal();
+    let wait = service_wait_identity(42, 43);
+    let other = service_wait_identity(44, 45);
+    let exact = ServiceWaitReadinessEvidence {
+        expected: wait, observed: Ok(Some(wait)), acknowledged: Some(true),
+        can_resume: Some(true), next_call: Some(false),
+    };
+    let current = waiting_service_wait_receipt(holder, wait.token);
+    for evidence in [
+        ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+            route: other.route, ..wait
+        })), ..exact },
+        ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+            dispatch: other.dispatch, ..wait
+        })), ..exact },
+        ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+            reply: wait.reply + 1, ..wait
+        })), ..exact },
+        ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+            token: wait.token + 1, ..wait
+        })), ..exact },
+        ServiceWaitReadinessEvidence { observed: Ok(None), ..exact },
+        ServiceWaitReadinessEvidence { observed: Err(()), ..exact },
+        ServiceWaitReadinessEvidence { next_call: None, ..exact },
+        ServiceWaitReadinessEvidence { next_call: Some(true), ..exact },
+        ServiceWaitReadinessEvidence { acknowledged: Some(false), ..exact },
+        ServiceWaitReadinessEvidence { can_resume: Some(false), ..exact },
+        ServiceWaitReadinessEvidence {
+            expected: ServiceWaitReadinessIdentity { route: other.route, ..wait },
+            observed: Ok(Some(ServiceWaitReadinessIdentity { route: other.route, ..wait })),
+            ..exact
+        },
+    ] {
+        assert!(ReceivePageHolderIngressGate::new().permit(child, current, wait, evidence).is_none());
+    }
+}
+
+#[test]
+fn page_holder_ingress_rejects_foreign_page_or_nonwaiting_frame() {
+    let child = key(60);
+    let (holder, terminal) = holder_and_terminal();
+    let wait = service_wait_identity(42, 43);
+    let evidence = ServiceWaitReadinessEvidence {
+        expected: wait, observed: Ok(Some(wait)), acknowledged: Some(true),
+        can_resume: Some(true), next_call: Some(false),
+    };
+    let current = waiting_service_wait_receipt(holder, wait.token);
+    let mut cases = [current; 6];
+    let SharedPageCurrentHolder::Active(mut page) = holder else { unreachable!() };
+    page.dispatch.dispatch_id += 1;
+    cases[0].holder = SharedPageCurrentHolder::Active(page);
+    cases[1].holder = SharedPageCurrentHolder::Uncertain(page);
+    cases[2].frame.as_mut().unwrap().owner.dispatch_id += 1;
+    cases[3].frame.as_mut().unwrap().phase = ReceivePageFramePhase::Selected;
+    cases[4].frame.as_mut().unwrap().key = SuspensionKey::provider_wait(wait.token);
+    cases[5].terminal = Some(ReceivePageTerminalReceipt {
+        identity: terminal,
+        phase: TerminalPhase::Ready {
+            stage: TerminalStage::Output, last_error: None,
+        },
+    });
+    for case in cases {
+        assert!(ReceivePageHolderIngressGate::new().permit(child, case, wait, evidence).is_none());
     }
 }
 
