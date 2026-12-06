@@ -12239,6 +12239,93 @@ unsafe fn resolve_window_handle(hwnd: u64) -> u64 {
         .map_or(0, |entry| entry.object)
 }
 
+/// Read a live WND's class through its CLS atom, rather than treating the caller's mutable
+/// CreateWindowEx string or numeric HWND as proof of the resulting window's identity.
+unsafe fn observed_window_class(window: u64) -> Option<([u16; 32], u8)> {
+    const CLS_ATOM_CLASS_NAME_OFF: u64 = 0x08; // ReactOS ntuser.h: CLS::atomClassName
+    let class = read_volatile((window + WND_PCLS_OFF) as *const u64);
+    let table = WIN32K_SESSION_ATOM_TABLE.load(Ordering::Acquire);
+    if class == 0 || table == 0 { return None; }
+    let atom = read_volatile((class + CLS_ATOM_CLASS_NAME_OFF) as *const u16);
+    if atom == 0 { return None; }
+    let mut name = [0u16; 32];
+    let mut bytes = core::mem::size_of_val(&name) as u32;
+    if s_rtl_query_atom_in_atom_table(table, u32::from(atom),
+        core::ptr::null_mut(), core::ptr::null_mut(), name.as_mut_ptr() as u64,
+        &mut bytes) != 0 || bytes & 1 != 0 || bytes == 0
+    {
+        return None;
+    }
+    let mut len = (bytes / 2) as usize;
+    if len > name.len() { return None; }
+    if name[len - 1] == 0 { len -= 1; }
+    u8::try_from(len).ok().map(|len| (name, len))
+}
+
+unsafe fn observed_window_entry(hwnd: u64) -> Option<UserHandleEntry> {
+    let entry = resolve_user_handle_entry(hwnd)?;
+    if entry.object_type != 1 || entry.object == 0 || entry.canonical == 0
+        || entry.owner == 0 || entry.owner != current_w32thread()
+        || user_handle_owner_process(entry) != Some(current_w32process())
+        || read_volatile((entry.object + WND_HEAD_PTI_OFF) as *const u64) != entry.owner
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+fn observed_class_equals(class: &[u16], ascii: &[u8]) -> bool {
+    class.len() == ascii.len() && class.iter().zip(ascii).all(|(&unit, &byte)|
+        unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&byte))
+}
+
+/// Pinned LiberNT creates the WS_POPUP StartMenu2 window with the tray HWND. Its win32k
+/// CreateWindowEx path stores that argument as spwndOwner, while spwndParent is the desktop.
+/// Authenticate only the direct owner against the live USER table and process.
+unsafe fn observed_tray_for_window(window: u64)
+    -> Option<(u64, [u16; 32], u8)>
+{
+    const WND_SPWND_OWNER_OFF: u64 = 0x68; // ReactOS ntuser.h: WND::spwndOwner
+    let related = read_volatile((window + WND_SPWND_OWNER_OFF) as *const u64);
+    if related == 0 { return None; }
+    let hwnd = read_volatile(related as *const u64); // WND::head.h
+    let entry = resolve_user_handle_entry(hwnd)?;
+    if entry.object_type != 1 || entry.object != related
+        || user_handle_owner_process(entry) != Some(current_w32process())
+    {
+        return None;
+    }
+    let (class, len) = observed_window_class(related)?;
+    observed_class_equals(&class[..usize::from(len)], b"Shell_TrayWnd")
+        .then_some((entry.canonical, class, len))
+}
+
+unsafe fn publish_start_menu_window_witness(
+    kind: crate::start_menu_latency_trace::WindowWitnessKind,
+    dispatch_id: u64, pi: u32, generation: u64, tid: u64, hwnd: u64,
+) {
+    use crate::start_menu_latency_trace::{WindowWitness, publish_window_witness};
+    let mut witness = WindowWitness {
+        kind, dispatch_id, pi, process_generation: generation, tid,
+        canonical_hwnd: 0, native_window: 0, canonical_tray_hwnd: 0,
+        class_name: [0; 32], class_len: 0, tray_class_name: [0; 32], tray_class_len: 0,
+    };
+    if let Some(entry) = observed_window_entry(hwnd) {
+        witness.canonical_hwnd = entry.canonical;
+        witness.native_window = entry.object;
+        if let Some((class, len)) = observed_window_class(entry.object) {
+            witness.class_name = class;
+            witness.class_len = len;
+        }
+        if let Some((tray, class, len)) = observed_tray_for_window(entry.object) {
+            witness.canonical_tray_hwnd = tray;
+            witness.tray_class_name = class;
+            witness.tray_class_len = len;
+        }
+    }
+    publish_window_witness(witness);
+}
+
 unsafe fn eprocess_for_pid(process_id: u64) -> u64 {
     if process_id == 0 {
         return current_eprocess();
@@ -13059,6 +13146,40 @@ pub(crate) unsafe fn win32k_window_owner_pi(hwnd: u64) -> Option<u32> {
     let pid = thread_ctx_pid(thread_index);
     let process_index = process_context_index_for_pid(pid)?;
     Some(process_ctx_pi(process_index) as u32)
+}
+
+/// Copied diagnostic identity of one currently live USER window. The canonical handle records
+/// the generation even when USER accepted a legacy zero/FFFF generation in the supplied HWND.
+#[derive(Clone, Copy)]
+pub(crate) struct Win32kWindowOwnerIdentity {
+    pub(crate) canonical_hwnd: u64,
+    pub(crate) pi: u32,
+    pub(crate) pid: u64,
+    pub(crate) generation: u64,
+    pub(crate) tid: u64,
+}
+
+pub(crate) unsafe fn win32k_window_owner_identity(hwnd: u64) -> Option<Win32kWindowOwnerIdentity> {
+    let entry = resolve_user_handle_entry(hwnd).filter(|entry| entry.object_type == 1)?;
+    if entry.object == 0 || entry.owner == 0 { return None; }
+    let pti = read_volatile((entry.object + WND_HEAD_PTI_OFF) as *const u64);
+    if pti == 0 || pti != entry.owner { return None; }
+    let thread_index = thread_context_index_for_w32thread(pti)?;
+    let pid = thread_ctx_pid(thread_index);
+    let process_index = process_context_index_for_pid(pid)?;
+    let generation = thread_ctx_generation(thread_index);
+    if generation == 0 || process_ctx_pid(process_index) != pid
+        || process_ctx_pi(process_index) != thread_ctx_pi(thread_index)
+        || process_ctx_generation(process_index) != generation
+        || thread_ctx_tid(thread_index) == 0
+    { return None; }
+    Some(Win32kWindowOwnerIdentity {
+        canonical_hwnd: entry.canonical,
+        pi: thread_ctx_pi(thread_index) as u32,
+        pid,
+        generation,
+        tid: thread_ctx_tid(thread_index),
+    })
 }
 
 /// `VOID RtlInitEmptyUnicodeString(PUNICODE_STRING, PWSTR Buffer, USHORT MaximumLength)`.
@@ -17904,6 +18025,9 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         select_request_client_context() else {
         return (0xC000_009Au32 as i32, 0xC000_009Au32 as u64);
     };
+    let trace_shell_window = read_volatile(
+        (WIN32K_SHARED_VADDR + SH_REQ_PROCESS_ROLE) as *const u64,
+    ) == HOSTED_PROCESS_ROLE_INTERACTIVE_SHELL;
     let mode = if user_origin && registered_win32k_provider_argc(ssn).is_some() {
         nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::UserMode
     } else {
@@ -18174,6 +18298,19 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
             client_pi, process_id, generation, thread_id,
             header.dispatch_id, a0, result,
         );
+    }
+    if trace_shell_window && result != 0 {
+        use crate::start_menu_latency_trace::WindowWitnessKind;
+        let window = match ssn {
+            0x1077 => Some((WindowWitnessKind::Creation, result)),
+            0x1023 => Some((WindowWitnessKind::Position, a0)),
+            _ => None,
+        };
+        if let Some((kind, hwnd)) = window {
+            publish_start_menu_window_witness(
+                kind, header.dispatch_id, client_pi as u32, generation, thread_id, hwnd,
+            );
+        }
     }
     if let Some(seeded) = last_error_view {
         let after = read_volatile(

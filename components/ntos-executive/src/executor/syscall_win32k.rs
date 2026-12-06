@@ -4930,6 +4930,17 @@ pub(super) unsafe fn syscall_win32k_route(
         sc.result = nt_user_callback::STATUS_PENDING as u32 as u64;
     } else if ok {
         sc.result = st; // pointer-width NtUser/NtGdi return value back to the caller
+        if explorer_gui_client && lp.msg.m0 == 0x1077 && st != 0
+            && direct_outputs_settled && !sc.component_suspension_park_request
+            && dispatch_entered
+            && dispatch_context.is_some_and(|context| context.dispatch_id == dispatch_id)
+            && authenticated_handler_result == Some(st)
+        {
+            start_menu_latency_trace::settled_window_creation(
+                &nt_handler, dispatch_client.logical_caller, pi, current_tid,
+                lp.msg.badge, st, dispatch_id,
+            );
+        }
         if winlogon_gui_client && lp.msg.m0 == 0x1077 && st != 0
             && live_gui_caller_role(&nt_handler, dispatch_client.logical_caller, pi)
                 == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
