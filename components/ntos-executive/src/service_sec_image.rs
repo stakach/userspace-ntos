@@ -4264,16 +4264,30 @@ unsafe fn sync_completed_user_callback_win32k_context(
     sync_win32k_context_to_process_manager(nt_handler, completion_pi, expected_pid, completion_tid)
 }
 
+struct CurrentCallbackPaging<'a> {
+    pi: usize,
+    faults: usize,
+    filled_pages: &'a mut [u64; 512],
+}
+
 unsafe fn drain_deferred_user_callback_returns(
     nt_handler: &mut ExecNtHandler,
-    current_pi: usize,
-    current_faults: usize,
+    mut current: Option<CurrentCallbackPaging<'_>>,
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
-    current_filled_pages: &mut [u64; 512],
 ) {
     let _ = callback_wait_retention::retry_callback_waits(nt_handler);
-    while let Some((slot, deferred)) = take_ready_deferred_user_callback_return() {
+    loop {
+        // A retained wait may have selected a Receive child during the retry above or
+        // during the previous row. Service that exact child before another callback effect.
+        if current.is_none()
+            && crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+        {
+            break;
+        }
+        let Some((slot, deferred)) = take_ready_deferred_user_callback_return() else {
+            break;
+        };
         let completion = win32k_glue::complete_controlled_user_callback(
             deferred.pi,
             deferred.badge,
@@ -4334,12 +4348,13 @@ unsafe fn drain_deferred_user_callback_returns(
                             let dispatch_return = dispatch.dispatch_return;
                             let completion_pml4 = procs[completion_pi].pml4;
                             let completion_scratch_base = procs[completion_pi].scratch_base;
-                            let completion_faults = if completion_pi == current_pi {
-                                current_faults
+                            let is_current = current.as_ref().is_some_and(|paging| paging.pi == completion_pi);
+                            let completion_faults = if is_current {
+                                current.as_ref().unwrap().faults
                             } else {
                                 procs[completion_pi].faults as usize
                             };
-                            let effect = if completion_pi == current_pi {
+                            let effect = if is_current {
                                 process_completed_user_callback_outer_dispatch(
                                     nt_handler,
                                     completion_pi,
@@ -4347,7 +4362,7 @@ unsafe fn drain_deferred_user_callback_returns(
                                     deferred.badge,
                                     deferred.tid,
                                     dispatch,
-                                    current_filled_pages,
+                                    &mut *current.as_mut().unwrap().filled_pages,
                                     completion_faults,
                                     completion_scratch_base,
                                 )
@@ -4457,7 +4472,9 @@ unsafe fn drain_deferred_user_callback_returns(
             print_u64(deferred.tid);
             print_str(b"\n");
         } else if outer_dispatch_completed {
-            pfilled[current_pi] = *current_filled_pages;
+            if let Some(paging) = current.as_ref() {
+                pfilled[paging.pi] = *paging.filled_pages;
+            }
         }
         if retained_reply {
             retire_deferred_user_callback_return(slot);

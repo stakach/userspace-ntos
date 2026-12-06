@@ -263,6 +263,19 @@ pub(super) unsafe fn maintain(
         [lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3],
         |index| unsafe { get_recv_mr(index) },
     );
+    // Checkpoint the previous admitted process before canonical callback completion.
+    nt_handler.loop_ctx = nt_handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
+    if lp.ingress.receive_boundary.is_none()
+        && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+        && lp.ingress.root_add_device_turn.is_none()
+        && lp.ingress.root_queued_callback_turn.is_empty()
+        && !root_add_device_exclusive_pending()
+        && !root_queued_callback_exclusive_pending()
+        && !crate::driver_launch::unsettled_queued_callback()
+    {
+        let _message = crate::ipc_message::SavedMessageBuffer::capture();
+        drain_deferred_user_callback_returns(&mut nt_handler, None, procs, pfilled);
+    }
     #[cfg(feature = "executor-processor-number-route")]
     {
         let _ = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime
