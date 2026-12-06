@@ -1084,3 +1084,7 @@ diagnosis-free failure.
 ## Keep Missing Service-Wait Evidence Distinct From A Mismatch
 - Acknowledgement of a retained ServiceWait is not proof that its holder can resume: the exact external token must be resumable and its route must retain a next Call. Check the full route, generation-bearing dispatch, Reply, and token before describing readiness.
 - A failed identity read, missing exact row, or duplicate row is uncertain evidence. Report `WrongIdentity` only when a successfully read identity explicitly differs. A bounded native probe must also record a typed holder whose wait key or route fails authentication instead of silently omitting it.
+
+## Authenticate The Stack Owner Before Calling A Frame An Overflow
+- A `STACK_FRAMES` constant may describe a spawned service, while the rootserver bootstrap maps a different stack. Before diagnosing overflow from an ELF frame size, identify the physical TCB running that path, its mapped stack interval, and measured remaining headroom. Compare the frame with the matching stack budget and caller chain; do not infer a root fault from an unrelated constant.
+- A smaller ELF frame can increase the live caller and callee total. In #628, extracting source Work advance reduced the caller frame but created a much larger helper frame. Measure the full live chain in its actual stack domain before imposing a zero-delta rule; prefer a simpler local diagnostic when measured headroom supports it.

@@ -33,7 +33,7 @@ fn direct_redrive_moves_the_validated_terminal_receipt_before_discarding_work() 
         "the direct service owner must not retire before its parent page handoff");
     let direct = between(
         SOURCE,
-        "unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {",
+        "unsafe fn redrive_one(",
         "unsafe fn retire_released_monitor_arrays() -> bool {",
     );
     let receipt = direct.find("terminal_ack_receipt.take()")
