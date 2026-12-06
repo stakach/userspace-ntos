@@ -129,3 +129,40 @@ fn provider_samples_message_owner_at_handler_return_but_root_tracks_copyout() {
     assert!(ledger.contains("snapshot.coverage_lost()"));
     assert!(ledger.contains("row.event.cursor"));
 }
+
+#[test]
+fn postseal_pump_return_samples_exact_live_queue_before_mouse_filter() {
+    let probe = executive("win32k_cursor_probe.rs");
+    let handler = probe
+        .split("pub(super) unsafe fn trace_message_handler_return(")
+        .nth(1)
+        .expect("Get/Peek provider return probe")
+        .split("unsafe fn trace_message_pump_handler_return(")
+        .next()
+        .unwrap();
+    let pump = handler.find("trace_message_pump_handler_return(").unwrap();
+    let queue = handler.find("trace_pump_queue_state(").expect("pinned queue snapshot");
+    let mouse_only = handler.find("if output_length !=").unwrap();
+    assert!(pump < queue && queue < mouse_only,
+        "record the live queue even when Get/Peek returns a nonmouse or no MSG");
+
+    let queue_probe = probe
+        .split("unsafe fn trace_pump_queue_state(")
+        .nth(1)
+        .expect("queue-only diagnostic")
+        .split("pub(super) unsafe fn trace_message_handler_return(")
+        .next()
+        .unwrap();
+    for guard in [
+        "boot_progress_sealed()",
+        "current_w32thread()",
+        "sample_queue(pti, pi, pid, generation, Some(tid)",
+        "CursorProbeStage::PumpHandler",
+        "n > 64 && !n.is_power_of_two()",
+    ] {
+        assert!(queue_probe.contains(guard), "missing queue-only guard: {guard}");
+    }
+    assert!(queue_probe.contains("print_sample("));
+    assert!(queue_probe.contains("0, // No window identity"),
+        "a queue snapshot cannot assert the Start hit-test window");
+}
