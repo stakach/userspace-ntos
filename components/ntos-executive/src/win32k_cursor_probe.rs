@@ -23,6 +23,7 @@ const CURSOR_RESOURCE_TYPE_OFF: u64 = 0x3a;
 const CURSOR_RESOURCE_FLAGS_OFF: u64 = 0x3c;
 const CURSOR_OBJECT_SPAN: u64 = 0x40;
 static TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static PUMP_QUEUE_SAMPLE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct QueueSample {
@@ -321,6 +322,7 @@ unsafe fn print_sample(
         CursorProbeStage::ProviderResumed => b"provider-resumed".as_slice(),
         CursorProbeStage::SetEntered => b"set-entered".as_slice(),
         CursorProbeStage::SetReturned => b"set-returned".as_slice(),
+        CursorProbeStage::PumpHandler => b"pump-handler-queue".as_slice(),
         _ => b"other".as_slice(),
     });
     print_str(
@@ -448,6 +450,44 @@ pub(super) unsafe fn trace_set_cursor_callback(
 
 /// Handler-return observation on the fixed mapped message-stage slot. The root records client
 /// copyout separately, with the same dispatch identity; this does not claim delivery.
+unsafe fn trace_pump_queue_state(
+    ssn: u64,
+    result: u64,
+    pi: u64,
+    pid: u64,
+    generation: u64,
+    tid: u64,
+    dispatch_id: u64,
+) {
+    if !crate::boot_progress_sealed() {
+        return;
+    }
+    let pti = current_w32thread();
+    if pti == 0 {
+        return;
+    }
+    // Get/Peek can be hot. Keep the first post-seal owner transitions and later
+    // logarithmic checkpoints without pinning several USER allocations per call.
+    let n = PUMP_QUEUE_SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 64 && !n.is_power_of_two() {
+        return;
+    }
+    let sample = sample_queue(pti, pi, pid, generation, Some(tid), || true);
+    print_sample(
+        CursorProbeStage::PumpHandler,
+        pi,
+        pid,
+        generation,
+        tid,
+        dispatch_id,
+        0,
+        0, // No window identity: a pinned thread queue is not a hit-test result.
+        ssn,
+        result,
+        sample,
+    );
+}
+
 pub(super) unsafe fn trace_message_handler_return(
     ssn: u64,
     result: u64,
@@ -462,6 +502,7 @@ pub(super) unsafe fn trace_message_handler_return(
     trace_message_pump_handler_return(
         ssn, result, output_length, pi, pid, generation, tid, dispatch_id,
     );
+    trace_pump_queue_state(ssn, result, pi, pid, generation, tid, dispatch_id);
     if output_length != nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES {
         return;
     }
