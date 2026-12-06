@@ -626,6 +626,11 @@ pub(super) unsafe fn syscall_win32k_route(
                 )
             }) {
                 d_a0 = arg;
+                trace_dispatched_mouse_move(
+                    &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                    dispatch_id, lp.msg.m0,
+                    core::slice::from_raw_parts(arg as *const u8, WIN32K_MSG_BYTES),
+                );
                 if explorer_gui_client {
                     let copied = core::slice::from_raw_parts(arg as *const u8, WIN32K_MSG_BYTES);
                     dispatch_char_input =

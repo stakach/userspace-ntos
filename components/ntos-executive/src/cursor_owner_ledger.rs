@@ -77,6 +77,37 @@ pub(crate) fn record(event: CursorProbeEvent) {
     }
 }
 
+/// A recent copied Get/Peek receipt can corroborate a separately staged DispatchMessage input.
+/// Absence is unknown: rows may be overwritten, evicted, or unavailable during nested callbacks.
+pub(crate) fn recent_copied_move_matches(
+    owner: nt_user_callback::MouseMoveOwner,
+    ssn: u64,
+    input: &[u8],
+) -> bool {
+    let Some(snapshot) = PARTIAL_LEDGER.snapshot() else { return false };
+    snapshot.rows.iter().flatten().any(|row| {
+        let event = row.event;
+        if !matches!(event.stage,
+            CursorProbeStage::CopiedGetMove | CursorProbeStage::CopiedPeekMove)
+        {
+            return false;
+        }
+        let copied = nt_user_callback::MouseMoveFingerprint {
+            owner: nt_user_callback::MouseMoveOwner {
+                pi: event.key.pi,
+                pid: event.key.pid,
+                generation: event.key.generation,
+                tid: event.key.tid,
+            },
+            hwnd: event.key.hwnd,
+            time: event.value as u32,
+            x: event.auxiliary as u32 as i32,
+            y: (event.auxiliary >> 32) as u32 as i32,
+        };
+        nt_user_callback::dispatched_copied_mouse_move(copied, owner, ssn, input).is_some()
+    })
+}
+
 /// Repeated snapshots are deliberate: a stationary cursor after input must remain visible even
 /// when no later USER call occurs. A contended snapshot says unknown, never "no cursor event".
 pub(crate) fn periodic_census(now_100ns: u64) {
