@@ -2829,6 +2829,19 @@ unsafe fn callback_frame_can_resume(frame: &nt_user_callback::ActiveCallbackFram
     )
 }
 
+/// Observe one exact client even when another thread owns the oldest global frame.
+pub(crate) unsafe fn callback_owner_for_client(
+    pi: u32, tid: u64, badge: u64,
+) -> Option<(nt_user_callback::CallbackOwnerSnapshot, bool, bool)> {
+    let client = nt_user_callback::ClientThreadIdentity::new(pi, tid, badge);
+    let active = &*core::ptr::addr_of!(USER_CALLBACK_ACTIVE);
+    let frame = active.top_for(&client)?;
+    let owner = nt_user_callback::active_callback_owner_for_client(
+        active, &*core::ptr::addr_of!(USER_CALLBACK_CONTINUATIONS), client,
+    )?;
+    Some((owner, active.is_lane_top(owner.correlation).ok()?, callback_frame_can_resume(frame)))
+}
+
 unsafe fn callback_client_can_enter_nested(client: Win32kClientContext) -> bool {
     let identity = nt_user_callback::ClientThreadIdentity::new(client.pi, client.tid, client.badge);
     let active = &*core::ptr::addr_of!(USER_CALLBACK_ACTIVE);

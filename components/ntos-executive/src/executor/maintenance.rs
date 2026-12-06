@@ -1323,6 +1323,7 @@ pub(super) unsafe fn maintain(
             installer_child_span_census::maybe_sample_gap(&nt_handler, now);
             installer_child_span_census::print_census(&nt_handler);
             if CENSUS_PERIODIC_DUMPS.load(Ordering::Relaxed) != census_before {
+                service_sec_image::trace_deferred_callback_owner_census(&nt_handler);
                 nt_handler.print_install_pipe_parent_wait_census(now);
             }
         }

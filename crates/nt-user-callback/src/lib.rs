@@ -1863,16 +1863,34 @@ pub fn oldest_active_callback_owner<const A: usize, const C: usize>(
         correlation.client_tid,
         correlation.client_badge,
     );
-    Some(CallbackOwnerSnapshot {
-        correlation,
-        api_index: request.api_index,
+    Some(callback_owner_snapshot(frame, continuations, client))
+}
+
+/// Observe the innermost callback of one exact client, independent of other threads.
+pub fn active_callback_owner_for_client<const A: usize, const C: usize>(
+    active: &ActiveCallbackStack<A>,
+    continuations: &ContinuationStack<C>,
+    client: ClientThreadIdentity,
+) -> Option<CallbackOwnerSnapshot> {
+    let frame = active.top_for(&client)?;
+    Some(callback_owner_snapshot(frame, continuations, client))
+}
+
+fn callback_owner_snapshot<const C: usize>(
+    frame: &ActiveCallbackFrame,
+    continuations: &ContinuationStack<C>,
+    client: ClientThreadIdentity,
+) -> CallbackOwnerSnapshot {
+    CallbackOwnerSnapshot {
+        correlation: CallbackCorrelation::from_request(frame.request()),
+        api_index: frame.request().api_index,
         client_tcb: frame.client_tcb(),
         external_token: frame.external_token(),
         redirected: frame.is_redirected(),
         lane: frame.dispatch_context().lane,
         client_continuation_depth: continuations.len_for(&client),
         client_continuation: continuations.top_for(&client).copied(),
-    })
+    }
 }
 
 impl<const DEPTH: usize> ActiveCallbackStack<DEPTH> {
@@ -3828,6 +3846,17 @@ mod tests {
         assert_eq!(owner.client_continuation.unwrap().kind, ContinuationKind::UserCallback);
         assert_eq!(owner.client_continuation.unwrap().dispatch_id, 10);
         assert_eq!(owner.client_continuation.unwrap().state, ContinuationState::Running);
+        let newer = active_callback_owner_for_client(&active, &continuations, b).unwrap();
+        assert_eq!(newer.correlation, b_correlation);
+        assert_eq!(newer.client_tcb, 0xbbb0);
+        assert_eq!(newer.client_continuation.unwrap().client, b);
+        assert_eq!(newer.client_continuation_depth, 2);
+        let older = active_callback_owner_for_client(&active, &continuations, a).unwrap();
+        assert_eq!(older.correlation, a_correlation);
+        assert_eq!(older.client_continuation_depth, 2);
+        assert!(active_callback_owner_for_client(
+            &active, &continuations, ClientThreadIdentity::new(2, 6, 99)
+        ).is_none());
         continuations.return_callback(a_correlation).unwrap();
         active.pop(a_correlation).unwrap();
         let owner = oldest_active_callback_owner(&active, &continuations).unwrap();
