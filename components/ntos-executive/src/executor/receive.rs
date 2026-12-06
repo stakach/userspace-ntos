@@ -65,22 +65,33 @@ pub(super) unsafe fn page_busy_turn(
         ingress.pending_page_busy = Some(blocker);
         return Turn::Next;
     }
+    // Terminal-only receipt: 0 no holder pass, 1 no exact wait evidence,
+    // 2 no finite ingress permit, 3 permit issued, 4 native Call capture refused.
+    let mut acquire_stage = 0;
     if let Some(pass) = pass.as_ref() {
+        acquire_stage = 1;
         if let Some((yielded, evidence)) = crate::component_resume::page_holder_wait_evidence(pass) {
+            acquire_stage = 2;
             if let Some(permit) = ingress.receive_page_holder_ingress.permit(
                 blocker, pass.after, yielded, evidence,
             ) {
+                acquire_stage = 3;
                 match crate::executive_ingress::receive_page_holder_call(permit) {
                     crate::executive_ingress::HolderCallCapture::Captured
                     | crate::executive_ingress::HolderCallCapture::NotificationHandled => {
                         ingress.pending_page_busy = Some(blocker);
                         return Turn::Next;
                     }
-                    crate::executive_ingress::HolderCallCapture::RetainedFailure => {}
+                    crate::executive_ingress::HolderCallCapture::RetainedFailure => {
+                        acquire_stage = 4;
+                    }
                 }
             }
         }
     }
+    print_str(b"[receive-page-holder-acquire] terminal-stage=");
+    print_u64(acquire_stage);
+    print_str(b"\n");
     use nt_user_callback::SharedPageCurrentHolder as Holder;
     let holder = crate::win32k_shared_page_authority::current_holder();
     let (state, dispatch, lane, generation): (&[u8], u64, u64, u64) = match holder {
