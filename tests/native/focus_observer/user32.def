@@ -1,0 +1,15 @@
+LIBRARY user32.dll
+EXPORTS
+GetGUIThreadInfo
+GetShellWindow
+WindowFromPoint
+GetWindowThreadProcessId
+GetClassNameW
+GetWindowRect
+GetWindow
+FindWindowExW
+IsWindowVisible
+GetWindowLongPtrW
+GetLayeredWindowAttributes
+GetForegroundWindow
+SendMessageTimeoutW

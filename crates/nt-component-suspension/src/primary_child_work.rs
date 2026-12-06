@@ -46,6 +46,82 @@ pub fn primary_child_work_divertible<R: Eq, D: Eq>(
         })
 }
 
+/// A provider primary whose exact dispatch was parked for an in-stack child step.
+/// Native code supplies authenticated physical identities, not the diagnostic receive trace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransientNestedPrimary<R, D> {
+    pub route: R,
+    pub dispatch: D,
+    pub reply: u64,
+    pub scope_sequence: u64,
+    pub lane_phase: LanePhase,
+    pub physical_primary: bool,
+    pub stored_admitted_reply: bool,
+    pub executor_tcb: u64,
+    pub request_bank: u64,
+    pub capability_space: u64,
+    pub provider_domain: (u64, u64),
+}
+
+/// The unique exact physical parent row retained while the child is entered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransientNestedParent<R, D> {
+    pub route: R,
+    pub dispatch: D,
+    pub reply: u64,
+    pub scope_sequence: u64,
+    pub unique: bool,
+    pub parked: bool,
+    pub physical_held: bool,
+    pub canonical_pending: bool,
+    pub root_admission_absent: bool,
+}
+
+/// A separately authenticated worker with its own Call, bank, TCB and CSpace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndependentDispatchWorker<R> {
+    pub route: R,
+    pub executor_tcb: u64,
+    pub request_bank: u64,
+    pub capability_space: u64,
+    pub provider_domain: (u64, u64),
+    pub authenticated: bool,
+    pub admissible: bool,
+}
+
+/// Scheduling policy only; native admission must revalidate the parent and worker identities.
+pub fn transient_nested_primary_worker_divertible<R: Eq, D: Eq>(
+    primary: TransientNestedPrimary<R, D>,
+    parent: Option<TransientNestedParent<R, D>>,
+    worker: Option<IndependentDispatchWorker<R>>,
+) -> bool {
+    let (Some(parent), Some(worker)) = (parent, worker) else { return false };
+    primary.scope_sequence != 0
+        && primary.reply != 0
+        && primary.lane_phase == LanePhase::NestedExecution(primary.scope_sequence)
+        && primary.physical_primary
+        && primary.stored_admitted_reply
+        && parent.unique
+        && parent.parked
+        && parent.physical_held
+        && parent.canonical_pending
+        && parent.root_admission_absent
+        && parent.route == primary.route
+        && parent.dispatch == primary.dispatch
+        && parent.reply == primary.reply
+        && parent.scope_sequence == primary.scope_sequence
+        && worker.authenticated
+        && worker.admissible
+        && worker.provider_domain == primary.provider_domain
+        && worker.route != primary.route
+        && worker.executor_tcb != 0
+        && worker.request_bank != 0
+        && worker.capability_space != 0
+        && worker.executor_tcb != primary.executor_tcb
+        && worker.request_bank != primary.request_bank
+        && worker.capability_space != primary.capability_space
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +164,79 @@ mod tests {
             PrimaryChildWorkObservation { stored_admitted_reply: false, ..observation },
         ] {
             assert!(!primary_child_work_divertible(stale, Some(parent)));
+        }
+    }
+
+    fn exact_transient() -> (
+        TransientNestedPrimary<u64, u64>,
+        TransientNestedParent<u64, u64>,
+        IndependentDispatchWorker<u64>,
+    ) {
+        (TransientNestedPrimary {
+            route: 0x101, dispatch: 0x222, reply: 0x333,
+            scope_sequence: 0x51, lane_phase: LanePhase::NestedExecution(0x51),
+            physical_primary: true, stored_admitted_reply: true,
+            executor_tcb: 0x444, request_bank: 0x555, capability_space: 0x666,
+            provider_domain: (7, 8),
+        }, TransientNestedParent {
+            route: 0x101, dispatch: 0x222, reply: 0x333,
+            scope_sequence: 0x51, unique: true, parked: true,
+            physical_held: true, canonical_pending: true, root_admission_absent: true,
+        }, IndependentDispatchWorker {
+            route: 0x102, executor_tcb: 0x777, request_bank: 0x888,
+            capability_space: 0x999, provider_domain: (7, 8),
+            authenticated: true, admissible: true,
+        })
+    }
+
+    #[test]
+    fn exact_transient_nested_parent_admits_only_an_independent_worker() {
+        let (primary, parent, worker) = exact_transient();
+        assert!(transient_nested_primary_worker_divertible(
+            primary, Some(parent), Some(worker)),
+            "an exact parked ancestor needs a separate admissible worker to make its child run");
+    }
+
+    #[test]
+    fn transient_parent_and_worker_mismatches_refuse_without_borrowing_primary_resources() {
+        let (primary, parent, worker) = exact_transient();
+        assert!(!transient_nested_primary_worker_divertible(primary, None, Some(worker)));
+        assert!(!transient_nested_primary_worker_divertible(primary, Some(parent), None));
+        for stale in [
+            TransientNestedParent { route: 0x103, ..parent },
+            TransientNestedParent { dispatch: 0x223, ..parent },
+            TransientNestedParent { reply: 0x334, ..parent },
+            TransientNestedParent { scope_sequence: 0x52, ..parent },
+            TransientNestedParent { unique: false, ..parent },
+            TransientNestedParent { parked: false, ..parent },
+            TransientNestedParent { physical_held: false, ..parent },
+            TransientNestedParent { canonical_pending: false, ..parent },
+            TransientNestedParent { root_admission_absent: false, ..parent },
+        ] {
+            assert!(!transient_nested_primary_worker_divertible(
+                primary, Some(stale), Some(worker)));
+        }
+        for stale in [
+            TransientNestedPrimary { lane_phase: LanePhase::Running, ..primary },
+            TransientNestedPrimary { lane_phase: LanePhase::NestedExecution(0), ..primary },
+            TransientNestedPrimary { scope_sequence: 0x52, ..primary },
+            TransientNestedPrimary { physical_primary: false, ..primary },
+            TransientNestedPrimary { stored_admitted_reply: false, ..primary },
+        ] {
+            assert!(!transient_nested_primary_worker_divertible(
+                stale, Some(parent), Some(worker)));
+        }
+        for aliased in [
+            IndependentDispatchWorker { route: primary.route, ..worker },
+            IndependentDispatchWorker { executor_tcb: primary.executor_tcb, ..worker },
+            IndependentDispatchWorker { request_bank: primary.request_bank, ..worker },
+            IndependentDispatchWorker { capability_space: primary.capability_space, ..worker },
+            IndependentDispatchWorker { provider_domain: (7, 9), ..worker },
+            IndependentDispatchWorker { authenticated: false, ..worker },
+            IndependentDispatchWorker { admissible: false, ..worker },
+        ] {
+            assert!(!transient_nested_primary_worker_divertible(
+                primary, Some(parent), Some(aliased)));
         }
     }
 }

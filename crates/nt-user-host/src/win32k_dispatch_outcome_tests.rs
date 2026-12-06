@@ -1,4 +1,51 @@
 use super::win32k_dispatch_outcome::{Win32kDispatchOutcome, Win32kProcessCreateResult};
+use nt_user_callback::{SharedPageClientIdentity, SharedPageProvisionalIdentity};
+
+#[test]
+fn only_exact_unentered_busy_receipt_can_authorize_original_call_handback() {
+    use super::win32k_dispatch_outcome::{
+        Win32kDispatchWithReceipt, Win32kPreEntryBusyReceipt, Win32kPreEntryBusyStage,
+    };
+
+    let identity = SharedPageProvisionalIdentity {
+        dispatch_id: 19,
+        client: SharedPageClientIdentity {
+            pi: 25, pid: 616, generation: 21, tid: 620, badge: 47, tcb: 0x1234,
+        },
+        request_ssn: 0x12ee,
+        request_kind: 1,
+    };
+    let receipt = Win32kPreEntryBusyReceipt {
+        identity,
+        stage: Win32kPreEntryBusyStage::FreshPublication,
+    };
+    let busy = Win32kDispatchWithReceipt {
+        outcome: Win32kDispatchOutcome::Known {
+            value: nt_process::STATUS_DEVICE_BUSY as u64,
+            completed: false,
+        },
+        dispatch_return: None,
+        pre_entry_busy: Some(receipt),
+    };
+    assert_eq!(busy.no_effect_busy_for(identity, false, false), Some(receipt.stage));
+    assert_eq!(busy.no_effect_busy_for(identity, true, false), None);
+    assert_eq!(busy.no_effect_busy_for(identity, false, true), None);
+    assert_eq!(busy.no_effect_busy_for(SharedPageProvisionalIdentity {
+        dispatch_id: 20, ..identity
+    }, false, false), None);
+    assert_eq!(busy.no_effect_busy_for(SharedPageProvisionalIdentity {
+        client: SharedPageClientIdentity { generation: 22, ..identity.client }, ..identity
+    }, false, false), None);
+    assert_eq!(busy.no_effect_busy_for(SharedPageProvisionalIdentity {
+        client: SharedPageClientIdentity { badge: 48, ..identity.client }, ..identity
+    }, false, false), None);
+    assert_eq!(Win32kDispatchWithReceipt { pre_entry_busy: None, ..busy }
+        .no_effect_busy_for(identity, false, false), None,
+        "a numeric Busy without the branch receipt is not retry authority");
+    assert_eq!(Win32kDispatchWithReceipt {
+        outcome: Win32kDispatchOutcome::Known { value: 0x6011, completed: true }, ..busy
+    }.no_effect_busy_for(identity, false, false), None);
+}
 
 #[test]
 fn process_create_outcome_keeps_entry_suspension_and_real_return_distinct() {

@@ -444,12 +444,15 @@ fn receive_resume_consumes_settlement_before_parent_restore_and_never_replays_re
         "resume must consume the exact child's settlement receipt"
     );
     let resumed = audit(resume);
-    let restore = call_position(&resumed, "restore");
+    let restore = call_position(&resumed, "restore_claimed_receive_page");
     let receive = call_position(&resumed, "component_pump_continue_receive");
     assert!(
         restore < receive,
         "restore the authenticated retained parent, then receive without sending again"
     );
+    let restore_helper = audit(function(&source, "restore_claimed_receive_page"));
+    call_position(&restore_helper, "restore_claimed_receive_parent");
+    call_position(&restore_helper, "restore_pending_claimed_receive_parent");
     let hosted = syn::parse_file(HOSTED).unwrap();
     call_position(
         &audit(function(&hosted, "take_outer_boundary")),

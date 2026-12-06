@@ -32,6 +32,53 @@ pub struct StagedCharMessage {
     pub time: u32,
 }
 
+/// Window and timestamp of a provider-published `WM_CHAR`; the character is private.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedCharMessage {
+    pub hwnd: u64,
+    pub time: u32,
+}
+
+/// Recognize a complete `WM_CHAR` returned by Get/Peek after its output has been copied back.
+pub fn published_char_message(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<PublishedCharMessage> {
+    if !message_dispatch_returned_message(ssn, raw_result)
+        || published_length != DISPATCH_MESSAGE_OUTPUT_BYTES
+        || bytes.len() != DISPATCH_MESSAGE_OUTPUT_BYTES as usize
+        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != WM_CHAR
+    {
+        return None;
+    }
+    let hwnd = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    if hwnd == 0 {
+        return None;
+    }
+    Some(PublishedCharMessage {
+        hwnd,
+        time: u32::from_le_bytes(bytes[0x20..0x24].try_into().ok()?),
+    })
+}
+
+/// A private code unit from a consumed, complete GetMessage WM_CHAR. Peek may leave
+/// the same message queued, so its repeated output cannot extend a text sequence.
+/// Diagnostic serial must never print this value.
+pub fn published_char_code_unit(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<u16> {
+    if ssn != NTUSER_GET_MESSAGE_SSN {
+        return None;
+    }
+    published_char_message(ssn, raw_result, published_length, bytes)?;
+    Some(u64::from_le_bytes(bytes[0x10..0x18].try_into().ok()?) as u16)
+}
+
 /// Inspect only an exact x64 `MSG` that the executive has already copied from
 /// the authenticated GUI client. A returned Get/Peek message is not proof that
 /// the client called DispatchMessage with the same window and timestamp.
@@ -193,6 +240,69 @@ mod tests {
         assert_eq!(staged_dispatch_char_message(NTUSER_DISPATCH_MESSAGE_SSN, &bytes[..47]), None);
         bytes[8..12].copy_from_slice(&WM_LBUTTONUP.to_le_bytes());
         assert_eq!(staged_dispatch_char_message(NTUSER_DISPATCH_MESSAGE_SSN, &bytes), None);
+    }
+
+    #[test]
+    fn published_char_receipt_requires_complete_get_or_peek_output_and_omits_text() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x300feu64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&WM_CHAR.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&(b'c' as u64).to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&1056620u32.to_le_bytes());
+        for ssn in [NTUSER_GET_MESSAGE_SSN, NTUSER_PEEK_MESSAGE_SSN] {
+            for result in [1, 0xfeed_beef_0000_0001] {
+                let receipt = published_char_message(
+                    ssn, result, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+                ).expect("complete published WM_CHAR");
+                let PublishedCharMessage { hwnd, time } = receipt;
+                assert_eq!((hwnd, time), (0x300fe, 1056620));
+            }
+            for result in [0, 2, u32::MAX as u64] {
+                assert_eq!(published_char_message(
+                    ssn, result, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+                ), None);
+            }
+            for length in [0, DISPATCH_MESSAGE_OUTPUT_BYTES - 1] {
+                assert_eq!(published_char_message(ssn, 1, length, &bytes), None);
+            }
+            assert_eq!(published_char_message(
+                ssn, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes[..47],
+            ), None);
+            assert_eq!(published_char_message(
+                ssn, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes[..0],
+            ), None);
+        }
+        assert_eq!(published_char_message(
+            NTUSER_DISPATCH_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ), None);
+        bytes[8..12].copy_from_slice(&WM_LBUTTONUP.to_le_bytes());
+        assert_eq!(published_char_message(
+            NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ), None);
+        bytes[8..12].copy_from_slice(&WM_CHAR.to_le_bytes());
+        bytes[0..8].fill(0);
+        assert_eq!(published_char_message(
+            NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ), None);
+    }
+
+    #[test]
+    fn private_code_unit_uses_only_a_complete_published_char_message() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x301u64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&WM_CHAR.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&0xfeed_beef_0000_0041u64.to_le_bytes());
+        assert_eq!(published_char_code_unit(NTUSER_PEEK_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN,
+            0xfeed_beef_0000_0001, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), Some(0x41));
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN,
+            0, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN,
+            1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes[..47]), None);
+        bytes[8..12].copy_from_slice(&WM_LBUTTONUP.to_le_bytes());
+        assert_eq!(published_char_code_unit(NTUSER_GET_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
     }
 
     #[test]

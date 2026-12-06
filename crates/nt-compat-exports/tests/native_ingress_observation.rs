@@ -129,14 +129,15 @@ fn pump_heartbeat_observes_only_after_runtime_receive_releases_its_borrow() {
                     }) else { continue; };
                 if !matches!(&*expression.expr, syn::Expr::Path(path)
                     if path.path.get_ident() == Some(&binding.ident)) { continue; }
-                // Aggregate timing may sit between the released Receive borrow and its arrival
-                // match, but it must not enter another owner, transport, or semantic handler.
+                // Aggregate timing and an exact read-only Receive receipt may sit between the
+                // released borrow and its arrival match, but no owner or handler may enter.
                 let mut between = ObservationAudit::default();
                 for statement in &block.stmts[index + 1..index + 1 + distance] {
                     between.visit_stmt(statement);
                 }
                 assert!(between.calls.iter().all(|call| matches!(call.as_str(),
-                    "disk_census_ticks" | "badge_has_delay_timer")));
+                    "disk_census_ticks" | "badge_has_delay_timer" |
+                    "trace_enclosed_physical_receive")));
                 assert!(between.methods.iter().all(|method| matches!(method.as_str(),
                     "fetch_add" | "wrapping_sub" | "badge")));
                 assert!(!between.mutable_reference);

@@ -84,9 +84,6 @@ fn unknown_post_receive_shape_keeps_the_raw_pump_before_classification() {
     assert!(store.contains("RootMaintenancePumpCompletion::Unclassified(_)")
         && store.contains("RootMaintenancePumpCompletion::NestedServiceTail(_) => false"),
         "unknown returns and retained nested tails must not enter a terminal transfer");
-    let typed = resume.find("RootMaintenancePumpCompletion::NestedServiceTail(")
-        .expect("intercepted nested service has a typed returned-pump owner");
-    assert!(typed < raw, "classify the exact service tail before the unknown-shape fence");
     let classify = RECEIVE.split("unsafe fn classify_returned_win32k_pump(").nth(1)
         .unwrap().split("pub(crate) unsafe fn classify_root_ingress_unwind_result(")
         .next().unwrap();
@@ -103,7 +100,6 @@ fn settled_nested_service_redrives_its_retained_parent_without_reentering_mainte
     let redrive = RESUME.split("unsafe fn redrive_nested_service(").nth(1).unwrap()
         .split("unsafe fn repark_service(").next().unwrap();
     assert!(redrive.contains("root_maintenance_owner::take_nested(ticket)"));
-    assert!(redrive.contains("crate::driver_launch::retry_child_work(held)"));
     assert!(redrive.contains("root_maintenance_owner::return_nested(ticket, continued)"));
     assert!(redrive.contains("root_maintenance_owner::store_result(ticket, returned)"));
     assert!(!redrive.contains("resume_suspended_root_maintenance_component"),

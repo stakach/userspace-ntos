@@ -301,6 +301,54 @@ pub(crate) unsafe fn hosted_forward_wait_probe(
     Some((phase, resumable, next_call))
 }
 
+/// A value-only snapshot of the exact wait retained by a shared-page holder. The route must
+/// still resolve to the same dispatch and Reply; a duplicate or stale row is not readiness.
+pub(crate) struct ServiceWaitPageHolderWitness {
+    pub(crate) phase: u64,
+    pub(crate) exact_rows: u64,
+    pub(crate) can_resume: Option<bool>,
+    pub(crate) next_call: Option<bool>,
+    pub(crate) readiness: nt_user_host::receive_page_progress::ServiceWaitReadiness,
+    pub(crate) evidence: nt_user_host::receive_page_progress::ServiceWaitReadinessEvidence<
+        PeerRoute, LaneDispatchIdentity,
+    >,
+}
+
+pub(crate) unsafe fn service_wait_page_holder_witness(
+    route: PeerRoute, expected_dispatch: LaneDispatchIdentity, reply: u64, token: u64,
+) -> ServiceWaitPageHolderWitness {
+    use nt_user_host::receive_page_progress::{
+        ServiceWaitReadinessEvidence as Evidence, ServiceWaitReadinessIdentity as Identity,
+    };
+    let expected = Identity { route, dispatch: expected_dispatch, reply, token };
+    let mut exact = (&*core::ptr::addr_of!(WAITS)).iter().filter(|wait| {
+        wait.route == route && wait.dispatch == expected_dispatch
+            && wait.reply == reply && wait.token == token
+    });
+    let first = exact.next();
+    let duplicate = exact.next().is_some();
+    let exact_rows = u64::from(first.is_some()) + u64::from(duplicate);
+    let phase = first.map_or(9, |wait| wait_phase_receipt(wait.phase));
+    let observed = match (dispatch(route), current_reply(route)) {
+        (Ok(current_dispatch), Ok(current_reply))
+            if current_dispatch != expected_dispatch || current_reply != reply =>
+                Ok(Some(Identity { route, dispatch: current_dispatch, reply: current_reply, token })),
+        (Ok(_), Ok(_)) if !duplicate && first.is_some() => Ok(Some(expected)),
+        _ => Err(()),
+    };
+    let exact_owner = observed == Ok(Some(expected));
+    let acknowledged = exact_owner.then(|| first.map(|wait| wait.phase == WaitPhase::Acknowledged))
+        .flatten();
+    let can_resume = exact_owner.then(|| {
+        lanes().can_resume_external(route.identity().lane, reply, token).ok()
+    }).flatten();
+    let next_call = exact_owner.then(|| next_message(route).ok().map(|message| message.is_some()))
+        .flatten();
+    let evidence = Evidence { expected, observed, acknowledged, can_resume, next_call };
+    let readiness = evidence.classify();
+    ServiceWaitPageHolderWitness { phase, exact_rows, can_resume, next_call, readiness, evidence }
+}
+
 unsafe fn wait_exact(
     route: PeerRoute,
     dispatch: LaneDispatchIdentity,
@@ -643,6 +691,34 @@ pub(crate) unsafe fn retained_service_reply_not_entered(
         })
         .ok_or(Error::Admission)?;
     Ok(wait.phase == WaitPhase::Parked)
+}
+
+/// Read the exact retained Reply's physical ownership for a nested effect snapshot. A
+/// ReplyEntered wait was marked before native send, so it is acknowledged only when the
+/// stored Reply itself reports ACK. Entering and cancellation are not owned waits.
+pub(crate) unsafe fn retained_service_reply_owned_phase(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> Result<nt_component_suspension::NestedRetainedReplyPhase, Error> {
+    use nt_component_suspension::NestedRetainedReplyPhase as Owned;
+    let wait = (&*core::ptr::addr_of!(WAITS)).iter().find(|row|
+        row.kind == WaitKind::RetainedSemantic && row.route == route
+            && row.dispatch == dispatch && row.reply == reply && row.token == token
+    ).ok_or(Error::Admission)?;
+    match wait.phase {
+        WaitPhase::Parked => Ok(Owned::Parked),
+        WaitPhase::ReplyEntered => {
+            let acknowledged = owner().receiver.as_ref().expect("ready receiver")
+                .stored_reply_acknowledged(route, dispatch, reply)
+                .map_err(|_| Error::Retirement)?;
+            Ok(if acknowledged { Owned::Acknowledged } else { Owned::ReplyEntered })
+        }
+        WaitPhase::Acknowledged | WaitPhase::Resumed | WaitPhase::CompletedAcknowledged
+        | WaitPhase::StoppedAcknowledged | WaitPhase::Finished => Ok(Owned::Acknowledged),
+        WaitPhase::Entering | WaitPhase::Cancelled => Err(Error::Admission),
+    }
 }
 
 pub(crate) unsafe fn wake_hosted_forward_service(

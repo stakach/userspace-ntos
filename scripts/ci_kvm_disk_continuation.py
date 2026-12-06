@@ -59,6 +59,8 @@ MIGRATED_FILES = {
 }
 RELEASED_ACPI = "Windows/system32/drivers/acpi.sys"
 CLASS_OUTPUT_PROBE = "Windows/system32/class_output_probe.exe"
+FOCUS_OBSERVER_EXES = ("Windows/system32/focus_run_setup.exe",
+                       "Windows/system32/focus_observer.exe")
 
 
 class ContinuationError(RuntimeError):
@@ -367,11 +369,11 @@ def verify_migration_run(run: dict, run_id: int, attempt: int, current: dict) ->
 
 def migration_profile_contract(source: object, target: object) -> str:
     """Choose the one supported disk profile transition before touching its image."""
-    if source == target and target in ("production", "processor-probe"):
+    if source == target and target in ("production", "processor-probe", "focus-observer"):
         return "same-profile"
     if source == "production" and target == "class-output-probe":
         return "class-output-copy"
-    if target not in ("production", "processor-probe", "class-output-probe"):
+    if target not in ("production", "processor-probe", "focus-observer", "class-output-probe"):
         raise ContinuationError("cross-commit migration has no contract for this image profile")
     raise ContinuationError("migration image_profile differs from supported source profile")
 
@@ -601,7 +603,7 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict,
         raise ContinuationError("source driver inventory differs from current image")
     # These overlays are left on the installed disk. Refuse a code migration
     # if one changed rather than silently booting an old native fixture with
-    # the new rootserver. The SEH helper migrates through the readback path below.
+    # the new rootserver. Source-built focus observers use the readback path below.
     stable_overlays = ["simpleboot.cfg"]
     if current["image_profile"] == "processor-probe":
         stable_overlays.append("Windows/system32/processor_probe.exe")
@@ -622,7 +624,10 @@ def patch_migration_esp(candidate: Path, source: Path, current: dict,
         else:
             raise ContinuationError(f"unmigrated overlay {name} is missing")
     changes = {}
-    for name, stage_name in MIGRATED_FILES.items():
+    migrated_files = dict(MIGRATED_FILES)
+    if contract == "same-profile" and current["image_profile"] == "focus-observer":
+        migrated_files.update({name: name for name in FOCUS_OBSERVER_EXES})
+    for name, stage_name in migrated_files.items():
         staged_file = staged / stage_name
         require_regular(staged_file)
         target_bytes = staged_file.read_bytes()

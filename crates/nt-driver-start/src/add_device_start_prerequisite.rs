@@ -236,6 +236,18 @@ pub fn select_running_lane_start_parent<O: Copy + Eq, I>(
     if !exact_parked || turn.owner() != observed_owner {
         return AwaitLaneIdle;
     }
+    select_exact_running_start_parent(running_route, starts)
+}
+
+/// Select only a unique retained parent for the current running route. Native
+/// callers must supply candidates authenticated against the current physical
+/// dispatch, Reply, TCB and address space, then recheck before the receive.
+/// This pure decision does not itself grant physical authority.
+pub fn select_exact_running_start_parent(
+    running_route: PeerRoute,
+    starts: &[StartChildCandidate],
+) -> AddDeviceStartPrerequisite {
+    use AddDeviceStartPrerequisite::*;
     let mut matches = starts
         .iter()
         .filter(|start| start.ticket != 0 && start.route == running_route);
@@ -249,4 +261,20 @@ pub fn select_running_lane_start_parent<O: Copy + Eq, I>(
         ticket: start.ticket,
         route: running_route,
     }
+}
+
+/// A retained CONNECT may have stopped before its next receive because this
+/// other lane still owns execution. Only that typed defer, rechecked against
+/// the same current dispatch, permits one unreserved running START candidate.
+/// The native caller still checks the physical candidate and root turn again.
+pub fn select_running_start_after_cross_lane_defer(
+    root_unreserved: bool,
+    defer_matches_current: bool,
+    running_route: PeerRoute,
+    starts: &[StartChildCandidate],
+) -> AddDeviceStartPrerequisite {
+    if !root_unreserved || !defer_matches_current {
+        return AddDeviceStartPrerequisite::AwaitLaneIdle;
+    }
+    select_exact_running_start_parent(running_route, starts)
 }

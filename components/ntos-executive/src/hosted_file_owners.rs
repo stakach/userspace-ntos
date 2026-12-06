@@ -1292,6 +1292,19 @@ pub(super) fn suspended_pump_restore_retryable(
             && owner.continuation.retry_without_new_child())
 }
 
+/// The exact retained File pump stopped before a new receive because another
+/// physical lane owned execution. The key and live route are checked before
+/// this witness can guide root scheduling; the Reply remains in the File row.
+pub(super) fn suspended_pump_deferred_running_lane(
+    irp_id: IrpId,
+    key: ExternalFileIrpPumpKey,
+) -> Option<component_scheduler::DeferredRunningLane> {
+    let id = find(irp_id)?;
+    if row(id).flight != Flight::PumpSuspended || !live_route(id) { return None; }
+    let Some(Payload::PumpSuspended(owner)) = row(id).payload.as_ref() else { return None; };
+    (owner.invocation.key() == key).then(|| owner.continuation.deferred_running_lane()).flatten()
+}
+
 pub(super) fn record_suspended_pump_child_step(
     irp_id: IrpId,
     key: ExternalFileIrpPumpKey,

@@ -17,6 +17,28 @@ pub(super) unsafe fn turn(lp: &mut LoopState<'_>) -> ControlFlow<()> {
 }
 
 unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infallible> {
+    if let Some(blocker) = lp.ingress.pending_page_busy.take() {
+        match crate::executive_ingress::retry_page_busy_boundary(blocker) {
+            crate::executive_ingress::ReceiveOutcome::PageBusy(current) if current == blocker => {
+                return ControlFlow::Break(super::loop_receive::page_busy_turn(
+                    &mut lp.ingress, &mut *lp.handler, &mut lp.exit, current));
+            }
+            crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
+                let exact = boundary.key == blocker;
+                lp.ingress.receive_boundary = Some(boundary);
+                if exact {
+                    lp.ingress.receive_page_progress.clear();
+                    lp.ingress.receive_page_holder_ingress.clear();
+                    return ControlFlow::Break(Turn::Next);
+                }
+            }
+            _ => {}
+        }
+        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        lp.exit.stop_ssn = 0;
+        lp.exit.record(b"receive-page-boundary-retained");
+        return ControlFlow::Break(Turn::Exit);
+    }
     let (ingress, native_ingress_request) = loop_maintenance::maintain(lp)?;
     let ev = loop_admission::admit(lp, ingress, native_ingress_request)?;
     // A CPU exception (label 3). The DEBUG ntdll emits `int 0x2d` (DebugService/DPRINT),

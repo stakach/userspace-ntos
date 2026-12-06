@@ -93,6 +93,10 @@ pub(super) fn trace_syscall_caller_refused(
 pub(super) struct SyscallOutcome {
     pub(super) result: u64,
     pub(super) handled: bool,
+    /// Value-only Start timing correlation. The Reply remains owned by ingress.
+    pub(super) start_timing_token: Option<crate::start_menu_latency_trace::StartCallTimingToken>,
+    /// A routed early exit has no common tail to classify or acknowledge it.
+    pub(super) start_timing_tail_entered: bool,
     // Set by an accepted interactive milestone that parks the caller instead of replying.
     pub(super) wl_milestone_park: bool,
     // A blocking GetMessage park must not end the boot; the service loop keeps running.
@@ -161,6 +165,8 @@ impl SyscallOutcome {
         Self {
             result: 0,
             handled: true,
+            start_timing_token: None,
+            start_timing_tail_entered: false,
             wl_milestone_park: false,
             redirected_user_callback: false,
             component_suspension_park_request: false,
@@ -204,6 +210,16 @@ impl SyscallOutcome {
             park_lpc_connect: None,
             park_lpc_request: None,
             park_dbgk_reporter: false,
+        }
+    }
+}
+
+impl Drop for SyscallOutcome {
+    fn drop(&mut self) {
+        if !self.start_timing_tail_entered {
+            if let Some(token) = self.start_timing_token.take() {
+                crate::start_menu_latency_trace::abandon_unobserved(token);
+            }
         }
     }
 }
@@ -270,6 +286,15 @@ pub(super) unsafe fn syscall(
     }) {
         return ControlFlow::Break(lp.reject_hosted_ingress());
     }
+    // Native-call adaptation changed lp.msg.mi to UnknownSyscall. Retained Call
+    // identity still uses the exact wire info captured before that relabel.
+    let wire_info = if native_call_transport {
+        ev.native_ingress_request.as_ref()
+            .expect("validated native request retains its wire info")
+            .wire_info()
+    } else {
+        lp.msg.mi
+    };
     // The admitted binding is the only caller identity; a missing or changed thread is
     // refused rather than dispatched as a placeholder TID.
     let caller = match revalidated_syscall_caller(&nt_handler, event_runtime, lp.msg.badge) {
@@ -280,6 +305,16 @@ pub(super) unsafe fn syscall(
         }
     };
     let current_tid = caller.tid;
+    // Observe every authenticated Call before any later prelude or route can
+    // park, reject, or retain it. An early exit is fenced as unobserved, so it
+    // cannot become a fake gap or fill the bounded timing table.
+    let mut start_timing_guard = crate::start_menu_latency_trace::EarlyCallTimingGuard::new(
+        crate::start_menu_latency_trace::entered_syscall(
+            &nt_handler, pi, current_tid, lp.msg.badge, lp.msg.m0 as u32,
+            event_runtime.binding(), local().reply_main_slot.load(Ordering::Relaxed),
+            wire_info, raw_external_ssn,
+        ),
+    );
     crate::record_badge_ssn_call(lp.msg.badge, lp.msg.m0);
     crate::registry_mutation_work::trace_next_hosted_syscall(
         event_runtime.binding(), raw_external_ssn, lp.msg.m0,
@@ -524,6 +559,44 @@ pub(super) unsafe fn syscall(
                     sp,
                     flags,
                 );
+                if let Some(win32k_glue::CompletedUserCallback::PageBusy) = callback_completion {
+                    assert!(callback_reply_reservation.cancel_no_effects(),
+                        "Busy callback changed its unused Reply reservation");
+                    drop(wait_record_reservation);
+                    if defer_user_callback_return(
+                        pi as u32, lp.msg.badge, current_tid, get_recv_mr(9), lp.msg.m3,
+                        get_recv_mr(7), parked_syscall_reply,
+                    ) {
+                        procs[pi].faults = lp.exit.faults;
+                        procs[pi].first = lp.exit.first;
+                        procs[pi].ntfaults = lp.exit.ntfaults;
+                        pfilled[pi] = *filled_pages;
+                        let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
+                        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
+                        )?;
+                        lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
+                        lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+                        return ControlFlow::Break(Turn::Next);
+                    }
+                    let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
+                    reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
+                    let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
+                    )?;
+                    lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
+                    lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+                    return ControlFlow::Break(Turn::Next);
+                }
+                if let Some(win32k_glue::CompletedUserCallback::PageFenced) = callback_completion {
+                    assert!(callback_reply_reservation.cancel_no_effects(),
+                        "fenced callback changed its unused Reply reservation");
+                    drop(wait_record_reservation);
+                    return fence_uncertain_callback_completion(
+                        &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                        lp.msg.m0, b"callback-page-restore-uncertain",
+                    );
+                }
                 if let Some(completion) = callback_completion {
                     if let win32k_glue::CompletedUserCallback::CaptureRefused {
                         lane, callback_token, provider_reply_cap,
@@ -571,6 +644,10 @@ pub(super) unsafe fn syscall(
                     let staged_context = match completion {
                         win32k_glue::CompletedUserCallback::CaptureRefused { .. } => {
                             unreachable!("refused callback returns before context classification")
+                        }
+                        win32k_glue::CompletedUserCallback::PageBusy
+                        | win32k_glue::CompletedUserCallback::PageFenced => {
+                            unreachable!("page refusal returns before callback context classification")
                         }
                         win32k_glue::CompletedUserCallback::Completed {
                             outer_dispatch,
@@ -852,6 +929,12 @@ pub(super) unsafe fn syscall(
                     return ControlFlow::Break(Turn::Next);
                 }
             }
+            win32k_glue::UserCallbackReturnReadiness::Fenced => {
+                return fence_uncertain_callback_completion(
+                    &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                    lp.msg.m0, b"callback-page-readiness-fenced",
+                );
+            }
             win32k_glue::UserCallbackReturnReadiness::Missing => {}
         }
     }
@@ -971,6 +1054,7 @@ pub(super) unsafe fn syscall(
             return ControlFlow::Break(Turn::Next);
         }
     };
+    sc.start_timing_token = start_timing_guard.take();
     // SEAM: if this SSN is in the real service table, dispatch it through the NT syscall
     // dispatcher -> real handler; otherwise fall through to the broker match. The x64 native
     // ABI passes args in r10(=rcx),rdx,r8,r9 then the stack; here we forward the register

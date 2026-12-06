@@ -89,6 +89,11 @@ struct Row {
     nested_channel: Option<crate::spawn_hosts::PumpChannel>,
     nested_entering: bool,
     nested_started: bool,
+    gui_reply_in_flight: bool,
+    gui_capture_in_flight: bool,
+    /// A certified no-effect refusal retains this exact owner but yields one outer turn to
+    /// unrelated ready work before another page or SEH claim attempt.
+    due_at: u64,
     /// An effectful return refused by the exact lane gate. This preallocated row owns the
     /// adopted Reply and complete return while Quarantined; it is never a retry candidate.
     refused_return: Option<RootMaintenancePumpReturn>,
@@ -168,6 +173,9 @@ pub(crate) unsafe fn retain(
         nested_channel: None,
         nested_entering: false,
         nested_started: false,
+        gui_reply_in_flight: false,
+        gui_capture_in_flight: false,
+        due_at: 0,
         refused_return: None,
         callback_token: None,
         next_repark: None,
@@ -328,11 +336,13 @@ pub(crate) unsafe fn is_admitted(ticket: RootMaintenanceTicket) -> bool {
 pub(crate) unsafe fn next_ready_ticket() -> Option<RootMaintenanceTicket> {
     let rows = &*core::ptr::addr_of!(ROWS);
     if rows.is_empty() { return None; }
+    let now = crate::monotonic_time_100ns();
     let start = (NEXT_READY_CURSOR.fetch_add(1, Ordering::Relaxed) as usize) % rows.len();
     let lanes = &*core::ptr::addr_of!(super::COMPONENT_SUSPENSIONS);
     for offset in 0..rows.len() {
         let index = (start + offset) % rows.len();
         let Some(Slot::Active(row)) = rows[index].as_ref() else { continue; };
+        if row.due_at > now { continue; }
         if row.state != State::Admitted || !row.physical.held() {
             continue;
         }
@@ -373,11 +383,13 @@ pub(crate) unsafe fn next_ready_ticket() -> Option<RootMaintenanceTicket> {
 pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
     let rows = &*core::ptr::addr_of!(ROWS);
     if rows.is_empty() { return None; }
+    let now = crate::monotonic_time_100ns();
     let start = (NEXT_READY_CURSOR.fetch_add(1, Ordering::Relaxed) as usize) % rows.len();
     let lanes = &*core::ptr::addr_of!(super::COMPONENT_SUSPENSIONS);
     for offset in 0..rows.len() {
         let index = (start + offset) % rows.len();
         let Some(Slot::Active(row)) = rows[index].as_ref() else { continue; };
+        if row.due_at > now { continue; }
         if row.state != State::Resuming { continue; }
         let Some(old_key) = row.key else { continue; };
         let yielded = row.pending.yielded;
@@ -404,12 +416,22 @@ pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
             continue;
         }
         let Some(owned) = row.post_pump else { continue; };
-        if result_kind(owned.result).is_none() { continue; }
+        let gui_reply = matches!(owned.result, RootMaintenancePumpCompletion::GuiCopyoutReply(_))
+            && !row.gui_reply_in_flight && owned.phase == RootMaintenanceTransferPhase::Returned;
+        let gui_capture = matches!(owned.result, RootMaintenancePumpCompletion::GuiCopyoutPending(_))
+            && !row.gui_capture_in_flight && owned.phase == RootMaintenanceTransferPhase::Returned;
+        if result_kind(owned.result).is_none() && !gui_reply && !gui_capture { continue; }
         if lanes.active_dispatch_identity(lane) != Ok(Some(yielded.dispatch))
             || !lanes.peer_route(lane).is_ok_and(|route| route == Some(yielded.route))
             || !lanes.binding(lane).is_ok_and(|binding| binding.reply_object == row.active_reply)
         { continue; }
-        let actionable = match owned.phase {
+        let actionable = if gui_reply || gui_capture {
+            lanes.phase(lane) == Ok(nt_component_suspension::LanePhase::Running)
+                && lanes.frame(lane, old_key).ok().flatten().is_some_and(|frame| {
+                    frame.key == old_key && frame.owner == yielded.owner
+                        && matches!(frame.phase, SuspensionPhase::MaintenanceResuming { .. })
+                })
+        } else { match owned.phase {
             RootMaintenanceTransferPhase::Returned => match result_kind(owned.result) {
                 Some(RootMaintenanceTransferKind::ServiceWait) =>
                     returned_service_wait_external_is_exact(ticket, owned.result),
@@ -450,11 +472,54 @@ pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
             },
             RootMaintenanceTransferPhase::Entering { .. }
             | RootMaintenanceTransferPhase::Indeterminate => false,
-        };
+        }};
         if !actionable { continue; }
         return Some(ticket);
     }
     None
+}
+
+/// A root row that refused without effect must stop advertising immediate readiness. The
+/// generation and original physical owner are stable even if a returned pump adopted a new
+/// Reply, so this transition deliberately does not compare the stale ticket's active Reply.
+pub(crate) unsafe fn defer_retry(ticket: RootMaintenanceTicket) {
+    let Some(Some(Slot::Active(row))) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index) else { return; };
+    let yielded = row.pending.yielded;
+    if row.generation != ticket.generation || yielded.dispatch != ticket.dispatch
+        || yielded.route != ticket.route || yielded.reply != ticket.origin_reply
+        || yielded.owner != ticket.owner
+        || !matches!(row.state, State::Admitted | State::Resuming)
+    { return; }
+    row.due_at = crate::monotonic_time_100ns().saturating_add(1_600_000);
+}
+
+pub(crate) unsafe fn clear_retry_defer(ticket: RootMaintenanceTicket) {
+    let Some(row) = row_mut(ticket) else { return; };
+    row.due_at = 0;
+}
+
+/// An expired root retry asks for a timer wake only if some exact root row is selectable.
+/// If the lane is still held elsewhere, its later physical wake supplies the next attempt;
+/// repeatedly arming an expired timer would starve that owner.
+unsafe fn expired_retry_ready(now: u64) -> bool {
+    let has_expired = (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|slot| {
+        let Slot::Active(row) = slot else { return false; };
+        matches!(row.state, State::Admitted | State::Resuming)
+            && row.due_at != 0 && row.due_at <= now
+    });
+    has_expired && (next_returned_ticket().is_some() || next_ready_ticket().is_some())
+}
+
+/// Timer demand for a retained owner. This does not claim a page, Reply, or continuation.
+pub(crate) unsafe fn next_deadline() -> Option<u64> {
+    let now = crate::monotonic_time_100ns();
+    let future = (&*core::ptr::addr_of!(ROWS)).iter().flatten().filter_map(|slot| {
+        let Slot::Active(row) = slot else { return None; };
+        (matches!(row.state, State::Admitted | State::Resuming)
+            && row.due_at > now).then_some(row.due_at)
+    }).min();
+    if expired_retry_ready(now) { Some(now) } else { future }
 }
 
 pub(crate) unsafe fn mark_resuming(ticket: RootMaintenanceTicket) -> bool {
@@ -537,6 +602,28 @@ pub(crate) unsafe fn return_nested(
     Ok(())
 }
 
+/// A root-owned nested receive may yield again after writing its page. Replace the saved
+/// publication only after that exact page was captured and parked by the page authority.
+pub(crate) unsafe fn update_nested_page(
+    ticket: RootMaintenanceTicket,
+    snapshot: crate::win32k_glue::SharedResumeSnapshot,
+) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state != State::Resuming || !row.nested_entering
+        || row.post_pump.is_some() || row.nested_service.is_some()
+    { return false; }
+    let pending = &mut row.pending.snapshot;
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch: pending.dispatch,
+        client: crate::win32k_glue::shared_page_client_identity(pending.client),
+    };
+    if !snapshot.lease_snapshot(pending.client).is_some_and(|page| page.matches(identity)) {
+        return false;
+    }
+    pending.shared_resume = snapshot;
+    true
+}
+
 /// Preserve an unexpected entered return in the same preallocated row and fence both values.
 pub(crate) unsafe fn retain_refused_nested(
     ticket: RootMaintenanceTicket,
@@ -562,6 +649,115 @@ pub(crate) unsafe fn finish_nested(
     row.nested_started = false;
     row.nested_ticket = None;
     row.nested_channel.take()
+}
+
+/// Mark the exact stored GUI Reply entered before any native claim or Reply effect. An uncertain
+/// result leaves this gate closed and the original pump/Reply retained in the row.
+pub(crate) unsafe fn begin_gui_reply(
+    ticket: RootMaintenanceTicket,
+) -> Option<crate::win32k_glue::SuspendedPumpSnapshot> {
+    let row = row_mut(ticket)?;
+    if row.state != State::Resuming || row.gui_reply_in_flight { return None; }
+    let post = row.post_pump?;
+    if post.phase != RootMaintenanceTransferPhase::Returned { return None; }
+    let RootMaintenancePumpCompletion::GuiCopyoutReply(snapshot) = post.result else {
+        return None;
+    };
+    if snapshot.pump.reply_cap != ticket.reply || snapshot.channel.reply_cap != ticket.reply
+        || !snapshot.pump.gui_copyout_reply.is_some_and(|reply|
+            reply.matches_channel(&snapshot.channel))
+    { return None; }
+    row.gui_reply_in_flight = true;
+    Some(snapshot)
+}
+
+/// The pending copyout has a certified no-effect capture refusal. Reserve the same durable
+/// row before retrying its service so a reentrant or uncertain effect cannot replay it.
+pub(crate) unsafe fn begin_gui_capture(
+    ticket: RootMaintenanceTicket,
+) -> Option<crate::win32k_glue::SuspendedPumpSnapshot> {
+    let row = row_mut(ticket)?;
+    if row.state != State::Resuming || row.gui_capture_in_flight { return None; }
+    let post = row.post_pump?;
+    if post.phase != RootMaintenanceTransferPhase::Returned { return None; }
+    let RootMaintenancePumpCompletion::GuiCopyoutPending(snapshot) = post.result else {
+        return None;
+    };
+    let pending = snapshot.pump.gui_copyout_pending?;
+    if snapshot.pump.reply_cap != ticket.reply || snapshot.channel.reply_cap != ticket.reply
+        || pending.capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect
+        || !pending.matches_current(&snapshot.channel, ticket.route, ticket.dispatch)
+    { return None; }
+    row.gui_capture_in_flight = true;
+    Some(snapshot)
+}
+
+pub(crate) unsafe fn return_gui_capture_no_effect(ticket: RootMaintenanceTicket) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state != State::Resuming || !row.gui_capture_in_flight { return false; }
+    row.gui_capture_in_flight = false;
+    true
+}
+
+pub(crate) unsafe fn fence_gui_capture(ticket: RootMaintenanceTicket) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state != State::Resuming || !row.gui_capture_in_flight { return false; }
+    row.state = State::Quarantined;
+    true
+}
+
+pub(crate) unsafe fn quarantine_gui_result(ticket: RootMaintenanceTicket) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state != State::Resuming || !row.post_pump.is_some_and(|post|
+        matches!(post.result, RootMaintenancePumpCompletion::GuiCopyoutPending(_)
+            | RootMaintenancePumpCompletion::GuiCopyoutReply(_)))
+    { return false; }
+    row.state = State::Quarantined;
+    true
+}
+
+pub(crate) unsafe fn finish_gui_capture(
+    ticket: RootMaintenanceTicket,
+    returned: RootMaintenancePumpReturn,
+) -> Result<RootMaintenanceTicket, RootMaintenancePumpReturn> {
+    let Some(row) = row(ticket) else { return Err(returned); };
+    if row.state != State::Resuming || !row.gui_capture_in_flight
+        || row.post_pump.is_none_or(|post|
+            !matches!(post.result, RootMaintenancePumpCompletion::GuiCopyoutPending(_)))
+        || crate::spawn_hosts::shared_ingress::owner::runtime::current_reply(ticket.route).ok()
+            != Some(returned.reply_cap)
+    { return Err(returned); }
+    store_result(ticket, returned)
+}
+
+pub(crate) unsafe fn return_gui_reply_no_effect(ticket: RootMaintenanceTicket) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state != State::Resuming || !row.gui_reply_in_flight { return false; }
+    row.gui_reply_in_flight = false;
+    true
+}
+
+pub(crate) unsafe fn fence_gui_reply(ticket: RootMaintenanceTicket) -> bool {
+    let Some(row) = row_mut(ticket) else { return false; };
+    if row.state != State::Resuming || !row.gui_reply_in_flight { return false; }
+    row.state = State::Quarantined;
+    true
+}
+
+pub(crate) unsafe fn finish_gui_reply(
+    ticket: RootMaintenanceTicket,
+    returned: RootMaintenancePumpReturn,
+) -> Result<RootMaintenanceTicket, RootMaintenancePumpReturn> {
+    let Some(row) = row(ticket) else { return Err(returned); };
+    if row.state != State::Resuming || !row.gui_reply_in_flight
+        || row.post_pump.is_none_or(|post|
+            !matches!(post.result, RootMaintenancePumpCompletion::GuiCopyoutReply(_)))
+        || crate::spawn_hosts::shared_ingress::owner::runtime::current_reply(ticket.route).ok()
+            != Some(returned.reply_cap)
+    { return Err(returned); }
+    // The same exact return admission handles a fresh nested service tail as well as a
+    // terminal/repark result. Replacing the GUI row directly would skip nested ownership.
+    store_result(ticket, returned)
 }
 
 pub(crate) unsafe fn quarantine_nested(ticket: RootMaintenanceTicket) -> bool {
@@ -591,6 +787,8 @@ fn returned_kind(result: RootMaintenancePumpCompletion) -> &'static [u8] {
         Pump::ReceiveReparked(_) => b"receive-reparked",
         Pump::MaintenanceReparked(_) => b"maintenance-reparked",
         Pump::NestedServiceTail(_) => b"nested-service-tail",
+        Pump::GuiCopyoutReply(_) => b"gui-copyout-reply",
+        Pump::GuiCopyoutPending(_) => b"gui-copyout-pending",
         Pump::Unclassified(_) => b"unclassified-raw",
         Pump::CaptureRefused(_, _, _) => b"root-capture-refused",
         Pump::RetainedFailure(_) => b"root-retained",
@@ -661,7 +859,13 @@ pub(crate) unsafe fn store_result(
     if row.state != State::Resuming {
         return Err(refused_store_result(ticket, returned, b"state"));
     }
-    if row.post_pump.is_some() || row.nested_service.is_some() || row.nested_entering {
+    let replacing_gui = row.post_pump.is_some_and(|post|
+        (row.gui_reply_in_flight && matches!(post.result,
+            RootMaintenancePumpCompletion::GuiCopyoutReply(_)))
+        || (row.gui_capture_in_flight && matches!(post.result,
+            RootMaintenancePumpCompletion::GuiCopyoutPending(_))));
+    if (row.post_pump.is_some() && !replacing_gui)
+        || row.nested_service.is_some() || row.nested_entering {
         return Err(refused_store_result(ticket, returned, b"already-stored"));
     }
     if returned.reply_cap == 0 {
@@ -709,6 +913,10 @@ pub(crate) unsafe fn store_result(
             return Err(refused_store_result(ticket, returned, b"nested-row-recheck"));
         };
         row.active_reply = returned.reply_cap;
+        row.pending.snapshot.shared_resume = snapshot.shared_resume;
+        row.post_pump = None;
+        row.gui_reply_in_flight = false;
+        row.gui_capture_in_flight = false;
         row.nested_channel = Some(snapshot.channel);
         row.nested_ticket = Some(service_ticket);
         row.nested_service = Some(captured.into_durable_result());
@@ -717,6 +925,28 @@ pub(crate) unsafe fn store_result(
     let exact = match returned.completion {
         RootMaintenancePumpCompletion::Unclassified(_)
         | RootMaintenancePumpCompletion::NestedServiceTail(_) => false,
+        RootMaintenancePumpCompletion::GuiCopyoutReply(snapshot) =>
+            snapshot.pump.reply_cap == returned.reply_cap
+                && snapshot.channel.reply_cap == returned.reply_cap
+                && snapshot.pump.gui_copyout_reply.is_some_and(|reply|
+                    reply.matches_channel(&snapshot.channel)
+                        && reply.route() == Some(ticket.route)
+                        && reply.reply_cap() == returned.reply_cap)
+                && lanes.validate_root_maintenance_return_reply(
+                    ticket.route, ticket.dispatch, key, ticket.owner, returned.reply_cap,
+                ).is_ok(),
+        RootMaintenancePumpCompletion::GuiCopyoutPending(snapshot) =>
+            snapshot.pump.reply_cap == returned.reply_cap
+                && snapshot.channel.reply_cap == returned.reply_cap
+                && snapshot.pump.gui_copyout_pending.is_some_and(|pending|
+                    pending.capture_state == crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect
+                        && pending.matches_channel(&snapshot.channel)
+                        && pending.route == ticket.route
+                        && pending.dispatch == ticket.dispatch
+                        && pending.reply_cap == returned.reply_cap)
+                && lanes.validate_root_maintenance_return_reply(
+                    ticket.route, ticket.dispatch, key, ticket.owner, returned.reply_cap,
+                ).is_ok(),
         RootMaintenancePumpCompletion::Restored(_)
         | RootMaintenancePumpCompletion::MaintenanceReparked(_)
         | RootMaintenancePumpCompletion::CaptureRefused(_, _, _)
@@ -745,6 +975,8 @@ pub(crate) unsafe fn store_result(
     row.active_reply = returned.reply_cap;
     row.post_pump = Some(PostPump { result: returned.completion,
         phase: RootMaintenanceTransferPhase::Returned });
+    row.gui_reply_in_flight = false;
+    row.gui_capture_in_flight = false;
     Ok(RootMaintenanceTicket { reply: returned.reply_cap, ..ticket })
 }
 
@@ -754,6 +986,8 @@ fn result_kind(result: RootMaintenancePumpCompletion) -> Option<RootMaintenanceT
     Some(match result {
         Pump::Restored(Provider::Completed(_)) => RootMaintenanceTransferKind::Terminal,
         Pump::NestedServiceTail(_) => return None,
+        Pump::GuiCopyoutReply(_) => return None,
+        Pump::GuiCopyoutPending(_) => return None,
         Pump::Restored(Provider::UserCallbackSuspended) =>
             RootMaintenanceTransferKind::CallbackTerminal,
         Pump::Restored(Provider::Reparked(_)) => RootMaintenanceTransferKind::Provider,

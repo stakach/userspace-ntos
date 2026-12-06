@@ -73,8 +73,8 @@ fn parked_source_parent_fences_all_other_page_and_work_redrivers() {
     let maintenance = fs::read_to_string(
         root.join("components/ntos-executive/src/component_resume_maintenance.rs"),
     ).expect("root maintenance resume");
-    let root_resume = maintenance.split("pub(crate) unsafe fn run_root_maintenance(")
-        .nth(1).expect("root maintenance resume").split("\n}").next().unwrap();
+    let root_resume = maintenance.split("unsafe fn run_root_maintenance_inner(")
+        .nth(1).expect("root maintenance inner resume").split("\n}").next().unwrap();
     assert!(root_resume.contains("source_ioctl_parent_blocks_provider_resume("),
         "RED: root maintenance must not restore another shared page while source parent is parked");
 

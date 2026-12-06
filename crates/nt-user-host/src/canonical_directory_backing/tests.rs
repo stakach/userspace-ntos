@@ -391,16 +391,24 @@ fn busy_retry_that_starts_an_uncertain_effect_switches_to_exact_poll_without_rep
     let mut admission = CanonicalPublishAdmission::new();
     let mut port = BusyThenPendingPort { busy: true, create_calls: 0, poll_calls: 0 };
 
+    assert!(backing.reserved_for_publish(13));
+    assert!(backing.pending_publish(13).is_none());
     assert_eq!(admission.publish(&mut backing, 13, &mut port), Ok(Publication::Pending));
     assert!(admission.retry_without_effect());
+    assert!(backing.reserved_for_publish(13));
+    assert!(backing.pending_publish(13).is_none());
     port.busy = false;
     assert_eq!(admission.publish(&mut backing, 13, &mut port), Ok(Publication::Pending));
     assert!(admission.pending_effect());
     assert!(!admission.retry_without_effect());
+    assert!(!backing.reserved_for_publish(13));
+    assert_eq!(backing.pending_publish(13), Some(&77));
+    assert!(backing.pending_publish(14).is_none());
     assert_eq!(admission.publish(&mut backing, 13, &mut port), Err(BackingError::InvalidPhase));
     assert_eq!(admission.abort_before_effect(&mut backing, 13), Err(BackingError::InvalidPhase));
     assert_eq!(admission.poll(&mut backing, 13, &mut port), Ok(None));
     assert_eq!(admission.poll(&mut backing, 13, &mut port), Ok(Some(Publication::Ready)));
+    assert!(backing.pending_publish(13).is_none());
     assert_eq!(port.create_calls, 2);
     assert_eq!(port.poll_calls, 2);
 }

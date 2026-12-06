@@ -125,7 +125,7 @@ fn restore_hosted_device_resource_state(
     Ok(())
 }
 fn project_provider_device_dispatch_state(
-    _: HostedDeviceBinding, _: u64, _: DriverInstance, _: u64,
+    _: HostedDeviceBinding, _: u64, _: u64, _: u64,
 ) -> Result<(), nt_status::NtStatus> { panic!("ordinary keyboard must not enter provider projection") }
 
 struct SuspendedActiveHostedIrpTransfer;

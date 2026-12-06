@@ -62,19 +62,7 @@ static mut GAP_SAMPLES: OpenCloseGapSampleBudget<GAP_SAMPLES_TOTAL> =
     OpenCloseGapSampleBudget::new();
 
 fn exact_owner(handler: &ExecNtHandler, pi: usize, tid: u64, badge: u64) -> Option<SpanOwner> {
-    if handler.hosted_thread_pi_for_badge(badge) != Some(pi)
-        || handler.hosted_thread_tid_for_badge(badge) != Some(tid) {
-        return None;
-    }
-    let process = handler.capture_thread_process_identity(pi, tid)?;
-    let generation = handler.hosted_process_generation(pi)?;
-    let nt_user_host::process_identity::ProcessGeneration::Hosted(actual_generation) =
-        process.generation else { return None; };
-    if generation != actual_generation { return None; }
-    let lifetime = handler.pm.thread_lifetime(u32::try_from(tid).ok()?)?;
-    if lifetime.process_id() != process.pid { return None; }
-    Some(SpanOwner { process_index: pi, process_generation: generation,
-        thread_id: tid, thread_generation: lifetime.generation() })
+    handler.observed_span_owner(pi, tid, badge)
 }
 
 /// Read a cumulative SC counter without changing the hosted thread or its scheduling context.

@@ -36,6 +36,7 @@ pub(super) struct OwnerDeadlines {
     pub component_resume: Option<u64>,
     pub root_add_device: Option<u64>,
     pub root_queued_callback: Option<u64>,
+    pub root_receive_restore: Option<u64>,
     pub primary_alias: Option<u64>,
     pub hosted_spawn_abort: Option<u64>,
 }
@@ -179,6 +180,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
         (owner.component_resume, DELAY_TIMER_SOURCE_COMPONENT_RESUME),
         (owner.root_add_device, DELAY_TIMER_SOURCE_ROOT_ADD_DEVICE_RETRY),
         (owner.root_queued_callback, DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY),
+        (owner.root_receive_restore, DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY),
         (queued_work_receive_poll_deadline(), DELAY_TIMER_SOURCE_QUEUED_WORK_RECEIVE_POLL),
         (installer_child_span_census::next_gap_deadline(),
             DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP),

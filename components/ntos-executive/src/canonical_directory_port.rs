@@ -20,6 +20,16 @@ pub(crate) enum NativeDirectoryPending {
     Mutation(PendingHandleMutation),
 }
 
+impl NativeDirectoryPending {
+    pub(crate) fn publication_identity(&self)
+        -> Option<nt_object_client::PendingDirectoryCallIdentity> {
+        match self {
+            Self::Directory(pending) => Some(pending.identity()),
+            Self::Mutation(_) => None,
+        }
+    }
+}
+
 pub(crate) struct CanonicalDirectoryPort;
 
 impl CanonicalDirectoryPort {

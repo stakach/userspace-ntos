@@ -40,12 +40,16 @@ fn port_connect_retry_without_child_drives_only_its_own_receive() {
         "    pub(super) fn restore_retryable_selector(",
         "    /// Consume no new root event here.",
     );
+    let deferred_running = method(
+        "    pub(super) fn deferred_running_lane(&self)",
+        "    pub(super) fn suspended_pump_selector(",
+    );
     let resume = method(
         "    pub(super) unsafe fn resume_pump_after_child(",
         "    pub(super) const fn source(",
     );
     let fixture = format!(
-        "{SUPPORT}\nmod native {{ use super::*; impl PortLocalConnect {{\n{child_selector}\n{claim_child}\n{retain_child}\n{restore_selector}\n{resume}\n}} }}\n{RUNNER}"
+        "{SUPPORT}\nmod native {{ use super::*; impl PortLocalConnect {{\n{deferred_running}\n{child_selector}\n{claim_child}\n{retain_child}\n{restore_selector}\n{resume}\n}} }}\n{RUNNER}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-port-connect-no-child-{}-{}",
@@ -77,6 +81,10 @@ mod nt_io_manager {
 use nt_io_manager::IrpId;
 type ExternalFileIrpPumpKey = u64;
 mod service_sec_image { pub type NestedChildStep = u64; }
+mod component_scheduler {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DeferredRunningLane;
+}
 
 mod nt_status {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,6 +113,7 @@ struct PortLocalConnect {
     retained_buffers: Option<Buffers>,
     unowned_yield: Option<()>,
     unowned_return: Option<()>,
+    deferred_running: Option<component_scheduler::DeferredRunningLane>,
 }
 enum PortConnectPumpDrive {
     Returned(DispatchResult), Rejected(NtStatus),
@@ -117,6 +126,7 @@ const KEY: u64 = 740;
 static CHILD_READY: AtomicBool = AtomicBool::new(false);
 static RETRYABLE: AtomicBool = AtomicBool::new(false);
 static ROUTE_CURRENT: AtomicBool = AtomicBool::new(true);
+static DEFERRED_RUNNING: AtomicBool = AtomicBool::new(false);
 static CHILD_STEPS: AtomicUsize = AtomicUsize::new(0);
 static RECEIVES: AtomicUsize = AtomicUsize::new(0);
 
@@ -131,6 +141,12 @@ mod hosted_file_owners {
     }
     pub fn suspended_pump_restore_retryable(irp: IrpId, key: u64) -> bool {
         exact(irp, key) && RETRYABLE.load(Ordering::SeqCst)
+    }
+    pub fn suspended_pump_deferred_running_lane(
+        irp: IrpId, key: u64,
+    ) -> Option<component_scheduler::DeferredRunningLane> {
+        (exact(irp, key) && DEFERRED_RUNNING.load(Ordering::SeqCst))
+            .then_some(component_scheduler::DeferredRunningLane)
     }
     pub fn record_suspended_pump_child_step(irp: IrpId, key: u64, step: u64)
         -> Result<(), u64>
@@ -154,12 +170,14 @@ fn port(phase: PortConnectPhase) -> PortLocalConnect {
     PortLocalConnect {
         phase, child_steps: Vec::new(), returned_input: None,
         retained_buffers: None, unowned_yield: None, unowned_return: None,
+        deferred_running: None,
     }
 }
 fn reset(child_ready: bool, retryable: bool, route_current: bool) {
     CHILD_READY.store(child_ready, Ordering::SeqCst);
     RETRYABLE.store(retryable, Ordering::SeqCst);
     ROUTE_CURRENT.store(route_current, Ordering::SeqCst);
+    DEFERRED_RUNNING.store(false, Ordering::SeqCst);
     CHILD_STEPS.store(0, Ordering::SeqCst);
     RECEIVES.store(0, Ordering::SeqCst);
 }
@@ -216,5 +234,21 @@ fn wrong_key_phase_and_foreign_route_take_no_receive() {
     assert_eq!(unsafe { foreign.resume_pump_after_child() }, foreign.phase);
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
     assert_eq!(CHILD_STEPS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn deferred_running_witness_requires_current_restore_phase_and_exact_file_key() {
+    reset(false, true, true);
+    DEFERRED_RUNNING.store(true, Ordering::SeqCst);
+    let mut port = port(PortConnectPhase::PumpRestoreRetry(IRP, KEY));
+    port.deferred_running = Some(component_scheduler::DeferredRunningLane);
+    assert_eq!(port.deferred_running_lane(), Some(component_scheduler::DeferredRunningLane));
+    ROUTE_CURRENT.store(false, Ordering::SeqCst);
+    assert_eq!(port.deferred_running_lane(), None, "route loss fences saved witness");
+    ROUTE_CURRENT.store(true, Ordering::SeqCst);
+    port.phase = PortConnectPhase::PumpStepClaimed(IRP, KEY);
+    assert_eq!(port.deferred_running_lane(), None, "a later phase cannot reuse saved witness");
+    port.phase = PortConnectPhase::PumpRestoreRetry(IRP, KEY + 1);
+    assert_eq!(port.deferred_running_lane(), None, "a replacement key cannot use saved witness");
 }
 "#;

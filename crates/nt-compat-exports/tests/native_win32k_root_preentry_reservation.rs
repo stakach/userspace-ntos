@@ -43,20 +43,27 @@ fn nested_prelude_and_effective_identity_precede_root_reservation() {
         "nested credential calls, effective SSN and exact client must settle before page ownership");
 }
 
-// Boot 2 of 44748352997: pi 25's NtUser 0x108d found the page held (not-top), had no matching
-// pre-entry witness, and the root panicked ("no retainable Call"). Every hosted Call is retained
-// in its ingress row before delivery, so a busy root ingress always returns it there.
+// A busy page grants no authority to hand back a different or stale root Call. The native
+// selector uses the exact pre-entry ticket; a refusal keeps its physical owner and must be
+// handled before another receive could replace the still-bound Reply.
 #[test]
-fn a_busy_root_ingress_returns_its_call_whether_or_not_the_witness_matched() {
+fn a_busy_root_ingress_returns_only_the_exact_witnessed_call() {
     let arm = ordinary_win32k_arm();
     let reserve = arm.find("win32k_shared_page_authority::reserve(").unwrap();
     let refusal = &arm[reserve..];
     let refused = refusal.find("Err(error)=>{").expect("one refusal arm");
     let first_arg = refusal.find("letarg=win32k_subsystem::WIN32K_ARG_VADDR;").unwrap();
     let body = &refusal[refused..first_arg];
-    assert!(!refusal[..refused].contains("ifpreentry_current"),
-        "retaining the Call does not depend on the witness");
-    assert!(body.contains("defer_hosted_delivery("), "the Call returns to its ingress owner");
+    assert!(body.contains("defer_hosted_win32k_delivery("),
+        "only the exact win32k ticket may return the Call to its ingress owner");
+    assert!(arm.contains("letpreentry_ticket=preentry.as_ref().ok();")
+        && body.contains("lp.msg.mi,lp.msg.m0,preentry_ticket"),
+        "the current message and original pre-entry witness must both match");
     assert!(body.contains("trace_root_ingress_busy("), "the holder is named");
+    let failure = body.find("ifletErr(refusal)=returned{")
+        .expect("a refused handback retains its physical owner");
+    let next_receive = body.find("letreceived=receive(").unwrap();
+    assert!(failure < next_receive,
+        "a missing witness must be handled before another receive can replace the bound Reply");
     assert!(body.contains("returnControlFlow::Break(Turn::Next);"));
 }

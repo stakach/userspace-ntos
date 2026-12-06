@@ -218,6 +218,42 @@ pub(super) struct PendingChildWorkRestore {
     parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
     outer_restored: bool,
     retryable: bool,
+    /// This exact attempt stopped before its next receive because another lane
+    /// owned execution. Parent restores already performed remain in this row.
+    deferred_running: Option<DeferredRunningLane>,
+}
+
+/// A read-only causal witness for one child receive deferred by another running
+/// dispatch. It never grants Reply or receive authority; the root must still
+/// match the current physical START owner before driving that lane.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct DeferredRunningLane {
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+}
+
+impl DeferredRunningLane {
+    pub(crate) fn matches_current(
+        self,
+        running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+    ) -> bool {
+        running.route == Some(self.route)
+            && running.dispatch == Some(self.dispatch)
+            && running.lane == self.dispatch.lane()
+            && running.quarantined == Some(false)
+    }
+}
+
+unsafe fn other_running_lane(
+    pending_route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Option<DeferredRunningLane> {
+    let running = crate::spawn_hosts::shared_ingress::owner::runtime::hold_snapshot().running?;
+    let route = running.route?;
+    let dispatch = running.dispatch?;
+    if route == pending_route || running.lane != dispatch.lane()
+        || running.quarantined != Some(false)
+    { return None; }
+    Some(DeferredRunningLane { route, dispatch })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -326,6 +362,13 @@ pub(super) struct ChildWorkPhysicalIdentity {
 }
 
 impl HostedPumpRestore {
+    pub(crate) fn deferred_running_lane(&self) -> Option<DeferredRunningLane> {
+        match self {
+            Self::ChildWorkPending(pending) if pending.retryable => pending.deferred_running,
+            _ => None,
+        }
+    }
+
     pub(super) fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
         let (channel, dispatch, reply_cap) = match self {
             Self::ChildWorkReady { result, channel, dispatch, .. } =>
@@ -635,7 +678,7 @@ unsafe fn hosted_component_pump_inner(
         channel: *channel, route, caller, parent, result,
         step: SchedulerYieldStep::Service, resume: ReceiveResume::SchedulerService,
         ordinals: (startup_ordinal, class_startup_ordinal),
-    }, timeline, observed_owner)
+    }, timeline, observed_owner, None)
 }
 
 /// A hosted pump whose component has been entered. It is the whole state the remainder of
@@ -675,6 +718,9 @@ pub(super) struct PendingSchedulerYield {
     dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
     origin: SchedulerYieldOrigin,
     waiting_for_projection: bool,
+    /// The exact win32k page was busy before a root-owned receive. The scheduler service and
+    /// nested parent restore are already consumed; retry only that same receive.
+    waiting_for_page: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -694,10 +740,10 @@ pub(super) enum PendingSchedulerProgress {
 
 impl PendingSchedulerYield {
     pub(super) const fn retryable(&self) -> bool {
-        self.entered.step.retryable() || self.waiting_for_projection
+        self.entered.step.retryable() || self.waiting_for_projection || self.waiting_for_page
     }
     pub(super) fn retry_progress(&self) -> Option<PendingSchedulerProgress> {
-        if self.waiting_for_projection { return None; }
+        if self.waiting_for_projection || self.waiting_for_page { return None; }
         match self.entered.step {
             SchedulerYieldStep::Service => Some(PendingSchedulerProgress::Service),
             SchedulerYieldStep::Restore(ticket) => Some(PendingSchedulerProgress::Restore(ticket)),
@@ -724,6 +770,7 @@ unsafe fn drive_scheduler_receive_once(
     entered: &mut EnteredPump,
     mut timeline: Option<&mut scsi_srb_pump_owner::ScsiSrbPumpTimeline<'_, SCSI_SRB_PUMP_OWNER_SLOTS>>,
     observed_owner: Option<&scsi_srb_pump_owner::ScsiSrbPumpOwnerClaim<'_, SCSI_SRB_PUMP_OWNER_SLOTS>>,
+    mut root_page: Option<&mut crate::win32k_glue::RootMaintenanceReceivePage>,
 ) -> SchedulerReceiveIteration {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let (startup_ordinal, class_startup_ordinal) = entered.ordinals;
@@ -754,12 +801,38 @@ unsafe fn drive_scheduler_receive_once(
                 dispatch,
                 origin: SchedulerYieldOrigin::ServiceRefused,
                 waiting_for_projection: false,
+                waiting_for_page: false,
             });
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 3, Some(result));
         trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 3, Some(result));
     }
     *step = SchedulerYieldStep::Service;
+    // Root maintenance's win32k page remains parked while scheduler work runs. Reacquire it
+    // only for the physical handoff/receive; that handoff may execute the provider.
+    let page_scope = if let Some(page) = root_page.as_deref_mut() {
+        match page.prepare_receive() {
+            Ok(scope) => Some(scope),
+            Err(crate::win32k_glue::RootMaintenancePageError::RefusedNoEffect) => {
+                let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+                return SchedulerReceiveIteration::Retained(PendingSchedulerYield {
+                    entered: EnteredPump {
+                        channel: *channel, route: entered.route, caller: entered.caller,
+                        parent: entered.parent.take(), result: *result, step: SchedulerYieldStep::Receive,
+                        resume: ReceiveResume::SchedulerService, ordinals: entered.ordinals,
+                    },
+                    dispatch, origin: SchedulerYieldOrigin::PostReceive,
+                    waiting_for_projection: false,
+                    waiting_for_page: true,
+                });
+            }
+            Err(crate::win32k_glue::RootMaintenancePageError::Uncertain) => {
+                refusal::retain_uncertain(refusal::Invariant::YieldedReceiveContinuation,
+                    channel, result, entered.parent.is_some());
+                return SchedulerReceiveIteration::Stop;
+            }
+        }
+    } else { None };
     if entered.route.is_some() {
         let _ = handoff_exact_component_once(channel.tcb);
     }
@@ -767,6 +840,8 @@ unsafe fn drive_scheduler_receive_once(
     // repaired here: stop pumping and keep the result uncertain, never completed.
     if let Some(route) = entered.route {
         let Ok(reply) = runtime::current_reply(route) else {
+            drop(page_scope);
+            if let Some(page) = root_page.as_deref_mut() { let _ = page.park_active(); }
             refusal::retain_uncertain(
                 refusal::Invariant::YieldedCanonicalReply, channel, result,
                 entered.parent.is_some());
@@ -778,17 +853,25 @@ unsafe fn drive_scheduler_receive_once(
         timeline.transition(scsi_srb_pump_owner::ScsiSrbPumpStage::ReceiveContinuation,
             crate::disk_census_ticks());
     }
-    *result = match crate::spawn_hosts::component_pump_continue_receive_after_scheduler_service(
+    let received = crate::spawn_hosts::component_pump_continue_receive_after_scheduler_service(
         channel, result)
-    {
+    ;
+    drop(page_scope);
+    *result = match received {
         Ok(continued) => continued,
         Err(_) => {
+            if let Some(page) = root_page.as_deref_mut() { let _ = page.park_active(); }
             refusal::retain_uncertain(
                 refusal::Invariant::YieldedReceiveContinuation, channel, result,
                 entered.parent.is_some());
             return SchedulerReceiveIteration::Stop;
         }
     };
+    if root_page.as_deref_mut().is_some_and(|page| page.after_receive(result).is_err()) {
+        refusal::retain_uncertain(refusal::Invariant::YieldedReceiveContinuation,
+            channel, result, entered.parent.is_some());
+        return SchedulerReceiveIteration::Stop;
+    }
     trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 4, Some(result));
     trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 4, Some(result));
     SchedulerReceiveIteration::Continue
@@ -799,11 +882,13 @@ unsafe fn drive_entered_pump(
     entered: EnteredPump,
     mut timeline: Option<scsi_srb_pump_owner::ScsiSrbPumpTimeline<'_, SCSI_SRB_PUMP_OWNER_SLOTS>>,
     observed_owner: Option<&scsi_srb_pump_owner::ScsiSrbPumpOwnerClaim<'_, SCSI_SRB_PUMP_OWNER_SLOTS>>,
+    mut root_page: Option<&mut crate::win32k_glue::RootMaintenanceReceivePage>,
 ) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let mut entered = entered;
     while entered.result.scheduler_yielded {
-        match drive_scheduler_receive_once(scope, &mut entered, timeline.as_mut(), observed_owner) {
+        match drive_scheduler_receive_once(scope, &mut entered, timeline.as_mut(), observed_owner,
+            root_page.as_deref_mut()) {
             SchedulerReceiveIteration::Continue if entered.result.scheduler_yielded
                 && entered.channel.child_work_capable =>
             {
@@ -824,6 +909,7 @@ unsafe fn drive_entered_pump(
                 return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
                     entered, dispatch, origin: SchedulerYieldOrigin::PostReceive,
                     waiting_for_projection: false,
+                    waiting_for_page: false,
                 });
             }
             SchedulerReceiveIteration::Continue => {}
@@ -960,6 +1046,7 @@ unsafe fn drive_entered_pump(
             inner_restored: false, inner_receipt: None,
             outer_restored: parent.is_none(), parent,
             retryable: exact_reply && result.nested_restore_yield.is_some(),
+            deferred_running: None,
         };
         if !pending.retryable { trace_connect_child_restore(17, &pending); }
         return HostedPumpRestore::ChildWorkPending(pending);
@@ -981,6 +1068,7 @@ unsafe fn drive_entered_pump(
             dispatch,
             origin: SchedulerYieldOrigin::NestedRestore,
             waiting_for_projection: false,
+            waiting_for_page: false,
         });
     }
     if result.completed {
@@ -1035,13 +1123,21 @@ unsafe fn drive_entered_pump(
 /// Drive a pump retained mid scheduler-yield once. It reruns the service only when the service
 /// never ran; after the owed restore it continues only this lane's own receive, then finishes
 /// the pump as if it had never stopped. A refusal returns the same retained pump.
-pub(super) unsafe fn resume_scheduler_yield(mut pending: PendingSchedulerYield) -> HostedPumpRestore {
+pub(super) unsafe fn resume_scheduler_yield(pending: PendingSchedulerYield) -> HostedPumpRestore {
+    resume_scheduler_yield_with_page(pending, None)
+}
+
+unsafe fn resume_scheduler_yield_with_page(
+    mut pending: PendingSchedulerYield,
+    mut root_page: Option<&mut crate::win32k_glue::RootMaintenanceReceivePage>,
+) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     // A post-receive turn may still own its own running lane: its next scheduler service
     // parks that lane before the receive. The old refused-service and nested-restore paths
     // have no such witness, and a foreign running lane always keeps this owner retained.
     if runtime::running_lane().is_some() {
-        let same_running = if pending.origin == SchedulerYieldOrigin::PostReceive {
+        let same_running = if pending.origin == SchedulerYieldOrigin::PostReceive
+            || pending.waiting_for_page {
             match (pending.dispatch, pending.entered.route, runtime::hold_snapshot().running) {
                 (Some(dispatch), Some(route), Some(running)) => {
                     let reply = pending.entered.result.reply_cap;
@@ -1080,7 +1176,8 @@ pub(super) unsafe fn resume_scheduler_yield(mut pending: PendingSchedulerYield) 
             return HostedPumpRestore::SchedulerYieldRetained(pending);
         }
     }
-    let PendingSchedulerYield { mut entered, dispatch, origin: _, waiting_for_projection: _ } = pending;
+    let PendingSchedulerYield { mut entered, dispatch, origin, waiting_for_projection,
+        waiting_for_page: _ } = pending;
     // The lane runs again. It must still be the exact dispatch, caller and projection that
     // stopped; otherwise the receive is never taken and the result stays uncertain.
     let authentic = match entered.route {
@@ -1096,22 +1193,45 @@ pub(super) unsafe fn resume_scheduler_yield(mut pending: PendingSchedulerYield) 
     let scope = ComponentSchedulerScope::enter();
     if authentic && entered.resume == ReceiveResume::NestedRestore {
         // The parent is restored: send any deferred reply and continue the same receive.
-        entered.result = match crate::spawn_hosts::component_pump_continue_nested_restore_receive(
+        let page_scope = if let Some(page) = root_page.as_deref_mut() {
+            match page.prepare_receive() {
+                Ok(scope) => Some(scope),
+                Err(crate::win32k_glue::RootMaintenancePageError::RefusedNoEffect) => {
+                    return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
+                        entered, dispatch, origin, waiting_for_projection,
+                        waiting_for_page: true,
+                    });
+                }
+                Err(crate::win32k_glue::RootMaintenancePageError::Uncertain) => {
+                    return HostedPumpRestore::Unattributed(entered.result);
+                }
+            }
+        } else { None };
+        let received = crate::spawn_hosts::component_pump_continue_nested_restore_receive(
             &entered.channel, &entered.result)
-        {
+        ;
+        drop(page_scope);
+        entered.result = match received {
             Ok(continued) => continued,
             Err(_) => {
+                if let Some(page) = root_page.as_deref_mut() { let _ = page.park_active(); }
                 let mut result = entered.result;
                 refusal::retain_uncertain(refusal::Invariant::YieldedReceiveContinuation,
                     &entered.channel, &mut result, entered.parent.is_some());
                 result.nested_restore_yield = None;
-                result
+                return HostedPumpRestore::Unattributed(result);
             }
         };
+        if root_page.as_deref_mut().is_some_and(|page|
+            page.after_receive(&entered.result).is_err()) {
+            refusal::retain_uncertain(refusal::Invariant::YieldedReceiveContinuation,
+                &entered.channel, &mut entered.result, entered.parent.is_some());
+            return HostedPumpRestore::Unattributed(entered.result);
+        }
         entered.step = SchedulerYieldStep::Service;
         entered.resume = ReceiveResume::SchedulerService;
     }
-    drive_entered_pump(&scope, entered, None, None)
+    drive_entered_pump(&scope, entered, None, None, root_page)
 }
 
 /// An ordinary File dispatch stopped in its own parked service wait (#420, #427 A). The parked
@@ -1228,7 +1348,7 @@ pub(super) unsafe fn resume_dispatch_wait(pending: PendingDispatchWait) -> Hoste
     };
     trace_dispatch_wait_resume(wait, authentic);
     entered.step = SchedulerYieldStep::Service;
-    drive_entered_pump(&scope, entered, None, None)
+    drive_entered_pump(&scope, entered, None, None, None)
 }
 
 /// Any entry parent remains parked here. Resume the exact ACKed service token first; only then
@@ -1272,7 +1392,7 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
     };
     let scope = ComponentSchedulerScope::enter();
     entered.step = SchedulerYieldStep::Service;
-    drive_entered_pump(&scope, entered, None, None)
+    drive_entered_pump(&scope, entered, None, None, None)
 }
 
 fn trace_dispatch_wait_resume(wait: crate::win32k_glue::ServiceWaitYield, authentic: bool) {
@@ -1360,6 +1480,7 @@ pub(super) unsafe fn resume_child_work(
         result, channel, dispatch, caller, inner_ticket,
         inner_restored: inner_ticket.is_none(), inner_receipt: None,
         outer_restored: parent.is_none(), parent, retryable: true,
+        deferred_running: None,
     }))
 }
 
@@ -1375,6 +1496,20 @@ pub(crate) unsafe fn retry_child_work(pump: HostedPumpRestore) -> HostedPumpRest
             resume_dispatch_wait(pending),
         HostedPumpRestore::NestedAcknowledgedWait(pending) if pending.ready() =>
             resume_nested_acknowledged_wait(pending),
+        other => other,
+    }
+}
+
+/// Root maintenance owns the only win32k page publication for this continuation. Its syscall
+/// channel deliberately cannot enter the child-work path; keep the page context outside the
+/// generic File scheduler and apply it only at each physical receive boundary.
+pub(crate) unsafe fn retry_root_nested_service(
+    pump: HostedPumpRestore,
+    page: &mut crate::win32k_glue::RootMaintenanceReceivePage,
+) -> HostedPumpRestore {
+    match pump {
+        HostedPumpRestore::SchedulerYieldRetained(pending) if pending.retryable() =>
+            resume_scheduler_yield_with_page(pending, Some(page)),
         other => other,
     }
 }
@@ -1400,13 +1535,9 @@ pub(crate) unsafe fn retain_root_nested_service(
         || channel.kernel_caller.is_some() || !channel.caps.hosted_receive_yield
     { return None; }
     channel.reply_cap = result.reply_cap;
-    if channel.child_work_capable {
-        return Some(HostedPumpRestore::ChildWorkPending(PendingChildWorkRestore {
-            mode: PendingReceiveMode::NestedRestore, result, channel, dispatch, caller: None,
-            inner_ticket: Some(ticket), inner_restored: false, inner_receipt: None,
-            outer_restored: true, parent: None, retryable: true,
-        }));
-    }
+    // A root win32k continuation needs the exact page/dispatch scope at every receive. The
+    // child-work path has no such scope and is not authorized for a syscall channel.
+    if channel.child_work_capable { return None; }
     Some(HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
         entered: EnteredPump {
             channel, route: Some(route), caller: None, parent: None, result,
@@ -1415,6 +1546,7 @@ pub(crate) unsafe fn retain_root_nested_service(
         },
         dispatch: Some(dispatch), origin: SchedulerYieldOrigin::NestedRestore,
         waiting_for_projection: false,
+        waiting_for_page: false,
     }))
 }
 
@@ -1553,6 +1685,7 @@ pub(crate) fn trace_connect_child_receive_yield(
 
 unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    pending.deferred_running = None;
     trace_connect_child_restore(20, &pending);
     let route = match runtime::channel_route(&pending.channel) {
         Ok(Some(route)) if runtime::dispatch(route).ok() == Some(pending.dispatch) => route,
@@ -1644,6 +1777,9 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         ) {
             nt_component_suspension::NestedChildReceiveDisposition::Receive => {}
             nt_component_suspension::NestedChildReceiveDisposition::Defer => {
+                if another_execution_owner {
+                    pending.deferred_running = other_running_lane(route);
+                }
                 trace_nested_child_receive_defer(&pending, route);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
@@ -1663,6 +1799,9 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         };
         match nested_child_scheduler_turn(phase, another_execution_owner, false) {
             Turn::Defer(_) => {
+                if another_execution_owner {
+                    pending.deferred_running = other_running_lane(route);
+                }
                 trace_nested_child_receive_defer(&pending, route);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }

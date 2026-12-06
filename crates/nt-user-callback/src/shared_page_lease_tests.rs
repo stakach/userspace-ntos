@@ -38,6 +38,79 @@ fn snapshot(owner: SharedPageLeaseIdentity, marker: u64) -> SharedPageSnapshot {
     }
 }
 
+// #615: completing a direct source IOCTL frees the child's physical page. It does not make
+// the parked NtUserInitialize publication current. The outer return needs a separate exact
+// reacquire and applied restore even when no further service wait happens to restore it.
+#[test]
+fn direct_source_terminal_requires_outer_page_restore_without_an_extra_wait() {
+    let mut outer = identity(18, 1);
+    outer.dispatch.ssn = 0x125a;
+    let child = identity(19, 1);
+    let saved = snapshot(outer, 0x615);
+    let mut page = SharedPageAuthority::<2>::new();
+
+    page.enter(outer, ()).unwrap();
+    page.capture_and_park(outer, saved).unwrap();
+    page.enter(child, ()).unwrap();
+    page.finish_active(child).unwrap();
+
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::None);
+    assert_eq!(page.parked_count(), 1, "the direct child cannot retire the outer page");
+    assert_eq!(page.reacquire(outer), Ok(saved));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Restoring(outer));
+    page.acknowledge_restore(outer, SharedPageRestoreEffect::Applied(saved)).unwrap();
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Active(outer));
+    page.finish_active(outer).unwrap();
+}
+
+#[test]
+fn consecutive_direct_source_terminals_restore_each_exact_outer_publication() {
+    let mut outer = identity(18, 1);
+    outer.dispatch.ssn = 0x125a;
+    let first = identity(19, 1);
+    let second = identity(84, 1);
+    let mut page = SharedPageAuthority::<2>::new();
+    page.enter(outer, ()).unwrap();
+
+    for (child, marker) in [(first, 0x615), (second, 0x616)] {
+        let saved = snapshot(outer, marker);
+        page.capture_and_park(outer, saved).unwrap();
+        page.enter(child, ()).unwrap();
+        page.finish_active(child).unwrap();
+        assert_eq!(page.reacquire(outer), Ok(saved));
+        page.acknowledge_restore(outer, SharedPageRestoreEffect::Applied(saved)).unwrap();
+        assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Active(outer));
+    }
+    assert_eq!(page.parked_count(), 0);
+    assert_eq!(page.reacquire(outer), Err(SharedPageLeaseError::NotTop),
+        "a later service wait must not restore the already current page twice");
+    page.finish_active(outer).unwrap();
+}
+
+#[test]
+fn foreign_generation_or_uncertain_direct_restore_never_releases_outer_page() {
+    let outer = identity(18, 1);
+    let child = identity(19, 1);
+    let mut foreign = outer;
+    foreign.client.generation += 1;
+    let saved = snapshot(outer, 0x615);
+    let mut page = SharedPageAuthority::<2>::new();
+    page.enter(outer, ()).unwrap();
+    page.capture_and_park(outer, saved).unwrap();
+    page.enter(child, ()).unwrap();
+    page.finish_active(child).unwrap();
+
+    assert_eq!(page.reacquire(foreign), Err(SharedPageLeaseError::Empty));
+    assert_eq!(page.parked_count(), 1);
+    assert_eq!(page.reacquire(outer), Ok(saved));
+    assert_eq!(page.acknowledge_restore(outer, SharedPageRestoreEffect::Uncertain),
+        Err(SharedPageLeaseError::Uncertain));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Uncertain(outer));
+    assert_eq!(page.reacquire(outer), Err(SharedPageLeaseError::Uncertain));
+    assert!(page.enter(child, ()).is_err(), "an uncertain effect forbids child replay");
+    assert_eq!(page.finish_active(outer), Err(SharedPageLeaseError::Uncertain));
+}
+
 #[test]
 fn receive_restore_readiness_defers_exact_parked_parent_until_foreign_holder_finishes() {
     let parent = identity(93, 1);
@@ -73,6 +146,90 @@ fn receive_restore_readiness_refuses_stale_parent_and_uncertain_holder() {
     page.quarantine_active(holder).unwrap();
     assert_eq!(page.reacquire_readiness(parent), Err(SharedPageLeaseError::Uncertain));
     assert_eq!(page.parked_count(), 1);
+}
+
+#[test]
+fn receive_claim_refuses_busy_page_without_moving_parked_owner() {
+    let parent = identity(93, 1);
+    let holder = identity(30365, 2);
+    let saved = snapshot(parent, 0x612);
+    let mut page = SharedPageAuthority::<2>::new();
+    page.enter(parent, ()).unwrap();
+    page.capture_and_park(parent, saved).unwrap();
+    let reply = page.enter(holder, ReplyToken(core::cell::Cell::new(30365))).unwrap();
+
+    assert_eq!(page.reacquire(parent), Err(SharedPageLeaseError::NotTop));
+    assert_eq!(page.return_restoring_no_effect(parent, saved),
+        Err(SharedPageLeaseError::NotTop));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Active(holder));
+    assert_eq!(page.parked_count(), 1);
+    assert_eq!(reply.0.get(), 30365);
+    page.finish_active(holder).unwrap();
+    assert_eq!(page.reacquire(parent), Ok(saved));
+}
+
+#[test]
+fn exact_no_effect_receive_claim_returns_original_page_to_parked_owner() {
+    let parent = identity(93, 1);
+    let stale = identity(93, 2);
+    let saved = snapshot(parent, 0x612);
+    let mut page = SharedPageAuthority::<1>::new();
+    page.enter(parent, ()).unwrap();
+    page.capture_and_park(parent, saved).unwrap();
+    assert_eq!(page.reacquire(parent), Ok(saved));
+    assert_eq!(page.parked_count(), 0);
+
+    assert_eq!(page.return_restoring_no_effect(stale, saved),
+        Err(SharedPageLeaseError::NotTop));
+    assert_eq!(page.return_restoring_no_effect(parent, snapshot(parent, 0x613)),
+        Err(SharedPageLeaseError::WrongSnapshot));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Restoring(parent));
+    assert_eq!(page.parked_count(), 0);
+
+    assert_eq!(page.return_restoring_no_effect(parent, saved), Ok(()));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::None);
+    assert_eq!(page.parked_count(), 1);
+    assert_eq!(page.reacquire(stale), Err(SharedPageLeaseError::Empty));
+    assert_eq!(page.reacquire(parent), Ok(saved));
+}
+
+#[test]
+fn no_effect_receive_claim_cannot_displace_an_occupied_parked_table() {
+    let parent = identity(93, 1);
+    let other = identity(94, 1);
+    let saved = snapshot(parent, 0x612);
+    let other_saved = snapshot(other, 0x614);
+    let mut page = SharedPageAuthority::<1>::new();
+    page.enter(other, ()).unwrap();
+    page.capture_and_park(other, other_saved).unwrap();
+    // Audit repair can synthesize Restoring while the only parked slot is occupied.
+    page.audit_force_restoring(parent, saved);
+
+    assert_eq!(page.return_restoring_no_effect(parent, saved),
+        Err(SharedPageLeaseError::Capacity));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Restoring(parent));
+    assert_eq!(page.parked_count(), 1);
+    assert_eq!(page.reacquire(other), Err(SharedPageLeaseError::NotTop));
+}
+
+#[test]
+fn uncertain_receive_claim_stays_quarantined_after_rollback_request() {
+    let parent = identity(93, 1);
+    let other = identity(94, 1);
+    let saved = snapshot(parent, 0x612);
+    let mut page = SharedPageAuthority::<1>::new();
+    page.enter(parent, ()).unwrap();
+    page.capture_and_park(parent, saved).unwrap();
+    assert_eq!(page.reacquire(parent), Ok(saved));
+    assert_eq!(page.acknowledge_restore(parent, SharedPageRestoreEffect::Uncertain),
+        Err(SharedPageLeaseError::Uncertain));
+
+    assert_eq!(page.return_restoring_no_effect(parent, saved),
+        Err(SharedPageLeaseError::Uncertain));
+    assert_eq!(page.audit_state().holder, SharedPageCurrentHolder::Uncertain(parent));
+    assert_eq!(page.parked_count(), 0);
+    assert_eq!(page.reacquire(parent), Err(SharedPageLeaseError::Uncertain));
+    assert!(page.enter(other, ()).is_err());
 }
 
 #[test]

@@ -20,6 +20,32 @@ fn class_output_contract() -> ImportContract {
     imports
 }
 
+fn focus_observer_contract() -> ImportContract {
+    [
+        ("ntdll.dll", "NtDisplayString"),
+        ("ntdll.dll", "NtQueryInformationProcess"),
+        ("ntdll.dll", "NtTerminateProcess"),
+        ("ntdll.dll", "NtDelayExecution"),
+        ("kernel32.dll", "GetLastError"),
+        ("kernel32.dll", "SetLastError"),
+        ("user32.dll", "GetGUIThreadInfo"),
+        ("user32.dll", "GetShellWindow"),
+        ("user32.dll", "WindowFromPoint"),
+        ("user32.dll", "GetWindowThreadProcessId"),
+        ("user32.dll", "GetClassNameW"),
+        ("user32.dll", "GetWindowRect"),
+        ("user32.dll", "GetWindow"),
+        ("user32.dll", "FindWindowExW"),
+        ("user32.dll", "IsWindowVisible"),
+        ("user32.dll", "GetWindowLongPtrW"),
+        ("user32.dll", "GetLayeredWindowAttributes"),
+        ("user32.dll", "GetForegroundWindow"),
+        ("user32.dll", "SendMessageTimeoutW"),
+    ]
+    .into_iter()
+    .collect()
+}
+
 fn verify(gui: bool, exe_path: &Path, dll_paths: &[(&str, &Path)]) -> Result<(), String> {
     fixture_imports::verify_fixture(
         "win32k SEH probe",
@@ -32,6 +58,25 @@ fn verify(gui: bool, exe_path: &Path, dll_paths: &[(&str, &Path)]) -> Result<(),
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 5 && args[0] == "focus-observer" {
+        return match fixture_imports::verify_fixture(
+            "focus observer",
+            Path::new(&args[1]),
+            2,
+            &focus_observer_contract(),
+            &[
+                ("ntdll.dll", Path::new(&args[2])),
+                ("kernel32.dll", Path::new(&args[3])),
+                ("user32.dll", Path::new(&args[4])),
+            ],
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("FAIL static focus observer fixture: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.len() == 4 && args[0] == "class-output" {
         return match fixture_imports::verify_fixture(
             "class output probe",
@@ -61,7 +106,7 @@ fn main() -> ExitCode {
             ],
         )
     } else {
-        eprintln!("usage: nt-win32k-seh-probe-verify setup <fixture.exe> <our-ntdll.dll> | gui <fixture.exe> <our-ntdll.dll> <released-win32u.dll> | class-output <fixture.exe> <our-ntdll.dll> <released-win32u.dll>");
+        eprintln!("usage: nt-win32k-seh-probe-verify setup <fixture.exe> <our-ntdll.dll> | gui <fixture.exe> <our-ntdll.dll> <released-win32u.dll> | class-output <fixture.exe> <our-ntdll.dll> <released-win32u.dll> | focus-observer <fixture.exe> <our-ntdll.dll> <released-kernel32.dll> <released-user32.dll>");
         return ExitCode::FAILURE;
     };
     match verify(gui, Path::new(&args[1]), &dlls) {
@@ -97,5 +142,27 @@ mod tests {
         assert!(imports.contains(&("win32u.dll", "NtUserGetForegroundWindow")));
         assert!(imports.contains(&("win32u.dll", "NtUserGetClassName")));
         assert!(!imports.contains(&("ntdll.dll", "NtUserGetClassName")));
+    }
+
+    #[test]
+    fn focus_observer_imports_only_proven_release_apis_and_our_ntdll() {
+        let imports = focus_observer_contract();
+        assert_eq!(imports.len(), 19);
+        assert!(process_receipt_contract().is_subset(&imports));
+        assert!(imports.contains(&("ntdll.dll", "NtDelayExecution")));
+        assert!(imports.contains(&("user32.dll", "GetGUIThreadInfo")));
+        assert!(imports.contains(&("user32.dll", "GetShellWindow")));
+        assert!(imports.contains(&("user32.dll", "GetClassNameW")));
+        assert!(imports.contains(&("user32.dll", "GetWindowRect")));
+        assert!(imports.contains(&("user32.dll", "GetWindow")));
+        assert!(imports.contains(&("user32.dll", "FindWindowExW")));
+        assert!(imports.contains(&("user32.dll", "IsWindowVisible")));
+        assert!(imports.contains(&("user32.dll", "GetWindowLongPtrW")));
+        assert!(imports.contains(&("user32.dll", "GetLayeredWindowAttributes")));
+        assert!(imports.contains(&("user32.dll", "GetForegroundWindow")));
+        assert!(imports.contains(&("user32.dll", "SendMessageTimeoutW")));
+        assert!(imports.contains(&("kernel32.dll", "GetLastError")));
+        assert!(imports.contains(&("kernel32.dll", "SetLastError")));
+        assert!(!imports.iter().any(|(module, _)| *module == "win32u.dll"));
     }
 }

@@ -3129,6 +3129,7 @@ pub(super) unsafe fn report(
                             false,
                             u64::from(debugger_wait_tid.unwrap()),
                             nt_delay_execution::Deadline::Infinite,
+                            None,
                         )
                         && marker_d() == 0;
                     // A queue-side post through the very entry the fault path uses SETS the

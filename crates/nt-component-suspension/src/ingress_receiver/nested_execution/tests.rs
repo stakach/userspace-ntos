@@ -780,6 +780,83 @@ fn receive_requires_exact_settled_child_and_cannot_use_generic_resume() {
 }
 
 #[test]
+fn receive_restore_readiness_rejects_buried_or_stale_frame_before_page_claim() {
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let owner = receive_owner(dispatch);
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    f.lanes.reserve_receive_capacity(dispatch.lane(), reply, owner).unwrap();
+    let scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let receipt = child_settlement();
+    let child = receipt.admission_key();
+    let key = crate::SuspensionKey::receive(child.admission_sequence());
+    f.lanes.admit_receive_owned(&scope, key, 1, owner, child, 123).unwrap();
+    let original = f.lanes.frame(dispatch.lane(), key).unwrap().unwrap().clone();
+
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child), Ok(()));
+    assert_eq!(f.lanes.frame(dispatch.lane(), key).unwrap().unwrap(), &original,
+        "preclaim readiness must not consume the Waiting frame");
+    let foreign_child = child_settlement().admission_key();
+    assert_ne!(foreign_child, child);
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, foreign_child),
+        Err(crate::LaneError::WrongBinding));
+    let mut foreign_owner = owner;
+    foreign_owner.provider_generation += 1;
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, foreign_owner, child),
+        Err(crate::LaneError::WrongBinding));
+
+    let mut newer = original.clone();
+    newer.key = crate::SuspensionKey::provider_wait(999);
+    f.lanes.lane_mut(dispatch.lane()).unwrap().suspensions.frames.push(newer);
+    assert!(f.lanes.frame(dispatch.lane(), key).unwrap().is_some(),
+        "the old native frame lookup sees a buried child");
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child),
+        Err(crate::LaneError::Suspension(crate::SuspensionError::NotTop)));
+    f.lanes.lane_mut(dispatch.lane()).unwrap().suspensions.frames.pop();
+
+    f.lanes.lane_mut(dispatch.lane()).unwrap().resume_epoch = u64::MAX;
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child),
+        Err(crate::LaneError::NoCapacity));
+    f.lanes.lane_mut(dispatch.lane()).unwrap().resume_epoch = 0;
+    f.lanes.lane_mut(dispatch.lane()).unwrap().suspensions
+        .get_mut_internal(key).unwrap().phase = crate::SuspensionPhase::Resuming {
+            completion: 0, cancelled: false,
+        };
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child),
+        Err(crate::LaneError::InvalidPhase));
+    f.lanes.lane_mut(dispatch.lane()).unwrap().suspensions
+        .get_mut_internal(key).unwrap().phase = crate::SuspensionPhase::Waiting;
+    f.lanes.begin_receive_restore(&scope, key, owner, &receipt, 0).unwrap();
+    assert!(f.lanes.receive_restore_readiness(&scope, key, owner, child).is_err(),
+        "the consumed child checkpoint cannot begin another restore");
+}
+
+#[test]
+fn receive_restore_readiness_refuses_newer_nested_execution_without_mutation() {
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let owner = receive_owner(dispatch);
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    f.lanes.reserve_receive_capacity(dispatch.lane(), reply, owner).unwrap();
+    let scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let child = child_settlement().admission_key();
+    let key = crate::SuspensionKey::receive(child.admission_sequence());
+    f.lanes.admit_receive_owned(&scope, key, 1, owner, child, 123).unwrap();
+    let original = f.lanes.frame(dispatch.lane(), key).unwrap().unwrap().clone();
+    let (nested_route, nested_dispatch) = f.parent(2);
+    let _nested = f.receiver.suspend_for_nested_execution(
+        nested_route, nested_dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child),
+        Err(crate::LaneError::Busy));
+    assert_eq!(f.lanes.frame(dispatch.lane(), key).unwrap().unwrap(), &original);
+}
+
+#[test]
 fn receive_admission_is_capacity_scoped_and_preserves_rejected_continuation() {
     let mut f = Fixture::new();
     let (route, dispatch) = f.parent(1);

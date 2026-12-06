@@ -105,6 +105,28 @@ unsafe fn trace_register_hotkey_route(
     print_str(b"\n");
 }
 
+fn trace_win32k_preentry_busy(
+    stage: win32k_glue::Win32kPreEntryBusyStage,
+    owner: nt_user_callback::SharedPageProvisionalIdentity,
+    cleared: bool,
+    returned: Option<bool>,
+) {
+    let count = local().win32k_preentry_busy_receipts.fetch_add(1, Ordering::Relaxed) + 1;
+    if !(count <= 8 || count.is_power_of_two()) {
+        return;
+    }
+    print_str(b"[w32k-preentry-busy] stage/dispatch/ssn/pi/pid/gen/tid/badge/cleared/attempted/returned=");
+    for value in [
+        stage as u64, owner.dispatch_id, owner.request_ssn, u64::from(owner.client.pi),
+        owner.client.pid, owner.client.generation, owner.client.tid, owner.client.badge,
+        u64::from(cleared), u64::from(returned.is_some()), u64::from(returned == Some(true)),
+    ] {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 #[inline(never)]
 pub(super) unsafe fn syscall_win32k_route(
     lp: &mut LoopState<'_>,
@@ -129,7 +151,8 @@ pub(super) unsafe fn syscall_win32k_route(
     // returns this same, still unexecuted Call to its ingress owner.
     let preentry = crate::spawn_hosts::shared_ingress::owner::runtime::mint_hosted_win32k_preentry_ticket(
         local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge, lp.msg.m0,
-    ).ok();
+    );
+    let preentry_ticket = preentry.as_ref().ok();
     let process_role = nt_handler.live_execution_role(pi);
     let winlogon_gui_client =
         process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -375,7 +398,7 @@ pub(super) unsafe fn syscall_win32k_route(
     };
     // The prelude above may have entered win32k (credential posting). The Call must still be
     // the one witnessed before it, unexecuted, before root takes the page for it.
-    let preentry_current = preentry.as_ref().is_some_and(|ticket|
+    let preentry_current = preentry_ticket.is_some_and(|ticket|
         crate::spawn_hosts::shared_ingress::owner::runtime::revalidate_hosted_win32k_preentry_ticket(
             ticket, local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge, lp.msg.m0,
         ).is_ok());
@@ -387,28 +410,42 @@ pub(super) unsafe fn syscall_win32k_route(
         request_ssn: effective_ssn,
         request_kind: win32k_subsystem::WIN32K_REQUEST_SSDT,
     };
-    let _root_page_reservation = if sc.wl_milestone_park {
+    let mut root_page_reservation = if sc.wl_milestone_park {
         None // An intentional park dispatches nothing.
     } else {
         match crate::win32k_shared_page_authority::reserve(arg_owner) {
             Ok(held) => Some(held),
             Err(error) => {
-                // Busy: nothing of this Call has run, and every hosted Call is retained in its
-                // ingress row (retain records it before delivery). Return it there unexecuted and
-                // take the next delivery; it is redelivered once the page is free. The witness
-                // only records whether the prelude changed the Call; it is not required to retain.
-                let returned = crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
+                if let Err(refusal) = &preentry {
+                    crate::spawn_hosts::shared_ingress::owner::runtime::trace_win32k_preentry_refusal(
+                        local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
+                        lp.msg.m0, refusal,
+                    );
+                }
+                // Busy: return only the Call witnessed before the prelude, with its original
+                // message and Reply still retained in the exact ingress row. A missing or stale
+                // witness cannot authorize a numeric badge/Reply handback.
+                let returned = crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_win32k_delivery(
                     local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
+                    lp.msg.mi, lp.msg.m0, preentry_ticket,
                 );
                 crate::win32k_shared_page_authority::trace_root_ingress_busy(
                     dispatch_id, win32k_glue::shared_page_client_identity(dispatch_client),
                     lp.msg.m0, error, preentry_current, returned.is_ok(),
                 );
                 if let Err(refusal) = returned {
-                    // Only a selected Receive child has no row to return to. Receiving now would
-                    // drop its Reply, and dispatching would write over the holder: fail fast.
+                    print_str(b"[w32k-page-authority] refused current info/m0/reply/preentry-ticket/preentry-current=");
+                    for value in [lp.msg.mi, lp.msg.m0,
+                        local().reply_main_slot.load(Ordering::Relaxed),
+                        u64::from(preentry_ticket.is_some()), u64::from(preentry_current)] {
+                        print_u64(value);
+                        print_str(b"/");
+                    }
+                    print_str(b"\n");
+                    // Without an exact handback owner, receiving would drop this Reply and
+                    // dispatching would write over the current page holder: fail fast.
                     print_str(b"[w32k-page-authority] root ingress refused an unreturnable Call ingress-error=");
-                    print_u64(refusal as u64);
+                    print_u64(refusal.diagnostic_code());
                     print_str(b"\n");
                     panic!("win32k root ingress found the shared page held and could not return the Call");
                 }
@@ -422,7 +459,7 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     };
-    let mut arg_capture = CaptureScope::new(_root_page_reservation.as_ref().map(|_| arg_owner));
+    let mut arg_capture = CaptureScope::new(root_page_reservation.as_ref().map(|_| arg_owner));
     W32_CLIENT_PI.store(pi as u64, Ordering::Relaxed);
     // Count every win32k dispatch for census/gate evidence. This is deliberately not a
     // liveness policy: real GUI clients can make thousands of win32k calls while still
@@ -553,6 +590,9 @@ pub(super) unsafe fn syscall_win32k_route(
             || lp.msg.m0 == nt_user_callback::NTUSER_PEEK_MESSAGE_SSN);
     let mut message_output_stage = None;
     let mut message_output_stage_failed = false;
+    let mut published_char_output = None;
+    let mut published_char_unit = None;
+    let mut diagnostic_batch_receipt = 0u64;
     let mut dispatch_char_input = None;
     if msg_syscall {
         let arg = win32k_subsystem::WIN32K_ARG_VADDR;
@@ -1889,6 +1929,22 @@ pub(super) unsafe fn syscall_win32k_route(
                             ];
                             ext_text_out_stack_arg_count =
                                 ext_text_out_stack_args.len();
+                            if explorer_gui_client && dispatch_client.logical_caller
+                                .is_some_and(|caller| nt_handler.validate_provider_logical_caller(caller))
+                            {
+                                let rect = (staged_rect != 0).then(|| {
+                                    let bytes = core::slice::from_raw_parts(staged_rect as *const u8, 16);
+                                    core::array::from_fn(|index| {
+                                        let at = index * 4;
+                                        i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+                                    })
+                                });
+                                crate::explorer_text_paint_trace::direct_pre(
+                                    dispatch_client, dispatch_id, a0, count as u32,
+                                    a1 as u32 as i32, a2 as u32 as i32, fu_options as u32,
+                                    rect, dx_bytes,
+                                );
+                            }
                             let n = EXT_TEXT_OUT_MARSHAL_TRACE
                                 .fetch_add(1, Ordering::Relaxed);
                             if n < 48 {
@@ -3329,6 +3385,7 @@ pub(super) unsafe fn syscall_win32k_route(
         }
     }
     let mut dispatch_return = None;
+    let mut pre_entry_busy = None;
     let mut dispatch_entered = false;
     let mut dispatch_context = None;
     let mut uncertain_immediate_class_output = None;
@@ -3765,7 +3822,9 @@ pub(super) unsafe fn syscall_win32k_route(
         let gdi_teb_alias = dispatch_client.logical_caller
             .and_then(|logical| nt_handler.hosted_gui_thread_teb_alias_for(logical))
             .unwrap_or(0);
-        crate::observe_gdi_batch_before_dispatch(client, gdi_teb_alias);
+        crate::observe_gdi_batch_before_dispatch(
+            client, Some(nt_handler as *const ExecNtHandler),
+            gdi_teb_alias, dispatch_id, lp.msg.m0, "syscall");
         let open_dcw_staged_stack =
             lp.msg.m0 == 0x10de && open_dcw_stack_arg_count == open_dcw_stack_args.len();
         let build_hwnd_list_staged_stack = lp.msg.m0
@@ -3919,11 +3978,84 @@ pub(super) unsafe fn syscall_win32k_route(
             paint_output_claim,
             client,
             &mut dispatch_return,
+            &mut pre_entry_busy,
             &mut dispatch_entered,
             &mut dispatch_context,
         );
+        let no_effect_busy = win32k_glue::Win32kDispatchWithReceipt {
+            outcome: (r.0, r.1).into(), dispatch_return, pre_entry_busy,
+        }.no_effect_busy_for(arg_owner, dispatch_entered, dispatch_context.is_some());
+        if let Some(stage) = no_effect_busy {
+            // The provider never saw the request. Cancel every root-owned pre-entry
+            // scope before handing back the original physical Call and Reply.
+            let mut cleared = arg_capture.cancel_no_effect(arg_owner).is_ok();
+            if let Some(output) = message_output_stage {
+                cleared &= win32k_glue::release_win32k_message_stage(output);
+            }
+            if let Some(output) = paint_output_stage {
+                cleared &= win32k_glue::release_win32k_paint_stage(output);
+            }
+            if let Some(output) = bulk_stage.take() {
+                cleared &= win32k_bulk_mapping::settle(output, false, false);
+            }
+            cleared &= root_page_reservation.as_mut()
+                .is_some_and(|reservation| reservation.cancel_no_effect(arg_owner).is_ok());
+            drop(root_page_reservation.take());
+            let returned = cleared.then(||
+                crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_win32k_delivery(
+                    local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
+                    lp.msg.mi, lp.msg.m0, preentry_ticket,
+                ));
+            trace_win32k_preentry_busy(stage, arg_owner, cleared,
+                returned.as_ref().map(Result::is_ok));
+            if returned.is_some_and(|result| result.is_ok()) {
+                let fault_ep = lp.ingress.fault_ep;
+                let received = receive(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
+                    || local().reply_main_slot.load(Ordering::Relaxed),
+                )?;
+                (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+                return ControlFlow::Break(Turn::Next);
+            }
+            // Any uncertain scope or stale physical ticket retains the Reply.
+            let _ = fence_win32k_handoff_caller(
+                b"preentry-busy-handoff-refused", pi, current_tid, lp.msg.m0,
+            );
+            procs[pi].faults = lp.exit.faults;
+            procs[pi].first = lp.exit.first;
+            procs[pi].ntfaults = lp.exit.ntfaults;
+            pfilled[pi] = *filled_pages;
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = lp.msg.m0;
+            lp.exit.record(b"win32k-preentry-busy-retained");
+            return ControlFlow::Break(Turn::Exit);
+        }
         authenticated_handler_result = dispatch_return
             .and_then(nt_user_callback::DispatchReturn::handler_value);
+        if explorer_gui_client && lp.msg.m0 == NTUSER_SET_WINDOW_POS_SSN && !r.1 {
+            let refusal = if !set_window_pos_staged_stack {
+                Some(b"unstaged-tail".as_slice())
+            } else if !dispatch_entered
+                || !dispatch_context.is_some_and(|context| context.dispatch_id == dispatch_id)
+            {
+                Some(b"missing-dispatch-context".as_slice())
+            } else if r.0 == 0 {
+                Some(b"provisional-zero".as_slice())
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                start_menu_latency_trace::position_refusal(
+                    pi, current_tid, lp.msg.badge, dispatch_id, reason,
+                );
+            } else {
+                start_menu_latency_trace::positioned_window(
+                    &nt_handler, client.logical_caller, pi, current_tid, lp.msg.badge,
+                    a0, dispatch_id,
+                    nt_hosted_runtime::StartMenuPositionCompletion::Provisional { value: r.0 },
+                );
+            }
+        }
         trace_cursor_lookup_owner(
             "provider-return", client, lp.msg.m0, dispatch_id,
             dispatch_context.map(|context| context.lane),
@@ -3932,6 +4064,7 @@ pub(super) unsafe fn syscall_win32k_route(
         let inline_batch_records = win32k_glue::completed_gdi_batch_records(
             dispatch_return, r.0, r.1,
         );
+        diagnostic_batch_receipt = inline_batch_records;
         if explorer_direct_gdi_draw && r.1 {
             if EXPLORER_DIRECT_GDI_DRAW_RETURNS.fetch_add(1, Ordering::Relaxed) == 0 {
                 note_boot_progress(BootProgress::ExplorerDirectDrawObserved);
@@ -4093,8 +4226,12 @@ pub(super) unsafe fn syscall_win32k_route(
                 print_hex(hwnd as u32);
                 print_str(b" message=0x");
                 print_hex(message as u32);
-                print_str(b" wParam=0x");
-                print_hex(wparam as u32);
+                if message as u32 == nt_user_callback::WM_CHAR {
+                    print_str(b" wParam=<private>");
+                } else {
+                    print_str(b" wParam=0x");
+                    print_hex(wparam as u32);
+                }
                 print_str(b" (ret=0x");
                 print_hex(r.0 as u32);
                 print_str(b")\n");
@@ -4416,6 +4553,15 @@ pub(super) unsafe fn syscall_win32k_route(
                     print_str(b"\n");
                 }
                 st = 0;
+            } else if explorer_gui_client {
+                published_char_output = nt_user_callback::published_char_message(
+                    lp.msg.m0, st, direct_provider_output_len, output,
+                );
+                if published_char_output.is_some() {
+                    published_char_unit = nt_user_callback::published_char_code_unit(
+                        lp.msg.m0, st, direct_provider_output_len, output,
+                    );
+                }
             }
         }
     }
@@ -4446,27 +4592,31 @@ pub(super) unsafe fn syscall_win32k_route(
             print_str(b"\n");
         }
     }
-    // A class callback and completed File read do not establish that the shell received a
-    // click. Observe only complete, copied-back left-button MSGs, with a separate small budget
-    // so the normal high-volume GUI message sampler cannot hide a late desktop interaction.
-    if explorer_gui_client
-        && ok
+    // A class callback and completed File read do not identify which GUI client received a
+    // click. Observe complete, copied-back left-button MSGs for every client, with a separate
+    // bounded budget so the normal high-volume message sampler cannot hide desktop input.
+    if ok
         && !sc.redirected_user_callback
         && direct_outputs_settled && msg_returns_to_client
         && direct_provider_output_len == WIN32K_MSG_BYTES as u32
+        && local().gui_mouse_message_traces.load(Ordering::Relaxed) < 128
     {
         let output = core::slice::from_raw_parts(d_a0 as *const u8, WIN32K_MSG_BYTES);
         if let Some(mouse) = nt_user_callback::published_left_button_message(
             lp.msg.m0, st, direct_provider_output_len, output,
         ) {
-            let sequence = local().explorer_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
-            if sequence < 32 {
-                print_str(b"[explorer-mouse-message] sequence=");
+            let sequence = local().gui_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
+            if sequence < 128 {
+                print_str(b"[gui-left-button-message] sequence=");
                 print_u64(sequence + 1);
-                print_str(b" pi/tid/ssn/hwnd/message/wparam/lparam/time/pt=");
+                print_str(b" pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt=");
                 print_u64(pi as u64);
                 print_str(b"/");
                 print_u64(current_tid);
+                print_str(b"/");
+                print_hex_u64(lp.msg.badge);
+                print_str(b"/");
+                print_u64(dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id));
                 print_str(b"/");
                 print_hex_u64(lp.msg.m0);
                 print_str(b"/");
@@ -4485,6 +4635,55 @@ pub(super) unsafe fn syscall_win32k_route(
                 print_hex(mouse.y as u32);
                 print_str(b"\n");
             }
+        }
+    }
+    // #620: only a complete copied-back Start request from the authenticated
+    // Explorer client can begin a timing observation. The numeric message is
+    // an application protocol witness, never authority for window or input policy.
+    if explorer_gui_client && ok && !sc.redirected_user_callback
+        && direct_outputs_settled && msg_returns_to_client
+        && direct_provider_output_len == WIN32K_MSG_BYTES as u32
+    {
+        let output = core::slice::from_raw_parts(d_a0 as *const u8, WIN32K_MSG_BYTES);
+        let message = u32::from_le_bytes(output[8..12].try_into().unwrap_or([0; 4]));
+        if message == nt_hosted_runtime::OPEN_START_MENU_MESSAGE
+            && nt_user_callback::message_dispatch_returned_message(lp.msg.m0, st)
+        {
+            let hwnd = u64::from_le_bytes(output[0..8].try_into().unwrap_or([0; 8]));
+            start_menu_latency_trace::copied_back_request(
+                &nt_handler, pi, current_tid, lp.msg.badge, hwnd,
+                dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id),
+            );
+        }
+    }
+    if explorer_gui_client && lp.msg.m0 == NTUSER_SET_WINDOW_POS_SSN {
+        let refusal = if set_window_pos_stack_arg_count != set_window_pos_stack_args.len() {
+            Some(b"unstaged-tail".as_slice())
+        } else if !dispatch_entered
+            || !dispatch_context.is_some_and(|context| context.dispatch_id == dispatch_id)
+        {
+            Some(b"missing-dispatch-context".as_slice())
+        } else if !ok || sc.redirected_user_callback || sc.component_suspension_park_request {
+            Some(b"root-not-settled".as_slice())
+        } else if !direct_outputs_settled {
+            Some(b"output-not-settled".as_slice())
+        } else if authenticated_handler_result != Some(st) {
+            Some(b"handler-return-missing".as_slice())
+        } else if st == 0 {
+            Some(b"settled-zero".as_slice())
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            start_menu_latency_trace::position_refusal(
+                pi, current_tid, lp.msg.badge, dispatch_id, reason,
+            );
+        } else {
+            start_menu_latency_trace::positioned_window(
+                &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                a0, dispatch_id,
+                nt_hosted_runtime::StartMenuPositionCompletion::SettledImmediate { value: st },
+            );
         }
     }
     if msg_syscall && ok && !sc.redirected_user_callback {
@@ -4533,8 +4732,12 @@ pub(super) unsafe fn syscall_win32k_route(
             print_hex_u64(hwnd);
             print_str(b" message=0x");
             print_hex(message);
-            print_str(b" wParam=0x");
-            print_hex_u64(wparam);
+            if message as u32 == nt_user_callback::WM_CHAR {
+                print_str(b" wParam=<private>");
+            } else {
+                print_str(b" wParam=0x");
+                print_hex_u64(wparam);
+            }
             print_str(b" lParam=0x");
             print_hex_u64(lparam);
             print_str(b" time=");
@@ -4784,6 +4987,22 @@ pub(super) unsafe fn syscall_win32k_route(
             lp.exit.record(b"win32k-arg-capture-retained");
             return ControlFlow::Break(Turn::Exit);
         }
+    }
+    // A candidate becomes an epoch only after the exact 48-byte client copyout and
+    // every immediate output/argument lease has settled. No provider behavior changes.
+    if ok && direct_outputs_settled && !sc.redirected_user_callback
+        && authenticated_handler_result == Some(st)
+        && !callback_suspended && !handoff.parked && dispatch_entered
+    {
+        if let Some(message) = published_char_output {
+            crate::explorer_text_paint_trace::arm(
+                &nt_handler, dispatch_client, message, published_char_unit, dispatch_id,
+            );
+        }
+        crate::explorer_text_paint_trace::settle(
+            &nt_handler, dispatch_client.logical_caller, dispatch_id, lp.msg.m0,
+            nt_user_callback::GdiBatchFlushReceipt::unpack(diagnostic_batch_receipt), st,
+        );
     }
     }
     ControlFlow::Continue(())
