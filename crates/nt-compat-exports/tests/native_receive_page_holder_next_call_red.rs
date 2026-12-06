@@ -74,7 +74,9 @@ fn held_page_wait_acquires_a_call_without_releasing_the_selected_child() {
         .expect("the finite child gate must issue a move-only permit");
     let acquire = busy.find("receive_page_holder_call(")
         .expect("PageBusy must acquire the holder's physical next Call");
-    assert!(evidence < permit && permit < acquire,
+    let terminal = busy.find("[receive-page-holder-acquire] terminal-stage=")
+        .expect("terminal refusal must distinguish selector, permit and native capture");
+    assert!(evidence < permit && permit < acquire && acquire < terminal,
         "the native receive must follow the exact holder proof and finite permit");
 
     let exact_child = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
