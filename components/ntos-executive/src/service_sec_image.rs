@@ -9077,6 +9077,7 @@ enum NestedChildStepOutcome {
 #[must_use = "retain until the exact child-work parent is restored or quarantined"]
 pub(crate) struct NestedChildStep {
     outcome: NestedChildStepOutcome,
+    source_witness_sequence: u64,
 }
 
 pub(crate) enum NestedChildStepDecision {
@@ -9090,12 +9091,17 @@ impl NestedChildStep {
     }
 
     pub(crate) fn into_decision(self) -> NestedChildStepDecision {
-        match self.outcome {
+        self.into_decision_with_witness().0
+    }
+
+    pub(crate) fn into_decision_with_witness(self) -> (NestedChildStepDecision, u64) {
+        let decision = match self.outcome {
             NestedChildStepOutcome::NoReady | NestedChildStepOutcome::Progressed
             | NestedChildStepOutcome::OwnedPending =>
                 NestedChildStepDecision::RestoreParent,
             NestedChildStepOutcome::Indeterminate => NestedChildStepDecision::Quarantine,
-        }
+        };
+        (decision, self.source_witness_sequence)
     }
 }
 
@@ -9105,7 +9111,10 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
         b"child", None, u64::from(ready), 0);
     trace_nested_child_readiness(0);
     if !ready {
-        return NestedChildStep { outcome: NestedChildStepOutcome::NoReady };
+        return NestedChildStep {
+            outcome: NestedChildStepOutcome::NoReady,
+            source_witness_sequence: 0,
+        };
     }
     let observe = crate::driver_launch::hosted_connect_pending_reply_published();
     let before_ready = if observe { nested_child_ready_bits() } else { 0 };
@@ -9114,7 +9123,8 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     } else { nt_component_suspension::AdmissionCounts::default() };
     // A nested pass can itself enter another child pass. Preserve that pass's diagnostic slot.
     let outer_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(0, Ordering::AcqRel);
-    let (pass, progressed) = redrive_nested_hosted_file_work();
+    let mut source_probe = crate::driver_launch::SourceNestedAttemptProbe::new();
+    let (pass, progressed) = redrive_nested_hosted_file_work_with_probe(observe.then_some(&mut source_probe));
     let uncertain_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(outer_site, Ordering::AcqRel);
     trace_nested_child_selection(1, u64::from(progressed));
     trace_nested_child_readiness(2);
@@ -9132,7 +9142,10 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
             before_admission,
             crate::driver_launch::hosted_admission_counts(), pass);
     }
-    NestedChildStep { outcome }
+    let source_witness_sequence = if matches!(outcome, NestedChildStepOutcome::Indeterminate) {
+        source_probe.trace_indeterminate()
+    } else { 0 };
+    NestedChildStep { outcome, source_witness_sequence }
 }
 
 static NESTED_UNCERTAIN_RUNNER_SITE: core::sync::atomic::AtomicU64 =
@@ -9173,6 +9186,12 @@ fn trace_uncertain_nested_child_pass(
 /// runner progressed.
 pub(crate) unsafe fn redrive_nested_hosted_file_work()
     -> (Option<nt_component_suspension::NestedChildRedrive>, bool) {
+    redrive_nested_hosted_file_work_with_probe(None)
+}
+
+unsafe fn redrive_nested_hosted_file_work_with_probe(
+    mut source_probe: Option<&mut crate::driver_launch::SourceNestedAttemptProbe>,
+) -> (Option<nt_component_suspension::NestedChildRedrive>, bool) {
     let mut pass = None;
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     if handler.is_null() {
@@ -9224,7 +9243,9 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
     }
     if nested_runner(&mut pass, !crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_parent_retained()
         && crate::driver_launch::nested_win32k_source_work_ready(),
-        || unsafe { crate::driver_launch::redrive_nested_win32k_source_work(handler) }) { return (pass, true); }
+        || unsafe { crate::driver_launch::redrive_nested_win32k_source_work(
+            handler, source_probe.as_deref_mut(),
+        ) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_section_broker::nested_work_ready(),
         || unsafe { crate::provider_section_broker::redrive_nested_ready(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_section_map_broker::nested_work_ready(),

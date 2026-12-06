@@ -154,7 +154,13 @@ fn resumed_child_step_restores_both_parents_before_receive_and_completion() {
     let complete = body.find("authenticate_component_completion(")
         .expect("authenticated final completion");
     assert!(inner < outer && outer < receive && receive < complete);
-    assert!(body.contains("step.into_decision()"),
+    let decision = SCHEDULER.split_once("fn child_step_quarantines(")
+        .expect("one-use child decision").1
+        .split_once("pub(super) unsafe fn resume_child_work(")
+        .expect("resume boundary").0;
+    assert!(body.contains("child_step_quarantines(step,")
+        && decision.contains("step.into_decision_with_witness()")
+        && decision.contains("NestedChildStepDecision::Quarantine"),
         "an uncertain child effect cannot restore or replay the parent");
     assert!(body.contains("if result.scheduler_yielded")
         && body.contains("PendingReceiveMode::SchedulerYield"),

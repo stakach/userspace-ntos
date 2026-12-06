@@ -61,7 +61,7 @@ fn nested_file_work_runner_steps_retained_close_without_outer_loop() {
     let source = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let parsed = syn::parse_file(source).unwrap();
     let runner = parsed.items.iter().find_map(|item| match item {
-        syn::Item::Fn(item) if item.sig.ident == "redrive_nested_hosted_file_work" => Some(item),
+        syn::Item::Fn(item) if item.sig.ident == "redrive_nested_hosted_file_work_with_probe" => Some(item),
         _ => None,
     }).expect("nested retained File runner");
     // Restrict the check to the nested runner: the existing outer-loop call is insufficient.
@@ -121,7 +121,7 @@ fn independent_file_lifecycle_remains_reachable_after_close_request_retirement()
         "../../../components/ntos-executive/src/service_sec_image.rs"
     )).unwrap();
     let runner = parsed.items.iter().find_map(|item| match item {
-        syn::Item::Fn(item) if item.sig.ident == "redrive_nested_hosted_file_work" => Some(item),
+        syn::Item::Fn(item) if item.sig.ident == "redrive_nested_hosted_file_work_with_probe" => Some(item),
         _ => None,
     }).expect("nested retained File runner");
     struct Find(bool);

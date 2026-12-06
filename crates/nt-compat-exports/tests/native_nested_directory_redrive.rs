@@ -52,7 +52,7 @@ fn method_calls_in(source: &str, method: &str) -> Vec<String> {
 #[test]
 fn deferred_directory_publication_is_admitted_to_the_nested_redrive() {
     let gate = calls_in(SERVICE, "nested_hosted_file_work_ready");
-    let runner = calls_in(SERVICE, "redrive_nested_hosted_file_work");
+    let runner = calls_in(SERVICE, "redrive_nested_hosted_file_work_with_probe");
     assert!(runner.iter().any(|call| call.ends_with("provider_directory_broker::redrive_nested_ready_outcome")),
         "the nested runner must retain directory publication ownership");
     assert!(gate.iter().any(|call| call.ends_with("provider_directory_broker::nested_work_ready")),

@@ -906,6 +906,9 @@ mod hosted_accepted_pdo_filter_edge;
 mod hosted_accepted_pdo_direct_filter_edge;
 #[path = "hosted_kernel_win32k_source_fsd.rs"]
 mod hosted_kernel_win32k_source_fsd;
+#[path = "hosted_win32k_source_nested_trace.rs"]
+mod hosted_win32k_source_nested_trace;
+pub(crate) use hosted_win32k_source_nested_trace::SourceNestedAttemptProbe;
 #[path = "hosted_kernel_win32k_source_admission.rs"]
 mod hosted_kernel_win32k_source_admission;
 #[path = "hosted_source_observability.rs"]
@@ -72793,14 +72796,28 @@ pub(crate) unsafe fn provider_section_target_dispatch_ready(
     hosted_kernel_win32k_source_ioctl::target_dispatch_ready(device_id)
 }
 
-pub(crate) unsafe fn redrive_nested_win32k_source_work(handler: *mut ExecNtHandler) -> bool {
-    let ioctl = hosted_kernel_win32k_source_ioctl::nested_work_ready()
-        && hosted_kernel_win32k_source_ioctl::redrive_nested_ready(handler);
-    let pnp = hosted_kernel_win32k_source_pnp::nested_work_ready()
-        && hosted_kernel_win32k_source_pnp::redrive_nested_ready(handler);
-    let fsd = hosted_kernel_win32k_source_fsd::nested_work_ready()
-        && hosted_kernel_win32k_source_fsd::redrive_nested_ready(handler);
-    ioctl || pnp || fsd
+pub(crate) unsafe fn redrive_nested_win32k_source_work(
+    handler: *mut ExecNtHandler, mut probe: Option<&mut SourceNestedAttemptProbe>,
+) -> bool {
+    let ioctl_ready = hosted_kernel_win32k_source_ioctl::nested_work_ready();
+    let ioctl = ioctl_ready
+        && hosted_kernel_win32k_source_ioctl::redrive_nested_ready(handler, probe.as_deref_mut());
+    let pnp_ready = hosted_kernel_win32k_source_pnp::nested_work_ready();
+    let pnp = pnp_ready
+        && hosted_kernel_win32k_source_pnp::redrive_nested_ready(handler, probe.as_deref_mut());
+    let fsd_ready = hosted_kernel_win32k_source_fsd::nested_work_ready();
+    let fsd = fsd_ready
+        && hosted_kernel_win32k_source_fsd::redrive_nested_ready(handler, probe.as_deref_mut());
+    let progressed = ioctl || pnp || fsd;
+    if !progressed {
+        if let Some(probe) = probe {
+            probe.record_aggregate_stall(
+            u64::from(ioctl_ready) | (u64::from(pnp_ready) << 1)
+                | (u64::from(fsd_ready) << 2),
+            );
+        }
+    }
+    progressed
 }
 
 pub(crate) unsafe fn win32k_source_ioctl_inline_terminal(
