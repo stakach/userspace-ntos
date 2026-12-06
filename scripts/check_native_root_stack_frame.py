@@ -21,6 +21,9 @@ MAX_FRAME_BYTES = 8192
 OWNER = "<ntos_executive::driver_launch::hosted_irq_broker::forwarded_irps::ForwardedIrpOwners>::"
 FUNCTIONS = {
     "park": "ntos_executive::spawn_hosts::shared_ingress::owner::runtime::nested::park_current_attempt",
+    # The clean #622 head measures 8088 bytes here. The nested restore path runs on
+    # the constrained root stack, so even small diagnostic values need an ELF gate.
+    "child_resume": "ntos_executive::driver_launch::component_scheduler::resume_child_work",
     "pump": "ntos_executive::driver_launch::pump_io_manager",
     "prepare": OWNER + "prepare_pending_terminal",
     "settle": OWNER + "settle_pending_source_terminal",
@@ -128,7 +131,7 @@ def main():
         frames[short_name] = frame_bytes(
             args.elf, objdump, function_address(args.elf, nm, function))
         print(f"native {short_name} frame={frames[short_name]} bytes")
-    failed = frames["park"] > MAX_FRAME_BYTES
+    failed = frames["park"] > MAX_FRAME_BYTES or frames["child_resume"] > MAX_FRAME_BYTES
     for name, chain in PUMP_CHAINS.items():
         total = sum(frames[function] for function in chain)
         print(f"native {name} chain={total} bytes; budget={MAX_FRAME_BYTES} bytes")

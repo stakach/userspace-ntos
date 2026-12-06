@@ -1444,12 +1444,70 @@ unsafe fn fence_nested_child_parent(
 
 /// Consume the one child-step certificate exactly once. The File owner retains any returned
 /// pending state; a wrong pump state returns both original owners without entering an effect.
-fn trace_connect_child_quarantine(reason: u64) {
+fn trace_connect_child_quarantine(
+    reason: u64, result: &crate::spawn_hosts::PumpResult,
+    parent: Option<&crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
+    channel: &crate::spawn_hosts::PumpChannel,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    source_witness_sequence: u64,
+) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
-    if !crate::driver_launch::hosted_connect_pending_reply_published()
-        || COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
-    print_str(b"[connect-child-quarantine] reason=");
-    print_u64(reason); print_str(b"\n");
+    if source_witness_sequence == 0
+        && !crate::driver_launch::hosted_connect_pending_reply_published() { return; }
+    // A consumed source attempt can quarantine only this child step. Its parent selector
+    // must accompany that step's witness even if earlier unrelated stalls exhausted sampling.
+    if source_witness_sequence == 0 {
+        let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count > 16 && !count.is_power_of_two() { return; }
+    }
+    let outer = parent.map(|parent| parent.ticket().trace_selector());
+    let inner = result.nested_child_work.and_then(|state| match state {
+        crate::spawn_hosts::NestedChildWorkState::Ready(yielded)
+        | crate::spawn_hosts::NestedChildWorkState::Quarantined(yielded) =>
+            yielded.parent.map(|ticket| ticket.trace_selector()),
+    });
+    let route = channel.ingress_route;
+    let route_identity = route.map(|route| route.identity());
+    print_str(b"[connect-child-quarantine] reason/source-witness-sequence/result-reply/channel-reply/route-present/endpoint/badge/domain/domain-gen/executor/route-lane/gen/tcb/dispatch/lane/gen/inner-present/index/gen/outer-present/index/gen=");
+    let values = [
+        reason, source_witness_sequence, result.reply_cap, channel.reply_cap,
+        u64::from(route.is_some()), route.map_or(0, |route| route.endpoint()),
+        route.map_or(0, |route| route.badge()),
+        route_identity.map_or(0, |identity| identity.domain),
+        route_identity.map_or(0, |identity| identity.domain_generation),
+        route_identity.map_or(0, |identity| identity.executor),
+        route_identity.map_or(0, |identity| u64::from(identity.lane.index)),
+        route_identity.map_or(0, |identity| identity.lane.generation), channel.tcb,
+        dispatch.epoch(), u64::from(dispatch.lane().index), dispatch.lane().generation,
+        u64::from(inner.is_some()), inner.map_or(0, |(index, _)| index as u64),
+        inner.map_or(0, |(_, gen)| gen),
+        u64::from(outer.is_some()), outer.map_or(0, |(index, _)| index as u64),
+        outer.map_or(0, |(_, gen)| gen),
+    ];
+    for (index, value) in values.into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_hex64(value);
+    }
+    print_str(b"\n");
+}
+
+/// Keep the value-only diagnostic out of the already large native resume frame. The one-use
+/// step is consumed here; this receipt never grants physical restore or Reply authority.
+#[inline(never)]
+fn child_step_quarantines(
+    step: crate::service_sec_image::NestedChildStep,
+    result: &crate::spawn_hosts::PumpResult,
+    parent: Option<&crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
+    channel: &crate::spawn_hosts::PumpChannel,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+) -> bool {
+    let (decision, source_witness_sequence) = step.into_decision_with_witness();
+    if matches!(decision, crate::service_sec_image::NestedChildStepDecision::Quarantine) {
+        trace_connect_child_quarantine(1, result, parent, channel, dispatch,
+            source_witness_sequence);
+        return true;
+    }
+    false
 }
 
 pub(super) unsafe fn resume_child_work(
@@ -1459,8 +1517,7 @@ pub(super) unsafe fn resume_child_work(
     let HostedPumpRestore::ChildWorkReady { result, parent, channel, dispatch, caller } = pump else {
         return Err((pump, step));
     };
-    if matches!(step.into_decision(), crate::service_sec_image::NestedChildStepDecision::Quarantine) {
-        trace_connect_child_quarantine(1);
+    if child_step_quarantines(step, &result, parent.as_ref(), &channel, dispatch) {
         if let Some(crate::spawn_hosts::NestedChildWorkState::Ready(yielded)) = result.nested_child_work {
             if let Some(ticket) = yielded.parent {
                 let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::quarantine_child_work_parent(ticket);
@@ -1471,7 +1528,7 @@ pub(super) unsafe fn resume_child_work(
     let inner_ticket = match result.nested_child_work {
         Some(crate::spawn_hosts::NestedChildWorkState::Ready(yielded)) => yielded.parent,
         _ => {
-            trace_connect_child_quarantine(2);
+            trace_connect_child_quarantine(2, &result, parent.as_ref(), &channel, dispatch, 0);
             return Ok(HostedPumpRestore::ChildWorkQuarantined { result, parent, channel, caller });
         }
     };

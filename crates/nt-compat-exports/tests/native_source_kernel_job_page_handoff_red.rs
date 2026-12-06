@@ -36,7 +36,7 @@ fn kernel_job_parks_an_exact_source_work_owner() {
 fn kernel_job_source_ack_waits_for_its_runner_page_restore() {
     let redrive = between(
         SOURCE,
-        "unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {",
+        "unsafe fn redrive_one(",
         "unsafe fn retire_released_monitor_arrays() -> bool {",
     );
     assert!(redrive.contains("work.kernel_job_owner"),

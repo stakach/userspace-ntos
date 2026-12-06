@@ -1,6 +1,9 @@
 //! File-less win32k TargetDeviceRelation dispatched to an exact canonical Device.
 
 use super::*;
+use super::hosted_win32k_source_nested_trace::{
+    SourceKind, SourceNestedAttemptProbe, SourceNestedOwner, StallReason,
+};
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_io_manager::hosted_forward_target::HostedForwardTarget;
 use nt_io_manager::win32k_source_pnp_wire as wire;
@@ -180,12 +183,49 @@ struct CaptureWork {
     uncertain: bool,
 }
 
+#[derive(Clone, Copy)]
 enum CapturePhase { Request, IrpHeader, IrpFull, Relations, Admit, ReadyReply, ReplyEntered }
 enum CaptureStep { Progress, Wait, Transferred, Finished }
 static mut CAPTURES: Vec<CaptureWork> = Vec::new();
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAPTURE_RETRY: AtomicU64 = AtomicU64::new(0);
 const CAPTURE_RETRY_100NS: u64 = 1_000_000;
+
+fn nested_work_flags(work: &Work) -> u64 {
+    u64::from(work.entered)
+        | (u64::from(work.pending) << 1)
+        | (u64::from(work.reply_entered) << 2)
+        | (u64::from(work.reply_acked) << 3)
+        | (u64::from(work.terminal.is_some()) << 4)
+        | (u64::from(work.terminal_acknowledged) << 5)
+        | (u64::from(work.origin_committed) << 6)
+        | (u64::from(work.indeterminate) << 7)
+        | (u64::from(work.relation_transferred) << 8)
+}
+
+fn nested_work_owner(work: &Work, slot: usize) -> SourceNestedOwner {
+    SourceNestedOwner::new(SourceKind::Pnp, 1, slot, work.source_generation,
+        work.route, work.dispatch, work.reply, work.token, 0, nested_work_flags(work))
+}
+
+#[inline(never)]
+fn record_nested_work_stall(
+    probe: &mut SourceNestedAttemptProbe, work: &Work, slot: usize,
+    before_flags: u64, before_generation: u64, before_token: u64,
+) {
+    probe.record_work(nested_work_owner(work, slot), before_flags,
+        before_generation, before_token, StallReason::WorkNoProgress);
+}
+
+fn nested_capture_owner(work: &CaptureWork, slot: usize) -> SourceNestedOwner {
+    let flags = u64::from(work.uncertain)
+        | (u64::from(work.request_packet.is_some()) << 1)
+        | (u64::from(work.source_header.is_some()) << 2)
+        | (u64::from(work.source_lease.is_some()) << 3)
+        | (u64::from(work.relation_lease.is_some()) << 4);
+    SourceNestedOwner::new(SourceKind::Pnp, 2, slot, work.packet_generation,
+        work.route, work.dispatch, work.reply, work.token, work.phase as u64, flags)
+}
 
 pub(crate) unsafe fn submit(
     channel: &crate::spawn_hosts::PumpChannel,
@@ -1260,7 +1300,10 @@ fn record_target_relation_transfer(work: &Work, transferred: &nt_pnp_manager::Tr
     let _ = (work, transferred);
 }
 
-unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {
+unsafe fn redrive_one(
+    handler: *mut ExecNtHandler, nested_ready_only: bool,
+    probe: Option<&mut SourceNestedAttemptProbe>,
+) -> bool {
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 { return false; }
@@ -1278,9 +1321,15 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push(index);
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    let before_flags = probe.as_ref().map(|_| nested_work_flags(&work));
+    let before_generation = work.source_generation;
+    let before_token = work.token;
     let before = work.progress_state();
     let done = work.advance(handler);
     let progressed = done || before != work.progress_state();
+    if let (Some(probe), Some(before_flags)) = (probe, before_flags.filter(|_| !progressed)) {
+        record_nested_work_stall(probe, &work, index, before_flags, before_generation, before_token);
+    }
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop(), Some(index));
     progressed
@@ -1312,30 +1361,38 @@ unsafe fn capture_ready(handler_available: bool) -> bool {
         .is_some_and(|deadline| deadline <= crate::monotonic_time_100ns())
 }
 
-unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
+unsafe fn redrive_capture(
+    handler: *mut ExecNtHandler, probe: Option<&mut SourceNestedAttemptProbe>,
+) -> bool {
     let handler_available = !handler.is_null();
     if !capture_ready(handler_available) || CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
         return false;
     }
     let _durable = crate::allocator::enter_durable();
-    let mut work = {
+    let (index, mut work) = {
         let rows = &mut *core::ptr::addr_of_mut!(CAPTURES);
         let Some(index) = rows.iter().position(|work| work.eligible_with_handler(handler_available)) else {
             CAPTURE_ACTIVE.store(false, Ordering::Release);
             return false;
         };
-        rows.remove(index)
+        (index, rows.remove(index))
     };
+    let before_owner = probe.is_some().then(|| nested_capture_owner(&work, index));
     let mut progressed = false;
     let mut finished = false;
+    let mut reason = StallReason::CaptureNoProgress;
     for _ in 0..7 {
         match work.advance(handler) {
             CaptureStep::Progress => progressed = true,
-            CaptureStep::Wait => break,
+            CaptureStep::Wait => { reason = StallReason::CaptureWait; break; }
             CaptureStep::Transferred | CaptureStep::Finished => {
                 progressed = true; finished = true; break;
             }
         }
+    }
+    if work.uncertain { reason = StallReason::CaptureUncertain; }
+    if let (Some(probe), Some(before_owner)) = (probe, before_owner.filter(|_| !progressed)) {
+        probe.record_capture(before_owner, nested_capture_owner(&work, index), reason);
     }
     if !finished { (&mut *core::ptr::addr_of_mut!(CAPTURES)).push(work); }
     CAPTURE_RETRY.store(crate::monotonic_time_100ns().saturating_add(CAPTURE_RETRY_100NS), Ordering::Release);
@@ -1344,7 +1401,7 @@ unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
 }
 
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
-    redrive_capture(handler) || redrive_one(handler, false)
+    redrive_capture(handler, None) || redrive_one(handler, false, None)
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
@@ -1354,6 +1411,8 @@ pub(super) unsafe fn nested_work_ready() -> bool {
     })
 }
 
-pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    redrive_capture(handler) || redrive_one(handler, true)
+pub(super) unsafe fn redrive_nested_ready(
+    handler: *mut ExecNtHandler, mut probe: Option<&mut SourceNestedAttemptProbe>,
+) -> bool {
+    redrive_capture(handler, probe.as_deref_mut()) || redrive_one(handler, true, probe)
 }
