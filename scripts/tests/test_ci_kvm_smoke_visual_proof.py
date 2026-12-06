@@ -933,6 +933,44 @@ class VisualProofTests(unittest.TestCase):
             self.assertFalse(prove_same_start_search_surface(
                 visible, "stale digest", doubled).passed)
 
+    def test_query_repaint_keeps_border_mask_without_placeholder_ink(self):
+        # Genuine boot 1 query frame from KVM 47657222346. The exact edit
+        # rectangle is present, but query repaint lowers the old placeholder
+        # glyph census below its initial-discovery threshold.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "search_query_repaint_47657222346.ppm.gz")
+        frame = gzip.decompress(fixture.read_bytes())
+        digest = "8a711b03bcdd58fe5427b23328fcfcc8cf178b76837d79d6d5750abad4ad370b"
+        self.assertEqual(hashlib.sha256(frame).hexdigest(), digest)
+        header = frame.split(b"\n", 3)
+        rect = (12, 678, 239, 708)
+        self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(
+            1024, 768, header[3]), rect)
+        self.assertFalse(ci_kvm_visual_proof._contains_start_search_edit_surface(
+            1024, 768, header[3], rect))
+        with tempfile.TemporaryDirectory() as directory:
+            visible = Path(directory) / "query.ppm"
+            visible.write_bytes(frame)
+            pixels = bytearray(header[3])
+            offset = (678 * 1024 + 200) * 3
+            pixels[offset:offset + 3] = bytes((213, 213, 213))
+            masked = Path(directory) / "query-pointer-border.ppm"
+            masked.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+            self.assertIsNone(ci_kvm_visual_proof.locate_start_search_edit(
+                1024, 768, pixels))
+            proof = prove_same_start_search_surface(visible, digest, masked)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.search_rect, rect)
+
+            for y in range(685, 696):
+                for x in range(95, 106):
+                    offset = (y * 1024 + x) * 3
+                    pixels[offset:offset + 3] = bytes((0, 30, 88))
+            covered = Path(directory) / "query-covered.ppm"
+            covered.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+            self.assertFalse(prove_same_start_search_surface(
+                visible, digest, covered).passed)
+
     def test_start_menu_crop_cannot_replace_missing_menu_or_placeholder(self):
         frame = b"P6\n1 1\n255\n\0\0\0"
         with tempfile.TemporaryDirectory() as directory:
