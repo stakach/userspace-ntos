@@ -1075,3 +1075,7 @@ diagnosis-free failure.
 
 ## Keep Win32k Page and Provider Service Identities Separate
 - A Win32k `DispatchContext.dispatch_id` names the physical shared-page publication; a provider `LaneDispatchIdentity.epoch()` names a separate service dispatch. A Ps exit callout carried both, and equating them refused its valid parked source Work before page lending. Authenticate the service through its retained activation and exact wait, and authenticate the page through the checked physical lease transition. Do not join these namespaces by equal numeric IDs.
+
+## Keep Missing Service-Wait Evidence Distinct From A Mismatch
+- Acknowledgement of a retained ServiceWait is not proof that its holder can resume: the exact external token must be resumable and its route must retain a next Call. Check the full route, generation-bearing dispatch, Reply, and token before describing readiness.
+- A failed identity read, missing exact row, or duplicate row is uncertain evidence. Report `WrongIdentity` only when a successfully read identity explicitly differs. A bounded native probe must also record a typed holder whose wait key or route fails authentication instead of silently omitting it.

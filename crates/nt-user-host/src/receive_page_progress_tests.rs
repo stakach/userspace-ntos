@@ -1,7 +1,8 @@
 use crate::receive_page_progress::{
     ReceivePageFramePhase, ReceivePageFrameReceipt, ReceivePageProgressDecision as Decision,
     ReceivePageProgressGate, ReceivePageProgressKey, ReceivePageProgressReceipt,
-    ReceivePageTerminalReceipt, MAX_SAME_CHILD_PROGRESS_PASSES,
+    ReceivePageTerminalReceipt, ServiceWaitReadiness, ServiceWaitReadinessEvidence,
+    ServiceWaitReadinessIdentity, MAX_SAME_CHILD_PROGRESS_PASSES,
 };
 use crate::receive_page_claim_owner::{
     ClaimedReceiveOwner, ClaimedReceivePhase, ClaimedReceiveRollbackRefusal,
@@ -154,6 +155,44 @@ fn receipt(
         }),
         terminal,
     }
+}
+
+#[test]
+fn acknowledged_service_wait_needs_exact_owner_and_next_call_before_it_is_ready() {
+    let exact = ServiceWaitReadinessIdentity {
+        route: 11_u64, dispatch: 2860_u64, reply: 80868, token: 651,
+    };
+    let ready = ServiceWaitReadinessEvidence {
+        expected: exact, observed: Ok(Some(exact)), acknowledged: Some(true),
+        can_resume: Some(true), next_call: Some(true),
+    };
+    assert_eq!(ready.classify(), ServiceWaitReadiness::Ready);
+    assert_eq!(ServiceWaitReadinessEvidence { next_call: Some(false), ..ready }.classify(),
+        ServiceWaitReadiness::NextCallAbsent);
+    assert_eq!(ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+        token: 652, ..exact
+    })), ..ready }.classify(), ServiceWaitReadiness::WrongIdentity);
+    assert_eq!(ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+        route: 12, ..exact
+    })), ..ready }.classify(), ServiceWaitReadiness::WrongIdentity);
+    assert_eq!(ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+        dispatch: 2861, ..exact
+    })), ..ready }.classify(), ServiceWaitReadiness::WrongIdentity);
+    assert_eq!(ServiceWaitReadinessEvidence { observed: Ok(Some(ServiceWaitReadinessIdentity {
+        reply: 80869, ..exact
+    })), ..ready }.classify(), ServiceWaitReadiness::WrongIdentity);
+    assert_eq!(ServiceWaitReadinessEvidence { acknowledged: Some(false), ..ready }.classify(),
+        ServiceWaitReadiness::AwaitingAcknowledgement);
+    assert_eq!(ServiceWaitReadinessEvidence { can_resume: Some(false), ..ready }.classify(),
+        ServiceWaitReadiness::ExternalNotResumable);
+    assert_eq!(ServiceWaitReadinessEvidence { next_call: None, ..ready }.classify(),
+        ServiceWaitReadiness::Uncertain);
+    assert_eq!(ServiceWaitReadinessEvidence { can_resume: None, ..ready }.classify(),
+        ServiceWaitReadiness::Uncertain);
+    assert_eq!(ServiceWaitReadinessEvidence { observed: Ok(None), ..ready }.classify(),
+        ServiceWaitReadiness::Uncertain);
+    assert_eq!(ServiceWaitReadinessEvidence { observed: Err(()), ..ready }.classify(),
+        ServiceWaitReadiness::Uncertain);
 }
 
 #[test]

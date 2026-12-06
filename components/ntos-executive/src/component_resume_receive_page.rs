@@ -246,6 +246,54 @@ pub(crate) unsafe fn progress_receive_page_holder(
                 b"[receive-page-holder-probe] resume_found/candidate_found/run_hosted/terminal_drained=",
                 &[u64::from(resume_found), u64::from(candidate_found),
                   u64::from(run_hosted_result), terminal_drained]);
+            // Only the exact typed frame still retaining this physical page may name its
+            // ServiceWait. This is an observation, never a selection or resume effect.
+            if crate::win32k_shared_page_authority::current_holder()
+                == nt_user_callback::SharedPageCurrentHolder::Active(identity)
+            {
+                let frame = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+                    .top(identity.dispatch.lane).ok().flatten();
+                if let Some(frame) = frame {
+                    if frame.owner.dispatch_id == identity.dispatch.dispatch_id {
+                        if let ComponentNativeContinuation::Hosted(hosted) = frame.continuation {
+                            if pending_is_page_holder(hosted.pending, identity) {
+                                if let PendingComponentDispatch::ServiceWait(pending) = hosted.pending {
+                                    let yielded = pending.yielded;
+                                    if frame.key == nt_component_suspension::SuspensionKey::service_wait(yielded.token)
+                                        && yielded.route.identity().lane == identity.dispatch.lane
+                                    {
+                                        let witness = crate::spawn_hosts::shared_ingress::owner::runtime::service_wait_page_holder_witness(
+                                                yielded.route, yielded.dispatch,
+                                                yielded.reply, yielded.token,
+                                            );
+                                        print_receive_page_words(
+                                            b"[receive-page-service-wait] endpoint/badge/domain/dgen/executor/lane/gen/epoch/reply/token/phase/exact-rows-capped/can-resume/next-call/readiness=",
+                                            &[yielded.route.endpoint(), yielded.route.badge(),
+                                              yielded.route.identity().domain,
+                                              yielded.route.identity().domain_generation,
+                                              yielded.route.identity().executor,
+                                              u64::from(yielded.dispatch.lane().index),
+                                              yielded.dispatch.lane().generation,
+                                              yielded.dispatch.epoch(), yielded.reply, yielded.token,
+                                              witness.phase, witness.exact_rows,
+                                              witness.can_resume.map(u64::from).unwrap_or(2),
+                                              witness.next_call.map(u64::from).unwrap_or(2),
+                                              witness.readiness as u64]);
+                                    } else {
+                                        print_receive_page_words(
+                                            b"[receive-page-service-wait] refused key-kind/key-id/route-lane/gen/holder-lane/gen/token=",
+                                            &[frame.key.kind as u64, frame.key.id,
+                                              u64::from(yielded.route.identity().lane.index),
+                                              yielded.route.identity().lane.generation,
+                                              u64::from(identity.dispatch.lane.index),
+                                              identity.dispatch.lane.generation, yielded.token]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     Some((before, after))
