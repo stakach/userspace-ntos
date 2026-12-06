@@ -9124,7 +9124,10 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     // A nested pass can itself enter another child pass. Preserve that pass's diagnostic slot.
     let outer_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(0, Ordering::AcqRel);
     let mut source_probe = crate::driver_launch::SourceNestedAttemptProbe::new();
-    let (pass, progressed) = redrive_nested_hosted_file_work_with_probe(observe.then_some(&mut source_probe));
+    let mut stack_probe = crate::driver_launch::SourceWorkStackProbe::new();
+    let (pass, progressed) = redrive_nested_hosted_file_work_with_probe(
+        observe.then_some(&mut source_probe), stack_probe.as_mut());
+    if let Some(probe) = stack_probe.as_ref() { probe.trace_after_work(); }
     let uncertain_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(outer_site, Ordering::AcqRel);
     trace_nested_child_selection(1, u64::from(progressed));
     trace_nested_child_readiness(2);
@@ -9186,11 +9189,12 @@ fn trace_uncertain_nested_child_pass(
 /// runner progressed.
 pub(crate) unsafe fn redrive_nested_hosted_file_work()
     -> (Option<nt_component_suspension::NestedChildRedrive>, bool) {
-    redrive_nested_hosted_file_work_with_probe(None)
+    redrive_nested_hosted_file_work_with_probe(None, None)
 }
 
 unsafe fn redrive_nested_hosted_file_work_with_probe(
     mut source_probe: Option<&mut crate::driver_launch::SourceNestedAttemptProbe>,
+    mut stack_probe: Option<&mut crate::driver_launch::SourceWorkStackProbe>,
 ) -> (Option<nt_component_suspension::NestedChildRedrive>, bool) {
     let mut pass = None;
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
@@ -9243,8 +9247,10 @@ unsafe fn redrive_nested_hosted_file_work_with_probe(
     }
     if nested_runner(&mut pass, !crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_parent_retained()
         && crate::driver_launch::nested_win32k_source_work_ready(),
-        || unsafe { crate::driver_launch::redrive_nested_win32k_source_work(
-            handler, source_probe.as_deref_mut(),
+        || unsafe {
+            if let Some(probe) = stack_probe.as_deref_mut() { probe.begin_source(); }
+            crate::driver_launch::redrive_nested_win32k_source_work(
+            handler, source_probe.as_deref_mut(), stack_probe.as_deref_mut(),
         ) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_section_broker::nested_work_ready(),
         || unsafe { crate::provider_section_broker::redrive_nested_ready(handler) }) { return (pass, true); }

@@ -253,6 +253,12 @@ pub(crate) fn local() -> &'static ExecutorLocal {
     }
 }
 
+/// The boot root is the only executor allowed to claim its mapped stack interval.
+#[inline(always)]
+pub(crate) fn running_on_root() -> bool {
+    core::ptr::eq(local(), &ROOT_EXECUTOR_LOCAL)
+}
+
 /// Old-path name for [`ExecutorLocal::reply_main_slot`]. The crate root re-exports it so the
 /// service loop and syscall handlers compile unchanged until the loop hoist ports them. Every
 /// use still resolves the calling executor's block. New code names the field through [`local`].

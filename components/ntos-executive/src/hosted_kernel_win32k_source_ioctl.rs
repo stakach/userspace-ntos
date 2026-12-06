@@ -2,7 +2,7 @@
 
 use super::*;
 use super::hosted_win32k_source_nested_trace::{
-    SourceKind, SourceNestedAttemptProbe, SourceNestedOwner, StallReason,
+    SourceKind, SourceNestedAttemptProbe, SourceNestedOwner, SourceWorkStackProbe, StallReason,
 };
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -2041,6 +2041,7 @@ unsafe fn trace_direct_terminal_done(
 unsafe fn redrive_one(
     handler: *mut ExecNtHandler, nested_ready_only: bool,
     probe: Option<&mut SourceNestedAttemptProbe>,
+    stack_probe: Option<&mut SourceWorkStackProbe>,
 ) -> bool {
     if runtime::nested::source_ioctl_parent_retained() { return false; }
     let _durable = crate::allocator::enter_durable();
@@ -2060,6 +2061,9 @@ unsafe fn redrive_one(
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push(index);
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    if let Some(probe) = stack_probe {
+        probe.record_selected(nested_work_owner(&work, index));
+    }
     let before_flags = probe.as_ref().map(|_| nested_work_flags(&work));
     let before_generation = work.source_generation;
     let before_token = work.token;
@@ -2241,7 +2245,7 @@ unsafe fn redrive_capture(
 
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
     redrive_capture(handler, None) | retire_released_monitor_arrays()
-        | redrive_one(handler, false, None)
+        | redrive_one(handler, false, None, None)
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
@@ -2253,6 +2257,8 @@ pub(super) unsafe fn nested_work_ready() -> bool {
 
 pub(super) unsafe fn redrive_nested_ready(
     handler: *mut ExecNtHandler, mut probe: Option<&mut SourceNestedAttemptProbe>,
+    stack_probe: Option<&mut SourceWorkStackProbe>,
 ) -> bool {
-    redrive_capture(handler, probe.as_deref_mut()) || redrive_one(handler, true, probe)
+    redrive_capture(handler, probe.as_deref_mut())
+        || redrive_one(handler, true, probe, stack_probe)
 }

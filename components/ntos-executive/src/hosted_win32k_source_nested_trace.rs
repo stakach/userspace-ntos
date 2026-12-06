@@ -6,6 +6,171 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use nt_user_host::root_source_stack_headroom::{
+    measure_selected_source_work, RootStackMap, SourceWorkKind, SourceWorkSelection,
+    SourceWorkStackError, SourceWorkStackSample,
+};
+
+const ROOT_TCB: u64 = 1;
+const PAGE_BYTES: u64 = 4096;
+// rust-micro places the IPC buffer and BootInfo after one stack-top guard page.
+const BOOTINFO_PAGES_ABOVE_STACK: u64 = 2;
+// user_image_frames also includes the IPC buffer, BootInfo and extended BootInfo pages.
+const ROOT_AUX_IMAGE_PAGES: u64 = 3;
+static ROOT_STACK_ENTRY_RSP: AtomicU64 = AtomicU64::new(0);
+static ROOT_STACK_PAGES: AtomicU64 = AtomicU64::new(0);
+static SOURCE_STACK_PASS: AtomicU64 = AtomicU64::new(0);
+static SOURCE_STACK_TRACE: AtomicU64 = AtomicU64::new(0);
+static SOURCE_STACK_LOW_WATER: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Publish the loader's exact guarded root stack once from its BootInfo placement and
+/// user-image frame count. A failed diagnostic publication does not affect boot ownership.
+pub(crate) fn initialize_root_source_stack_map(
+    bootinfo_va: u64, image_frames: u64, elf_frames: u64,
+) -> bool {
+    let map = (|| {
+        let pages = image_frames.checked_sub(elf_frames)?
+            .checked_sub(ROOT_AUX_IMAGE_PAGES)?;
+        let top = bootinfo_va.checked_sub(BOOTINFO_PAGES_ABOVE_STACK * PAGE_BYTES)?;
+        let entry_rsp = top.checked_sub(8)?;
+        let map = RootStackMap::from_entry_rsp(ROOT_TCB, entry_rsp, pages, PAGE_BYTES).ok()?;
+        Some((map, pages, entry_rsp))
+    })();
+    let Some((_, pages, entry_rsp)) = map else { return false };
+    if ROOT_STACK_ENTRY_RSP.load(Ordering::Acquire) != 0 { return false; }
+    ROOT_STACK_PAGES.store(pages, Ordering::Relaxed);
+    ROOT_STACK_ENTRY_RSP.store(entry_rsp, Ordering::Release);
+    true
+}
+
+/// One nested source pass owns this value-only sample. No Work, Reply or capability is borrowed
+/// by the probe; selected metadata is copied before entering the Work's native effects.
+pub(crate) struct SourceWorkStackProbe {
+    map: RootStackMap,
+    sample: SourceWorkStackSample,
+    owner: Option<SourceWorkSelection>,
+}
+
+impl SourceWorkStackProbe {
+    #[inline(always)]
+    fn current_rsp() -> u64 {
+        let rsp: u64;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) rsp,
+                options(nostack, nomem, preserves_flags));
+        }
+        rsp
+    }
+
+    #[inline(always)]
+    pub(crate) fn new() -> Option<Self> {
+        let entry_rsp = ROOT_STACK_ENTRY_RSP.load(Ordering::Acquire);
+        if entry_rsp == 0 { return None; }
+        let pages = ROOT_STACK_PAGES.load(Ordering::Relaxed);
+        let map = RootStackMap::from_entry_rsp(ROOT_TCB, entry_rsp, pages, PAGE_BYTES).ok()?;
+        let local = crate::executor::local();
+        Some(Self {
+            map,
+            sample: SourceWorkStackSample {
+                root_tcb: if crate::executor::running_on_root() { ROOT_TCB } else { 0 },
+                pass_sequence: SOURCE_STACK_PASS.fetch_add(1, Ordering::Relaxed) + 1,
+                caller_rsp: Self::current_rsp(),
+                source_entry_rsp: 0,
+                selected_rsp: 0,
+                receive_depth: local.receive_depth.load(Ordering::Relaxed),
+                scheduler_depth: local.scheduler_depth.load(Ordering::Relaxed),
+            },
+            owner: None,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn begin_source(&mut self) {
+        if self.sample.source_entry_rsp == 0 {
+            self.sample.source_entry_rsp = Self::current_rsp();
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn record_selected(&mut self, selected: SourceNestedOwner) {
+        if selected.row_kind != 1 || self.sample.source_entry_rsp == 0 { return; }
+        let rsp = Self::current_rsp();
+        if self.owner.is_some() && rsp >= self.sample.selected_rsp { return; }
+        let kind = match selected.kind {
+            SourceKind::Ioctl => SourceWorkKind::Ioctl,
+            SourceKind::Pnp => SourceWorkKind::Pnp,
+            SourceKind::Fsd => SourceWorkKind::Fsd,
+        };
+        self.owner = Some(SourceWorkSelection {
+            kind,
+            row_index: selected.slot as usize,
+            route_endpoint: selected.route.endpoint(),
+            route_badge: selected.route.badge(),
+            physical: selected.route.identity(),
+            dispatch_lane: selected.dispatch.lane(),
+            dispatch_epoch: selected.dispatch.epoch(),
+            source_generation: selected.row_generation,
+            token: selected.token,
+            reply: selected.reply,
+        });
+        self.sample.selected_rsp = rsp;
+    }
+
+    /// Emit only after the selected Work frame unwinds. First samples and each new low-water
+    /// point expose the actual call-chain headroom without flooding the boot serial port.
+    #[inline(never)]
+    pub(crate) fn trace_after_work(&self) {
+        let Some(owner) = self.owner else { return };
+        let witness = match measure_selected_source_work(self.map, Some(owner), self.sample) {
+            Ok(witness) => witness,
+            Err(error) => {
+                let sample = SOURCE_STACK_TRACE.fetch_add(1, Ordering::Relaxed) + 1;
+                if sample <= 8 || sample.is_power_of_two() {
+                    let code = match error {
+                        SourceWorkStackError::InvalidStackMap => 1,
+                        SourceWorkStackError::UnknownSelection => 2,
+                        SourceWorkStackError::MismatchedOwner => 3,
+                        SourceWorkStackError::ForeignRoot => 4,
+                        SourceWorkStackError::ForeignStackPointer => 5,
+                        SourceWorkStackError::NonDescendingStack => 6,
+                    };
+                    crate::print_str(b"[root-source-stack] invalid sample/error/kind/slot/route-lane/gen/dispatch-lane/gen/source-gen=");
+                    for value in [sample, code, owner.kind as u64, owner.row_index as u64,
+                        u64::from(owner.physical.lane.index), owner.physical.lane.generation,
+                        u64::from(owner.dispatch_lane.index), owner.dispatch_lane.generation,
+                        owner.source_generation] {
+                        crate::print_str(b"/"); crate::print_hex_u64(value);
+                    }
+                    crate::print_str(b"\n");
+                }
+                return;
+            }
+        };
+        let headroom = witness.selected_headroom_bytes();
+        let prior = SOURCE_STACK_LOW_WATER.fetch_min(headroom, Ordering::Relaxed);
+        let sample = SOURCE_STACK_TRACE.fetch_add(1, Ordering::Relaxed) + 1;
+        if sample > 8 && !sample.is_power_of_two() && headroom >= prior { return; }
+        let physical = owner.physical;
+        crate::print_str(b"[root-source-stack] pass/kind/slot/endpoint/badge/domain/dgen/executor/route-lane/gen/dispatch-lane/gen/epoch/source-gen/reply/token/root-tcb/base/top/caller-rsp/source-rsp/selected-rsp/caller-headroom/source-headroom/selected-headroom/nested-chain/source-frame/receive-depth/scheduler-depth=");
+        for (index, value) in [
+            witness.pass_sequence(), owner.kind as u64, owner.row_index as u64,
+            owner.route_endpoint, owner.route_badge,
+            physical.domain, physical.domain_generation, physical.executor,
+            u64::from(physical.lane.index), physical.lane.generation,
+            u64::from(owner.dispatch_lane.index), owner.dispatch_lane.generation,
+            owner.dispatch_epoch, owner.source_generation, owner.reply, owner.token,
+            self.sample.root_tcb, self.map.base(), self.map.top(),
+            self.sample.caller_rsp, self.sample.source_entry_rsp, self.sample.selected_rsp,
+            witness.caller_headroom_bytes(), witness.source_entry_headroom_bytes(), headroom,
+            witness.nested_chain_bytes(), witness.source_frame_bytes(),
+            witness.receive_depth(), witness.scheduler_depth(),
+        ].into_iter().enumerate() {
+            if index != 0 { crate::print_str(b"/"); }
+            crate::print_hex_u64(value);
+        }
+        crate::print_str(b"\n");
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SourceKind { Ioctl = 1, Pnp = 2, Fsd = 3 }

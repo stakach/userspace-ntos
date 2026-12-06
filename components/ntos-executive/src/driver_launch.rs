@@ -908,7 +908,9 @@ mod hosted_accepted_pdo_direct_filter_edge;
 mod hosted_kernel_win32k_source_fsd;
 #[path = "hosted_win32k_source_nested_trace.rs"]
 mod hosted_win32k_source_nested_trace;
-pub(crate) use hosted_win32k_source_nested_trace::SourceNestedAttemptProbe;
+pub(crate) use hosted_win32k_source_nested_trace::{
+    initialize_root_source_stack_map, SourceNestedAttemptProbe, SourceWorkStackProbe,
+};
 #[path = "hosted_kernel_win32k_source_admission.rs"]
 mod hosted_kernel_win32k_source_admission;
 #[path = "hosted_source_observability.rs"]
@@ -72798,16 +72800,20 @@ pub(crate) unsafe fn provider_section_target_dispatch_ready(
 
 pub(crate) unsafe fn redrive_nested_win32k_source_work(
     handler: *mut ExecNtHandler, mut probe: Option<&mut SourceNestedAttemptProbe>,
+    mut stack_probe: Option<&mut SourceWorkStackProbe>,
 ) -> bool {
     let ioctl_ready = hosted_kernel_win32k_source_ioctl::nested_work_ready();
     let ioctl = ioctl_ready
-        && hosted_kernel_win32k_source_ioctl::redrive_nested_ready(handler, probe.as_deref_mut());
+        && hosted_kernel_win32k_source_ioctl::redrive_nested_ready(
+            handler, probe.as_deref_mut(), stack_probe.as_deref_mut());
     let pnp_ready = hosted_kernel_win32k_source_pnp::nested_work_ready();
     let pnp = pnp_ready
-        && hosted_kernel_win32k_source_pnp::redrive_nested_ready(handler, probe.as_deref_mut());
+        && hosted_kernel_win32k_source_pnp::redrive_nested_ready(
+            handler, probe.as_deref_mut(), stack_probe.as_deref_mut());
     let fsd_ready = hosted_kernel_win32k_source_fsd::nested_work_ready();
     let fsd = fsd_ready
-        && hosted_kernel_win32k_source_fsd::redrive_nested_ready(handler, probe.as_deref_mut());
+        && hosted_kernel_win32k_source_fsd::redrive_nested_ready(
+            handler, probe.as_deref_mut(), stack_probe.as_deref_mut());
     let progressed = ioctl || pnp || fsd;
     if !progressed {
         if let Some(probe) = probe {
