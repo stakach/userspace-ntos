@@ -4119,65 +4119,6 @@ pub(crate) fn trace_copied_mouse_move(
     print_str(b"\n");
 }
 
-/// A copied Peek/Get MSG is not a DispatchMessage call. Observe the complete, separately copied
-/// DispatchMessage input with its current logical caller; a recent copy match is corroboration,
-/// never a prerequisite for the guest dispatch or proof that a cursor reached the framebuffer.
-pub(crate) fn trace_dispatched_mouse_move(
-    nt_handler: &ExecNtHandler,
-    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
-    pi: usize,
-    tid: u64,
-    badge: u64,
-    dispatch_id: u64,
-    ssn: u64,
-    input: &[u8],
-) {
-    static TRACES: AtomicU64 = AtomicU64::new(0);
-    if !crate::boot_progress_sealed() {
-        return;
-    }
-    let Some(caller) = caller.filter(|caller| {
-        caller.pi() == pi && u64::from(caller.thread().thread_id()) == tid
-            && caller.badge() == badge
-    }) else { return };
-    if live_gui_caller_role(nt_handler, Some(caller), pi).is_none() {
-        return;
-    }
-    let process = caller.process();
-    let generation = match process.generation {
-        nt_user_host::process_identity::ProcessGeneration::Hosted(value)
-        | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
-    };
-    let owner = nt_user_callback::MouseMoveOwner {
-        pi: pi as u64, pid: process.pid as u64, generation, tid,
-    };
-    let Some(mouse) = nt_user_callback::staged_dispatch_mouse_move(owner, ssn, input) else {
-        return;
-    };
-    let recent_copy = crate::cursor_owner_ledger::recent_copied_move_matches(owner, ssn, input);
-    crate::cursor_owner_ledger::record(nt_user_callback::CursorProbeEvent {
-        key: nt_user_callback::CursorProbeKey {
-            pi: owner.pi, pid: owner.pid, generation: owner.generation, tid,
-            hwnd: mouse.hwnd, queue: 0, exact: false,
-        },
-        stage: nt_user_callback::CursorProbeStage::DispatchInputMove,
-        dispatch: dispatch_id, callback: 0, cursor: 0, value: mouse.time as u64,
-        auxiliary: (mouse.x as u32 as u64) | ((mouse.y as u32 as u64) << 32),
-        pump: None,
-    });
-    let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
-    if n > 512 && !n.is_power_of_two() {
-        return;
-    }
-    print_str(b"[cursor-owner-dispatch] input n/pi/pid/gen/tid/badge/dispatch/hwnd/time/x/y/recent-copy=");
-    for value in [n, owner.pi, owner.pid, owner.generation, owner.tid, badge,
-        dispatch_id, mouse.hwnd, mouse.time as u64, mouse.x as u32 as u64,
-        mouse.y as u32 as u64, u64::from(recent_copy)] {
-        print_str(b"/"); print_hex_u64(value);
-    }
-    print_str(b"\n");
-}
-
 unsafe fn process_completed_user_callback_outer_dispatch(
     nt_handler: &mut ExecNtHandler,
     completion_pi: usize,

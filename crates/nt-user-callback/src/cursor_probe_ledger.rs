@@ -65,7 +65,6 @@ pub enum CursorProbeStage {
     PumpHandler,
     PumpDirect,
     PumpRetained,
-    DispatchInputMove,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

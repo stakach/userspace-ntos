@@ -1075,3 +1075,7 @@ diagnosis-free failure.
 
 ## Keep Win32k Page and Provider Service Identities Separate
 - A Win32k `DispatchContext.dispatch_id` names the physical shared-page publication; a provider `LaneDispatchIdentity.epoch()` names a separate service dispatch. A Ps exit callout carried both, and equating them refused its valid parked source Work before page lending. Authenticate the service through its retained activation and exact wait, and authenticate the page through the checked physical lease transition. Do not join these namespaces by equal numeric IDs.
+
+## Follow The Pinned Cursor Through User32 And Physical Publication
+- A copied `WM_MOUSEMOVE` followed by no `NtUserDispatchMessage` did not prove Explorer skipped its WndProc. The pinned LiberNT `DispatchMessageW` calls `IntCallMessageProc` directly for a non-paint client window. Check the exact released user32 path before adding a kernel syscall diagnostic; remove a diagnostic when that path makes its absence expected.
+- The pinned Win32k `UserSetCursor` changes the current thread queue's cursor first. It updates the physical pointer only when the top-level window under the pointer belongs to that queue; RIT movement also selects a cursor from its hit-tested queue. `IntGetPhysicalCursor` may substitute APPSTARTING for an ARROW queue while the start-glass timer is active. Keep queue identity, physical selection and rendered frame as separate observations before assigning a cursor fault.

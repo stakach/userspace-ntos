@@ -25,66 +25,6 @@ pub struct PublishedMouseMessage {
     pub y: i32,
 }
 
-/// Exact live client identity; numeric thread IDs alone can be reused after retirement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MouseMoveOwner {
-    pub pi: u64,
-    pub pid: u64,
-    pub generation: u64,
-    pub tid: u64,
-}
-
-/// Value-only identity shared by a copied Get/Peek result and DispatchMessage input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MouseMoveFingerprint {
-    pub owner: MouseMoveOwner,
-    pub hwnd: u64,
-    pub time: u32,
-    pub x: i32,
-    pub y: i32,
-}
-
-/// A copied Peek result may remain queued. Require a separate, complete DispatchMessage input
-/// from the same live owner before counting that move as dispatched by the client.
-pub fn dispatched_copied_mouse_move(
-    copied: MouseMoveFingerprint,
-    dispatch_owner: MouseMoveOwner,
-    ssn: u64,
-    bytes: &[u8],
-) -> Option<MouseMoveFingerprint> {
-    if copied.owner != dispatch_owner || copied.owner.pi == 0 || copied.owner.pid == 0
-        || copied.owner.generation == 0 || copied.owner.tid == 0
-        || copied.hwnd == 0
-    {
-        return None;
-    }
-    let staged = staged_dispatch_mouse_move(dispatch_owner, ssn, bytes)?;
-    (staged == copied).then_some(staged)
-}
-
-/// Parse only the exact x64 MSG copied from an authenticated DispatchMessage caller.
-pub fn staged_dispatch_mouse_move(
-    owner: MouseMoveOwner,
-    ssn: u64,
-    bytes: &[u8],
-) -> Option<MouseMoveFingerprint> {
-    if ssn != NTUSER_DISPATCH_MESSAGE_SSN
-        || bytes.len() != DISPATCH_MESSAGE_OUTPUT_BYTES as usize
-        || owner.pi == 0 || owner.pid == 0 || owner.generation == 0 || owner.tid == 0
-        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != WM_MOUSEMOVE
-    {
-        return None;
-    }
-    let hwnd = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-    (hwnd != 0).then_some(MouseMoveFingerprint {
-        owner,
-        hwnd,
-        time: u32::from_le_bytes(bytes[0x20..0x24].try_into().ok()?),
-        x: i32::from_le_bytes(bytes[0x24..0x28].try_into().ok()?),
-        y: i32::from_le_bytes(bytes[0x28..0x2c].try_into().ok()?),
-    })
-}
-
 /// Identity of a copied `WM_CHAR` input to `NtUserDispatchMessage`.
 /// The character value is deliberately omitted from diagnostic receipts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,55 +224,6 @@ mod tests {
         assert_eq!(published_mouse_move_message(
             NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
         ), None);
-    }
-
-    #[test]
-    fn copied_peek_move_requires_exact_dispatch_input_before_it_is_dispatched() {
-        let owner = MouseMoveOwner { pi: 16, pid: 620, generation: 21, tid: 624 };
-        let copied = MouseMoveFingerprint {
-            owner, hwnd: 0x200fc, time: 0x115d51, x: 28, y: 743,
-        };
-        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
-        bytes[0..8].copy_from_slice(&copied.hwnd.to_le_bytes());
-        bytes[8..12].copy_from_slice(&WM_MOUSEMOVE.to_le_bytes());
-        bytes[0x20..0x24].copy_from_slice(&copied.time.to_le_bytes());
-        bytes[0x24..0x28].copy_from_slice(&copied.x.to_le_bytes());
-        bytes[0x28..0x2c].copy_from_slice(&copied.y.to_le_bytes());
-
-        assert_eq!(dispatched_copied_mouse_move(
-            copied, owner, NTUSER_PEEK_MESSAGE_SSN, &bytes,
-        ), None);
-        assert_eq!(dispatched_copied_mouse_move(
-            copied, owner, NTUSER_DISPATCH_MESSAGE_SSN, &bytes,
-        ), Some(copied));
-        assert_eq!(dispatched_copied_mouse_move(
-            copied, MouseMoveOwner { generation: 22, ..owner },
-            NTUSER_DISPATCH_MESSAGE_SSN, &bytes,
-        ), None);
-        assert_eq!(dispatched_copied_mouse_move(
-            copied, MouseMoveOwner { tid: 625, ..owner },
-            NTUSER_DISPATCH_MESSAGE_SSN, &bytes,
-        ), None);
-        assert_eq!(dispatched_copied_mouse_move(
-            copied, owner, NTUSER_DISPATCH_MESSAGE_SSN, &bytes[..47],
-        ), None);
-        let mut other_message = bytes;
-        other_message[8..12].copy_from_slice(&WM_LBUTTONDOWN.to_le_bytes());
-        assert_eq!(dispatched_copied_mouse_move(
-            copied, owner, NTUSER_DISPATCH_MESSAGE_SSN, &other_message,
-        ), None);
-        for (offset, replacement) in [(0, 0x300fcu64), (0x20, 0x115d52),
-            (0x24, 29), (0x28, 744)] {
-            let mut altered = bytes;
-            if offset == 0 {
-                altered[offset..offset + 8].copy_from_slice(&replacement.to_le_bytes());
-            } else {
-                altered[offset..offset + 4].copy_from_slice(&(replacement as u32).to_le_bytes());
-            }
-            assert_eq!(dispatched_copied_mouse_move(
-                copied, owner, NTUSER_DISPATCH_MESSAGE_SSN, &altered,
-            ), None);
-        }
     }
 
     #[test]

@@ -47,9 +47,7 @@ pub use message_output::{
     message_dispatch_returned_message, published_char_message, published_char_code_unit,
     published_left_button_message, published_mouse_move_message,
     handler_returned_mouse_move_message,
-    dispatched_copied_mouse_move, staged_dispatch_mouse_move,
-    staged_dispatch_char_message, MouseMoveFingerprint, MouseMoveOwner,
-    PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
+    staged_dispatch_char_message, PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
 };
 mod text_paint_trace;
 pub use text_paint_trace::{TextPaintTrace, TextTraceArm, TextTraceCaller, TextTraceFidelity,
