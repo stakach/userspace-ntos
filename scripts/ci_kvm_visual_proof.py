@@ -509,6 +509,12 @@ def _search_click_point_visible(width, height, pixels, search_rect):
                  or max(rgb(100, click_y)) <= 8))
 
 
+_START_LEFT_PANEL_SAMPLES = ((5, 300), (100, 300), (245, 300),
+                             (5, 650), (100, 650), (5, 718))
+_START_RIGHT_PANEL_SAMPLES = ((250, 300), (300, 300), (425, 300),
+                              (250, 650), (300, 650), (425, 650), (300, 718))
+
+
 def _start_menu_panel_visible(width, height, pixels):
     """Require the pinned Start panel on both sides of the search control."""
     if (width, height) != (1024, 768):
@@ -527,12 +533,49 @@ def _start_menu_panel_visible(width, height, pixels):
         return (35 <= red <= 65 and 10 <= green - red <= 25
                 and 10 <= blue - green <= 25)
 
-    left_panel = ((5, 300), (100, 300), (245, 300),
-                  (5, 650), (100, 650), (5, 718))
-    right_panel = ((250, 300), (300, 300), (425, 300),
-                   (250, 650), (300, 650), (425, 650), (300, 718))
-    return (all(gray(x, y, 30, 60) for x, y in left_panel)
-            and all(panel_blue(x, y) for x, y in right_panel))
+    return (all(gray(x, y, 30, 60) for x, y in _START_LEFT_PANEL_SAMPLES)
+            and all(panel_blue(x, y) for x, y in _START_RIGHT_PANEL_SAMPLES))
+
+
+def _focus_neutral_panel_mask(before, after, width, height):
+    """Recognize the one panel sample masked by the neutral pointer/hover.
+
+    This is only used after a SHA-authenticated Start frame proved the full
+    panel. All other panel samples must remain byte-for-byte unchanged; the
+    edit and click point are checked separately before any input.
+    """
+    if (width, height) != (1024, 768):
+        return False
+
+    def rgb(pixels, x, y):
+        offset = (y * width + x) * 3
+        return tuple(pixels[offset:offset + 3])
+
+    samples = _START_LEFT_PANEL_SAMPLES + _START_RIGHT_PANEL_SAMPLES
+    changed = [(x, y) for x, y in samples
+               if rgb(before, x, y) != rgb(after, x, y)]
+    if changed == [(250, 650)]:
+        shadow = rgb(after, 250, 650)
+        if max(shadow) > 18 or max(shadow) - min(shadow) > 3:
+            return False
+        def bright_pointer_pixels(pixels):
+            return sum(min(color := rgb(pixels, x, y)) >= 170
+                       and max(color) - min(color) <= 12
+                       for y in range(625, 660) for x in range(235, 265))
+        return (bright_pointer_pixels(before) <= 5
+                and bright_pointer_pixels(after) >= 30)
+    if changed == [(100, 650)]:
+        fill = [rgb(after, x, 650) for x in (20, 95, 100, 150, 200)]
+        border = [rgb(after, x, y) for x in (20, 100, 200)
+                  for y in (640, 669)]
+        return (len(set(fill)) == 1 and 55 <= fill[0][0] <= 75
+                and 75 <= fill[0][1] <= 95 and 95 <= fill[0][2] <= 115
+                and len(set(border)) == 1 and 95 <= border[0][0] <= 115
+                and 130 <= border[0][1] <= 150
+                and 165 <= border[0][2] <= 185
+                and all(rgb(before, x, y) == rgb(after, x, y)
+                        for x in (20, 100, 200) for y in (636, 671)))
+    return False
 
 
 _SEARCH_EDIT_BORDER_X = (12, 50, 100, 160, 200, 238)
@@ -552,14 +595,14 @@ def _search_edit_upper_visible(gray, top):
             and all(gray(x, y, 30, 65) for x, y in outside))
 
 
-def locate_start_search_edit(width, height, pixels):
+def locate_start_search_edit(width, height, pixels, *, require_panel=True):
     """Find one clickable Start edit from its visible border, fill and panel.
 
     The top border was observed at y=678 and y=694 on the pinned desktop.
     A panel-colored row at the old click coordinate cannot authorize input.
     The taskbar may cover the lower border while leaving the click row exposed.
     """
-    if not _start_menu_panel_visible(width, height, pixels):
+    if require_panel and not _start_menu_panel_visible(width, height, pixels):
         return None
 
     def pixel(x, y):
@@ -806,6 +849,14 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
     before_rect = locate_start_search_edit(before_width, before_height, before_pixels)
     search_rect = locate_start_search_edit(width, height, pixels)
     masked = None
+    if (before_rect is not None and search_rect is None
+            and _focus_neutral_panel_mask(before_pixels, pixels, width, height)):
+        candidate = locate_start_search_edit(width, height, pixels,
+                                             require_panel=False)
+        if (candidate == before_rect and
+                _contains_start_search_edit_surface(width, height, pixels,
+                                                    candidate)):
+            search_rect = candidate
     if before_rect is not None and search_rect is None:
         masked = _single_masked_search_border_pixel(width, height, pixels, before_rect)
         if masked is not None:

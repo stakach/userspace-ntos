@@ -693,11 +693,25 @@ class InteractionRunner:
             raise RuntimeError(f"{target} proof has no exact frame identity")
 
     def _search_edit_visible(self, frame, baseline=None):
+        expected_rect = baseline[2] if baseline is not None else None
         if baseline is None:
-            check = self.checks.get("start-menu")
-            if check is None:
-                raise RuntimeError("verified search edit click has no Start-menu check")
-            proof = check(frame)
+            # The Start step already authenticated an exact frame and edit.
+            # A neutral pointer may mask one unrelated panel sample while the
+            # same edit remains clickable. Recheck that prior surface instead
+            # of repeating the strict initial menu discovery.
+            prior = self.checkpoints.get("start-menu")
+            if (prior is not None and prior.passed and prior.search_rect is not None
+                    and self.search_surface is not None):
+                if not prior.image_name or not prior.image_sha256.strip():
+                    raise RuntimeError("verified search edit click has no exact Start frame")
+                proof = self.search_surface(prior.image_name,
+                                            prior.image_sha256, frame)
+                expected_rect = prior.search_rect
+            else:
+                check = self.checks.get("start-menu")
+                if check is None:
+                    raise RuntimeError("verified search edit click has no Start-menu check")
+                proof = check(frame)
         else:
             if self.search_surface is None:
                 raise RuntimeError("verified search edit click has no surface check")
@@ -706,7 +720,7 @@ class InteractionRunner:
         self._require_exact_target_frame(proof, frame, "search-edit")
         if proof.passed and proof.search_rect is None:
             raise RuntimeError("search-edit proof has no pixel geometry")
-        same_rect = baseline is None or proof.search_rect == baseline[2]
+        same_rect = expected_rect is None or proof.search_rect == expected_rect
         visible = proof.passed and same_rect
         error = (proof.error if same_rect else "search edit geometry changed")
         self._record({"event": "target-visibility", "step": self.index + 1,

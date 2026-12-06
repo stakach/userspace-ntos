@@ -460,6 +460,55 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
 
 
 class RecordedStartSearchOcclusionTests(unittest.TestCase):
+    def test_focus_transition_uses_exact_prior_start_frame_after_panel_hover(self):
+        # KVM 47676983852: both visible edits were refused before the focus
+        # click because a neutral pointer shadow or All Programs hover changed
+        # one panel sample. The already accepted Start frame owns the edit.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_search_panel_mask_47676983852")
+        cases = (
+            ("first-start", "cb4cf388b204f9be58f34882d5b415d75bcf20869737213e4bdf525659948ae4",
+             "first-focus-neutral", "0ebe403678a9f9f0a3b6d066daadde8ed0caad37d90b5de7ce8ab8ae1308e3d7"),
+            ("rearm-start", "d85a4104e3ee0a7c35a60d46a8fc66b96319d16c25e71656f1fe547bebe47dcb",
+             "rearm-focus-neutral", "5ae391e0c8f873c548f5e65bf9435dfdd9b7f8bcf61adf8f1c24377f141d245f"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for start_name, start_sha, neutral_name, neutral_sha in cases:
+                with self.subTest(transition=start_name):
+                    start = root / f"{start_name}.ppm"
+                    neutral = root / f"{neutral_name}.ppm"
+                    start.write_bytes(gzip.decompress((fixture / f"{start_name}.ppm.gz").read_bytes()))
+                    neutral.write_bytes(gzip.decompress((fixture / f"{neutral_name}.ppm.gz").read_bytes()))
+                    self.assertEqual(hashlib.sha256(start.read_bytes()).hexdigest(), start_sha)
+                    self.assertEqual(hashlib.sha256(neutral.read_bytes()).hexdigest(), neutral_sha)
+                    script = load_script(DEFAULT_SCRIPT)
+                    runner = InteractionRunner(
+                        script, lambda _batches: None, lambda _name: None,
+                        root / f"{start_name}-interaction.jsonl",
+                        checks={"start-menu": lambda name: VisualProof(
+                            False, image_name=name,
+                            image_sha256=hashlib.sha256((root / name).read_bytes()).hexdigest())},
+                        search_surface=lambda before, digest, after:
+                            prove_same_start_search_surface(root / before, digest, root / after))
+                    runner.index = next(i for i, step in enumerate(script.steps)
+                                        if step.name == "search-focus")
+                    runner.checkpoints["start-menu"] = VisualProof(
+                        True, image_name=start.name, image_sha256=start_sha,
+                        search_rect=(12, 678, 239, 708))
+                    visible, digest, rect = runner._search_edit_visible(neutral.name)
+                    self.assertTrue(visible)
+                    self.assertEqual(digest, neutral_sha)
+                    self.assertEqual(rect, (12, 678, 239, 708))
+                    runner.checkpoints["start-menu"] = VisualProof(
+                        True, image_name=start.name, image_sha256="stale SHA",
+                        search_rect=(12, 678, 239, 708))
+                    with self.assertRaisesRegex(RuntimeError, "frame identity"):
+                        runner._search_edit_visible(neutral.name)
+                    runner.checkpoints.clear()
+                    self.assertFalse(runner._search_edit_visible(neutral.name)[0],
+                                     "without a prior Start frame, initial discovery stays strict")
+
     def run_occluded_focus(self, directory, *, rearm_count=0,
                            disappear_after="start-menu"):
         root = Path(directory)
@@ -738,8 +787,15 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             def surface(before, digest, after):
                 previous = (root / before).read_bytes()
                 current = (root / after).read_bytes()
+                # This scripted rearm uses one recorded neutral crop for all
+                # steps. It stands in for the same edit surface at focus entry;
+                # the following aim frames use the recorded search crop.
+                focus_neutral = ("-search-focus-" in after
+                                 and after.endswith("-neutral.ppm")
+                                 and current == frames["neutral"].read_bytes())
                 visible = (hashlib.sha256(previous).hexdigest() == digest
-                           and current == frames["search"].read_bytes())
+                           and (current == frames["search"].read_bytes()
+                                or focus_neutral))
                 return VisualProof(visible, image_name=after,
                                    image_sha256=hashlib.sha256(current).hexdigest(),
                                    search_rect=(12, 678, 239, 708) if visible else None)
@@ -781,9 +837,12 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                              (root / "interaction.jsonl").read_text()[-3000:])
             self.assertTrue(runner.finished)
             self.assertEqual(runner.failures, 0)
-            self.assertEqual([gate for _index, gate, _name in checks[:9]],
+            # The exact Start checkpoint is reused for the focus transition;
+            # it no longer repeats strict initial discovery at the neutral
+            # frame. The focus and query gates still run in their old order.
+            self.assertEqual([gate for _index, gate, _name in checks[:8]],
                              ["command-prompt-search", "command-prompt-search",
-                              "start-menu", "start-menu", "search-focus", "search-focus",
+                              "start-menu", "search-focus", "search-focus",
                               "command-prompt-search", "search-focus",
                               "command-prompt-search"])
             self.assertTrue(all(runner.checkpoints[gate].passed for gate in
