@@ -119,7 +119,10 @@ mod tests {
     #[test]
     fn partial_or_empty_read_is_not_a_mouse_batch() {
         assert_eq!(mouse_input_summary(&[]), None);
-        assert_eq!(mouse_input_summary(&[0u8; MOUSE_INPUT_RECORD_BYTES + 1]), None);
+        assert_eq!(
+            mouse_input_summary(&[0u8; MOUSE_INPUT_RECORD_BYTES + 1]),
+            None
+        );
     }
 
     #[test]
