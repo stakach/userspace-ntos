@@ -153,7 +153,9 @@ fn restricted_notification_runs_only_storage_completion_and_the_exact_row() {
             "restricted receive-child turn may not run {forbidden}");
     }
     let prepare = calls(function(&source, "prepare_receive"));
-    position(&prepare, "delay_timer_program");
+    position(&prepare, "prepare_receive_with_holder_deadline");
+    let shared_prepare = calls(function(&source, "prepare_receive_with_holder_deadline"));
+    position(&shared_prepare, "delay_timer_program");
 }
 
 // Boot 44719389234: a retained Receive-child page-in exited the service loop

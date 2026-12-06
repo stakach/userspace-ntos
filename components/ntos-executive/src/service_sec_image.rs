@@ -12590,6 +12590,8 @@ pub(crate) unsafe fn service_sec_image(
             receive_boundary: None,
             receive_restore_step: None,
             receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
+            receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate::new(),
+            pending_page_busy: None,
             root_add_device_turn,
             root_start_prerequisite,
             add_device_selection_evidence,

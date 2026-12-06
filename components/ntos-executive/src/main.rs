@@ -3243,6 +3243,8 @@ const DELAY_TIMER_SOURCE_SOURCE_PNP_CAPTURE: u64 = 65;
 const DELAY_TIMER_SOURCE_SOURCE_IOCTL_CAPTURE: u64 = 66;
 const DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE: u64 = 67;
 const DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY: u64 = 68;
+/// Bounded shared ingress while an acknowledged Receive child waits for its page holder's Call.
+const DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL: u64 = 69;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
@@ -18493,9 +18495,9 @@ unsafe fn ack_parked_add_device_retry_timer() -> Result<(), nt_status::NtStatus>
     delay_timer_ack_irq()
 }
 
-/// ACK only the Receive child page-in shot while the held parent awaits its child's settlement.
-/// Overdue general timers are drained by the ordinary loop after that parent is restored.
-unsafe fn ack_receive_child_pagein_timer() -> Result<(), nt_status::NtStatus> {
+/// ACK a one-shot while a selected Receive child holds its parent. Overdue general timers
+/// remain for the ordinary loop after the parent and shared page have been restored.
+unsafe fn ack_held_receive_timer() -> Result<(), nt_status::NtStatus> {
     let _delivery = TIMER_DELIVERY_GATE.try_enter()
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     LAST_REARM_AUTHORITY.invalidate();
