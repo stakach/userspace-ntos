@@ -57,6 +57,10 @@ mod contiguous_ram;
 mod provider_export_worker;
 pub mod retained_dispatch_context;
 mod ordinary_irp_lane;
+mod provider_irp_selection;
+pub use provider_irp_selection::{classify_start_selection, ProviderSelectionSource,
+    RetainedStartCandidate, RetainedStartCandidates, StartSelectionAttribution,
+    StartSelectionUnknown};
 pub use ordinary_irp_lane::{
     in_flight_caller_reply, nested_create_uses_ready_worker, parks_file_caller,
     queued_admission_candidates, select_ordinary_irp_lane, DispatchProgress, InFlightCallers,

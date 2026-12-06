@@ -117,6 +117,40 @@ pub(super) fn retained_file_route_snapshot(
     })
 }
 
+/// Diagnostic snapshot of START parents still held by the backend pump for
+/// one exact primary route. The ticket and physical Call identity are evidence,
+/// not authority to wake or replay this owner.
+pub(super) struct RetainedStartRouteSnapshot {
+    pub count: u64,
+    pub first: Option<RetainedStartRouteCandidate>,
+}
+
+pub(super) struct RetainedStartRouteCandidate {
+    pub ticket: u64,
+    pub irp_id: u64,
+    pub physical: Option<component_scheduler::ChildWorkPhysicalIdentity>,
+}
+
+pub(super) fn retained_start_route_snapshot(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> RetainedStartRouteSnapshot {
+    let mut snapshot = RetainedStartRouteSnapshot { count: 0, first: None };
+    kept().inspect_kept(|ticket, row| {
+        let Some(irp_id) = row.start_irp_id else { return; };
+        let Continuation::File(continuation) = &row.continuation else { return; };
+        if continuation.ingress_route != route { return; }
+        snapshot.count = snapshot.count.saturating_add(1);
+        if snapshot.first.is_none() {
+            snapshot.first = Some(RetainedStartRouteCandidate {
+                ticket, irp_id,
+                physical: continuation.pump.as_ref()
+                    .and_then(component_scheduler::HostedPumpRestore::child_work_identity),
+            });
+        }
+    });
+    snapshot
+}
+
 /// Copy the kept START owners before an undriven root gate prints them. A ticket is a selector,
 /// and the physical identity is an observation only; neither grants permission to redrive it.
 #[derive(Clone, Copy)]
