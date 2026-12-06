@@ -1088,3 +1088,7 @@ diagnosis-free failure.
 ## Authenticate The Stack Owner Before Calling A Frame An Overflow
 - A `STACK_FRAMES` constant may describe a spawned service, while the rootserver bootstrap maps a different stack. Before diagnosing overflow from an ELF frame size, identify the physical TCB running that path, its mapped stack interval, and measured remaining headroom. Compare the frame with the matching stack budget and caller chain; do not infer a root fault from an unrelated constant.
 - A smaller ELF frame can increase the live caller and callee total. In #628, extracting source Work advance reduced the caller frame but created a much larger helper frame. Measure the full live chain in its actual stack domain before imposing a zero-delta rule; prefer a simpler local diagnostic when measured headroom supports it.
+
+## Gate Diagnostic Collection At Its Observation Boundary
+- A read-only probe can still allocate and add work on paths where its final trace is suppressed. Pass a probe to a selected source runner only when the exact parent observation is active; keep normal non-observed progress free of snapshot allocation.
+- If one receipt covers different row types, name the generation by its row role and document each meaning. A Capture packet generation is not the Work source allocation generation, even when both fit in one numeric field.

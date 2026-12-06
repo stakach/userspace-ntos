@@ -38,13 +38,19 @@ fn nested_source_stall_names_the_selected_row_and_effect_state() {
             assert!(!source.contains(&format!("self.{field} = ")),
                 "{kind} Work may mutate {field}; post-only route receipt needs pre identity");
         }
+        assert!(source.contains("work.source_generation,"),
+            "{kind} Work row must use the native source generation");
+        assert!(source.contains("work.packet_generation,"),
+            "{kind} Capture row must use the packet generation");
     }
-    for field in ["source_generation", "route", "dispatch", "reply", "token",
+    for field in ["row_generation", "row-generation", "route", "dispatch", "reply", "token",
         "route.endpoint()", "route.badge()", "route.domain_generation", "route.executor",
         "before_flags", "after.flags", "before_phase", "after.phase", "reason",
-        "before_generation", "before_token", "identity-match(2-unavailable)"] {
+        "before_row_generation", "before_token", "identity-match(2-unavailable)"] {
         assert!(source_trace.contains(field), "source trace omits {field}");
     }
+    assert!(!source_trace.contains("source-generation/"),
+        "one label must not conflate Work source and Capture packet generations");
     assert!(source_trace.contains("hosted_connect_pending_reply_published"));
     assert!(source_trace.contains("[nested-source-owner]"));
     assert!(source_trace.contains("attempts: Vec<SourceNestedAttempt>"));
@@ -56,11 +62,24 @@ fn nested_source_stall_names_the_selected_row_and_effect_state() {
     assert!(source_trace.contains("attempted-indeterminate/sequence"));
     assert!(source_trace.contains("trace_stall(sequence, *attempt)"));
     assert!(!source_trace.contains("static mut"), "source witness must live on the child stack");
-    assert!(CHILD.contains("redrive_nested_hosted_file_work_with_probe(Some(&mut source_probe))"));
+    assert!(CHILD.contains("redrive_nested_hosted_file_work_with_probe(observe.then_some(&mut source_probe))"));
     assert!(CHILD.contains("source_probe.trace_indeterminate()"));
     assert!(CHILD.contains("NestedChildStep { outcome, source_witness_sequence }"));
     assert!(!CHILD.contains("NestedChildStep { outcome, source_probe }"),
         "heap witness must not enter the large resume frame");
+}
+
+#[test]
+fn source_probe_collection_requires_an_observed_connect_parent() {
+    let child = CHILD.split("pub(crate) unsafe fn drive_one_nested_file_child_step()").nth(1).unwrap()
+        .split("\nstatic NESTED_UNCERTAIN_RUNNER_SITE:").next().unwrap();
+    let observe = child.find("let observe = crate::driver_launch::hosted_connect_pending_reply_published()")
+        .expect("exact CONNECT observation gate");
+    let runner = child.find("redrive_nested_hosted_file_work_with_probe(observe.then_some(&mut source_probe))")
+        .expect("source receipt must not collect or allocate outside CONNECT observation");
+    assert!(observe < runner);
+    assert!(!child.contains("redrive_nested_hosted_file_work_with_probe(Some(&mut source_probe))"),
+        "an unconditional probe can allocate before trace_indeterminate discards it");
 }
 
 #[test]
