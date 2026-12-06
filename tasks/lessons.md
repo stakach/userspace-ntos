@@ -1079,3 +1079,7 @@ diagnosis-free failure.
 ## Follow The Pinned Cursor Through User32 And Physical Publication
 - A copied `WM_MOUSEMOVE` followed by no `NtUserDispatchMessage` did not prove Explorer skipped its WndProc. The pinned LiberNT `DispatchMessageW` calls `IntCallMessageProc` directly for a non-paint client window. Check the exact released user32 path before adding a kernel syscall diagnostic; remove a diagnostic when that path makes its absence expected.
 - The pinned Win32k `UserSetCursor` changes the current thread queue's cursor first. It updates the physical pointer only when the top-level window under the pointer belongs to that queue; RIT movement also selects a cursor from its hit-tested queue. `IntGetPhysicalCursor` may substitute APPSTARTING for an ARROW queue while the start-glass timer is active. Keep queue identity, physical selection and rendered frame as separate observations before assigning a cursor fault.
+
+## Keep Missing Service-Wait Evidence Distinct From A Mismatch
+- Acknowledgement of a retained ServiceWait is not proof that its holder can resume: the exact external token must be resumable and its route must retain a next Call. Check the full route, generation-bearing dispatch, Reply, and token before describing readiness.
+- A failed identity read, missing exact row, or duplicate row is uncertain evidence. Report `WrongIdentity` only when a successfully read identity explicitly differs. A bounded native probe must also record a typed holder whose wait key or route fails authentication instead of silently omitting it.

@@ -7,6 +7,63 @@ use nt_component_suspension::{
 };
 use nt_user_callback::{SharedPageCurrentHolder, SharedPageLeaseIdentity};
 
+/// Values only: route and dispatch must be exact generation-bearing identities supplied by
+/// their owner. A badge, lane index, or acknowledgement is insufficient authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceWaitReadinessIdentity<Route, Dispatch> {
+    pub route: Route,
+    pub dispatch: Dispatch,
+    pub reply: u64,
+    pub token: u64,
+}
+
+/// Read-only observations of the ServiceWait retaining the current shared-page holder.
+/// `None` means observation failed, not that the wait or Call is absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceWaitReadinessEvidence<Route, Dispatch> {
+    pub expected: ServiceWaitReadinessIdentity<Route, Dispatch>,
+    /// `Ok(Some(identity))` is an observed exact owner; absence or a failed read is uncertain.
+    pub observed: Result<Option<ServiceWaitReadinessIdentity<Route, Dispatch>>, ()>,
+    pub acknowledged: Option<bool>,
+    pub can_resume: Option<bool>,
+    pub next_call: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ServiceWaitReadiness {
+    WrongIdentity = 0,
+    Uncertain = 1,
+    AwaitingAcknowledgement = 2,
+    ExternalNotResumable = 3,
+    NextCallAbsent = 4,
+    Ready = 5,
+}
+
+impl<Route: Eq, Dispatch: Eq> ServiceWaitReadinessEvidence<Route, Dispatch> {
+    pub fn classify(&self) -> ServiceWaitReadiness {
+        match self.observed.as_ref() {
+            Ok(Some(actual)) if actual != &self.expected =>
+                return ServiceWaitReadiness::WrongIdentity,
+            Ok(Some(_)) => {},
+            Ok(None) | Err(_) => return ServiceWaitReadiness::Uncertain,
+        }
+        let (Some(acknowledged), Some(can_resume), Some(next_call)) =
+            (self.acknowledged, self.can_resume, self.next_call) else {
+                return ServiceWaitReadiness::Uncertain;
+            };
+        if !acknowledged {
+            ServiceWaitReadiness::AwaitingAcknowledgement
+        } else if !can_resume {
+            ServiceWaitReadiness::ExternalNotResumable
+        } else if !next_call {
+            ServiceWaitReadiness::NextCallAbsent
+        } else {
+            ServiceWaitReadiness::Ready
+        }
+    }
+}
+
 /// The physical child admission and nested parent whose selected Receive is blocked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReceivePageProgressKey {
