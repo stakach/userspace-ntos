@@ -18,6 +18,17 @@ fn source_trace() -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+fn observed_source_call() -> &'static str {
+    let child = CHILD.split("pub(crate) unsafe fn drive_one_nested_file_child_step()")
+        .nth(1).expect("nested child step")
+        .split("\nstatic NESTED_UNCERTAIN_RUNNER_SITE:").next().unwrap();
+    let start = child.find("redrive_nested_hosted_file_work_with_probe(")
+        .expect("nested source redrive");
+    let call = &child[start..];
+    let end = call.find(");").expect("nested source redrive call");
+    &call[..end + 2]
+}
+
 #[test]
 fn nested_source_stall_names_the_selected_row_and_effect_state() {
     let source_trace = source_trace();
@@ -62,7 +73,7 @@ fn nested_source_stall_names_the_selected_row_and_effect_state() {
     assert!(source_trace.contains("attempted-indeterminate/sequence"));
     assert!(source_trace.contains("trace_stall(sequence, *attempt)"));
     assert!(!source_trace.contains("static mut"), "source witness must live on the child stack");
-    assert!(CHILD.contains("redrive_nested_hosted_file_work_with_probe(observe.then_some(&mut source_probe))"));
+    assert!(observed_source_call().contains("observe.then_some(&mut source_probe)"));
     assert!(CHILD.contains("source_probe.trace_indeterminate()"));
     assert!(CHILD.contains("NestedChildStep { outcome, source_witness_sequence }"));
     assert!(!CHILD.contains("NestedChildStep { outcome, source_probe }"),
@@ -75,7 +86,10 @@ fn source_probe_collection_requires_an_observed_connect_parent() {
         .split("\nstatic NESTED_UNCERTAIN_RUNNER_SITE:").next().unwrap();
     let observe = child.find("let observe = crate::driver_launch::hosted_connect_pending_reply_published()")
         .expect("exact CONNECT observation gate");
-    let runner = child.find("redrive_nested_hosted_file_work_with_probe(observe.then_some(&mut source_probe))")
+    let call = observed_source_call();
+    assert!(call.contains("observe.then_some(&mut source_probe)"),
+        "source receipt must retain the CONNECT observation gate");
+    let runner = child.find(call)
         .expect("source receipt must not collect or allocate outside CONNECT observation");
     assert!(observe < runner);
     assert!(!child.contains("redrive_nested_hosted_file_work_with_probe(Some(&mut source_probe))"),
