@@ -9124,7 +9124,7 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     // A nested pass can itself enter another child pass. Preserve that pass's diagnostic slot.
     let outer_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(0, Ordering::AcqRel);
     let mut source_probe = crate::driver_launch::SourceNestedAttemptProbe::new();
-    let (pass, progressed) = redrive_nested_hosted_file_work_with_probe(Some(&mut source_probe));
+    let (pass, progressed) = redrive_nested_hosted_file_work_with_probe(observe.then_some(&mut source_probe));
     let uncertain_site = NESTED_UNCERTAIN_RUNNER_SITE.swap(outer_site, Ordering::AcqRel);
     trace_nested_child_selection(1, u64::from(progressed));
     trace_nested_child_readiness(2);

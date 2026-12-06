@@ -25,7 +25,8 @@ pub(super) struct SourceNestedOwner {
     pub(super) row_kind: u64,
     /// Vector index is a location hint only. Token and generation identify the source.
     pub(super) slot: u64,
-    pub(super) source_generation: u64,
+    /// Work: native source allocation generation. Capture: request packet generation.
+    pub(super) row_generation: u64,
     pub(super) route: nt_component_suspension::peer_registry::PeerRoute,
     pub(super) dispatch: nt_component_suspension::LaneDispatchIdentity,
     pub(super) reply: u64,
@@ -38,13 +39,13 @@ pub(super) struct SourceNestedOwner {
 
 impl SourceNestedOwner {
     pub(super) fn new(
-        kind: SourceKind, row_kind: u64, slot: usize, source_generation: u64,
+        kind: SourceKind, row_kind: u64, slot: usize, row_generation: u64,
         route: nt_component_suspension::peer_registry::PeerRoute,
         dispatch: nt_component_suspension::LaneDispatchIdentity,
         reply: u64, token: u64, phase: u64, flags: u64,
     ) -> Self {
         Self {
-            kind, row_kind, slot: slot as u64, source_generation,
+            kind, row_kind, slot: slot as u64, row_generation,
             route, dispatch, reply, token, phase, flags,
         }
     }
@@ -55,7 +56,7 @@ struct SourceNestedAttempt {
     owner: SourceNestedOwner,
     /// 1 = before the attempt, 2 = after. A Work row does not retain pre-effect identity.
     owner_side: u64,
-    before_generation: u64,
+    before_row_generation: u64,
     before_token: u64,
     before_phase: u64,
     before_flags: u64,
@@ -93,12 +94,12 @@ impl SourceNestedAttemptProbe {
     ) {
         self.push_attempt(SourceNestedAttempt {
             owner: before, owner_side: 1,
-            before_generation: before.source_generation, before_token: before.token,
+            before_row_generation: before.row_generation, before_token: before.token,
             before_phase: before.phase,
             before_flags: before.flags, after_phase: after.phase, after_flags: after.flags, reason,
             identity_match: u64::from(before.kind as u64 == after.kind as u64
                 && before.row_kind == after.row_kind
-                && before.source_generation == after.source_generation
+                && before.row_generation == after.row_generation
                 && before.route == after.route && before.dispatch == after.dispatch
                 && before.reply == after.reply && before.token == after.token),
         });
@@ -109,13 +110,13 @@ impl SourceNestedAttemptProbe {
     #[inline(never)]
     pub(super) fn record_work(
         &mut self, after: SourceNestedOwner, before_flags: u64,
-        before_generation: u64, before_token: u64, reason: StallReason,
+        before_row_generation: u64, before_token: u64, reason: StallReason,
     ) {
         self.push_attempt(SourceNestedAttempt {
-            owner: after, owner_side: 2, before_generation, before_token,
+            owner: after, owner_side: 2, before_row_generation, before_token,
             before_phase: 0, before_flags, after_phase: after.phase,
             after_flags: after.flags, reason,
-            identity_match: if before_generation == after.source_generation
+            identity_match: if before_row_generation == after.row_generation
                 && before_token == after.token { 2 } else { 0 },
         });
     }
@@ -170,16 +171,16 @@ impl SourceNestedAttemptProbe {
 
 fn trace_stall(sequence: u64, attempt: SourceNestedAttempt) {
     let owner = attempt.owner;
-    crate::print_str(b"[nested-source-owner] sequence/owner-side(1-before-2-after)/kind/row/slot/source-generation/route-endpoint/badge/domain/domain-gen/executor/route-lane/gen/dispatch-lane/gen/epoch/reply/token/before-generation/before-token/before-phase/after-phase/before-flags/after-flags/reason/identity-match(2-unavailable)=");
+    crate::print_str(b"[nested-source-owner] sequence/owner-side(1-before-2-after)/kind/row/slot/row-generation/route-endpoint/badge/domain/domain-gen/executor/route-lane/gen/dispatch-lane/gen/epoch/reply/token/before-row-generation/before-token/before-phase/after-phase/before-flags/after-flags/reason/identity-match(2-unavailable)=");
     let route = owner.route.identity();
     let values = [
         sequence, attempt.owner_side, owner.kind as u64, owner.row_kind, owner.slot,
-        owner.source_generation, owner.route.endpoint(), owner.route.badge(),
+        owner.row_generation, owner.route.endpoint(), owner.route.badge(),
         route.domain, route.domain_generation, route.executor,
         u64::from(route.lane.index), route.lane.generation,
         u64::from(owner.dispatch.lane().index), owner.dispatch.lane().generation,
         owner.dispatch.epoch(), owner.reply, owner.token,
-        attempt.before_generation, attempt.before_token,
+        attempt.before_row_generation, attempt.before_token,
         attempt.before_phase, attempt.after_phase, attempt.before_flags, attempt.after_flags,
         attempt.reason as u64, attempt.identity_match,
     ];
