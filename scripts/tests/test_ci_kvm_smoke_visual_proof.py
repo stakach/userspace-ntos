@@ -718,6 +718,53 @@ class VisualProofTests(unittest.TestCase):
             covered.write_bytes(gzip.decompress(covered_fixture.read_bytes()))
             self.assertFalse(partial_ocr(covered).passed)
 
+    def test_saved_start_edit_with_only_sea_retains_visual_identity(self):
+        # KVM 47667444654: a real bordered edit and search icon were visible
+        # before its placeholder finished painting; a startup console covered
+        # the menu in the following two probes. No search click was sent.
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            (7, "14867c510678ea086608de71c094446a6b56c5e08cfc2b5df3c69803f5b3f917", True),
+            (8, "ff980b32f4f45e983bfe6b0aee408a03cfd7d108ee0cc004fac10d96b722f0b3", False),
+            (9, "54a8262403c2894c9e6e12ad2fa82e805aee43e947c5b1fa63e833d4ec46bfb2", False),
+        )
+
+        def sparse_proof(image):
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                ocr.return_value = subprocess.CompletedProcess([], 0, "Sea\n", "")
+                return prove_start_menu_search_box(image)
+
+        with tempfile.TemporaryDirectory() as directory:
+            for number, digest, visible in cases:
+                with self.subTest(probe=number):
+                    image = Path(directory) / f"probe-{number}.ppm"
+                    image.write_bytes(gzip.decompress((fixtures / f"start_menu_probe0{number}_47667444654.ppm.gz").read_bytes()))
+                    self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+                    proof = sparse_proof(image)
+                    self.assertEqual(proof.passed, visible, proof.error)
+                    self.assertEqual(proof.search_rect,
+                                     (12, 694, 239, 724) if visible else None)
+                    self.assertEqual(proof.image_sha256, digest)
+
+            original = (Path(directory) / "probe-7.ppm").read_bytes()
+            header = original.split(b"\n", 3)
+            for label, rectangle, color in (
+                ("blank-placeholder", (18, 699, 208, 717), (30, 30, 30)),
+                ("missing-search-icon", (217, 699, 234, 718), (30, 30, 30)),
+                ("broken-border", (12, 694, 239, 695), (43, 43, 43)),
+                ("covered-click", (95, 706, 106, 707), (200, 10, 10)),
+            ):
+                with self.subTest(mutation=label):
+                    pixels = bytearray(header[3])
+                    left, top, right, bottom = rectangle
+                    for y in range(top, bottom):
+                        for x in range(left, right):
+                            offset = (y * 1024 + x) * 3
+                            pixels[offset:offset + 3] = bytes(color)
+                    image = Path(directory) / f"{label}.ppm"
+                    image.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+                    self.assertFalse(sparse_proof(image).passed)
+
     def test_saved_shifted_start_search_edit_requires_its_real_visible_surface(self):
         # KVM 47460221596 probe 05: the full Start panel and search edit are
         # visible, but the edit moved from y678..707 to y694..723. The recorded
