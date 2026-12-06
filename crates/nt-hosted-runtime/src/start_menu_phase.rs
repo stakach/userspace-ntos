@@ -324,6 +324,22 @@ impl<const N: usize> StartMenuPhase<N> {
         }
     }
 
+    /// Whether a provisional call actually staged this exact candidate.
+    /// `observe_position` returns `None` for both a staged candidate and a refusal.
+    pub fn provisional_staged(&self, event: StartMenuPositionEvent) -> bool {
+        if !matches!(event.completion, StartMenuPositionCompletion::Provisional { value } if value != 0) {
+            return false;
+        }
+        self.active.iter().flatten().any(|row| {
+            row.request.owner == event.owner
+                && row.first_position.is_some_and(|candidate| {
+                    candidate.dispatch_id == event.position_dispatch_id
+                        && candidate.hwnd == event.positioned_hwnd
+                        && candidate.at_100ns <= event.at_100ns
+                })
+        })
+    }
+
     fn finish_position(
         &mut self,
         slot: usize,

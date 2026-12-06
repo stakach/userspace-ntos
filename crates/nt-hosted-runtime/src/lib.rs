@@ -37,6 +37,7 @@ mod hosted_install_pipe_diagnostic;
 mod installer_syscall_span;
 mod root_service_gap;
 mod start_menu_phase;
+mod start_menu_window_witness;
 mod start_thread_call_timing;
 mod root_gap_route;
 mod setup_owner_census;
@@ -101,6 +102,9 @@ pub use root_service_gap::{CounterDelta, HotIoCost, HotProcessCost, HotProcessDe
 pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPositionCompletion,
     StartMenuPositionEvent, StartMenuPositionObservation, StartMenuRequest,
     StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow};
+pub use start_menu_window_witness::{WindowWitness, WindowWitnessCell, WindowWitnessKey,
+    WindowWitnessKind, WitnessPublish, WitnessTakeRefusal, RolePositionRefusal,
+    observe_role_position};
 pub use start_thread_call_timing::{CallToken, HandlerState, OpenCallObservation, OpenCallPhase, ReplyKey, ReplyReceipt, ReplyToPositionGap, SettledState,
     StartCallEnvelope, StartThreadCallTiming, TimingInterval, TimingIntervalKind, TimingRefusal,
     TimingSnapshot};
