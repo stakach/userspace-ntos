@@ -52,8 +52,9 @@ pub(super) unsafe fn page_busy_turn(
     blocker: crate::spawn_hosts::shared_ingress::owner::runtime::ReceivePageBlocker,
 ) -> Turn {
     use nt_user_host::receive_page_progress::ReceivePageProgressDecision as Decision;
-    let decision = match crate::component_resume::progress_receive_page_holder(handler) {
-        Some((before, after)) => ingress.receive_page_progress.observe(blocker, before, after),
+    let pass = crate::component_resume::progress_receive_page_holder(handler);
+    let decision = match pass.as_ref() {
+        Some(pass) => ingress.receive_page_progress.observe(blocker, pass.before, pass.after),
         None => Decision::NoProgress,
     };
     if matches!(decision, Decision::Retry | Decision::PageClear) {
@@ -82,6 +83,9 @@ pub(super) unsafe fn page_busy_turn(
     print_str(state); print_str(b"/"); print_u64(dispatch);
     print_str(b"/"); print_u64(lane); print_str(b"/"); print_u64(generation);
     print_str(b"\n");
+    if let Some(pass) = pass.as_ref() {
+        crate::component_resume::trace_receive_page_holder_final(pass);
+    }
     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
     exit.stop_ssn = 0;
     exit.record(b"receive-page-holder-retained");
