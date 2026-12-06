@@ -29,6 +29,7 @@ pub mod pending_caller;
 pub mod hosted_return_target;
 pub mod receive_child_barrier;
 pub mod receive_page_progress;
+pub mod root_source_stack_headroom;
 pub mod receive_page_claim_owner;
 #[cfg(test)]
 mod receive_page_progress_tests;

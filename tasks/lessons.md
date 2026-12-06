@@ -1092,3 +1092,4 @@ diagnosis-free failure.
 ## Gate Diagnostic Collection At Its Observation Boundary
 - A read-only probe can still allocate and add work on paths where its final trace is suppressed. Pass a probe to a selected source runner only when the exact parent observation is active; keep normal non-observed progress free of snapshot allocation.
 - If one receipt covers different row types, name the generation by its row role and document each meaning. A Capture packet generation is not the Work source allocation generation, even when both fit in one numeric field.
+- Keep a value-only stack diagnostic scoped to one authenticated selection and one sample. Do not pass prior witness history into the measurement contract just to suppress repeated logs; if needed, keep a bounded duplicate policy at the caller that emits the trace.

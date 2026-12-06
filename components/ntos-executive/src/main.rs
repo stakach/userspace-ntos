@@ -29750,6 +29750,11 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         park();
     }
     IMAGE_FRAMES_COUNT.store(image_frame_count, Ordering::Relaxed);
+    if !driver_launch::initialize_root_source_stack_map(
+        bootinfo as u64, img.end - img.start, image_frame_count,
+    ) {
+        print_str(b"[root-source-stack] mapped root stack unavailable\n");
+    }
     print_str(b"[boot] root cspace size-bits=");
     print_u64(bi.init_thread_cnode_size_bits);
     print_str(b" empty=");
