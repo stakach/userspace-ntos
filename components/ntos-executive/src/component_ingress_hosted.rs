@@ -3117,6 +3117,25 @@ pub(crate) unsafe fn receive_child_pending() -> bool {
     })
 }
 
+/// The selected child whose acknowledged syscall is blocked by the shared page. A different
+/// pending Receive cannot authorize holder-only ingress while this parent remains parked.
+pub(crate) unsafe fn receive_child_pending_exact(
+    key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
+) -> bool {
+    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
+        row.delivered
+            && row.admission == key.child
+            && row.recycled.as_ref().is_some_and(|call| call.reply() == key.child.reply())
+            && row.completion == Some(Completion::Acknowledged)
+            && row.receive_settlement.as_ref().is_some_and(|receive| {
+                !receive.transferred
+                    && receive.rejected.is_none()
+                    && receive.barrier.admission_key() == key.child
+                    && receive.parent.as_ref().is_some_and(|parent| parent.identity() == key.parent)
+            })
+    })
+}
+
 pub(crate) unsafe fn receive_child_is_current(binding: Binding, reply: u64) -> bool {
     (&*core::ptr::addr_of!(CALLS))
         .iter()

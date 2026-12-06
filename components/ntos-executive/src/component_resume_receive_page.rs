@@ -163,6 +163,28 @@ pub(crate) struct ReceivePageHolderPass {
     terminal_drained: u64,
 }
 
+/// Select only the active page holder's exact acknowledged ServiceWait. The common selector
+/// rechecks its physical route, dispatch, Reply, token and retained next Call before moving
+/// the external token; no other ready lane can run under the selected Receive child.
+unsafe fn select_exact_page_holder_service_wait() -> bool {
+    let nt_user_callback::SharedPageCurrentHolder::Active(identity) =
+        crate::win32k_shared_page_authority::current_holder() else { return false };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let Some(frame) = lanes.top(identity.dispatch.lane).ok().flatten() else { return false };
+    if !matches!(frame.phase, nt_component_suspension::SuspensionPhase::Waiting)
+        || frame.owner.dispatch_id != identity.dispatch.dispatch_id
+    { return false; }
+    let ComponentNativeContinuation::Hosted(hosted) = frame.continuation else { return false };
+    if !pending_is_page_holder(hosted.pending, identity) { return false; }
+    let PendingComponentDispatch::ServiceWait(pending) = hosted.pending else { return false };
+    let yielded = pending.yielded;
+    if frame.key != nt_component_suspension::SuspensionKey::service_wait(yielded.token)
+        || yielded.route.identity().lane != identity.dispatch.lane
+        || lanes.active_dispatch_identity(identity.dispatch.lane) != Ok(Some(yielded.dispatch))
+    { return false; }
+    super::select_ready_service_wait(frame.key, frame.owner, yielded)
+}
+
 /// One selected, authenticated progress pass for the dispatch blocking a parked Receive's
 /// page. A different ready continuation can never run while the Receive parent is held.
 pub(crate) unsafe fn progress_receive_page_holder(
@@ -171,6 +193,7 @@ pub(crate) unsafe fn progress_receive_page_holder(
     let nt_user_callback::SharedPageCurrentHolder::Active(identity) =
         crate::win32k_shared_page_authority::current_holder() else { return None };
     let before = receive_page_holder_receipt(identity);
+    let _ = select_exact_page_holder_service_wait();
     let raw_top = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .top(identity.dispatch.lane).ok().flatten().map(|frame| {
             let (continuation_kind, pending_kind, reply_ready, client_ready, exact_pending) =
@@ -245,6 +268,49 @@ pub(crate) unsafe fn progress_receive_page_holder(
 /// Print the exact decision pass even when the sampled probe skipped this ordinal.
 pub(crate) unsafe fn trace_receive_page_holder_final(pass: &ReceivePageHolderPass) {
     print_receive_page_holder_probe(pass);
+}
+
+/// Authenticate the same page holder observed by the completed progress pass, then copy the
+/// exact pending-yield and ledger evidence for the bounded ingress permit. No wait is selected,
+/// no Call is received and no page or Reply authority moves here.
+pub(crate) unsafe fn page_holder_wait_evidence(
+    pass: &ReceivePageHolderPass,
+) -> Option<(
+    nt_user_host::receive_page_progress::ServiceWaitReadinessIdentity<
+        nt_component_suspension::peer_registry::PeerRoute,
+        nt_component_suspension::LaneDispatchIdentity,
+    >,
+    nt_user_host::receive_page_progress::ServiceWaitReadinessEvidence<
+        nt_component_suspension::peer_registry::PeerRoute,
+        nt_component_suspension::LaneDispatchIdentity,
+    >,
+)> {
+    use nt_user_host::receive_page_progress::ServiceWaitReadinessIdentity as Identity;
+    if receive_page_holder_receipt(pass.identity) != pass.after {
+        return None;
+    }
+    let frame = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .top(pass.identity.dispatch.lane).ok().flatten()?;
+    if frame.owner.dispatch_id != pass.identity.dispatch.dispatch_id
+        || !matches!(frame.phase, nt_component_suspension::SuspensionPhase::Waiting)
+    { return None; }
+    let ComponentNativeContinuation::Hosted(hosted) = frame.continuation else { return None };
+    if !pending_is_page_holder(hosted.pending, pass.identity) { return None; }
+    let PendingComponentDispatch::ServiceWait(pending) = hosted.pending else { return None };
+    let yielded = pending.yielded;
+    if frame.key != nt_component_suspension::SuspensionKey::service_wait(yielded.token)
+        || yielded.route.identity().lane != pass.identity.dispatch.lane
+        || (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+            .active_dispatch_identity(pass.identity.dispatch.lane) != Ok(Some(yielded.dispatch))
+    { return None; }
+    let expected = Identity {
+        route: yielded.route, dispatch: yielded.dispatch,
+        reply: yielded.reply, token: yielded.token,
+    };
+    let witness = crate::spawn_hosts::shared_ingress::owner::runtime::service_wait_page_holder_witness(
+        yielded.route, yielded.dispatch, yielded.reply, yielded.token,
+    );
+    Some((expected, witness.evidence))
 }
 
 /// Observation only: never select or resume a continuation from this printer.

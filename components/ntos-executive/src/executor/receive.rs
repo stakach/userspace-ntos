@@ -24,10 +24,14 @@ fn settle(
     match outcome {
         crate::executive_ingress::ReceiveOutcome::Message(message) => {
             ingress.receive_page_progress.clear();
+            ingress.receive_page_holder_ingress.clear();
+            ingress.pending_page_busy = None;
             ControlFlow::Continue(message)
         }
         crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
             ingress.receive_page_progress.clear();
+            ingress.receive_page_holder_ingress.clear();
+            ingress.pending_page_busy = None;
             ingress.receive_boundary = Some(boundary);
             ControlFlow::Break(Turn::Next)
         }
@@ -58,7 +62,24 @@ pub(super) unsafe fn page_busy_turn(
         None => Decision::NoProgress,
     };
     if matches!(decision, Decision::Retry | Decision::PageClear) {
+        ingress.pending_page_busy = Some(blocker);
         return Turn::Next;
+    }
+    if let Some(pass) = pass.as_ref() {
+        if let Some((yielded, evidence)) = crate::component_resume::page_holder_wait_evidence(pass) {
+            if let Some(permit) = ingress.receive_page_holder_ingress.permit(
+                blocker, pass.after, yielded, evidence,
+            ) {
+                match crate::executive_ingress::receive_page_holder_call(permit) {
+                    crate::executive_ingress::HolderCallCapture::Captured
+                    | crate::executive_ingress::HolderCallCapture::NotificationHandled => {
+                        ingress.pending_page_busy = Some(blocker);
+                        return Turn::Next;
+                    }
+                    crate::executive_ingress::HolderCallCapture::RetainedFailure => {}
+                }
+            }
+        }
     }
     use nt_user_callback::SharedPageCurrentHolder as Holder;
     let holder = crate::win32k_shared_page_authority::current_holder();

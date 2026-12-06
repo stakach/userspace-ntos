@@ -17,6 +17,72 @@ pub(crate) enum ReceiveOutcome {
     RetainedFailure,
 }
 
+pub(crate) enum HolderCallCapture {
+    /// The shared ingress owns a new physical Call. The exact wait selector decides whether
+    /// this was its next Call; foreign arrivals remain retained for their own owner.
+    Captured,
+    NotificationHandled,
+    RetainedFailure,
+}
+
+/// Wait for one physical Call while the acknowledged Receive child retains the root Reply and
+/// nested parent. This path cannot settle that child or deliver any other hosted syscall.
+pub(crate) unsafe fn receive_page_holder_call(
+    permit: nt_user_host::receive_page_progress::ReceivePageHolderIngressPermit,
+) -> HolderCallCapture {
+    use nt_user_host::receive_page_progress::ServiceWaitReadiness;
+    let (child, wait) = permit.into_parts();
+    if !runtime::receive_child_pending_exact(child)
+        || REPLY_MAIN_SLOT.load(Ordering::Relaxed) != child.child.reply()
+        || !runtime::owns_hosted_reply(child.child.reply())
+    {
+        return HolderCallCapture::RetainedFailure;
+    }
+    let current = runtime::service_wait_page_holder_witness(
+        wait.route, wait.dispatch, wait.reply, wait.token,
+    );
+    if current.evidence.expected != wait
+        || current.readiness != ServiceWaitReadiness::NextCallAbsent
+        || runtime::hold_snapshot().running.is_some()
+    {
+        return HolderCallCapture::RetainedFailure;
+    }
+    // One second per physical acquisition, with a separate finite per-child attempt budget.
+    // The timer is a real wake from the shared endpoint, not evidence of provider completion.
+    let deadline = monotonic_time_100ns().saturating_add(10_000_000);
+    if !crate::receive_child_pagein::prepare_holder_call_receive(deadline) {
+        return HolderCallCapture::RetainedFailure;
+    }
+    match runtime::receive(IngressExecutionOwner::Idle, ROOT_THREAD_CAP, true, false) {
+        Ok(runtime::Arrival::Call { .. } | runtime::Arrival::Hosted) => HolderCallCapture::Captured,
+        Ok(runtime::Arrival::Notification(message)) => {
+            match crate::receive_child_pagein::service_holder_call_notification(message.badge()) {
+                Ok(_) => HolderCallCapture::NotificationHandled,
+                Err(_) => HolderCallCapture::RetainedFailure,
+            }
+        }
+        Err(_) => HolderCallCapture::RetainedFailure,
+    }
+}
+
+/// Resume only the retained child settlement at the next root turn. In particular, do not
+/// release the old hosted Reply or issue another shared receive before the child is restored.
+pub(crate) unsafe fn retry_page_busy_boundary(
+    key: runtime::ReceivePageBlocker,
+) -> ReceiveOutcome {
+    if !runtime::receive_child_pending_exact(key)
+        || REPLY_MAIN_SLOT.load(Ordering::Relaxed) != key.child.reply()
+        || !runtime::owns_hosted_reply(key.child.reply())
+    {
+        return ReceiveOutcome::RetainedFailure;
+    }
+    match runtime::take_outer_boundary() {
+        Ok(Some(boundary)) => ReceiveOutcome::OuterBoundary(boundary),
+        Err(runtime::Error::PageBusy(blocker)) => ReceiveOutcome::PageBusy(blocker),
+        Ok(None) | Err(_) => ReceiveOutcome::RetainedFailure,
+    }
+}
+
 impl ReceiveOutcome {
     /// Bootstrap/isolated callers cannot own a parked hosted receive continuation.
     pub(crate) fn expect_message(self) -> (u64, u64, u64, u64, u64, u64) {

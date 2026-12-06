@@ -118,6 +118,9 @@ pub(super) struct Ingress {
     pub(super) receive_restore_step: Option<nt_user_host::physical_execution_restore::RestoreStep>,
     /// Finite retry budget bound to the exact blocked Receive child and parent.
     pub(super) receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate,
+    pub(super) receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate,
+    /// A held child must retry its settlement before the old event reaches maintenance again.
+    pub(super) pending_page_busy: Option<nt_user_host::receive_page_progress::ReceivePageProgressKey>,
     pub(super) root_add_device_turn: Option<RootAddDeviceTurn>,
     /// Exact START selected by one certified AddDevice no-entry refusal. This is
     /// selection metadata; the kept START row still owns its physical Reply.
