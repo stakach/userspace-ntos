@@ -156,7 +156,11 @@ unsafe fn sample_queue(
     };
     let result = queue_pin.as_ref().and_then(|_| {
         let cursor = read_volatile((queue + CURSOR_OBJECT_OFF) as *const u64);
-        let resource = sample_cursor_resource(cursor);
+        // Resource identity is needed for post-seal Start evidence only. Keep the
+        // pre-seal queue receipt cheap while USER is creating its cursor objects.
+        let resource = crate::boot_progress_sealed()
+            .then(|| sample_cursor_resource(cursor))
+            .flatten();
         (read_volatile((pti + THREADINFO_MESSAGE_QUEUE_OFF) as *const u64) == queue
             && read_volatile((queue + CURSOR_OBJECT_OFF) as *const u64) == cursor
             && exact_thread_index(pti, pi, pid, generation, tid) == Some(index)
