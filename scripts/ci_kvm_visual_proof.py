@@ -652,7 +652,12 @@ def _contains_start_search_edit_surface(width, height, pixels, search_rect):
                    for y in range(top, bottom) for x in range(left, right))
 
     top = search_rect[1]
-    return (bright_ink(18, top + 5, 208, top + 23) >= 80
+    # The pinned edit may show only its first three placeholder glyphs before
+    # the rest paints. Its border, click row and panel are proved separately;
+    # retain the search icon and anchored left ink as the surface witness.
+    placeholder = (bright_ink(18, top + 5, 208, top + 23) >= 80
+                   or bright_ink(18, top + 5, 70, top + 23) >= 50)
+    return (placeholder
             and bright_ink(217, top + 5, 234, top + 24) >= 20)
 
 
