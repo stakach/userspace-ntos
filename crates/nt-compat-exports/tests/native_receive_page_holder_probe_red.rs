@@ -11,13 +11,17 @@ fn no_progress_reports_the_exact_holder_owner_and_drive_evidence() {
         .and_then(|(_, body)| body.split_once("\n}\n").map(|(body, _)| body))
         .expect("exact holder progress pass");
     assert!(progress.contains("receive_page_holder_receipt(identity)"));
-    assert!(progress.contains("receive-page-holder-probe"),
-        "the final NoProgress needs one bounded owner receipt before semantic repair");
+    assert!(progress.contains("print_receive_page_holder_probe(&pass)"),
+        "the sampled owner receipt must use the shared printer");
+    let printer = HOLDER.split_once("unsafe fn print_receive_page_holder_probe(")
+        .and_then(|(_, body)| body.split_once("\n}\n").map(|(body, _)| body))
+        .expect("shared holder printer");
     for field in [
         "raw_top", "before.frame", "after.frame", "before.terminal", "after.terminal",
         "resume_found", "candidate_found", "run_hosted", "terminal_drained",
     ] {
-        assert!(progress.contains(field), "missing {field} from the owner probe");
+        assert!(printer.contains(field) || progress.contains(field),
+            "missing {field} from the owner probe");
     }
     assert!(progress.contains("trace_ordinal_sample("),
         "holder probing must stay bounded during a busy receive loop");

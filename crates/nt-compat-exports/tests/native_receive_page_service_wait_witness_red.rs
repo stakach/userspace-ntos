@@ -9,20 +9,24 @@ fn retained_page_probe_reports_exact_service_wait_readiness_without_resuming_it(
     let progress = HOLDER.split_once("pub(crate) unsafe fn progress_receive_page_holder(")
         .and_then(|(_, body)| body.split_once("\n}\n").map(|(body, _)| body))
         .expect("exact holder progress pass");
-    assert!(progress.contains("PendingComponentDispatch::ServiceWait(pending)"),
+    let printer = HOLDER.split_once("unsafe fn print_receive_page_holder_probe(")
+        .and_then(|(_, body)| body.split_once("\n}\n").map(|(body, _)| body))
+        .expect("shared holder printer");
+    assert!(printer.contains("PendingComponentDispatch::ServiceWait(pending)"),
         "read the typed ServiceWait from the exact page-holder frame");
-    assert!(progress.contains("pending_is_page_holder(hosted.pending, identity)"),
+    assert!(printer.contains("pending_is_page_holder(hosted.pending, pass.identity)"),
         "a lane or dispatch number alone cannot authorize the witness");
-    assert!(progress.contains("service_wait_page_holder_witness("));
-    assert!(progress.contains("SuspensionKey::service_wait(yielded.token)"));
-    assert!(progress.contains("[receive-page-service-wait] refused"),
+    assert!(printer.contains("service_wait_page_holder_witness("));
+    assert!(printer.contains("SuspensionKey::service_wait(yielded.token)"));
+    assert!(printer.contains("[receive-page-service-wait] refused"),
         "a typed holder with mismatched key or route needs an explicit refusal receipt");
     for field in ["yielded.route", "yielded.dispatch", "yielded.reply", "yielded.token",
                   "phase", "next_call", "can_resume"] {
-        assert!(progress.contains(field), "missing {field} from the bounded witness");
+        assert!(printer.contains(field), "missing {field} from the bounded witness");
     }
     assert!(progress.contains("trace_ordinal_sample(ordinal, 8)"),
         "readiness printing must share the bounded holder probe");
+    assert!(progress.contains("print_receive_page_holder_probe(&pass)"));
 
     let witness = SERVICES.split_once("pub(crate) unsafe fn service_wait_page_holder_witness(")
         .and_then(|(_, body)| body.split_once("\n}\n").map(|(body, _)| body))
