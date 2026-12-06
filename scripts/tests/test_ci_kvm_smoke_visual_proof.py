@@ -888,6 +888,51 @@ class VisualProofTests(unittest.TestCase):
             self.assertFalse(prove_same_start_search_surface(
                 visible, digest, covered).passed)
 
+    def test_boot2_pointer_mask_on_search_border_keeps_exact_surface(self):
+        # KVM 47657222346 boot 2 retained the menu/edit at both refused frames.
+        # The moving arrow changed one sampled border pixel at precheck 3
+        # (SHA a4f9d0720db5af46de14aff83542ddc1ac63f1340d7719acca7e2935834efa82)
+        # and the lower border plus adjacent outside pixel at aim 2
+        # (SHA 9e25337094775bb4dcb7415e9f762779ac760f71d1de3f9c32f79da724e5e6c6).
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_menu_partial_47109683574.ppm.gz")
+        frame = gzip.decompress(fixture.read_bytes())
+        header = frame.split(b"\n", 3)
+        digest = hashlib.sha256(frame).hexdigest()
+
+        def changed_pixel(pixels, x, y, color):
+            offset = (y * 1024 + x) * 3
+            pixels[offset:offset + 3] = bytes((color, color, color))
+
+        with tempfile.TemporaryDirectory() as directory:
+            visible = Path(directory) / "visible.ppm"
+            visible.write_bytes(frame)
+            for name, changes in (
+                ("upper-arrow", ((200, 678, 213),)),
+                ("lower-arrow", ((100, 707, 12), (100, 708, 19))),
+            ):
+                with self.subTest(mask=name):
+                    pixels = bytearray(header[3])
+                    for x, y, color in changes:
+                        changed_pixel(pixels, x, y, color)
+                    masked = Path(directory) / f"{name}.ppm"
+                    masked.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+                    self.assertIsNone(ci_kvm_visual_proof.locate_start_search_edit(
+                        1024, 768, pixels))
+                    proof = prove_same_start_search_surface(visible, digest, masked)
+                    self.assertTrue(proof.passed, proof.error)
+                    self.assertEqual(proof.search_rect, (12, 678, 239, 708))
+
+            pixels = bytearray(header[3])
+            changed_pixel(pixels, 200, 678, 213)
+            changed_pixel(pixels, 160, 678, 213)
+            doubled = Path(directory) / "double-border-change.ppm"
+            doubled.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+            self.assertFalse(prove_same_start_search_surface(
+                visible, digest, doubled).passed)
+            self.assertFalse(prove_same_start_search_surface(
+                visible, "stale digest", doubled).passed)
+
     def test_start_menu_crop_cannot_replace_missing_menu_or_placeholder(self):
         frame = b"P6\n1 1\n255\n\0\0\0"
         with tempfile.TemporaryDirectory() as directory:
