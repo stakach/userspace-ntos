@@ -184,6 +184,7 @@ pub(super) unsafe fn admit<'a>(
         match outcome {
             crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
                 lp.ingress.receive_page_progress.clear();
+                lp.ingress.receive_page_holder_ingress.clear();
                 lp.ingress.receive_boundary = Some(boundary);
                 return ControlFlow::Break(Turn::Next);
             }

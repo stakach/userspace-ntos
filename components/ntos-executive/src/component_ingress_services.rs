@@ -309,6 +309,9 @@ pub(crate) struct ServiceWaitPageHolderWitness {
     pub(crate) can_resume: Option<bool>,
     pub(crate) next_call: Option<bool>,
     pub(crate) readiness: nt_user_host::receive_page_progress::ServiceWaitReadiness,
+    pub(crate) evidence: nt_user_host::receive_page_progress::ServiceWaitReadinessEvidence<
+        PeerRoute, LaneDispatchIdentity,
+    >,
 }
 
 pub(crate) unsafe fn service_wait_page_holder_witness(
@@ -341,8 +344,9 @@ pub(crate) unsafe fn service_wait_page_holder_witness(
     }).flatten();
     let next_call = exact_owner.then(|| next_message(route).ok().map(|message| message.is_some()))
         .flatten();
-    let readiness = Evidence { expected, observed, acknowledged, can_resume, next_call }.classify();
-    ServiceWaitPageHolderWitness { phase, exact_rows, can_resume, next_call, readiness }
+    let evidence = Evidence { expected, observed, acknowledged, can_resume, next_call };
+    let readiness = evidence.classify();
+    ServiceWaitPageHolderWitness { phase, exact_rows, can_resume, next_call, readiness, evidence }
 }
 
 unsafe fn wait_exact(

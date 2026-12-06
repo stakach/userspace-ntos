@@ -2,8 +2,9 @@
 //! A returned native pump is not itself proof that the page holder advanced.
 
 use nt_component_suspension::{
-    ExternalAdmissionKey, LaneHandle, NestedExecutionIdentity, SuspensionCaller, SuspensionKey,
-    SuspensionOwner, TerminalIdentity, TerminalPhase,
+    peer_registry::PeerRoute, ExternalAdmissionKey, LaneDispatchIdentity, LaneHandle,
+    NestedExecutionIdentity, SuspensionCaller, SuspensionKey, SuspensionOwner, TerminalIdentity,
+    TerminalPhase,
 };
 use nt_user_callback::{SharedPageCurrentHolder, SharedPageLeaseIdentity};
 
@@ -69,6 +70,82 @@ impl<Route: Eq, Dispatch: Eq> ServiceWaitReadinessEvidence<Route, Dispatch> {
 pub struct ReceivePageProgressKey {
     pub parent: NestedExecutionIdentity,
     pub child: ExternalAdmissionKey,
+}
+
+/// One opportunity to acquire the exact page holder's next physical Call. The native adapter
+/// must revalidate the route and Reply before any receive or scheduler effect.
+#[must_use = "the selected child and ServiceWait stay retained until the exact next Call arrives"]
+pub struct ReceivePageHolderIngressPermit {
+    child: ReceivePageProgressKey,
+    wait: ServiceWaitReadinessIdentity<PeerRoute, LaneDispatchIdentity>,
+}
+
+impl ReceivePageHolderIngressPermit {
+    pub fn into_parts(self) -> (
+        ReceivePageProgressKey,
+        ServiceWaitReadinessIdentity<PeerRoute, LaneDispatchIdentity>,
+    ) {
+        (self.child, self.wait)
+    }
+}
+
+/// Bounds physical ingress acquisition attempts for one selected Receive child independently
+/// of the holder's frame-progress budget.
+#[derive(Default)]
+pub struct ReceivePageHolderIngressGate {
+    child: Option<ReceivePageProgressKey>,
+    attempts: u8,
+}
+
+pub const MAX_HOLDER_INGRESS_ACQUISITIONS: u8 = 16;
+
+impl ReceivePageHolderIngressGate {
+    pub const fn new() -> Self {
+        Self { child: None, attempts: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.child = None;
+        self.attempts = 0;
+    }
+
+    pub fn permit(
+        &mut self,
+        child: ReceivePageProgressKey,
+        holder: ReceivePageProgressReceipt,
+        // The authenticated pending-yield identity may name a different physical domain
+        // than the holder frame's logical provider owner.
+        yielded: ServiceWaitReadinessIdentity<PeerRoute, LaneDispatchIdentity>,
+        wait: ServiceWaitReadinessEvidence<PeerRoute, LaneDispatchIdentity>,
+    ) -> Option<ReceivePageHolderIngressPermit> {
+        let SharedPageCurrentHolder::Active(page) = holder.holder else { return None };
+        let frame = holder.frame?;
+        let identity = wait.expected;
+        if wait.classify() != ServiceWaitReadiness::NextCallAbsent
+            || identity != yielded
+            || holder.terminal.is_some()
+            || !holder.is_exact_for(page)
+            || frame.phase != ReceivePageFramePhase::Waiting
+            || frame.admission_sequence == 0
+            || frame.key != SuspensionKey::service_wait(identity.token)
+            || identity.route.identity().lane != frame.lane
+            || identity.dispatch.lane() != frame.lane
+            || identity.dispatch.epoch() == 0
+            || identity.reply == 0
+            || identity.token == 0
+        {
+            return None;
+        }
+        if self.child != Some(child) {
+            self.child = Some(child);
+            self.attempts = 0;
+        }
+        if self.attempts == MAX_HOLDER_INGRESS_ACQUISITIONS {
+            return None;
+        }
+        self.attempts += 1;
+        Some(ReceivePageHolderIngressPermit { child, wait: identity })
+    }
 }
 
 /// The exact top frame selected for the current page holder. Sequence distinguishes re-arms
