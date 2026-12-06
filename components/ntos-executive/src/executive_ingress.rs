@@ -25,6 +25,14 @@ pub(crate) enum HolderCallCapture {
     RetainedFailure,
 }
 
+/// The ACKed child has moved to the hosted ingress ledger while its root selector is parked.
+/// A nonzero main selector belongs to another root event and cannot authorize holder ingress.
+unsafe fn owns_parked_receive_child(key: runtime::ReceivePageBlocker) -> bool {
+    runtime::receive_child_pending_exact(key)
+        && runtime::owns_hosted_reply(key.child.reply())
+        && REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0
+}
+
 /// Wait for one physical Call while the acknowledged Receive child retains the root Reply and
 /// nested parent. This path cannot settle that child or deliver any other hosted syscall.
 pub(crate) unsafe fn receive_page_holder_call(
@@ -32,10 +40,7 @@ pub(crate) unsafe fn receive_page_holder_call(
 ) -> HolderCallCapture {
     use nt_user_host::receive_page_progress::ServiceWaitReadiness;
     let (child, wait) = permit.into_parts();
-    if !runtime::receive_child_pending_exact(child)
-        || REPLY_MAIN_SLOT.load(Ordering::Relaxed) != child.child.reply()
-        || !runtime::owns_hosted_reply(child.child.reply())
-    {
+    if !owns_parked_receive_child(child) {
         return HolderCallCapture::RetainedFailure;
     }
     let current = runtime::service_wait_page_holder_witness(
@@ -70,10 +75,7 @@ pub(crate) unsafe fn receive_page_holder_call(
 pub(crate) unsafe fn retry_page_busy_boundary(
     key: runtime::ReceivePageBlocker,
 ) -> ReceiveOutcome {
-    if !runtime::receive_child_pending_exact(key)
-        || REPLY_MAIN_SLOT.load(Ordering::Relaxed) != key.child.reply()
-        || !runtime::owns_hosted_reply(key.child.reply())
-    {
+    if !owns_parked_receive_child(key) {
         return ReceiveOutcome::RetainedFailure;
     }
     match runtime::take_outer_boundary() {
