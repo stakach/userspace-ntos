@@ -4371,6 +4371,19 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             dispatch.status,
         );
     }
+    if dispatch.ssn == 0x1077 && dispatch.status != 0
+        && live_gui_caller_role(nt_handler, dispatch.logical_caller, completion_pi)
+            == Some(nt_exe_image::HostedProcessRole::InteractiveShell)
+        && dispatch.dispatch_return
+            .and_then(nt_user_callback::DispatchReturn::handler_value) == Some(dispatch.status)
+    {
+        if let Some(context) = dispatch.dispatch_context.filter(|context| context.dispatch_id != 0) {
+            start_menu_latency_trace::settled_window_creation(
+                nt_handler, dispatch.logical_caller, completion_pi, completion_tid,
+                completion_badge, dispatch.status, context.dispatch_id,
+            );
+        }
+    }
     if dispatch.ssn == NTUSER_SET_WINDOW_POS_SSN {
         let original = dispatch.logical_caller;
         let (pi, tid, badge) = original.map(|caller| (

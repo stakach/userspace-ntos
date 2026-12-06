@@ -3,11 +3,12 @@
 //! the observed HWNDs are evidence, never authority for a window action.
 
 use crate::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 use nt_hosted_runtime::{
     CallToken, HandlerState, OpenCallPhase, ReplyKey, ReplyReceipt, RuntimeSample, SettledState, SpanOwner, StartMenuPhase,
     StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuPositionObservation,
-    StartMenuRequest, StartThreadCallTiming, TimingIntervalKind, TimingRefusal, TimingSnapshot,
+    StartMenuRequest, StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow,
+    StartThreadCallTiming, TimingIntervalKind, TimingRefusal, TimingSnapshot,
 };
 
 const RUNTIME_ROWS: usize = 4;
@@ -36,6 +37,8 @@ struct RuntimeRow {
 // The executive's root event loop is the sole owner. Neither observation invokes a
 // provider, retains a Reply, or holds a borrow across a nested callback.
 static mut PHASES: StartMenuPhase<RUNTIME_ROWS> = StartMenuPhase::new();
+static mut MENU_PHASES: StartMenuPhase<RUNTIME_ROWS> = StartMenuPhase::new();
+static mut MENU_ROLES: StartMenuWindowRoles<RUNTIME_ROWS> = StartMenuWindowRoles::new();
 static mut RUNTIME: [Option<RuntimeRow>; RUNTIME_ROWS] = [None; RUNTIME_ROWS];
 static mut CALL_TIMING: StartThreadCallTiming<CALL_SLOTS, CALL_TOP> = StartThreadCallTiming::new();
 // Root-owned diagnostic correlation only. A numeric Reply cap selects an observed
@@ -46,6 +49,64 @@ static POSITION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static CALL_ORDINALS: AtomicU64 = AtomicU64::new(0);
 static CALL_TIMING_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static CALL_CAPACITY_CENSUS_PRINTED: AtomicU64 = AtomicU64::new(0);
+
+/// A value-only provider observation. The provider resolves the live USER entry and atom
+/// classes while it owns their address space; root accepts it only for the exact completed
+/// dispatch and validated logical caller. No provider pointer is dereferenced by root.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum WindowWitnessKind { Creation, Position }
+
+#[derive(Clone, Copy)]
+pub(crate) struct WindowWitness {
+    pub kind: WindowWitnessKind,
+    pub dispatch_id: u64,
+    pub pi: u32,
+    pub process_generation: u64,
+    pub tid: u64,
+    pub canonical_hwnd: u64,
+    pub native_window: u64,
+    pub canonical_tray_hwnd: u64,
+    pub class_name: [u16; 32],
+    pub class_len: u8,
+    pub tray_class_name: [u16; 32],
+    pub tray_class_len: u8,
+}
+
+struct WindowWitnessSlot {
+    busy: AtomicBool,
+    value: UnsafeCell<Option<WindowWitness>>,
+}
+unsafe impl Sync for WindowWitnessSlot {}
+impl WindowWitnessSlot {
+    const fn new() -> Self {
+        Self { busy: AtomicBool::new(false), value: UnsafeCell::new(None) }
+    }
+}
+const WINDOW_WITNESS_SLOTS: usize = 16;
+static WINDOW_WITNESSES: [WindowWitnessSlot; WINDOW_WITNESS_SLOTS] =
+    [const { WindowWitnessSlot::new() }; WINDOW_WITNESS_SLOTS];
+
+/// A collision may lose diagnostic coverage, never a window action or Reply. The exact
+/// dispatch check on take refuses a replaced witness instead of joining two windows.
+pub(crate) fn publish_window_witness(witness: WindowWitness) {
+    let slot = &WINDOW_WITNESSES[witness.dispatch_id as usize % WINDOW_WITNESS_SLOTS];
+    if slot.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    unsafe { *slot.value.get() = Some(witness); }
+    slot.busy.store(false, Ordering::Release);
+}
+
+fn take_window_witness(dispatch_id: u64, kind: WindowWitnessKind) -> Option<WindowWitness> {
+    let slot = &WINDOW_WITNESSES[dispatch_id as usize % WINDOW_WITNESS_SLOTS];
+    slot.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+    let value = unsafe { &mut *slot.value.get() };
+    let exact = value.as_ref().is_some_and(|witness|
+        witness.dispatch_id == dispatch_id && witness.kind == kind);
+    let result = if exact { value.take() } else { None };
+    slot.busy.store(false, Ordering::Release);
+    result
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct StartCallTimingToken {
@@ -879,6 +940,7 @@ pub(crate) fn copied_back_request(
     if !unsafe { (&mut *core::ptr::addr_of_mut!(PHASES)).arm(request) } {
         return;
     }
+    let _ = unsafe { (&mut *core::ptr::addr_of_mut!(MENU_PHASES)).arm(request) };
     if let Some(slot) = unsafe {
         (&*core::ptr::addr_of!(RUNTIME))
             .iter()
@@ -923,6 +985,73 @@ pub(crate) fn copied_back_request(
             print_str(b"/");
         }
         print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+fn exact_window_owner(
+    handler: &ExecNtHandler,
+    logical_caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize, tid: u64, badge: u64,
+) -> Option<SpanOwner> {
+    let caller = logical_caller?;
+    if caller.pi() != pi
+        || u64::from(caller.thread().thread_id()) != tid
+        || caller.badge() != badge
+        || !handler.validate_provider_logical_caller(caller)
+        || handler.capture_process_identity(pi) != Some(caller.process())
+    {
+        return None;
+    }
+    let owner = handler.observed_span_owner(pi, tid, badge)?;
+    (caller.process().generation
+        == nt_user_host::process_identity::ProcessGeneration::Hosted(owner.process_generation)
+        && caller.thread().generation() == owner.thread_generation).then_some(owner)
+}
+
+fn class_equals(units: &[u16], ascii: &[u8]) -> bool {
+    units.len() == ascii.len() && units.iter().zip(ascii).all(|(&unit, &byte)|
+        unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&byte))
+}
+
+/// A completed CreateWindowEx is diagnostic evidence only after the provider's live USER entry
+/// and class atom receipt matches the exact root dispatch and logical caller. Unknown creation
+/// coverage poisons a prior unique role instead of allowing false attribution later.
+pub(crate) fn settled_window_creation(
+    handler: &ExecNtHandler,
+    logical_caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize, tid: u64, badge: u64, hwnd: u64, dispatch_id: u64,
+) {
+    if !crate::serial_records::is_root_executor() || dispatch_id == 0 { return; }
+    let Some(owner) = exact_window_owner(handler, logical_caller, pi, tid, badge) else { return };
+    let Some(witness) = take_window_witness(dispatch_id, WindowWitnessKind::Creation) else {
+        unsafe { (&mut *core::ptr::addr_of_mut!(MENU_ROLES)).lose_coverage(owner) };
+        return;
+    };
+    if witness.pi != pi as u32 || witness.process_generation != owner.process_generation
+        || witness.tid != tid || witness.canonical_hwnd == 0
+        || witness.canonical_hwnd & 0xffff != hwnd & 0xffff
+        || witness.class_len == 0 || usize::from(witness.class_len) > witness.class_name.len()
+        || usize::from(witness.tray_class_len) > witness.tray_class_name.len()
+    {
+        unsafe { (&mut *core::ptr::addr_of_mut!(MENU_ROLES)).lose_coverage(owner) };
+        return;
+    }
+    let class_name = &witness.class_name[..usize::from(witness.class_len)];
+    if !class_equals(class_name, b"StartMenu2") { return; }
+    let tray_name = &witness.tray_class_name[..usize::from(witness.tray_class_len)];
+    let Some(identity) = StartMenuWindowIdentity::from_settled_creation(
+        owner, witness.canonical_hwnd, witness.native_window,
+        witness.canonical_tray_hwnd, dispatch_id, class_name, tray_name,
+    ) else {
+        unsafe { (&mut *core::ptr::addr_of_mut!(MENU_ROLES)).lose_coverage(owner) };
+        return;
+    };
+    let unique = unsafe { (&mut *core::ptr::addr_of_mut!(MENU_ROLES)).observe_creation(identity) };
+    print_str(b"[start-menu-role] creation pi/pgen/tid/tgen/hwnd/dispatch/unique=");
+    for value in [pi as u64, owner.process_generation, tid, owner.thread_generation,
+        identity.canonical_hwnd, dispatch_id, u64::from(unique)] {
+        print_u64(value); print_str(b"/");
     }
     print_str(b"\n");
 }
@@ -974,39 +1103,47 @@ pub(crate) fn positioned_window(
     if !crate::serial_records::is_root_executor() {
         return;
     }
-    let Some(caller) = logical_caller else {
-        position_refusal(pi, tid, badge, dispatch_id, b"missing-logical-caller");
+    let Some(owner) = exact_window_owner(handler, logical_caller, pi, tid, badge) else {
+        position_refusal(pi, tid, badge, dispatch_id, b"changed-exact-owner");
         return;
     };
-    if caller.pi() != pi
-        || u64::from(caller.thread().thread_id()) != tid
-        || caller.badge() != badge
-        || !handler.validate_provider_logical_caller(caller)
-        || handler.capture_process_identity(pi) != Some(caller.process())
-    {
-        position_refusal(pi, tid, badge, dispatch_id, b"changed-logical-caller");
-        return;
-    }
-    let Some(owner) = handler.observed_span_owner(pi, tid, badge) else {
-        position_refusal(pi, tid, badge, dispatch_id, b"missing-exact-owner");
-        return;
-    };
-    if caller.process().generation
-        != nt_user_host::process_identity::ProcessGeneration::Hosted(owner.process_generation)
-        || caller.thread().generation() != owner.thread_generation
-    {
-        position_refusal(pi, tid, badge, dispatch_id, b"changed-owner-generation");
-        return;
-    }
     let at_100ns = monotonic_time_100ns();
+    let event = StartMenuPositionEvent {
+        owner, positioned_hwnd, position_dispatch_id: dispatch_id, at_100ns, completion,
+    };
+    // The first settled Explorer HWND remains the raw measurement below. Only a provider
+    // witness for this exact dispatch and live canonical USER entry can finish the menu role.
+    if matches!(completion, StartMenuPositionCompletion::SettledImmediate { .. }
+        | StartMenuPositionCompletion::SettledRetained { .. })
+    {
+        if let Some(witness) = take_window_witness(dispatch_id, WindowWitnessKind::Position) {
+            let live = StartMenuPositionWindow {
+                owner, canonical_hwnd: witness.canonical_hwnd,
+                native_window: witness.native_window,
+                canonical_tray_hwnd: witness.canonical_tray_hwnd,
+            };
+            let exact = witness.pi == pi as u32
+                && witness.process_generation == owner.process_generation
+                && witness.tid == tid
+                && witness.canonical_hwnd & 0xffff == positioned_hwnd & 0xffff;
+            if exact && unsafe { (&*core::ptr::addr_of!(MENU_ROLES)).matches_position(live) } {
+                if let Some(menu) = unsafe {
+                    (&mut *core::ptr::addr_of_mut!(MENU_PHASES)).observe_position(event)
+                } {
+                    print_str(b"[start-menu-role] position pi/pgen/tid/tgen/hwnd/request-dispatch/position-dispatch/elapsed-ms/menu-role-verified=");
+                    for value in [pi as u64, owner.process_generation, tid,
+                        owner.thread_generation, live.canonical_hwnd,
+                        menu.request_dispatch_id, dispatch_id,
+                        menu.elapsed_100ns / 10_000, 1] {
+                        print_u64(value); print_str(b"/");
+                    }
+                    print_str(b"\n");
+                }
+            }
+        }
+    }
     let Some(observation) = (unsafe {
-        (&mut *core::ptr::addr_of_mut!(PHASES)).observe_position(StartMenuPositionEvent {
-            owner,
-            positioned_hwnd,
-            position_dispatch_id: dispatch_id,
-            at_100ns,
-            completion,
-        })
+        (&mut *core::ptr::addr_of_mut!(PHASES)).observe_position(event)
     }) else {
         if matches!(
             completion,
