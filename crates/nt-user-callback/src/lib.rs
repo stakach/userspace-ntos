@@ -1668,6 +1668,16 @@ impl SharedCallbackPublication {
     pub const fn context(&self) -> &[u64; 6] { &self.context }
 }
 
+/// Input copied before the client can overwrite the shared callback page. Kept by the exact
+/// callback frame so a nested callback cannot relabel the eventual return.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedWindowActivation {
+    pub hwnd: u64,
+    pub proc: u64,
+    pub wparam: u64,
+    pub other_hwnd: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActiveCallbackFrame {
     request: CallbackHeader,
@@ -1681,6 +1691,7 @@ pub struct ActiveCallbackFrame {
     arg_snapshot_len: u32,
     arg_snapshot: [u8; DISPATCH_ARG_SNAPSHOT_BYTES],
     shared_publication: Option<SharedCallbackPublication>,
+    window_activation: Option<SelectedWindowActivation>,
     /// The executive-bridged `CLIENTINFO.CallbackWnd` triple published for THIS frame
     /// (`hWnd`, client `PWND`, `pActCtx`); `[0]  == 0` means nothing was bridged.
     bridged_window: [u64; 3],
@@ -1699,6 +1710,7 @@ impl ActiveCallbackFrame {
             arg_snapshot_len: 0,
             arg_snapshot: [0; DISPATCH_ARG_SNAPSHOT_BYTES],
             shared_publication: None,
+            window_activation: None,
             bridged_window: [0; 3],
         }
     }
@@ -1735,6 +1747,7 @@ impl ActiveCallbackFrame {
         self.arg_snapshot_len = 0;
         self.arg_snapshot.fill(0);
         self.shared_publication = None;
+        self.window_activation = None;
         self.bridged_window.fill(0);
     }
 
@@ -1748,6 +1761,10 @@ impl ActiveCallbackFrame {
 
     pub const fn shared_publication(&self) -> Option<SharedCallbackPublication> {
         self.shared_publication
+    }
+
+    pub const fn window_activation(&self) -> Option<SelectedWindowActivation> {
+        self.window_activation
     }
 
     pub const fn client_tcb(&self) -> u64 {
@@ -2077,6 +2094,7 @@ impl<const DEPTH: usize> ActiveCallbackStack<DEPTH> {
             arg_snapshot_len: 0,
             arg_snapshot: [0; DISPATCH_ARG_SNAPSHOT_BYTES],
             shared_publication: None,
+            window_activation: None,
             bridged_window: [0; 3],
         };
         self.len += 1;
@@ -2163,6 +2181,22 @@ impl<const DEPTH: usize> ActiveCallbackStack<DEPTH> {
             return Err(ValidationError::Correlation);
         }
         frame.shared_publication = Some(publication);
+        Ok(())
+    }
+
+    pub fn record_window_activation(
+        &mut self,
+        correlation: CallbackCorrelation,
+        selected: SelectedWindowActivation,
+    ) -> Result<(), ValidationError> {
+        let index = self.correlated_index(&correlation)?;
+        let frame = &mut self.frames[index];
+        if frame.request.api_index != USER32_CALLBACK_WINDOWPROC
+            || frame.window_activation.is_some()
+        {
+            return Err(ValidationError::State);
+        }
+        frame.window_activation = Some(selected);
         Ok(())
     }
 
@@ -4077,6 +4111,52 @@ mod tests {
         assert_eq!(restored.context(), &outer_context);
         assert_eq!(stack.pop(nested_key).unwrap().shared_publication().unwrap().request(),
             &nested_request);
+    }
+
+    #[test]
+    fn selected_window_activation_stays_with_its_exact_callback_frame() {
+        let mut stack = ActiveCallbackStack::<2>::new();
+        let mut outer = CallbackHeader::idle(10, 2, 6, 4);
+        outer.state = CallbackState::Request as u32;
+        outer.callback_id = 1;
+        outer.api_index = USER32_CALLBACK_WINDOWPROC;
+        let mut nested = outer;
+        nested.dispatch_id = 20;
+        nested.callback_id = 2;
+        nested.client_tid = 21;
+        nested.client_badge = 13;
+        let outer_key = CallbackCorrelation::from_request(&outer);
+        let nested_key = CallbackCorrelation::from_request(&nested);
+        let outer_selection = SelectedWindowActivation {
+            hwnd: 0x300fe, proc: 0x1000, wparam: 0, other_hwnd: 0x30100,
+        };
+        let nested_selection = SelectedWindowActivation {
+            hwnd: 0x30100, proc: 0x2000, wparam: 0, other_hwnd: 0x300fe,
+        };
+        stack.push(outer, 0xaaa0).unwrap();
+        stack.record_dispatch_context(outer_key, DispatchContext {
+            lane: nt_component_suspension::LaneHandle { index: 0, generation: 1 },
+            dispatch_id: 10, ..DispatchContext::EMPTY
+        }).unwrap();
+        stack.record_window_activation(outer_key, outer_selection).unwrap();
+        stack.record_redirect(outer_key, [7; 20]).unwrap();
+        stack.push(nested, 0xbbb0).unwrap();
+        stack.record_dispatch_context(nested_key, DispatchContext {
+            lane: nt_component_suspension::LaneHandle { index: 1, generation: 1 },
+            dispatch_id: 20, ..DispatchContext::EMPTY
+        }).unwrap();
+        stack.record_window_activation(nested_key, nested_selection).unwrap();
+        stack.record_redirect(nested_key, [9; 20]).unwrap();
+        assert_eq!(
+            stack.top_for(&ClientThreadIdentity::new(2, 6, 4))
+                .unwrap().window_activation(), Some(outer_selection),
+        );
+        assert_eq!(
+            stack.top_for(&ClientThreadIdentity::new(2, 21, 13))
+                .unwrap().window_activation(), Some(nested_selection),
+        );
+        assert_eq!(stack.pop(outer_key).unwrap().window_activation(), Some(outer_selection));
+        assert_eq!(stack.pop(nested_key).unwrap().window_activation(), Some(nested_selection));
     }
 
     #[test]

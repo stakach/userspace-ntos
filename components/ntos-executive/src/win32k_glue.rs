@@ -4316,6 +4316,29 @@ pub(crate) unsafe fn service_user_callback(
                 USER_CALLBACK_SAS_SEQUENCE_ACTIVE.store(request.dispatch_id, Ordering::Relaxed);
             }
             suspend_component = true;
+            if callback_client_is_explorer(client)
+                && request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+                && window_message == 0x0006
+            {
+                let selected = nt_user_callback::SelectedWindowActivation {
+                    hwnd: window_hwnd,
+                    proc: callback_payload_u64(frame, 0),
+                    wparam: callback_payload_u64(frame, 0x20),
+                    other_hwnd: callback_payload_u64(frame, 0x28),
+                };
+                if selected.wparam & 0xffff == 0
+                    && (&mut *core::ptr::addr_of_mut!(USER_CALLBACK_ACTIVE))
+                        .record_window_activation(
+                            nt_user_callback::CallbackCorrelation::from_request(&request),
+                            selected,
+                        ).is_ok()
+                {
+                    crate::win32k_activation_trace::trace_explorer_activation_selected(
+                        request, client, selected.hwnd, selected.proc,
+                        selected.wparam, selected.other_hwnd,
+                    );
+                }
+            }
             if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
                 && window_message == 0x0020
             {
@@ -6466,6 +6489,15 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         print_str(b"[user-callback] NtCallbackReturn continuation correlation rejected\n");
         abort_controlled_user_callbacks();
         return None;
+    }
+    if client_is_explorer && result_length >= 0x40 {
+        if let Some(selected) = active_frame.window_activation() {
+            crate::win32k_activation_trace::trace_explorer_activation_returned(
+                request, completed_client, selected.hwnd, selected.proc,
+                selected.wparam, selected.other_hwnd,
+                callback_payload_u64(frame, 0x38), callback_status,
+            );
+        }
     }
     if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
         && request_window_message == 0x0020 && result_length >= 0x40

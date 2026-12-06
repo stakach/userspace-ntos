@@ -10674,6 +10674,10 @@ unsafe fn spawn_requested_hosted_exe(
     }
     spec.spawned.store(1, Ordering::Relaxed);
 
+    trace_published_process_owner(
+        request, spec.image, nt_handler, creator_pid, identity, child_pid, child_tid,
+    );
+
     print_str(b"[ntos-exec] NtCreateProcessEx: spawned ");
     print_str(spec.image.leaf);
     print_str(b" (badge ");
@@ -10687,6 +10691,59 @@ unsafe fn spawn_requested_hosted_exe(
         print_str(b"; its ntdll loader now multiplexed into this loop\n");
     }
     Ok(process_handle)
+}
+
+/// Shared post-publication observation for direct and routed process creation. The parent PID
+/// is not a caller or foreground authority; the request and live creator generation are logged
+/// separately from the published child target.
+fn trace_published_process_owner(
+    request: nt_exe_image::SpawnRequest,
+    image: nt_exe_image::HostedProcessImageRef<'_>,
+    handler: &ExecNtHandler,
+    creator_pid: nt_process::ProcessId,
+    child_identity: nt_memory_manager::ProcessIdentity,
+    child_pid: nt_process::ProcessId,
+    child_tid: nt_process::ThreadId,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    const LIMIT: u64 = 128;
+    let ordinal = COUNT.fetch_add(1, Ordering::Relaxed);
+    if ordinal >= LIMIT {
+        if ordinal == LIMIT {
+            print_str(b"[published-process-owner] diagnostic limit reached; later spawn unknown\n");
+        }
+        return;
+    }
+    let creator = handler.capture_process_identity(request.creator_pi)
+        .filter(|identity| identity.pid == creator_pid);
+    let (creator_kind, creator_generation) = match creator.map(|identity| identity.generation) {
+        Some(nt_user_host::process_identity::ProcessGeneration::Hosted(generation)) =>
+            (1u64, generation),
+        Some(nt_user_host::process_identity::ProcessGeneration::Temporary(generation)) =>
+            (2u64, generation),
+        None => (0u64, 0),
+    };
+    let (child_kind, child_generation) = match child_identity.generation {
+        nt_memory_manager::ProcessGeneration::Hosted(generation) => (1u64, generation),
+        nt_memory_manager::ProcessGeneration::Temporary(generation) => (2u64, generation),
+    };
+    let target = request.target;
+    print_str(b"[published-process-owner] request-slot/target-present/target-pi/gen/creator-pi/pid/kind/gen/child-pi/pid/kind/gen/pid-match/tid/badge/image-gen=");
+    for (index, value) in [
+        request.slot as u64, u64::from(target.is_some()),
+        target.map_or(0, |target| target.pi as u64),
+        target.map_or(0, |target| target.generation),
+        request.creator_pi as u64, creator_pid as u64, creator_kind, creator_generation,
+        image.pi as u64, child_identity.pid as u64, child_kind, child_generation,
+        u64::from(child_identity.pid == child_pid), child_tid as u64,
+        image.top_badge, image.generation,
+    ].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_hex_u64(value);
+    }
+    print_str(b" route-kind=unavailable leaf=");
+    print_str(image.leaf);
+    print_str(b"\n");
 }
 
 /// The provider retains its pinned packet and desktop owners until this exact Call is answered.

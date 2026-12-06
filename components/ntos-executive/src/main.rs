@@ -266,6 +266,7 @@ mod img_spawn;
 mod temporary_frame_alias;
 pub(crate) use img_spawn::*;
 mod win32k_glue;
+mod win32k_activation_trace;
 mod win32k_pump_owner;
 mod win32k_shared_page_authority;
 mod win32k_arg_capture;

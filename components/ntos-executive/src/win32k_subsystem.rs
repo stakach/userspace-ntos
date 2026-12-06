@@ -13061,6 +13061,40 @@ pub(crate) unsafe fn win32k_window_owner_pi(hwnd: u64) -> Option<u32> {
     Some(process_ctx_pi(process_index) as u32)
 }
 
+/// Copied diagnostic identity of one currently live USER window. The canonical handle records
+/// the generation even when USER accepted a legacy zero/FFFF generation in the supplied HWND.
+#[derive(Clone, Copy)]
+pub(crate) struct Win32kWindowOwnerIdentity {
+    pub(crate) canonical_hwnd: u64,
+    pub(crate) pi: u32,
+    pub(crate) pid: u64,
+    pub(crate) generation: u64,
+    pub(crate) tid: u64,
+}
+
+pub(crate) unsafe fn win32k_window_owner_identity(hwnd: u64) -> Option<Win32kWindowOwnerIdentity> {
+    let entry = resolve_user_handle_entry(hwnd).filter(|entry| entry.object_type == 1)?;
+    if entry.object == 0 || entry.owner == 0 { return None; }
+    let pti = read_volatile((entry.object + WND_HEAD_PTI_OFF) as *const u64);
+    if pti == 0 || pti != entry.owner { return None; }
+    let thread_index = thread_context_index_for_w32thread(pti)?;
+    let pid = thread_ctx_pid(thread_index);
+    let process_index = process_context_index_for_pid(pid)?;
+    let generation = thread_ctx_generation(thread_index);
+    if generation == 0 || process_ctx_pid(process_index) != pid
+        || process_ctx_pi(process_index) != thread_ctx_pi(thread_index)
+        || process_ctx_generation(process_index) != generation
+        || thread_ctx_tid(thread_index) == 0
+    { return None; }
+    Some(Win32kWindowOwnerIdentity {
+        canonical_hwnd: entry.canonical,
+        pi: thread_ctx_pi(thread_index) as u32,
+        pid,
+        generation,
+        tid: thread_ctx_tid(thread_index),
+    })
+}
+
 /// `VOID RtlInitEmptyUnicodeString(PUNICODE_STRING, PWSTR Buffer, USHORT MaximumLength)`.
 extern "win64" fn s_rtl_init_empty_unicode_string(dest: *mut u8, buffer: u64, max_len: u64) {
     if dest.is_null() {

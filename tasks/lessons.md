@@ -1092,3 +1092,7 @@ diagnosis-free failure.
 ## Gate Diagnostic Collection At Its Observation Boundary
 - A read-only probe can still allocate and add work on paths where its final trace is suppressed. Pass a probe to a selected source runner only when the exact parent observation is active; keep normal non-observed progress free of snapshot allocation.
 - If one receipt covers different row types, name the generation by its row role and document each meaning. A Capture packet generation is not the Work source allocation generation, even when both fit in one numeric field.
+
+## Keep Diagnostic Inputs With Their Authenticated Owner
+- An image catalog generation names an image slot, not necessarily the live process instance. For process creation receipts, print the captured process identity's generation and PID match explicitly; label catalog generation separately.
+- A callback result copy can overwrite shared input bytes. A returned WndProc receipt must classify the message from input retained on the exact active callback frame, then report the client result only after reply publication and continuation unwind. Correlating numeric callback IDs without the frame owner is insufficient.
