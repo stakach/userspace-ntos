@@ -3709,6 +3709,9 @@ pub(crate) unsafe fn reassert_top_client_callback_window(
 unsafe fn restore_all_client_callback_windows() {
     let active = &mut *core::ptr::addr_of_mut!(USER_CALLBACK_ACTIVE);
     while let Some(frame) = active.discard_top() {
+        // The aborted continuation cannot reacquire this parked page. Retire the
+        // exact dispatch while its popped frame still carries that identity.
+        crate::win32k_shared_page_authority::retire_parked(frame.dispatch_context().dispatch_id);
         release_dispatch_output_stage(*frame.dispatch_context());
         restore_client_callback_window(frame);
     }
@@ -3720,16 +3723,6 @@ unsafe fn abort_controlled_user_callbacks() {
         return;
     }
     restore_all_client_callback_windows();
-    // #419: with their continuations discarded, these callbacks' dispatches never take their
-    // pages back. Retire the parked pages so the authority's table cannot fill.
-    {
-        let active = &*core::ptr::addr_of!(USER_CALLBACK_ACTIVE);
-        for index in 0..active.len() {
-            if let Some(frame) = active.frame(index) {
-                crate::win32k_shared_page_authority::retire_parked(frame.dispatch_context().dispatch_id);
-            }
-        }
-    }
     *core::ptr::addr_of_mut!(USER_CALLBACK_CONTINUATIONS) =
         nt_user_callback::ContinuationStack::new();
     clear_user_callback_client_registry();
