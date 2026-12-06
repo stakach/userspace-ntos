@@ -1,0 +1,39 @@
+{
+  "run_id": 47643792935,
+  "source_artifact_id": 15986095647,
+  "source_screen": [
+    1024,
+    768
+  ],
+  "crop": [
+    0,
+    640,
+    232,
+    128
+  ],
+  "target": [
+    28,
+    743
+  ],
+  "local_target": [
+    28,
+    103
+  ],
+  "frames": {
+    "neutral": {
+      "source_file": "native-kvm-interact-03-start-menu-neutral.ppm",
+      "source_sha256": "22d13ea2a990204a0b8f7f81bee7a218e98b70aed1a6aec04f83b591665a1b45",
+      "crop_sha256": "d7adb319cd75a886ceca75a0a8552d44bff902e90108060445d9ed10b5c47d88"
+    },
+    "busy": {
+      "source_file": "native-kvm-interact-03-start-menu-aim-8.ppm",
+      "source_sha256": "469210965075cad09a0333cee2a524186a4dd77ec93a8fdfc40a8090a5fe67d5",
+      "crop_sha256": "375d03379387e405930c79740f0185815ea631e7a4d8951cca9efd4910ca5fba"
+    },
+    "recovered": {
+      "source_file": "native-kvm-interact-03-start-menu-aim-9.ppm",
+      "source_sha256": "272754752797c0ef3d7a9e86ca4374953833c99b22c73f1b3bed14b924ff099a",
+      "crop_sha256": "36290a9a68113541a2b2e3dd7a5b021d5239234ac183b946e608504a11cb93b6"
+    }
+  }
+}

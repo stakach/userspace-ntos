@@ -1,6 +1,16 @@
 #![no_std]
 
 mod message_output;
+mod cursor_probe_ledger;
+mod cursor_resource;
+pub use cursor_resource::{
+    classify_cursor_resource, CursorResourceIdentity, CursorResourceName, CursorResourceSnapshot,
+};
+pub use cursor_probe_ledger::{cursor_probe_handle_generation_matches,
+    CursorProbeEvent, CursorProbeKey, CursorProbeLedger,
+    CursorProbeRow, CursorProbeSnapshot, CursorProbeStage, CursorRecord, PumpMessageReceipt};
+#[cfg(test)]
+mod cursor_probe_ledger_tests;
 mod dispatch_return;
 mod deferred_completion;
 pub use deferred_completion::{decide_completed_callback, CompletedCallbackAction, CompletedEffect};
@@ -39,7 +49,8 @@ mod windowproc;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
     message_dispatch_returned_message, published_char_message, published_char_code_unit,
-    published_left_button_message,
+    published_left_button_message, published_mouse_move_message,
+    handler_returned_mouse_move_message,
     staged_dispatch_char_message, PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
 };
 mod text_paint_trace;
@@ -1856,16 +1867,34 @@ pub fn oldest_active_callback_owner<const A: usize, const C: usize>(
         correlation.client_tid,
         correlation.client_badge,
     );
-    Some(CallbackOwnerSnapshot {
-        correlation,
-        api_index: request.api_index,
+    Some(callback_owner_snapshot(frame, continuations, client))
+}
+
+/// Observe the innermost callback of one exact client, independent of other threads.
+pub fn active_callback_owner_for_client<const A: usize, const C: usize>(
+    active: &ActiveCallbackStack<A>,
+    continuations: &ContinuationStack<C>,
+    client: ClientThreadIdentity,
+) -> Option<CallbackOwnerSnapshot> {
+    let frame = active.top_for(&client)?;
+    Some(callback_owner_snapshot(frame, continuations, client))
+}
+
+fn callback_owner_snapshot<const C: usize>(
+    frame: &ActiveCallbackFrame,
+    continuations: &ContinuationStack<C>,
+    client: ClientThreadIdentity,
+) -> CallbackOwnerSnapshot {
+    CallbackOwnerSnapshot {
+        correlation: CallbackCorrelation::from_request(frame.request()),
+        api_index: frame.request().api_index,
         client_tcb: frame.client_tcb(),
         external_token: frame.external_token(),
         redirected: frame.is_redirected(),
         lane: frame.dispatch_context().lane,
         client_continuation_depth: continuations.len_for(&client),
         client_continuation: continuations.top_for(&client).copied(),
-    })
+    }
 }
 
 impl<const DEPTH: usize> ActiveCallbackStack<DEPTH> {
@@ -3821,6 +3850,17 @@ mod tests {
         assert_eq!(owner.client_continuation.unwrap().kind, ContinuationKind::UserCallback);
         assert_eq!(owner.client_continuation.unwrap().dispatch_id, 10);
         assert_eq!(owner.client_continuation.unwrap().state, ContinuationState::Running);
+        let newer = active_callback_owner_for_client(&active, &continuations, b).unwrap();
+        assert_eq!(newer.correlation, b_correlation);
+        assert_eq!(newer.client_tcb, 0xbbb0);
+        assert_eq!(newer.client_continuation.unwrap().client, b);
+        assert_eq!(newer.client_continuation_depth, 2);
+        let older = active_callback_owner_for_client(&active, &continuations, a).unwrap();
+        assert_eq!(older.correlation, a_correlation);
+        assert_eq!(older.client_continuation_depth, 2);
+        assert!(active_callback_owner_for_client(
+            &active, &continuations, ClientThreadIdentity::new(2, 6, 99)
+        ).is_none());
         continuations.return_callback(a_correlation).unwrap();
         active.pop(a_correlation).unwrap();
         let owner = oldest_active_callback_owner(&active, &continuations).unwrap();

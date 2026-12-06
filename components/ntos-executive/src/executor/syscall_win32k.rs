@@ -376,6 +376,10 @@ pub(super) unsafe fn syscall_win32k_route(
         sc.wl_milestone_park = false;
         break 'root_gui_dispatch;
     };
+    trace_message_pump_ingress(
+        &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+        dispatch_id, lp.msg.m0,
+    );
     // #446: the dispatch id and retained Reply slot correlate ingress with route-out; neither
     // a badge nor a numeric slot alone is authority. Keep the budget in its executor owner.
     let trace_hotkey_registration = lp.msg.m0 == nt_user_callback::NTUSER_REGISTER_HOT_KEY_SSN
@@ -592,6 +596,7 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut message_output_stage_failed = false;
     let mut published_char_output = None;
     let mut published_char_unit = None;
+    let mut direct_message_completion = None;
     let mut diagnostic_batch_receipt = 0u64;
     let mut dispatch_char_input = None;
     if msg_syscall {
@@ -4553,16 +4558,28 @@ pub(super) unsafe fn syscall_win32k_route(
                     print_str(b"\n");
                 }
                 st = 0;
-            } else if explorer_gui_client {
-                published_char_output = nt_user_callback::published_char_message(
-                    lp.msg.m0, st, direct_provider_output_len, output,
+            } else {
+                direct_message_completion = Some((
+                    direct_provider_output_len,
+                    Some(u32::from_le_bytes(output[8..12].try_into().unwrap())),
+                ));
+                trace_copied_mouse_move(
+                    &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                    dispatch_id, lp.msg.m0, st, direct_provider_output_len, output,
                 );
-                if published_char_output.is_some() {
-                    published_char_unit = nt_user_callback::published_char_code_unit(
+                if explorer_gui_client {
+                    published_char_output = nt_user_callback::published_char_message(
                         lp.msg.m0, st, direct_provider_output_len, output,
                     );
+                    if published_char_output.is_some() {
+                        published_char_unit = nt_user_callback::published_char_code_unit(
+                            lp.msg.m0, st, direct_provider_output_len, output,
+                        );
+                    }
                 }
             }
+        } else if direct_provider_output_len == 0 && message_output_stage.is_some() {
+            direct_message_completion = Some((0, None));
         }
     }
     // #608: observe the released win32u.dll focus/caret SSNs at the completed Explorer
@@ -4994,6 +5011,12 @@ pub(super) unsafe fn syscall_win32k_route(
         && authenticated_handler_result == Some(st)
         && !callback_suspended && !handoff.parked && dispatch_entered
     {
+        if let Some((output_len, message)) = direct_message_completion {
+            trace_message_pump_direct_completion(
+                &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                dispatch_id, lp.msg.m0, st, output_len, message,
+            );
+        }
         if let Some(message) = published_char_output {
             crate::explorer_text_paint_trace::arm(
                 &nt_handler, dispatch_client, message, published_char_unit, dispatch_id,

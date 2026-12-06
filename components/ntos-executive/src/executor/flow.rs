@@ -69,11 +69,13 @@ impl LoopState<'_> {
         let _ = win32k_glue::unwind_dead_client_user_callbacks(pi as u32);
         drain_deferred_user_callback_returns(
             nt_handler,
-            pi,
-            lp.exit.faults as usize,
+            Some(CurrentCallbackPaging {
+                pi,
+                faults: lp.exit.faults as usize,
+                filled_pages,
+            }),
             procs,
             pfilled,
-            filled_pages,
         );
         // QUIESCE: no live top-level process can still make forward progress → nothing left to
         // serve. `wait_parked` counts too (matching every other quiesce site): a crash-park plus

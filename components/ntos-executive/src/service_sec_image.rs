@@ -398,6 +398,7 @@ static USER_CALLBACK_DEFERRED_RETURNS_PARKED: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_DEFERRED_RETURNS_WOKEN: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_DEFERRED_RETURNS_FULL: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_DEFERRED_RETURNS_TRACE: AtomicU64 = AtomicU64::new(0);
+static USER_CALLBACK_DEFERRED_TRANSFERS_TRACE: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WIN32K_CONTEXT_IMPORT_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -1383,6 +1384,69 @@ unsafe fn reset_deferred_user_callback_returns() {
     for index in 0..DEFERRED_CALLBACK_RETURN_N {
         table[index] = DeferredCallbackReturn::EMPTY;
     }
+}
+
+/// Read-only pre-seal census. A deferred row owns its Reply until a direct restart or an
+/// admitted wait takes it; the oldest global callback may belong to another client.
+pub(crate) fn trace_deferred_callback_owner_census(nt_handler: &ExecNtHandler) {
+    let rows = unsafe { &*core::ptr::addr_of!(DEFERRED_CALLBACK_RETURNS) };
+    for (slot, row) in rows.iter().copied().enumerate().filter(|(_, row)| row.used) {
+        let tcb = nt_handler.hosted_thread_tcb_for_badge(row.badge);
+        let caller = tcb.and_then(|tcb| nt_handler.capture_provider_logical_caller(
+            row.pi as usize, row.tid, row.badge, tcb,
+        ));
+        let owner = unsafe { win32k_glue::callback_owner_for_client(row.pi, row.tid, row.badge) };
+        let readiness = unsafe {
+            win32k_glue::user_callback_return_readiness(row.pi, row.badge, row.tid)
+        };
+        print_str(b"[deferred-callback-owner] slot/pi/pgen/tid/tgen/badge/tcb/exact/reply/processing/quarantined/readiness=");
+        for value in [
+            slot as u64, row.pi as u64,
+            nt_handler.hosted_process_generation(row.pi as usize).unwrap_or(0),
+            row.tid, caller.map_or(0, |caller| caller.thread().generation()), row.badge,
+            tcb.unwrap_or(0), u64::from(caller.is_some()), row.reply_cap,
+            u64::from(row.processing), u64::from(row.quarantined), readiness as u64,
+        ] {
+            print_str(b"/"); print_u64(value);
+        }
+        if let Some((owner, lane_top, token_ready)) = owner {
+            print_str(b" frame-dispatch/callback/tcb/lane/gen/token/top/ready/depth=");
+            for value in [
+                owner.correlation.dispatch_id, owner.correlation.callback_id as u64,
+                owner.client_tcb, owner.lane.index as u64, owner.lane.generation,
+                owner.external_token, u64::from(lane_top), u64::from(token_ready),
+                owner.client_continuation_depth as u64,
+            ] {
+                print_str(b"/"); print_u64(value);
+            }
+            if let Some(frame) = owner.client_continuation {
+                print_str(b" continuation-dispatch/callback/state=");
+                print_u64(frame.dispatch_id); print_str(b"/");
+                print_u64(frame.callback_id as u64); print_str(b"/");
+                print_u64(frame.state as u64);
+            }
+        } else {
+            print_str(b" frame=missing");
+        }
+        print_str(b"\n");
+    }
+    let holder = crate::win32k_shared_page_authority::current_holder();
+    let (kind, dispatch, pi, tid) = match holder {
+        nt_user_callback::SharedPageCurrentHolder::None => (0, 0, 0, 0),
+        nt_user_callback::SharedPageCurrentHolder::Reserved(key) =>
+            (1, key.dispatch_id, key.client.pi as u64, key.client.tid),
+        nt_user_callback::SharedPageCurrentHolder::Active(key) =>
+            (2, key.dispatch.dispatch_id, key.client.pi as u64, key.client.tid),
+        nt_user_callback::SharedPageCurrentHolder::Restoring(key) =>
+            (3, key.dispatch.dispatch_id, key.client.pi as u64, key.client.tid),
+        nt_user_callback::SharedPageCurrentHolder::Uncertain(key) =>
+            (4, key.dispatch.dispatch_id, key.client.pi as u64, key.client.tid),
+        nt_user_callback::SharedPageCurrentHolder::UncertainReservation(key) =>
+            (5, key.dispatch_id, key.client.pi as u64, key.client.tid),
+    };
+    print_str(b"[deferred-callback-page-holder] kind/dispatch/pi/tid=");
+    for value in [kind, dispatch, pi, tid] { print_str(b"/"); print_u64(value); }
+    print_str(b"\n");
 }
 
 unsafe fn reset_lpc_receive_waits() -> bool {
@@ -3899,6 +3963,162 @@ fn live_gui_caller_role(
     nt_handler.live_execution_role(pi)
 }
 
+/// Attribute a Get/Peek stage only to the exact still-live logical caller. A zero-length
+/// result remains a result receipt; it never claims client MSG copyout.
+fn trace_message_pump_root(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    output_len: u32,
+    message: Option<u32>,
+    copied: bool,
+    stage: nt_user_callback::CursorProbeStage,
+) {
+    if !crate::boot_progress_sealed()
+        || !matches!(ssn, nt_user_callback::NTUSER_GET_MESSAGE_SSN
+            | nt_user_callback::NTUSER_PEEK_MESSAGE_SSN)
+    {
+        return;
+    }
+    let Some(caller) = caller.filter(|caller| {
+        caller.pi() == pi && u64::from(caller.thread().thread_id()) == tid
+            && caller.badge() == badge
+    }) else { return };
+    let process = caller.process();
+    if nt_handler.capture_process_identity(pi) != Some(process)
+        || !nt_handler.validate_provider_logical_caller(caller)
+    {
+        return;
+    }
+    let generation = match process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+        | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+    };
+    crate::cursor_owner_ledger::trace_message_pump(
+        stage,
+        nt_user_callback::CursorProbeKey {
+            pi: pi as u64, pid: process.pid as u64, generation, tid,
+            hwnd: 0, queue: 0, exact: false,
+        },
+        Some(badge), dispatch_id, ssn, result, output_len, message, copied,
+    );
+}
+
+pub(crate) fn trace_message_pump_ingress(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+) {
+    trace_message_pump_root(
+        nt_handler, caller, pi, tid, badge, dispatch_id, ssn, 0, 0, None, false,
+        nt_user_callback::CursorProbeStage::PumpIngress,
+    );
+}
+
+pub(crate) fn trace_message_pump_direct_completion(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    output_len: u32,
+    message: Option<u32>,
+) {
+    trace_message_pump_root(
+        nt_handler, caller, pi, tid, badge, dispatch_id, ssn, result, output_len, message,
+        output_len == nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES,
+        nt_user_callback::CursorProbeStage::PumpDirect,
+    );
+}
+
+pub(crate) fn trace_message_pump_retained_completion(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    output_len: u32,
+    message: Option<u32>,
+) {
+    trace_message_pump_root(
+        nt_handler, caller, pi, tid, badge, dispatch_id, ssn, result, output_len, message,
+        output_len == nt_user_callback::DISPATCH_MESSAGE_OUTPUT_BYTES,
+        nt_user_callback::CursorProbeStage::PumpRetained,
+    );
+}
+
+/// #605: a raw mouse-class receipt does not identify the USER queue that consumed a move.
+/// Observe only a complete Get/Peek MSG after its successful copyout to the same live caller.
+pub(crate) fn trace_copied_mouse_move(
+    nt_handler: &ExecNtHandler,
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    dispatch_id: u64,
+    ssn: u64,
+    result: u64,
+    published_len: u32,
+    output: &[u8],
+) {
+    static TRACES: AtomicU64 = AtomicU64::new(0);
+    let Some(caller) = caller.filter(|caller| {
+        caller.pi() == pi && u64::from(caller.thread().thread_id()) == tid
+            && caller.badge() == badge
+    }) else { return };
+    if live_gui_caller_role(nt_handler, Some(caller), pi).is_none() {
+        return;
+    }
+    let Some(mouse) = nt_user_callback::published_mouse_move_message(
+        ssn, result, published_len, output,
+    ) else { return };
+    let process = caller.process();
+    let generation = match process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+        | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+    };
+    crate::cursor_owner_ledger::record(nt_user_callback::CursorProbeEvent {
+        key: nt_user_callback::CursorProbeKey {
+            pi: pi as u64, pid: process.pid as u64, generation, tid,
+            hwnd: mouse.hwnd, queue: 0, exact: false,
+        },
+        stage: if ssn == nt_user_callback::NTUSER_GET_MESSAGE_SSN {
+            nt_user_callback::CursorProbeStage::CopiedGetMove
+        } else {
+            nt_user_callback::CursorProbeStage::CopiedPeekMove
+        },
+        dispatch: dispatch_id, callback: 0, cursor: 0, value: mouse.time as u64,
+        auxiliary: (mouse.x as u32 as u64) | ((mouse.y as u32 as u64) << 32),
+        pump: None,
+    });
+    let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 512 && !n.is_power_of_two() {
+        return;
+    }
+    print_str(b"[cursor-owner-msg] copied n/ssn/pi/pid/gen/tid/badge/dispatch/hwnd/time/x/y=");
+    for value in [n, ssn, pi as u64, process.pid as u64, generation, tid, badge,
+        dispatch_id, mouse.hwnd, mouse.time as u64, mouse.x as u32 as u64,
+        mouse.y as u32 as u64] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn process_completed_user_callback_outer_dispatch(
     nt_handler: &mut ExecNtHandler,
     completion_pi: usize,
@@ -3913,6 +4133,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     use nt_user_callback::CompletedEffect;
     let mut copied_char_output = None;
     let mut copied_char_unit = None;
+    let mut message_pump_completion = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -4003,6 +4224,15 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             }
             return CompletedEffect::Uncertain;
         }
+        message_pump_completion = Some((dispatch.provider_output_len, message));
+        if output_len != 0 {
+            trace_copied_mouse_move(
+                nt_handler, dispatch.logical_caller, completion_pi, completion_tid,
+                completion_badge, dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+                dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                &dispatch.arg_snapshot[..output_len],
+            );
+        }
         if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
             copied_char_output = nt_user_callback::published_char_message(
                 dispatch.ssn, dispatch.status, dispatch.provider_output_len,
@@ -4071,6 +4301,13 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             }
             return output_effect;
         }
+    }
+    if let Some((output_len, message)) = message_pump_completion {
+        trace_message_pump_retained_completion(
+            nt_handler, dispatch.logical_caller, completion_pi, completion_tid, completion_badge,
+            dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+            dispatch.ssn, dispatch.status, output_len, message,
+        );
     }
     if dispatch.ssn == win32k_subsystem::SSN_NT_USER_INITIALIZE && dispatch.status == 0 {
         let blen = dispatch.args[2].min(win32k_subsystem::WIN32K_ARG_GENERAL_BYTES);
@@ -4264,16 +4501,44 @@ unsafe fn sync_completed_user_callback_win32k_context(
     sync_win32k_context_to_process_manager(nt_handler, completion_pi, expected_pid, completion_tid)
 }
 
+fn trace_deferred_callback_wait_transfer(
+    row: DeferredCallbackReturn, kind: &[u8], token: u64, dispatch: u64, wait_id: u64,
+) {
+    if USER_CALLBACK_DEFERRED_TRANSFERS_TRACE.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    print_str(b"[deferred-callback-transfer] kind="); print_str(kind);
+    print_str(b" pi/tid/badge/reply/token/dispatch/wait=");
+    for value in [row.pi as u64, row.tid, row.badge, row.reply_cap, token, dispatch, wait_id] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+struct CurrentCallbackPaging<'a> {
+    pi: usize,
+    faults: usize,
+    filled_pages: &'a mut [u64; 512],
+}
+
 unsafe fn drain_deferred_user_callback_returns(
     nt_handler: &mut ExecNtHandler,
-    current_pi: usize,
-    current_faults: usize,
+    mut current: Option<CurrentCallbackPaging<'_>>,
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
-    current_filled_pages: &mut [u64; 512],
 ) {
     let _ = callback_wait_retention::retry_callback_waits(nt_handler);
-    while let Some((slot, deferred)) = take_ready_deferred_user_callback_return() {
+    loop {
+        // A retained wait may have selected a Receive child during the retry above or
+        // during the previous row. Service that exact child before another callback effect.
+        if current.is_none()
+            && crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+        {
+            break;
+        }
+        let Some((slot, deferred)) = take_ready_deferred_user_callback_return() else {
+            break;
+        };
         let completion = win32k_glue::complete_controlled_user_callback(
             deferred.pi,
             deferred.badge,
@@ -4298,6 +4563,10 @@ unsafe fn drain_deferred_user_callback_returns(
         let mut effects_ok;
         let mut outer_dispatch_completed = false;
         let mut retained_reply = false;
+        let mut retained_kind: Option<&[u8]> = None;
+        let mut retained_token = 0;
+        let mut retained_dispatch = 0;
+        let mut retained_wait_id = 0;
         let mut staged_context = None;
         let mut action = nt_user_callback::CompletedCallbackAction::Quarantine;
         let mut completed_arg_terminal = None;
@@ -4324,6 +4593,8 @@ unsafe fn drain_deferred_user_callback_returns(
                         lane, callback_token, deferred.reply_cap,
                     ), "refused callback lost its two exact Reply owners");
                     retained_reply = true;
+                    retained_kind = Some(b"capture-refused");
+                    retained_token = callback_token;
                 }
                 win32k_glue::CompletedUserCallback::Completed { outer_dispatch, callback_context } => {
                     staged_context = Some(callback_context);
@@ -4334,12 +4605,13 @@ unsafe fn drain_deferred_user_callback_returns(
                             let dispatch_return = dispatch.dispatch_return;
                             let completion_pml4 = procs[completion_pi].pml4;
                             let completion_scratch_base = procs[completion_pi].scratch_base;
-                            let completion_faults = if completion_pi == current_pi {
-                                current_faults
+                            let is_current = current.as_ref().is_some_and(|paging| paging.pi == completion_pi);
+                            let completion_faults = if is_current {
+                                current.as_ref().unwrap().faults
                             } else {
                                 procs[completion_pi].faults as usize
                             };
-                            let effect = if completion_pi == current_pi {
+                            let effect = if is_current {
                                 process_completed_user_callback_outer_dispatch(
                                     nt_handler,
                                     completion_pi,
@@ -4347,7 +4619,7 @@ unsafe fn drain_deferred_user_callback_returns(
                                     deferred.badge,
                                     deferred.tid,
                                     dispatch,
-                                    current_filled_pages,
+                                    &mut *current.as_mut().unwrap().filled_pages,
                                     completion_faults,
                                     completion_scratch_base,
                                 )
@@ -4385,6 +4657,8 @@ unsafe fn drain_deferred_user_callback_returns(
                     callback_token,
                     callback_context,
                 } => {
+                    retained_dispatch = pending.dispatch.dispatch_id;
+                    retained_wait_id = pending.request.header.wait_id;
                     if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
                         wait: CallbackWait::Provider(pending),
                         reply_cap: deferred.reply_cap,
@@ -4395,6 +4669,8 @@ unsafe fn drain_deferred_user_callback_returns(
                         destination: HostedContinuationDestination::Win32k,
                     }) { continue; }
                     retained_reply = true;
+                    retained_kind = Some(b"provider");
+                    retained_token = callback_token;
                 }
                 win32k_glue::CompletedUserCallback::LpcWaitSuspended {
                     pending,
@@ -4411,6 +4687,8 @@ unsafe fn drain_deferred_user_callback_returns(
                         destination: HostedContinuationDestination::Win32k,
                     }) { continue; }
                     retained_reply = true;
+                    retained_kind = Some(b"lpc");
+                    retained_token = callback_token;
                 }
                 win32k_glue::CompletedUserCallback::ReceiveSuspended {
                     pending,
@@ -4427,6 +4705,8 @@ unsafe fn drain_deferred_user_callback_returns(
                         destination: HostedContinuationDestination::Win32k,
                     }) { continue; }
                     retained_reply = true;
+                    retained_kind = Some(b"receive");
+                    retained_token = callback_token;
                 }
                 win32k_glue::CompletedUserCallback::ServiceWaitSuspended {
                     pending,
@@ -4443,6 +4723,8 @@ unsafe fn drain_deferred_user_callback_returns(
                         destination: HostedContinuationDestination::Win32k,
                     }) { continue; }
                     retained_reply = true;
+                    retained_kind = Some(b"service");
+                    retained_token = callback_token;
                 }
             }
         } else {
@@ -4457,9 +4739,15 @@ unsafe fn drain_deferred_user_callback_returns(
             print_u64(deferred.tid);
             print_str(b"\n");
         } else if outer_dispatch_completed {
-            pfilled[current_pi] = *current_filled_pages;
+            if let Some(paging) = current.as_ref() {
+                pfilled[paging.pi] = *paging.filled_pages;
+            }
         }
         if retained_reply {
+            trace_deferred_callback_wait_transfer(
+                deferred, retained_kind.unwrap_or(b"unknown"), retained_token,
+                retained_dispatch, retained_wait_id,
+            );
             retire_deferred_user_callback_return(slot);
             continue;
         }

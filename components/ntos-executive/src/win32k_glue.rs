@@ -2829,6 +2829,19 @@ unsafe fn callback_frame_can_resume(frame: &nt_user_callback::ActiveCallbackFram
     )
 }
 
+/// Observe one exact client even when another thread owns the oldest global frame.
+pub(crate) unsafe fn callback_owner_for_client(
+    pi: u32, tid: u64, badge: u64,
+) -> Option<(nt_user_callback::CallbackOwnerSnapshot, bool, bool)> {
+    let client = nt_user_callback::ClientThreadIdentity::new(pi, tid, badge);
+    let active = &*core::ptr::addr_of!(USER_CALLBACK_ACTIVE);
+    let frame = active.top_for(&client)?;
+    let owner = nt_user_callback::active_callback_owner_for_client(
+        active, &*core::ptr::addr_of!(USER_CALLBACK_CONTINUATIONS), client,
+    )?;
+    Some((owner, active.is_lane_top(owner.correlation).ok()?, callback_frame_can_resume(frame)))
+}
+
 unsafe fn callback_client_can_enter_nested(client: Win32kClientContext) -> bool {
     let identity = nt_user_callback::ClientThreadIdentity::new(client.pi, client.tid, client.badge);
     let active = &*core::ptr::addr_of!(USER_CALLBACK_ACTIVE);
@@ -3737,6 +3750,65 @@ unsafe fn callback_payload_u32(frame: *mut nt_user_callback::CallbackFrame, offs
     callback_payload_u64(frame, offset) as u32
 }
 
+/// Value-only USER callback evidence. The provider-side queue probe separately pins the
+/// THREADINFO and queue; a callback HWND alone is never treated as cursor authority.
+fn trace_cursor_set_callback_selected(
+    request: nt_user_callback::CallbackHeader,
+    client: crate::spawn_hosts::UserCallbackClient,
+    hwnd: u64,
+    window_owner_pi: Option<u32>,
+) {
+    static TRACES: AtomicU64 = AtomicU64::new(0);
+    crate::cursor_owner_ledger::record(nt_user_callback::CursorProbeEvent {
+        key: nt_user_callback::CursorProbeKey {
+            pi: client.pi as u64, pid: client.pid, generation: client.generation,
+            tid: client.tid, hwnd, queue: 0, exact: false,
+        },
+        stage: nt_user_callback::CursorProbeStage::CallbackIntent,
+        dispatch: request.dispatch_id, callback: request.callback_id as u64, cursor: 0,
+        value: window_owner_pi.unwrap_or(0) as u64, auxiliary: 0,
+        pump: None,
+    });
+    let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 128 && !n.is_power_of_two() { return; }
+    print_str(b"[cursor-owner-callback] selected n/dispatch/callback/pi/pid/gen/tid/badge/hwnd/owner-known/owner-pi=");
+    for value in [n, request.dispatch_id, request.callback_id as u64, client.pi as u64,
+        client.pid, client.generation, client.tid, client.badge, hwnd,
+        u64::from(window_owner_pi.is_some()), window_owner_pi.unwrap_or(0) as u64] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
+fn trace_cursor_set_callback_returned(
+    request: nt_user_callback::CallbackHeader,
+    client: crate::spawn_hosts::UserCallbackClient,
+    hwnd: u64,
+    result: u64,
+    status: u64,
+) {
+    static TRACES: AtomicU64 = AtomicU64::new(0);
+    crate::cursor_owner_ledger::record(nt_user_callback::CursorProbeEvent {
+        key: nt_user_callback::CursorProbeKey {
+            pi: client.pi as u64, pid: client.pid, generation: client.generation,
+            tid: client.tid, hwnd, queue: 0, exact: false,
+        },
+        stage: nt_user_callback::CursorProbeStage::CallbackReturned,
+        dispatch: request.dispatch_id, callback: request.callback_id as u64, cursor: 0,
+        value: result, auxiliary: status as u32 as u64,
+        pump: None,
+    });
+    let n = TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 128 && !n.is_power_of_two() { return; }
+    print_str(b"[cursor-owner-callback] returned n/dispatch/callback/pi/pid/gen/tid/badge/hwnd/result/status=");
+    for value in [n, request.dispatch_id, request.callback_id as u64, client.pi as u64,
+        client.pid, client.generation, client.tid, client.badge, hwnd, result,
+        status as u32 as u64] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn client_copyin_process_u64(
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
@@ -4244,6 +4316,11 @@ pub(crate) unsafe fn service_user_callback(
                 USER_CALLBACK_SAS_SEQUENCE_ACTIVE.store(request.dispatch_id, Ordering::Relaxed);
             }
             suspend_component = true;
+            if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+                && window_message == 0x0020
+            {
+                trace_cursor_set_callback_selected(request, client, window_hwnd, window_owner_pi);
+            }
             if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
                 && window_message == 0x0001
                 && USER_CALLBACK_WM_CREATE_GATE_TRACES.fetch_add(1, Ordering::Relaxed) < 16
@@ -6389,6 +6466,14 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         print_str(b"[user-callback] NtCallbackReturn continuation correlation rejected\n");
         abort_controlled_user_callbacks();
         return None;
+    }
+    if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+        && request_window_message == 0x0020 && result_length >= 0x40
+    {
+        trace_cursor_set_callback_returned(
+            request, completed_client, request_window,
+            callback_payload_u64(frame, 0x38), callback_status,
+        );
     }
     // A selected WM_MOUSEACTIVATE can consume the button (MA_*ANDEAT). Record its actual
     // callback result only after exact output copy, reply publication and continuation unwind.

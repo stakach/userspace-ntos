@@ -194,32 +194,75 @@ def _hover_arrow_from_shape(width, height, old, new, target):
     # the same pixels without leaving the intended button available.
     if (achromatic < len(HOVER_ARROW_WHITE_INK)
             or (achromatic < CORRIDOR_ARROW_ACHROMATIC_PIXELS
-                and not _local_hover_repaint(width, height, old, new, target))):
+                and not _local_hover_repaint(width, height, old, new, target,
+                                             position))):
         return None
     return position, HOVER_ARROW_FOOTPRINT, achromatic
 
 
-def _local_hover_repaint(width, height, old, new, target):
-    """Reject a broad scene change when only a low-contrast arrow is visible."""
+def _removed_old_arrow_box(width, height, old, new, changed, new_position):
+    """Identify one vanished exact arrow; an ambiguous old shape masks nothing."""
+    candidates = set()
+    for x, y in changed:
+        if not _white_at(old, width, x, y) or _white_at(new, width, x, y):
+            continue
+        # (1, 3) is the topmost white pixel in the pinned pointing silhouette.
+        x0, y0 = x - 1, y - 3
+        if not (0 <= x0 <= width - CORRIDOR_ARROW_FOOTPRINT[0]
+                and 0 <= y0 <= height - CORRIDOR_ARROW_FOOTPRINT[1]):
+            continue
+        if (x0 < new_position[0] + HOVER_ARROW_FOOTPRINT[0]
+                and new_position[0] < x0 + CORRIDOR_ARROW_FOOTPRINT[0]
+                and y0 < new_position[1] + HOVER_ARROW_FOOTPRINT[1]
+                and new_position[1] < y0 + CORRIDOR_ARROW_FOOTPRINT[1]):
+            continue
+        if not all(_white_at(old, width, x0 + dx, y0 + dy)
+                   for dx, dy in HOVER_ARROW_WHITE_INK):
+            continue
+        lost = sum(not _white_at(new, width, x0 + dx, y0 + dy)
+                   for dx, dy in HOVER_ARROW_WHITE_INK)
+        if lost >= HOVER_ARROW_MIN_WHITE_INK:
+            candidates.add((x0, y0))
+            if len(candidates) > 1:
+                return None
+    if len(candidates) != 1:
+        return None
+    x0, y0 = next(iter(candidates))
+    return (x0, y0, x0 + CORRIDOR_ARROW_FOOTPRINT[0],
+            y0 + CORRIDOR_ARROW_FOOTPRINT[1])
+
+
+def _local_hover_repaint(width, height, old, new, target, new_position):
+    """Bound local repaint after excluding one authenticated old cursor removal."""
     left = max(0, target[0] - SEARCH_RADIUS)
     top = max(0, target[1] - SEARCH_RADIUS)
     right = min(width, target[0] + SEARCH_RADIUS + 1)
     bottom = min(height, target[1] + SEARCH_RADIUS + 1)
-    min_x, min_y = right, bottom
-    max_x, max_y = left - 1, top - 1
-    max_width = 2 * HOVER_ARROW_SEARCH_RADIUS + HOVER_ARROW_FOOTPRINT[0]
-    max_height = 2 * HOVER_ARROW_SEARCH_RADIUS + HOVER_ARROW_FOOTPRINT[1]
+    changed = []
     for y in range(top, bottom):
         for x in range(left, right):
             offset = (y * width + x) * 3
             if sum(abs(old[offset + channel] - new[offset + channel])
-                   for channel in range(3)) <= DIFFERENCE_THRESHOLD:
-                continue
-            min_x, min_y = min(min_x, x), min(min_y, y)
-            max_x, max_y = max(max_x, x), max(max_y, y)
-            if max_x - min_x + 1 > max_width or max_y - min_y + 1 > max_height:
-                return False
-    return max_x >= min_x
+                   for channel in range(3)) > DIFFERENCE_THRESHOLD:
+                changed.append((x, y))
+    if not changed:
+        return False
+    max_width = 2 * HOVER_ARROW_SEARCH_RADIUS + HOVER_ARROW_FOOTPRINT[0]
+    max_height = 2 * HOVER_ARROW_SEARCH_RADIUS + HOVER_ARROW_FOOTPRINT[1]
+
+    def bounded(points):
+        if not points:
+            return False
+        return (max(x for x, _ in points) - min(x for x, _ in points) + 1 <= max_width
+                and max(y for _, y in points) - min(y for _, y in points) + 1 <= max_height)
+    if bounded(changed):
+        return True
+    old_box = _removed_old_arrow_box(width, height, old, new, changed, new_position)
+    if old_box is None:
+        return False
+    x0, y0, x1, y1 = old_box
+    remaining = [(x, y) for x, y in changed if not (x0 <= x < x1 and y0 <= y < y1)]
+    return bounded(remaining)
 
 
 def prove_cursor_position(before, after, target, neutral=None):
@@ -241,6 +284,15 @@ def prove_cursor_position(before, after, target, neutral=None):
         # A disappeared neutral arrow also makes a compact achromatic diff.
         # Its white ink belonged to the old frame and cannot prove motion.
         position, footprint, achromatic_pixels = None, None, 0
+    if (position is not None and achromatic_pixels > 0
+            and footprint not in (CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT)
+            and cursor_is_at_target(position, target)):
+        # The dark Start tile can hide one changed outline column while the
+        # exact newly drawn white arrow remains visible. Authenticate that
+        # silhouette and its local repaint before normalizing the footprint.
+        arrow = _hover_arrow_from_shape(width, height, old, new, target)
+        if arrow is not None and arrow[0] == position:
+            position, footprint, achromatic_pixels = arrow
     if position is None:
         radius = TARGET_BUSY_SEARCH_RADIUS
         local = _geometry_from_pixels(width, height, old, new, search=(

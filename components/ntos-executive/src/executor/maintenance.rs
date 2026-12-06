@@ -263,6 +263,19 @@ pub(super) unsafe fn maintain(
         [lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3],
         |index| unsafe { get_recv_mr(index) },
     );
+    // Checkpoint the previous admitted process before canonical callback completion.
+    nt_handler.loop_ctx = nt_handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
+    if lp.ingress.receive_boundary.is_none()
+        && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+        && lp.ingress.root_add_device_turn.is_none()
+        && lp.ingress.root_queued_callback_turn.is_empty()
+        && !root_add_device_exclusive_pending()
+        && !root_queued_callback_exclusive_pending()
+        && !crate::driver_launch::unsettled_queued_callback()
+    {
+        let _message = crate::ipc_message::SavedMessageBuffer::capture();
+        drain_deferred_user_callback_returns(&mut nt_handler, None, procs, pfilled);
+    }
     #[cfg(feature = "executor-processor-number-route")]
     {
         let _ = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime
@@ -1320,9 +1333,11 @@ pub(super) unsafe fn maintain(
             census_tick_static(now);
             native_process_time_census::sample_after_census(&nt_handler);
             start_menu_latency_trace::outer_runtime_sample(&nt_handler);
+            crate::cursor_owner_ledger::periodic_census(now);
             installer_child_span_census::maybe_sample_gap(&nt_handler, now);
             installer_child_span_census::print_census(&nt_handler);
             if CENSUS_PERIODIC_DUMPS.load(Ordering::Relaxed) != census_before {
+                service_sec_image::trace_deferred_callback_owner_census(&nt_handler);
                 nt_handler.print_install_pipe_parent_wait_census(now);
             }
         }

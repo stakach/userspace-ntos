@@ -11,6 +11,7 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_NCLBUTTONDOWN: u32 = 0x00a1;
 const WM_NCLBUTTONUP: u32 = 0x00a2;
 const WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
+const WM_MOUSEMOVE: u32 = 0x0200;
 
 /// One fully published mouse message returned to a USER message loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +104,40 @@ pub fn published_left_button_message(
     published_length: u32,
     bytes: &[u8],
 ) -> Option<PublishedMouseMessage> {
+    let mouse = published_mouse_message(ssn, raw_result, published_length, bytes)?;
+    matches!(mouse.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+        | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK).then_some(mouse)
+}
+
+/// Observe a mouse move only after a complete Get/Peek `MSG` was published and copied back.
+/// A consumed class record alone does not establish delivery to this window's queue.
+pub fn published_mouse_move_message(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<PublishedMouseMessage> {
+    handler_returned_mouse_move_message(ssn, raw_result, published_length, bytes)
+}
+
+/// Parse a complete provider Get/Peek result before client copyout. This is only handler-return
+/// evidence; callers must separately prove successful copyout for client-visible delivery.
+pub fn handler_returned_mouse_move_message(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<PublishedMouseMessage> {
+    let mouse = published_mouse_message(ssn, raw_result, published_length, bytes)?;
+    (mouse.message == WM_MOUSEMOVE).then_some(mouse)
+}
+
+fn published_mouse_message(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<PublishedMouseMessage> {
     if !message_dispatch_returned_message(ssn, raw_result)
         || published_length != DISPATCH_MESSAGE_OUTPUT_BYTES
         || bytes.len() != DISPATCH_MESSAGE_OUTPUT_BYTES as usize
@@ -110,11 +145,6 @@ pub fn published_left_button_message(
         return None;
     }
     let message = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    if !matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
-        | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK)
-    {
-        return None;
-    }
     Some(PublishedMouseMessage {
         hwnd: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
         message,
@@ -169,6 +199,32 @@ pub const fn message_dispatch_output_length_matches_result(
 mod tests {
     use super::*;
     use crate::NTUSER_DISPATCH_MESSAGE_SSN;
+
+    #[test]
+    fn mouse_move_receipt_requires_complete_copied_get_or_peek_message() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x10002_0033u64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x0200u32.to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&77u32.to_le_bytes());
+        bytes[0x24..0x28].copy_from_slice(&17i32.to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&732i32.to_le_bytes());
+        let expected = PublishedMouseMessage {
+            hwnd: 0x10002_0033, message: 0x0200, wparam: 0, lparam: 0,
+            time: 77, x: 17, y: 732,
+        };
+        for ssn in [NTUSER_GET_MESSAGE_SSN, NTUSER_PEEK_MESSAGE_SSN] {
+            assert_eq!(published_mouse_move_message(
+                ssn, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+            ), Some(expected));
+            assert_eq!(published_mouse_move_message(ssn, 0, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes), None);
+            assert_eq!(published_mouse_move_message(ssn, 1, 0, &bytes), None);
+            assert_eq!(published_mouse_move_message(ssn, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes[..47]), None);
+        }
+        bytes[8..12].copy_from_slice(&WM_LBUTTONDOWN.to_le_bytes());
+        assert_eq!(published_mouse_move_message(
+            NTUSER_GET_MESSAGE_SSN, 1, DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ), None);
+    }
 
     #[test]
     fn mouse_receipt_requires_exact_published_message_and_preserves_target() {
