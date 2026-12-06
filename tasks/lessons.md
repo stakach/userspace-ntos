@@ -8,6 +8,7 @@
 ## Prove A Visual Target Is Geometrically Covered
 - A missing expected pixel at a click point proves the target is not visible there; it does not prove another window covers that coordinate. Compare the actual window bounds and detect the target surface before naming occlusion.
 - OCR of a foreground window title establishes that window is present in the frame, not that it overlaps the click point or caused a missing panel. Keep absent-menu, covered-target, and scene-change rearm decisions separate, and preserve the original interaction deadline.
+- When a neutral cursor lies inside the target's change search, its disappearance can make a genuine new target arrow look like a broad scene repaint. Authenticate the old cursor's exact vanished silhouette before excluding its footprint from the repaint bound; keep the new arrow, ambiguity and two stable receipts as independent click requirements.
 
 ## Prove A GUI Wrapper Reached Its Callback
 - ReactOS `rundll32` tries `W`, then `A`, then the unsuffixed export. W/A lookup misses alone do not show that the unsuffixed export failed or that the callback ran.

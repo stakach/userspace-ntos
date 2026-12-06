@@ -1,0 +1,48 @@
+{
+  "run_id": 47615119686,
+  "artifact_url": "https://github.com/stakach/userspace-ntos/actions/runs/47615119686/artifacts/15973212625",
+  "source_size": [
+    1024,
+    768
+  ],
+  "crop": [
+    0,
+    600,
+    220,
+    768
+  ],
+  "target": [
+    28,
+    743
+  ],
+  "neutral_requested": [
+    197,
+    679
+  ],
+  "old_arrow": [
+    126,
+    711
+  ],
+  "frames": {
+    "neutral": {
+      "source_file": "native-kvm-interact-03-start-menu-neutral.ppm",
+      "source_sha256": "be3ebaee90edbad65371316e3d3c4cb8c9ada8372ede987cd5bb018b0688f6ff",
+      "crop_sha256": "f357f8ece68630c8d55b97bd9d52cfa2218eceb9fc4d50083b52520cde0efbbe"
+    },
+    "busy": {
+      "source_file": "native-kvm-interact-03-start-menu-aim-43.ppm",
+      "source_sha256": "ef9ab370b623a45d5db9ca58298ce52b39f00505f18039706a35af805d10c96d",
+      "crop_sha256": "73a110ebb2998a223062c5fab18159925f849baecf784fa870379eb651f9ab5d"
+    },
+    "arrow": {
+      "source_file": "native-kvm-interact-03-start-menu-aim-44.ppm",
+      "source_sha256": "4224a3a293c7b33add864786aaa24e7c097de744b5d591c55641d86ae94a4a1f",
+      "crop_sha256": "4923a1a4ad3681170b3d01b2a3daaff8fa95327340a56c0bee7c00de5b86091f"
+    },
+    "hover": {
+      "source_file": "native-kvm-interact-03-start-menu-aim-68.ppm",
+      "source_sha256": "53ec8626bc4e649caf011f70afc2a7ef2e85cb616a092594cae6cf08438797a8",
+      "crop_sha256": "5d41467309be4e98e31022002207f57bef5afa74956cd9d80a230cfe4a39761e"
+    }
+  }
+}
