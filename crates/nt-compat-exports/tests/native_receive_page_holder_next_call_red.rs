@@ -8,6 +8,7 @@ const LOOP: &str = include_str!("../../../components/ntos-executive/src/executor
 const BODY: &str = include_str!("../../../components/ntos-executive/src/executor/body.rs");
 const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
 const HOSTED: &str = include_str!("../../../components/ntos-executive/src/component_ingress_hosted.rs");
+const REPLY_PARK: &str = include_str!("../../../components/ntos-executive/src/root_reply_park.rs");
 const TIMER: &str = include_str!("../../../components/ntos-executive/src/receive_child_pagein.rs");
 
 fn body<'a>(source: &'a str, function: &str) -> &'a str {
@@ -29,7 +30,7 @@ fn held_page_capture_retries_before_old_event_maintenance() {
     assert!(retry < maintenance, "old event maintenance must not run before held-child retry");
 
     let boundary = body(INGRESS, "pub(crate) unsafe fn retry_page_busy_boundary(");
-    assert!(boundary.contains("receive_child_pending_exact(")
+    assert!(boundary.contains("owns_parked_receive_child(")
         && boundary.contains("take_outer_boundary("),
         "retry may claim only the same physical child settlement");
     for forbidden in ["release_hosted_reply(", "install_hosted_reply(", "runtime::receive("] {
@@ -73,7 +74,9 @@ fn held_page_wait_acquires_a_call_without_releasing_the_selected_child() {
         .expect("the finite child gate must issue a move-only permit");
     let acquire = busy.find("receive_page_holder_call(")
         .expect("PageBusy must acquire the holder's physical next Call");
-    assert!(evidence < permit && permit < acquire,
+    let terminal = busy.find("[receive-page-holder-acquire] terminal-stage=")
+        .expect("terminal refusal must distinguish selector, permit and native capture");
+    assert!(evidence < permit && permit < acquire && acquire < terminal,
         "the native receive must follow the exact holder proof and finite permit");
 
     let exact_child = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
@@ -82,7 +85,7 @@ fn held_page_wait_acquires_a_call_without_releasing_the_selected_child() {
     }
 
     let call = body(INGRESS, "pub(crate) unsafe fn receive_page_holder_call(");
-    let check_child = call.find("receive_child_pending_exact(")
+    let check_child = call.find("owns_parked_receive_child(")
         .expect("the permit must still name the held physical child");
     let check_wait = call.find("service_wait_page_holder_witness(")
         .expect("the permit must still name the same ACKed physical wait");
@@ -92,7 +95,6 @@ fn held_page_wait_acquires_a_call_without_releasing_the_selected_child() {
         .expect("shared ingress must retain each physical arrival before dispatch");
     assert!(check_child < receive && check_wait < receive && timer < receive,
         "revalidate the child and wait, then arm the timer, before receiving");
-    assert!(call.contains("REPLY_MAIN_SLOT.load("), "preserve the root Reply identity");
     for forbidden in ["take_outer_boundary(", "release_hosted_reply(", "install_hosted_reply(", "service_autonomous("] {
         assert!(!call.contains(forbidden), "holder capture must not run {forbidden}");
     }
@@ -103,4 +105,32 @@ fn held_page_wait_acquires_a_call_without_releasing_the_selected_child() {
     for forbidden in ["redrive_receive_child(", "drain_pending_hosted_irqs(", "drain_hosted_driver_dpcs("] {
         assert!(!notification.contains(forbidden), "holder notification must defer {forbidden}");
     }
+}
+
+#[test]
+fn acknowledged_receive_child_keeps_its_reply_with_a_vacant_root_selector() {
+    // A parked hosted Reply remains owned after the root selector clears. ACK moves the
+    // exact child into the recycled row; neither phase restores it to REPLY_MAIN_SLOT.
+    assert!(REPLY_PARK.contains("REPLY_MAIN_SLOT.store(0, Ordering::Relaxed)"));
+    let ack = body(HOSTED, "unsafe fn finish_acknowledged(");
+    assert!(ack.contains("row.recycled = Some(ready)"));
+    let child = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
+    assert!(child.contains("row.recycled.as_ref()")
+        && child.contains("Completion::Acknowledged")
+        && child.contains("parent.identity() == key.parent"));
+
+    assert!(INGRESS.contains("unsafe fn owns_parked_receive_child("),
+        "the ACKed parked child needs one exact authority gate with a vacant root selector");
+    let owned = body(INGRESS, "unsafe fn owns_parked_receive_child(");
+    assert!(owned.contains("receive_child_pending_exact(key)")
+        && owned.contains("owns_hosted_reply(key.child.reply())")
+        && owned.contains("REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0"),
+        "the exact recycled child owns its Reply while the root selector is vacant");
+    assert!(!owned.contains("== key.child.reply()")
+        && !owned.contains("!= key.child.reply()"),
+        "a parked child Reply cannot be the current root main Reply");
+    let call = body(INGRESS, "pub(crate) unsafe fn receive_page_holder_call(");
+    let retry = body(INGRESS, "pub(crate) unsafe fn retry_page_busy_boundary(");
+    assert!(call.contains("owns_parked_receive_child(child)"));
+    assert!(retry.contains("owns_parked_receive_child(key)"));
 }

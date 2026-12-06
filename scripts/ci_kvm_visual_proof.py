@@ -746,12 +746,12 @@ def _single_masked_search_border_pixel(width, height, pixels, search_rect):
     """Locate one pointer-covered border sample on an already proven edit.
 
     The initial Start proof remains strict. This only preserves a previously
-    identified control while its panel, click fill, glyph and every other
-    border sample still agree. A covered click row or changed menu refuses.
+    identified control while its panel, click fill and every other border
+    sample still agree. Text and caret belong to their later stage proofs;
+    a covered click row or changed menu still refuses.
     """
     if (not _start_menu_panel_visible(width, height, pixels)
-            or not _search_click_point_visible(width, height, pixels, search_rect)
-            or not _contains_start_search_edit_surface(width, height, pixels, search_rect)):
+            or not _search_click_point_visible(width, height, pixels, search_rect)):
         return None
 
     def gray(x, y, low, high):
