@@ -1,0 +1,25 @@
+{
+  "run_id": 47569587353,
+  "screen": [
+    1024,
+    768
+  ],
+  "target": [
+    28,
+    743
+  ],
+  "neutral_requested": [
+    197,
+    679
+  ],
+  "frames": {
+    "neutral": {
+      "source_file": "native-kvm-interact-03-start-menu-neutral.ppm",
+      "source_sha256": "0b25ce685769383c258665c356e7abda0fd6805ddb12843a078795e986562494"
+    },
+    "busy": {
+      "source_file": "native-kvm-interact-03-start-menu-aim-2.ppm",
+      "source_sha256": "85dca62bab54c4a0312f2fbc4ddbb4b7c391173ab3875d619c4bb0fe92486080"
+    }
+  }
+}

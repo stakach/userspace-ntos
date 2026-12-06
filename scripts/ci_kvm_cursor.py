@@ -21,6 +21,10 @@ TARGET_TOLERANCE = 3
 # Run 46031955425 measured a guest-accelerated cursor 76 pixels beyond the target.
 # Keep the search local, but include a bounded overshoot before declaring it unmeasurable.
 SEARCH_RADIUS = 128
+# A busy ring can be measured at the intended target while the old neutral
+# arrow disappears elsewhere inside the wider correction search.
+TARGET_BUSY_SEARCH_RADIUS = 64
+BUSY_CURSOR_TARGET_RADIUS = 32
 # The fallback covers a 65-pixel-wide strip along the known corner-to-target
 # movement. Adjacent windows overlap enough to contain a full 11x21 arrow.
 CORRIDOR_RADIUS = 32
@@ -113,6 +117,29 @@ def cursor_is_at_target(position, target):
             and abs(position[1] - target[1]) <= TARGET_TOLERANCE)
 
 
+def busy_cursor_near_target(position, footprint, achromatic_pixels, target):
+    """Recognize a measured blue ring near a pointer target."""
+    if position is None or footprint is None or achromatic_pixels != 0:
+        return False
+    width, height = footprint
+    return (13 <= width <= 22 and 13 <= height <= 22
+            and max(abs(axis - requested)
+                    for axis, requested in zip(position, target))
+            <= BUSY_CURSOR_TARGET_RADIUS)
+
+
+def _new_white_ink(width, old, new, position, footprint):
+    """Count white arrow pixels drawn in the current frame, not the old one."""
+    x, y = position
+    shape_width, shape_height = footprint
+    return sum(old[(row * width + column) * 3:(row * width + column) * 3 + 3]
+               != b"\xff\xff\xff"
+               and new[(row * width + column) * 3:(row * width + column) * 3 + 3]
+               == b"\xff\xff\xff"
+               for row in range(y, y + shape_height)
+               for column in range(x, x + shape_width))
+
+
 def _corridor_arrows(width, height, old, new, neutral, target):
     """Return every exact arrow candidate along the known movement corridor."""
     if not all(0 <= point[0] < width and 0 <= point[1] < height
@@ -132,7 +159,9 @@ def _corridor_arrows(width, height, old, new, neutral, target):
         position, footprint, achromatic = _geometry_from_pixels(
             width, height, old, new, search=search)
         if (footprint == CORRIDOR_ARROW_FOOTPRINT
-                and achromatic >= CORRIDOR_ARROW_ACHROMATIC_PIXELS):
+                and achromatic >= CORRIDOR_ARROW_ACHROMATIC_PIXELS
+                and _new_white_ink(width, old, new, position, footprint)
+                >= HOVER_ARROW_MIN_WHITE_INK):
             candidates[position] = max(candidates.get(position, 0), achromatic)
     return candidates
 
@@ -206,6 +235,20 @@ def prove_cursor_position(before, after, target, neutral=None):
     bottom = min(height, target[1] + SEARCH_RADIUS + 1)
     position, footprint, achromatic_pixels = _geometry_from_pixels(
         width, height, old, new, search=(left, top, right, bottom))
+    if (position is not None and achromatic_pixels > 0
+            and _new_white_ink(width, old, new, position, footprint)
+            < HOVER_ARROW_MIN_WHITE_INK):
+        # A disappeared neutral arrow also makes a compact achromatic diff.
+        # Its white ink belonged to the old frame and cannot prove motion.
+        position, footprint, achromatic_pixels = None, None, 0
+    if position is None:
+        radius = TARGET_BUSY_SEARCH_RADIUS
+        local = _geometry_from_pixels(width, height, old, new, search=(
+            max(0, target[0] - radius), max(0, target[1] - radius),
+            min(width, target[0] + radius + 1),
+            min(height, target[1] + radius + 1)))
+        if busy_cursor_near_target(*local, target):
+            position, footprint, achromatic_pixels = local
     if position is None:
         arrow = _hover_arrow_from_shape(width, height, old, new, target)
         if arrow is not None:

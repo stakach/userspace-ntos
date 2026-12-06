@@ -13,7 +13,8 @@ from unittest import mock
 from scripts.ci_kvm_interaction import (
     DEFAULT_SCRIPT, InteractionRunner, Script, action_batches, chord_batches,
     held_click_batches, load_script,
-    measured_low_gain, parse_script, pointer_batches, relative_deltas,
+    measured_low_gain, neutral_cursor_point, parse_script, pointer_batches, relative_deltas,
+    relative_pointer_batches,
     screenshot_name, text_chords,
 )
 from scripts.ci_kvm_smoke import (DESKTOP_EPOCH_SEALED_RECORD, SerialPanicDetector,
@@ -835,6 +836,31 @@ class FakeInputQmpStream:
         return self.pending.pop(0)
 
 
+class SplitMotionQmpStream(FakeInputQmpStream):
+    def __init__(self, serial):
+        super().__init__()
+        self.serial = serial
+        self.sequence = 0
+
+    def write(self, data):
+        super().write(data)
+        command = json.loads(data)
+        if command["execute"] != "input-send-event":
+            return
+        with self.serial.open("ab") as output:
+            for event in command["arguments"]["events"]:
+                if event["type"] != "rel":
+                    continue
+                self.sequence += 1
+                value = event["data"]["value"] & 0xffffffff
+                x = value if event["data"]["axis"] == "x" else 0
+                y = value if event["data"]["axis"] == "y" else 0
+                output.write((f"[mouse-class-record] sequence={self.sequence} "
+                              f"buttons=0x0 last-x=0x{x:08x} "
+                              f"last-y=0x{y:08x} index=0 batch=1 consumed=1\n")
+                             .encode())
+
+
 class FakeInputQmpSocket:
     def __init__(self, stream):
         self.stream = stream
@@ -1127,6 +1153,13 @@ class EventGenerationTests(unittest.TestCase):
         self.assertEqual(rel_sum(batches[len(pin):]), (28, 743 - 767))
         self.assertEqual(batches[:len(pin)], pin)
 
+    def test_start_neutral_is_visible_probe_safe_and_has_bounded_motion(self):
+        target = (28, 743)
+        neutral = neutral_cursor_point(target, (1024, 768))
+        self.assertEqual(neutral, (197, 679))
+        self.assertLessEqual(len(pointer_batches(neutral, (1024, 768))), 90)
+        self.assertGreater(max(abs(a - b) for a, b in zip(target, neutral)), 168)
+
     def test_double_click_is_two_left_clicks_without_movement(self):
         batches = action_batches(("double_click", (37, 470)), (1024, 768))
         buttons = [batch for batch in batches if batch[0][0]["type"] == "btn"]
@@ -1189,6 +1222,84 @@ class EventGenerationTests(unittest.TestCase):
             sent = [entry for entry in stream.commands
                     if entry["execute"] == "input-send-event"]
             self.assertEqual(len(sent), 1, "release must not follow an unconfirmed press")
+
+    def test_qmp_ack_without_consumed_mouse_motion_holds_next_packet_and_button(self):
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "serial.log"
+            serial.write_bytes(b"")
+            stream = FakeInputQmpStream()
+            batches = relative_pointer_batches(8, -6) + held_click_batches()
+            with (mock.patch("scripts.ci_kvm_smoke.LOG", serial),
+                  mock.patch("scripts.ci_kvm_smoke.QMP_SOCKET", Path(directory) / "qmp"),
+                  mock.patch("scripts.ci_kvm_smoke.socket.socket",
+                             return_value=FakeInputQmpSocket(stream)),
+                  mock.patch("scripts.ci_kvm_smoke.MOUSE_RECEIPT_TIMEOUT", 0.02)):
+                with self.assertRaisesRegex(RuntimeError, "mouse motion missing class receipt"):
+                    send_input_batches(batches)
+            sent = [entry for entry in stream.commands
+                    if entry["execute"] == "input-send-event"]
+            self.assertEqual(len(sent), 1,
+                             "next movement and button require consumed first movement")
+
+    def test_split_consumed_motion_allows_next_packet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "serial.log"
+            serial.write_bytes(b"")
+            stream = SplitMotionQmpStream(serial)
+            batches = relative_pointer_batches(8, -6)
+            with (mock.patch("scripts.ci_kvm_smoke.LOG", serial),
+                  mock.patch("scripts.ci_kvm_smoke.QMP_SOCKET", Path(directory) / "qmp"),
+                  mock.patch("scripts.ci_kvm_smoke.socket.socket",
+                             return_value=FakeInputQmpSocket(stream)),
+                  mock.patch("scripts.ci_kvm_smoke.time.sleep", return_value=None)):
+                send_input_batches(batches)
+            sent = [entry for entry in stream.commands
+                    if entry["execute"] == "input-send-event"]
+            self.assertEqual(len(sent), len(batches))
+
+    def test_motion_train_deadline_holds_next_packet_and_button(self):
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "serial.log"
+            serial.write_bytes(b"")
+            stream = SplitMotionQmpStream(serial)
+            batches = relative_pointer_batches(8, -6) + held_click_batches()
+            with (mock.patch("scripts.ci_kvm_smoke.LOG", serial),
+                  mock.patch("scripts.ci_kvm_smoke.QMP_SOCKET", Path(directory) / "qmp"),
+                  mock.patch("scripts.ci_kvm_smoke.socket.socket",
+                             return_value=FakeInputQmpSocket(stream)),
+                  mock.patch("scripts.ci_kvm_smoke.MOUSE_MOTION_TRAIN_TIMEOUT", 0.01)):
+                with self.assertRaisesRegex(RuntimeError, "motion train exceeded bounded time"):
+                    send_input_batches(batches)
+            sent = [entry for entry in stream.commands
+                    if entry["execute"] == "input-send-event"]
+            self.assertEqual(len(sent), 1)
+
+    def test_mismatched_consumed_motion_holds_next_packet_and_button(self):
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "serial.log"
+            serial.write_bytes(b"")
+
+            class WrongMotionStream(FakeInputQmpStream):
+                def write(self, data):
+                    super().write(data)
+                    if json.loads(data)["execute"] == "input-send-event":
+                        with serial.open("ab") as output:
+                            output.write(b"[mouse-class-record] sequence=1 buttons=0x0 "
+                                         b"last-x=0xfffffffc last-y=0x0 "
+                                         b"index=0 batch=1 consumed=1\n")
+
+            stream = WrongMotionStream()
+            batches = relative_pointer_batches(8, -6) + held_click_batches()
+            with (mock.patch("scripts.ci_kvm_smoke.LOG", serial),
+                  mock.patch("scripts.ci_kvm_smoke.QMP_SOCKET", Path(directory) / "qmp"),
+                  mock.patch("scripts.ci_kvm_smoke.socket.socket",
+                             return_value=FakeInputQmpSocket(stream)),
+                  mock.patch("scripts.ci_kvm_smoke.MOUSE_RECEIPT_TIMEOUT", 0.02)):
+                with self.assertRaisesRegex(RuntimeError, "mouse motion.*mismatch"):
+                    send_input_batches(batches)
+            sent = [entry for entry in stream.commands
+                    if entry["execute"] == "input-send-event"]
+            self.assertEqual(len(sent), 1)
 
 
 class FakeClock:

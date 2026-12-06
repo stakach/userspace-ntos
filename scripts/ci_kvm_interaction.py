@@ -19,13 +19,13 @@ import time
 try:
     from .ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                 CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
-                                SEARCH_RADIUS,
+                                SEARCH_RADIUS, busy_cursor_near_target,
                                 cursor_is_at_target, prove_moved_hover_arrow,
                                 prove_stable_hover_arrow)
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
-                               SEARCH_RADIUS,
+                               SEARCH_RADIUS, busy_cursor_near_target,
                                cursor_is_at_target, prove_moved_hover_arrow,
                                prove_stable_hover_arrow)
 
@@ -54,12 +54,11 @@ MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before rem
 # remains off target. Re-pin once and require fresh measurements before a press.
 MAX_CURSOR_REBASELINES = 1
 CURSOR_REBASELINE_MISSES = 3
-# Explorer may show its animated busy ring at the desktop pointer target before
+# Explorer may show its animated busy ring at the desktop or Start target before
 # the first arrow, or after a measured arrow. Extend only passive observation;
 # no movement or button is allowed until two fresh arrow receipts recover.
 BUSY_CURSOR_SETTLE_SECONDS = 90
 BUSY_CURSOR_MAX_SAMPLES = 128
-BUSY_CURSOR_TARGET_RADIUS = 32
 # A pinned corner and two stable arrow receipts can measure a consistently low
 # guest gain. Only that mode sends larger staged movement, still remeasuring
 # after every stage and bounding the predicted guest movement to 128 pixels.
@@ -260,13 +259,24 @@ def pointer_batches(point, screen):
 
 
 def neutral_cursor_point(target, screen):
-    """Choose a corner whose cursor cannot overlap the target's probe area."""
+    """Choose a visible point outside the target probe, close to the pin corner."""
     width, height = screen
-    point = (width - 1 if target[0] < width // 2 else 0,
-             height - 1 if target[1] < height // 2 else 0)
-    if max(abs(point[0] - target[0]), abs(point[1] - target[1])) <= SEARCH_RADIUS + 40:
-        raise RuntimeError("frame too small to isolate the cursor before a verified click")
-    return point
+    # The old opposite-corner choice sent 256 four-pixel packets merely to
+    # reach a neutral Start frame. The guest consumed those packets after QMP
+    # had already acknowledged the next aim. Keep the arrow visible and avoid
+    # an unnecessary screen-width motion train.
+    inset = (min(16, width - 1), max(0, height - 22))
+    margin = SEARCH_RADIUS + 41
+    if max(abs(inset[0] - target[0]), abs(inset[1] - target[1])) >= margin:
+        return inset
+    vertical = -64 if target[1] >= 64 else 64
+    for point in ((target[0] + margin, target[1] + vertical),
+                  (target[0] - margin, target[1] + vertical),
+                  (target[0], target[1] - margin),
+                  (target[0], target[1] + margin)):
+        if (0 <= point[0] <= width - 11 and 0 <= point[1] <= height - 21):
+            return point
+    raise RuntimeError("frame too small to isolate the cursor before a verified click")
 
 
 def chord_batches(codes):
@@ -343,18 +353,6 @@ def measured_low_gain(neutral, target, position, footprint, achromatic_pixels):
             or abs(ratios[0] - ratios[1]) > max(0.03, gain * 0.2)):
         return None
     return gain
-
-
-def busy_cursor_near_target(proof, target):
-    """Recognize the bounded blue ring seen after a verified arrow correction."""
-    if (proof.position is None or proof.footprint is None
-            or proof.achromatic_pixels != 0):
-        return False
-    width, height = proof.footprint
-    return (13 <= width <= 22 and 13 <= height <= 22
-            and max(abs(axis - requested)
-                    for axis, requested in zip(proof.position, target))
-            <= BUSY_CURSOR_TARGET_RADIUS)
 
 
 def held_click_batches():
@@ -1033,8 +1031,9 @@ class InteractionRunner:
                              and proof.footprint != reference_footprint)
             if (not busy_wait and (reference_footprint == CORRIDOR_ARROW_FOOTPRINT
                                    or (reference_footprint is None
-                                       and step.name == "desktop-pointer"))
-                    and not pointing and busy_cursor_near_target(proof, target)):
+                                       and step.name in ("desktop-pointer", "start-menu")))
+                    and not pointing and busy_cursor_near_target(
+                        proof.position, proof.footprint, proof.achromatic_pixels, target)):
                 busy_wait = True
                 if _cursor_started_at is None:
                     settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
@@ -1130,10 +1129,15 @@ class InteractionRunner:
             else:
                 initial_nulls = 0
                 previous_null_sha = None
-            if (busy_wait and pointing and not text_verified
-                    and proof.footprint != (reference_footprint
-                                            or CORRIDOR_ARROW_FOOTPRINT)):
-                raise RuntimeError("busy cursor recovered with a different pointing shape")
+            if busy_wait and pointing and not text_verified:
+                if reference_footprint is not None:
+                    recovered_shapes = (reference_footprint,)
+                elif step.name == "start-menu":
+                    recovered_shapes = (CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT)
+                else:
+                    recovered_shapes = (CORRIDOR_ARROW_FOOTPRINT,)
+                if proof.footprint not in recovered_shapes:
+                    raise RuntimeError("busy cursor recovered with a different pointing shape")
             if not pointing or not stable:
                 # A QMP movement ACK is not proof that the guest consumed every
                 # PS/2 packet. Wait for two same-shape, still pointing frames;

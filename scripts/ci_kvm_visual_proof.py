@@ -535,9 +535,13 @@ def _start_menu_panel_visible(width, height, pixels):
             and all(panel_blue(x, y) for x, y in right_panel))
 
 
+_SEARCH_EDIT_BORDER_X = (12, 50, 100, 160, 200, 238)
+_SEARCH_EDIT_INTERIOR_BORDER_X = (50, 100, 160, 200)
+
+
 def _search_edit_upper_visible(gray, top):
     """The border and fill above the click row must belong to one visible edit."""
-    border = ([(x, top) for x in (12, 50, 100, 160, 200, 238)]
+    border = ([(x, top) for x in _SEARCH_EDIT_BORDER_X]
               + [(x, top + dy) for x in (12, 238) for dy in (2, 12, 22)])
     interior = ((13, top + 2), (13, top + 12), (13, top + 22),
                 (237, top + 2), (237, top + 12), (237, top + 22))
@@ -585,7 +589,7 @@ def locate_start_search_edit(width, height, pixels):
                 and _search_click_point_visible(width, height, pixels, rect)):
             continue
         complete = (all(gray(x, bottom, 75, 115)
-                        for x in (12, 50, 100, 160, 200, 238))
+                        for x in _SEARCH_EDIT_BORDER_X)
                     and all(gray(x, top + 27, 75, 115) for x in (12, 238))
                     and all(gray(x, top + 27, 15, 55) for x in (13, 237))
                     and gray(100, bottom + 1, 30, 65))
@@ -738,6 +742,45 @@ def _search_surface_anchors(search_rect):
             (238, top + 12), (240, top + 12))
 
 
+def _single_masked_search_border_pixel(width, height, pixels, search_rect):
+    """Locate one pointer-covered border sample on an already proven edit.
+
+    The initial Start proof remains strict. This only preserves a previously
+    identified control while its panel, click fill and every other border
+    sample still agree. Text and caret belong to their later stage proofs;
+    a covered click row or changed menu still refuses.
+    """
+    if (not _start_menu_panel_visible(width, height, pixels)
+            or not _search_click_point_visible(width, height, pixels, search_rect)):
+        return None
+
+    def gray(x, y, low, high):
+        offset = (y * width + x) * 3
+        rgb = pixels[offset:offset + 3]
+        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+
+    top = search_rect[1]
+    bottom = top + 29
+    side_border = ((12, top + 2), (12, top + 12), (12, top + 22),
+                   (238, top + 2), (238, top + 12), (238, top + 22),
+                   (12, top + 27), (238, top + 27))
+    interior = ((13, top + 2), (13, top + 12), (13, top + 22),
+                (237, top + 2), (237, top + 12), (237, top + 22),
+                (13, top + 27), (237, top + 27))
+    outside = ((11, top), (11, top + 12), (239, top),
+               (239, top + 12), (100, top - 1))
+    if (not all(gray(x, y, 75, 115) for x, y in side_border)
+            or not all(gray(x, y, 15, 55) for x, y in interior)
+            or not all(gray(x, y, 30, 65) for x, y in outside)):
+        return None
+    missing = [(x, y) for y in (top, bottom) for x in _SEARCH_EDIT_BORDER_X
+               if not gray(x, y, 75, 115)]
+    if (len(missing) != 1 or missing[0][0] not in _SEARCH_EDIT_INTERIOR_BORDER_X
+            or (missing[0] != (100, bottom) and not gray(100, bottom + 1, 30, 65))):
+        return None
+    return missing[0]
+
+
 def prove_same_start_search_surface(before, expected_before_sha256, image):
     """Require the same visible Start search panel as a proven focused frame."""
     before, image = Path(before), Path(image)
@@ -757,10 +800,15 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
                            image_name=image.name, image_sha256=digest, fatal=True)
     before_rect = locate_start_search_edit(before_width, before_height, before_pixels)
     search_rect = locate_start_search_edit(width, height, pixels)
+    masked = None
+    if before_rect is not None and search_rect is None:
+        masked = _single_masked_search_border_pixel(width, height, pixels, before_rect)
+        if masked is not None:
+            search_rect = before_rect
     same = before_rect is not None and search_rect == before_rect and all(
         before_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
         == pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        for x, y in _search_surface_anchors(before_rect)
+        for x, y in _search_surface_anchors(before_rect) if (x, y) != masked
     )
     return VisualProof(same, error="" if same else "Start search panel changed or was covered",
                        image_name=image.name, image_sha256=digest,

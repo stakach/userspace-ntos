@@ -24,6 +24,7 @@ pub(crate) mod physical_hold;
 mod services;
 pub(crate) use services::{
     hosted_forward_wait_probe,
+    service_wait_page_holder_witness,
     acknowledge_hosted_forward_source_continuation, acknowledge_retained_service_cancellation,
     cancel_parked_service, finish_autonomous,
     next_service_wait_token, park_retained_service, park_service, reconcile_retained_service_reply,
@@ -90,7 +91,7 @@ pub(crate) use hosted::{
     prepared_root_ingress_child_is_current,
     ReceiveSettlementBoundary, ReceiveChildObservation, RootReplyImportOutcome,
     SelectedRootImportFailure,
-    receive_child_pending, receive_child_is_current, receive_child_observation,
+    receive_child_pending, receive_child_pending_exact, receive_child_is_current, receive_child_observation,
     receive_child_delivery_allowed, with_bound_receive_scope,
 };
 pub(crate) use hosted::PendingSnapshot;

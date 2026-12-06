@@ -84,7 +84,8 @@ VERDICT = ROOT / "native-kvm-verdict.json"
 BOUND_REACHED_MARKER = ROOT / "native-kvm-bound-reached.txt"
 FILEBASIC_CHECKPOINTS = ("basicproof-baseline-readback", "basicproof-readback")
 KEYBOARD_RECEIPT_TIMEOUT = 10  # one missing event halts input; never replay uncertain effects
-MOUSE_RECEIPT_TIMEOUT = 10  # QMP ACK cannot authorize the next button transition
+MOUSE_RECEIPT_TIMEOUT = 10  # QMP ACK cannot authorize the next motion or button
+MOUSE_MOTION_TRAIN_TIMEOUT = 30  # bound a whole pin/aim train, not 10s per packet
 
 
 def prove_recorded_ver_result(interaction, script, log_path, root):
@@ -707,10 +708,15 @@ def capture_framebuffer(path=SCREENSHOT):
 
 
 def send_input_batches(batches):
-    """Inject guest input, waiting for each key/button's consumed class record."""
+    """Inject one input packet at a time after its consumed class record."""
+    batches = list(batches)
     keyboard = KeyboardClassReceipt(LOG)
     mouse = MouseClassReceipt(LOG)
+    expected_motions = []
     for events, _pause in batches:
+        motion = (mouse.expected_motion(events)
+                  if any(event["type"] == "rel" for event in events) else None)
+        expected_motions.append(motion)
         for event in events:
             if event["type"] == "key":
                 keyboard.expected(event)  # reject unmapped events before any QMP side effect
@@ -725,12 +731,23 @@ def send_input_batches(batches):
                 raise RuntimeError("QMP greeting missing")
             stream.write(b'{"execute":"qmp_capabilities","id":"capabilities"}\n')
             qmp_reply(stream, "capabilities")
-            for number, (events, pause) in enumerate(batches):
+            motion_deadline = (time.monotonic() + MOUSE_MOTION_TRAIN_TIMEOUT
+                               if any(motion is not None for motion in expected_motions) else None)
+            for number, ((events, pause), motion) in enumerate(zip(batches, expected_motions)):
+                if motion_deadline is not None and time.monotonic() >= motion_deadline:
+                    raise RuntimeError("mouse motion train exceeded bounded time")
                 command_id = f"input-{number}"
                 stream.write((json.dumps({"execute": "input-send-event",
                                           "arguments": {"events": events},
                                           "id": command_id}) + "\n").encode())
                 qmp_reply(stream, command_id)
+                if motion is not None:
+                    remaining = motion_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("mouse motion train exceeded bounded time")
+                    mouse.wait_for_motion(*motion, min(MOUSE_RECEIPT_TIMEOUT, remaining))
+                    if time.monotonic() > motion_deadline:
+                        raise RuntimeError("mouse motion train exceeded bounded time")
                 for event in events:
                     if event["type"] == "key":
                         keyboard.wait_for(event, KEYBOARD_RECEIPT_TIMEOUT)

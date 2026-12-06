@@ -24,10 +24,14 @@ fn settle(
     match outcome {
         crate::executive_ingress::ReceiveOutcome::Message(message) => {
             ingress.receive_page_progress.clear();
+            ingress.receive_page_holder_ingress.clear();
+            ingress.pending_page_busy = None;
             ControlFlow::Continue(message)
         }
         crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
             ingress.receive_page_progress.clear();
+            ingress.receive_page_holder_ingress.clear();
+            ingress.pending_page_busy = None;
             ingress.receive_boundary = Some(boundary);
             ControlFlow::Break(Turn::Next)
         }
@@ -52,13 +56,42 @@ pub(super) unsafe fn page_busy_turn(
     blocker: crate::spawn_hosts::shared_ingress::owner::runtime::ReceivePageBlocker,
 ) -> Turn {
     use nt_user_host::receive_page_progress::ReceivePageProgressDecision as Decision;
-    let decision = match crate::component_resume::progress_receive_page_holder(handler) {
-        Some((before, after)) => ingress.receive_page_progress.observe(blocker, before, after),
+    let pass = crate::component_resume::progress_receive_page_holder(handler);
+    let decision = match pass.as_ref() {
+        Some(pass) => ingress.receive_page_progress.observe(blocker, pass.before, pass.after),
         None => Decision::NoProgress,
     };
     if matches!(decision, Decision::Retry | Decision::PageClear) {
+        ingress.pending_page_busy = Some(blocker);
         return Turn::Next;
     }
+    // Terminal-only receipt: 0 no holder pass, 1 no exact wait evidence,
+    // 2 no finite ingress permit, 3 permit issued, 4 native Call capture refused.
+    let mut acquire_stage = 0;
+    if let Some(pass) = pass.as_ref() {
+        acquire_stage = 1;
+        if let Some((yielded, evidence)) = crate::component_resume::page_holder_wait_evidence(pass) {
+            acquire_stage = 2;
+            if let Some(permit) = ingress.receive_page_holder_ingress.permit(
+                blocker, pass.after, yielded, evidence,
+            ) {
+                acquire_stage = 3;
+                match crate::executive_ingress::receive_page_holder_call(permit) {
+                    crate::executive_ingress::HolderCallCapture::Captured
+                    | crate::executive_ingress::HolderCallCapture::NotificationHandled => {
+                        ingress.pending_page_busy = Some(blocker);
+                        return Turn::Next;
+                    }
+                    crate::executive_ingress::HolderCallCapture::RetainedFailure => {
+                        acquire_stage = 4;
+                    }
+                }
+            }
+        }
+    }
+    print_str(b"[receive-page-holder-acquire] terminal-stage=");
+    print_u64(acquire_stage);
+    print_str(b"\n");
     use nt_user_callback::SharedPageCurrentHolder as Holder;
     let holder = crate::win32k_shared_page_authority::current_holder();
     let (state, dispatch, lane, generation): (&[u8], u64, u64, u64) = match holder {
@@ -82,6 +115,9 @@ pub(super) unsafe fn page_busy_turn(
     print_str(state); print_str(b"/"); print_u64(dispatch);
     print_str(b"/"); print_u64(lane); print_str(b"/"); print_u64(generation);
     print_str(b"\n");
+    if let Some(pass) = pass.as_ref() {
+        crate::component_resume::trace_receive_page_holder_final(pass);
+    }
     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
     exit.stop_ssn = 0;
     exit.record(b"receive-page-holder-retained");

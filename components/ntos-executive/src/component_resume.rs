@@ -9,7 +9,9 @@ pub(super) use execute::{run_hosted, run_receive};
 
 #[path = "component_resume_receive_page.rs"]
 mod receive_page;
-pub(crate) use receive_page::{claim_receive_page, pending_is_page_holder, progress_receive_page_holder};
+pub(crate) use receive_page::{claim_receive_page, pending_is_page_holder,
+    page_holder_wait_evidence, progress_receive_page_holder,
+    trace_receive_page_holder_final};
 
 #[path = "component_resume_maintenance.rs"]
 mod maintenance;
@@ -312,6 +314,26 @@ unsafe fn next_in_pass(pm: &nt_process::ProcessManager, pass: &mut ResumePass) -
 
 /// ACK plus a retained next Call transfers the external service token to its
 /// waiting syscall continuation. Neither observation alone authorizes resume.
+unsafe fn select_ready_service_wait(
+    key: nt_component_suspension::SuspensionKey,
+    owner: SuspensionOwner,
+    yielded: win32k_glue::ServiceWaitYield,
+) -> bool {
+    let ready = crate::spawn_hosts::shared_ingress::owner::runtime::resume_service_component_wait(
+        yielded.route, yielded.dispatch, yielded.reply, yielded.token, key, owner,
+    );
+    if matches!(ready, Ok(true)) {
+        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+            .select(key, ComponentSuspensionCompletion::receive_ready())
+            .expect("ACKed service wait retains its typed continuation");
+        true
+    } else {
+        false
+    }
+}
+
+/// Select all ordinary ready waits at a root boundary. A held Receive child instead drives
+/// only its authenticated page holder through the exact-holder progress path.
 unsafe fn select_ready_service_waits() {
     let waits: Vec<_> = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .frames()
@@ -323,19 +345,11 @@ unsafe fn select_ready_service_waits() {
                 return None;
             };
             (pending.yielded.route.identity().lane == lane)
-                .then_some((frame.key, frame.owner, pending))
+                .then_some((frame.key, frame.owner, pending.yielded))
         })
         .collect();
-    for (key, owner, pending) in waits {
-        let yielded = pending.yielded;
-        let ready = crate::spawn_hosts::shared_ingress::owner::runtime::resume_service_component_wait(
-            yielded.route, yielded.dispatch, yielded.reply, yielded.token, key, owner,
-        );
-        if matches!(ready, Ok(true)) {
-            (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .select(key, ComponentSuspensionCompletion::receive_ready())
-                .expect("ACKed service wait retains its typed continuation");
-        }
+    for (key, owner, yielded) in waits {
+        let _ = select_ready_service_wait(key, owner, yielded);
     }
 }
 
