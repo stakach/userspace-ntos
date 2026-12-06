@@ -7,7 +7,8 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_user_host::root_source_stack_headroom::{
-    measure_selected_source_work, RootStackMap, SourceWorkKind, SourceWorkSelection,
+    measure_selected_source_work, should_trace_selected_source_work, RootStackMap,
+    SourceWorkKind, SourceWorkSelection,
     SourceWorkStackError, SourceWorkStackSample,
 };
 
@@ -21,6 +22,7 @@ static ROOT_STACK_ENTRY_RSP: AtomicU64 = AtomicU64::new(0);
 static ROOT_STACK_PAGES: AtomicU64 = AtomicU64::new(0);
 static SOURCE_STACK_PASS: AtomicU64 = AtomicU64::new(0);
 static SOURCE_STACK_TRACE: AtomicU64 = AtomicU64::new(0);
+static SOURCE_STACK_KIND_SEEN: AtomicU64 = AtomicU64::new(0);
 static SOURCE_STACK_LOW_WATER: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Publish the loader's exact guarded root stack once from its BootInfo placement and
@@ -149,7 +151,12 @@ impl SourceWorkStackProbe {
         let headroom = witness.selected_headroom_bytes();
         let prior = SOURCE_STACK_LOW_WATER.fetch_min(headroom, Ordering::Relaxed);
         let sample = SOURCE_STACK_TRACE.fetch_add(1, Ordering::Relaxed) + 1;
-        if sample > 8 && !sample.is_power_of_two() && headroom >= prior { return; }
+        // Mark only a validated selection. An invalid stack sample must not consume
+        // the first receipt for its kind, even if invalid diagnostics are printed.
+        let kind_bit = owner.kind.trace_bit();
+        let first_of_kind = SOURCE_STACK_KIND_SEEN.fetch_or(kind_bit, Ordering::Relaxed)
+            & kind_bit == 0;
+        if !should_trace_selected_source_work(sample, headroom, prior, first_of_kind) { return; }
         let physical = owner.physical;
         crate::print_str(b"[root-source-stack] pass/kind/slot/endpoint/badge/domain/dgen/executor/route-lane/gen/dispatch-lane/gen/epoch/source-gen/reply/token/root-tcb/base/top/caller-rsp/source-rsp/selected-rsp/caller-headroom/source-headroom/selected-headroom/nested-chain/source-frame/receive-depth/scheduler-depth=");
         for (index, value) in [

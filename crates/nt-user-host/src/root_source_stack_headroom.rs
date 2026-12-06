@@ -8,6 +8,24 @@ use nt_component_suspension::{peer_registry::PeerIdentity, LaneHandle};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceWorkKind { Ioctl, Pnp, Fsd }
 
+impl SourceWorkKind {
+    pub const fn trace_bit(self) -> u64 {
+        match self {
+            Self::Ioctl => 1,
+            Self::Pnp => 2,
+            Self::Fsd => 4,
+        }
+    }
+}
+
+/// Bounded serial policy for a valid selected Work. The caller tracks samples and
+/// the previous low-water point; this function has no effect on Work ownership.
+pub fn should_trace_selected_source_work(
+    sample: u64, headroom: u64, prior_low_water: u64, first_of_kind: bool,
+) -> bool {
+    first_of_kind || sample <= 8 || sample.is_power_of_two() || headroom < prior_low_water
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceWorkSelection {
     pub kind: SourceWorkKind,

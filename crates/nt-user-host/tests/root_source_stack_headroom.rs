@@ -4,7 +4,8 @@
 
 use nt_component_suspension::{peer_registry::PeerIdentity, LaneHandle};
 use nt_user_host::root_source_stack_headroom::{
-    measure_selected_source_work, RootStackMap, SourceWorkKind, SourceWorkSelection,
+    measure_selected_source_work, should_trace_selected_source_work, RootStackMap,
+    SourceWorkKind, SourceWorkSelection,
     SourceWorkStackError, SourceWorkStackSample, SourceWorkStackWitness,
 };
 
@@ -186,4 +187,33 @@ fn selected_work_must_belong_to_its_exact_route_lane() {
         measure_selected_source_work(stack, Some(owner), location),
         Err(SourceWorkStackError::MismatchedOwner),
     );
+}
+
+#[test]
+fn first_valid_pnp_and_fsd_receipts_survive_global_ioctl_sampling() {
+    let prior_ioctl_low_water = 900_000;
+    let higher_headroom = 920_000;
+    let mut seen = SourceWorkKind::Ioctl.trace_bit();
+    let pnp_bit = SourceWorkKind::Pnp.trace_bit();
+    let fsd_bit = SourceWorkKind::Fsd.trace_bit();
+
+    // After eight IOCTL samples, the global quota and low-water filter would
+    // hide the first PnP and FSD selections unless each kind gets one receipt.
+    assert!(should_trace_selected_source_work(
+        9, higher_headroom, prior_ioctl_low_water, seen & pnp_bit == 0,
+    ));
+    seen |= pnp_bit;
+    assert!(should_trace_selected_source_work(
+        10, higher_headroom, prior_ioctl_low_water, seen & fsd_bit == 0,
+    ));
+    seen |= fsd_bit;
+    assert!(!should_trace_selected_source_work(
+        11, higher_headroom, prior_ioctl_low_water, seen & pnp_bit == 0,
+    ));
+    assert_eq!(seen.count_ones(), 3);
+
+    // Existing global quota, powers of two, and lower headroom still report.
+    assert!(should_trace_selected_source_work(8, higher_headroom, prior_ioctl_low_water, false));
+    assert!(should_trace_selected_source_work(16, higher_headroom, prior_ioctl_low_water, false));
+    assert!(should_trace_selected_source_work(17, 899_999, prior_ioctl_low_water, false));
 }
