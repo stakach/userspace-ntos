@@ -284,6 +284,15 @@ def prove_cursor_position(before, after, target, neutral=None):
         # A disappeared neutral arrow also makes a compact achromatic diff.
         # Its white ink belonged to the old frame and cannot prove motion.
         position, footprint, achromatic_pixels = None, None, 0
+    if (position is not None and achromatic_pixels > 0
+            and footprint not in (CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT)
+            and cursor_is_at_target(position, target)):
+        # The dark Start tile can hide one changed outline column while the
+        # exact newly drawn white arrow remains visible. Authenticate that
+        # silhouette and its local repaint before normalizing the footprint.
+        arrow = _hover_arrow_from_shape(width, height, old, new, target)
+        if arrow is not None and arrow[0] == position:
+            position, footprint, achromatic_pixels = arrow
     if position is None:
         radius = TARGET_BUSY_SEARCH_RADIUS
         local = _geometry_from_pixels(width, height, old, new, search=(
