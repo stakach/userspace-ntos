@@ -236,6 +236,7 @@ pub(super) unsafe fn maintain(
         let received = match received {
             crate::executive_ingress::ReceiveOutcome::Message(received) => {
                 lp.ingress.receive_page_progress.clear();
+                lp.ingress.receive_page_holder_ingress.clear();
                 received
             }
             crate::executive_ingress::ReceiveOutcome::RetainedFailure => {
