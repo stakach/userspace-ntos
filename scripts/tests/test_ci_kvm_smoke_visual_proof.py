@@ -980,6 +980,75 @@ class VisualProofTests(unittest.TestCase):
             self.assertFalse(prove_same_start_search_surface(
                 visible, "stale digest", doubled).passed)
 
+    def test_saved_focus_neutral_panel_masks_keep_prior_exact_search_edit(self):
+        # KVM 47676983852: a verified Start edit survived both focus-neutral
+        # captures. The pointer shadow covered panel sample (250,650) first;
+        # rearm hovered All Programs and changed sample (100,650). The edit
+        # itself remained at (12,678,239,708) and no focus click was sent.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_search_panel_mask_47676983852")
+        cases = (
+            ("first-start", "cb4cf388b204f9be58f34882d5b415d75bcf20869737213e4bdf525659948ae4",
+             "first-focus-neutral", "0ebe403678a9f9f0a3b6d066daadde8ed0caad37d90b5de7ce8ab8ae1308e3d7"),
+            ("rearm-start", "d85a4104e3ee0a7c35a60d46a8fc66b96319d16c25e71656f1fe547bebe47dcb",
+             "rearm-focus-neutral", "5ae391e0c8f873c548f5e65bf9435dfdd9b7f8bcf61adf8f1c24377f141d245f"),
+        )
+
+        def mutate(frame, points, color):
+            header = frame.split(b"\n", 3)
+            pixels = bytearray(header[3])
+            for x, y in points:
+                offset = (y * 1024 + x) * 3
+                pixels[offset:offset + 3] = bytes(color)
+            return b"\n".join(header[:3]) + b"\n" + pixels
+
+        with tempfile.TemporaryDirectory() as directory:
+            for before_name, before_sha, after_name, after_sha in cases:
+                with self.subTest(transition=before_name):
+                    before = Path(directory) / f"{before_name}.ppm"
+                    after = Path(directory) / f"{after_name}.ppm"
+                    before.write_bytes(gzip.decompress((fixture / f"{before_name}.ppm.gz").read_bytes()))
+                    after.write_bytes(gzip.decompress((fixture / f"{after_name}.ppm.gz").read_bytes()))
+                    self.assertEqual(hashlib.sha256(before.read_bytes()).hexdigest(), before_sha)
+                    self.assertEqual(hashlib.sha256(after.read_bytes()).hexdigest(), after_sha)
+                    before_pixels = before.read_bytes().split(b"\n", 3)[3]
+                    after_pixels = after.read_bytes().split(b"\n", 3)[3]
+                    rect = (12, 678, 239, 708)
+                    self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(
+                        1024, 768, before_pixels), rect)
+                    self.assertIsNone(ci_kvm_visual_proof.locate_start_search_edit(
+                        1024, 768, after_pixels),
+                        "the strict initial menu locator must refuse the masked panel sample")
+                    proof = prove_same_start_search_surface(before, before_sha, after)
+                    self.assertTrue(proof.passed, proof.error)
+                    self.assertEqual(proof.search_rect, rect)
+
+                    self.assertFalse(prove_same_start_search_surface(
+                        before, "changed prior SHA", after).passed)
+                    negatives = (
+                        ("covered-click", [(x, 690) for x in range(95, 106)], (220, 10, 10)),
+                        ("dismissed-edit", [(x, y) for y in range(678, 708)
+                                            for x in range(12, 239)], (2, 25, 77)),
+                        ("changed-geometry", [(12, 678), (50, 678)], (43, 43, 43)),
+                        ("unrelated-panel", [(300, 300)], (220, 10, 10)),
+                    )
+                    for label, points, color in negatives:
+                        with self.subTest(transition=before_name, mutation=label):
+                            rejected = Path(directory) / f"{after_name}-{label}.ppm"
+                            rejected.write_bytes(mutate(after.read_bytes(), points, color))
+                            self.assertFalse(prove_same_start_search_surface(
+                                before, before_sha, rejected).passed)
+                    # One changed panel anchor is insufficient by itself. The
+                    # pointer must visibly draw nearby, or the All Programs
+                    # row must have the coherent hover border and fill.
+                    mask_anchor, mask_color = (
+                        ((250, 650), (11, 12, 12)) if before_name == "first-start"
+                        else ((100, 650), (64, 82, 100)))
+                    fake = Path(directory) / f"{after_name}-fake-mask.ppm"
+                    fake.write_bytes(mutate(before.read_bytes(), [mask_anchor], mask_color))
+                    self.assertFalse(prove_same_start_search_surface(
+                        before, before_sha, fake).passed)
+
     def test_query_repaint_keeps_border_mask_without_placeholder_ink(self):
         # Genuine boot 1 query frame from KVM 47657222346. The exact edit
         # rectangle is present, but query repaint lowers the old placeholder
