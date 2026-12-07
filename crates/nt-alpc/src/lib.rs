@@ -10,9 +10,6 @@
 //! * **ALPC message attributes** (`ALPC_MESSAGE_ATTRIBUTES` + the per-attribute
 //!   structs) — parsed into the core's API-neutral [`MessageAttrs`] on send,
 //!   projected back on receive.
-//! * **Port sections + section views** (`NtAlpcCreatePortSection` /
-//!   `NtAlpcCreateSectionView`) — the large-data shared-memory model. Tracked
-//!   here (server-modeled in this increment).
 //! * **Accept folds complete** — unlike LPC (separate `NtCompleteConnectPort`),
 //!   ALPC's `NtAlpcAcceptConnectPort` accepts AND completes in one call.
 //!
@@ -46,7 +43,7 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::mem::size_of;
 
 use bytemuck::Pod;
@@ -57,11 +54,10 @@ use nt_alpc_abi::{
     AlpcConnectPortCheckedRequest, AlpcConnectPortRequest,
     AlpcContextAttr, AlpcCreatePortCheckedRequest, AlpcCreatePortOwnedRequest,
     AlpcCreatePortSecuredRequest,
-    AlpcCloseCreatedPortRequest, AlpcCreatePortRequest, AlpcCreatePortSectionRequest,
-    AlpcCreateSectionViewRequest,
+    AlpcCloseCreatedPortRequest, AlpcCreatePortRequest,
     AlpcDataViewAttr, AlpcHandleAttr, AlpcHandleRequest, AlpcLookupCreatePortRequest,
     AlpcMessageAttributes, AlpcPortAttributes, AlpcReply, AlpcSecurityAttr, AlpcSendReceiveRequest,
-    AlpcSendReceiveCheckedRequest, AlpcTokenAttr, AlpcViewIoRequest, PortMessage,
+    AlpcSendReceiveCheckedRequest, AlpcTokenAttr, PortMessage,
 };
 use nt_port_core::{
     ClientId, ConnState, ConnectOutcome, ConnectionSecurity, DataView, MessageAttrs, PortApi, PortCore, PortHandleEndpoint,
@@ -71,7 +67,6 @@ use nt_status::NtStatus;
 
 /// Base for allocated ALPC section handles (ASCII `"AS"` — distinct from the
 /// core's `"LP"` port-handle range).
-const ALPC_SECTION_BASE: u64 = 0x0000_4153_0000_0001;
 
 fn port_admission(flags: u32) -> Result<PortAdmission, NtStatus> {
     const SUPPORTED: u32 = port_flag::LPC_MODE | port_flag::ALLOW_LPC_REQUESTS
@@ -111,119 +106,9 @@ fn connect_port_options(attributes: AlpcPortAttributes, has_attributes: u32)
         .then_some(attributes.max_message_length as u32)))
 }
 
-/// Upper bound on a port section's backing store, so a malformed/hostile
-/// `SectionSize` can't grow the broker's memory without bound. 8 MiB comfortably
-/// covers the WOW64 large-transfer path (real ALPC caps a section at
-/// `MaximumViewSize`, typically well under this).
-const MAX_SECTION_SIZE: u64 = 8 * 1024 * 1024;
-const SECTION_PAGE_SIZE: usize = 4096;
 const MAX_CHECKED_SEND_RECEIVE: usize = 256;
 const MAX_CHECKED_CREATE_RESULTS: usize = 128;
 const RECENT_SETTLED_CREATE_RESULTS: usize = 32;
-
-struct SparseSectionBacking {
-    len: usize,
-    pages: Vec<Option<Box<[u8; SECTION_PAGE_SIZE]>>>,
-}
-
-impl SparseSectionBacking {
-    fn new(len: u64) -> Result<Self, NtStatus> {
-        if len > usize::MAX as u64 {
-            return Err(NtStatus::INVALID_PARAMETER);
-        }
-        let len = len as usize;
-        let page_count = len
-            .checked_add(SECTION_PAGE_SIZE - 1)
-            .ok_or(NtStatus::INVALID_PARAMETER)?
-            / SECTION_PAGE_SIZE;
-        let mut pages = Vec::new();
-        pages
-            .try_reserve_exact(page_count)
-            .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
-        for _ in 0..page_count {
-            pages.push(None);
-        }
-        Ok(Self { len, pages })
-    }
-
-    fn check_range(&self, offset: usize, len: usize) -> Result<(), NtStatus> {
-        let end = offset.checked_add(len).ok_or(NtStatus::INVALID_PARAMETER)?;
-        if end > self.len {
-            return Err(NtStatus::INVALID_PARAMETER);
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), NtStatus> {
-        self.check_range(offset, data.len())?;
-        let mut done = 0usize;
-        while done < data.len() {
-            let absolute = offset + done;
-            let page_index = absolute / SECTION_PAGE_SIZE;
-            let page_offset = absolute % SECTION_PAGE_SIZE;
-            let count = (SECTION_PAGE_SIZE - page_offset).min(data.len() - done);
-            if self.pages[page_index].is_none() {
-                self.pages[page_index] = Some(Box::new([0u8; SECTION_PAGE_SIZE]));
-            }
-            let page = self.pages[page_index]
-                .as_mut()
-                .ok_or(NtStatus::INSUFFICIENT_RESOURCES)?;
-            page[page_offset..page_offset + count].copy_from_slice(&data[done..done + count]);
-            done += count;
-        }
-        Ok(())
-    }
-
-    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), NtStatus> {
-        self.check_range(offset, out.len())?;
-        let mut done = 0usize;
-        while done < out.len() {
-            let absolute = offset + done;
-            let page_index = absolute / SECTION_PAGE_SIZE;
-            let page_offset = absolute % SECTION_PAGE_SIZE;
-            let count = (SECTION_PAGE_SIZE - page_offset).min(out.len() - done);
-            match self.pages[page_index].as_ref() {
-                Some(page) => {
-                    out[done..done + count].copy_from_slice(&page[page_offset..page_offset + count])
-                }
-                None => out[done..done + count].fill(0),
-            }
-            done += count;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn allocated_pages(&self) -> usize {
-        self.pages.iter().filter(|page| page.is_some()).count()
-    }
-}
-
-/// A port section: the REAL shared-memory region both endpoints map. `backing` is
-/// the actual bytes — every view of this section aliases it, so a write through
-/// one endpoint's view is visible through the other's (the "not a copy" proof).
-/// In a live two-VSpace deployment the broker additionally `copy_cap`+`page_map`s
-/// these frames into each endpoint's address space (the CSR-anonymous-section
-/// machinery); with the synthetic single-address-space endpoints exercised here
-/// the shared `backing` IS that region. The section is sparse: creating a large
-/// ALPC transfer window reserves the object extent, but pages materialize only
-/// when a caller writes them, matching NT's demand-committed section semantics.
-struct PortSection {
-    handle: u64,
-    port_handle: u64,
-    size: u64,
-    backing: SparseSectionBacking,
-}
-
-/// A mapped view of a section: a `view_base` handle plus the section it aliases
-/// and the byte offset within that section where the view starts.
-struct SectionView {
-    view_base: u64,
-    section_handle: u64,
-    /// Byte offset into the section's backing store where this view begins.
-    section_offset: u64,
-    size: u64,
-}
 
 /// A completed checked invocation stays recorded after handle close. In particular,
 /// closing a result must not turn a delayed duplicate SQE into a second create.
@@ -301,7 +186,7 @@ fn checked_identity(invocation: AlpcCheckedInvocation)
 }
 
 /// The ALPC service: the `NtAlpc*` ABI adapter. It borrows a shared
-/// [`PortCore`]; it owns only ALPC-specific state (port sections + views).
+/// [`PortCore`]; it owns only ALPC-specific state (checked invocation records).
 #[derive(Default)]
 pub struct AlpcServer {
     create_results: Vec<CreatePortResult>,
@@ -313,10 +198,6 @@ pub struct AlpcServer {
     accept_results: Vec<CheckedAccept>,
     retired_accept_sequence: u64,
     connection_receipts: Vec<ConnectionReceipt>,
-    sections: Vec<PortSection>,
-    views: Vec<SectionView>,
-    next_section: u64,
-    next_view_base: u64,
 }
 
 impl AlpcServer {
@@ -338,7 +219,7 @@ impl AlpcServer {
         }
     }
 
-    /// A new ALPC adapter with no sections/views.
+    /// A new ALPC adapter with no recorded invocations.
     pub fn new() -> Self {
         Self {
             create_results: Vec::new(),
@@ -350,10 +231,6 @@ impl AlpcServer {
             accept_results: Vec::new(),
             retired_accept_sequence: 0,
             connection_receipts: Vec::new(),
-            sections: Vec::new(),
-            views: Vec::new(),
-            next_section: ALPC_SECTION_BASE,
-            next_view_base: 0x0000_5000_0000_0000,
         }
     }
 
@@ -397,12 +274,6 @@ impl AlpcServer {
             }
             opcode::ALPC_OP_DISCONNECT_PORT => self.op_disconnect(core, in_buf),
             opcode::ALPC_OP_CLOSE_PORT => self.op_close_port(core, in_buf),
-            opcode::ALPC_OP_CREATE_PORT_SECTION => self.op_create_port_section(in_buf),
-            opcode::ALPC_OP_CREATE_SECTION_VIEW => self.op_create_section_view(in_buf),
-            opcode::ALPC_OP_DELETE_PORT_SECTION => self.op_delete_port_section(in_buf),
-            opcode::ALPC_OP_DELETE_SECTION_VIEW => self.op_delete_section_view(in_buf),
-            opcode::ALPC_OP_WRITE_SECTION_VIEW => self.op_write_section_view(in_buf),
-            opcode::ALPC_OP_READ_SECTION_VIEW => self.op_read_section_view(in_buf, out_buf),
             _ => Err(NtStatus::NOT_IMPLEMENTED),
         }
     }
@@ -1487,151 +1358,6 @@ impl AlpcServer {
         Ok(ok())
     }
 
-    // --- port sections / views (REAL shared backing store) ----------------
-
-    fn op_create_port_section(&mut self, buf: &[u8]) -> Result<AlpcReply, NtStatus> {
-        let req: AlpcCreatePortSectionRequest = read_req(buf)?;
-        if req.section_size == 0 || req.section_size > MAX_SECTION_SIZE {
-            return Err(NtStatus::INVALID_PARAMETER);
-        }
-        let handle = self.next_section;
-        self.next_section += 1;
-        // Reserve the REAL shared backing object without eagerly committing every byte.
-        let backing = SparseSectionBacking::new(req.section_size)?;
-        self.sections.push(PortSection {
-            handle,
-            port_handle: req.port_handle,
-            size: req.section_size,
-            backing,
-        });
-        // detail0 = AlpcSectionHandle, information = ActualSectionSize (low 32).
-        Ok(reply(NtStatus::SUCCESS, req.section_size as u32, handle, 0))
-    }
-
-    fn op_create_section_view(&mut self, buf: &[u8]) -> Result<AlpcReply, NtStatus> {
-        let req: AlpcCreateSectionViewRequest = read_req(buf)?;
-        // The view must reference a known section and fit within it.
-        let section = self
-            .sections
-            .iter()
-            .find(|s| s.handle == req.alpc_section_handle)
-            .ok_or(NtStatus::INVALID_HANDLE)?;
-        let size = if req.view_size == 0 {
-            section.size
-        } else {
-            req.view_size
-        };
-        if size > section.size {
-            return Err(NtStatus::INVALID_VIEW_SIZE);
-        }
-        let view_base = self.next_view_base;
-        self.next_view_base += size.max(0x1000);
-        self.views.push(SectionView {
-            view_base,
-            section_handle: req.alpc_section_handle,
-            // Views map the section from its start; every view of a section thus
-            // aliases the same backing bytes (the cross-endpoint sharing).
-            section_offset: 0,
-            size,
-        });
-        // detail0 = ViewBase (written back into ALPC_DATA_VIEW_ATTR.ViewBase).
-        Ok(reply(NtStatus::SUCCESS, 0, view_base, 0))
-    }
-
-    fn op_delete_port_section(&mut self, buf: &[u8]) -> Result<AlpcReply, NtStatus> {
-        let req: AlpcHandleRequest = read_req(buf)?;
-        self.sections.retain(|s| s.handle != req.handle);
-        Ok(ok())
-    }
-
-    fn op_delete_section_view(&mut self, buf: &[u8]) -> Result<AlpcReply, NtStatus> {
-        let req: AlpcHandleRequest = read_req(buf)?;
-        self.views.retain(|v| v.view_base != req.handle);
-        Ok(ok())
-    }
-
-    /// Write bytes THROUGH a mapped view into the section's shared backing store.
-    /// Because every view of a section aliases the same `backing`, a subsequent
-    /// read through ANOTHER endpoint's view of the same section observes these
-    /// bytes — real cross-endpoint shared memory, no message copy.
-    fn op_write_section_view(&mut self, buf: &[u8]) -> Result<AlpcReply, NtStatus> {
-        let req: AlpcViewIoRequest = read_req(buf)?;
-        let data = read_blob(buf, req.data_offset, req.data_len_bytes)?;
-        let (section_handle, section_offset) =
-            self.resolve_view(req.view_base, req.view_offset, data.len() as u64)?;
-        let section = self
-            .sections
-            .iter_mut()
-            .find(|s| s.handle == section_handle)
-            .ok_or(NtStatus::INVALID_HANDLE)?;
-        let start = section_offset as usize;
-        section.backing.write(start, data)?;
-        Ok(reply(NtStatus::SUCCESS, data.len() as u32, 0, 0))
-    }
-
-    /// Read bytes THROUGH a mapped view out of the section's shared backing store
-    /// into the reply frame.
-    fn op_read_section_view(
-        &mut self,
-        buf: &[u8],
-        out_buf: &mut [u8],
-    ) -> Result<AlpcReply, NtStatus> {
-        let req: AlpcViewIoRequest = read_req(buf)?;
-        let len = req.data_len_bytes as u64;
-        let (section_handle, section_offset) =
-            self.resolve_view(req.view_base, req.view_offset, len)?;
-        let section = self
-            .sections
-            .iter()
-            .find(|s| s.handle == section_handle)
-            .ok_or(NtStatus::INVALID_HANDLE)?;
-        let start = section_offset as usize;
-        let n = (len as usize).min(out_buf.len());
-        section.backing.read(start, &mut out_buf[..n])?;
-        Ok(reply(NtStatus::SUCCESS, n as u32, 0, 0))
-    }
-
-    /// Resolve a `(view_base, view_offset, len)` to the aliased section handle and
-    /// the absolute byte offset into its backing store, bounds-checking that
-    /// `[view_offset, view_offset+len)` stays within the view AND the section.
-    fn resolve_view(
-        &self,
-        view_base: u64,
-        view_offset: u64,
-        len: u64,
-    ) -> Result<(u64, u64), NtStatus> {
-        let view = self
-            .views
-            .iter()
-            .find(|v| v.view_base == view_base)
-            .ok_or(NtStatus::INVALID_HANDLE)?;
-        let end = view_offset
-            .checked_add(len)
-            .ok_or(NtStatus::INVALID_PARAMETER)?;
-        if end > view.size {
-            return Err(NtStatus::INVALID_PARAMETER);
-        }
-        let section_offset = view
-            .section_offset
-            .checked_add(view_offset)
-            .ok_or(NtStatus::INVALID_PARAMETER)?;
-        Ok((view.section_handle, section_offset))
-    }
-
-    /// Number of tracked port sections (diagnostics/tests).
-    pub fn section_count(&self) -> usize {
-        self.sections.len()
-    }
-
-    /// Number of tracked section views (diagnostics/tests).
-    pub fn view_count(&self) -> usize {
-        self.views.len()
-    }
-
-    /// True if a port section is registered for `port_handle` (diagnostics).
-    pub fn has_section_for(&self, port_handle: u64) -> bool {
-        self.sections.iter().any(|s| s.port_handle == port_handle)
-    }
 }
 
 // ---------------------------------------------------------------------------
