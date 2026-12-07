@@ -369,11 +369,27 @@ pub(super) unsafe fn mark_wait_parked(
     ControlFlow::Continue(())
 }
 
+/// The root's ordinary Call deferrals, applied to an unexecuted Call that arrived while a turn
+/// is parked (#420, #382). Every other Call runs, as the ordinary loop would run it.
+pub(super) unsafe fn parked_turn_call(
+    msg: &Message,
+    turn: nt_driver_start::ParkedTurn,
+) -> nt_driver_start::ParkedTurnCall {
+    let win32k_busy = crate::spawn_hosts::shared_ingress::owner::runtime::
+        is_win32k_native_call(msg.mi, msg.m0) && component_shared_publication_is_busy();
+    nt_driver_start::parked_turn_call(
+        turn, win32k_busy, crate::writable_fs::volume_owner::owns_volume(),
+    )
+}
+
 /// How `park_queued_callback_root_receive` leaves: it either ends the turn or asks the
 /// caller's settlement loop to retry the restore.
 pub(super) enum QueuedCallbackPark {
     Retry,
     Turn(Turn),
+    /// The current Call is unrelated to the parked turn and runs now (#382). The caller admits
+    /// it as the ordinary loop would; the parked parent keeps its Reply, banks and lane.
+    Admit,
 }
 
     // A retained queued callback is an independent root parent. Its exact queue selector
@@ -430,15 +446,22 @@ pub(super) unsafe fn park_queued_callback_root_receive(
                 && hosted_ingress_binding(msg.badge).is_some_and(|binding|
                     crate::spawn_hosts::shared_ingress::owner::runtime::
                         receive_child_is_current(binding, reply));
-            let retained = if selected_child {
+            // The selected Receive child belongs to its barrier, not to this turn. Any other
+            // Call runs now, as under an AddDevice turn: a Call aimed at the parked provider
+            // is refused by that provider's own lane admission and waits in its row (#382).
+            let deferred = if selected_child {
                 crate::spawn_hosts::shared_ingress::owner::runtime::
                     defer_hosted_delivery_for_queued_callback(reply, msg.badge, &permit)
-                    .is_ok()
             } else {
-                retain_parked_queued_callback_ingress(
-                    &mut ingress.parked_turns, &permit, reply, msg.badge)
+                match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
+                    nt_driver_start::ParkedTurnCall::Admit => return QueuedCallbackPark::Admit,
+                    // Its ingress row delivers it again once that gate clears.
+                    nt_driver_start::ParkedTurnCall::Defer =>
+                        crate::spawn_hosts::shared_ingress::owner::runtime::
+                            defer_hosted_delivery(reply, msg.badge),
+                }
             };
-            if !retained {
+            if deferred.is_err() {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 exit.stop_ssn = 0;
                 exit.record(b"queued-callback-ingress-defer");
@@ -532,6 +555,37 @@ pub(super) unsafe fn wait_retained_settlement(
                 return QueuedCallbackPark::Turn(Turn::Exit);
             }
             Delivery::None => {}
+        }
+    } else if crate::driver_launch::unsettled_queued_callback() {
+        // A queued callback that cannot park here still owns its row, not the root's ingress:
+        // the Call delivered meanwhile runs or returns to its row, as under a parked turn (#382).
+        use crate::spawn_hosts::shared_ingress::owner::runtime::{
+            current_unexecuted_hosted_delivery, defer_hosted_delivery,
+            CurrentUnexecutedHostedDelivery as Delivery,
+        };
+        let reply = local().reply_main_slot.load(Ordering::Relaxed);
+        match current_unexecuted_hosted_delivery(reply, msg.badge) {
+            Delivery::Exact => {
+                match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
+                    nt_driver_start::ParkedTurnCall::Admit => return QueuedCallbackPark::Admit,
+                    nt_driver_start::ParkedTurnCall::Defer => {
+                        if defer_hosted_delivery(reply, msg.badge).is_err() {
+                            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                            exit.stop_ssn = 0;
+                            exit.record(b"retained-queued-callback-ingress-defer");
+                            return QueuedCallbackPark::Turn(Turn::Exit);
+                        }
+                        *root_event_consumed = true;
+                    }
+                }
+            }
+            Delivery::None => {}
+            Delivery::ChangedReply | Delivery::Refused => {
+                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                exit.stop_ssn = 0;
+                exit.record(b"retained-queued-callback-ingress-owner");
+                return QueuedCallbackPark::Turn(Turn::Exit);
+            }
         }
     }
     if ingress.parked_turns.add_device().is_some()

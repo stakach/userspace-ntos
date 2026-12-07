@@ -1,0 +1,344 @@
+//! #382 step C: a parked queued-callback turn admits an unrelated Call, as an AddDevice turn
+//! does (#420). It defers only what the root defers for every Call (a win32k Call while the
+//! shared publication is busy, any Call while the registry journal owns the volume), and the
+//! selected Receive child still returns to its exact ingress owner under the callback permit.
+//!
+//! A callback still unsettled but unable to park (a `Retained` settlement) applies the same
+//! policy to a Call delivered meanwhile, so the root's next receive cannot replace it.
+//!
+//! Compile the production `park_queued_callback_root_receive`, `wait_retained_settlement` and
+//! their Call policy helper with only the physical receive, ingress-owner and turn-owner
+//! effects mocked.
+
+use std::process::Command;
+
+const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
+const POLICY: &str = include_str!("../../nt-driver-start/src/parked_turn_call.rs");
+
+/// One top-level function, from its declaration to its closing brace at column zero.
+fn function(declaration: &str) -> String {
+    let start = FLOW.find(declaration).unwrap_or_else(|| panic!("`{declaration}` in flow.rs"));
+    let end = FLOW[start..].find("\n}\n").expect("end of function") + start + 3;
+    FLOW[start..end].replacen("pub(super) unsafe fn", "unsafe fn", 1)
+}
+
+#[test]
+fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
+    let policy: String = POLICY.lines().filter(|line| !line.starts_with("//!"))
+        .map(|line| format!("{line}\n")).collect();
+    let fixture = format!(
+        "{SUPPORT}\nmod nt_driver_start {{\n{policy}\n{ARRIVAL}\n}}\n{}\n{}\n{}\n{CASES}",
+        function("pub(super) unsafe fn parked_turn_call("),
+        function("pub(super) unsafe fn park_queued_callback_root_receive("),
+        function("pub(super) unsafe fn wait_retained_settlement("),
+    );
+    let directory = std::env::temp_dir().join(format!(
+        "nt-queued-callback-turn-call-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos(),
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "queued-callback turn Call fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr));
+    let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
+        stdout, String::from_utf8_lossy(&run.stderr));
+    assert!(stdout.contains("test result: ok. 9 passed"), "every case ran:\n{stdout}");
+}
+
+const ARRIVAL: &str = "pub enum RootArrival { Timer { now: u64 }, Irq }";
+
+const SUPPORT: &str = r#"
+use std::ops::ControlFlow;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CALL_BADGE: u64 = 47;
+const CHILD_BADGE: u64 = 48;
+const TIMER_BADGE: u64 = 1 << 63;
+const CALL_REPLY: u64 = 79087;
+const NATIVE_LABEL: u64 = 0x30;
+const WIN32K_BASE: u64 = 0x1000;
+const CALLBACK: u64 = 7;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Turn { Next, Exit }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueuedCallbackPark { Retry, Turn(Turn), Admit }
+struct Message { badge: u64, mi: u64, m0: u64, m1: u64, m2: u64, m3: u64 }
+struct QueuedTurn;
+impl QueuedTurn {
+    fn observe_arrival(&mut self, _: u64, _: nt_driver_start::RootArrival) -> Result<(), ()> {
+        effect("arrival"); Ok(())
+    }
+}
+struct ParkedTurns { queued: QueuedTurn }
+impl ParkedTurns {
+    fn queued_callback_top_mut(&mut self) -> Option<&mut QueuedTurn> { Some(&mut self.queued) }
+    fn add_device(&self) -> Option<&()> { None }
+    fn queued_callbacks(&self) -> &[()] { &[] }
+}
+struct Ingress { parked_turns: ParkedTurns, fault_ep: u64 }
+struct ExecNtHandler;
+struct LoopExit { stop: u64, stop_ssn: u64, reason: Option<&'static [u8]> }
+impl LoopExit { fn record(&mut self, reason: &'static [u8]) { self.reason = Some(reason); } }
+mod nt_status {
+    pub struct NtStatus;
+    impl NtStatus { pub const DEVICE_BUSY: Self = Self; pub fn raw(self) -> i32 { 0xc00000e8u32 as i32 } }
+}
+struct ParkedRootQueuedCallbackPermit(u64);
+impl ParkedRootQueuedCallbackPermit {
+    fn retained() -> Option<Self> { Some(Self(CALLBACK)) }
+}
+
+#[derive(Default)]
+struct State {
+    effects: Vec<&'static str>,
+    win32k_busy: bool,
+    owns_volume: bool,
+    child_selected: bool,
+    can_park: bool,
+    unsettled: bool,
+    delivery: u8,
+}
+static STATE: Mutex<State> = Mutex::new(State {
+    effects: Vec::new(), win32k_busy: false, owns_volume: false, child_selected: false,
+    can_park: true, unsettled: true, delivery: 1,
+});
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+fn effect(name: &'static str) { state().effects.push(name); }
+fn effects() -> Vec<&'static str> { state().effects.clone() }
+
+struct Local { reply_main_slot: AtomicU64 }
+static LOCAL: Local = Local { reply_main_slot: AtomicU64::new(CALL_REPLY) };
+fn local() -> &'static Local { &LOCAL }
+
+fn badge_has_delay_timer(badge: u64) -> bool { badge == TIMER_BADGE }
+fn hosted_irq_lines_from_badge(_: u64) -> u64 { 0 }
+fn monotonic_time_100ns() -> u64 { 1 }
+fn service_parked_queued_callback_notification(_: u64) -> Result<(), ()> {
+    effect("notification"); Ok(())
+}
+fn hosted_ingress_binding(badge: u64) -> Option<u64> { Some(badge) }
+unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, permit: &ParkedRootQueuedCallbackPermit) -> bool {
+    permit.0 == CALLBACK
+}
+unsafe fn prepare_parked_queued_callback_receive(_: &mut ParkedTurns) -> bool { true }
+fn trace_retained_settlement_wait(_: bool, _: bool) {}
+unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { state().can_park }
+fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { panic!("no AddDevice turn") }
+struct ParkedRootAddDevicePermit;
+impl ParkedRootAddDevicePermit {
+    fn retained(_: &(), _: &ExecNtHandler) -> Option<Self> { panic!("no AddDevice turn") }
+}
+unsafe fn component_shared_publication_is_busy() -> bool { state().win32k_busy }
+
+mod writable_fs {
+    pub mod volume_owner { pub fn owns_volume() -> bool { crate::state().owns_volume } }
+}
+mod driver_launch {
+    pub struct Selector;
+    impl Selector { pub fn dispatch_reply(self) -> (u64, u64) { (0, 0) } }
+    impl PartialEq<u64> for Selector { fn eq(&self, _: &u64) -> bool { false } }
+    pub enum QueuedCallbackRootAction { RetryRestore(Selector) }
+    pub fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> { None }
+    pub unsafe fn unsettled_queued_callback() -> bool { crate::state().unsettled }
+}
+pub(crate) mod runtime {
+    pub(crate) fn receive_child_pending() -> bool { crate::state().child_selected }
+    pub(crate) fn receive_child_is_current(binding: u64, _: u64) -> bool {
+        binding == crate::CHILD_BADGE
+    }
+    pub(crate) fn root_idle_receive_after_child_yield(_: u64, _: u64) -> bool { false }
+    pub(crate) fn is_win32k_native_call(info: u64, ssn: u64) -> bool {
+        (info >> 12) == crate::NATIVE_LABEL && ssn >= crate::WIN32K_BASE
+    }
+    pub(crate) unsafe fn defer_hosted_delivery(reply: u64, _: u64) -> Result<(), ()> {
+        assert_eq!(reply, crate::CALL_REPLY);
+        crate::effect("defer"); Ok(())
+    }
+    pub(crate) enum CurrentUnexecutedHostedDelivery { None, Exact, ChangedReply, Refused }
+    pub(crate) unsafe fn current_unexecuted_hosted_delivery(
+        _: u64, _: u64,
+    ) -> CurrentUnexecutedHostedDelivery {
+        match crate::state().delivery {
+            0 => CurrentUnexecutedHostedDelivery::None,
+            1 => CurrentUnexecutedHostedDelivery::Exact,
+            2 => CurrentUnexecutedHostedDelivery::ChangedReply,
+            _ => CurrentUnexecutedHostedDelivery::Refused,
+        }
+    }
+    pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
+        _: u64, _: u64, _: &crate::ParkedRootAddDevicePermit,
+    ) -> Result<(), ()> { panic!("no AddDevice turn") }
+    pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
+        reply: u64, _: u64, permit: &crate::ParkedRootQueuedCallbackPermit,
+    ) -> Result<(), ()> {
+        assert_eq!((reply, permit.0), (crate::CALL_REPLY, crate::CALLBACK));
+        crate::effect("defer-child"); Ok(())
+    }
+}
+mod spawn_hosts {
+    pub(crate) mod shared_ingress {
+        pub(crate) mod owner { pub(crate) use crate::runtime; }
+    }
+}
+
+unsafe fn receive(
+    _: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _: u64,
+    _: impl FnOnce() -> u64,
+) -> ControlFlow<Turn, (u64, u64, u64, u64, u64, u64)> {
+    effect("receive");
+    ControlFlow::Continue((99, 0, 0, 0, 0, 0))
+}
+"#;
+
+const CASES: &str = r#"
+fn park(badge: u64, mi: u64, m0: u64) -> (QueuedCallbackPark, bool, Vec<&'static str>) {
+    state().effects.clear();
+    let mut msg = Message { badge, mi, m0, m1: 0, m2: 0, m3: 0 };
+    let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
+    let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
+    let mut consumed = false;
+    let result = unsafe { park_queued_callback_root_receive(
+        &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, false,
+    ) };
+    assert_eq!(exit.reason, None);
+    (result, consumed, effects())
+}
+fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
+    let mut state = state();
+    state.win32k_busy = win32k_busy;
+    state.owns_volume = owns_volume;
+    state.child_selected = child_selected;
+    state.can_park = true;
+    state.unsettled = true;
+    state.delivery = 1;
+}
+/// A `Retained` settlement: the callback is unsettled but has no parkable root action.
+fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>) {
+    {
+        let mut state = state();
+        state.effects.clear();
+        state.can_park = false;
+        state.unsettled = unsettled;
+        state.delivery = delivery;
+    }
+    let mut msg = Message { badge: CALL_BADGE, mi: NATIVE, m0: 4, m1: 0, m2: 0, m3: 0 };
+    let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
+    let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
+    let mut consumed = false;
+    let result = unsafe { wait_retained_settlement(
+        &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, true,
+    ) };
+    (result, consumed, exit.reason, effects())
+}
+const NATIVE: u64 = NATIVE_LABEL << 12;
+
+#[test]
+fn an_unrelated_call_is_admitted_without_a_retained_ticket_or_receive() {
+    reset(false, false, false);
+    let (result, consumed, effects) = park(CALL_BADGE, NATIVE, 4);
+    assert_eq!(effects, Vec::<&str>::new(),
+        "the Call was retained behind the parked callback instead of running");
+    assert_eq!(result, QueuedCallbackPark::Admit);
+    assert!(!consumed, "an admitted Call is the turn's root event, not a consumed one");
+}
+
+#[test]
+fn a_win32k_call_with_a_busy_publication_is_deferred_to_ingress() {
+    reset(true, false, false);
+    let (result, consumed, effects) = park(CALL_BADGE, NATIVE, WIN32K_BASE + 1);
+    assert_eq!(effects, ["defer", "receive"]);
+    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert!(consumed);
+    // An ordinary Call still runs while the publication is busy.
+    let (result, _, effects) = park(CALL_BADGE, NATIVE, 4);
+    assert_eq!((result, effects), (QueuedCallbackPark::Admit, Vec::new()));
+}
+
+#[test]
+fn a_call_while_the_journal_owns_the_volume_is_deferred_to_ingress() {
+    reset(false, true, false);
+    let (result, consumed, effects) = park(CALL_BADGE, NATIVE, 4);
+    assert_eq!(effects, ["defer", "receive"]);
+    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert!(consumed);
+}
+
+#[test]
+fn the_selected_receive_child_returns_under_the_callback_permit() {
+    reset(false, false, true);
+    let (result, consumed, effects) = park(CHILD_BADGE, NATIVE, 4);
+    assert_eq!(effects, ["defer-child", "receive"]);
+    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert!(consumed);
+}
+
+#[test]
+fn a_timer_is_serviced_as_the_turn_arrival() {
+    reset(false, false, false);
+    let (result, consumed, effects) = park(TIMER_BADGE, 0, 0);
+    assert_eq!(effects, ["notification", "arrival", "receive"]);
+    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert!(consumed);
+}
+
+#[test]
+fn a_retained_callback_admits_a_call_delivered_meanwhile() {
+    reset(false, false, false);
+    let (result, consumed, reason, effects) = wait(1, true);
+    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Admit, false, None));
+    assert!(effects.is_empty(), "the root may not receive over the delivered Call");
+}
+
+#[test]
+fn a_retained_callback_returns_a_deferred_call_before_receiving() {
+    reset(false, true, false);
+    let (result, consumed, reason, effects) = wait(1, true);
+    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
+    assert_eq!(effects, ["defer", "receive"]);
+}
+
+#[test]
+fn a_retained_callback_cannot_receive_over_an_inexact_delivery() {
+    reset(false, false, false);
+    for delivery in [2, 3] {
+        let (result, _, reason, effects) = wait(delivery, true);
+        assert_eq!(result, QueuedCallbackPark::Turn(Turn::Exit));
+        assert_eq!(reason, Some(&b"retained-queued-callback-ingress-owner"[..]));
+        assert!(effects.is_empty());
+    }
+    // With nothing delivered, or no callback unsettled, the wait is the plain receive.
+    assert_eq!(wait(0, true).3, ["receive"]);
+    assert_eq!(wait(1, false).3, ["receive"]);
+}
+
+#[test]
+fn a_parkable_callback_takes_the_parked_turn_path() {
+    reset(false, false, false);
+    let mut msg = Message { badge: CALL_BADGE, mi: NATIVE, m0: 4, m1: 0, m2: 0, m3: 0 };
+    let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
+    let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
+    let mut consumed = false;
+    let result = unsafe { wait_retained_settlement(
+        &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, true,
+    ) };
+    assert_eq!(result, QueuedCallbackPark::Admit);
+}
+"#;

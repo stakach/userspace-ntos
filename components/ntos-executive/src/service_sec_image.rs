@@ -28,9 +28,8 @@ pub(crate) use parked_turns::{
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
     prepare_parked_queued_callback_receive, queued_callback_turn_can_park,
-    release_root_add_device_turn, retain_parked_queued_callback_ingress,
-    settle_parked_queued_callback_turn, transfer_selected_queued_callback_ingress, ParkedTurns,
-    RootAddDeviceTurn, RootQueuedCallbackTurn,
+    note_queued_callback_turn_admission, release_root_add_device_turn,
+    settle_parked_queued_callback_turn, ParkedTurns, RootAddDeviceTurn, RootQueuedCallbackTurn,
 };
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
 #[path = "executor/receive.rs"]

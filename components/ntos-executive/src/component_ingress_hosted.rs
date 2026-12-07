@@ -808,11 +808,8 @@ pub(crate) unsafe fn take_hosted_with(
         return Ok(None);
     }
     let pending_receive = receive_child_pending();
-    // A parked AddDevice serialises only its own devnode (#420); its turn admits these Calls.
-    if (crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
-            || crate::driver_launch::unsettled_queued_callback()) && !pending_receive {
-        return Ok(None);
-    }
+    // A parked AddDevice serialises only its own devnode (#420), and a parked queued callback
+    // only its own lane (#382); both turns admit these Calls.
     let Some(index) = nt_component_suspension::oldest_external_ingress(
         (&*core::ptr::addr_of!(CALLS))
             .iter()
@@ -1246,52 +1243,10 @@ pub(crate) unsafe fn abort_root_ingress_reply_park(
         .map_err(|(_, no_effect)| (Error::Admission, no_effect))
 }
 
-/// Exact identity of an original Call retained while a physical parent owns the root turn.
-/// The Call and Reply remain in CALLS; this ticket only prevents the outer turn from forgetting
-/// which ingress must be made available again after that physical parent settles.
-pub(crate) struct DeferredParkedIngress {
-    binding: nt_user_host::thread_binding::ThreadBinding<crate::HostedThreadRole>,
-    reply: u64,
-    admission_sequence: u64,
-}
-
-pub(crate) unsafe fn deferred_parked_ingress_is_exact(
-    ticket: &DeferredParkedIngress,
-) -> bool {
-    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
-        row.binding == ticket.binding
-            && !row.delivered && !row.released && row.completion.is_none()
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == ticket.reply
-                    && call.admission_sequence() == ticket.admission_sequence
-                    && call.can_park()
-            })
-    })
-}
-
-/// An ingress row may become the exact selected Receive child while the callback is parked.
-/// In that phase the Receive barrier, rather than the callback's deferred-call list, owns it.
-pub(crate) unsafe fn deferred_queued_ingress_selected(
-    ticket: &DeferredParkedIngress,
-) -> bool {
-    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
-        row.binding == ticket.binding
-            && !row.delivered && !row.released && row.completion.is_none()
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == ticket.reply
-                    && call.admission_sequence() == ticket.admission_sequence
-                    && call.can_park()
-                    && row.receive_settlement.as_ref().is_some_and(|receive|
-                        !receive.transferred && receive.parent.is_some()
-                            && receive.barrier.admission_key() == call.admission_key())
-            })
-    })
-}
-
 /// Return an unexecuted root delivery to its existing physical ingress owner. No syscall has
 /// been admitted yet, so replay restores the original full message rather than captured argv.
 pub(crate) unsafe fn defer_hosted_delivery(reply: u64, badge: u64) -> Result<(), Error> {
-    defer_hosted_delivery_inner(reply, badge, None, None).map(|_| ())
+    defer_hosted_delivery_inner(reply, badge, None, None)
 }
 
 /// Return this win32k Call only when the original prelude witness still names the exact
@@ -1307,7 +1262,7 @@ pub(crate) unsafe fn defer_hosted_win32k_delivery(
     defer_hosted_delivery_inner(
         reply, badge, None,
         Some(Win32kBusyHandback { ticket, current_info, current_service_number }),
-    ).map(|_| ())
+    )
 }
 
 struct Win32kBusyHandback<'a> {
@@ -1372,7 +1327,7 @@ pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
     reply: u64,
     badge: u64,
     permit: &crate::service_sec_image::ParkedRootAddDevicePermit<'_>,
-) -> Result<DeferredParkedIngress, Error> {
+) -> Result<(), Error> {
     defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::AddDevice(permit)), None)
 }
 
@@ -1382,7 +1337,7 @@ pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
     reply: u64,
     badge: u64,
     permit: &crate::service_sec_image::ParkedRootQueuedCallbackPermit,
-) -> Result<DeferredParkedIngress, Error> {
+) -> Result<(), Error> {
     defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::QueuedCallback(permit)), None)
 }
 
@@ -1391,7 +1346,7 @@ unsafe fn defer_hosted_delivery_inner(
     badge: u64,
     parked_parent: Option<ParkedRootParentProof<'_>>,
     win32k: Option<Win32kBusyHandback<'_>>,
-) -> Result<DeferredParkedIngress, Error> {
+) -> Result<(), Error> {
     if parked_parent.as_ref().is_some_and(|proof| !proof.is_exact()) {
         trace_defer_physical_refusal(b"parent-proof", reply, badge, 0, 0, 0, false);
         return Err(Error::PhysicalIdentity);
@@ -1511,7 +1466,7 @@ unsafe fn defer_hosted_delivery_inner(
     if !crate::wait_reply_pool_clear_cap(pool_index) {
         return Err(Error::Reply);
     }
-    Ok(DeferredParkedIngress { binding, reply, admission_sequence })
+    Ok(())
 }
 
 pub(crate) unsafe fn owns_hosted_reply(reply: u64) -> bool {

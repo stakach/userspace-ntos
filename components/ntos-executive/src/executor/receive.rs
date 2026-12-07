@@ -168,14 +168,6 @@ pub(super) unsafe fn receive(
             exit.record(b"queued-callback-receive");
             return ControlFlow::Break(Turn::Exit);
         }
-        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            && !transfer_selected_queued_callback_ingress(&mut ingress.parked_turns)
-        {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"queued-callback-child-transfer");
-            return ControlFlow::Break(Turn::Exit);
-        }
     } else if crate::native_image_pagein_work::owns_receive_child() {
         if !crate::receive_child_pagein::prepare_receive() {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -248,14 +240,6 @@ unsafe fn prepare_reply_receive(
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"queued-callback-reply-receive");
-            return ControlFlow::Break(Turn::Exit);
-        }
-        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            && !transfer_selected_queued_callback_ingress(&mut ingress.parked_turns)
-        {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"queued-callback-child-transfer");
             return ControlFlow::Break(Turn::Exit);
         }
     } else if crate::native_image_pagein_work::owns_receive_child() {

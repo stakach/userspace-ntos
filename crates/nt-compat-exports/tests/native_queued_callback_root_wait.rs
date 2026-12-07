@@ -1,6 +1,7 @@
 //! A queued callback can await a local File child without an AddDevice parent.
 //! The original callback selector and Reply stay parked while root handles the
-//! current notification or retains an unrelated Call before another Receive.
+//! current notification or returns its selected Receive child before another Receive.
+//! An unrelated Call is admitted instead (#382; native_queued_callback_turn_call).
 
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const QUEUE: &str =
@@ -90,7 +91,7 @@ fn queued_wait_revalidates_the_newest_generation_and_physical_reply() {
 }
 
 #[test]
-fn queued_wait_retains_an_unrelated_call_and_its_original_reply() {
+fn queued_wait_returns_its_selected_child_with_its_original_reply() {
     let defer = between(
         INGRESS,
         "pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(",
@@ -184,13 +185,6 @@ fn productive_queue_budget_yields_without_disabling_its_provider() {
         !instance.contains("drops != 0 || (!io_only && hosted_work_queue_admission(shared).peek_ready().is_some())"),
         "a ready next item after a productive per-instance budget is not proof of an overflow or failed provider"
     );
-}
-
-#[test]
-fn selected_child_transfer_requires_the_same_admission_key_as_import() {
-    let transfer = function_body(INGRESS, "pub(crate) unsafe fn deferred_queued_ingress_selected(");
-    assert!(transfer.contains("receive.barrier.admission_key() == call.admission_key()"),
-        "a stale Receive barrier cannot release the callback's exact deferred Call ticket");
 }
 
 // Behaviour of the owner advance and claim-keyed retirement is proven on the host by

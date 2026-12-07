@@ -54,7 +54,7 @@ const QUERY_SSN: u64 = 185;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QueuedCallbackPark { Retry, Turn(Turn) }
+enum QueuedCallbackPark { Retry, Turn(Turn), Admit }
 struct Message { badge: u64, mi: u64, m0: u64, m1: u64, m2: u64, m3: u64 }
 struct ParkedTurns { add_device: Option<()> }
 impl ParkedTurns {
@@ -112,6 +112,16 @@ unsafe fn park_queued_callback_root_receive(
     _: &mut LoopExit, _: &mut bool, _: bool,
 ) -> QueuedCallbackPark { panic!("AddDevice owns this wait") }
 fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { true }
+mod driver_launch {
+    pub(crate) unsafe fn unsettled_queued_callback() -> bool { panic!("AddDevice owns this wait") }
+}
+mod nt_driver_start {
+    pub enum ParkedTurn { QueuedCallback }
+    pub enum ParkedTurnCall { Admit, Defer }
+}
+unsafe fn parked_turn_call(_: &Message, _: nt_driver_start::ParkedTurn) -> nt_driver_start::ParkedTurnCall {
+    panic!("AddDevice owns this wait")
+}
 
 pub(crate) mod runtime {
     pub(crate) unsafe fn defer_hosted_delivery(reply: u64, badge: u64) -> Result<(), ()> {
