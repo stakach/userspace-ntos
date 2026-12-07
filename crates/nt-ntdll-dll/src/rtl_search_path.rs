@@ -25,7 +25,7 @@ const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 static SEARCH_PATH_MODE: SearchPathMode = SearchPathMode::new();
 
 /// The value of a process environment variable, through `RtlQueryEnvironmentVariable_U`.
-unsafe fn environment_variable(name: &str) -> Option<Vec<u16>> {
+pub(crate) unsafe fn environment_variable(name: &str) -> Option<Vec<u16>> {
     let name: Vec<u16> = name.encode_utf16().collect();
     let mut name_string = UnicodeString::default();
     name_string.length = (name.len() * 2) as u16;
@@ -144,6 +144,15 @@ unsafe fn publish_search_path(
     let path_variable = unsafe { environment_variable("PATH") }.unwrap_or_default();
     let system_root = unsafe { isolation_system_root() };
     let path = search_path::search_path(&image, current_directory, &system_root, &path_variable);
+    unsafe { publish_path(&path, out) }
+}
+
+/// Copy `path` into a NUL-terminated process-heap string the caller releases with
+/// `RtlReleasePath`.
+///
+/// # Safety
+/// `out` is writable.
+pub(crate) unsafe fn publish_path(path: &[u16], out: *mut *mut u16) -> u32 {
     let buffer = unsafe { crate::process_heap_alloc((path.len() + 1) * 2) }.cast::<u16>();
     if buffer.is_null() {
         return STATUS_NO_MEMORY;

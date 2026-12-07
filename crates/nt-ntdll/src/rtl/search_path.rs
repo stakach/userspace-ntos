@@ -108,7 +108,7 @@ pub fn search_path(
 }
 
 /// Wine's `get_module_path_end`: the image's directory, keeping a drive root's separator.
-fn image_directory_end(image: &[u16]) -> usize {
+pub(crate) fn image_directory_end(image: &[u16]) -> usize {
     let is_separator = |unit: &u16| *unit == b'\\' as u16 || *unit == b'/' as u16;
     let drive = image.get(1) == Some(&(b':' as u16));
     match image.iter().rposition(is_separator) {

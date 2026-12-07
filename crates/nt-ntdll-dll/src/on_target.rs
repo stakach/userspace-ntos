@@ -1950,13 +1950,6 @@ impl ModuleTable {
     }
 
     /// Insert the image `name` was resolved to. Ignores overflow + dups.
-    fn insert_load(&mut self, name: &LoadName, base: u64) {
-        if self.find_any_load(name) != 0 {
-            return; // already present
-        }
-        self.push(name.key(), name.module_path(), base);
-    }
-
     fn push(&mut self, name: &[u8], path: &[u8], base: u64) {
         if self.count >= MODULE_TABLE_CAP
             || name.len() > MODULE_KEY_CAP
@@ -2618,64 +2611,76 @@ unsafe fn resolve_export_addr(
     }
 }
 
-/// Load a dependent DLL BY NAME/PATH (the executive resolves it against the mounted ReactOS volume +
-/// its DLL registry, assigning the module its fixed base — csrsrv → 0x8000_0000). Issues
-/// `NtOpenFile → NtCreateSection(SEC_IMAGE) → NtMapViewOfSection`; returns the mapped base (0 on
-/// failure). `open_name_lc` is the lowercased object name to open: either a bare module stem/leaf or
-/// a caller-supplied path such as `c:\windows\system32\wbem\wmisvc.dll`. We add the default
-/// extension only when the final component has no extension, preserving names such as `winspool.drv`.
+/// Load a DLL by name or path and record it in `table` (the executive maps the image and assigns
+/// its base). Issues `NtOpenFile → NtCreateSection(SEC_IMAGE) → NtMapViewOfSection`; returns the
+/// mapped base (0 on failure). A relative name is searched through the current load's
+/// [`crate::ldr_dll_search`] plan; a name redirected to System32 opens only there. An image found
+/// outside the system directories is recorded with its DOS path, its `FullDllName`. The default
+/// extension is added only when the final component has none, preserving names such as
+/// `winspool.drv`.
 ///
 /// # Safety
-/// On-target hosted process; issues real syscalls the executive services.
+/// On-target hosted process under the loader lock; issues real syscalls the executive services.
 #[cfg(target_arch = "x86_64")]
-unsafe fn load_dependent_dll(open_name_lc: &[u8]) -> u64 {
-    // Build an absolute NT object name for OBJECT_ATTRIBUTES.ObjectName. NtOpenFile cannot resolve
-    // a relative name when RootDirectory is null: a relative name is tried in the default search
-    // directories, DOS drive paths use the \?? namespace, and NT names pass through unchanged.
-    let mut wname = [0u16; 180];
-    // UNICODE_STRING { Length, MaximumLength, Buffer } (x64: u16,u16,pad,ptr).
-    #[repr(C)]
-    struct UnicodeString {
-        length: u16,
-        maximum_length: u16,
-        _pad: u32,
-        buffer: u64,
-    }
-    // NtOpenFile(image) -> NtCreateSection(SEC_IMAGE): reuse rtlp_map_file (opens by name, closes
-    // the file, and returns the SEC_IMAGE handle until the map attempt consumes it). Each further
-    // candidate is tried only after the previous open proved its file absent.
-    let mut section = 0;
-    for candidate in nt_ntdll::loader::dll_open_name::candidates(open_name_lc) {
-        let Some(wn) = nt_ntdll::loader::dll_open_name::build_candidate(
-            open_name_lc,
-            candidate,
-            &mut wname,
-        ) else {
-            return 0;
-        };
-        let us = UnicodeString {
-            length: (wn * 2) as u16,
-            maximum_length: (wn * 2) as u16,
-            _pad: 0,
-            buffer: wname.as_ptr() as u64,
-        };
-        // SAFETY: on-target; us points at the current owned name in `wname`.
-        match unsafe { rtlp_map_file(core::ptr::addr_of!(us) as *const u8, 0x40) } {
-            Ok(mapped) => {
-                section = mapped;
-                break;
+unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
+    use nt_ntdll::loader::dll_open_name::{self, OpenOutcome};
+    use nt_ntdll::loader::dll_search::SearchPlan;
+    use nt_ntdll::loader::file_name_redirection::ModuleIdentity;
+
+    let open_name_lc = name.open_name();
+    let plan = match name.identity() {
+        ModuleIdentity::System32 => SearchPlan::system32(),
+        ModuleIdentity::BaseName | ModuleIdentity::Path => {
+            match unsafe { crate::ldr_dll_search::current_plan() } {
+                Some(plan) => plan,
+                None => return 0,
             }
-            Err(error)
-                if nt_ntdll::loader::dll_open_name::is_definitive_miss(error.stage, error.status) =>
-            {
-                continue
-            }
-            Err(_) => return 0,
         }
-    }
-    if section == 0 {
+    };
+    // NtOpenFile(image) -> NtCreateSection(SEC_IMAGE): rtlp_map_file opens by name, closes the
+    // file, and returns the SEC_IMAGE handle until the map attempt consumes it. Each further
+    // candidate is tried only after the previous open proved its file absent.
+    let found = dll_open_name::search(open_name_lc, &plan, |nt_path| {
+        let Ok(length) = u16::try_from(nt_path.len() * 2) else {
+            return OpenOutcome::Failed;
+        };
+        let mut us = UnicodeString::default();
+        us.length = length;
+        us.maximum_length = length;
+        us.buffer = nt_path.as_ptr() as u64;
+        // SAFETY: on-target; us points at the candidate name, alive for the call.
+        match unsafe { rtlp_map_file(core::ptr::addr_of!(us) as *const u8, 0x40) } {
+            Ok(section) => OpenOutcome::Opened(section),
+            Err(error) if dll_open_name::is_definitive_miss(error.stage, error.status) => {
+                OpenOutcome::Absent
+            }
+            Err(_) => OpenOutcome::Failed,
+        }
+    });
+    let Some(found) = found else {
         return 0;
-    }
+    };
+    let section = found.opened;
+    // The module table keeps identities as lowercase ASCII; a found path it cannot hold fails
+    // the load rather than recording the image under another name.
+    let mut module_path = [0u8; MODULE_PATH_CAP];
+    let module_path_len = match &found.dos_path {
+        Some(dos_path) if name.identity() == ModuleIdentity::BaseName => {
+            if dos_path.len() > MODULE_PATH_CAP || dos_path.iter().any(|&unit| unit > 0x7f) {
+                unsafe { syscall4(SSN_NT_CLOSE, section, 0, 0, 0) };
+                return 0;
+            }
+            for (slot, &unit) in module_path.iter_mut().zip(dos_path) {
+                *slot = (unit as u8).to_ascii_lowercase();
+            }
+            dos_path.len()
+        }
+        _ => {
+            let path = name.module_path();
+            module_path[..path.len()].copy_from_slice(path);
+            path.len()
+        }
+    };
 
     let load = match unsafe { dll_relocation::DllLoad::reserve(open_name_lc) } {
         Ok(load) => load,
@@ -2718,6 +2723,7 @@ unsafe fn load_dependent_dll(open_name_lc: &[u8]) -> u64 {
     if unsafe { load.finish(base_address, view_size, st as u32) }.is_err() {
         return 0;
     }
+    unsafe { (&mut *table).push(name.key(), &module_path[..module_path_len], base_address) };
     base_address
 }
 
@@ -2796,7 +2802,7 @@ unsafe fn load_and_snap_dependency(
     let base = if retained != 0 {
         retained
     } else {
-        let loaded = unsafe { load_dependent_dll(name.open_name()) };
+        let loaded = unsafe { load_dependent_dll(name, table) };
         if loaded == 0 {
             name_redirection::report_load_failure(
                 name.open_name(),
@@ -2811,7 +2817,6 @@ unsafe fn load_and_snap_dependency(
                 increment_existing_reference: false,
             };
         }
-        unsafe { (&mut *table).insert_load(name, loaded) };
         loaded
     };
     let status = unsafe { add_runtime_ldr_module(base, name.key()) };
@@ -3194,7 +3199,13 @@ pub unsafe fn snap_all_imports(image_base: u64, ntdll_base: u64) -> SnapResult {
         let table = core::ptr::addr_of_mut!(MODULE_TABLE);
         (&mut *table).insert(b"ntdll", ntdll_base);
         (&mut *table).set_imports_ready(ntdll_base);
-        snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion);
+        // The static imports search the process's default DLL path, computed once.
+        match crate::ldr_dll_search::current_plan() {
+            Some(plan) => crate::ldr_dll_search::with_plan(plan, || {
+                snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion)
+            }),
+            None => snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion),
+        }
     }
     out
 }
@@ -4085,7 +4096,6 @@ unsafe fn ldr_load_dll_inner(
     trace: &mut runtime_loader_trace::RuntimeLoadTrace,
 ) -> u32 {
     let dep = name.key();
-    let open_name = name.open_name();
     // SAFETY: single-threaded loader; MODULE_TABLE touched only here + snap.
     unsafe {
         let table_ptr = core::ptr::addr_of_mut!(MODULE_TABLE);
@@ -4114,12 +4124,11 @@ unsafe fn ldr_load_dll_inner(
             let loaded = if retained != 0 {
                 retained
             } else {
-                let loaded = load_dependent_dll(open_name);
+                let loaded = load_dependent_dll(name, table_ptr);
                 trace.map_done();
                 if loaded == 0 {
                     return 0xC000_0135; // STATUS_DLL_NOT_FOUND
                 }
-                (&mut *table_ptr).insert_load(name, loaded);
                 loaded
             };
             {
@@ -10111,6 +10120,26 @@ unsafe fn build_oa(
         core::ptr::write(us as *mut u16, bytes); // Length
         core::ptr::write(us.add(2) as *mut u16, bytes); // MaximumLength
         core::ptr::write(us.add(8) as *mut u64, name_ptr as u64); // Buffer
+    }
+}
+
+/// `NtQueryAttributesFile` for an NT path: the status alone, as `LdrAddDllDirectory` needs.
+///
+/// # Safety
+/// On-target hosted-process syscall.
+pub(crate) unsafe fn query_attributes_status(nt_path: &[u16]) -> u32 {
+    let mut oa = [0u8; 0x30];
+    let mut us = [0u8; 0x10];
+    let mut basic = [0u8; 0x28];
+    unsafe {
+        build_oa(oa.as_mut_ptr(), us.as_mut_ptr(), 0, nt_path.as_ptr(), nt_path.len());
+        syscall4(
+            SSN_NT_QUERY_ATTRIBUTES_FILE,
+            oa.as_ptr() as u64,
+            basic.as_mut_ptr() as u64,
+            0,
+            0,
+        ) as u32
     }
 }
 

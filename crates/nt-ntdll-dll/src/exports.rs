@@ -7895,7 +7895,7 @@ pub unsafe extern "system" fn ldr_unregister_dll_notification(cookie: *mut c_voi
 /// `dll_name` a valid `UNICODE_STRING*`; `base_addr` a writable `PVOID*`.
 #[export_name = "LdrLoadDll"]
 pub unsafe extern "system" fn ldr_load_dll(
-    _search_path: *mut u16,
+    search_path: *mut u16,
     _characteristics: *mut u32,
     dll_name: PCUnicodeString,
     base_addr: *mut *mut c_void,
@@ -7905,15 +7905,28 @@ pub unsafe extern "system" fn ldr_load_dll(
     }
     #[cfg(target_arch = "x86_64")]
     {
+        if dll_name.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
         let _loader_lock = match unsafe { acquire_loader_lock() } {
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        unsafe { crate::on_target::ldr_load_dll(dll_name as *const c_void, base_addr) }
+        // `search_path` is a `;`-separated path, or null / `LOAD_LIBRARY_SEARCH_*` flags tagged
+        // by its low bit, which select the `LdrGetDllPath` order for the requested name.
+        let plan = match unsafe { crate::ldr_dll_search::load_plan(search_path, dll_name) } {
+            Ok(plan) => plan,
+            Err(status) => return status,
+        };
+        unsafe {
+            crate::ldr_dll_search::with_plan(plan, || {
+                crate::on_target::ldr_load_dll(dll_name as *const c_void, base_addr)
+            })
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (dll_name, base_addr);
+        let _ = (search_path, dll_name, base_addr);
         STATUS_NOT_IMPLEMENTED
     }
 }
