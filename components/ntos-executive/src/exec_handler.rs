@@ -34422,18 +34422,28 @@ impl ExecNtHandler {
                         Ok(output) => output,
                         Err(status) => return status,
                     };
-                    let input_ok =
-                        input_len == 0 || (args[6] != 0 && self.xas_read(args[6], &mut input));
-                    let output_ok = output_len == 0
-                        || if nt_io_abi::ioctl::method(fsctl as u32)
+                    let input_captured = if input_len == 0 {
+                        Ok(())
+                    } else if args[6] == 0 {
+                        Err(STATUS_ACCESS_VIOLATION)
+                    } else {
+                        self.capture_user_into(args[6], &mut input)
+                    };
+                    let output_captured = input_captured.and_then(|()| {
+                        if output_len == 0 {
+                            Ok(())
+                        } else if nt_io_abi::ioctl::method(fsctl as u32)
                             == nt_io_abi::ioctl::METHOD_IN_DIRECT
                         {
-                            self.xas_read(args[8], &mut output)
+                            self.capture_user_into(args[8], &mut output)
+                        } else if self.probe_user_output(args[8], output_len) {
+                            Ok(())
                         } else {
-                            self.probe_user_output(args[8], output_len)
-                        };
-                    if !input_ok || !output_ok {
-                        status = STATUS_ACCESS_VIOLATION as u64;
+                            Err(STATUS_ACCESS_VIOLATION)
+                        }
+                    });
+                    if let Err(capture_status) = output_captured {
+                        status = capture_status as u64;
                     } else {
                         let prepared = match self.prepare_hosted_file_io(
                             route, args[0], capture.granted_access,
@@ -37459,11 +37469,13 @@ impl ExecNtHandler {
                         if buffer & 3 != 0 {
                             return STATUS_DATATYPE_MISALIGNMENT;
                         }
-                        let mut encoded = [0u8; 4];
-                        if buffer == 0 || !self.xas_read(buffer, &mut encoded) {
+                        if buffer == 0 {
                             return STATUS_ACCESS_VIOLATION;
                         }
-                        NT_GLOBAL_FLAG.store(u32::from_le_bytes(encoded), Ordering::Relaxed);
+                        match self.capture_user_u32(buffer) {
+                            Ok(flags) => NT_GLOBAL_FLAG.store(flags, Ordering::Relaxed),
+                            Err(status) => return status,
+                        }
                         0
                     }
                     SystemSetInformationKind::ExtendServiceTable => {
@@ -37484,13 +37496,14 @@ impl ExecNtHandler {
                         if buffer & 3 != 0 {
                             return STATUS_DATATYPE_MISALIGNMENT;
                         }
-                        let mut encoded = [0u8; SYSTEM_CURRENT_TIME_ZONE_INFORMATION_SIZE];
-                        if plan.copy_length != encoded.len()
-                            || buffer == 0
-                            || !self.xas_read(buffer, &mut encoded)
-                        {
+                        if plan.copy_length != SYSTEM_CURRENT_TIME_ZONE_INFORMATION_SIZE || buffer == 0 {
                             return STATUS_ACCESS_VIOLATION;
                         }
+                        let encoded: [u8; SYSTEM_CURRENT_TIME_ZONE_INFORMATION_SIZE] =
+                            match self.capture_user(buffer) {
+                                Ok(encoded) => encoded,
+                                Err(status) => return status,
+                            };
                         let Some(information) =
                             nt_kernel_exec::timezone::TimeZoneInformation::decode_prefix(&encoded)
                         else {
@@ -37553,11 +37566,13 @@ impl ExecNtHandler {
                         if buffer & 3 != 0 {
                             return STATUS_DATATYPE_MISALIGNMENT;
                         }
-                        let mut encoded = [0u8; 4];
-                        if buffer == 0 || !self.xas_read(buffer, &mut encoded) {
+                        if buffer == 0 {
                             return STATUS_ACCESS_VIOLATION;
                         }
-                        let session_id = u32::from_le_bytes(encoded);
+                        let session_id = match self.capture_user_u32(buffer) {
+                            Ok(session_id) => session_id,
+                            Err(status) => return status,
+                        };
                         let Some(pid) = self.pm_pid_for_pi(self.pi) else {
                             return STATUS_INVALID_HANDLE;
                         };
@@ -39769,11 +39784,10 @@ impl ExecNtHandler {
                     if args[7] & 3 != 0 {
                         return STATUS_DATATYPE_MISALIGNMENT;
                     }
-                    let mut bytes = [0u8; 4];
-                    if !self.xas_read(args[7], &mut bytes) {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    ea_index = u32::from_le_bytes(bytes);
+                    ea_index = match self.capture_user_u32(args[7]) {
+                        Ok(index) => index,
+                        Err(status) => return status,
+                    };
                 }
 
                 let requested_ea_list_length = nt_ulong_arg(args[6]) as usize;
@@ -39790,8 +39804,8 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 if ea_list_length != 0 {
-                    if !self.xas_read(args[5], &mut ea_list) {
-                        return STATUS_ACCESS_VIOLATION;
+                    if let Err(status) = self.capture_user_into(args[5], &mut ea_list) {
+                        return status;
                     }
                     if let Err(error) = nt_io_manager::validate_get_ea_buffer(&ea_list) {
                         let status = nt_status::NtStatus::EA_LIST_INCONSISTENT.raw() as u32;
@@ -39930,8 +39944,8 @@ impl ExecNtHandler {
                         return STATUS_DATATYPE_MISALIGNMENT;
                     }
                     let mut header = [0u8; SID_HEADER_LENGTH];
-                    if !self.xas_read(args[7], &mut header) {
-                        return STATUS_ACCESS_VIOLATION;
+                    if let Err(status) = self.capture_user_into(args[7], &mut header) {
+                        return status;
                     }
                     let sub_authorities = header[1] as usize;
                     if sub_authorities > SID_MAX_SUB_AUTHORITIES {
@@ -39953,8 +39967,8 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 if sid_list_length != 0 {
-                    if !self.xas_read(args[5], &mut auxiliary[..sid_list_length]) {
-                        return STATUS_ACCESS_VIOLATION;
+                    if let Err(status) = self.capture_user_into(args[5], &mut auxiliary[..sid_list_length]) {
+                        return status;
                     }
                     if let Err(error) =
                         nt_io_manager::validate_get_quota_buffer(&auxiliary[..sid_list_length])
@@ -39968,8 +39982,8 @@ impl ExecNtHandler {
                 if start_sid_length != 0 {
                     let start_sid =
                         &mut auxiliary[start_sid_offset..start_sid_offset + start_sid_length];
-                    if !self.xas_read(args[7], start_sid) {
-                        return STATUS_ACCESS_VIOLATION;
+                    if let Err(status) = self.capture_user_into(args[7], start_sid) {
+                        return status;
                     }
                     if nt_io_manager::sid_length(start_sid) != Ok(start_sid_length) {
                         return nt_status::NtStatus::INVALID_SID.raw() as u32;
@@ -40095,9 +40109,11 @@ impl ExecNtHandler {
                 let desired_access = nt_ulong_arg(args[1]);
                 let oa = args[2];
                 let concurrency = nt_ulong_arg(args[3]);
-                let mut output_probe = [0u8; 8];
-                if out_handle == 0 || !self.xas_read(out_handle, &mut output_probe) {
+                if out_handle == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.capture_user::<8>(out_handle) {
+                    return status;
                 }
                 let captured = if oa == 0 {
                     None
@@ -40278,9 +40294,11 @@ impl ExecNtHandler {
                 let out_handle = args[0];
                 let desired_access = nt_ulong_arg(args[1]);
                 let oa = args[2];
-                let mut output_probe = [0u8; 8];
-                if out_handle == 0 || !self.xas_read(out_handle, &mut output_probe) {
+                if out_handle == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.capture_user::<8>(out_handle) {
+                    return status;
                 }
                 if oa == 0 {
                     return STATUS_INVALID_PARAMETER;
@@ -40405,23 +40423,24 @@ impl ExecNtHandler {
                 let timeout_interval = if args[4] == 0 {
                     None
                 } else {
-                    let mut timeout = [0u8; 8];
-                    if !self.xas_read(args[4], &mut timeout) {
-                        trace_io_completion(
-                            self.pi,
-                            b"remove-timeout-probe-failed",
-                            args[0],
-                            Some(object_id),
-                            STATUS_ACCESS_VIOLATION,
-                            self.io_completion_ports.depth(object_id).ok(),
-                            0,
-                            args[1],
-                            args[2],
-                            args[3],
-                        );
-                        return STATUS_ACCESS_VIOLATION;
+                    match self.capture_user_u64(args[4]) {
+                        Ok(timeout) => Some(timeout as i64),
+                        Err(status) => {
+                            trace_io_completion(
+                                self.pi,
+                                b"remove-timeout-probe-failed",
+                                args[0],
+                                Some(object_id),
+                                status,
+                                self.io_completion_ports.depth(object_id).ok(),
+                                0,
+                                args[1],
+                                args[2],
+                                args[3],
+                            );
+                            return status;
+                        }
                     }
-                    Some(i64::from_le_bytes(timeout))
                 };
                 let mode = if timeout_interval == Some(0) {
                     nt_io_completion::RemoveMode::Poll
@@ -40575,28 +40594,33 @@ impl ExecNtHandler {
                     Ok(id) => id,
                     Err(status) => return status,
                 };
-                if args[4] != 0 {
-                    let mut probe = [0u8; 4];
-                    if !self.xas_read(args[4], &mut probe) {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    self.xas_write_buf(args[4], &BASIC_INFO_LEN.to_le_bytes());
-                }
+                // Every buffer is captured before the first write, as ReactOS's
+                // DefaultQueryInfoBufferCheck probes them; ResultLength is written on success.
                 if information_class != 0 {
                     return STATUS_INVALID_INFO_CLASS;
                 }
                 if information_length < BASIC_INFO_LEN {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
-                let mut output_probe = [0u8; 4];
-                if args[2] == 0 || !self.xas_read(args[2], &mut output_probe) {
+                if args[4] != 0 {
+                    if let Err(status) = self.capture_user::<4>(args[4]) {
+                        return status;
+                    }
+                }
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.capture_user::<4>(args[2]) {
+                    return status;
                 }
                 let depth = match self.io_completion_ports.depth(object_id) {
                     Ok(depth) => depth,
                     Err(status) => return status,
                 };
                 self.xas_write_buf(args[2], &depth.to_le_bytes());
+                if args[4] != 0 {
+                    self.xas_write_buf(args[4], &BASIC_INFO_LEN.to_le_bytes());
+                }
                 nt_io_completion::STATUS_SUCCESS
             },
             // NtCreateFile captured args: *FileHandle=args[0], DesiredAccess=args[1],
@@ -41846,8 +41870,13 @@ impl ExecNtHandler {
                     Ok(payload) => payload,
                     Err(status) => return status,
                 };
-                if length != 0 && (args[2] == 0 || !self.xas_read(args[2], &mut payload)) {
-                    return STATUS_ACCESS_VIOLATION;
+                if length != 0 {
+                    if args[2] == 0 {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
+                    if let Err(status) = self.capture_user_into(args[2], &mut payload) {
+                        return status;
+                    }
                 }
                 self.trace_set_information_payload(args[0], information_class, &payload);
                 let Some(granted_access) = self.hosted_file_access_for(args[0]) else {
@@ -42231,11 +42260,14 @@ impl ExecNtHandler {
                     return STATUS_INVALID_INFO_CLASS;
                 }
                 let input_length = nt_ulong_arg(args[2]) as usize;
-                let mut handle_bytes = [0u8; 8];
-                if input_length == 8 && !self.xas_read(args[1], &mut handle_bytes) {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                let handle = u64::from_le_bytes(handle_bytes);
+                let handle = if input_length == 8 {
+                    match self.capture_user_u64(args[1]) {
+                        Ok(handle) => handle,
+                        Err(status) => return status,
+                    }
+                } else {
+                    0
+                };
                 let process_machine = if handle == 0 {
                     None
                 } else if self.resolve_process_handle(handle).is_some() {

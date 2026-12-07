@@ -8,7 +8,7 @@
 use std::{fs, path::Path};
 
 /// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 86;
+const REMAINING_UNPREPARED_READS: usize = 69;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -166,15 +166,20 @@ fn service_arm<'a>(handler: &'a str, service: &str) -> &'a str {
     &rest[..end]
 }
 
-/// S3a: `handle_service`'s inline captures for the LPC, hard-error, timer, thread, object,
-/// section and debug services read through the prepared reader before their first effect.
+/// S3: `handle_service`'s inline captures read through the prepared reader before their first
+/// effect: no inline `xas_read` is left in the dispatch.
 #[test]
 fn handle_service_inline_captures_are_prepared() {
     let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let dispatch = function(handler, "    fn handle_service(");
+    assert!(!dispatch.contains("xas_read("), "handle_service copies through an unprepared alias");
     for service in [
         "NtRaiseHardError", "NtConnectPort", "NtSetTimer", "NtSetInformationThread",
         "NtSetUuidSeed", "NtOpenEventPair", "NtQuerySymbolicLinkObject", "NtMapViewOfSection",
-        "NtDebugContinue", "NtSetInformationDebugObject",
+        "NtDebugContinue", "NtSetInformationDebugObject", "NtFsControlFile",
+        "NtSetSystemInformation", "NtQueryEaFile", "NtQueryQuotaInformationFile",
+        "NtCreateIoCompletion", "NtOpenIoCompletion", "NtRemoveIoCompletion",
+        "NtQueryIoCompletion", "NtSetInformationFile", "NtQuerySystemInformationEx",
     ] {
         let arm = service_arm(handler, service);
         assert!(!arm.contains("xas_read("), "{service} copies through an unprepared alias");
@@ -185,4 +190,9 @@ fn handle_service_inline_captures_are_prepared() {
     let response = hard_error.find("self.xas_write_u32(response,").expect("response write");
     let mode = hard_error.find("self.inspect_user::<4>(teb + 0x16b0)").expect("TEB mode inspect");
     assert!(response < mode, "a read after the response write must not name a page-in");
+    // NtQueryIoCompletion captures both buffers before it writes either (ReactOS order).
+    let query = service_arm(handler, "NtQueryIoCompletion");
+    let last_capture = query.rfind("self.capture_user::<4>(").expect("captures");
+    let first_write = query.find("self.xas_write_buf(").expect("writes");
+    assert!(last_capture < first_write, "a capture after a write could reissue the query");
 }
