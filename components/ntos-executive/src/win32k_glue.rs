@@ -5211,9 +5211,9 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     );
     let mut pump = crate::spawn_hosts::component_pump_resume_provider_wait(&channel);
     settle_pump_page(pending.dispatch, pending.client, &pump, b"provider-wait-resume");
-    use nt_user_host::pump_pause::PumpPause;
-    let pause = pump.pause();
-    if pause == PumpPause::CaptureRefused {
+    use nt_user_host::pump_pause::ResumePumpPause;
+    let pause = pump.pause().resumed();
+    if pause == ResumePumpPause::CaptureRefused {
         core::ptr::write(
             core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous_dispatch,
         );
@@ -5265,7 +5265,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     }
 
     let completion = match pause {
-        PumpPause::Receive => {
+        ResumePumpPause::Receive => {
             let yielded = pump.receive_yield().expect("classified Receive");
             ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
                 yielded,
@@ -5276,7 +5276,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
                 },
             })
         }
-        PumpPause::ServiceWait => {
+        ResumePumpPause::ServiceWait => {
             let yielded = pump.service_wait_yield.expect("classified service wait");
             ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
                 direct_page_restore: DirectSourcePageRestore::None,
@@ -5290,10 +5290,10 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
             })
         }
         // A deferred service without its labelled request has no exact owner to repark.
-        PumpPause::ServiceDeferred => {
+        ResumePumpPause::ServiceDeferred => {
             ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32)
         }
-        PumpPause::ProviderWait => {
+        ResumePumpPause::ProviderWait => {
             let request = pump.provider_wait_request.expect("classified provider wait");
             if trace_handoff {
                 print_str(b"[nested-provider-snapshot] stage=begin old-wait/new-wait/dispatch=");
@@ -5310,7 +5310,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
             }
             ProviderWaitPumpCompletion::Reparked(next)
         }
-        PumpPause::LpcWait => capture_lpc_wait_repark(
+        ResumePumpPause::LpcWait => capture_lpc_wait_repark(
             pending.dispatch,
             pending.client,
             pending.nested_user_callback,
@@ -5319,17 +5319,22 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         )
         .map(ProviderWaitPumpCompletion::LpcReparked)
         .unwrap_or(ProviderWaitPumpCompletion::Failed(0xC000_0001u32 as i32)),
-        PumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
-        PumpPause::Completed => complete_resumed_dispatch(pending.dispatch, client,
+        ResumePumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
+        ResumePumpPause::Completed => complete_resumed_dispatch(pending.dispatch, client,
             pending.nested_user_callback, pending.arg_snapshot_len, pending.arg_snapshot, pump),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
-            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
-            | PumpPause::NestedRestoreQuarantined) => {
+        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+            | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ProviderWaitResume::PauseRetained(retained, pump, channel);
         }
+        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
+        // pump and Reply stay retained for good. This is the wall's owner.
+        wall @ ResumePumpPause::Wall => {
+            return ProviderWaitResume::PauseRetained(wall, pump, channel);
+        }
         unowned => {
-            trace_unowned_pump_pause(b"provider-wait", unowned, pending.dispatch, client,
+            trace_unowned_pump_pause(b"provider-wait", unowned.into(), pending.dispatch, client,
                 pump.status);
             ProviderWaitPumpCompletion::Failed(pump.status)
         }
@@ -5564,9 +5569,9 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
     );
     let mut pump = crate::spawn_hosts::component_pump_resume_lpc_wait(&channel);
     settle_pump_page(pending.dispatch, pending.client, &pump, b"lpc-wait-resume");
-    use nt_user_host::pump_pause::PumpPause;
-    let pause = pump.pause();
-    if pause == PumpPause::CaptureRefused {
+    use nt_user_host::pump_pause::ResumePumpPause;
+    let pause = pump.pause().resumed();
+    if pause == ResumePumpPause::CaptureRefused {
         core::ptr::write(
             core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous_dispatch,
         );
@@ -5590,7 +5595,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
     }
 
     match pause {
-        PumpPause::Receive => {
+        ResumePumpPause::Receive => {
             let yielded = pump.receive_yield().expect("classified Receive");
             return LpcWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
                 yielded,
@@ -5601,7 +5606,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
                 },
             });
         }
-        PumpPause::ServiceWait => {
+        ResumePumpPause::ServiceWait => {
             let yielded = pump.service_wait_yield.expect("classified service wait");
             return LpcWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
                 direct_page_restore: DirectSourcePageRestore::None,
@@ -5615,10 +5620,10 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
             });
         }
         // A deferred service without its labelled request has no exact owner to repark.
-        PumpPause::ServiceDeferred => {
+        ResumePumpPause::ServiceDeferred => {
             return LpcWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
         }
-        PumpPause::ProviderWait => {
+        ResumePumpPause::ProviderWait => {
             let request = pump.provider_wait_request.expect("classified provider wait");
             return LpcWaitPumpCompletion::ProviderReparked(PendingProviderWaitDispatch {
                 request,
@@ -5630,7 +5635,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
                 arg_snapshot: pending.arg_snapshot,
             });
         }
-        PumpPause::LpcWait => {
+        ResumePumpPause::LpcWait => {
             return capture_lpc_wait_repark(
                 pending.dispatch,
                 pending.client,
@@ -5641,16 +5646,21 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
             .map(LpcWaitPumpCompletion::Reparked)
             .unwrap_or(LpcWaitPumpCompletion::Failed(0xC000_0001u32 as i32));
         }
-        PumpPause::Callback => return LpcWaitPumpCompletion::UserCallbackSuspended,
-        PumpPause::Completed => {}
+        ResumePumpPause::Callback => return LpcWaitPumpCompletion::UserCallbackSuspended,
+        ResumePumpPause::Completed => {}
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
-            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
-            | PumpPause::NestedRestoreQuarantined) => {
+        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+            | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return LpcWaitPumpCompletion::PauseRetained(retained, pump, channel);
         }
+        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
+        // pump and Reply stay retained for good. This is the wall's owner.
+        wall @ ResumePumpPause::Wall => {
+            return LpcWaitPumpCompletion::PauseRetained(wall, pump, channel);
+        }
         unowned => {
-            trace_unowned_pump_pause(b"lpc-wait", unowned, pending.dispatch, client, pump.status);
+            trace_unowned_pump_pause(b"lpc-wait", unowned.into(), pending.dispatch, client, pump.status);
             return LpcWaitPumpCompletion::Failed(pump.status);
         }
     }

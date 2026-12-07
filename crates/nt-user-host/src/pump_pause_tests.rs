@@ -86,3 +86,34 @@ fn trace_codes_and_names_are_distinct() {
         }
     }
 }
+
+#[test]
+fn a_resumed_pump_keeps_every_possible_pause_exactly() {
+    for pause in PumpPause::ALL {
+        if matches!(pause, PumpPause::Scheduler | PumpPause::GuiCopyoutReply) {
+            continue;
+        }
+        let resumed = pause.resumed();
+        assert_eq!(resumed.pause(), pause);
+        assert_eq!(ResumePumpPause::try_from(pause), Ok(resumed));
+    }
+}
+
+#[test]
+fn a_resumed_pump_cannot_yield_to_the_scheduler_or_retain_a_gui_reply() {
+    for pause in [PumpPause::Scheduler, PumpPause::GuiCopyoutReply] {
+        assert_eq!(ResumePumpPause::try_from(pause), Err(pause));
+    }
+}
+
+#[test]
+#[should_panic(expected = "resumed Win32k pump returned impossible pause scheduler")]
+fn a_resumed_scheduler_yield_fails_fast() {
+    PumpPause::Scheduler.resumed();
+}
+
+#[test]
+#[should_panic(expected = "resumed Win32k pump returned impossible pause gui-copyout-reply")]
+fn a_resumed_gui_reply_fails_fast() {
+    PumpPause::GuiCopyoutReply.resumed();
+}

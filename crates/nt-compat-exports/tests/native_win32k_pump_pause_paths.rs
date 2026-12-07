@@ -94,6 +94,7 @@ const PATHS: [Path; 8] = [
             "ProviderWait",
             "ServiceDeferred",
             "LpcWait",
+            "Wall",
         ],
         unowned_trace: Some("provider-wait"),
     },
@@ -114,6 +115,7 @@ const PATHS: [Path; 8] = [
             "ProviderWait",
             "ServiceDeferred",
             "LpcWait",
+            "Wall",
         ],
         unowned_trace: Some("lpc-wait"),
     },
@@ -133,6 +135,7 @@ const PATHS: [Path; 8] = [
             "Callback",
             "ProviderWait",
             "LpcWait",
+            "Wall",
         ],
         unowned_trace: Some("service-wait"),
     },
@@ -152,6 +155,7 @@ const PATHS: [Path; 8] = [
             "Callback",
             "ProviderWait",
             "LpcWait",
+            "Wall",
         ],
         unowned_trace: Some("receive"),
     },
@@ -277,7 +281,7 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
     for path in PATHS.iter().filter(|path| path.unowned_trace.is_some()) {
         let body = body(path.source, path.signature);
         let at = body
-            .find("retained @ (PumpPause::RootIngress")
+            .find("retained @ (ResumePumpPause::RootIngress")
             .unwrap_or_else(|| panic!("{} retains root ingress", path.signature));
         let (pattern, arm) = body[at..].split_once("=>").unwrap();
         for pause in RETAINED {
@@ -328,12 +332,14 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
         .expect("finish retains a paused pump")
         .1;
     assert!(arm[..arm.find("return Some(").unwrap()]
-        .contains("component_terminal::retain_unowned_pause("));
-    let retain = body(TERMINAL, "pub(super) unsafe fn retain_unowned_pause(");
+        .contains("component_terminal::retain_paused_pump("));
+    let retain = body(TERMINAL, "pub(super) unsafe fn retain_paused_pump(");
     for retained in [
+        "pause: nt_user_host::pump_pause::ResumePumpPause",
         "retain_pump(",
-        "RetainedPump { previous, pump, channel, pause }",
+        "RetainedPump { previous, pump, channel, pause: pause.pause() }",
         "pump-pause-retained",
+        "ResumePumpPause::Wall => b\"pump-wall\"",
     ] {
         assert!(
             retain.contains(retained),
@@ -351,4 +357,89 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
             "terminal quarantine keeps {retained}"
         );
     }
+}
+
+/// #671 B2: a resumed Win32k pump cannot yield to the scheduler or retain a GUI copyout
+/// Reply. Each resume path narrows its pause to `ResumePumpPause`, so the compiler proves
+/// neither needs an owner, and a Wall keeps its raw pump permanently.
+#[test]
+fn resume_paths_narrow_their_pause_and_retain_a_wall() {
+    for path in PATHS.iter().filter(|path| path.unowned_trace.is_some()) {
+        let body = body(path.source, path.signature);
+        assert!(
+            body.contains("let pause = pump.pause().resumed();"),
+            "{} narrows its pause",
+            path.signature
+        );
+        assert!(
+            !body.contains("use nt_user_host::pump_pause::PumpPause;"),
+            "{}",
+            path.signature
+        );
+        let arm = body
+            .split_once("wall @ ResumePumpPause::Wall =>")
+            .unwrap_or_else(|| panic!("{} owns a wall", path.signature))
+            .1;
+        let arm = &arm[..arm.find("\n        }").unwrap_or(arm.len())];
+        assert!(
+            arm.contains("PauseRetained(wall, pump, channel"),
+            "{}",
+            path.signature
+        );
+        assert!(
+            !arm.contains("Failed("),
+            "{} keeps a wall's raw pump",
+            path.signature
+        );
+    }
+    // Why the narrowing holds: Win32k channels are Syscall channels without IRQ yield,
+    // and every scheduler-yield producer needs an IRP channel or IRQ yield.
+    assert_eq!(
+        GLUE.matches("kind: crate::spawn_hosts::ReqKind::Syscall,")
+            .count(),
+        2
+    );
+    for source in [GLUE, RECEIVE] {
+        assert!(!source.contains("kernel_irq_yield = true"));
+        assert!(!source.contains("kernel_irq_yield: true"));
+    }
+    assert!(SPAWN
+        .contains("if ch.caps.kind != ReqKind::Irp && !ch.caps.kernel_irq_yield { return 0; }"));
+    let shared = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
+    assert_eq!(
+        shared
+            .matches("return PumpMessage::scheduler_yield();")
+            .count(),
+        3
+    );
+    assert_eq!(
+        SPAWN
+            .matches("return PumpMessage::scheduler_yield();")
+            .count(),
+        1
+    );
+    assert_eq!(
+        shared
+            .matches("&& (ch.caps.kind == ReqKind::Irp || ch.caps.kernel_irq_yield)")
+            .count(),
+        1
+    );
+    assert!(SPAWN.contains(
+        "let timer_checkpoint = (ch.caps.kind == ReqKind::Irp || ch.caps.kernel_irq_yield)"
+    ));
+    // ...and the four resume entries never retain a GUI copyout Reply for a nested parent.
+    assert!(SPAWN.contains(
+        "component_pump_loop(ch, first, &mut reply_cap, accounting, &mut seh.pump, false)"
+    ));
+    for entry in [
+        "pub(crate) unsafe fn component_pump_continue_receive(",
+        "pub(crate) unsafe fn component_pump_continue_service_wait(",
+    ] {
+        assert!(body(SPAWN, entry)
+            .contains("component_pump_continue_receive_half(ch, previous, false, false, false)"));
+    }
+    assert!(
+        body(SPAWN, "unsafe fn component_pump_continue_receive_half(")
+            .contains("return_on_seh_refusal, None, false, None, false,")
+    );
 }
