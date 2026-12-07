@@ -41,18 +41,19 @@ fn the_add_device_pass_redrives_its_parent_before_the_parked_receive() {
         "one parent retry per pass, then park, then the receive the next event ends");
 }
 
-/// No parent-retry shot: the CONNECT child's retry is published to the root's registry of
-/// polled owners, and the parked receive arms from that registry (#656).
+/// No parent-retry or CONNECT-child shot (#652): the parked receive arms only from the root's
+/// registry of polled owners (#656), and the CONNECT child wakes through its own epoch.
 #[test]
 fn a_parked_add_device_arms_only_from_the_registry() {
     let prepare = body_of(PARKED, "pub(super) unsafe fn prepare_parked_add_device_receive(");
-    assert!(prepare.contains("arm_connect_child_retry_shot(current.add_device_awaiting_connect_child)"));
     assert!(!prepare.contains("delay_timer_program("), "no shot of its own");
-    assert_eq!(prepare.matches("publish_connect_child_retry(").count(), 2);
+    assert!(!PARKED.contains("connect_child_retry"), "no CONNECT-child deadline");
     assert_eq!(
         prepare.matches("arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))")
             .count(),
-        2, "on both exits");
+        1, "one exit");
+    assert!(body_of(PARKED, "unsafe fn wake_epochs(")
+        .contains("local_child: nt_driver_start::local_child_identity(local_child_inputs())"));
     let parked = RECEIVE_ARM.split_once("ReceiveArm::Parked(due_owners) => {")
         .expect("parked arm").1;
     assert!(parked.contains("root_polled_owners(handler, now)"));

@@ -322,6 +322,9 @@ pub mod driver_launch {
 pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub fn lane_idle_epoch() -> u64 { 0 }
 }}}}
+unsafe fn local_child_inputs() -> nt_driver_start::LocalChildInputs {
+    nt_driver_start::LocalChildInputs::default()
+}
 unsafe fn trace_queued_callback_root_failure(
     stage: &str, _: &[QueuedCallbackSelector], _: Option<&()>,
 ) {

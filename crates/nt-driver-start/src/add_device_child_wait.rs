@@ -39,15 +39,3 @@ impl AddDeviceChildWait {
         self.refused_at = refused.then_some(epoch_before);
     }
 }
-
-/// Whether the parked turn arms its retry shot before receiving: only for its CONNECT pump's
-/// empty child observation, the one parked state no root event is known to end (#382).
-pub const fn arm_connect_child_retry_shot(awaiting_connect_child: bool) -> bool {
-    awaiting_connect_child
-        && matches!(
-            crate::parked_turn_wake(crate::ParkedTurnState::Parked(
-                crate::ParkedWait::ConnectChild
-            )),
-            Some(crate::TurnWake::ConnectChildRetry)
-        )
-}

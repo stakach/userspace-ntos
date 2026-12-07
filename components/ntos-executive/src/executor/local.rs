@@ -96,9 +96,6 @@ pub(crate) struct ExecutorLocal {
 pub(crate) struct ParkedTurnSignals {
     pub(crate) add_device_exclusive: AtomicBool,
     pub(crate) queued_callback_exclusive: AtomicBool,
-    /// The parked AddDevice's CONNECT-child retry shot (#382). A wake request only: the exact
-    /// batch reservation remains the sole parent authority.
-    pub(crate) connect_child_retry_deadline: AtomicU64,
     /// Calls a parked queued-callback turn admitted, saturating. A receipt, not authority.
     pub(crate) queued_callback_admitted: AtomicU64,
     /// The batch drive in progress is the flat-root AddDevice phase's, which drives only the
@@ -114,7 +111,6 @@ impl ParkedTurnSignals {
         Self {
             add_device_exclusive: AtomicBool::new(false),
             queued_callback_exclusive: AtomicBool::new(false),
-            connect_child_retry_deadline: AtomicU64::new(u64::MAX),
             queued_callback_admitted: AtomicU64::new(0),
             add_device_owner_drive: AtomicBool::new(false),
             start_deferred: AtomicBool::new(false),

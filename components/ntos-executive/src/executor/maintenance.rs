@@ -396,9 +396,6 @@ pub(super) unsafe fn maintain(
                 lp.exit.record(b"add-device-notification");
                 return ControlFlow::Break(Turn::Exit);
             }
-            if badge_has_delay_timer(lp.msg.badge) {
-                lp.ingress.parked_turns.observe_add_device_timer(monotonic_time_100ns());
-            }
             root_event_consumed = true;
         }
     }
@@ -407,9 +404,6 @@ pub(super) unsafe fn maintain(
         if lp.ingress.parked_turns.add_device().is_none() {
             lp.ingress.root_start_prerequisite = None;
         }
-        // No parked receive below arms a retry shot unless this pass finds a CONNECT child
-        // observation (#382).
-        lp.ingress.parked_turns.set_add_device_awaiting_connect_child(false);
         // A callback reached by the preceding AddDevice child owns a nested physical
         // Reply. Settle it before running another AddDevice child or resuming the batch.
         // Passive work may enter a provider and retain a physical callback Reply. Only
@@ -795,7 +789,8 @@ pub(super) unsafe fn maintain(
                 }
                 ConnectPumpSettlement::AwaitingLocalChild => {
                     // The exact CONNECT pump has its sealed empty child observation.
-                    // Keep both parents and their Replies parked until its retry shot.
+                    // Keep both parents and their Replies parked until an input of that
+                    // decision changes (#652).
                     awaiting_connect_child = true;
                     true
                 }
@@ -880,9 +875,9 @@ pub(super) unsafe fn maintain(
             }
         }
         if ran_child && !awaiting_connect_child { continue }
-        // A child no lane admitted reruns once a lane goes idle: the turn's wake record sees
-        // that epoch advance. Only a CONNECT child observation keeps a retry shot (#382).
-        lp.ingress.parked_turns.set_add_device_awaiting_connect_child(awaiting_connect_child);
+        // A child no lane admitted reruns once a lane goes idle, and a CONNECT pump's empty
+        // child observation once an input of that decision changes: the turn's wake record
+        // sees that epoch advance (#382, #652).
         // The pass parks the AddDevice turn here; only later progress wakes it (#382).
         lp.ingress.parked_turns.observe_park();
         if !root_event_consumed && badge_has_delay_timer(lp.msg.badge)
@@ -893,12 +888,6 @@ pub(super) unsafe fn maintain(
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"add-device-notification");
                 return ControlFlow::Break(Turn::Exit);
-            }
-            // Only this reservation's own turn consumes its due deadline.
-            if badge_has_delay_timer(lp.msg.badge)
-                && lp.ingress.parked_turns.add_device() == Some(reservation)
-            {
-                lp.ingress.parked_turns.observe_add_device_timer(monotonic_time_100ns());
             }
             root_event_consumed = true;
             continue;

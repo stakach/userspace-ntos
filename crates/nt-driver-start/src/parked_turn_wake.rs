@@ -24,6 +24,46 @@ pub struct WakeEpochs {
     pub callback_quarantined: u64,
     /// IRPs a provider completed.
     pub completion: u64,
+    /// The identity of a CONNECT pump's empty child decision's inputs
+    /// ([`local_child_identity`]).
+    pub local_child: u64,
+}
+
+/// The inputs of a CONNECT pump's empty child decision (#382, #652): its nested child step
+/// returned `NoReady`, so either no retained child was ready or every ready one was refused
+/// admission. The decision is a function of exactly these inputs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LocalChildInputs {
+    /// The nested runners' readiness bits: one sets when a retained child becomes ready.
+    pub ready: u64,
+    /// The nested parents' allocation generation: a pump parked a new nested child, even into
+    /// a runner whose readiness bit was already set.
+    pub nested_parked: u64,
+    /// The File admission epoch: a lane went idle, a worker claim ended, or a never-admitted
+    /// queue head retired, so a lane that refused the child may admit it.
+    pub admission: u64,
+    /// The shared execution fence: a running lane or an invoking terminal.
+    pub execution_busy: bool,
+    /// The fresh-dispatch fence: a returning pump not yet settled.
+    pub fresh_dispatch_busy: bool,
+}
+
+/// The identity a parked CONNECT child compares. Equal inputs give the same decision, so an
+/// unchanged identity is no wake; every transition that can make the child runnable changes it.
+pub const fn local_child_identity(inputs: LocalChildInputs) -> u64 {
+    let words = [
+        inputs.ready,
+        inputs.nested_parked,
+        inputs.admission,
+        inputs.execution_busy as u64 | (inputs.fresh_dispatch_busy as u64) << 1,
+    ];
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut index = 0;
+    while index < words.len() {
+        hash = (hash ^ words[index]).wrapping_mul(0x0000_0100_0000_01b3);
+        index += 1;
+    }
+    hash
 }
 
 /// Why a parked turn's receive did not block.
@@ -43,6 +83,8 @@ pub enum WakeSource {
     AddDeviceChild,
     /// A START deferred behind the AddDevice turn is admissible again.
     DeferredStart,
+    /// An input of a CONNECT pump's empty child decision changed.
+    LocalChild,
 }
 
 impl WakeSource {
@@ -58,6 +100,7 @@ impl WakeSource {
             Self::NestedRunner => b"nested-runner",
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
+            Self::LocalChild => b"local-child",
         }
     }
 }
@@ -191,6 +234,10 @@ fn advanced(seen: WakeEpochs, current: WakeEpochs) -> Option<WakeSource> {
             seen.completion != current.completion,
             WakeSource::Completion,
         ),
+        (
+            seen.local_child != current.local_child,
+            WakeSource::LocalChild,
+        ),
     ]
     .into_iter()
     .find_map(|(moved, source)| moved.then_some(source))
@@ -213,7 +260,8 @@ pub enum ParkedWait {
     ProviderCompletion,
     /// The pass spent its START budget with ready work left.
     StartBudget,
-    /// A CONNECT pump yielded with no child to run (its sealed empty child observation).
+    /// A CONNECT pump yielded with no child to run (its sealed empty child observation): no
+    /// retained child was ready, or every ready one was refused admission (#652).
     ConnectChild,
     /// A Call the turn admitted was refused by its busy provider lane and waits, retained, in
     /// its own ingress row until that lane is released.
@@ -260,9 +308,6 @@ pub enum TurnWake {
     Endpoint,
     /// An exact epoch the turn's next receive compares.
     Epoch(WakeSource),
-    /// No root event is known to follow the CONNECT pump's empty child observation; it keeps
-    /// one single-purpose retry shot (a documented gap, not a fallback).
-    ConnectChildRetry,
     /// A shot at a root-polled owner's own next deadline, armed from the root's registry of
     /// those owners (#656). A due deadline arms once per identity ([`DueOwnerGuard`]).
     OwnerDeadline,
@@ -280,7 +325,9 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             | ParkedWait::RestoreRetry
             | ParkedWait::ParentRetry,
         ) => Some(TurnWake::Endpoint),
-        ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
+        ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
+            Some(TurnWake::Epoch(WakeSource::LocalChild))
+        }
         ParkedTurnState::Parked(ParkedWait::OwnerDeadline) => Some(TurnWake::OwnerDeadline),
         ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {
             Some(TurnWake::Epoch(WakeSource::LaneIdle))
