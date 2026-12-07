@@ -661,30 +661,53 @@ pub(super) unsafe fn syscall_tail(
         }
     }
     if let Some(deadline) = sc.park_delay_deadline {
-        let delay_tid = nt_handler.current_tid;
-        if delay_park(
-            &mut nt_handler,
-            &mut *delay_queue,
-            deadline,
-            reply_main,
-            delay_tid,
-            lp.msg.badge,
-        ) {
-            let _ = finalize_service_loop_state(&mut nt_handler);
-            let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
-            let received = receive(
-                &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
-            )?;
-            lp.msg.badge = received.0;
-            lp.msg.mi = received.1;
-            lp.msg.m0 = received.2;
-            lp.msg.m1 = received.3;
-            lp.msg.m2 = received.4;
-            lp.msg.m3 = received.5;
-            return ControlFlow::Break(Turn::Next);
+        // CALLS owns the parked Call; due work runs only from top-level maintenance.
+        let parked = delay_park(&mut nt_handler, event_runtime, deadline, reply_main);
+        let selector = local().reply_main_slot.load(Ordering::Relaxed);
+        match delay_park_tail(&parked, selector, reply_main) {
+            DelayParkTail::Receive => {
+                if parked.is_err() {
+                    // The selector change committed but its activation did not. Maintenance
+                    // reconciles the retained Prepared row; the caller is already blocked.
+                    print_str(b"[delay-route] FAIL park-activation-retained tid=");
+                    print_u64(event_runtime.tid);
+                    print_str(b"\n");
+                    thread_wait_state_mark_badge_waiting(&mut nt_handler, lp.msg.badge);
+                }
+                // The timer source selects the CALLS deadline with every other deadline.
+                delay_timer_rearm(&*delay_queue, &nt_handler);
+                let _ = finalize_service_loop_state(&mut nt_handler);
+                let received = receive(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || 0,
+                )?;
+                lp.msg.badge = received.0;
+                lp.msg.mi = received.1;
+                lp.msg.m0 = received.2;
+                lp.msg.m1 = received.3;
+                lp.msg.m2 = received.4;
+                lp.msg.m3 = received.5;
+                return ControlFlow::Break(Turn::Next);
+            }
+            DelayParkTail::Fail(status) => {
+                print_str(b"[delay] park unavailable -> STATUS_INSUFFICIENT_RESOURCES\n");
+                sc.result = status;
+            }
+            DelayParkTail::Reject => {
+                print_str(b"[delay-route] FAIL park-retained-selected tid=");
+                print_u64(event_runtime.tid);
+                print_str(b"\n");
+                return ControlFlow::Break(lp.reject_hosted_ingress());
+            }
+            DelayParkTail::Exit => {
+                print_str(b"[delay-route] FAIL park-selector-foreign tid=");
+                print_u64(event_runtime.tid);
+                print_str(b"\n");
+                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                lp.exit.stop_ssn = lp.msg.m0;
+                lp.exit.record(b"delay-route-retained");
+                return ControlFlow::Break(Turn::Exit);
+            }
         }
-        print_str(b"[delay] park unavailable -> STATUS_INSUFFICIENT_RESOURCES\n");
-        sc.result = 0xC000_009A;
     }
     if let Some(deadline) = sc.park_thread_alert_deadline {
         let timed = deadline != nt_delay_execution::Deadline::Infinite;

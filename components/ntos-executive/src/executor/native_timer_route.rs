@@ -354,13 +354,23 @@ impl NativeWorkerProbe {
             }
         }
         let settlement = owner.settlement.take().expect("checked settlement");
-        if let Err((_, settlement)) = unsafe { finish_deferred_timer(id, settlement) } {
-            owner.settlement = Some(settlement);
-            return;
-        }
+        let waiter = match unsafe { finish_deferred_timer(id, settlement) } {
+            Ok(waiter) => waiter,
+            Err((_, settlement)) => {
+                owner.settlement = Some(settlement);
+                return;
+            }
+        };
         let caller = id.caller();
         crate::thread_wait_state_clear_badge_ready(nt_handler, caller.badge);
         crate::DELAY_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
+        let now = crate::nt_time_snapshot();
+        let latency = crate::delay_route_census::observe_settled(
+            waiter.deadline.monotonic_target(now).unwrap_or(now.monotonic_100ns),
+            now.monotonic_100ns,
+        );
+        // A termination that refused on this row retries once maintenance sees it settled.
+        self.timer_settled = Some(caller);
         if self.timer_route_receipts < TIMER_ROUTE_RECEIPT_LIMIT {
             self.timer_route_receipts += 1;
             crate::print_str(b"[delay-route] pi=");
@@ -373,7 +383,9 @@ impl NativeWorkerProbe {
             crate::print_u64(caller.badge);
             crate::print_str(b" seq=");
             crate::print_u64(id.admission_sequence());
-            crate::print_str(b" status=0x0\n");
+            crate::print_str(b" status=0x0 latency_100ns=");
+            crate::print_u64(latency);
+            crate::print_str(b"\n");
         }
         self.timer_call = None;
     }

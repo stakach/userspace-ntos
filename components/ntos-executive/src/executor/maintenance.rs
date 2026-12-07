@@ -301,12 +301,22 @@ pub(super) unsafe fn maintain(
         }
     }
     // Top level only: at most one due CALLS timer enters the slot-2 worker per turn. The
-    // newer delivered Call keeps its selected Reply and IPC buffer throughout.
+    // newer delivered Call keeps its selected Reply and IPC buffer throughout. A park whose
+    // selector change committed without activation is finished first, on a detached selector.
+    // A settled or activated row lets a termination that refused on it retry.
     #[cfg(feature = "executor-processor-number-route")]
     {
+        let activated = crate::ipc_message::preserving_received(|| unsafe {
+            crate::spawn_hosts::shared_ingress::owner::runtime::reconcile_committed_timer_park()
+        });
+        if let Ok(Some(id)) = activated {
+            crate::ipc_message::preserving_received(|| unsafe {
+                reconcile_timer_caller_termination(&mut nt_handler, &mut *delay_queue, id.caller());
+            });
+        }
         let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
         if !owner.is_null() {
-            crate::ipc_message::preserving_received(|| unsafe {
+            let settled = crate::ipc_message::preserving_received(|| unsafe {
                 let owner = &mut *owner;
                 owner.reconcile_active_timer_call(&mut nt_handler);
                 if let Some(id) = crate::spawn_hosts::shared_ingress::owner::runtime
@@ -314,7 +324,13 @@ pub(super) unsafe fn maintain(
                 {
                     let _ = owner.drive_due_timer_call(&mut nt_handler, id);
                 }
+                owner.timer_settled.take()
             });
+            if let Some(caller) = settled {
+                crate::ipc_message::preserving_received(|| unsafe {
+                    reconcile_timer_caller_termination(&mut nt_handler, &mut *delay_queue, caller);
+                });
+            }
         }
     }
     // A selected child is serviced before unrelated work can enter the held provider or

@@ -33,10 +33,13 @@ fn startup_waits_sample_captured_generations_without_new_wake_authority() {
     let delay_park = DELAY.split("unsafe fn delay_park(").nth(1).unwrap()
         .split("unsafe fn delay_wake_due(").next().unwrap();
     for required in ["hosted_thread_pi_for_badge", "hosted_thread_tid_for_badge",
-        "delay_wait_activation(handler, pi, thread_id)", "HostedProcessRole::Win32Subsystem"] {
+        "delay_wait_activation(handler, caller.pi, caller.tid)",
+        "HostedProcessRole::Win32Subsystem"] {
         assert!(delay_park.contains(required), "delay park lacks exact {required}");
     }
-    assert!(delay_park.find("observation:").unwrap() < delay_park.find("queue.insert(waiter)").unwrap());
+    // The diagnostic travels with the CALLS timer row from its park.
+    assert!(delay_park.find("let diagnostic =").unwrap()
+        < delay_park.find("park_timer_call(caller.binding(), placement, reply, activation, deadline, diagnostic)").unwrap());
     let wake = DELAY.split("unsafe fn delay_wake_due(").nth(1).unwrap()
         .split("unsafe fn delay_timer_drain_due_work(").next().unwrap();
     assert!(wake.contains("trace_subsystem_delay_observation(waiter"));
