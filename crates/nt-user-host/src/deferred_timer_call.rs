@@ -340,6 +340,8 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
         Ok(ClaimedTimerCall { parked: self, claim })
     }
 
+    /// Root keeps receiving after the park, so another hosted Call's Reply may be selected.
+    /// Only this owner's own Reply being selected again refuses, as for processor queries.
     fn matches_retained_fields(
         &self,
         replies: &RootReplySlotTable,
@@ -349,7 +351,7 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
             && observed.placement == self.id.placement
             && observed.reply == self.id.reply
             && observed.admission_sequence == self.id.admission_sequence
-            && observed.selected_reply == 0
+            && observed.selected_reply != self.id.reply.cap()
             && replies.state(self.id.reply) == Ok(RootReplySlotState::Used)
     }
 
@@ -1424,5 +1426,35 @@ mod tests {
         let due = unsafe { claimed.bind_due_job(&queue, &replies, observed(id), retry.job) }
             .ok().unwrap();
         assert_eq!(due.job(), retry.job);
+    }
+
+    /// Root keeps receiving after a park, so another hosted Call's Reply is normally
+    /// selected at maintenance. Only this owner's own Reply being selected refuses.
+    #[test]
+    fn deferred_timer_transitions_admit_another_selected_reply_but_not_their_own() {
+        let mut replies = RootReplySlotTable::new(2).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let other = replies.insert_used(0x151).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let mut own = observed(id);
+        own.selected_reply = reply.cap();
+        let (error, parked) = parked.begin_due_exact(&mut queue, now(), &replies, own)
+            .err().expect("this owner's own selected Reply is not parked");
+        assert_eq!(error, TimerCallError::Queue);
+        let mut newer = observed(id);
+        newer.selected_reply = other.cap();
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, newer)
+            .ok().expect("a newer Call's selected Reply does not block this timer");
+        let job = timer_job(caller(10), &replies, reply, true);
+        let due = unsafe { claimed.bind_due_job(&queue, &replies, newer, job.job) }
+            .ok().expect("bind under a newer selected Reply");
+        let settlement = job.settle(&replies, reply);
+        due.finish_after_ack(&mut queue, &replies, newer, settlement)
+            .ok().expect("settle under a newer selected Reply");
     }
 }

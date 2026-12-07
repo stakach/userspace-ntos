@@ -105,7 +105,8 @@ struct TimerCallObservation {
 }
 fn exact(id: TimerId, observed: TimerCallObservation) -> bool {
     observed.caller == id.caller && observed.reply == id.reply
-        && observed.admission_sequence == id.sequence && observed.selected_reply == 0
+        && observed.admission_sequence == id.sequence
+        && observed.selected_reply != id.reply.cap()
 }
 
 struct PreparedTimerCall { id: TimerId }
@@ -394,6 +395,23 @@ fn stale_admission_or_foreign_binding_enters_no_claim() {
     REPLY_MAIN_SLOT.store(0, Ordering::Relaxed);
     assert_eq!(bind(JOB), Ok(()));
     assert_eq!((phase(), queue()), ("due", Row::Due(1)));
+}
+
+#[test]
+fn newer_selected_reply_does_not_block_due_or_cancel() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset();
+    // Maintenance runs after root received a newer hosted Call, whose Reply is selected.
+    REPLY_MAIN_SLOT.store(REPLY + 58, Ordering::Relaxed);
+    assert_eq!(bind(JOB), Ok(()));
+    assert_eq!((phase(), queue()), ("due", Row::Due(1)));
+    assert_eq!(unsafe { reply_deferred_timer(ID, JOB) }, Ok(()));
+    unsafe { finish_deferred_timer(ID, LiveJobSettlement(JOB)) }.unwrap();
+    assert_eq!((phase(), queue()), ("none", Row::Gone));
+    reset();
+    REPLY_MAIN_SLOT.store(REPLY + 58, Ordering::Relaxed);
+    assert_eq!(unsafe { cancel_parked_timer_for_thread(CALLER.tcb) }, Ok(()));
+    assert_eq!((phase(), queue()), ("none", Row::Gone));
 }
 
 #[test]
