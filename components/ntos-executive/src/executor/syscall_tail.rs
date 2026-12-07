@@ -409,11 +409,13 @@ pub(super) unsafe fn syscall_tail(
             let _ = win32k_glue::unwind_dead_client_user_callbacks(pi as u32);
             drain_deferred_user_callback_returns(
                 &mut nt_handler,
-                pi,
-                lp.exit.faults as usize,
+                Some(CurrentCallbackPaging {
+                    pi,
+                    faults: lp.exit.faults as usize,
+                    filled_pages,
+                }),
                 procs,
                 pfilled,
-                filled_pages,
             );
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
