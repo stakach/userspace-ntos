@@ -35,8 +35,8 @@ pub use nt_component_suspension::{
 };
 pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
 pub use parked_turn_wake::{
-    parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, TurnWake,
-    WakeEpochs, WakeSource,
+    arm_restore_retry_shot, parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake,
+    ParkedWait, TurnWake, WakeEpochs, WakeSource,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

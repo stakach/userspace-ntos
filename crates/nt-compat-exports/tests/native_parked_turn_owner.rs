@@ -91,6 +91,7 @@ fn reset_signals() {
     signals.add_device_exclusive.store(false, Ordering::Release);
     signals.queued_callback_exclusive.store(false, Ordering::Release);
     signals.connect_child_retry_deadline.store(u64::MAX, Ordering::Release);
+    signals.queued_restore_retry_deadline.store(u64::MAX, Ordering::Release);
 }
 fn install_add(p: &mut Parked, owner: RootAddDeviceOwner) { p.install_add_device(owner) }
 fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device().map(|turn| turn.owner()) }
@@ -162,7 +163,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 8 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -205,6 +206,7 @@ fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
 const DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY: u64 = 34;
+const DELAY_TIMER_SOURCE_ROOT_QUEUED_RESTORE_RETRY: u64 = 45;
 static PROGRAM_OK: AtomicBool = AtomicBool::new(true);
 unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
     log(format!("program:{source}:{deadline}"));
@@ -404,7 +406,7 @@ fn add_device_connect_child_wait_and_release_clear_every_signal() {
 }
 
 #[test]
-fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
+fn queued_callback_turn_follows_its_claim_and_needs_no_timer_for_its_child() {
     let _guard = begin();
     let mut p = parked();
     let first = Selector { claim: 1, reply: 70 };
@@ -436,6 +438,7 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
         *driver_launch::ACTION.lock().unwrap() = Some(Action::RetryRestore(refreshed));
         assert!(prepare_queued(&mut p));
         assert_eq!(queued_owners(&p), vec![refreshed]);
+        assert_eq!(take_log(), vec![format!("program:45:{}", 1_000 + RETRY)]);
 
         // A newer claim pushes its own turn above it; an older one is refused.
         let newer = Selector { claim: 2, reply: 80 };
@@ -450,6 +453,44 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
         assert!(!ensure_queued(&mut p, &permit));
         assert_eq!(take_log(), vec!["root-failure:not-newer-child".to_owned()]);
         assert_eq!(queued_owners(&p), vec![refreshed, newer]);
+    }
+}
+
+/// KVM 47788636284: a callback whose child yielded for scheduler work needs the root to retry
+/// its restore. No endpoint message or epoch is guaranteed to follow that root-internal retry,
+/// so a turn parked on it keeps one single-purpose shot; a turn needing a child does not.
+#[test]
+fn a_turn_parked_on_a_restore_retry_keeps_its_shot() {
+    let _guard = begin();
+    let mut p = parked();
+    let first = Selector { claim: 1, reply: 70 };
+    unsafe {
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::RetryRestore(first));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+        assert!(ensure_queued(&mut p, &permit));
+        take_log();
+        assert!(prepare_queued(&mut p));
+        assert_eq!(take_log(), vec![format!("program:45:{}", 1_000 + RETRY)],
+            "the root-internal restore retry has no other wake");
+        let published = || parked_turn_snapshot().queued_restore_retry_deadline;
+        assert_eq!(published(), Some(1_000 + RETRY));
+        // A later receive before the deadline reprograms the same shot.
+        NOW.store(2_000, Ordering::Relaxed);
+        assert!(prepare_queued(&mut p));
+        assert_eq!(take_log(), vec![format!("program:45:{}", 1_000 + RETRY)]);
+        // The timer consumes the published deadline exactly once, and only when due.
+        assert_eq!(root_queued_restore_retry_wake_due(1_000 + RETRY - 1), 0);
+        assert_eq!(root_queued_restore_retry_wake_due(1_000 + RETRY), 1);
+        assert_eq!(root_queued_restore_retry_wake_due(1_000 + RETRY), 0);
+        // Once the callback needs a child instead, its Call or the epochs wake it: no shot,
+        // and no deadline stays published.
+        assert!(prepare_queued(&mut p));
+        take_log();
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(first));
+        assert!(prepare_queued(&mut p));
+        assert!(take_log().is_empty());
+        assert_eq!(published(), None);
     }
 }
 

@@ -146,6 +146,11 @@ pub enum ParkedWait {
     /// The queued fence's owner settled to `Retained` at the receive boundary: it waits on its
     /// own native completion, which arrives on the root's endpoint.
     RetainedOwner,
+    /// A queued callback's child yielded to the root (for scheduler work, or with its parent
+    /// restore refused) and the root must retry that restore. The retry is root-internal: no
+    /// message follows it and its preconditions (a projection hold, the lane's execution
+    /// owner) clear without an epoch.
+    RestoreRetry,
 }
 
 /// The lifecycle states of a parked turn.
@@ -173,6 +178,9 @@ pub enum TurnWake {
     /// No root event is known to follow the CONNECT pump's empty child observation; it keeps
     /// one single-purpose retry shot (a documented gap, not a fallback).
     ConnectChildRetry,
+    /// No root event is known to follow a root-internal restore retry; it keeps one
+    /// single-purpose retry shot (a documented gap, not a fallback).
+    RestoreRetry,
     Terminal,
 }
 
@@ -184,6 +192,7 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             ParkedWait::ChildCall | ParkedWait::Irq | ParkedWait::RetainedOwner,
         ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
+        ParkedTurnState::Parked(ParkedWait::RestoreRetry) => Some(TurnWake::RestoreRetry),
         ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {
             Some(TurnWake::Epoch(WakeSource::LaneIdle))
         }
@@ -203,4 +212,15 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             Some(TurnWake::Terminal)
         }
     }
+}
+
+/// Whether a parked queued-callback turn arms its retry shot before receiving: only when its
+/// action is a root-internal restore retry (#382). A turn that needs a child waits for its
+/// Call or the wake epochs.
+pub const fn arm_restore_retry_shot(retry_restore: bool) -> bool {
+    retry_restore
+        && matches!(
+            parked_turn_wake(ParkedTurnState::Parked(ParkedWait::RestoreRetry)),
+            Some(TurnWake::RestoreRetry)
+        )
 }

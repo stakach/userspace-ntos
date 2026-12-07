@@ -1,12 +1,13 @@
 //! A parked turn leaves every state through a root event, an exact epoch or a terminal
-//! transition (#382). No state waits on a generic retry shot.
+//! transition (#382). No state waits on a generic retry shot: only the two root-internal
+//! states no event is known to end keep a single-purpose one.
 
 use nt_driver_start::{
-    parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, TurnWake,
-    WakeEpochs, WakeSource,
+    arm_restore_retry_shot, parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake,
+    ParkedWait, TurnWake, WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 10] = [
+const WAITS: [ParkedWait; 11] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
@@ -17,6 +18,7 @@ const WAITS: [ParkedWait; 10] = [
     ParkedWait::ConnectChild,
     ParkedWait::BusyLaneCall,
     ParkedWait::RetainedOwner,
+    ParkedWait::RestoreRetry,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -45,10 +47,30 @@ fn no_parked_turn_state_is_strandable() {
             ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
                 assert_eq!(wake, Some(TurnWake::ConnectChildRetry))
             }
-            // Only the CONNECT empty child observation keeps a timer.
-            _ => assert_ne!(wake, Some(TurnWake::ConnectChildRetry), "{state:?}"),
+            ParkedTurnState::Parked(ParkedWait::RestoreRetry) => {
+                assert_eq!(wake, Some(TurnWake::RestoreRetry))
+            }
+            // Only the CONNECT empty child observation and a restore retry keep a timer.
+            _ => assert!(
+                !matches!(
+                    wake,
+                    Some(TurnWake::ConnectChildRetry | TurnWake::RestoreRetry)
+                ),
+                "{state:?}"
+            ),
         }
     }
+}
+
+/// KVM 47788636284: a queued callback whose child yielded for scheduler work parked the root
+/// on its restore retry with no shot, and every thread stayed parked.
+#[test]
+fn only_a_restore_retry_arms_the_queued_callback_shot() {
+    assert!(arm_restore_retry_shot(true));
+    assert!(
+        !arm_restore_retry_shot(false),
+        "a child the turn needs wakes it with its Call"
+    );
 }
 
 #[test]

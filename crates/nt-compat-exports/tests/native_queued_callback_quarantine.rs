@@ -134,6 +134,7 @@ const PARKED_ITEMS: &[&str] = &[
     "pub(super) struct ParkedTurns",
     "unsafe fn wake_epochs(",
     "impl ParkedTurns",
+    "fn publish_queued_restore_retry(",
     "fn lower_queued_callback_fence(",
     "pub(super) unsafe fn settle_parked_queued_callback_turn(",
 ];

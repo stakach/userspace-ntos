@@ -3,9 +3,9 @@
 //!
 //! [`ParkedTurns`] lives in the service loop's state and is the only writer. Code without that
 //! state (nested provider pumps, timer collection, admission gates) reads what the owner
-//! publishes through [`parked_turn_snapshot`], and the timer consumes a due CONNECT-child retry
-//! through `root_connect_child_retry_wake_due`. The published words sit in the executor-local
-//! block, so this directory holds no static of its own.
+//! publishes through [`parked_turn_snapshot`], and the timer consumes a due retry shot through
+//! `root_connect_child_retry_wake_due` or `root_queued_restore_retry_wake_due`. The published
+//! words sit in the executor-local block, so this directory holds no static of its own.
 //!
 //! A parked turn wakes on events (#382 step D). Endpoint messages and IRQs wake the root
 //! directly. Progress the root makes itself while a turn is parked (a lane going idle, a queued
@@ -14,7 +14,8 @@
 //! and compares them before every parked receive; a spent START budget does
 //! the same. Either makes that receive poll, and an empty poll ends the turn with
 //! `Turn::Rescan`: a selection pass with no message. The one state no root event is known to
-//! end, a CONNECT pump's empty child observation under AddDevice, keeps a single-purpose shot.
+//! end keep a single-purpose shot each: a CONNECT pump's empty child observation under
+//! AddDevice, and a queued callback's root-internal restore retry.
 //!
 //! The queued-callback fence stays an explicit published word rather than being derived from
 //! the queue owner's unsettled census: that census also counts callbacks that never parked a
@@ -46,6 +47,7 @@ pub(crate) struct ParkedTurnSnapshot {
     /// A root-owned queued callback is physically retained while its selected child is absent.
     pub(crate) queued_callback_exclusive: bool,
     pub(crate) connect_child_retry_deadline: Option<u64>,
+    pub(crate) queued_restore_retry_deadline: Option<u64>,
 }
 
 pub(crate) fn parked_turn_snapshot() -> ParkedTurnSnapshot {
@@ -58,6 +60,7 @@ pub(crate) fn parked_turn_snapshot() -> ParkedTurnSnapshot {
         add_device_exclusive: signals.add_device_exclusive.load(Ordering::Acquire),
         queued_callback_exclusive: signals.queued_callback_exclusive.load(Ordering::Acquire),
         connect_child_retry_deadline: deadline(&signals.connect_child_retry_deadline),
+        queued_restore_retry_deadline: deadline(&signals.queued_restore_retry_deadline),
     }
 }
 
@@ -70,6 +73,10 @@ fn retry_wake_due(word: &AtomicU64, now: u64) -> u64 {
 
 pub(crate) fn root_connect_child_retry_wake_due(now: u64) -> u64 {
     retry_wake_due(&local().parked_turns.connect_child_retry_deadline, now)
+}
+
+pub(crate) fn root_queued_restore_retry_wake_due(now: u64) -> u64 {
+    retry_wake_due(&local().parked_turns.queued_restore_retry_deadline, now)
 }
 
 /// The exact epochs a parked turn's wake record compares.
@@ -196,6 +203,10 @@ fn publish_connect_child_retry(deadline: u64) {
     local().parked_turns.connect_child_retry_deadline.store(deadline, Ordering::Release);
 }
 
+fn publish_queued_restore_retry(deadline: u64) {
+    local().parked_turns.queued_restore_retry_deadline.store(deadline, Ordering::Release);
+}
+
 /// Count a Call a parked queued-callback turn admitted (#382). The total saturates; its receipt
 /// is bounded to the first eight admissions, then powers of two.
 pub(super) fn note_queued_callback_turn_admission() {
@@ -210,6 +221,7 @@ pub(super) fn note_queued_callback_turn_admission() {
 
 /// No callback is unsettled and no turn is left: the callback no longer owns the root.
 fn lower_queued_callback_fence() {
+    publish_queued_restore_retry(u64::MAX);
     local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
 }
 
@@ -294,26 +306,45 @@ pub(super) unsafe fn queued_callback_turn_can_park(current: &ParkedTurns) -> boo
 }
 
 /// The queued callback's physical parent owns the root until its selected child or restore
-/// completes. It programs no timer (#382): its child's next Call wakes the root, and a lane
-/// going idle or a callback settling advances the epochs its wake record compares.
+/// completes. A turn that needs a child programs no timer (#382): its child's next Call wakes
+/// the root, and a lane going idle or a callback settling advances the epochs its wake record
+/// compares. A restore retry is root-internal work no event is known to follow, so that turn
+/// keeps a single-purpose shot, like the CONNECT child observation.
 pub(super) unsafe fn prepare_parked_queued_callback_receive(current: &mut ParkedTurns) -> bool {
     let Some(turn) = current.queued_callbacks.last_mut() else { return false };
     if !refresh_queued_callback_turn_witness(turn) { return false; }
     let owner = turn.owner();
     use crate::driver_launch::QueuedCallbackRootAction as Action;
-    if !matches!(crate::driver_launch::queued_callback_root_action(),
-        Some(Action::NeedsChild(selector) | Action::RetryRestore(selector))
-            if selector == owner)
-    { return false; }
+    let retry_restore = match crate::driver_launch::queued_callback_root_action() {
+        Some(Action::NeedsChild(selector)) if selector == owner => false,
+        Some(Action::RetryRestore(selector)) if selector == owner => true,
+        _ => return false,
+    };
     let pending = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
     if pending != 0 {
         PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
         let now = monotonic_time_100ns();
+        let _ = root_queued_restore_retry_wake_due(now);
         if turn.observe_arrival(owner, nt_driver_start::RootArrival::Timer { now }).is_err() {
             return false;
         }
     }
-    true
+    if !nt_driver_start::arm_restore_retry_shot(retry_restore) {
+        // A shot already programmed wakes the root once, harmlessly.
+        publish_queued_restore_retry(u64::MAX);
+        return true;
+    }
+    let now = monotonic_time_100ns();
+    let deadline = match turn.retry_deadline(owner) {
+        Ok(Some(deadline)) if deadline > now => deadline,
+        Ok(_) => match turn.arm_retry(owner, now, 1_000_000) {
+            Ok(deadline) => deadline,
+            Err(_) => return false,
+        },
+        Err(_) => return false,
+    };
+    publish_queued_restore_retry(deadline);
+    delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_QUEUED_RESTORE_RETRY)
 }
 
 /// Synchronize the retained parent stack to the newest exact queue action before the current

@@ -112,7 +112,7 @@ fn queued_wait_returns_its_selected_child_with_its_original_reply() {
 }
 
 #[test]
-fn queued_wait_acks_the_current_notification_and_arms_no_timer_before_receive() {
+fn queued_wait_acks_the_current_notification_and_consumes_only_its_restore_retry() {
     let notify = function_body(
         SERVICE,
         "unsafe fn service_parked_queued_callback_notification(",
@@ -121,9 +121,12 @@ fn queued_wait_acks_the_current_notification_and_arms_no_timer_before_receive() 
         notify.contains("ack_parked_queued_callback_timer()"),
         "the current timer badge must be ACKed before another blocking Receive"
     );
-    // The turn wakes on its child's Call or an exact epoch, never a retry shot (#382).
+    // A turn needing a child wakes on its Call or an exact epoch; only a root-internal restore
+    // retry keeps a shot, and the ACK consumes no other owner's deadline (#382).
     let ack = function_body(MAIN, "unsafe fn ack_parked_queued_callback_timer(");
-    assert!(ack.contains("delay_timer_ack_irq()") && !ack.contains("wake_due"));
+    assert!(ack.contains("delay_timer_ack_irq()")
+        && ack.contains("root_queued_restore_retry_wake_due(")
+        && ack.matches("wake_due").count() == 1);
     assert!(!MAIN.contains("DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY"));
 }
 
