@@ -1138,6 +1138,11 @@ unsafe fn capture_next_deadline(handler_available: bool) -> Option<u64> {
         .map(|work| work.retry_100ns).min()
 }
 
+/// The capture retry deadline that gates `nested_work_ready` (#656).
+pub(crate) unsafe fn nested_next_deadline() -> Option<u64> {
+    capture_next_deadline(crate::service_sec_image::section_create_handler_available())
+}
+
 pub(crate) unsafe fn bootstrap_capture_ready() -> bool {
     let now = crate::monotonic_time_100ns();
     (&*core::ptr::addr_of!(CAPTURES)).iter().flatten().any(|work|
@@ -1181,17 +1186,21 @@ unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
     progressed
 }
 
-pub(crate) fn next_deadline() -> Option<u64> {
+/// The metadata retry deadline. With `nested_next_deadline` it is this broker's registry entry.
+pub(crate) fn metadata_next_deadline() -> Option<u64> {
     let handler_available = crate::service_sec_image::section_create_handler_available();
-    let metadata = (handler_available && (EXECUTING.load(Ordering::Acquire)
+    (handler_available && (EXECUTING.load(Ordering::Acquire)
         || unsafe {
             (&*core::ptr::addr_of!(PENDING))
                 .iter()
                 .any(|entry| entry.metadata.as_ref().is_some_and(|work|
                     !matches!(work.phase, MetadataPhase::Indeterminate)))
         }))
-    .then(|| crate::completion_retry::row_deadline(NEXT_RETRY.load(Ordering::Acquire)));
-    match (metadata, unsafe { capture_next_deadline(handler_available) }) {
+    .then(|| crate::completion_retry::row_deadline(NEXT_RETRY.load(Ordering::Acquire)))
+}
+
+pub(crate) fn next_deadline() -> Option<u64> {
+    match (metadata_next_deadline(), unsafe { nested_next_deadline() }) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
         (None, None) => None,

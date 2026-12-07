@@ -65,7 +65,7 @@ fn deferred_directory_publication_is_admitted_to_the_nested_redrive() {
 
 #[test]
 fn deferred_directory_publication_arms_its_own_retry_without_other_ingress() {
-    let deadline = calls_in(TIMER, "next");
+    let deadline = calls_in(TIMER, "owners");
     assert!(deadline.iter().any(|call| call.ends_with("provider_directory_broker::next_deadline")),
         "a pending directory CQE needs a physical timer wake without another driver Call");
     let dispatch = calls_in(BROKER, "dispatch");

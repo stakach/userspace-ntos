@@ -43,6 +43,8 @@ fn settle(
             exit.record(b"ingress-retained");
             ControlFlow::Break(Turn::Exit)
         }
+        // A parked turn's poll found nothing: its next turn is a selection pass alone.
+        crate::executive_ingress::ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan),
     }
 }
 
@@ -153,8 +155,8 @@ pub(super) unsafe fn receive(
     reply: impl FnOnce() -> u64,
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
-    prepare_receive(ingress, nt_handler, exit, false)?;
-    settle(ingress, nt_handler, exit, crate::executive_ingress::receive(reply()))
+    let blocking = prepare_receive(ingress, nt_handler, exit, false)?;
+    settle(ingress, nt_handler, exit, crate::executive_ingress::receive_waiting(reply(), blocking))
 }
 
 /// Was `component_client_reply_recv!`. `reply_message` yields the Reply slot, the message
@@ -169,10 +171,10 @@ pub(super) unsafe fn reply_receive(
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
     crate::hot_service_latency_census::reply_preparing();
-    prepare_receive(ingress, nt_handler, exit, true)?;
+    let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
     settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive(reply, len, r0, r1, r2, r3))
+        crate::executive_ingress::reply_receive_waiting(reply, len, r0, r1, r2, r3, blocking))
 }
 
 /// The value-only send result is observed before the next receive. The normal
@@ -188,10 +190,10 @@ pub(super) unsafe fn reply_receive_observed(
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
     crate::hot_service_latency_census::reply_preparing();
-    prepare_receive(ingress, nt_handler, exit, true)?;
+    let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive_observed(reply, len, r0, r1, r2, r3, on_send))
+    settle(ingress, nt_handler, exit, crate::executive_ingress::reply_receive_observed(
+        reply, len, r0, r1, r2, r3, on_send, blocking))
 }
 
 /// What the root's next receive does under a raised queued-callback fence.
@@ -210,10 +212,18 @@ pub(super) enum QueuedFenceReceive {
 /// advanced its callback: a recorded child step, a retired or quarantined claim, a newer claim.
 /// That is root work, not a receive failure: settle it once here, as maintenance does, before
 /// the receive (#382). Only a proven `Blocked` settlement or a changed owner exits.
+///
+/// A turn parked on a restore retry is settled here too, once per root event. What refused
+/// the retry (another lane's execution, a projection hold, a newer nested ticket, a service
+/// wait not yet ready) is root state, released only while the root handles an event, so the
+/// event that may have released it is the turn's wake. No timer, and no spin: an unchanged
+/// refusal parks the turn again until the next event.
 pub(super) unsafe fn settle_queued_fence_before_receive(
     ingress: &mut Ingress,
 ) -> Result<QueuedFenceReceive, &'static [u8]> {
-    if !queued_callback_turn_can_park(&ingress.parked_turns) {
+    if queued_callback_turn_wait(&ingress.parked_turns)
+        != Some(nt_driver_start::ParkedWait::ChildCall)
+    {
         let settlement = {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             settle_queued_callbacks()
@@ -234,6 +244,8 @@ pub(super) unsafe fn settle_queued_fence_before_receive(
                 }
             }
         }
+        // The turn parks after its owner's own progress: only later progress wakes it.
+        ingress.parked_turns.observe_park();
     }
     Ok(if !parked_turn_snapshot().queued_callback_exclusive {
         QueuedFenceReceive::Ordinary
@@ -244,13 +256,15 @@ pub(super) unsafe fn settle_queued_fence_before_receive(
     })
 }
 
-/// Ready the root's next receive. `reply` selects the exit receipts of the reply paths.
+/// Ready the root's next receive and say whether it may block. A parked turn's receive polls
+/// when its wake record says progress it has not seen was made (#382). `reply` selects the
+/// exit receipts of the reply paths.
 unsafe fn prepare_receive(
     ingress: &mut Ingress,
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
     reply: bool,
-) -> ControlFlow<Turn, ()> {
+) -> ControlFlow<Turn, bool> {
     let fail = |exit: &mut LoopExit, receipt: &'static [u8]| {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;
@@ -270,15 +284,18 @@ unsafe fn prepare_receive(
         }
     };
     if add_device {
-        if !prepare_parked_add_device_receive(&mut ingress.parked_turns) {
+        if !prepare_parked_add_device_receive(&mut ingress.parked_turns, nt_handler) {
             return fail(exit, receipt(b"add-device-receive", b"add-device-reply-receive"));
         }
     } else if queued_fence == QueuedFenceReceive::Parked {
-        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
+        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns, nt_handler) {
             return fail(exit, receipt(b"queued-callback-receive", b"queued-callback-reply-receive"));
         }
     } else if queued_fence == QueuedFenceReceive::Retained {
         // Its native completion is the event; no queued-work poll may enter a provider.
+        if !prepare_parked_retained_receive(&mut ingress.parked_turns, nt_handler) {
+            return fail(exit, receipt(b"retained-receive", b"retained-reply-receive"));
+        }
     } else if crate::native_image_pagein_work::owns_receive_child() {
         if !crate::receive_child_pagein::prepare_receive() {
             return fail(exit, b"receive-child-pagein-shot");
@@ -288,5 +305,12 @@ unsafe fn prepare_receive(
             return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
         }
     }
-    ControlFlow::Continue(())
+    ControlFlow::Continue(parked_receive_blocks(ingress, nt_handler))
+}
+
+/// The root's one decision whether its receive may block. A parked turn's receive never
+/// blocks while work is ready now (#656); an empty poll runs another selection pass.
+pub(super) unsafe fn parked_receive_blocks(ingress: &mut Ingress, handler: &ExecNtHandler) -> bool {
+    let ready = root_work_ready_now(handler, &ingress.parked_turns);
+    ingress.parked_turns.receive_blocks(ready)
 }

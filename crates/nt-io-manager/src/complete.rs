@@ -450,8 +450,20 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 file.complete_create(completion.status, completion.file_context);
             }
         }
-        self.completed_irps.push_back(completion.irp_id);
+        self.publish_completed_irp(completion.irp_id);
         true
+    }
+
+    /// Queue one terminal IRP for delivery acknowledgement.
+    pub(crate) fn publish_completed_irp(&mut self, irp_id: IrpId) {
+        self.completed_irps.push_back(irp_id);
+        self.completion_sequence = self.completion_sequence.wrapping_add(1);
+    }
+
+    /// How many IRPs have been published as completed. A root turn parked on a provider
+    /// compares it with the value its selection pass saw.
+    pub fn completion_sequence(&self) -> u64 {
+        self.completion_sequence
     }
 
     /// Peek at the oldest completion awaiting delivery acknowledgement.

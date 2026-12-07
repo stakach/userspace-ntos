@@ -9,10 +9,11 @@ mod add_device_root_policy;
 mod add_device_selection;
 mod add_device_start_prerequisite;
 mod parked_turn_call;
+mod parked_turn_wake;
 pub mod preload_catalog;
 mod start_device_admission;
 pub use add_device_child_wait::{
-    arm_add_device_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
+    arm_connect_child_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
 };
 pub use add_device_root_policy::{
     parked_add_device_disposition, root_add_device_stop_action, FailedAddDevice,
@@ -31,9 +32,13 @@ pub use add_device_start_prerequisite::{
 };
 pub use nt_component_suspension::{
     RootChildArrival as RootArrival, RootChildTurn as AddDeviceRootTurn,
-    RootChildTurnAction as RootTurnAction, RootChildTurnError as RootTurnError,
+    RootChildTurnError as RootTurnError,
 };
 pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
+pub use parked_turn_wake::{
+    parked_turn_wake, DueOwnerGuard, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait,
+    ReadyNow, TurnWake, WakeEpochs, WakeSource,
+};
 pub use start_device_admission::{start_device_admission, StartDeviceAdmission};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -23,17 +23,20 @@ mod loop_state;
 #[path = "executor/parked_turns.rs"]
 pub(crate) mod parked_turns;
 pub(crate) use parked_turns::{
-    parked_turn_snapshot, root_add_device_retry_wake_due, root_queued_callback_retry_wake_due,
-    start_device_admission, StartAdmissionDrive,
+    parked_turn_snapshot, root_connect_child_retry_wake_due, start_device_admission,
+    StartAdmissionDrive,
 };
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
-    prepare_parked_queued_callback_receive, queued_callback_turn_can_park,
+    prepare_parked_queued_callback_receive, prepare_parked_retained_receive, queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
-    settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns, RootAddDeviceTurn,
-    RootQueuedCallbackTurn,
+    settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns,
+    RootAddDeviceTurn, RootQueuedCallbackTurn,
 };
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
+#[path = "executor/receive_arm.rs"]
+mod receive_arm;
+use receive_arm::{arm_root_receive, ReceiveArm};
 #[path = "executor/receive.rs"]
 mod loop_receive;
 #[path = "executor/flow.rs"]
@@ -8649,7 +8652,7 @@ unsafe fn prepare_service_receive(
     loop {
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready =>
-                return delay_timer_arm_queued_work_receive_poll(handler),
+                return arm_root_receive(handler, ReceiveArm::Idle),
             component_resume::ReceivePreparation::PendingDelivery => {
                 let ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
                 if ticks == 0 { continue; }
@@ -8669,6 +8672,44 @@ unsafe fn redrive_nested_hosted_input_work() -> bool {
         && crate::driver_launch::redrive_nested_hosted_connect_forward() { return true; }
     crate::driver_launch::nested_hosted_hook_forward_ready()
         && crate::driver_launch::redrive_nested_hosted_hook_forward()
+}
+
+/// Every time-gated nested runner's retry deadline, the identity of ready nested runners. Each
+/// is also an owner in the registry the parked receive arms from (#656).
+unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] {
+    [
+        crate::driver_launch::hosted_win32k_create_capture_next_deadline(),
+        crate::driver_launch::win32k_file_query_capture_next_deadline(),
+        crate::driver_launch::win32k_async_read_capture_next_deadline(),
+        crate::provider_section_broker::nested_next_deadline(),
+        crate::provider_section_map_broker::next_deadline(),
+        win32k_file_object_device_name_next_deadline(),
+        crate::provider_directory_broker::next_deadline(),
+    ]
+}
+
+/// The work the root can run now with no further event, with each kind's identity (#656).
+/// A parked receive polls for it instead of blocking: the root never blocks while work is
+/// ready now. Each identity moves only with progress, so a refusal cannot make it spin.
+pub(crate) unsafe fn root_work_ready_now(
+    handler: &ExecNtHandler,
+    turns: &ParkedTurns,
+) -> nt_driver_start::ReadyNow {
+    let nested_runner = nested_hosted_file_work_ready().then(|| {
+        nested_runner_deadlines().into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, deadline|
+            (hash ^ deadline.unwrap_or(u64::MAX)).wrapping_mul(0x100_0000_01b3))
+    });
+    nt_driver_start::ReadyNow {
+        kept_pumps: crate::driver_launch::with_service_continuations(|services|
+            services.ready_identity()),
+        nested_runner,
+        add_device_child: turns.add_device()
+            .and_then(|turn| root_add_device_disposition(handler, turn.owner()))
+            .and_then(|(disposition, bits)|
+                (disposition == nt_driver_start::ParkedAddDeviceDisposition::RunChild)
+                    .then_some(bits)),
+        deferred_start: parked_turns::deferred_start_ready().then_some(0),
+    }
 }
 
 /// Admit a nested pump only when a local runner can advance. Keep this gate beside the
@@ -15390,7 +15431,7 @@ unsafe fn service_parked_queued_callback_notification(
     let _ = driver_launch::latch_hosted_irq_badge(badge);
     let _ = driver_launch::drain_pending_hosted_irqs();
     if badge_has_delay_timer(badge) {
-        ack_parked_queued_callback_retry_timer()?;
+        ack_parked_queued_callback_timer()?;
     }
     Ok(())
 }
@@ -15626,9 +15667,6 @@ unsafe fn redrive_flat_root_add_device_selected(
 struct ParkedAddDeviceStep {
     owner: RootAddDeviceOwner,
     ran_child: bool,
-    /// Its child was refused admission at the current lane-idle epoch (#420): nothing ran,
-    /// and nothing reruns it before a lane goes idle.
-    awaiting_lane_idle: bool,
     /// A certain, no-effect File refusal can certify one distinct START parent on
     /// that exact route. The AddDevice batch still owns its turn and receives no step.
     refused_prerequisite: Option<(NestedChildStep, nt_driver_start::RefusedFileChild)>,
@@ -15824,12 +15862,10 @@ unsafe fn run_one_pending_add_device_child_step(
     if let Some((slot, reservation, needs_child, action)) = selected {
         let owner = RootAddDeviceOwner::DriverStart(reservation);
         if !needs_child {
-            return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: false,
-                refused_prerequisite: None });
+            return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
         }
         if action == AddDeviceChildAction::AwaitLaneIdle {
-            return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
-                refused_prerequisite: None });
+            return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
         }
         let run = run_add_device_child(epoch);
         let pending = (*handler).pending_driver_starts.get_mut(slot)
@@ -15839,14 +15875,14 @@ unsafe fn run_one_pending_add_device_child_step(
             AddDeviceChildRun::Deposit(step) => step,
             AddDeviceChildRun::Refused { step, witness } => {
                 pending.batch.observe_add_device_child_refused(epoch);
-                return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
+                return Some(ParkedAddDeviceStep { owner, ran_child: false,
                     refused_prerequisite: witness.map(|witness| (step, witness)) });
             }
         };
         let ran_child = step.ran_child();
         // A quarantined receipt stays in the batch, whose parent the turn then fails (#420).
         return match pending.batch.record_add_device_child_step(step) {
-            Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child, awaiting_lane_idle: false,
+            Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child,
                 refused_prerequisite: None }),
             Err(_) => unreachable!("exact AddDevice batch refused its selected child receipt"),
         };
@@ -15865,12 +15901,10 @@ unsafe fn run_one_pending_add_device_child_step(
     let (slot, reservation, needs_child, action) = selected?;
     let owner = RootAddDeviceOwner::PnpRebalance(reservation);
     if !needs_child {
-        return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: false,
-            refused_prerequisite: None });
+        return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
     }
     if action == AddDeviceChildAction::AwaitLaneIdle {
-        return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
-            refused_prerequisite: None });
+        return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
     }
     let run = run_add_device_child(epoch);
     let pending = (*handler).pending_pnp_operations.get_mut(slot)
@@ -15883,13 +15917,13 @@ unsafe fn run_one_pending_add_device_child_step(
         AddDeviceChildRun::Deposit(step) => step,
         AddDeviceChildRun::Refused { step, witness } => {
             batch.observe_add_device_child_refused(epoch);
-            return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
+            return Some(ParkedAddDeviceStep { owner, ran_child: false,
                 refused_prerequisite: witness.map(|witness| (step, witness)) });
         }
     };
     let ran_child = step.ran_child();
     match batch.record_add_device_child_step(step) {
-        Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child, awaiting_lane_idle: false,
+        Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child,
             refused_prerequisite: None }),
         Err(_) => unreachable!("exact rebalance AddDevice refused its selected child receipt"),
     }

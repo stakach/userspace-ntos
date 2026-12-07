@@ -182,7 +182,7 @@ fn cross_lane_connect_defer_is_required_before_unreserved_start_selection() {
 
 #[test]
 fn running_lane_selects_only_its_retryable_start_while_add_device_is_parked() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let running = route(7);
     let foreign = route(8);
     let owned = StartChildCandidate {
@@ -283,7 +283,7 @@ fn candidate(ticket: u64, route: PeerRoute) -> StartChildCandidate {
 
 #[test]
 fn exact_no_entry_refusal_can_redrive_a_retryable_parent_without_child_work() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let target = route(7);
     let unrelated = route(8);
     let refusal = RefusedFileChild::NoEntry {
@@ -338,7 +338,7 @@ fn exact_no_entry_refusal_can_redrive_a_retryable_parent_without_child_work() {
 }
 
 fn select(
-    turn: &AddDeviceRootTurn<u64, ()>,
+    turn: &AddDeviceRootTurn<u64>,
     observed_owner: u64,
     exact_parked: bool,
     epoch: u64,
@@ -357,7 +357,7 @@ fn select(
 
 #[test]
 fn no_entry_refusal_selects_only_the_ready_start_on_its_exact_route() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let target = route(7);
     let unrelated = route(8);
     let refusal = RefusedFileChild::NoEntry {
@@ -388,7 +388,7 @@ fn no_entry_refusal_selects_only_the_ready_start_on_its_exact_route() {
 
 #[test]
 fn foreign_or_stale_add_device_owner_cannot_release_a_start() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let target = route(7);
     let refusal = [RefusedFileChild::NoEntry {
         irp_id: 101,
@@ -408,7 +408,7 @@ fn foreign_or_stale_add_device_owner_cannot_release_a_start() {
 
 #[test]
 fn route_generation_and_ready_state_are_exact() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let target = route(7);
     let replacement = route(8);
     let refusal = [RefusedFileChild::NoEntry {
@@ -456,7 +456,7 @@ fn route_generation_and_ready_state_are_exact() {
 
 #[test]
 fn uncertain_or_ambiguous_refusal_never_authorizes_a_prerequisite() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let target = route(7);
     let refusal = RefusedFileChild::NoEntry {
         irp_id: 101,
@@ -498,7 +498,7 @@ fn uncertain_or_ambiguous_refusal_never_authorizes_a_prerequisite() {
 
 #[test]
 fn transferred_start_that_yields_another_child_remains_the_exact_prerequisite() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let target = route(7);
     let unrelated = route(8);
     let refusal = RefusedFileChild::NoEntry {
@@ -535,7 +535,7 @@ fn transferred_start_that_yields_another_child_remains_the_exact_prerequisite() 
 
 #[test]
 fn retained_prerequisite_cannot_select_a_foreign_stale_or_refused_start() {
-    let turn = AddDeviceRootTurn::<u64, ()>::new(42);
+    let turn = AddDeviceRootTurn::<u64>::new(42);
     let target = route(7);
     let replacement = route(8);
     let refusal = RefusedFileChild::NoEntry {

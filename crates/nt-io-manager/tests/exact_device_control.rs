@@ -53,6 +53,27 @@ fn observing_retained_completion_does_not_acknowledge_or_replay_the_request() {
 }
 
 #[test]
+fn a_provider_completion_advances_the_completion_sequence_once() {
+    let mut f = Fixture::new();
+    f.lower_state.borrow_mut().pending = true;
+    let before = f.io.completion_sequence();
+    let mut output = [0xa5; CAPACITY];
+    let ExternalDispatchResult::Pending { irp_id } = f
+        .dispatch(false, true, f.lower, ioctl::METHOD_BUFFERED, &mut output)
+        .unwrap()
+    else {
+        panic!("expected retained control request");
+    };
+    assert_eq!(f.io.completion_sequence(), before, "a pending IRP has not completed");
+    assert_eq!(f.io.pump(), 1);
+    assert_eq!(f.io.completion_sequence(), before + 1);
+    // Observing and acknowledging the completion is not another completion.
+    assert_eq!(f.io.next_completed_irp().unwrap().id, irp_id);
+    f.io.acknowledge_completed_irp_strict(irp_id).unwrap();
+    assert_eq!(f.io.completion_sequence(), before + 1);
+}
+
+#[test]
 fn deferred_ack_readiness_retains_the_exact_irp_through_refusal() {
     let mut f = Fixture::new();
     f.lower_state.borrow_mut().pending = true;
