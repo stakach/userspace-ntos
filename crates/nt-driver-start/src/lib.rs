@@ -8,7 +8,7 @@ mod add_device_child_wait;
 mod add_device_root_policy;
 mod add_device_selection;
 mod add_device_start_prerequisite;
-mod add_device_turn_call;
+mod parked_turn_call;
 pub mod preload_catalog;
 pub use add_device_child_wait::{
     arm_add_device_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
@@ -28,11 +28,11 @@ pub use add_device_start_prerequisite::{
     select_running_lane_start_parent, select_running_start_after_cross_lane_defer,
     AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
 };
-pub use add_device_turn_call::{add_device_turn_call, AddDeviceTurnCall};
 pub use nt_component_suspension::{
     RootChildArrival as RootArrival, RootChildTurn as AddDeviceRootTurn,
     RootChildTurnAction as RootTurnAction, RootChildTurnError as RootTurnError,
 };
+pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DispatchToken {

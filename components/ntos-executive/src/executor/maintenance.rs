@@ -23,6 +23,24 @@ pub(super) type Maintained =
 // is investigated; the outer boot harness bounds the whole run to one hour.
 pub(crate) const BOOT_MILESTONE_STALL_BUDGET_100NS: u64 = 180 * 10_000_000;
 
+/// Run the current Call a parked turn let through (#420, #382), exactly as the ordinary loop
+/// admits one. The parked parent keeps its own Reply, banks and lane.
+unsafe fn admit_parked_turn_call(
+    lp: &mut LoopState<'_>,
+    request: Option<nt_syscall_abi::NativeSyscallRequest>,
+    turn: nt_driver_start::ParkedTurn,
+) -> ControlFlow<Turn, Maintained> {
+    let ingress = match lp.handler.admit_hosted_thread_ingress(lp.msg.badge) {
+        Ok(runtime) => Some(runtime),
+        Err(_) => return ControlFlow::Break(lp.reject_hosted_ingress()),
+    };
+    lp.handler.loop_ctx = lp.handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
+    if turn == nt_driver_start::ParkedTurn::QueuedCallback {
+        note_queued_callback_turn_admission();
+    }
+    ControlFlow::Continue((ingress, request))
+}
+
 #[inline(never)]
 pub(super) unsafe fn maintain(
     lp: &mut LoopState<'_>,
@@ -199,38 +217,43 @@ pub(super) unsafe fn maintain(
                 delay_timer_interrupt(&mut nt_handler);
             }
         }
-        if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
+        let restored_outer = !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending();
+        if restored_outer {
             component_resume::run_outer(core::ptr::from_mut(&mut *nt_handler));
-            if parked_turn_snapshot().add_device_exclusive {
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"restored-add-device-receive");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-            } else if parked_turn_snapshot().queued_callback_exclusive {
-                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"restored-queued-callback-receive");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-                if !transfer_selected_queued_callback_ingress(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"restored-queued-callback-child-transfer");
-                    return ControlFlow::Break(Turn::Exit);
-                }
+        }
+        // The gate runs before the receive preparation, as on every other receive, so the
+        // preparation sees what the gate settled (#382).
+        super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
+        if restored_outer {
+            let restored_fail = |exit: &mut LoopExit, receipt: &'static [u8]| {
+                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                exit.stop_ssn = 0;
+                exit.record(receipt);
+                ControlFlow::Break(Turn::Exit)
+            };
+            let add_device = parked_turn_snapshot().add_device_exclusive;
+            let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
+                super::loop_receive::QueuedFenceReceive::Ordinary
             } else {
+                match super::loop_receive::settle_queued_fence_before_receive(&mut lp.ingress) {
+                    Ok(queued_fence) => queued_fence,
+                    Err(reason) => return restored_fail(&mut lp.exit, reason),
+                }
+            };
+            if add_device {
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
+                    return restored_fail(&mut lp.exit, b"restored-add-device-receive");
+                }
+            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Parked {
+                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns) {
+                    return restored_fail(&mut lp.exit, b"restored-queued-callback-receive");
+                }
+            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Ordinary {
                 if !prepare_service_receive(&mut nt_handler) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"restored-queued-work-poll");
-                    return ControlFlow::Break(Turn::Exit);
+                    return restored_fail(&mut lp.exit, b"restored-queued-work-poll");
                 }
             }
         }
-        super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
         let received = crate::executive_ingress::receive(local().reply_main_slot.load(Ordering::Relaxed));
         let received = match received {
             crate::executive_ingress::ReceiveOutcome::Message(received) => {
@@ -267,11 +290,10 @@ pub(super) unsafe fn maintain(
     if lp.ingress.receive_boundary.is_none()
         && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
         && lp.ingress.parked_turns.add_device().is_none()
-        && lp.ingress.parked_turns.queued_callbacks().is_empty()
         && !parked_turn_snapshot().add_device_exclusive
-        && !parked_turn_snapshot().queued_callback_exclusive
-        && !crate::driver_launch::unsettled_queued_callback()
     {
+        // A parked queued-callback turn admits the NtCallbackReturn Call itself (#382), so it
+        // no longer holds back the same return deferred earlier.
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
         drain_deferred_user_callback_returns(&mut nt_handler, None, procs, pfilled);
     }
@@ -365,32 +387,6 @@ pub(super) unsafe fn maintain(
             return ControlFlow::Break(Turn::Exit);
         }
         root_event_consumed = true;
-    } else if parked_turn_snapshot().queued_callback_exclusive {
-        // Keep original ingress order: a newer Call Y cannot overtake an older deferred
-        // Call X if this callback happens to settle while Y is the current delivery.
-        let reply = local().reply_main_slot.load(Ordering::Relaxed);
-        let selected_child = crate::spawn_hosts::shared_ingress::owner::runtime::
-            receive_child_pending()
-            && hosted_ingress_binding(lp.msg.badge).is_some_and(|binding|
-                crate::spawn_hosts::shared_ingress::owner::runtime::
-                    receive_child_is_current(binding, reply));
-        if !selected_child {
-            let Some(permit) = ParkedRootQueuedCallbackPermit::retained() else {
-                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                lp.exit.stop_ssn = 0;
-                lp.exit.record(b"queued-callback-ingress-owner");
-                return ControlFlow::Break(Turn::Exit);
-            };
-            if !retain_parked_queued_callback_ingress(
-                &mut lp.ingress.parked_turns, &permit, reply, lp.msg.badge)
-            {
-                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                lp.exit.stop_ssn = 0;
-                lp.exit.record(b"queued-callback-ingress-defer");
-                return ControlFlow::Break(Turn::Exit);
-            }
-            root_event_consumed = true;
-        }
     }
     if let Some(turn) = lp.ingress.parked_turns.add_device_mut() {
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
@@ -421,15 +417,13 @@ pub(super) unsafe fn maintain(
         // Reply. Settle it before running another AddDevice child or resuming the batch.
         // Passive work may enter a provider and retain a physical callback Reply. Only
         // this root boundary can hand that owner to the callback settlement below.
+        // The drain claims no entry on a lane whose callback row still owns the root, and
+        // yields entirely while any callback is unsettled (#382): the queued turn needs no
+        // gate of its own here.
         crate::driver_launch::trace_queued_callback_drain_gate(
             lp.ingress.parked_turns.add_device().is_some(),
-            !lp.ingress.parked_turns.queued_callbacks().is_empty(),
-            parked_turn_snapshot().queued_callback_exclusive,
         );
-        if lp.ingress.parked_turns.add_device().is_none()
-            && lp.ingress.parked_turns.queued_callbacks().is_empty()
-            && !parked_turn_snapshot().queued_callback_exclusive
-        {
+        if lp.ingress.parked_turns.add_device().is_none() {
             let queued_admission = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 crate::driver_launch::drain_hosted_queued_callbacks_at_root()
@@ -461,6 +455,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
@@ -481,6 +477,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             // Retained waits for the next root event; only Blocked exits.
@@ -490,6 +488,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             // An uncertain child quarantines its own queue row and settles (#628). Blocked
@@ -592,6 +592,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Retained => {
@@ -601,6 +603,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Blocked => {
@@ -620,6 +624,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Retained => {
@@ -629,6 +635,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Blocked => {
@@ -759,6 +767,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 // Retained waits for the next root event; only Blocked exits.
@@ -768,6 +778,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 ConnectPumpSettlement::Blocked => {
@@ -802,6 +814,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 // Retained waits for the next root event; only Blocked exits.
@@ -811,6 +825,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 ConnectPumpSettlement::Blocked => {
@@ -901,21 +917,11 @@ pub(super) unsafe fn maintain(
             // NT serialises only this devnode's enumeration (#420). Any other lane's Call,
             // the child's target driver's included, runs now: the parked parent keeps its own
             // Reply, banks and lane. Only the root's ordinary Call deferrals apply.
-            let win32k_busy = crate::spawn_hosts::shared_ingress::owner::runtime::
-                is_win32k_native_call(lp.msg.mi, lp.msg.m0) && component_shared_publication_is_busy();
-            match nt_driver_start::add_device_turn_call(
-                win32k_busy, crate::writable_fs::volume_owner::owns_volume(),
-            ) {
-                nt_driver_start::AddDeviceTurnCall::Admit => {
-                    let ingress = match nt_handler.admit_hosted_thread_ingress(lp.msg.badge) {
-                        Ok(runtime) => Some(runtime),
-                        Err(_) => return ControlFlow::Break(lp.reject_hosted_ingress()),
-                    };
-                    nt_handler.loop_ctx = nt_handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
-                    return ControlFlow::Continue((ingress, native_ingress_request));
-                }
+            match parked_turn_call(&lp.msg, nt_driver_start::ParkedTurn::AddDevice) {
+                nt_driver_start::ParkedTurnCall::Admit => return admit_parked_turn_call(
+                    lp, native_ingress_request, nt_driver_start::ParkedTurn::AddDevice),
                 // Its ingress row delivers it again once that gate clears.
-                nt_driver_start::AddDeviceTurnCall::Defer =>
+                nt_driver_start::ParkedTurnCall::Defer =>
                     crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
                         local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
                     ).expect("unexecuted Call retains its exact ingress owner"),
@@ -1109,6 +1115,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => unreachable!(),
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             ConnectPumpSettlement::RetryableRestore => {
@@ -1117,6 +1125,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => unreachable!(),
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             // Retained waits for the next root event; only Blocked exits.
@@ -1126,6 +1136,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => unreachable!(),
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             ConnectPumpSettlement::Blocked => {
@@ -1594,7 +1606,9 @@ pub(super) unsafe fn maintain(
             // A retained page-in is an owner waiting on its own completion: return an unrelated
             // delivery to its ingress row, then wait for the next root event. Never an exit.
             Action::StopRetained => {
-                if !badge_has_delay_timer(lp.msg.badge) && hosted_irq_lines_from_badge(lp.msg.badge) == 0
+                let call = !badge_has_delay_timer(lp.msg.badge)
+                    && hosted_irq_lines_from_badge(lp.msg.badge) == 0;
+                if call
                     && crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
                         local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
                     ).is_err()
@@ -1606,7 +1620,8 @@ pub(super) unsafe fn maintain(
                     lp.exit.record(b"receive-child-pagein-identity");
                     return ControlFlow::Break(Turn::Exit);
                 }
-                let mut root_event_consumed = false;
+                // A returned Call is consumed; no parked turn may admit it again.
+                let mut root_event_consumed = call;
                 match wait_retained_settlement(
                     &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
                     &mut root_event_consumed, false,
@@ -1615,6 +1630,7 @@ pub(super) unsafe fn maintain(
                         return ControlFlow::Break(Turn::Next);
                     }
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
+                    QueuedCallbackPark::Admit(_) => unreachable!("the returned Call was consumed"),
                 }
             }
             Action::SettleFirst => unreachable!("receive_child_root_action settles first"),

@@ -307,11 +307,6 @@ pub mod driver_launch {
     pub(crate) use super::*;
     pub(crate) unsafe fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
 }
-pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
-    #[derive(Debug)]
-    pub struct DeferredParkedIngress { pub reply: u64 }
-    pub unsafe fn deferred_parked_ingress_is_exact(_: &DeferredParkedIngress) -> bool { true }
-}}}}
 unsafe fn trace_queued_callback_root_failure(
     stage: &str, _: &[RootQueuedCallbackTurn], _: Option<&()>,
 ) {
@@ -404,12 +399,9 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
     reset();
     unsafe {
         let selector = park(Q, 11, 79);
-        // The root took this callback's turn and deferred an unrelated Call behind it.
+        // The root took this callback's turn.
         let mut parked = ParkedTurns::new();
-        let mut turn = RootQueuedCallbackTurn::new(selector);
-        turn.retain_ingress(selector, vec![
-            spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress { reply: 5 },
-        ]).unwrap();
+        let turn = RootQueuedCallbackTurn::new(selector);
         assert!(watch_queued_callback_root_retirement(selector));
         parked.push_queued_callback(turn);
         assert!(parked_turn_snapshot().queued_callback_exclusive);

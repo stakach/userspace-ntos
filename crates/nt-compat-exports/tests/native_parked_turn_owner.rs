@@ -159,7 +159,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 5 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 6 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -255,17 +255,8 @@ pub mod driver_launch {
     pub unsafe fn unsettled_queued_callback() -> bool { UNSETTLED.load(Ordering::Relaxed) }
 }
 
-pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
-    #[derive(Debug)]
-    pub struct DeferredParkedIngress { pub reply: u64 }
-    pub unsafe fn deferred_parked_ingress_is_exact(_: &DeferredParkedIngress) -> bool { true }
-    pub unsafe fn deferred_queued_ingress_selected(_: &DeferredParkedIngress) -> bool { false }
-    pub unsafe fn defer_hosted_delivery_for_queued_callback(
-        reply: u64, _: u64, _: &crate::ParkedRootQueuedCallbackPermit,
-    ) -> Result<DeferredParkedIngress, ()> {
-        Ok(DeferredParkedIngress { reply })
-    }
-}}}}
+fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).unwrap())); }
+fn print_u64(value: u64) { log(format!("print:{value}")); }
 
 unsafe fn trace_queued_callback_root_failure(
     stage: &str, _: &[RootQueuedCallbackTurn], _: Option<&ParkedRootQueuedCallbackPermit>,
@@ -491,5 +482,23 @@ fn a_refreshed_claim_keeps_its_turn_and_settling_a_newer_turn_reveals_it() {
         assert_eq!(queued_owners(&p), vec![refreshed]);
         assert!(observed().1, "the older callback still owns the root");
     }
+}
+
+#[test]
+fn queued_turn_admissions_are_counted_with_a_bounded_receipt() {
+    let _guard = begin();
+    let receipts = |log: Vec<String>| log.iter()
+        .filter(|event| *event == "print:[queued-callback-turn] admitted=").count();
+    for _ in 0..8 { note_queued_callback_turn_admission(); }
+    assert_eq!(receipts(take_log()), 8, "the first eight admissions each leave a receipt");
+    for _ in 8..64 { note_queued_callback_turn_admission(); }
+    let log = take_log();
+    assert_eq!(receipts(log.clone()), 3, "then only powers of two: 16, 32 and 64");
+    assert!(log.contains(&"print:64".to_string()));
+    assert_eq!(local().parked_turns.queued_callback_admitted.load(Ordering::Relaxed), 64);
+    local().parked_turns.queued_callback_admitted.store(u64::MAX, Ordering::Relaxed);
+    note_queued_callback_turn_admission();
+    assert_eq!(local().parked_turns.queued_callback_admitted.load(Ordering::Relaxed), u64::MAX,
+        "the count saturates");
 }
 "#;

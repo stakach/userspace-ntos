@@ -1094,3 +1094,30 @@ diagnosis-free failure.
   says nothing about formatting. Run the gate on the exact tree being pushed, including
   delegated work: a subagent's "not in scope" judgement for one crate does not cover crates a
   later step edits.
+
+## Removing An Ingress Gate Removes Every Deferral It Held
+- A deferral to a hosted ingress row holds the Call only while some gate keeps
+  `take_hosted_with` from delivering that row again. Before deleting or narrowing such a gate,
+  list every `defer_hosted_delivery*` caller whose next step is a receive and check which gate
+  still holds its row. One that none holds is a spin: defer, receive, redeliver, repeat. #382
+  step C dropped the unsettled-callback gate and an AddDevice retained wait spun 2^24 times.
+- Under a parked turn, apply the turn's Call policy (`parked_turn_call`) instead of deferring
+  to the row; defer only for the root's own gates, which `take_hosted_with` also enforces.
+
+## Format Only Fmt-Scoped Crates
+- `cargo fmt -p <crate>` rewrites the whole crate. Run it only for crates listed in
+  `scripts/ci_lint_scope.txt`; elsewhere keep edits hand-formatted, or the commit carries
+  unrelated reformatting.
+
+## A Parked Turn's State Can Move Before Its Receive
+- The running-lane gate, and any Call a parked turn admits, may settle the owner the turn is
+  parked on. A receive preparation that requires the turn still be parkable turns that
+  progress into a fatal exit (#382 step C: `queued-callback-reply-receive`). Settle the owner
+  once at the receive boundary and choose the receive from the result; exit only on a proven
+  `Blocked` or a changed owner. Run the gate before any preparation that reads owner state.
+- Read the exit receipt's site before accepting a diagnosis: this exit came from the receive
+  preparation, before any Call was received, not from a lane admission refusal.
+
+## Compare Branches In A Worktree, Not With Stash
+- `git stash` on a clean tree stashes nothing, and the next `git stash pop` applies an older
+  unrelated stash. To compare branches, use a separate worktree or `git show <rev>:<path>`.
