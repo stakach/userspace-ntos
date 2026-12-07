@@ -2099,6 +2099,22 @@ pub(crate) unsafe fn cancel_parked_timer_for_thread(tcb: u64) -> Result<(), Erro
     }
 }
 
+/// Ticket words for the exact Due row's bound job, before its single Reply attempt. They only
+/// select the row for the private worker; the CALLS owner keeps every authority.
+pub(crate) unsafe fn deferred_timer_ticket(
+    id: TimerId,
+    job: LiveJobId,
+) -> Option<nt_user_host::timer_worker_protocol::PublishedTimerTicket> {
+    let index = timer_row_index(id).ok()?;
+    let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref()?;
+    match row.deferred_timer.as_ref() {
+        Some(DeferredTimerPhase::Due { owner, reply_attempted: false })
+            if owner.id() == id && owner.job() == job && timer_id_matches_call(row, id) =>
+            Some(owner.published_ticket()),
+        _ => None,
+    }
+}
+
 pub(crate) unsafe fn has_deferred_timer_thread(tid: u64) -> bool {
     (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
         row.deferred_timer.is_some() && row.binding.tid == tid

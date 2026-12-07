@@ -102,6 +102,7 @@ pub(crate) use hosted::{
     next_parked_timer_due_after, bind_timer_due, reoffer_timer_due_no_effect,
     reply_deferred_timer, finish_acknowledged_deferred_timer_reply, finish_deferred_timer,
     cancel_parked_timer_for_thread, has_deferred_timer_thread, has_deferred_timer_process,
+    deferred_timer_ticket,
 };
 pub(crate) use hosted::{
     ProcessorDeferredTicket, park_processor_query, next_deferred_processor_query,

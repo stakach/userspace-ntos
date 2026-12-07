@@ -6,7 +6,6 @@
 
 use super::{private_transport, NativeWorkerRole, WorkerEntryArgs};
 use core::sync::atomic::Ordering;
-use nt_component_suspension::ExecutorTimerWait;
 use nt_user_host::timer_worker_protocol::{PublishedTimerTicket, TIMER_DONE_REPLY_INFO};
 
 fn load_ticket(args: &WorkerEntryArgs) -> PublishedTimerTicket {
@@ -23,8 +22,7 @@ fn load_ticket(args: &WorkerEntryArgs) -> PublishedTimerTicket {
 
 /// Root's sole-writer publication for a queue-issued due ticket retained by its CALLS owner.
 /// A second ticket cannot replace one whose due terminal has not been checked and retired.
-pub(super) fn publish_ticket(args: &WorkerEntryArgs, wait: ExecutorTimerWait) -> bool {
-    let ticket = PublishedTimerTicket::from_executor_wait(wait);
+pub(super) fn publish_ticket(args: &WorkerEntryArgs, ticket: PublishedTimerTicket) -> bool {
     if args.role != NativeWorkerRole::Timer
         || !ticket.valid()
         || args.timer_nonce.load(Ordering::Acquire) != 0
@@ -45,30 +43,29 @@ pub(super) fn publish_ticket(args: &WorkerEntryArgs, wait: ExecutorTimerWait) ->
 /// refusal retains the publication, so a stale Call cannot be interpreted as a new ticket.
 ///
 /// # Safety
-/// Root must have positively accepted the due terminal for `wait` and checked this worker's
+/// Root must have positively accepted the due terminal for `ticket` and checked this worker's
 /// private Reply is reoffered on its original endpoint.
 pub(super) unsafe fn clear_ticket_after_checked_due(
     args: &WorkerEntryArgs,
-    wait: ExecutorTimerWait,
+    ticket: PublishedTimerTicket,
 ) -> bool {
-    clear_matching_ticket(args, wait)
+    clear_matching_ticket(args, ticket)
 }
 
 /// Undo a publication for which root has proved that no private Call entered the worker.
 /// This is a pre-Call rollback and cannot retire an entered due ticket.
 ///
 /// # Safety
-/// Root must prove that no due Call for `wait` entered the private endpoint, including uncertain
+/// Root must prove that no due Call for `ticket` entered the private endpoint, including uncertain
 /// effects. The worker must still be waiting for this due request.
 pub(super) unsafe fn clear_ticket_no_effect(
     args: &WorkerEntryArgs,
-    wait: ExecutorTimerWait,
+    ticket: PublishedTimerTicket,
 ) -> bool {
-    clear_matching_ticket(args, wait)
+    clear_matching_ticket(args, ticket)
 }
 
-fn clear_matching_ticket(args: &WorkerEntryArgs, wait: ExecutorTimerWait) -> bool {
-    let expected = PublishedTimerTicket::from_executor_wait(wait);
+fn clear_matching_ticket(args: &WorkerEntryArgs, expected: PublishedTimerTicket) -> bool {
     if args.role != NativeWorkerRole::Timer || !expected.valid() || load_ticket(args) != expected {
         return false;
     }

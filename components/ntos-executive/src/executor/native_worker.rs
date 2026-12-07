@@ -41,6 +41,9 @@ mod processor_route;
 #[path = "native_timer_worker.rs"]
 mod timer_worker;
 #[cfg(feature = "executor-processor-number-route")]
+#[path = "native_timer_route.rs"]
+mod timer_route;
+#[cfg(feature = "executor-processor-number-route")]
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
 const WORKER_SLOT: nt_executive_layout::root::ExecutorWorkerSlot =
@@ -187,6 +190,10 @@ pub(crate) struct NativeWorkerProbe {
     fault_call: Option<FaultCallOwner>,
     #[cfg(feature = "executor-processor-number-route")]
     processor_call: Option<Box<processor_route::ProcessorCallOwner>>,
+    #[cfg(feature = "executor-processor-number-route")]
+    timer_call: Option<Box<timer_route::TimerCallOwner>>,
+    #[cfg(feature = "executor-processor-number-route")]
+    timer_route_receipts: u64,
 }
 
 impl NativeWorkerProbe {
@@ -223,6 +230,10 @@ impl NativeWorkerProbe {
                 fault_call: None,
                 #[cfg(feature = "executor-processor-number-route")]
                 processor_call: None,
+                #[cfg(feature = "executor-processor-number-route")]
+                timer_call: None,
+                #[cfg(feature = "executor-processor-number-route")]
+                timer_route_receipts: 0,
             },
             b"owner-alloc",
         )

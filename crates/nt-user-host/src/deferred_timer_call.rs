@@ -539,6 +539,18 @@ impl<R: Copy + Eq> TimerDueJob<R> {
         self.job
     }
 
+    /// Words the private timer worker checks against its due request. They select this job's
+    /// entered queue row; this owner still holds the claim and the hosted Reply.
+    pub fn published_ticket(&self) -> crate::timer_worker_protocol::PublishedTimerTicket {
+        let waiter = self.claim.waiter();
+        crate::timer_worker_protocol::PublishedTimerTicket::from_words(
+            self.job.nonce(),
+            self.parked.queue_identity.get(),
+            waiter.sequence,
+            waiter.activation.thread_generation,
+        )
+    }
+
     /// The table's move-only no-effect receipt permits the exact due claim to become waiting
     /// again. Its next due attempt will get a fresh generation, invalidating this claim.
     pub fn reoffer_after_no_effect(
@@ -1456,5 +1468,28 @@ mod tests {
         let settlement = job.settle(&replies, reply);
         due.finish_after_ack(&mut queue, &replies, newer, settlement)
             .ok().expect("settle under a newer selected Reply");
+    }
+
+    #[test]
+    fn deferred_timer_published_ticket_names_bound_job_and_entered_queue_row() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let sequence = parked.waiter().sequence;
+        let job = timer_job(caller(10), &replies, reply, false);
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        let due = unsafe { claimed.bind_due_job(&queue, &replies, observed(id), job.job) }
+            .ok().unwrap();
+        let ticket = due.published_ticket();
+        assert!(ticket.valid());
+        assert_eq!(ticket, crate::timer_worker_protocol::PublishedTimerTicket::from_words(
+            job.job.nonce(), queue.identity().unwrap().get(), sequence, 11,
+        ));
     }
 }
