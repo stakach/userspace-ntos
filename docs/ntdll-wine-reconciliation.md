@@ -8,14 +8,26 @@ alias row, and separately checks the effective arguments and return/data class s
 strongest source. A catalog state change and a PE export change must agree; otherwise
 `--wine-report` fails with reconciliation drift.
 
-The catalog is an implementation ledger, not permission to export placeholders. `planned` means the
-ABI and contract are known but the name remains absent. `blocked-abi` means none of the NT5,
-ReactOS, or Wine references establishes a safe callable signature; the export must remain absent
-until a stronger source or real caller provides one. `implemented` is valid only after the built PE
-contains executable code or writable non-executable data of the cataloged shape, rejects
-forwarders, and preserves every exported alias by a shared RVA or verified direct tail jump. Native
-Nt/Zw pair states cannot diverge. The later generated-wrapper gate still proves the complete calling
-ABI before final compatibility closure.
+The catalog is an implementation ledger, not permission to export placeholders. Each row carries a
+state and the evidence for it, which `reconciliation_evidence.rs` checks against the repository
+source on every parse:
+
+| state | meaning | evidence the verifier checks |
+|---|---|---|
+| `planned` | ABI and contract known; the name is absent. | none (`-`) |
+| `blocked-abi` | No NT5, ReactOS, or Wine reference establishes a safe signature; the name stays absent. | none (`-`) |
+| `implemented` | Real behaviour pinned by host tests. | `test:<path>::<fn>` naming a `#[test]` in a root-workspace member (never the DLL crate or a bare-metal component); the export must not be a stub body or stub macro. A kernel `Nt*` row also cites `service:<Name>` (an executive `NativeService::<Name>` arm that is not the `STATUS_NOT_IMPLEMENTED` arm) or `trap-override:<fn>` (a user-mode `define_stub_arity!` body). |
+| `alias` | A `Zw*` export of an `implemented` `Nt*` row. | none; the built PE must share the target RVA or tail-jump to it. |
+| `exported-untested` | Real behaviour with no qualifying host test yet. | `source:<file>` that defines the export. |
+| `exported-unsupported` | Exported, but only reports an unsupported operation. | `<mechanism>:<reason>`: `stub-body` (the body reduces to `STATUS_NOT_IMPLEMENTED`/`STATUS_NOT_SUPPORTED`, returned or raised, NULL, EOF, or a void no-op, after argument discards and null-guarded output clears), `stub-macro` (the generating macro's body reduces the same way), `no-executive-service` (an unmodified trap stub with no `NativeService`, so `STATUS_INVALID_SYSTEM_SERVICE`), `executive-not-implemented` (the executive arm returns `STATUS_NOT_IMPLEMENTED`), or `alias-of-unsupported` (the `Zw*` of such an `Nt*` row). |
+
+Every exported state requires the built PE to contain executable code or writable non-executable
+data of the cataloged shape, rejects forwarders, and preserves every exported alias by a shared RVA
+or verified direct tail jump. A `Zw*` row is `alias` exactly when its `Nt*` row is `implemented`,
+and otherwise has the `Nt*` row's state. The verifier proves a test exists and that a stub is not
+claimed as behaviour; that a cited test exercises the export's own logic is a reviewed claim. The
+later generated-wrapper gate still proves the complete calling ABI before final compatibility
+closure.
 
 ## Frozen authority
 
@@ -62,10 +74,10 @@ ntdll tail alias to the same shared SSN and body. An export, argc row, dispatche
 mechanism, and alias land atomically. No unsupported service is exported with a success or generic
 failure body.
 
-Current frontier (2026-08-31): `NtQueryMutant`/`ZwQueryMutant` and `NtQueryTimer`/`ZwQueryTimer` are
-implemented. The built PE has 1,376 exports and covers 1,093 of the 1,461 Windows-visible names;
-368 names remain absent. The reconciliation ledger contains 362 planned, 6 ABI-blocked, and 4
-implemented rows. The fixed 372-name baseline and classification hashes remain unchanged.
+Current frontier (2026-12-07): 347 of the 372 baseline names are exported and 25 remain absent. The
+ledger records 89 implemented, 13 alias, 66 exported-untested, 179 exported-unsupported, 19 planned,
+and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
+Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
 | group | count | mechanism and initial exact contract |
 |---|---:|---|
@@ -116,11 +128,11 @@ and trace stubs are gaps to implement, not behavior to preserve.
 
 | group | count | ownership, behavior, and failure boundary |
 |---|---:|---|
-| `U1-context` | 19 | Extend the existing dynamic-function and unwind cores. Growable tables enforce allocation and monotonic count/max. Extended contexts validate architecture/XSTATE masks and return invalid-parameter, not-supported, or buffer-overflow as appropriate. VirtualUnwind2 preserves handler filtering and bad-table/access failures. `RtlIsEcCode` is implemented: ARM64EC code exists only in a process an ARM64 system hosts, and this personality runs x64 natively on AMD64. |
+| `U1-context` | 19 | Extend the existing dynamic-function and unwind cores. Growable tables enforce allocation and monotonic count/max. Extended contexts validate architecture/XSTATE masks and return invalid-parameter, not-supported, or buffer-overflow as appropriate. VirtualUnwind2 preserves handler filtering and bad-table/access failures. `RtlIsEcCode` is exported (no host test yet): ARM64EC code exists only in a process an ARM64 system hosts, and this personality runs x64 natively on AMD64. |
 | `U2-sync` | 6 | WaitOnAddress supports sizes 1/2/4/8 only, compares before parking, and has real wake-one/all and timeout races. Barriers accept only the documented flag, cap spin count, are cyclic, return true only to the last entrant, and wait safely during deletion. |
-| `U3-security` | 6 | Implement trust-label ACE validation, SHA-1 service SIDs, SHA-256 capability SIDs, SD creation/inheritance, and secure-memory callback registration from NT5. Only user-security-object creation needs token queries. `RtlAddProcessTrustLabelAce` is implemented: `rtl::security::check_process_trust_label_ace` validates the type and the `winnt.h` valid mask, then the shared known-ACE append. |
+| `U3-security` | 6 | Implement trust-label ACE validation, SHA-1 service SIDs, SHA-256 capability SIDs, SD creation/inheritance, and secure-memory callback registration from NT5. Only user-security-object creation needs token queries. `RtlAddProcessTrustLabelAce` is exported (only its validation is host-tested): `rtl::security::check_process_trust_label_ace` validates the type and the `winnt.h` valid mask, then the shared known-ACE append. |
 | `U4-property` | 13 | A pure mapped-stream property-set implementation supports read/write/create/create-if/delete, simple/non-simple values, GUID/name conversion, enumeration/query/set/delete, and flush failures. `RtlSetPropertyClassId` remains absent pending an ABI oracle. |
-| `U5-nls` | 14 | UI-language state and list parsing are process/thread-local and validate flags/syntax. Full IDN/normalization waits for authoritative NLS sections and validates forms, UTF-16, flags, labels, output sizes, and mapping availability. Do not copy ReactOS's unconditional locale success. `RtlConvertDeviceFamilyInfoToString` is implemented: it names the family and form `RtlGetDeviceFamilyInfoEnum` reports, with Wine's both-sizes `BUFFER_TOO_SMALL` contract. |
+| `U5-nls` | 14 | UI-language state and list parsing are process/thread-local and validate flags/syntax. Full IDN/normalization waits for authoritative NLS sections and validates forms, UTF-16, flags, labels, output sizes, and mapping availability. Do not copy ReactOS's unconditional locale success. `RtlConvertDeviceFamilyInfoToString` is exported (only the names are host-tested): it names the family and form `RtlGetDeviceFamilyInfoEnum` reports, with Wine's both-sizes `BUFFER_TOO_SMALL` contract. |
 | `U6-path` | 5 | Implemented. `RtlGetFullPathName_U`/`_UEx` share one UTF-16 port of Wine's `get_full_path_helper`/`collapse_path`, pinned by Wine's Windows-verified `ntdll/tests/path.c` table (trailing dot/space trimming, separator collapsing, UNC and `\\.\`/`\\?\` roots, `\\.\<device>` without a file part, per-drive `=X:` directories, zero for empty or blank names, exact byte lengths); a bare `X:` drops the trailing separator as ReactOS' Windows-run apitest pins. The same core now backs every DOS-to-NT conversion. `RtlGetSearchPath`/`RtlGetExePath` build Wine's order (image directory, `.`, System32/System/Windows from `NtSystemRoot`, `PATH`) into a process-heap string `RtlReleasePath` frees; safe mode moves `.` after the system directories and `RtlGetExePath` honours `NoDefaultCurrentDirectoryInExePath`. `RtlSetSearchPathMode` keeps process-wide state that rejects invalid flags and denies changes after a permanent enable, as Wine's `kernel32/tests/path.c` pins. Safe mode starts enabled (the Windows default); the `SafeProcessSearchMode` registry override is not read. |
 | `U7-heap` | 6 | Add a real process heap registry and committed/reserved/protection metadata. Enumeration is concurrent-safe and callback-stoppable. Usage/backtrace/lock data is reported only when real; invalid heap and protection transitions remain observable. Skipped, no defensible implementation yet: `RtlExtendHeap` adopts caller memory as a new heap segment, which the `Heap`/`Backing` model (one owned region plus peer heaps) cannot represent; `RtlUsageHeap` needs NT5's allocated/added/removed entry ledger kept in `Usage->Reserved` across calls. ReactOS leaves both unimplemented and no LiberNT binary imports them. |
 | `U8-bitmap` | 6 | Implement backward/longest/set-run scans and a separate NT5-quality range-list module. FindRange must honor shared/conflict/callback rules; Wine's zero-return semantic stub is not sufficient. `RtlDeleteRange`, `RtlDeleteOwnersRanges` and `RtlFindRange` are skipped: the catalog has no user-mode range-list creator (`RtlInitializeRangeList`/`RtlAddRange` are not Wine exports), so these would act only on lists nothing in ntdll builds. Driver range lists are the executive's (`nt-compat-exports::range_list`). |
@@ -159,7 +171,7 @@ exports would create unsafe cleanup and refcount behavior.
 | `L2-resolve` | 2 | FullName uses the live module table and exact buffer lengths. Delay resolution loads, resolves name/ordinal, atomically patches IAT once, then invokes DLL reason-4 or system failure hooks; unresolved work is never synthetic success. |
 | `L3-data` | 1 | Publish and populate writable SystemDllInitBlock only when its dispatcher entries, including RtlUserThreadStart, are real. |
 | `W1-user-proc` | 4 | Call the dynamically installed A/W user32 proc tables and preserve exact LRESULT. Land with the NtUser PFN trio, then remove executive callback-result stamping only after end-to-end proof. |
-| `S1-winsqm` | 3 | Disabled telemetry has a complete observable void/no-mutation contract. These are user-mode no-ops, not NTSTATUS stubs or kernel services. `WinSqmSetIfMaxDWORD` is implemented as that no-op. |
+| `S1-winsqm` | 3 | Disabled telemetry has a complete observable void/no-mutation contract. These are user-mode no-ops, not NTSTATUS stubs or kernel services. `WinSqmSetIfMaxDWORD` is exported as that no-op, cataloged `exported-unsupported`. |
 | `C1-csr` | 5 | ABI blocked. Once a native oracle exists, implement user-mode capture/marshal wrappers over the existing real CSR LPC transport. Never add per-name kernel operations. |
 | `D1-data-tls` | 2 | `_errno()` returns stable per-thread storage from an explicitly reserved loader-private TEB TLS slot. `_fltused` is 32-bit writable data `0x9875`. |
 | `J1-jump` | 3 | One x64 assembly/SEH slice saves/restores nonvolatile GPRs, XMM6-15, control state, stack/frame/RIP; zero longjmp value becomes one and non-null frames unwind finally handlers. |

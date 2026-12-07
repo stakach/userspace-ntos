@@ -12,28 +12,13 @@ const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
 
 type HeapEnumerationRoutine = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
 
-/// The Ex entry has exactly the same five-argument contract as the regular
-/// registry query in the Wine export specification.
-///
-/// # Safety
-/// The arguments meet the `RtlQueryRegistryValues` contract.
+/// The Ex entry has exactly the same five-argument contract as the regular registry query (Wine
+/// exports it as an alias), so it tail-jumps to that one body and shares its exact behaviour.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
 #[export_name = "RtlQueryRegistryValuesEx"]
-pub unsafe extern "system" fn rtl_query_registry_values_ex(
-    relative_to: u32,
-    path: *const u16,
-    query_table: *mut c_void,
-    context: *mut c_void,
-    environment: *mut c_void,
-) -> u32 {
-    unsafe {
-        crate::exports::rtl_query_registry_values(
-            relative_to,
-            path,
-            query_table,
-            context,
-            environment,
-        )
-    }
+pub unsafe extern "system" fn rtl_query_registry_values_ex() {
+    core::arch::naked_asm!("jmp {}", sym crate::exports::rtl_query_registry_values);
 }
 
 /// Enumerate the process heaps through the existing process-heap authority.
