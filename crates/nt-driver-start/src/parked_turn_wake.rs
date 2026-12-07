@@ -80,10 +80,44 @@ impl ParkedTurnWake {
         self.budget_remaining = true;
     }
 
-    /// Decide the receive a parked turn is about to make.
-    pub fn before_receive(&mut self, _current: WakeEpochs) -> ParkedReceive {
-        ParkedReceive::Block
+    /// Decide the receive a parked turn is about to make. A poll consumes what caused it, so
+    /// every further poll needs a distinct advance or a newly spent budget: no busy loop.
+    pub fn before_receive(&mut self, current: WakeEpochs) -> ParkedReceive {
+        let source = if self.budget_remaining {
+            Some(WakeSource::Budget)
+        } else {
+            self.observed.and_then(|seen| advanced(seen, current))
+        };
+        self.budget_remaining = false;
+        match source {
+            Some(source) => {
+                self.observed = Some(current);
+                ParkedReceive::Poll(source)
+            }
+            None => ParkedReceive::Block,
+        }
     }
+}
+
+/// The first epoch that moved since `seen`.
+fn advanced(seen: WakeEpochs, current: WakeEpochs) -> Option<WakeSource> {
+    [
+        (seen.lane_idle != current.lane_idle, WakeSource::LaneIdle),
+        (
+            seen.callback_retired != current.callback_retired,
+            WakeSource::CallbackRetire,
+        ),
+        (
+            seen.callback_quarantined != current.callback_quarantined,
+            WakeSource::Quarantine,
+        ),
+        (
+            seen.completion != current.completion,
+            WakeSource::Completion,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(moved, source)| moved.then_some(source))
 }
 
 /// What a parked turn waits on when it blocks.
@@ -143,7 +177,21 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             Some(TurnWake::Endpoint)
         }
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
-        ParkedTurnState::Parked(_) => None,
+        ParkedTurnState::Parked(ParkedWait::LaneIdle) => {
+            Some(TurnWake::Epoch(WakeSource::LaneIdle))
+        }
+        ParkedTurnState::Parked(ParkedWait::CallbackRetire) => {
+            Some(TurnWake::Epoch(WakeSource::CallbackRetire))
+        }
+        ParkedTurnState::Parked(ParkedWait::CallbackQuarantine) => {
+            Some(TurnWake::Epoch(WakeSource::Quarantine))
+        }
+        ParkedTurnState::Parked(ParkedWait::ProviderCompletion) => {
+            Some(TurnWake::Epoch(WakeSource::Completion))
+        }
+        ParkedTurnState::Parked(ParkedWait::StartBudget) => {
+            Some(TurnWake::Epoch(WakeSource::Budget))
+        }
         ParkedTurnState::Quarantined | ParkedTurnState::Released | ParkedTurnState::Uncertain => {
             Some(TurnWake::Terminal)
         }
