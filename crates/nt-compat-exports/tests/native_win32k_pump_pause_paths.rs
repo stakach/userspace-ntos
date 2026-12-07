@@ -84,7 +84,12 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
+            "RootIngress",
             "ServiceWait",
+            "NestedRestore",
+            "NestedChildReady",
+            "NestedChildQuarantined",
+            "NestedRestoreQuarantined",
             "Callback",
             "ProviderWait",
             "ServiceDeferred",
@@ -99,7 +104,12 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
+            "RootIngress",
             "ServiceWait",
+            "NestedRestore",
+            "NestedChildReady",
+            "NestedChildQuarantined",
+            "NestedRestoreQuarantined",
             "Callback",
             "ProviderWait",
             "ServiceDeferred",
@@ -114,7 +124,12 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
+            "RootIngress",
             "ServiceWait",
+            "NestedRestore",
+            "NestedChildReady",
+            "NestedChildQuarantined",
+            "NestedRestoreQuarantined",
             "Callback",
             "ProviderWait",
             "LpcWait",
@@ -128,7 +143,12 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
+            "RootIngress",
             "ServiceWait",
+            "NestedRestore",
+            "NestedChildReady",
+            "NestedChildQuarantined",
+            "NestedRestoreQuarantined",
             "Callback",
             "ProviderWait",
             "LpcWait",
@@ -235,5 +255,100 @@ fn the_pump_result_maps_every_stop_into_the_shared_pause() {
         "gui_copyout_pending: self.gui_copyout_pending.is_some()",
     ] {
         assert!(pause.contains(stop), "{stop}");
+    }
+}
+
+const RESUME_EXECUTE: &str =
+    include_str!("../../../components/ntos-executive/src/component_resume_execute.rs");
+const TERMINAL: &str = include_str!("../../../components/ntos-executive/src/component_terminal.rs");
+
+/// Pauses whose owner is not implemented yet: root ingress (#676) and the nested kinds
+/// (#628). A resume path keeps their raw pump and Reply in quarantine, never a status.
+const RETAINED: [&str; 5] = [
+    "RootIngress",
+    "NestedRestore",
+    "NestedChildReady",
+    "NestedChildQuarantined",
+    "NestedRestoreQuarantined",
+];
+
+#[test]
+fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
+    for path in PATHS.iter().filter(|path| path.unowned_trace.is_some()) {
+        let body = body(path.source, path.signature);
+        let at = body
+            .find("retained @ (PumpPause::RootIngress")
+            .unwrap_or_else(|| panic!("{} retains root ingress", path.signature));
+        let (pattern, arm) = body[at..].split_once("=>").unwrap();
+        for pause in RETAINED {
+            assert!(
+                pattern.contains(&format!("PumpPause::{pause}")),
+                "{} retains {pause}",
+                path.signature
+            );
+        }
+        let arm = &arm[..arm.find("\n        }").unwrap_or(arm.len())];
+        assert!(
+            arm.contains("PauseRetained(retained, pump, channel"),
+            "{} keeps the raw pump and channel for {}",
+            path.signature,
+            path.unowned_trace.unwrap()
+        );
+        assert!(
+            !arm.contains("Failed("),
+            "{} must not reduce a retained pause to a status",
+            path.signature
+        );
+    }
+    let execute: String = RESUME_EXECUTE
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for completion in [
+        "win32k_glue::ProviderWaitResume::PauseRetained(pause, pump, channel)",
+        "win32k_glue::LpcWaitPumpCompletion::PauseRetained(pause, pump, channel)",
+        "win32k_glue::ServiceWaitPumpCompletion::PauseRetained(pause, pump, channel)",
+        "win32k_glue::ReceivePumpCompletion::PauseRetained(pause, pump, channel, transfer)",
+    ] {
+        let at = execute
+            .find(completion)
+            .unwrap_or_else(|| panic!("{completion}"));
+        assert!(
+            execute[at..at + 600].contains(
+                "ComponentPumpCompletion::PauseRetained( continuation.pending, pump, channel, pause"
+            ) || execute[at..at + 600].contains(
+                "ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel, pause"
+            ),
+            "{completion} keeps the prior owner"
+        );
+    }
+    let finish = body(RESUME_EXECUTE, "unsafe fn finish_hosted_resume(");
+    let arm = finish
+        .split_once("ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) =>")
+        .expect("finish retains a paused pump")
+        .1;
+    assert!(arm[..arm.find("return Some(").unwrap()]
+        .contains("component_terminal::retain_unowned_pause("));
+    let retain = body(TERMINAL, "pub(super) unsafe fn retain_unowned_pause(");
+    for retained in [
+        "retain_pump(",
+        "RetainedPump { previous, pump, channel, pause }",
+        "pump-pause-retained",
+    ] {
+        assert!(
+            retain.contains(retained),
+            "terminal quarantine keeps {retained}"
+        );
+    }
+    let quarantine = body(TERMINAL, "\nunsafe fn retain_pump(");
+    for retained in [
+        "payload.retained_pump = Some(retained)",
+        "TerminalStage::Output",
+        "TerminalStageOutcome::Indeterminate(status)",
+    ] {
+        assert!(
+            quarantine.contains(retained),
+            "terminal quarantine keeps {retained}"
+        );
     }
 }
