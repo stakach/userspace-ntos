@@ -5,9 +5,10 @@
 
 use super::*;
 use nt_component_suspension::{
-    queued_callback_row_fenced, queued_callback_rows_unsettled, select_queued_callback_row,
-    HostedWorkQueueClaim, HostedWorkQueueReady, QueuedCallbackContinuation,
-    QueuedCallbackOccupancy, RootChildOwner, RootChildRetirementWatches,
+    queued_callback_lane_admission, queued_callback_row_fenced, queued_callback_rows_unsettled,
+    select_queued_callback_row, HostedWorkQueueClaim, HostedWorkQueueReady,
+    QueuedCallbackContinuation, QueuedCallbackLaneAdmission, QueuedCallbackOccupancy,
+    RootChildOwner, RootChildRetirementWatches,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -136,6 +137,9 @@ pub(crate) enum QueuedCallbackProgress {
     AwaitingLocalChild,
     RecordedStep,
     InnerFilePending,
+    /// The resumed child's effect is uncertain. The row keeps its claim, pump, Reply and
+    /// parents for good, leaves root selection and fences only its own lane and older rows.
+    Quarantined,
     Blocked,
 }
 
@@ -218,6 +222,13 @@ unsafe fn acknowledge_admission(index: usize, row: &Row) -> bool {
 
 pub(super) unsafe fn pending(index: usize) -> bool {
     (&*core::ptr::addr_of!(CLAIMS)).get(index).is_some_and(Option::is_some)
+}
+
+/// Whether the drain may claim this provider lane's next entry. A quarantined row fences only
+/// its own lane; a row that still owns the root makes the whole drain yield to it.
+pub(super) unsafe fn lane_admission(index: usize) -> QueuedCallbackLaneAdmission {
+    queued_callback_lane_admission((&*core::ptr::addr_of!(CLAIMS)).get(index)
+        .and_then(Option::as_ref).map(|row| row.continuation.occupancy()))
 }
 
 /// Store the move-only callback result before returning to the root. The orphan reserve was
@@ -543,7 +554,19 @@ unsafe fn retain_result(
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
         .get_mut(selector.claim.index).and_then(Option::as_mut)
     {
-        if selector.claim.owns(row) {
+        // The selector is the identity the root authenticated for this resume; it stays
+        // with the uncertain pump as the row's permanent witness.
+        if selector.claim.owns(row)
+            && matches!(pump, component_scheduler::HostedPumpRestore::ChildWorkQuarantined { .. })
+        {
+            match row.continuation.quarantine_resume(pump, selector.physical) {
+                Ok(()) => {
+                    trace_queued_callback_quarantine(selector);
+                    return QueuedCallbackProgress::Quarantined;
+                }
+                Err(returned) => pump = returned,
+            }
+        } else if selector.claim.owns(row) {
             let progress = match &pump {
                 component_scheduler::HostedPumpRestore::ChildWorkReady { .. } =>
                     QueuedCallbackProgress::NeedsChild,
@@ -558,6 +581,30 @@ unsafe fn retain_result(
     }
     (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
     QueuedCallbackProgress::Blocked
+}
+
+/// Bounded receipt for each queue row that enters quarantine: its exact claim generation and
+/// the dispatch and Reply its uncertain resume was authenticated against.
+fn trace_queued_callback_quarantine(selector: QueuedCallbackSelector) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    let (dispatch, reply) = selector.dispatch_reply();
+    print_str(b"[queued-callback-quarantine] claim=");
+    print_u64(selector.claim.index as u64);
+    print_str(b" seq="); print_u64(selector.claim.sequence);
+    print_str(b" lane="); print_u64(u64::from(dispatch.lane().index));
+    print_str(b" generation="); print_u64(dispatch.lane().generation);
+    print_str(b" epoch="); print_u64(dispatch.epoch());
+    print_str(b" reply="); print_u64(reply);
+    print_str(b"\n");
+}
+
+/// The exact claim `owner` names was quarantined. Claim-keyed like its retirement watch: the
+/// root turn that parked on it ends, while the row itself stays retained.
+pub(crate) unsafe fn queued_callback_claim_quarantined(owner: QueuedCallbackSelector) -> bool {
+    (&*core::ptr::addr_of!(CLAIMS)).get(owner.claim.index).and_then(Option::as_ref)
+        .is_some_and(|row| owner.claim.owns(row)
+            && row.continuation.occupancy() == QueuedCallbackOccupancy::Quarantined)
 }
 
 unsafe fn terminal_physical_bound(

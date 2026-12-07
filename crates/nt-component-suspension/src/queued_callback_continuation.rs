@@ -137,7 +137,7 @@ where
 pub enum QueuedCallbackLaneAdmission {
     /// No row: the lane's next published entry may be claimed.
     Admit,
-    /// The lane's row still owns the root; the whole drain yields to its settlement.
+    /// The lane's row is entering or still owns the root; the whole drain yields to it.
     SettleFirst,
     /// The lane's row is quarantined: only this lane is skipped, other lanes still drain.
     Fenced,
