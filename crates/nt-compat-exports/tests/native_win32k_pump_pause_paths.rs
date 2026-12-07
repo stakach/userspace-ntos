@@ -70,7 +70,7 @@ struct Path {
     unowned_trace: Option<&'static str>,
 }
 
-const PATHS: [Path; 7] = [
+const PATHS: [Path; 8] = [
     Path {
         source: GLUE,
         signature: "unsafe fn win32k_dispatch_wide_observed_inner(",
@@ -91,6 +91,21 @@ const PATHS: [Path; 7] = [
             "LpcWait",
         ],
         unowned_trace: Some("provider-wait"),
+    },
+    Path {
+        source: GLUE,
+        signature: "pub(crate) unsafe fn resume_suspended_lpc_wait_component(",
+        owned: &[
+            "Completed",
+            "CaptureRefused",
+            "Receive",
+            "ServiceWait",
+            "Callback",
+            "ProviderWait",
+            "ServiceDeferred",
+            "LpcWait",
+        ],
+        unowned_trace: Some("lpc-wait"),
     },
     Path {
         source: RECEIVE,
@@ -176,7 +191,7 @@ fn unowned_resume_pauses_are_traced_at_the_catch_all() {
                     .find(&format!("trace_unowned_pump_pause(b\"{name}\""))
                     .unwrap_or_else(|| panic!("{name} trace"));
                 let failed = arm
-                    .find("ProviderWaitPumpCompletion::Failed(pump.status)")
+                    .find("Failed(pump.status)")
                     .unwrap_or_else(|| panic!("{name} catch-all result"));
                 assert!(trace < failed, "{name} traces before its catch-all result");
             }

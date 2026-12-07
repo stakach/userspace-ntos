@@ -5557,7 +5557,9 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
     );
     let mut pump = crate::spawn_hosts::component_pump_resume_lpc_wait(&channel);
     settle_pump_page(pending.dispatch, pending.client, &pump, b"lpc-wait-resume");
-    if pump.provider_wait_capture_refusal.is_some() {
+    use nt_user_host::pump_pause::PumpPause;
+    let pause = pump.pause();
+    if pause == PumpPause::CaptureRefused {
         core::ptr::write(
             core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous_dispatch,
         );
@@ -5580,61 +5582,64 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
         );
     }
 
-    if let Some(yielded) = pump.receive_yield() {
-        return LpcWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, channel, dispatch: pending.dispatch, client: pending.client,
-                shared_resume: yielded.shared_resume, callback_token: None,
-                arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
-            },
-        });
-    }
-    if let Some(yielded) = pump.service_wait_yield {
-        return LpcWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
-            direct_page_restore: DirectSourcePageRestore::None,
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, channel, dispatch: pending.dispatch, client: pending.client,
-                shared_resume: capture_shared_resume_snapshot(pending.dispatch, pending.client),
-                callback_token: None,
-                arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
-            },
-        });
-    }
-    if pump.provider_wait_suspended() {
-        let Some(request) = pump.provider_wait_request else {
-            return LpcWaitPumpCompletion::RetainedFailure(
-                pending, 0xC000_000Du32 as i32,
-            );
-        };
-        let provider = PendingProviderWaitDispatch {
-            request,
-            dispatch: pending.dispatch,
-            client: pending.client,
-            shared_resume: try_capture_exact_shared_resume_snapshot(pending.dispatch, pending.client),
-            nested_user_callback: pending.nested_user_callback,
-            arg_snapshot_len: pending.arg_snapshot_len,
-            arg_snapshot: pending.arg_snapshot,
-        };
-        return LpcWaitPumpCompletion::ProviderReparked(provider);
-    }
-    if pump.lpc_wait_suspended {
-        return capture_lpc_wait_repark(
-            pending.dispatch,
-            pending.client,
-            pending.nested_user_callback,
-            pending.arg_snapshot_len,
-            pending.arg_snapshot,
-        )
-        .map(LpcWaitPumpCompletion::Reparked)
-        .unwrap_or(LpcWaitPumpCompletion::Failed(0xC000_0001u32 as i32));
-    }
-    if pump.callback_suspended {
-        return LpcWaitPumpCompletion::UserCallbackSuspended;
-    }
-    if !pump.completed {
-        return LpcWaitPumpCompletion::Failed(pump.status);
+    match pause {
+        PumpPause::Receive => {
+            let yielded = pump.receive_yield().expect("classified Receive");
+            return LpcWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, channel, dispatch: pending.dispatch, client: pending.client,
+                    shared_resume: yielded.shared_resume, callback_token: None,
+                    arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
+                },
+            });
+        }
+        PumpPause::ServiceWait => {
+            let yielded = pump.service_wait_yield.expect("classified service wait");
+            return LpcWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, channel, dispatch: pending.dispatch, client: pending.client,
+                    shared_resume: capture_shared_resume_snapshot(pending.dispatch, pending.client),
+                    callback_token: None,
+                    arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
+                },
+            });
+        }
+        // A deferred service without its labelled request has no exact owner to repark.
+        PumpPause::ServiceDeferred => {
+            return LpcWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        }
+        PumpPause::ProviderWait => {
+            let request = pump.provider_wait_request.expect("classified provider wait");
+            return LpcWaitPumpCompletion::ProviderReparked(PendingProviderWaitDispatch {
+                request,
+                dispatch: pending.dispatch,
+                client: pending.client,
+                shared_resume: try_capture_exact_shared_resume_snapshot(pending.dispatch, pending.client),
+                nested_user_callback: pending.nested_user_callback,
+                arg_snapshot_len: pending.arg_snapshot_len,
+                arg_snapshot: pending.arg_snapshot,
+            });
+        }
+        PumpPause::LpcWait => {
+            return capture_lpc_wait_repark(
+                pending.dispatch,
+                pending.client,
+                pending.nested_user_callback,
+                pending.arg_snapshot_len,
+                pending.arg_snapshot,
+            )
+            .map(LpcWaitPumpCompletion::Reparked)
+            .unwrap_or(LpcWaitPumpCompletion::Failed(0xC000_0001u32 as i32));
+        }
+        PumpPause::Callback => return LpcWaitPumpCompletion::UserCallbackSuspended,
+        PumpPause::Completed => {}
+        unowned => {
+            trace_unowned_pump_pause(b"lpc-wait", unowned, pending.dispatch, client, pump.status);
+            return LpcWaitPumpCompletion::Failed(pump.status);
+        }
     }
     if !complete_wait_resumed_user_callback_dispatch(
         client,
