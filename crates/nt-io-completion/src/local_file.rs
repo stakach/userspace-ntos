@@ -82,4 +82,25 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         };
         Ok(())
     }
+
+    /// FileCompletionInformation on a local FILE_OBJECT: admit it if this is its first use and
+    /// bind it, or change nothing. Returns whether the object was newly admitted, so the caller
+    /// announces it to its filesystem.
+    pub fn associate_local_file(
+        &mut self,
+        id: FileCompletionId,
+        io_mode: FileIoMode,
+        binding: FileCompletionBinding,
+    ) -> Result<bool, u32> {
+        if self.entry(id).is_some() {
+            return self.associate(id, binding).map(|()| false);
+        }
+        if io_mode.is_synchronous() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        self.insert_local_file(id, io_mode)?;
+        self.associate(id, binding)
+            .expect("a newly admitted asynchronous File accepts its first binding");
+        Ok(true)
+    }
 }

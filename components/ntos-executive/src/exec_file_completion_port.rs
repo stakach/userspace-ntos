@@ -10,39 +10,81 @@ const FILE_COMPLETION_INFORMATION: u32 = 30;
 const FILE_IO_COMPLETION_NOTIFICATION_INFORMATION: u32 = 41;
 
 impl ExecNtHandler {
-    /// FileCompletionInformation: bind `file` to the port named in `payload`, holding one port
-    /// reference for as long as the binding lives.
-    pub(super) fn bind_file_completion_port(
-        &mut self,
-        file: FileCompletionId,
-        payload: &[u8],
-    ) -> u32 {
+    /// FileCompletionInformation on a hosted File: bind it to the port named in `payload`,
+    /// holding one port reference for as long as the binding lives.
+    pub(super) fn bind_file_completion_port(&mut self, file_id: u64, payload: &[u8]) -> u32 {
         if payload.len() < 16 {
             return nt_fs::STATUS_INFO_LENGTH_MISMATCH;
         }
-        if let Err(status) = self.file_completion.can_associate(file) {
+        if let Err(status) = self.file_completion.can_associate(file_id) {
             return status;
         }
-        let port_handle = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-        let key_context = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-        let port_id = match self.io_completion_id_for(port_handle, IO_COMPLETION_MODIFY_STATE) {
-            Ok(port_id) => port_id,
+        let binding = match self.retain_completion_port(payload) {
+            Ok(binding) => binding,
             Err(status) => return status,
         };
-        if let Err(status) = self.io_completion_ports.retain(port_id) {
-            return status;
-        }
-        let binding = nt_io_completion::FileCompletionBinding {
-            port_id,
-            key_context,
-        };
-        match self.file_completion.associate(file, binding) {
+        match self.file_completion.associate(file_id, binding) {
             Ok(()) => nt_io_completion::STATUS_SUCCESS,
             Err(status) => {
-                self.release_io_completion_reference(port_id);
+                self.release_io_completion_reference(binding.port_id);
                 status
             }
         }
+    }
+
+    /// The binding a FileCompletionInformation payload names, holding one reference on its
+    /// port. The caller hands that reference to the binding or releases it.
+    fn retain_completion_port(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<nt_io_completion::FileCompletionBinding, u32> {
+        let port_handle = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+        let key_context = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+        let port_id = self.io_completion_id_for(port_handle, IO_COMPLETION_MODIFY_STATE)?;
+        self.io_completion_ports.retain(port_id)?;
+        Ok(nt_io_completion::FileCompletionBinding {
+            port_id,
+            key_context,
+        })
+    }
+
+    /// FileCompletionInformation on a local FILE_OBJECT. The port is resolved before the
+    /// object is admitted to the table, so a refused call leaves no entry behind.
+    unsafe fn bind_local_file_completion_port(
+        &mut self,
+        route: LocalByteLockRoute,
+        payload: &[u8],
+    ) -> u32 {
+        let file = route.file_object.completion_id();
+        let io_mode = local_file_io_mode(route);
+        if io_mode.is_synchronous() || self.file_completion.binding(file).is_some() {
+            return nt_fs::STATUS_INVALID_PARAMETER;
+        }
+        self.release_retired_local_completion_bindings();
+        let binding = match self.retain_completion_port(payload) {
+            Ok(binding) => binding,
+            Err(status) => return status,
+        };
+        let admitted = match self
+            .file_completion
+            .associate_local_file(file, io_mode, binding)
+        {
+            Ok(admitted) => admitted,
+            Err(status) => {
+                self.release_io_completion_reference(binding.port_id);
+                return status;
+            }
+        };
+        if admitted {
+            if let Err(status) = self.announce_local_completion_owner(route.file_object) {
+                self.file_completion
+                    .release_file(file)
+                    .expect("unannounced local completion entry disappeared");
+                self.release_io_completion_reference(binding.port_id);
+                return status;
+            }
+        }
+        nt_fs::STATUS_SUCCESS
     }
 
     /// Classes 30 and 41 on a local FILE_OBJECT, applied inside the local SET's retained
@@ -56,10 +98,7 @@ impl ExecNtHandler {
         let file = route.file_object.completion_id();
         Some(match information_class {
             FILE_COMPLETION_INFORMATION if payload.len() < 16 => nt_fs::STATUS_INFO_LENGTH_MISMATCH,
-            FILE_COMPLETION_INFORMATION => match self.local_file_completion_entry(route) {
-                Ok(()) => self.bind_file_completion_port(file, payload),
-                Err(status) => status,
-            },
+            FILE_COMPLETION_INFORMATION => self.bind_local_file_completion_port(route, payload),
             FILE_IO_COMPLETION_NOTIFICATION_INFORMATION if payload.len() < 4 => {
                 nt_fs::STATUS_INFO_LENGTH_MISMATCH
             }
@@ -71,7 +110,7 @@ impl ExecNtHandler {
                 {
                     nt_fs::STATUS_SUCCESS
                 } else {
-                    match self.local_file_completion_entry(route) {
+                    match self.admit_local_file_for_modes(route) {
                         Ok(()) => match self.file_completion.set_notification_modes(file, flags) {
                             Ok(_) => nt_fs::STATUS_SUCCESS,
                             Err(status) => status,
@@ -84,37 +123,39 @@ impl ExecNtHandler {
         })
     }
 
-    /// The local FILE_OBJECT's completion entry, admitted on first use and announced to its
-    /// filesystem so the object's destruction releases it.
-    unsafe fn local_file_completion_entry(&mut self, route: LocalByteLockRoute) -> Result<(), u32> {
+    /// Admit a local FILE_OBJECT for notification modes on their first use, announcing it to
+    /// its filesystem so the object's destruction releases the entry.
+    unsafe fn admit_local_file_for_modes(&mut self, route: LocalByteLockRoute) -> Result<(), u32> {
         let file = route.file_object.completion_id();
         if self.file_completion.notification_modes(file).is_ok() {
             return Ok(());
         }
-        let io_mode = match (route.synchronous, route.alertable) {
-            (false, _) => FileIoMode::Asynchronous,
-            (true, true) => FileIoMode::SynchronousAlertable,
-            (true, false) => FileIoMode::SynchronousNonAlertable,
-        };
+        let io_mode = local_file_io_mode(route);
         if io_mode.is_synchronous() {
-            // A synchronous File can hold neither a port nor notification modes.
+            // A synchronous File can hold no notification modes.
             return Err(nt_fs::STATUS_INVALID_PARAMETER);
         }
         self.release_retired_local_completion_bindings();
         self.file_completion.insert_local_file(file, io_mode)?;
-        let announced = match route.file_object {
-            LocalFileObject::ReadonlyFile(object_id) => {
-                self.readonly_file_opens.bind_completion_owner(object_id)
-            }
-            LocalFileObject::Overlay(file_id) => crate::writable_fs::bind_completion_owner(file_id),
-        };
-        if let Err(status) = announced {
+        if let Err(status) = self.announce_local_completion_owner(route.file_object) {
             self.file_completion
                 .release_file(file)
                 .expect("unannounced local completion entry disappeared");
             return Err(status);
         }
         Ok(())
+    }
+
+    unsafe fn announce_local_completion_owner(
+        &mut self,
+        file_object: LocalFileObject,
+    ) -> Result<(), u32> {
+        match file_object {
+            LocalFileObject::ReadonlyFile(object_id) => {
+                self.readonly_file_opens.bind_completion_owner(object_id)
+            }
+            LocalFileObject::Overlay(file_id) => crate::writable_fs::bind_completion_owner(file_id),
+        }
     }
 
     /// Release the completion entries of local FILE_OBJECTs their filesystems destroyed. The
@@ -194,5 +235,13 @@ impl ExecNtHandler {
                 .file_completion
                 .binding(file_object.completion_id())
                 .is_some()
+    }
+}
+
+fn local_file_io_mode(route: LocalByteLockRoute) -> FileIoMode {
+    match (route.synchronous, route.alertable) {
+        (false, _) => FileIoMode::Asynchronous,
+        (true, true) => FileIoMode::SynchronousAlertable,
+        (true, false) => FileIoMode::SynchronousNonAlertable,
     }
 }

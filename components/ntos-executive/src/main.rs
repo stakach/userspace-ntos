@@ -25849,7 +25849,18 @@ impl ExecFileCompletion {
         unsafe { (&*self.table).notification_modes(file_id) }
     }
 
-    /// A local FILE_OBJECT's first binding or notification modes (`insert_local_file`).
+    /// Bind a local FILE_OBJECT, admitting it on first use; a refusal changes nothing.
+    fn associate_local_file(
+        &mut self,
+        id: nt_io_completion::FileCompletionId,
+        io_mode: nt_io_completion::FileIoMode,
+        binding: nt_io_completion::FileCompletionBinding,
+    ) -> Result<bool, u32> {
+        // SAFETY: this wrapper is the sole owner while its handler is live.
+        unsafe { (&mut *self.table).associate_local_file(id, io_mode, binding) }
+    }
+
+    /// A local FILE_OBJECT's first notification modes (`insert_local_file`).
     fn insert_local_file(
         &mut self,
         id: nt_io_completion::FileCompletionId,

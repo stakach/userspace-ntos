@@ -99,3 +99,47 @@ fn hosted_files_keep_their_numeric_identity() {
     assert_eq!(table.binding(FileCompletionId::hosted(5)), Some(BINDING));
     assert_eq!(table.binding(FileCompletionId::local_overlay(5)), None);
 }
+
+#[test]
+fn a_refused_local_binding_has_no_effect() {
+    let mut table = FileCompletionTable::<1>::new();
+    assert_eq!(
+        table.associate_local_file(FAT, FileIoMode::SynchronousNonAlertable, BINDING),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+    assert_eq!(table.notification_modes(FAT), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(
+        table.associate_local_file(OVERLAY, FileIoMode::Asynchronous, BINDING),
+        Ok(true)
+    );
+    // A second binding is refused and the first one stays.
+    assert_eq!(
+        table.associate_local_file(OVERLAY, FileIoMode::Asynchronous, BINDING),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+    assert_eq!(table.binding(OVERLAY), Some(BINDING));
+    assert_eq!(
+        table.associate_local_file(FAT, FileIoMode::Asynchronous, BINDING),
+        Err(STATUS_INSUFFICIENT_RESOURCES)
+    );
+    assert_eq!(table.notification_modes(FAT), Err(STATUS_INVALID_HANDLE));
+}
+
+#[test]
+fn a_file_with_modes_binds_without_readmission() {
+    let mut table = FileCompletionTable::<1>::new();
+    table
+        .insert_local_file(FAT, FileIoMode::Asynchronous)
+        .unwrap();
+    table
+        .set_notification_modes(FAT, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)
+        .unwrap();
+    assert_eq!(
+        table.associate_local_file(FAT, FileIoMode::Asynchronous, BINDING),
+        Ok(false)
+    );
+    assert_eq!(
+        table.notification_modes(FAT),
+        Ok(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)
+    );
+}

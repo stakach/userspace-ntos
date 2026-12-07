@@ -337,8 +337,7 @@ impl ExecNtHandler {
                 } else if capture.route.file_id == 0 {
                     0xC000_0008 // STATUS_INVALID_HANDLE
                 } else {
-                    let file = nt_io_completion::FileCompletionId::hosted(capture.route.file_id);
-                    self.bind_file_completion_port(file, &payload)
+                    self.bind_file_completion_port(capture.route.file_id, &payload)
                 }
             }
             41 => {
