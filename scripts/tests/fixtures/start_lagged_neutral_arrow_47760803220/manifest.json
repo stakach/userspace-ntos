@@ -1,0 +1,30 @@
+{
+  "run_id": 47760803220,
+  "artifact_url": "https://github.com/stakach/userspace-ntos/actions/runs/47760803220",
+  "source_size": [
+    1024,
+    768
+  ],
+  "crop": [
+    0,
+    560,
+    160,
+    768
+  ],
+  "target": [
+    28,
+    743
+  ],
+  "frames": {
+    "neutral": {
+      "source_file": "native-kvm-interact-03-start-menu-rebaseline-1-neutral.ppm",
+      "source_sha256": "76f8dd6309692d5af1ebaf1b45cf0aedc8eee997ba2e6ac254eb1669d5626597",
+      "crop_sha256": "99464c23d97d5d38df0f9b312b749b256e76d0c3a67c39cc5601c8dab46562f6"
+    },
+    "arrow": {
+      "source_file": "native-kvm-interact-03-start-menu-rebaseline-1-aim-24.ppm",
+      "source_sha256": "6bacdb4af4df6222fe106163e74ee455a4a6cb46e857a8ae8fb731bbfc568906",
+      "crop_sha256": "8cbb7bc9f244db5573c3464f4be197f0ce7c01b59588daff086f02bdd58abff0"
+    }
+  }
+}
