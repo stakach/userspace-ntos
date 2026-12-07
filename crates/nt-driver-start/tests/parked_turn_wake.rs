@@ -1,9 +1,9 @@
 //! A parked turn leaves every state through a root event, an exact epoch or a terminal
 //! transition (#382). No state waits on a generic retry shot: the only shots are the CONNECT
-//! child's and a time-gated nested runner's own deadline, where no root event follows.
+//! child's and a root-polled owner's own deadline, where no root event follows.
 
 use nt_driver_start::{
-    parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow,
+    parked_turn_wake, DueOwnerGuard, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow,
     TurnWake, WakeEpochs, WakeSource,
 };
 
@@ -20,7 +20,7 @@ const WAITS: [ParkedWait; 13] = [
     ParkedWait::RetainedOwner,
     ParkedWait::RestoreRetry,
     ParkedWait::ParentRetry,
-    ParkedWait::NestedRunnerDeadline,
+    ParkedWait::OwnerDeadline,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -49,14 +49,14 @@ fn no_parked_turn_state_is_strandable() {
             ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
                 assert_eq!(wake, Some(TurnWake::ConnectChildRetry))
             }
-            ParkedTurnState::Parked(ParkedWait::NestedRunnerDeadline) => {
-                assert_eq!(wake, Some(TurnWake::NestedRunnerDeadline))
+            ParkedTurnState::Parked(ParkedWait::OwnerDeadline) => {
+                assert_eq!(wake, Some(TurnWake::OwnerDeadline))
             }
             // Only those two waits, which no root event follows, keep a timer.
             _ => assert!(
                 !matches!(
                     wake,
-                    Some(TurnWake::ConnectChildRetry | TurnWake::NestedRunnerDeadline)
+                    Some(TurnWake::ConnectChildRetry | TurnWake::OwnerDeadline)
                 ),
                 "{state:?}"
             ),
@@ -90,8 +90,8 @@ fn an_add_device_parent_retry_wakes_on_the_next_root_event() {
 #[test]
 fn a_time_gated_nested_runner_wakes_at_its_own_deadline() {
     assert_eq!(
-        parked_turn_wake(ParkedTurnState::Parked(ParkedWait::NestedRunnerDeadline)),
-        Some(TurnWake::NestedRunnerDeadline)
+        parked_turn_wake(ParkedTurnState::Parked(ParkedWait::OwnerDeadline)),
+        Some(TurnWake::OwnerDeadline)
     );
 }
 
@@ -416,4 +416,60 @@ fn ready_work_that_was_consumed_polls_again() {
         wake.before_receive(epochs, ready),
         ParkedReceive::Poll(source)
     );
+}
+
+/// Root-polled owners with outstanding work (#656), by their executive timer source: work that
+/// completes with no root event, so its deadline is its only wake.
+const OWNERS_WITH_WORK: [(&str, u64); 6] = [
+    ("ob-ring-request", 24),
+    ("wal-fold", 22),
+    ("native-directory-open", 42),
+    ("capture-retry", 58),
+    ("connect-child", 34),
+    ("queued-work-poll", 46),
+];
+
+/// KVM 47880434135 boot 2: a parked AddDevice turn's receive armed seven nested runners while
+/// the idle receive armed every owner; an owner only the idle receive knew never ran. Every
+/// parked wait arms from the whole registry (`arm_root_receive`), so for every wait and every
+/// owner with outstanding work the receive wakes no later than that owner's deadline.
+#[test]
+fn every_parked_wait_wakes_for_every_owner_with_outstanding_work() {
+    const NOW: u64 = 1_000;
+    for wait in WAITS {
+        assert!(parked_turn_wake(ParkedTurnState::Parked(wait)).is_some());
+        for (name, source) in OWNERS_WITH_WORK {
+            let unrelated = (Some(NOW + 900), 7);
+            for deadline in [NOW + 500, NOW, NOW - 1] {
+                let mut guard = DueOwnerGuard::new();
+                let owners = [(None, 1), unrelated, (Some(deadline), source)];
+                assert_eq!(
+                    guard.select(NOW, &owners),
+                    Some((deadline, source)),
+                    "{wait:?}: {name} at {deadline} is stranded"
+                );
+            }
+        }
+    }
+}
+
+/// A due owner a parked pass was fenced from must not spin the root: its unchanged due set
+/// arms once, and again only once its deadline or the set moved.
+#[test]
+fn a_due_owner_arms_once_per_identity() {
+    let mut guard = DueOwnerGuard::new();
+    let future = (Some(5_000), 9);
+    let due = (Some(900), 42);
+    assert_eq!(guard.select(1_000, &[due, future]), Some((900, 42)));
+    assert_eq!(guard.select(1_100, &[due, future]), Some((5_000, 9)), "fruitless: no spin");
+    assert_eq!(guard.select(1_200, &[due, (None, 9)]), None);
+    let moved = (Some(1_150), 42);
+    assert_eq!(guard.select(1_200, &[moved]), Some((1_150, 42)), "its deadline moved");
+    assert_eq!(guard.select(1_300, &[moved]), None);
+    let another = (Some(1_250), 24);
+    assert_eq!(guard.select(1_300, &[moved, another]), Some((1_150, 42)),
+        "a newly due owner changes the set");
+    assert_eq!(guard.select(1_400, &[(None, 42)]), None);
+    assert_eq!(guard.select(1_500, &[moved]), Some((1_150, 42)),
+        "a set that emptied and came back is new");
 }

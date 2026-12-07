@@ -294,6 +294,9 @@ unsafe fn prepare_receive(
         }
     } else if queued_fence == QueuedFenceReceive::Retained {
         // Its native completion is the event; no queued-work poll may enter a provider.
+        if !prepare_parked_retained_receive(&mut ingress.parked_turns, nt_handler) {
+            return fail(exit, receipt(b"retained-receive", b"retained-reply-receive"));
+        }
     } else if crate::native_image_pagein_work::owns_receive_child() {
         if !crate::receive_child_pagein::prepare_receive() {
             return fail(exit, b"receive-child-pagein-shot");

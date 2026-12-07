@@ -255,6 +255,8 @@ pub(super) unsafe fn maintain(
                 if !prepare_service_receive(&mut nt_handler) {
                     return restored_fail(&mut lp.exit, b"restored-queued-work-poll");
                 }
+            } else if !prepare_parked_retained_receive(&mut lp.ingress.parked_turns, nt_handler) {
+                return restored_fail(&mut lp.exit, b"restored-retained-receive");
             }
         }
         let blocking = super::loop_receive::parked_receive_blocks(&mut lp.ingress, nt_handler);

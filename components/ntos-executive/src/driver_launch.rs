@@ -72476,15 +72476,6 @@ pub(crate) unsafe fn hosted_win32k_create_capture_wake_due(now: u64) -> u64 {
     hosted_io_create_file_work::capture_wake_due(now)
 }
 
-/// The capture retry deadlines that gate this module's nested File runners (#656).
-pub(crate) unsafe fn nested_hosted_capture_deadlines() -> [Option<u64>; 3] {
-    [
-        hosted_io_create_file_work::next_capture_deadline(),
-        hosted_kernel_file_read_query::next_capture_deadline(),
-        hosted_kernel_win32k_async_read::next_capture_deadline(),
-    ]
-}
-
 pub(crate) unsafe fn nested_hosted_driver_create_ready() -> bool {
     hosted_io_create_file_work::nested_work_ready()
 }

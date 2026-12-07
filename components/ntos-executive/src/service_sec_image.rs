@@ -28,7 +28,7 @@ pub(crate) use parked_turns::{
 };
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
-    prepare_parked_queued_callback_receive, queued_callback_turn_can_park, queued_callback_turn_wait,
+    prepare_parked_queued_callback_receive, prepare_parked_retained_receive, queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
     settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns,
     RootAddDeviceTurn, RootQueuedCallbackTurn,
@@ -8674,21 +8674,13 @@ unsafe fn redrive_nested_hosted_input_work() -> bool {
         && crate::driver_launch::redrive_nested_hosted_hook_forward()
 }
 
-/// The earliest instant after `now` at which a time-gated nested runner becomes ready (#656).
-/// These runners poll work whose completion raises no root event, such as the directory
-/// broker's Object Manager ring request or a capture retry. A parked turn's child step runs
-/// them only when the root wakes, so its receive arms a shot at this deadline. A deadline
-/// already due is the current pass's own work and arms nothing.
-pub(crate) unsafe fn nested_hosted_file_work_next_deadline(now: u64) -> Option<u64> {
-    if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 { return None; }
-    nested_runner_deadlines().into_iter().flatten().filter(|deadline| *deadline > now).min()
-}
-
-/// Every time-gated nested runner's retry deadline.
+/// Every time-gated nested runner's retry deadline, the identity of ready nested runners. Each
+/// is also an owner in the registry the parked receive arms from (#656).
 unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] {
-    let [create, read_query, async_read] = crate::driver_launch::nested_hosted_capture_deadlines();
     [
-        create, read_query, async_read,
+        crate::driver_launch::hosted_win32k_create_capture_next_deadline(),
+        crate::driver_launch::win32k_file_query_capture_next_deadline(),
+        crate::driver_launch::win32k_async_read_capture_next_deadline(),
         crate::provider_section_broker::nested_next_deadline(),
         crate::provider_section_map_broker::next_deadline(),
         win32k_file_object_device_name_next_deadline(),

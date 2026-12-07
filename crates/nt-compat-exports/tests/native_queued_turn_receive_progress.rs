@@ -154,6 +154,11 @@ unsafe fn prepare_parked_queued_callback_receive(turns: &mut ParkedTurns, _: &Ex
     effect("prepare-queued");
     queued_callback_turn_can_park(turns)
 }
+/// A retained owner's receive still arms the root's polled owners (#656).
+unsafe fn prepare_parked_retained_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
+    effect("prepare-retained");
+    true
+}
 unsafe fn prepare_service_receive(_: &mut ExecNtHandler) -> bool {
     effect("service-receive");
     true
@@ -281,7 +286,8 @@ fn a_retained_owner_receives_for_its_own_completion_once() {
     let script = [(Action::RetryAck, ConnectPumpSettlement::Retained)];
     for (flow, reason, effects) in prepare(Action::RetryAck, &script) {
         assert!(proceeds(&flow) && reason.is_none());
-        assert_eq!(effects, ["gate", "capture", "settle", "settle-turn", "observe-park"],
+        assert_eq!(effects,
+            ["gate", "capture", "settle", "settle-turn", "observe-park", "prepare-retained"],
             "one settlement, then the receive its native completion wakes; no spin");
     }
 }

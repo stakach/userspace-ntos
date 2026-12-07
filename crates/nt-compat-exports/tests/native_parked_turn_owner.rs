@@ -179,7 +179,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 11 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -223,15 +223,8 @@ fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
 const DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY: u64 = 34;
-const DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY: u64 = 70;
-/// The earliest future deadline of a time-gated nested runner (the directory broker's poll of an
-/// Object Manager completion, a capture retry), as `nested_hosted_file_work_next_deadline`.
-static NESTED_DEADLINE: Mutex<Option<u64>> = Mutex::new(None);
 /// What `root_work_ready_now` would report (#656).
 static READY: Mutex<nt_driver_start::ReadyNow> = Mutex::new(nt_driver_start::ReadyNow::NONE);
-unsafe fn nested_hosted_file_work_next_deadline(now: u64) -> Option<u64> {
-    NESTED_DEADLINE.lock().unwrap().filter(|deadline| *deadline > now)
-}
 /// The root's handler: the parked receive reads its owners only through the registry stub.
 struct ExecNtHandler;
 pub mod timer_deadline {
@@ -240,6 +233,25 @@ pub mod timer_deadline {
 struct Rearm;
 impl Rearm { fn deadline_programmed(self) -> bool { true } }
 unsafe fn delay_timer_rearm(_: &ExecNtHandler) -> Rearm { log("rearm"); Rearm }
+/// The root-polled owners the registry holds besides the CONNECT child retry, as
+/// `root_polled_owners` would report them: (next deadline, timer source).
+static OWNERS: Mutex<Vec<(Option<u64>, u64)>> = Mutex::new(Vec::new());
+const DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY: u64 = 24;
+const DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN: u64 = 42;
+pub mod nt_time {
+    #[derive(Clone, Copy)]
+    pub struct TimeSnapshot { pub monotonic_100ns: u64 }
+}
+fn nt_time_snapshot() -> nt_time::TimeSnapshot {
+    nt_time::TimeSnapshot { monotonic_100ns: monotonic_time_100ns() }
+}
+/// The registry: the test's owners, and the CONNECT child retry the parked turns publish.
+unsafe fn root_polled_owners(_: &ExecNtHandler, _: nt_time::TimeSnapshot) -> Vec<(Option<u64>, u64)> {
+    let mut owners = OWNERS.lock().unwrap().clone();
+    owners.push((parked_turn_snapshot().connect_child_retry_deadline,
+        DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY));
+    owners
+}
 static PROGRAM_OK: AtomicBool = AtomicBool::new(true);
 unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
     log(format!("program:{source}:{deadline}"));
@@ -350,7 +362,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     *driver_launch::REFRESHED.lock().unwrap() = None;
     driver_launch::RETIRED.lock().unwrap().clear();
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
-    *NESTED_DEADLINE.lock().unwrap() = None;
+    OWNERS.lock().unwrap().clear();
     *READY.lock().unwrap() = nt_driver_start::ReadyNow::NONE;
     guard
 }
@@ -679,25 +691,46 @@ fn a_parked_turn_wakes_for_a_time_gated_nested_runner_deadline() {
         take_log();
 
         let deadline = 1_000 + RETRY;
-        *NESTED_DEADLINE.lock().unwrap() = Some(deadline);
+        let set = |deadline| *OWNERS.lock().unwrap() =
+            vec![(deadline, DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY)];
+        set(Some(deadline));
         assert!(prepare_queued(&mut p));
-        assert_eq!(take_log(), vec![format!("program:70:{deadline}")],
+        assert_eq!(take_log(), vec![format!("program:24:{deadline}")],
             "a parked queued-callback turn stranded the nested runner's retry deadline");
 
-        // A deadline already due is the pass's own work: the receive arms nothing for it.
-        *NESTED_DEADLINE.lock().unwrap() = Some(1_000);
+        // A due deadline the pass did not run arms once, then waits for it to move: no spin.
+        set(Some(1_000));
         assert!(prepare_queued(&mut p));
-        assert!(take_log().is_empty(), "a due deadline would program an immediate shot: a spin");
-        *NESTED_DEADLINE.lock().unwrap() = None;
+        assert_eq!(take_log(), vec!["program:24:1000".to_owned()]);
+        assert!(prepare_queued(&mut p));
+        assert!(take_log().is_empty(), "an unchanged due owner would program an immediate shot: a spin");
+        set(None);
         assert!(prepare_queued(&mut p));
         assert!(take_log().is_empty());
 
         // The AddDevice turn's parked receive takes the same shot.
         install_add(&mut p, DRIVER_START);
-        *NESTED_DEADLINE.lock().unwrap() = Some(deadline);
+        set(Some(deadline));
         assert!(prepare_add(&mut p));
-        assert_eq!(take_log(), vec![format!("program:70:{deadline}")],
+        assert_eq!(take_log(), vec![format!("program:24:{deadline}")],
             "a parked AddDevice turn stranded the nested runner's retry deadline");
+    }
+}
+
+/// #656 (KVM 47880434135 boot 2): only the idle receive armed some root-polled owners, such
+/// as a native directory open waiting on its Object Manager request. With an AddDevice turn
+/// parked, its receive armed only the nested runners, and the owner's retry never ran.
+#[test]
+fn a_parked_add_device_arms_an_outstanding_idle_only_owner() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        install_add(&mut p, DRIVER_START);
+        let deadline = 1_000 + RETRY;
+        OWNERS.lock().unwrap().push((Some(deadline), DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN));
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec![format!("program:42:{deadline}")],
+            "a parked AddDevice turn stranded an owner only the idle receive armed");
     }
 }
 

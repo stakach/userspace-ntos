@@ -93,9 +93,22 @@ fn every_receive_arms_through_the_one_function() {
     for prepare in [
         "pub(super) unsafe fn prepare_parked_add_device_receive(",
         "pub(super) unsafe fn prepare_parked_queued_callback_receive(",
+        "pub(super) unsafe fn prepare_parked_retained_receive(",
     ] {
-        assert!(body_of(PARKED, prepare).contains("arm_root_receive(handler, ReceiveArm::Parked)"),
+        assert!(body_of(PARKED, prepare)
+            .contains("arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))"),
             "{prepare}");
+    }
+    // Every parked receive arms the whole registry; the idle receive selects from it too.
+    let parked = RECEIVE_ARM.split_once("ReceiveArm::Parked(due_owners) => {")
+        .expect("parked arm").1;
+    assert!(parked.contains("root_polled_owners(handler, now)"));
+    let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
+    let preparation = body_of(receive, "unsafe fn prepare_receive(");
+    for prepare in ["prepare_parked_add_device_receive(", "prepare_parked_queued_callback_receive(",
+        "prepare_parked_retained_receive(", "prepare_service_receive("]
+    {
+        assert!(preparation.contains(prepare), "the root receive prepares through {prepare}");
     }
     let arm = body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");
     assert!(arm.contains("delay_timer_rearm(handler).deadline_programmed()"),

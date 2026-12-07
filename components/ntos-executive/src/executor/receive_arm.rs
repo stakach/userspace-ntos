@@ -9,15 +9,16 @@
 use super::*;
 
 /// Which receive is about to block.
-pub(super) enum ReceiveArm {
+pub(super) enum ReceiveArm<'a> {
     /// The root's ordinary receive, with no turn parked.
     Idle,
-    /// A parked turn's receive. Its arrivals are ACKed, not delivered to the timer owners.
-    Parked,
+    /// A parked turn's receive, with the due owners its last parked receive saw. Its timer
+    /// arrivals are ACKed into the turn, not delivered to the owners.
+    Parked(&'a mut nt_driver_start::DueOwnerGuard),
 }
 
-/// Program the receive's wake. False when a timer program failed.
-pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm) -> bool {
+/// Program the receive's wake from the registry. False when a timer program failed.
+pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm<'_>) -> bool {
     match arm {
         // Keep an independent physical wake armed while the root may block in Receive. A
         // work-item producer can publish just after the last queue scan without sending an
@@ -27,14 +28,13 @@ pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm) 
             crate::timer_deadline::arm_queued_work_receive_poll(monotonic_time_100ns());
             delay_timer_rearm(handler).deadline_programmed()
         }
-        // A parked turn's child step drives the nested runners, and a time-gated runner polls
-        // work whose completion raises no root event. Arm one shot at that runner's own next
-        // deadline; a due deadline is the current pass's work and arms nothing.
-        ReceiveArm::Parked => {
-            let _ = handler;
-            match nested_hosted_file_work_next_deadline(monotonic_time_100ns()) {
-                Some(deadline) =>
-                    delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY),
+        // The same registry, so a parked turn strands no owner the idle receive would wake
+        // for. A due owner the turn's pass could not run arms once per identity, not a spin.
+        ReceiveArm::Parked(due_owners) => {
+            let now = nt_time_snapshot();
+            let owners = root_polled_owners(handler, now);
+            match due_owners.select(now.monotonic_100ns, &owners) {
+                Some((deadline, source)) => delay_timer_program(deadline, source),
                 None => true,
             }
         }

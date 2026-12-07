@@ -231,10 +231,11 @@ pub enum ParkedWait {
     /// state released only while the root handles an event; the root's maintenance runs the
     /// AddDevice pass, which redrives the selected parent, at the start of every turn.
     ParentRetry,
-    /// The turn's child step waits on a time-gated nested runner: the directory broker's poll
-    /// of an Object Manager ring request, or a capture retry. That work completes with no root
-    /// event, and the runner becomes ready only at its own retry deadline (#656).
-    NestedRunnerDeadline,
+    /// The turn's child step waits on a root-polled owner: the directory broker's poll of an
+    /// Object Manager ring request, a capture retry, a native directory open, the WAL fold.
+    /// That work completes with no root event, and the owner runs only at its own deadline
+    /// (#656).
+    OwnerDeadline,
 }
 
 /// The lifecycle states of a parked turn.
@@ -262,9 +263,9 @@ pub enum TurnWake {
     /// No root event is known to follow the CONNECT pump's empty child observation; it keeps
     /// one single-purpose retry shot (a documented gap, not a fallback).
     ConnectChildRetry,
-    /// A shot at the nested runner's own next deadline. Like the CONNECT shot it is a
-    /// documented gap, and arms nothing once that deadline is due (#656).
-    NestedRunnerDeadline,
+    /// A shot at a root-polled owner's own next deadline, armed from the root's registry of
+    /// those owners (#656). A due deadline arms once per identity ([`DueOwnerGuard`]).
+    OwnerDeadline,
     Terminal,
 }
 
@@ -280,9 +281,7 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             | ParkedWait::ParentRetry,
         ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
-        ParkedTurnState::Parked(ParkedWait::NestedRunnerDeadline) => {
-            Some(TurnWake::NestedRunnerDeadline)
-        }
+        ParkedTurnState::Parked(ParkedWait::OwnerDeadline) => Some(TurnWake::OwnerDeadline),
         ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {
             Some(TurnWake::Epoch(WakeSource::LaneIdle))
         }
@@ -301,5 +300,45 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
         ParkedTurnState::Quarantined | ParkedTurnState::Released | ParkedTurnState::Uncertain => {
             Some(TurnWake::Terminal)
         }
+    }
+}
+
+/// A parked receive's memory of the due root-polled owners it last saw (#656).
+///
+/// Every parked receive arms from the root's whole registry of polled owners, the same set the
+/// idle receive arms. A future deadline is armed as it is. A due one names work a parked pass
+/// may be fenced from: the turn's timer arrivals are ACKed, not delivered to the owners. So
+/// the due set is armed only when its identity moved since the last parked arm, like
+/// [`ReadyNow`]: a wake that left it unchanged was fruitless, and the owner then waits for its
+/// own deadline to move or for the turn to end.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DueOwnerGuard {
+    seen: Option<u64>,
+}
+
+impl DueOwnerGuard {
+    pub const fn new() -> Self {
+        Self { seen: None }
+    }
+
+    /// The (deadline, source) a parked receive arms from `owners`, the registry's
+    /// (next deadline, source) pairs at `now`, or `None` when it arms nothing.
+    pub fn select(&mut self, now: u64, owners: &[(Option<u64>, u64)]) -> Option<(u64, u64)> {
+        let armed = || owners.iter().filter_map(|&(deadline, source)| Some((deadline?, source)));
+        let due = armed()
+            .filter(|&(deadline, _)| deadline <= now)
+            .fold(None, |identity: Option<u64>, (deadline, source)| {
+                Some(
+                    [deadline, source].into_iter().fold(
+                        identity.unwrap_or(0xcbf2_9ce4_8422_2325),
+                        |hash, word| (hash ^ word).wrapping_mul(0x100_0000_01b3),
+                    ),
+                )
+            });
+        let fresh_due = due.is_some() && due != self.seen;
+        self.seen = due;
+        armed()
+            .filter(|&(deadline, _)| deadline > now || fresh_due)
+            .min_by_key(|&(deadline, _)| deadline)
     }
 }

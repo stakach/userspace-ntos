@@ -153,6 +153,8 @@ pub(super) struct ParkedTurns {
     rescan: bool,
     /// Polls taken, for the bounded receipt.
     wakes: u64,
+    /// The due root-polled owners the last parked receive saw (#656).
+    due_owners: nt_driver_start::DueOwnerGuard,
 }
 
 impl ParkedTurns {
@@ -164,6 +166,7 @@ impl ParkedTurns {
             wake: nt_driver_start::ParkedTurnWake::new(),
             rescan: false,
             wakes: 0,
+            due_owners: nt_driver_start::DueOwnerGuard::new(),
         }
     }
 
@@ -289,11 +292,11 @@ pub(super) unsafe fn release_root_add_device_turn(
     Ok(())
 }
 
-/// A parked AddDevice programs no timer of its own except in the one state no root event is
-/// known to end (#382): its CONNECT pump's empty child observation. That single-purpose shot
-/// is the only one programmed until the parent has settled, because general timer
-/// reconciliation may select an unrelated overdue source whose callback writes this retained
-/// bank. Nested pump ticks are already ACKed there.
+/// A parked AddDevice keeps one retry of its own, in the one state no root event is known to
+/// end (#382): its CONNECT pump's empty child observation. It publishes that deadline to the
+/// root's registry of polled owners, and its receive arms from the whole registry (#656).
+/// Arming only programs the shot: its arrival is ACKed into the turn, never delivered to an
+/// owner whose callback could write this retained bank. Nested pump ticks are ACKed there too.
 pub(super) unsafe fn prepare_parked_add_device_receive(
     current: &mut ParkedTurns,
     handler: &ExecNtHandler,
@@ -311,10 +314,10 @@ pub(super) unsafe fn prepare_parked_add_device_receive(
         }
     }
     if !nt_driver_start::arm_connect_child_retry_shot(awaiting_connect_child) {
-        // Every other parked state wakes on a message, the turn's wake record or a nested
-        // runner's deadline. A shot already programmed wakes the root once, harmlessly.
+        // Every other parked state wakes on a message, the turn's wake record or a polled
+        // owner's deadline. A shot already programmed wakes the root once, harmlessly.
         publish_connect_child_retry(u64::MAX);
-        return arm_root_receive(handler, ReceiveArm::Parked);
+        return arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners));
     }
     let now = monotonic_time_100ns();
     let deadline = match turn.retry_deadline(owner) {
@@ -326,8 +329,16 @@ pub(super) unsafe fn prepare_parked_add_device_receive(
         Err(_) => return false,
     };
     publish_connect_child_retry(deadline);
-    delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY)
-        && arm_root_receive(handler, ReceiveArm::Parked)
+    arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
+}
+
+/// A turn whose queued fence settled to `Retained` waits on its owner's native completion,
+/// which arrives on the root's endpoint. Its receive still arms the root's polled owners.
+pub(super) unsafe fn prepare_parked_retained_receive(
+    current: &mut ParkedTurns,
+    handler: &ExecNtHandler,
+) -> bool {
+    arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
 }
 
 /// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow
@@ -367,7 +378,7 @@ pub(super) unsafe fn queued_callback_turn_can_park(current: &ParkedTurns) -> boo
 /// completes. It programs no retry timer of its own (#382): its child's next Call wakes the
 /// root, a lane going idle or a callback settling advances the epochs its wake record compares,
 /// and a refused restore is retried after every root event (`settle_queued_fence_before_receive`).
-/// Only a time-gated nested runner its child step drives arms that runner's own deadline (#656).
+/// Its receive arms the root's polled owners, whose work raises no root event (#656).
 pub(super) unsafe fn prepare_parked_queued_callback_receive(
     current: &mut ParkedTurns,
     handler: &ExecNtHandler,
@@ -388,7 +399,7 @@ pub(super) unsafe fn prepare_parked_queued_callback_receive(
             return false;
         }
     }
-    arm_root_receive(handler, ReceiveArm::Parked)
+    arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
 }
 
 /// Synchronize the retained parent stack to the newest exact queue action before the current

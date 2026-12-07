@@ -3243,8 +3243,6 @@ const DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE: u64 = 67;
 const DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY: u64 = 68;
 /// Bounded shared ingress while an acknowledged Receive child waits for its page holder's Call.
 const DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL: u64 = 69;
-/// A parked root turn's wake for a time-gated nested runner's retry deadline (#656).
-const DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY: u64 = 70;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
