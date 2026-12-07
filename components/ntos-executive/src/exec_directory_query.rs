@@ -115,11 +115,10 @@ impl ExecNtHandler {
         let context = if restart {
             0
         } else {
-            let mut bytes = [0u8; 4];
-            if !self.xas_read(context_ptr, &mut bytes) {
-                return STATUS_ACCESS_VIOLATION;
+            match self.capture_user_u32(context_ptr) {
+                Ok(context) => context,
+                Err(status) => return status,
             }
-            u32::from_le_bytes(bytes)
         };
 
         let _transient = allocator::enter_transient();

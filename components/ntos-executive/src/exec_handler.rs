@@ -6999,11 +6999,13 @@ impl ExecNtHandler {
         }
 
         // The TARGET key: RootDirectory (usually the HKEY_USERS handle) + the leaf name (the SID).
-        let mut rd = [0u8; 8];
-        if target_oa == 0 || !self.xas_read(target_oa + 8, &mut rd) {
+        if target_oa == 0 {
             return 0xC000_0005; // STATUS_ACCESS_VIOLATION
         }
-        let root_dir = u64::from_le_bytes(rd);
+        let root_dir = match self.capture_user_u64(target_oa + 8) {
+            Ok(root_dir) => root_dir,
+            Err(status) => return status,
+        };
         let root_target = if root_dir == 0 {
             None
         } else {
@@ -9183,14 +9185,15 @@ impl ExecNtHandler {
         if record_ptr == 0 || context_ptr == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        let mut record = [0u8; EXCEPTION_RECORD_SIZE];
-        if !unsafe { self.xas_read(record_ptr, &mut record) } {
-            return STATUS_ACCESS_VIOLATION;
-        }
-        let mut context = [0u8; nt_thread_start::AMD64_CONTEXT_SIZE];
-        if !unsafe { self.xas_read(context_ptr, &mut context) } {
-            return STATUS_ACCESS_VIOLATION;
-        }
+        let record: [u8; EXCEPTION_RECORD_SIZE] = match unsafe { self.capture_user(record_ptr) } {
+            Ok(record) => record,
+            Err(status) => return status,
+        };
+        let context: [u8; nt_thread_start::AMD64_CONTEXT_SIZE] =
+            match unsafe { self.capture_user(context_ptr) } {
+                Ok(context) => context,
+                Err(status) => return status,
+            };
         let code = read_le_u32_at(&record, EXCEPTION_RECORD_CODE_OFFSET);
         let flags = read_le_u32_at(&record, EXCEPTION_RECORD_FLAGS_OFFSET);
         let chained_record = read_le_u64_at(&record, EXCEPTION_RECORD_RECORD_OFFSET);
@@ -12026,11 +12029,10 @@ impl ExecNtHandler {
             let Some(address) = handle_array.checked_add((index as u64) * 8) else {
                 return STATUS_ACCESS_VIOLATION;
             };
-            let mut bytes = [0u8; 8];
-            if !unsafe { self.xas_read(address, &mut bytes) } {
-                return STATUS_ACCESS_VIOLATION;
-            }
-            self.wait_capture_handles[index] = u64::from_le_bytes(bytes);
+            self.wait_capture_handles[index] = match unsafe { self.capture_user_u64(address) } {
+                Ok(handle) => handle,
+                Err(status) => return status,
+            };
         }
 
         for index in 0..count {
@@ -13232,9 +13234,11 @@ impl ExecNtHandler {
                 return status;
             }
         };
-        if raw_input_len != 0 && !self.xas_read(args[6], &mut input) {
-            self.write_current_iosb(iosb, STATUS_ACCESS_VIOLATION, 0);
-            return STATUS_ACCESS_VIOLATION;
+        if raw_input_len != 0 {
+            if let Err(status) = self.capture_user_into(args[6], &mut input) {
+                self.write_current_iosb(iosb, status, 0);
+                return status;
+            }
         }
         let mut output = match try_zeroed_transfer_buffer(raw_output_len) {
             Ok(output) => output,
@@ -13243,15 +13247,18 @@ impl ExecNtHandler {
                 return status;
             }
         };
-        let output_valid = raw_output_len == 0
-            || if nt_io_abi::ioctl::method(ioctl) == nt_io_abi::ioctl::METHOD_IN_DIRECT {
-                self.xas_read(args[8], &mut output)
-            } else {
-                self.probe_user_output(args[8], raw_output_len)
-            };
-        if !output_valid {
-            self.write_current_iosb(iosb, STATUS_ACCESS_VIOLATION, 0);
-            return STATUS_ACCESS_VIOLATION;
+        let output_captured = if raw_output_len == 0 {
+            Ok(())
+        } else if nt_io_abi::ioctl::method(ioctl) == nt_io_abi::ioctl::METHOD_IN_DIRECT {
+            self.capture_user_into(args[8], &mut output)
+        } else if self.probe_user_output(args[8], raw_output_len) {
+            Ok(())
+        } else {
+            Err(STATUS_ACCESS_VIOLATION)
+        };
+        if let Err(status) = output_captured {
+            self.write_current_iosb(iosb, status, 0);
+            return status;
         }
 
         let completion_port_suppressed =
@@ -13953,19 +13960,17 @@ impl ExecNtHandler {
         } else {
             None
         };
-        let mut offset_bytes = [0u8; 8];
-        let mut length_bytes = [0u8; 8];
-        if iosb == 0
-            || !self.probe_user_output(iosb, 16)
-            || args[5] == 0
-            || !self.xas_read(args[5], &mut offset_bytes)
-            || args[6] == 0
-            || !self.xas_read(args[6], &mut length_bytes)
-        {
+        if iosb == 0 || !self.probe_user_output(iosb, 16) || args[5] == 0 || args[6] == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        let byte_offset = u64::from_le_bytes(offset_bytes);
-        let length = u64::from_le_bytes(length_bytes);
+        let byte_offset = match self.capture_user_u64(args[5]) {
+            Ok(offset) => offset,
+            Err(status) => return status,
+        };
+        let length = match self.capture_user_u64(args[6]) {
+            Ok(length) => length,
+            Err(status) => return status,
+        };
         let key = nt_ulong_arg(args[7]);
         let fail_immediately = nt_boolean_arg(args[8]);
         let exclusive = nt_boolean_arg(args[9]);
@@ -14214,19 +14219,17 @@ impl ExecNtHandler {
                 return STATUS_ACCESS_DENIED;
             }
         }
-        let mut offset_bytes = [0u8; 8];
-        let mut length_bytes = [0u8; 8];
-        if iosb == 0
-            || !self.probe_user_output(iosb, 16)
-            || args[2] == 0
-            || !self.xas_read(args[2], &mut offset_bytes)
-            || args[3] == 0
-            || !self.xas_read(args[3], &mut length_bytes)
-        {
+        if iosb == 0 || !self.probe_user_output(iosb, 16) || args[2] == 0 || args[3] == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        let byte_offset = u64::from_le_bytes(offset_bytes);
-        let length = u64::from_le_bytes(length_bytes);
+        let byte_offset = match self.capture_user_u64(args[2]) {
+            Ok(offset) => offset,
+            Err(status) => return status,
+        };
+        let length = match self.capture_user_u64(args[3]) {
+            Ok(length) => length,
+            Err(status) => return status,
+        };
         let key = nt_ulong_arg(args[4]);
         let pid = match self.pm_pid_for_pi(self.pi) {
             Some(pid) => pid,
@@ -15903,11 +15906,13 @@ impl ExecNtHandler {
         if information & 3 != 0 {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        let mut encoded = [0u8; 4];
-        if information == 0 || !self.xas_read(information, &mut encoded) {
+        if information == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        let tls_index = u32::from_le_bytes(encoded);
+        let tls_index = match self.capture_user_u32(information) {
+            Ok(index) => index,
+            Err(status) => return status,
+        };
 
         let caller = match self.pm_pid_for_pi(self.pi) {
             Some(pid) => pid,
@@ -15934,7 +15939,27 @@ impl ExecNtHandler {
             Err(status) => return status,
         };
 
-        for (caller, teb) in tebs {
+        // Capture every thread's expansion array before the first cell is zeroed: a capture
+        // after a write could reissue the call.
+        let expansion_index = tls_index >= TLS_MINIMUM_AVAILABLE
+            && tls_index < TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS;
+        let mut expansion_arrays = alloc::vec::Vec::new();
+        if expansion_index {
+            if expansion_arrays.try_reserve_exact(tebs.len()).is_err() {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            for &(caller, teb) in &tebs {
+                if !self.validate_live_thread_teb(caller, teb) {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                match self.capture_user_u64(teb + nt_ntdll_layout::TEB_TLS_EXPANSION_SLOTS_OFFSET) {
+                    Ok(slots) => expansion_arrays.push(slots),
+                    Err(status) => return status,
+                }
+            }
+        }
+
+        for (index, (caller, teb)) in tebs.into_iter().enumerate() {
             if !self.validate_live_thread_teb(caller, teb) {
                 return STATUS_ACCESS_VIOLATION;
             }
@@ -15945,13 +15970,8 @@ impl ExecNtHandler {
                 if !self.xas_write_u64(slot, 0) {
                     return STATUS_ACCESS_VIOLATION;
                 }
-            } else if tls_index < TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS {
-                let mut expansion = [0u8; 8];
-                let expansion_slots = teb + nt_ntdll_layout::TEB_TLS_EXPANSION_SLOTS_OFFSET;
-                if !self.xas_read(expansion_slots, &mut expansion) {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                let expansion_slots = u64::from_le_bytes(expansion);
+            } else if expansion_index {
+                let expansion_slots = expansion_arrays[index];
                 if expansion_slots != 0 {
                     let Some(slot) = expansion_slots.checked_add(
                         u64::from(tls_index - TLS_MINIMUM_AVAILABLE)
@@ -16167,8 +16187,8 @@ impl ExecNtHandler {
                 return STATUS_DATATYPE_MISALIGNMENT;
             }
             let mut probe = [0u8; 0x30];
-            if !self.xas_read(information, &mut probe[..expected]) {
-                return STATUS_ACCESS_VIOLATION;
+            if let Err(status) = self.capture_user_into(information, &mut probe[..expected]) {
+                return status;
             }
         }
         if return_length != 0 && !self.probe_user_output(return_length, 4) {
@@ -18955,11 +18975,10 @@ impl ExecNtHandler {
                 system_time
             }
         } else {
-            let mut encoded = [0u8; 8];
-            if !self.xas_read(new_time, &mut encoded) {
-                return STATUS_ACCESS_VIOLATION;
-            }
-            let captured = i64::from_le_bytes(encoded);
+            let captured = match self.capture_user_u64(new_time) {
+                Ok(time) => time as i64,
+                Err(status) => return status,
+            };
             if captured < 0
                 || nt_time::validate_system_time(captured as u64)
                     == Err(nt_time::ClockError::InvalidSystemTime)
@@ -20126,10 +20145,13 @@ impl ExecNtHandler {
             Ok(size) => size as usize,
             Err(status) => return status,
         };
-        let mut guid = [0u8; 16];
-        if filter_guid == 0 || !self.xas_read(filter_guid, &mut guid) {
+        if filter_guid == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
+        let guid: [u8; 16] = match self.capture_user(filter_guid) {
+            Ok(guid) => guid,
+            Err(status) => return status,
+        };
         let links = match Self::pnp_query(
             nt_config_abi::pnp_query_kind::INTERFACE_LINKS,
             0,
@@ -20593,17 +20615,17 @@ impl ExecNtHandler {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
 
-        let mut mapping_bytes = [0u8; 16];
-        if mapping_pointer == 0 || !self.xas_read(mapping_pointer, &mut mapping_bytes) {
+        if mapping_pointer == 0 || privilege_set_length == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        let mut privilege_set_length_bytes = [0u8; 4];
-        if privilege_set_length == 0
-            || !self.xas_read(privilege_set_length, &mut privilege_set_length_bytes)
-        {
-            return STATUS_ACCESS_VIOLATION;
-        }
-        let captured_privilege_set_length = u32::from_le_bytes(privilege_set_length_bytes);
+        let mapping_bytes: [u8; 16] = match self.capture_user(mapping_pointer) {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        let captured_privilege_set_length = match self.capture_user_u32(privilege_set_length) {
+            Ok(length) => length,
+            Err(status) => return status,
+        };
         if captured_privilege_set_length != 0 {
             if privilege_set & 3 != 0 {
                 return STATUS_DATATYPE_MISALIGNMENT;
@@ -20768,10 +20790,10 @@ impl ExecNtHandler {
         {
             return STATUS_ACCESS_VIOLATION;
         }
-        let mut header = [0u8; HEADER_SIZE];
-        if !self.xas_read(required_set, &mut header) {
-            return STATUS_ACCESS_VIOLATION;
-        }
+        let header: [u8; HEADER_SIZE] = match self.capture_user(required_set) {
+            Ok(header) => header,
+            Err(status) => return status,
+        };
         let count = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
         let control = u32::from_le_bytes(header[4..8].try_into().unwrap());
         if count > MAX_PRIVILEGES {
@@ -20791,13 +20813,12 @@ impl ExecNtHandler {
 
         let mut required = [nt_security::PrivilegeAdjustment::default(); MAX_PRIVILEGES];
         for (index, entry) in required[..count].iter_mut().enumerate() {
-            let mut encoded = [0u8; ENTRY_SIZE];
-            if !self.xas_read(
+            let encoded: [u8; ENTRY_SIZE] = match self.capture_user(
                 required_set + HEADER_SIZE as u64 + index as u64 * ENTRY_SIZE as u64,
-                &mut encoded,
             ) {
-                return STATUS_ACCESS_VIOLATION;
-            }
+                Ok(encoded) => encoded,
+                Err(status) => return status,
+            };
             entry.luid.low = u32::from_le_bytes(encoded[0..4].try_into().unwrap());
             entry.luid.high = i32::from_le_bytes(encoded[4..8].try_into().unwrap());
             entry.attributes = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
@@ -22536,19 +22557,19 @@ impl ExecNtHandler {
 
         let mut level = nt_security::SecurityImpersonationLevel::Anonymous;
         if args[2] != 0 {
-            let mut oa = [0u8; 48];
-            if !self.xas_read(args[2], &mut oa) {
-                return STATUS_ACCESS_VIOLATION;
-            }
+            let oa: [u8; 48] = match self.capture_user(args[2]) {
+                Ok(oa) => oa,
+                Err(status) => return status,
+            };
             if u32::from_le_bytes(oa[0..4].try_into().unwrap()) != 48 {
                 return STATUS_INVALID_PARAMETER;
             }
             let qos = u64::from_le_bytes(oa[40..48].try_into().unwrap());
             if qos != 0 {
-                let mut captured = [0u8; 12];
-                if !self.xas_read(qos, &mut captured) {
-                    return STATUS_ACCESS_VIOLATION;
-                }
+                let captured: [u8; 12] = match self.capture_user(qos) {
+                    Ok(captured) => captured,
+                    Err(status) => return status,
+                };
                 if u32::from_le_bytes(captured[0..4].try_into().unwrap()) != 12 {
                     return STATUS_INVALID_PARAMETER;
                 }
@@ -22657,12 +22678,13 @@ impl ExecNtHandler {
         // `nt_duplicate_token` does. An absent OA / QoS leaves the level Anonymous.
         let mut level = nt_security::SecurityImpersonationLevel::Anonymous;
         if object_attributes != 0 {
-            let mut oa = [0u8; 48];
-            if !self.xas_read(object_attributes, &mut oa) {
-                SE_CREATE_TOKEN_LAST_STATUS
-                    .store(STATUS_ACCESS_VIOLATION as u64, Ordering::Relaxed);
-                return STATUS_ACCESS_VIOLATION;
-            }
+            let oa: [u8; 48] = match self.capture_user(object_attributes) {
+                Ok(oa) => oa,
+                Err(status) => {
+                    SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                    return status;
+                }
+            };
             if u32::from_le_bytes(oa[0..4].try_into().unwrap()) != 48 {
                 SE_CREATE_TOKEN_LAST_STATUS
                     .store(STATUS_INVALID_PARAMETER as u64, Ordering::Relaxed);
@@ -22670,12 +22692,13 @@ impl ExecNtHandler {
             }
             let qos = u64::from_le_bytes(oa[40..48].try_into().unwrap());
             if qos != 0 {
-                let mut captured = [0u8; 12];
-                if !self.xas_read(qos, &mut captured) {
-                    SE_CREATE_TOKEN_LAST_STATUS
-                        .store(STATUS_ACCESS_VIOLATION as u64, Ordering::Relaxed);
-                    return STATUS_ACCESS_VIOLATION;
-                }
+                let captured: [u8; 12] = match self.capture_user(qos) {
+                    Ok(captured) => captured,
+                    Err(status) => {
+                        SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                        return status;
+                    }
+                };
                 level = match nt_security::SecurityImpersonationLevel::try_from(u32::from_le_bytes(
                     captured[4..8].try_into().unwrap(),
                 )) {
@@ -22789,8 +22812,8 @@ impl ExecNtHandler {
             );
             SE_CREATE_TOKEN_TYPE.store(token_type as u64, Ordering::Relaxed);
             SE_CREATE_TOKEN_SOURCE_NAME.store(source_name, Ordering::Relaxed);
-            let mut handle_out = [0u8; 8];
-            if self.xas_read(out, &mut handle_out) {
+            // The handle is already written: read it back by inspection, never a page-in.
+            if let Ok(handle_out) = self.inspect_user::<8>(out) {
                 SE_CREATE_TOKEN_HANDLE.store(u64::from_le_bytes(handle_out), Ordering::Relaxed);
             }
             print_str(b"[se-token] NtCreateToken minted pi=");
@@ -23037,10 +23060,7 @@ impl ExecNtHandler {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         self.probe_user_input(message, PORT_MESSAGE_HEADER_LEN)?;
-        let mut header = [0u8; PORT_MESSAGE_HEADER_LEN];
-        if !self.xas_read(message, &mut header) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
+        let header: [u8; PORT_MESSAGE_HEADER_LEN] = self.capture_user(message)?;
         Ok((
             u64::from_le_bytes(header[8..16].try_into().unwrap()),
             u64::from_le_bytes(header[16..24].try_into().unwrap()),
@@ -23163,10 +23183,10 @@ impl ExecNtHandler {
         if let Err(status) = self.probe_user_input(qos_pointer, QOS_SIZE) {
             return status;
         }
-        let mut qos_bytes = [0u8; QOS_SIZE];
-        if !self.xas_read(qos_pointer, &mut qos_bytes) {
-            return STATUS_ACCESS_VIOLATION;
-        }
+        let qos_bytes: [u8; QOS_SIZE] = match self.capture_user(qos_pointer) {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
         let qos = match nt_security::SecurityQualityOfService::from_native_bytes(&qos_bytes) {
             Ok(qos) => qos,
             Err(status) => return status,
@@ -23369,11 +23389,13 @@ impl ExecNtHandler {
         if nt_ulong_arg(args[3]) as usize != 8 {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        let mut captured = [0u8; 8];
-        if args[2] == 0 || !self.xas_read(args[2], &mut captured) {
+        if args[2] == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        let token_handle = u64::from_le_bytes(captured);
+        let token_handle = match self.capture_user_u64(args[2]) {
+            Ok(handle) => handle,
+            Err(status) => return status,
+        };
         let caller_pid = match self.pm_pid_for_pi(self.pi) {
             Some(pid) => pid,
             None => return nt_process::STATUS_INVALID_HANDLE,
@@ -23424,10 +23446,10 @@ impl ExecNtHandler {
         if address & 3 != 0 {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
-        let mut header = [0u8; TOKEN_GROUPS_HEADER_SIZE];
-        if address == 0 || !self.xas_read(address, &mut header) {
+        if address == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
+        let header: [u8; TOKEN_GROUPS_HEADER_SIZE] = self.capture_user(address)?;
         let count = u32::from_le_bytes(header[..4].try_into().unwrap());
         let groups_address = address
             .checked_add(nt_security::TOKEN_GROUPS_ARRAY_OFFSET)
@@ -23445,10 +23467,10 @@ impl ExecNtHandler {
         if address & 3 != 0 {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
-        let mut header = [0u8; TOKEN_PRIVILEGES_HEADER_SIZE];
-        if address == 0 || !self.xas_read(address, &mut header) {
+        if address == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
+        let header: [u8; TOKEN_PRIVILEGES_HEADER_SIZE] = self.capture_user(address)?;
         let count = u32::from_le_bytes(header[..4].try_into().unwrap());
         let privileges_address = address
             .checked_add(nt_security::TOKEN_PRIVILEGES_ARRAY_OFFSET)
@@ -23755,8 +23777,8 @@ impl ExecNtHandler {
         }
 
         let mut captured = [0u8; 8];
-        if !self.xas_read(information, &mut captured[..plan.fixed_length]) {
-            return STATUS_ACCESS_VIOLATION;
+        if let Err(status) = self.capture_user_into(information, &mut captured[..plan.fixed_length]) {
+            return status;
         }
         let token_id = match self.token_id_for_handle(args[0], plan.required_access) {
             Ok(token) => token,
@@ -23842,15 +23864,15 @@ impl ExecNtHandler {
                 }
                 let mut entries = [(0u32, 0u8); nt_security::TOKEN_AUDIT_CATEGORY_COUNT];
                 for (index, entry) in entries[..count].iter_mut().enumerate() {
-                    let mut bytes = [0u8; AUDIT_POLICY_ENTRY_SIZE];
                     let Some(entry_address) = information.checked_add(4).and_then(|address| {
                         address.checked_add((index * AUDIT_POLICY_ENTRY_SIZE) as u64)
                     }) else {
                         return STATUS_ACCESS_VIOLATION;
                     };
-                    if !self.xas_read(entry_address, &mut bytes) {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
+                    let bytes: [u8; AUDIT_POLICY_ENTRY_SIZE] = match self.capture_user(entry_address) {
+                        Ok(bytes) => bytes,
+                        Err(status) => return status,
+                    };
                     *entry = (u32::from_le_bytes(bytes[..4].try_into().unwrap()), bytes[4]);
                 }
                 let audit_policy =
@@ -26914,8 +26936,8 @@ impl ExecNtHandler {
             return nt_process::STATUS_INSUFFICIENT_RESOURCES;
         }
         bytes.resize(length, 0);
-        if !self.xas_read(args[1], &mut bytes) {
-            return STATUS_ACCESS_VIOLATION;
+        if let Err(status) = self.capture_user_into(args[1], &mut bytes) {
+            return status;
         }
         let mut members = alloc::vec::Vec::new();
         if members.try_reserve_exact(count).is_err() {
@@ -27180,8 +27202,8 @@ impl ExecNtHandler {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
         let mut input = [0u8; nt_process::job_abi::EXTENDED_LIMIT_SIZE];
-        if !self.xas_read(args[2], &mut input[..length]) {
-            return STATUS_ACCESS_VIOLATION;
+        if let Err(status) = self.capture_user_into(args[2], &mut input[..length]) {
+            return status;
         }
         match class {
             nt_process::job_abi::JobInformationClass::BasicLimit => {
@@ -28644,11 +28666,8 @@ impl ExecNtHandler {
         length: usize,
     ) -> Result<alloc::vec::Vec<u8>, u32> {
         nt_io_manager::capture_buffered_set_information(kind, length, |buffer| {
-            if self.xas_read(input, buffer) {
-                Ok(())
-            } else {
-                Err(nt_status::NtStatus::ACCESS_VIOLATION)
-            }
+            self.capture_user_into(input, buffer)
+                .map_err(|status| nt_status::NtStatus(status as i32))
         })
         .map_err(|error| {
             error
@@ -28945,15 +28964,13 @@ impl ExecNtHandler {
     }
 
     unsafe fn capture_set_volume_information(
-        &self,
+        &mut self,
         input: u64,
         length: usize,
         information_class: u32,
     ) -> Result<alloc::vec::Vec<u8>, u32> {
         let mut captured = try_zeroed_transfer_buffer(length)?;
-        if !self.xas_read(input, &mut captured) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
+        self.capture_user_into(input, &mut captured)?;
         if !nt_io_manager::validate_set_volume_information(information_class, &captured) {
             return Err(STATUS_INVALID_PARAMETER);
         }
@@ -30401,10 +30418,10 @@ impl ExecNtHandler {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 
-        let mut header = [0u8; 4];
-        if !self.xas_read(reqmsg, &mut header) {
-            return STATUS_ACCESS_VIOLATION;
-        }
+        let header: [u8; 4] = match self.capture_user(reqmsg) {
+            Ok(header) => header,
+            Err(status) => return status,
+        };
         let Some(total_len) = nt_lpc_abi::port_message_total_length(header).map(|len| len as u64)
         else {
             return STATUS_INVALID_PARAMETER;
@@ -30417,7 +30434,9 @@ impl ExecNtHandler {
         }
         let mut storage = [0u8; nt_lpc_abi::PORT_MESSAGE_MAX_LEN];
         let request = &mut storage[..total_len as usize];
-        if !self.xas_read(reqmsg, request) { return STATUS_ACCESS_VIOLATION; }
+        if let Err(status) = self.capture_user_into(reqmsg, request) {
+            return status;
+        }
         let Ok(mut command) = nt_srm_message::decode_request(request, max_message as usize) else {
             return STATUS_INVALID_PARAMETER;
         };
@@ -31396,19 +31415,13 @@ impl ExecNtHandler {
         if qos_pointer == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        let mut qos = [0u8; QOS_SIZE];
-        if !self.xas_read(qos_pointer, &mut qos) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
+        let qos: [u8; QOS_SIZE] = self.capture_user(qos_pointer)?;
 
         let mut server_sid = [0u8; 68];
         let server_sid = if server_sid_pointer == 0 {
             None
         } else {
-            let mut header = [0u8; 8];
-            if !self.xas_read(server_sid_pointer, &mut header) {
-                return Err(STATUS_ACCESS_VIOLATION);
-            }
+            let header: [u8; 8] = self.capture_user(server_sid_pointer)?;
             let length = 8usize
                 .checked_add(
                     (header[1] as usize)
@@ -31418,8 +31431,8 @@ impl ExecNtHandler {
                 .filter(|&length| length <= server_sid.len())
                 .ok_or(nt_security::STATUS_INVALID_SID)?;
             server_sid[..8].copy_from_slice(&header);
-            if length > 8 && !self.xas_read(server_sid_pointer + 8, &mut server_sid[8..length]) {
-                return Err(STATUS_ACCESS_VIOLATION);
+            if length > 8 {
+                self.capture_user_into(server_sid_pointer + 8, &mut server_sid[8..length])?;
             }
             Some(&server_sid[..length])
         };
@@ -31485,11 +31498,6 @@ impl ExecNtHandler {
                 Ok(view) => view,
                 Err(status) => return status,
             };
-        if max_message_length_ptr != 0
-            && !self.xas_write_u32(max_message_length_ptr, max_message_length)
-        {
-            return STATUS_ACCESS_VIOLATION;
-        }
         let connector_view =
             match self.capture_lpc_port_view(self.pi, self.current_user_memory, clientview_ptr) {
                 Ok(view) => view,
@@ -31500,20 +31508,25 @@ impl ExecNtHandler {
             if conninfo_ptr == 0 || conninfo_len_ptr == 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            let mut length = [0u8; 4];
-            if !self.xas_read(conninfo_len_ptr, &mut length) {
-                return STATUS_ACCESS_VIOLATION;
-            }
-            let length = u32::from_le_bytes(length) as usize;
+            let length = match self.capture_user_u32(conninfo_len_ptr) {
+                Ok(length) => length as usize,
+                Err(status) => return status,
+            };
             if length > nt_port_core::MAX_CONNINFO {
                 return STATUS_INVALID_PARAMETER;
             }
             connection_info.resize(length, 0);
-            if !connection_info.is_empty()
-                && !self.xas_read(conninfo_ptr, connection_info.as_mut_slice())
-            {
-                return STATUS_ACCESS_VIOLATION;
+            if !connection_info.is_empty() {
+                if let Err(status) = self.capture_user_into(conninfo_ptr, &mut connection_info) {
+                    return status;
+                }
             }
+        }
+        // Every input is captured: only now write the first output.
+        if max_message_length_ptr != 0
+            && !self.xas_write_u32(max_message_length_ptr, max_message_length)
+        {
+            return STATUS_ACCESS_VIOLATION;
         }
         if let Err(status) = self.reserve_lpc_connection_storage() {
             return status;
@@ -33252,8 +33265,10 @@ impl ExecNtHandler {
         let with_handle_list =
             self.current_service_number == nt_syscall_abi::NT_CREATE_PROCESS_EX_WITH_HANDLE_LIST_SSN;
         let decoded = if with_handle_list {
-            nt_process::decode_process_create_with_handle_list(args, |va, out| {
-                unsafe { self.xas_read(va, out) }
+            self.capture_client(|memory| {
+                nt_process::decode_process_create_with_handle_list(args, |va, out| {
+                    nt_security::ClientMemory::read(memory, va, out)
+                })
             })
         } else {
             nt_process::decode_process_create_input(args, !legacy)

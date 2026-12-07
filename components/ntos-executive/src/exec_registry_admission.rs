@@ -120,10 +120,10 @@ impl ExecNtHandler {
         {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        let mut attributes = [0u8; 48];
-        if args[2] == 0 || !self.xas_read(args[2], &mut attributes) {
+        if args[2] == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
+        let attributes: [u8; 48] = self.capture_user(args[2])?;
         if u32::from_le_bytes(attributes[..4].try_into().unwrap()) != 48 {
             return Err(STATUS_INVALID_PARAMETER);
         }

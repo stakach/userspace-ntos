@@ -8,7 +8,7 @@
 use std::{fs, path::Path};
 
 /// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 68;
+const REMAINING_UNPREPARED_READS: usize = 21;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -195,4 +195,74 @@ fn handle_service_inline_captures_are_prepared() {
     let last_capture = query.rfind("self.capture_user::<4>(").expect("captures");
     let first_write = query.find("self.xas_write_buf(").expect("writes");
     assert!(last_capture < first_write, "a capture after a write could reissue the query");
+}
+
+/// S4a: the token, access-check, privilege, impersonation, secure LPC and SRM services capture
+/// their inputs through the prepared reader before their first effect.
+#[test]
+fn security_and_lpc_service_captures_are_prepared() {
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    for declaration in [
+        "fn nt_access_check_common(", "fn nt_privilege_check(", "fn nt_duplicate_token(",
+        "fn nt_create_token(", "fn read_port_message_identity(", "fn nt_impersonate_thread(",
+        "fn nt_set_thread_impersonation_token(", "fn capture_token_groups_input(",
+        "fn capture_token_privileges_input(", "fn nt_set_information_token(",
+        "fn service_srm_request_reply(", "fn validate_secure_lpc_connect(",
+        "fn secure_lpc_client_connect(",
+    ] {
+        let body = function(handler, declaration);
+        assert!(!body.contains("xas_read("), "{declaration} copies through an unprepared alias");
+        assert!(body.contains("self.capture_user"), "{declaration} captures through the prepared reader");
+    }
+    // NtCreateToken has written the handle before its receipt reads it back.
+    let create = function(handler, "fn nt_create_token(");
+    let insert = create.find("self.insert_owned_token_handle(").expect("handle insert");
+    let receipt = create.find("self.inspect_user::<8>(out)").expect("handle receipt inspect");
+    assert!(insert < receipt, "a read after the handle write must not name a page-in");
+    // NtSecureConnectPort captures the connection information before its first output.
+    let connect = function(handler, "fn secure_lpc_client_connect(");
+    let capture = connect.find("self.capture_user_into(conninfo_ptr,").expect("conninfo capture");
+    let write = connect.find("self.xas_write_u32(max_message_length_ptr,").expect("output write");
+    assert!(capture < write, "a capture after a write could reissue the connect");
+}
+
+/// S4b: the file, thread, process, job, registry, wait and delay services capture their inputs
+/// through the prepared reader.
+#[test]
+fn file_thread_process_and_wait_captures_are_prepared() {
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let src = |name: &str| {
+        fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/ntos-executive/src").join(name),
+        )
+        .unwrap()
+    };
+    let (registry, delay, directory, file_set) = (
+        src("exec_registry_admission.rs"),
+        src("delay_execution_capture.rs"),
+        src("exec_directory_query.rs"),
+        src("exec_hosted_file_set.rs"),
+    );
+    for (source, declaration) in [
+        (handler, "fn nt_load_key_ex("), (handler, "fn nt_raise_exception("),
+        (handler, "fn begin_multiple_object_wait("), (handler, "fn nt_device_io_control_file_service("),
+        (handler, "fn nt_lock_file_service("), (handler, "fn nt_unlock_file_service("),
+        (handler, "fn nt_set_thread_zero_tls_cell("), (handler, "fn nt_query_information_thread("),
+        (handler, "fn nt_set_system_time("), (handler, "fn pnp_control_interface_device_list("),
+        (handler, "fn nt_create_job_set("), (handler, "fn nt_set_information_job_object("),
+        (handler, "fn capture_buffered_set_information("),
+        (handler, "fn capture_set_volume_information("), (handler, "fn nt_create_process_service("),
+        (&registry, "fn capture_hosted_registry_publication("),
+        (&delay, "fn capture_delay_execution("), (&directory, "fn nt_query_directory_object("),
+        (&file_set, "fn set_hosted_file_information("),
+    ] {
+        let body = function(source, declaration);
+        assert!(!body.contains("xas_read("), "{declaration} copies through an unprepared alias");
+        assert!(body.contains("self.capture_"), "{declaration} captures through the prepared reader");
+    }
+    // ThreadZeroTlsCell captures every thread's expansion array before it zeroes a cell.
+    let zero = function(handler, "fn nt_set_thread_zero_tls_cell(");
+    let last_capture = zero.rfind("self.capture_user_u64(").expect("expansion capture");
+    let first_write = zero.find("self.xas_write_u64(").expect("cell write");
+    assert!(last_capture < first_write, "a capture after a write could reissue the call");
 }
