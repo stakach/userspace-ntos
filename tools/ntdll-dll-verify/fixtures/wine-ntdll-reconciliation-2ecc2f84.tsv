@@ -372,5 +372,5 @@ wcscpy_s	cdecl	ptr,long,wstr	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,wstr	
 wcsncat_s	cdecl	wstr,long,wstr,long	-	-	C6-memory-string	ntdll	wine-spec	wstr,long,wstr,long	i32	implemented
 wcsncpy_s	cdecl	ptr,long,wstr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,wstr,long	i32	implemented
 wcsnlen	cdecl	ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long	usize	implemented
-wcstok	cdecl	wstr,wstr	-	-	C6-memory-string	ntdll	wine-spec	wstr,wstr	ptr	planned
+wcstok	cdecl	wstr,wstr	-	-	C6-memory-string	ntdll	wine-spec	wstr,wstr	ptr	implemented
 wcstok_s	cdecl	wstr,wstr,ptr	-	-	C6-memory-string	ntdll	wine-spec	wstr,wstr,ptr	ptr	implemented

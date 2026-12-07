@@ -119,6 +119,32 @@ pub unsafe extern "C" fn wcstok_s(
     unsafe { safe::strtok_s(str, delim, context) }
 }
 
+/// `wcstok(str, delim) -> wchar_t*`: `wcstok_s` over the calling thread's reserved slot.
+///
+/// # Safety
+/// `str` is null or a writable NUL-terminated string; `delim` is null or NUL-terminated.
+#[export_name = "wcstok"]
+pub unsafe extern "C" fn wcstok(str: *mut u16, delim: *const u16) -> *mut u16 {
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    {
+        let teb: u64;
+        // SAFETY: gs:[0x30] is the calling thread's TEB self pointer.
+        unsafe {
+            core::arch::asm!(
+                "mov {}, gs:[0x30]",
+                out(reg) teb,
+                options(nostack, preserves_flags, readonly)
+            )
+        };
+        unsafe { safe::wcstok(str, delim, teb) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
+    {
+        let _ = (str, delim);
+        core::ptr::null_mut()
+    }
+}
+
 #[used]
 pub static SAFE_STRINGS_EXPORT_ANCHOR_FN: unsafe extern "C" fn() = safe_strings_export_anchor;
 
@@ -142,5 +168,6 @@ pub unsafe extern "C" fn safe_strings_export_anchor() {
         wcsnlen as *const () as usize,
         strtok_s as *const () as usize,
         wcstok_s as *const () as usize,
+        wcstok as *const () as usize,
     ]);
 }

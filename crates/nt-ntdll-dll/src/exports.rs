@@ -151,6 +151,12 @@ struct FlsBitmapHeader {
 
 const _: [(); 16] = [(); core::mem::size_of::<FlsBitmapHeader>()];
 
+static mut TLS_BITMAP_HEADER: nt_ntdll::loader::process_tls::RtlBitmapHeader =
+    nt_ntdll::loader::process_tls::RtlBitmapHeader::EMPTY;
+
+static mut TLS_EXPANSION_BITMAP_HEADER: nt_ntdll::loader::process_tls::RtlBitmapHeader =
+    nt_ntdll::loader::process_tls::RtlBitmapHeader::EMPTY;
+
 static mut FLS_BITMAP_HEADER: FlsBitmapHeader = FlsBitmapHeader {
     size_of_bitmap: 128,
     _padding: 0,
@@ -9443,6 +9449,13 @@ pub(crate) unsafe fn ldr_publish_process_locks(peb: u64) -> NtStatus {
             core::ptr::write_unaligned((peb + 0x340) as *mut [u32; 4], [1, 0, 0, 0]);
             (*fls_bitmap_header_ptr()).buffer = peb + 0x340;
             core::ptr::write_unaligned((peb + 0x338) as *mut u64, fls_bitmap_header_ptr() as u64);
+            // ReactOS ldrinit.c:1983-2002 and Wine loader.c:4471-4481 own both TLS bitmaps here,
+            // before any DLL can call TlsAlloc; this also reserves ntdll's CRT slots.
+            nt_ntdll::loader::process_tls::publish_process_tls_bitmaps(
+                peb as *mut u8,
+                core::ptr::addr_of_mut!(TLS_BITMAP_HEADER),
+                core::ptr::addr_of_mut!(TLS_EXPANSION_BITMAP_HEADER),
+            );
         }
     }
     STATUS_SUCCESS

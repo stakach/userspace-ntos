@@ -299,6 +299,18 @@ pub unsafe fn strtok_s<T: CrtUnit>(str: *mut T, delim: *const T, context: *mut *
     token
 }
 
+/// Legacy `wcstok`: [`strtok_s`] over the calling thread's reserved resume slot, as Wine's msvcrt
+/// does with its per-thread data.
+///
+/// # Safety
+/// As for [`strtok_s`]; `teb` is the calling thread's TEB.
+pub unsafe fn wcstok(str: *mut u16, delim: *const u16, teb: u64) -> *mut u16 {
+    use crate::loader::process_tls::{crt_tls_slot, CRT_WCSTOK_TLS_INDEX};
+    let context = crt_tls_slot(teb, CRT_WCSTOK_TLS_INDEX) as *mut *mut u16;
+    // SAFETY: caller contract; the slot is reserved for this state on every thread.
+    unsafe { strtok_s(str, delim, context) }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
