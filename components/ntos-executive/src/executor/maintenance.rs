@@ -451,8 +451,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                            lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
@@ -473,8 +473,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                        lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             // Retained waits for the next root event; only Blocked exits.
@@ -484,8 +484,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                        lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             // An uncertain child quarantines its own queue row and settles (#628). Blocked
@@ -588,8 +588,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                                lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Retained => {
@@ -599,8 +599,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                                lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Blocked => {
@@ -620,8 +620,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                                lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Retained => {
@@ -631,8 +631,8 @@ pub(super) unsafe fn maintain(
                         ) {
                             QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                             QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                                lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                                lp, native_ingress_request, turn),
                         }
                     }
                     ConnectPumpSettlement::Blocked => {
@@ -756,8 +756,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                            lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 // Retained waits for the next root event; only Blocked exits.
@@ -767,8 +767,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                            lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 ConnectPumpSettlement::Blocked => {
@@ -803,8 +803,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                            lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 // Retained waits for the next root event; only Blocked exits.
@@ -814,8 +814,8 @@ pub(super) unsafe fn maintain(
                     ) {
                         QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                            lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                            lp, native_ingress_request, turn),
                     };
                 }
                 ConnectPumpSettlement::Blocked => {
@@ -1104,8 +1104,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => unreachable!(),
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                        lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             ConnectPumpSettlement::RetryableRestore => {
@@ -1114,8 +1114,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => unreachable!(),
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                        lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             // Retained waits for the next root event; only Blocked exits.
@@ -1125,8 +1125,8 @@ pub(super) unsafe fn maintain(
                 ) {
                     QueuedCallbackPark::Retry => unreachable!(),
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit => return admit_parked_turn_call(
-                        lp, native_ingress_request, nt_driver_start::ParkedTurn::QueuedCallback),
+                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
+                        lp, native_ingress_request, turn),
                 };
             }
             ConnectPumpSettlement::Blocked => {
@@ -1619,7 +1619,7 @@ pub(super) unsafe fn maintain(
                         return ControlFlow::Break(Turn::Next);
                     }
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit => unreachable!("the returned Call was consumed"),
+                    QueuedCallbackPark::Admit(_) => unreachable!("the returned Call was consumed"),
                 }
             }
             Action::SettleFirst => unreachable!("receive_child_root_action settles first"),

@@ -389,7 +389,7 @@ pub(super) enum QueuedCallbackPark {
     Turn(Turn),
     /// The current Call is unrelated to the parked turn and runs now (#382). The caller admits
     /// it as the ordinary loop would; the parked parent keeps its Reply, banks and lane.
-    Admit,
+    Admit(nt_driver_start::ParkedTurn),
 }
 
     // A retained queued callback is an independent root parent. Its exact queue selector
@@ -454,7 +454,8 @@ pub(super) unsafe fn park_queued_callback_root_receive(
                     defer_hosted_delivery_for_queued_callback(reply, msg.badge, &permit)
             } else {
                 match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
-                    nt_driver_start::ParkedTurnCall::Admit => return QueuedCallbackPark::Admit,
+                    nt_driver_start::ParkedTurnCall::Admit =>
+                        return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::QueuedCallback),
                     // Its ingress row delivers it again once that gate clears.
                     nt_driver_start::ParkedTurnCall::Defer =>
                         crate::spawn_hosts::shared_ingress::owner::runtime::
@@ -527,8 +528,11 @@ pub(super) unsafe fn wait_retained_settlement(
         );
     }
     if let Some(turn) = ingress.parked_turns.add_device() {
+        // A Call delivered meanwhile runs under the AddDevice turn's policy (#420), as in the
+        // turn's own pass. Returning it to its row would not hold it: the next receive would
+        // deliver it again and the root would never block (#382).
         use crate::spawn_hosts::shared_ingress::owner::runtime::{
-            current_unexecuted_hosted_delivery, defer_hosted_delivery_for_add_device,
+            current_unexecuted_hosted_delivery, defer_hosted_delivery,
             CurrentUnexecutedHostedDelivery as Delivery,
         };
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
@@ -537,19 +541,26 @@ pub(super) unsafe fn wait_retained_settlement(
             else { current_unexecuted_hosted_delivery(reply, msg.badge) };
         match delivery {
             Delivery::Exact => {
-                let Some(permit) = ParkedRootAddDevicePermit::retained(turn, nt_handler) else {
+                if ParkedRootAddDevicePermit::retained(turn, nt_handler).is_none() {
                     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     exit.stop_ssn = 0;
                     exit.record(b"retained-add-device-parent");
                     return QueuedCallbackPark::Turn(Turn::Exit);
-                };
-                if defer_hosted_delivery_for_add_device(reply, msg.badge, &permit).is_err() {
-                    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    exit.stop_ssn = 0;
-                    exit.record(b"retained-add-device-ingress-defer");
-                    return QueuedCallbackPark::Turn(Turn::Exit);
                 }
-                *root_event_consumed = true;
+                match parked_turn_call(msg, nt_driver_start::ParkedTurn::AddDevice) {
+                    nt_driver_start::ParkedTurnCall::Admit =>
+                        return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::AddDevice),
+                    // The root's own deferrals hold the row until their gate clears.
+                    nt_driver_start::ParkedTurnCall::Defer => {
+                        if defer_hosted_delivery(reply, msg.badge).is_err() {
+                            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                            exit.stop_ssn = 0;
+                            exit.record(b"retained-add-device-ingress-defer");
+                            return QueuedCallbackPark::Turn(Turn::Exit);
+                        }
+                        *root_event_consumed = true;
+                    }
+                }
             }
             Delivery::ChangedReply | Delivery::Refused => {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -573,7 +584,8 @@ pub(super) unsafe fn wait_retained_settlement(
         match delivery {
             Delivery::Exact => {
                 match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
-                    nt_driver_start::ParkedTurnCall::Admit => return QueuedCallbackPark::Admit,
+                    nt_driver_start::ParkedTurnCall::Admit =>
+                        return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::QueuedCallback),
                     nt_driver_start::ParkedTurnCall::Defer => {
                         if defer_hosted_delivery(reply, msg.badge).is_err() {
                             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;

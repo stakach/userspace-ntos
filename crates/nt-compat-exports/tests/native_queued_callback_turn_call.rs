@@ -4,7 +4,9 @@
 //! selected Receive child still returns to its exact ingress owner under the callback permit.
 //!
 //! A callback still unsettled but unable to park (a `Retained` settlement) applies the same
-//! policy to a Call delivered meanwhile, so the root's next receive cannot replace it.
+//! policy to a Call delivered meanwhile, so the root's next receive cannot replace it. So does
+//! a `Retained` settlement under a parked AddDevice turn: a Call it returned to its row would be
+//! delivered again by the very next receive, and the root would spin without blocking.
 //!
 //! Compile the production `park_queued_callback_root_receive`, `wait_retained_settlement` and
 //! their Call policy helper with only the physical receive, ingress-owner and turn-owner
@@ -56,7 +58,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 9 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 11 passed"), "every case ran:\n{stdout}");
 }
 
 const ARRIVAL: &str = "pub enum RootArrival { Timer { now: u64 }, Irq }";
@@ -77,7 +79,8 @@ const CALLBACK: u64 = 7;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QueuedCallbackPark { Retry, Turn(Turn), Admit }
+enum QueuedCallbackPark { Retry, Turn(Turn), Admit(ParkedTurn) }
+use nt_driver_start::ParkedTurn;
 struct Message { badge: u64, mi: u64, m0: u64, m1: u64, m2: u64, m3: u64 }
 struct QueuedTurn;
 impl QueuedTurn {
@@ -88,7 +91,7 @@ impl QueuedTurn {
 struct ParkedTurns { queued: QueuedTurn }
 impl ParkedTurns {
     fn queued_callback_top_mut(&mut self) -> Option<&mut QueuedTurn> { Some(&mut self.queued) }
-    fn add_device(&self) -> Option<&()> { None }
+    fn add_device(&self) -> Option<&()> { state().add_device.then_some(&()) }
     fn queued_callbacks(&self) -> &[()] { &[] }
 }
 struct Ingress { parked_turns: ParkedTurns, fault_ep: u64 }
@@ -113,10 +116,11 @@ struct State {
     can_park: bool,
     unsettled: bool,
     delivery: u8,
+    add_device: bool,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     effects: Vec::new(), win32k_busy: false, owns_volume: false, child_selected: false,
-    can_park: true, unsettled: true, delivery: 1,
+    can_park: true, unsettled: true, delivery: 1, add_device: false,
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -141,10 +145,14 @@ unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, permit: &ParkedR
 unsafe fn prepare_parked_queued_callback_receive(_: &mut ParkedTurns) -> bool { true }
 fn trace_retained_settlement_wait(_: bool, _: bool) {}
 unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { state().can_park }
-fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { panic!("no AddDevice turn") }
+fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool {
+    assert!(state().add_device); effect("prepare-add-device"); true
+}
 struct ParkedRootAddDevicePermit;
 impl ParkedRootAddDevicePermit {
-    fn retained(_: &(), _: &ExecNtHandler) -> Option<Self> { panic!("no AddDevice turn") }
+    fn retained(_: &(), _: &ExecNtHandler) -> Option<Self> {
+        assert!(state().add_device); Some(Self)
+    }
 }
 unsafe fn component_shared_publication_is_busy() -> bool { state().win32k_busy }
 
@@ -183,9 +191,6 @@ pub(crate) mod runtime {
             _ => CurrentUnexecutedHostedDelivery::Refused,
         }
     }
-    pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
-        _: u64, _: u64, _: &crate::ParkedRootAddDevicePermit,
-    ) -> Result<(), ()> { panic!("no AddDevice turn") }
     pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
         reply: u64, _: u64, permit: &crate::ParkedRootQueuedCallbackPermit,
     ) -> Result<(), ()> {
@@ -229,6 +234,7 @@ fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
     state.can_park = true;
     state.unsettled = true;
     state.delivery = 1;
+    state.add_device = false;
 }
 /// A `Retained` settlement: the callback is unsettled but has no parkable root action.
 fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>) {
@@ -256,7 +262,7 @@ fn an_unrelated_call_is_admitted_without_a_retained_ticket_or_receive() {
     let (result, consumed, effects) = park(CALL_BADGE, NATIVE, 4);
     assert_eq!(effects, Vec::<&str>::new(),
         "the Call was retained behind the parked callback instead of running");
-    assert_eq!(result, QueuedCallbackPark::Admit);
+    assert_eq!(result, QueuedCallbackPark::Admit(ParkedTurn::QueuedCallback));
     assert!(!consumed, "an admitted Call is the turn's root event, not a consumed one");
 }
 
@@ -269,7 +275,7 @@ fn a_win32k_call_with_a_busy_publication_is_deferred_to_ingress() {
     assert!(consumed);
     // An ordinary Call still runs while the publication is busy.
     let (result, _, effects) = park(CALL_BADGE, NATIVE, 4);
-    assert_eq!((result, effects), (QueuedCallbackPark::Admit, Vec::new()));
+    assert_eq!((result, effects), (QueuedCallbackPark::Admit(ParkedTurn::QueuedCallback), Vec::new()));
 }
 
 #[test]
@@ -303,7 +309,7 @@ fn a_timer_is_serviced_as_the_turn_arrival() {
 fn a_retained_callback_admits_a_call_delivered_meanwhile() {
     reset(false, false, false);
     let (result, consumed, reason, effects) = wait(1, true);
-    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Admit, false, None));
+    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Admit(ParkedTurn::QueuedCallback), false, None));
     assert!(effects.is_empty(), "the root may not receive over the delivered Call");
 }
 
@@ -330,6 +336,27 @@ fn a_retained_callback_cannot_receive_over_an_inexact_delivery() {
 }
 
 #[test]
+fn a_retained_wait_under_add_device_admits_the_call_instead_of_redelivering_it() {
+    reset(false, false, false);
+    state().add_device = true;
+    let (result, consumed, reason, effects) = wait(1, false);
+    assert_eq!(effects, Vec::<&str>::new(),
+        "the Call went back to its row, whose next receive redelivers it: the root spins");
+    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Admit(ParkedTurn::AddDevice), false, None));
+    // Nothing delivered: the turn's plain parked receive.
+    assert_eq!(wait(0, false).3, ["prepare-add-device", "receive"]);
+}
+
+#[test]
+fn a_retained_wait_under_add_device_keeps_the_root_deferrals() {
+    reset(false, true, false);
+    state().add_device = true;
+    let (result, consumed, reason, effects) = wait(1, false);
+    assert_eq!(effects, ["defer", "prepare-add-device", "receive"]);
+    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
+}
+
+#[test]
 fn a_parkable_callback_takes_the_parked_turn_path() {
     reset(false, false, false);
     let mut msg = Message { badge: CALL_BADGE, mi: NATIVE, m0: 4, m1: 0, m2: 0, m3: 0 };
@@ -339,6 +366,6 @@ fn a_parkable_callback_takes_the_parked_turn_path() {
     let result = unsafe { wait_retained_settlement(
         &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, true,
     ) };
-    assert_eq!(result, QueuedCallbackPark::Admit);
+    assert_eq!(result, QueuedCallbackPark::Admit(ParkedTurn::QueuedCallback));
 }
 "#;

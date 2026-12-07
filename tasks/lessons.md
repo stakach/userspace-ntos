@@ -1094,3 +1094,17 @@ diagnosis-free failure.
   says nothing about formatting. Run the gate on the exact tree being pushed, including
   delegated work: a subagent's "not in scope" judgement for one crate does not cover crates a
   later step edits.
+
+## Removing An Ingress Gate Removes Every Deferral It Held
+- A deferral to a hosted ingress row holds the Call only while some gate keeps
+  `take_hosted_with` from delivering that row again. Before deleting or narrowing such a gate,
+  list every `defer_hosted_delivery*` caller whose next step is a receive and check which gate
+  still holds its row. One that none holds is a spin: defer, receive, redeliver, repeat. #382
+  step C dropped the unsettled-callback gate and an AddDevice retained wait spun 2^24 times.
+- Under a parked turn, apply the turn's Call policy (`parked_turn_call`) instead of deferring
+  to the row; defer only for the root's own gates, which `take_hosted_with` also enforces.
+
+## Format Only Fmt-Scoped Crates
+- `cargo fmt -p <crate>` rewrites the whole crate. Run it only for crates listed in
+  `scripts/ci_lint_scope.txt`; elsewhere keep edits hand-formatted, or the commit carries
+  unrelated reformatting.

@@ -62,7 +62,6 @@ pub(crate) use hosted::{
     can_park_hosted_reply, cancel_hosted, cancel_hosted_caller, defer_hosted_delivery,
     defer_hosted_win32k_delivery,
     current_unexecuted_hosted_delivery, CurrentUnexecutedHostedDelivery,
-    defer_hosted_delivery_for_add_device,
     defer_hosted_delivery_for_queued_callback,
     mint_hosted_win32k_preentry_ticket, revalidate_hosted_win32k_preentry_ticket,
     trace_win32k_preentry_refusal,
