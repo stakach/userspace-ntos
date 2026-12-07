@@ -3,8 +3,8 @@
 //! child's and a root-polled owner's own deadline, where no root event follows.
 
 use nt_driver_start::{
-    parked_turn_wake, DueOwnerGuard, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow,
-    TurnWake, WakeEpochs, WakeSource,
+    parked_turn_wake, DueOwnerGuard, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait,
+    ReadyNow, TurnWake, WakeEpochs, WakeSource,
 };
 
 const WAITS: [ParkedWait; 13] = [
@@ -461,15 +461,29 @@ fn a_due_owner_arms_once_per_identity() {
     let future = (Some(5_000), 9);
     let due = (Some(900), 42);
     assert_eq!(guard.select(1_000, &[due, future]), Some((900, 42)));
-    assert_eq!(guard.select(1_100, &[due, future]), Some((5_000, 9)), "fruitless: no spin");
+    assert_eq!(
+        guard.select(1_100, &[due, future]),
+        Some((5_000, 9)),
+        "fruitless: no spin"
+    );
     assert_eq!(guard.select(1_200, &[due, (None, 9)]), None);
     let moved = (Some(1_150), 42);
-    assert_eq!(guard.select(1_200, &[moved]), Some((1_150, 42)), "its deadline moved");
+    assert_eq!(
+        guard.select(1_200, &[moved]),
+        Some((1_150, 42)),
+        "its deadline moved"
+    );
     assert_eq!(guard.select(1_300, &[moved]), None);
     let another = (Some(1_250), 24);
-    assert_eq!(guard.select(1_300, &[moved, another]), Some((1_150, 42)),
-        "a newly due owner changes the set");
+    assert_eq!(
+        guard.select(1_300, &[moved, another]),
+        Some((1_150, 42)),
+        "a newly due owner changes the set"
+    );
     assert_eq!(guard.select(1_400, &[(None, 42)]), None);
-    assert_eq!(guard.select(1_500, &[moved]), Some((1_150, 42)),
-        "a set that emptied and came back is new");
+    assert_eq!(
+        guard.select(1_500, &[moved]),
+        Some((1_150, 42)),
+        "a set that emptied and came back is new"
+    );
 }
