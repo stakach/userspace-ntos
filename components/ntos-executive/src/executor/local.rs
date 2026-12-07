@@ -13,9 +13,8 @@
 //! writable in the root executive and visible read-only, as root's values, to spawned components
 //! that share the image. State a spawned component must write does not belong here.
 
-use crate::service_sec_image::parked_turns::ParkedTurnSignals;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) const RECEIVE_TRACE_DEPTH: usize = 8;
 
@@ -87,6 +86,31 @@ pub(crate) struct ExecutorLocal {
     pub(crate) transient: TransientLane,
     /// What the service loop's parked-turn owner publishes for readers without its state.
     pub(crate) parked_turns: ParkedTurnSignals,
+}
+
+/// What the service loop's parked-turn owner (`service_sec_image::parked_turns::ParkedTurns`)
+/// publishes for readers outside the service loop. Only that owner writes these words; readers
+/// use its `parked_turn_snapshot`. A deadline of `u64::MAX` means no retry is armed, and the PIT
+/// stays one-shot and idle without retained work. Defined here, as plain atomics, so this block
+/// stays self-contained for its host layout test.
+pub(crate) struct ParkedTurnSignals {
+    pub(crate) add_device_exclusive: AtomicBool,
+    pub(crate) queued_callback_exclusive: AtomicBool,
+    /// A wake request only. The exact batch reservation remains the sole parent authority.
+    pub(crate) add_device_retry_deadline: AtomicU64,
+    /// A wake request only; neither the timer nor another Call may replace the callback owner.
+    pub(crate) queued_callback_retry_deadline: AtomicU64,
+}
+
+impl ParkedTurnSignals {
+    pub(crate) const fn new() -> Self {
+        Self {
+            add_device_exclusive: AtomicBool::new(false),
+            queued_callback_exclusive: AtomicBool::new(false),
+            add_device_retry_deadline: AtomicU64::new(u64::MAX),
+            queued_callback_retry_deadline: AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 /// An executor's rewindable allocation lane: the arena the allocator routes to while a

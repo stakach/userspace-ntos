@@ -11,6 +11,7 @@ use std::process::Command;
 const QUEUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const MODEL: [&str; 4] = [
@@ -117,12 +118,13 @@ const SERVICE_ITEMS: &[&str] = &[
     "unsafe fn settle_queued_callbacks(",
 ];
 
+/// The words the parked-turn owner publishes in the executor-local block.
+const LOCAL_ITEMS: &[&str] = &["pub(crate) struct ParkedTurnSignals", "impl ParkedTurnSignals"];
+
 /// The parked-turn owner's queued-callback state and settlement.
 const PARKED_ITEMS: &[&str] = &[
     "pub(super) type RootAddDeviceTurn",
     "pub(super) type RootQueuedCallbackTurn",
-    "pub(crate) struct ParkedTurnSignals",
-    "impl ParkedTurnSignals",
     "pub(crate) struct ParkedTurnSnapshot",
     "pub(crate) fn parked_turn_snapshot(",
     "pub(super) struct ParkedTurns",
@@ -147,6 +149,10 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     }
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
+        fixture.push('\n');
+    }
+    for declaration in LOCAL_ITEMS {
+        fixture.push_str(&item(LOCAL, declaration));
         fixture.push('\n');
     }
     for declaration in PARKED_ITEMS {
