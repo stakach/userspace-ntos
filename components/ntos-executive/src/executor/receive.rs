@@ -132,7 +132,7 @@ pub(super) unsafe fn drive_running_lane(
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
 ) -> ControlFlow<Turn, ()> {
-    match running_lane_gate(nt_handler, ingress.root_add_device_turn.as_ref()) {
+    match running_lane_gate(nt_handler, ingress.parked_turns.add_device()) {
         nt_user_host::component_pump::RunningLaneGate::Idle => ControlFlow::Continue(()),
         nt_user_host::component_pump::RunningLaneGate::Undriven => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -154,22 +154,22 @@ pub(super) unsafe fn receive(
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
     drive_running_lane(ingress, nt_handler, exit)?;
-    if root_add_device_exclusive_pending() {
-        if !prepare_parked_add_device_receive(&mut ingress.root_add_device_turn) {
+    if parked_turn_snapshot().add_device_exclusive {
+        if !prepare_parked_add_device_receive(&mut ingress.parked_turns) {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"add-device-receive");
             return ControlFlow::Break(Turn::Exit);
         }
-    } else if root_queued_callback_exclusive_pending() {
-        if !prepare_parked_queued_callback_receive(&mut ingress.root_queued_callback_turn) {
+    } else if parked_turn_snapshot().queued_callback_exclusive {
+        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"queued-callback-receive");
             return ControlFlow::Break(Turn::Exit);
         }
         if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            && !transfer_selected_queued_callback_ingress(&mut ingress.root_queued_callback_turn)
+            && !transfer_selected_queued_callback_ingress(&mut ingress.parked_turns)
         {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
@@ -236,22 +236,22 @@ unsafe fn prepare_reply_receive(
     assert!(crate::executive_ingress::handles(ep));
     crate::hot_service_latency_census::reply_preparing();
     drive_running_lane(ingress, nt_handler, exit)?;
-    if root_add_device_exclusive_pending() {
-        if !prepare_parked_add_device_receive(&mut ingress.root_add_device_turn) {
+    if parked_turn_snapshot().add_device_exclusive {
+        if !prepare_parked_add_device_receive(&mut ingress.parked_turns) {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"add-device-reply-receive");
             return ControlFlow::Break(Turn::Exit);
         }
-    } else if root_queued_callback_exclusive_pending() {
-        if !prepare_parked_queued_callback_receive(&mut ingress.root_queued_callback_turn) {
+    } else if parked_turn_snapshot().queued_callback_exclusive {
+        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"queued-callback-reply-receive");
             return ControlFlow::Break(Turn::Exit);
         }
         if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            && !transfer_selected_queued_callback_ingress(&mut ingress.root_queued_callback_turn)
+            && !transfer_selected_queued_callback_ingress(&mut ingress.parked_turns)
         {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;

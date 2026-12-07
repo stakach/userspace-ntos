@@ -9,6 +9,8 @@
 use std::process::Command;
 
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const PARKED: &str =
+    include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const MODEL: [&str; 1] = [include_str!("../../nt-component-suspension/src/root_child_turn.rs")];
 
 /// One item with its attributes and doc comments, by brace matching from its declaration.
@@ -62,66 +64,54 @@ fn model_module(name: &str, source: &str) -> String {
 
 const SERVICE_ITEMS: &[&str] = &[
     "enum RootAddDeviceOwner",
-    "type RootAddDeviceTurn",
-    "type RootQueuedCallbackTurn",
-    "static ROOT_ADD_DEVICE_RETRY_DEADLINE",
-    "static ROOT_ADD_DEVICE_EXCLUSIVE",
-    "static ROOT_ADD_DEVICE_AWAITING_LANE",
-    "pub(crate) fn set_root_add_device_awaiting_lane(",
-    "static ROOT_QUEUED_CALLBACK_EXCLUSIVE",
-    "static ROOT_QUEUED_CALLBACK_RETRY_DEADLINE",
-    "unsafe fn refresh_queued_callback_turn_witness(",
-    "pub(crate) fn root_queued_callback_exclusive_pending(",
-    "pub(crate) fn root_queued_callback_retry_deadline(",
-    "pub(crate) fn root_queued_callback_retry_wake_due(",
-    "unsafe fn release_root_add_device_turn(",
-    "pub(crate) fn root_add_device_exclusive_pending(",
-    "pub(crate) fn root_add_device_retry_deadline(",
-    "pub(crate) fn root_add_device_retry_wake_due(",
-    "unsafe fn prepare_parked_add_device_receive(",
-    "unsafe fn queued_callback_turn_can_park(",
-    "unsafe fn prepare_parked_queued_callback_receive(",
     "pub(crate) struct ParkedRootQueuedCallbackPermit",
     "impl ParkedRootQueuedCallbackPermit",
-    "unsafe fn ensure_queued_callback_root_turn(",
-    "unsafe fn settle_parked_queued_callback_turn(",
 ];
+
+/// The whole owner file at the fixture's crate root: its imports and inner docs dropped.
+fn parked_owner() -> String {
+    PARKED.lines()
+        .filter(|line| !line.starts_with("use ") && !line.starts_with("//!"))
+        .map(|line| line.replace("pub(super) ", "pub(crate) ") + "\n")
+        .collect()
+}
 
 /// The only part that names the owner's spelling: everything the cases call goes through here.
 const HARNESS: &str = r#"
-struct Parked { add: Option<RootAddDeviceTurn>, queued: Vec<RootQueuedCallbackTurn> }
-fn parked() -> Parked { Parked { add: None, queued: Vec::new() } }
+struct ExecutorLocal { parked_turns: ParkedTurnSignals }
+static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: ParkedTurnSignals::new() };
+fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
+
+type Parked = ParkedTurns;
+fn parked() -> Parked { ParkedTurns::new() }
 fn reset_signals() {
-    ROOT_ADD_DEVICE_EXCLUSIVE.store(false, Ordering::Release);
-    ROOT_ADD_DEVICE_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
-    ROOT_ADD_DEVICE_AWAITING_LANE.store(false, Ordering::Release);
-    ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(false, Ordering::Release);
-    ROOT_QUEUED_CALLBACK_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
+    let signals = &local().parked_turns;
+    signals.add_device_exclusive.store(false, Ordering::Release);
+    signals.queued_callback_exclusive.store(false, Ordering::Release);
+    signals.add_device_retry_deadline.store(u64::MAX, Ordering::Release);
+    signals.queued_callback_retry_deadline.store(u64::MAX, Ordering::Release);
 }
-/// The admission in root maintenance: the turn and its fence are published together.
-fn install_add(p: &mut Parked, owner: RootAddDeviceOwner) {
-    p.add = Some(nt_driver_start::AddDeviceRootTurn::new(owner));
-    ROOT_ADD_DEVICE_EXCLUSIVE.store(true, Ordering::Release);
-}
-fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add.as_ref().map(|turn| turn.owner()) }
-fn set_awaiting(_: &mut Parked, awaiting: bool) { set_root_add_device_awaiting_lane(awaiting) }
-unsafe fn prepare_add(p: &mut Parked) -> bool { prepare_parked_add_device_receive(&mut p.add) }
+fn install_add(p: &mut Parked, owner: RootAddDeviceOwner) { p.install_add_device(owner) }
+fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device().map(|turn| turn.owner()) }
+fn set_awaiting(p: &mut Parked, awaiting: bool) { p.set_add_device_awaiting_lane(awaiting) }
+unsafe fn prepare_add(p: &mut Parked) -> bool { prepare_parked_add_device_receive(p) }
 unsafe fn release_add(p: &mut Parked, owner: RootAddDeviceOwner) -> Result<(), &'static [u8]> {
-    release_root_add_device_turn(&mut p.add, owner)
+    release_root_add_device_turn(p, owner)
 }
 fn queued_owners(p: &Parked) -> Vec<driver_launch::QueuedCallbackSelector> {
-    p.queued.iter().map(|turn| turn.owner()).collect()
+    p.queued_callbacks().iter().map(|turn| turn.owner()).collect()
 }
-unsafe fn can_park_queued(p: &Parked) -> bool { queued_callback_turn_can_park(&p.queued) }
-unsafe fn prepare_queued(p: &mut Parked) -> bool { prepare_parked_queued_callback_receive(&mut p.queued) }
+unsafe fn can_park_queued(p: &Parked) -> bool { queued_callback_turn_can_park(p) }
+unsafe fn prepare_queued(p: &mut Parked) -> bool { prepare_parked_queued_callback_receive(p) }
 unsafe fn ensure_queued(p: &mut Parked, permit: &ParkedRootQueuedCallbackPermit) -> bool {
-    ensure_queued_callback_root_turn(&mut p.queued, permit)
+    ensure_queued_callback_root_turn(p, permit)
 }
-unsafe fn settle_queued(p: &mut Parked) -> bool { settle_parked_queued_callback_turn(&mut p.queued) }
+unsafe fn settle_queued(p: &mut Parked) -> bool { settle_parked_queued_callback_turn(p) }
 /// What code outside the root loop reads: (AddDevice fence, queued fence, the two deadlines).
 fn observed() -> (bool, bool, Option<u64>, Option<u64>) {
-    (root_add_device_exclusive_pending(), root_queued_callback_exclusive_pending(),
-        root_add_device_retry_deadline(), root_queued_callback_retry_deadline())
+    let snapshot = parked_turn_snapshot();
+    (snapshot.add_device_exclusive, snapshot.queued_callback_exclusive,
+        snapshot.add_device_retry_deadline, snapshot.queued_callback_retry_deadline)
 }
 fn add_wake_due(now: u64) -> u64 { root_add_device_retry_wake_due(now) }
 fn queued_wake_due(now: u64) -> u64 { root_queued_callback_retry_wake_due(now) }
@@ -137,6 +127,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
         fixture.push_str(&item(SERVICE, declaration));
         fixture.push('\n');
     }
+    fixture.push_str(&parked_owner());
     fixture.push_str(HARNESS);
     fixture.push_str(CASES);
     let directory = std::env::temp_dir().join(format!(
@@ -163,7 +154,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 4 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 5 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -263,6 +254,12 @@ pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     #[derive(Debug)]
     pub struct DeferredParkedIngress { pub reply: u64 }
     pub unsafe fn deferred_parked_ingress_is_exact(_: &DeferredParkedIngress) -> bool { true }
+    pub unsafe fn deferred_queued_ingress_selected(_: &DeferredParkedIngress) -> bool { false }
+    pub unsafe fn defer_hosted_delivery_for_queued_callback(
+        reply: u64, _: u64, _: &crate::ParkedRootQueuedCallbackPermit,
+    ) -> Result<DeferredParkedIngress, ()> {
+        Ok(DeferredParkedIngress { reply })
+    }
 }}}}
 
 unsafe fn trace_queued_callback_root_failure(
@@ -454,6 +451,40 @@ fn queued_callback_fence_outlives_its_turns_until_no_callback_is_unsettled() {
         driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
         assert!(settle_queued(&mut p));
         assert_eq!(observed(), (false, false, None, None));
+    }
+}
+
+#[test]
+fn a_refreshed_claim_keeps_its_turn_and_settling_a_newer_turn_reveals_it() {
+    let _guard = begin();
+    let mut p = parked();
+    let first = Selector { claim: 1, reply: 70 };
+    unsafe {
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(first));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+        assert!(ensure_queued(&mut p, &permit));
+        take_log();
+
+        // The claim's Reply is refreshed: it is the same owner, so no second turn or watch.
+        let refreshed = Selector { claim: 1, reply: 71 };
+        *driver_launch::REFRESHED.lock().unwrap() = Some(refreshed);
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(refreshed));
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("refreshed permit");
+        assert!(ensure_queued(&mut p, &permit));
+        assert_eq!(queued_owners(&p), vec![refreshed]);
+        assert!(take_log().is_empty(), "the refreshed claim keeps its single retirement watch");
+
+        // A newer claim parks above it; its retirement reveals the older turn intact.
+        let newer = Selector { claim: 2, reply: 80 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(newer));
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("newer permit");
+        assert!(ensure_queued(&mut p, &permit));
+        assert_eq!(queued_owners(&p), vec![refreshed, newer]);
+        driver_launch::RETIRED.lock().unwrap().push(2);
+        assert!(settle_queued(&mut p));
+        assert_eq!(queued_owners(&p), vec![refreshed]);
+        assert!(observed().1, "the older callback still owns the root");
     }
 }
 "#;

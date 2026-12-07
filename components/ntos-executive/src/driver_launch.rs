@@ -412,8 +412,8 @@ pub(crate) unsafe fn trace_pending_start_child_root_gate() {
     let (retained, ready, refused, retryable) = hosted_backend_pumps::start_child_probe(epoch);
     if retained == 0 { return; }
     let gates = u64::from(unsettled_queued_callback())
-        | (u64::from(crate::service_sec_image::root_add_device_exclusive_pending()) << 1)
-        | (u64::from(crate::service_sec_image::root_queued_callback_exclusive_pending()) << 2)
+        | (u64::from(crate::service_sec_image::parked_turn_snapshot().add_device_exclusive) << 1)
+        | (u64::from(crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive) << 2)
         | (u64::from(generic_file_pump_unsettled_after(0)) << 3);
     let state = retained.min(0xff) | (ready.min(0xff) << 8)
         | (refused.min(0xff) << 16) | (retryable.min(0xff) << 24) | (gates << 32);

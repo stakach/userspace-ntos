@@ -42,7 +42,7 @@ pub(super) unsafe fn report(
     let wl_ri = lp.diag.wl_ri;
     let ssn_ri = lp.diag.ssn_ri;
     let Message { badge, mi, m0, m1, m3, .. } = lp.msg;
-    let root_add_device_turn = &lp.ingress.root_add_device_turn;
+    let root_add_device_turn = lp.ingress.parked_turns.add_device();
     let procs = &mut *lp.procs.procs;
     let pfilled = &mut *lp.procs.pfilled;
     let csrss_process_handle = lp.procs.csrss_process_handle;
@@ -77,7 +77,7 @@ pub(super) unsafe fn report(
     print_str(b" child-pending=");
     print_u64(u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()));
     print_str(b" add-device-owner=");
-    match root_add_device_turn.as_ref().map(|turn| turn.owner()) {
+    match root_add_device_turn.map(|turn| turn.owner()) {
         Some(RootAddDeviceOwner::DriverStart(owner)) => {
             print_str(b"driver-start/");
             print_u64(owner.slot() as u64);

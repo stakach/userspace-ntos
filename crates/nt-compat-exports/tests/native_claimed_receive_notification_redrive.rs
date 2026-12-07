@@ -60,7 +60,7 @@ fn held_parent_notification_latches_receipts_without_entering_providers() {
     assert_eq!(count(&service, "delay_timer_interrupt"), 0,
         "general timer owners may enter providers only after the Parent restores");
     let body = section(SERVICE, "unsafe fn service_parked_receive_restore_notification(",
-        "/// A queue claim owns its root turn");
+        "\n}\n");
     let ack = body.find("ack_parked_receive_restore_retry_timer()?").unwrap();
     let tick = body.find("DELAY_TIMER_TICKS_PENDING.fetch_add(1").unwrap();
     assert!(ack < tick, "a failed physical timer ACK cannot publish a processed tick");

@@ -20,6 +20,18 @@ mod class_output_receipts;
 use class_output_receipts::{class_output_receipt, ClassOutputReceiptStage};
 #[path = "executor/loop_state.rs"]
 mod loop_state;
+#[path = "executor/parked_turns.rs"]
+pub(crate) mod parked_turns;
+pub(crate) use parked_turns::{
+    parked_turn_snapshot, root_add_device_retry_wake_due, root_queued_callback_retry_wake_due,
+};
+use parked_turns::{
+    ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
+    prepare_parked_queued_callback_receive, queued_callback_turn_can_park,
+    release_root_add_device_turn, retain_parked_queued_callback_ingress,
+    settle_parked_queued_callback_turn, transfer_selected_queued_callback_ingress, ParkedTurns,
+    RootAddDeviceTurn, RootQueuedCallbackTurn,
+};
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
 #[path = "executor/receive.rs"]
 mod loop_receive;
@@ -5420,7 +5432,7 @@ fn redrive_service_loop_global_work(nt_handler: &mut ExecNtHandler) -> Option<u3
     // Ordinary IRPs no lane admitted wait in their File rows (#427). Their callers' Replies are
     // parked by now, so a freed lane may enter the next one; a queued cancel completes without
     // entry. Its terminal is delivered by the File I/O pass below.
-    if !root_queued_callback_exclusive_pending()
+    if !parked_turn_snapshot().queued_callback_exclusive
         && !unsafe { driver_launch::unsettled_queued_callback() }
         && driver_launch::queued_hosted_admission_due()
     {
@@ -12508,10 +12520,8 @@ pub(crate) unsafe fn service_sec_image(
     // wall-clock went. Successive dumps turn a runaway into a measurable RATE. The clock is a
     // STATIC because the win32k dispatch arm's nested pump ticks it too (see `w32_census_enter`).
     CENSUS_LAST_DUMP.store(last_progress_t, Ordering::Relaxed);
-    let root_add_device_turn: Option<RootAddDeviceTurn> = None;
     let root_start_prerequisite: Option<RootStartPrerequisite> = None;
     let add_device_selection_evidence = nt_driver_start::AddDeviceSelectionEvidence::new(64);
-    let root_queued_callback_turn: Vec<RootQueuedCallbackTurn> = Vec::new();
     let memory_context = ExecLoopCtx {
         owner_pi: primary_pi,
         owner_pid: nt_handler.capture_process_identity(primary_pi)
@@ -12550,10 +12560,9 @@ pub(crate) unsafe fn service_sec_image(
             receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
             receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate::new(),
             pending_page_busy: None,
-            root_add_device_turn,
+            parked_turns: ParkedTurns::new(),
             root_start_prerequisite,
             add_device_selection_evidence,
-            root_queued_callback_turn,
             #[cfg(not(feature = "mup-provider-kernel-only"))]
             primary_alias_activation,
         },
@@ -14875,15 +14884,7 @@ enum RootAddDeviceOwner {
     DriverStart(nt_driver_start::PendingOperationReservation),
     PnpRebalance(nt_driver_start::PendingOperationReservation),
 }
-/// The turn retains no ingress: a Call received while it is parked runs or is deferred to its
-/// own ingress row like any other (#420).
-type RootAddDeviceTurn = nt_driver_start::AddDeviceRootTurn<RootAddDeviceOwner, core::convert::Infallible>;
 type RootStartPrerequisite = nt_driver_start::RetainedStartPrerequisite<RootAddDeviceOwner>;
-type RootQueuedCallbackTurn = nt_component_suspension::RootChildTurn<
-    crate::driver_launch::QueuedCallbackSelector,
-    Vec<crate::spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress>,
->;
-
 /// The root's retained AddDevice wait may return an unrelated unexecuted Call to its ingress
 /// row. This borrows the current turn and the pending table rather than copying a reservation
 /// into a second owner. Its exact generation and AddDevice wait stage are checked at commit.
@@ -14900,29 +14901,13 @@ impl<'a> ParkedRootAddDevicePermit<'a> {
     }
 
     pub(crate) fn is_exact(&self) -> bool {
-        ROOT_ADD_DEVICE_EXCLUSIVE.load(Ordering::Acquire)
+        parked_turn_snapshot().add_device_exclusive
             && self.turn.owner() == self.owner
             && root_add_device_owner_exact_present(self.handler, self.owner)
             && root_add_device_still_parked(self.handler, self.owner)
     }
 }
 
-/// This is a wake request only. The exact batch reservation remains the sole parent authority.
-/// `u64::MAX` denotes no armed retry; the PIT remains one-shot and idle without retained work.
-static ROOT_ADD_DEVICE_RETRY_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
-static ROOT_ADD_DEVICE_EXCLUSIVE: AtomicBool = AtomicBool::new(false);
-/// The parked AddDevice's child awaits a lane going idle (#420): its turn arms no retry shot.
-static ROOT_ADD_DEVICE_AWAITING_LANE: AtomicBool = AtomicBool::new(false);
-
-/// Whether the parked turn's next receive waits for a lane to go idle rather than a retry shot.
-pub(crate) fn set_root_add_device_awaiting_lane(awaiting: bool) {
-    ROOT_ADD_DEVICE_AWAITING_LANE.store(awaiting, Ordering::Release);
-}
-
-/// A root-owned callback is physically retained while its selected local child is absent.
-/// The retry is only a wake request; neither the timer nor another Call may replace that owner.
-static ROOT_QUEUED_CALLBACK_EXCLUSIVE: AtomicBool = AtomicBool::new(false);
-static ROOT_QUEUED_CALLBACK_RETRY_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static ROOT_QUEUED_CALLBACK_FAILURE_TRACE: AtomicU64 = AtomicU64::new(0);
 
 /// A claimed Receive Parent owns the root while its exact restore remains pending.
@@ -14999,17 +14984,6 @@ unsafe fn service_parked_receive_restore_notification(
     Ok(())
 }
 
-/// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow
-/// only the exact selector that claim's own row yields now; the turn keeps its deferred
-/// ingress tickets, retry deadline, and single retirement watch.
-unsafe fn refresh_queued_callback_turn_witness(turn: &mut RootQueuedCallbackTurn) -> bool {
-    let retired = turn.owner();
-    let Some(current) = crate::driver_launch::queued_callback_refreshed_selector(retired) else {
-        return true;
-    };
-    turn.advance_owner(retired, current).is_ok()
-}
-
 /// Failure-only root receipt. Selector snapshots are copied identities, never ACK authority.
 unsafe fn trace_queued_callback_root_failure(
     stage: &str,
@@ -15048,51 +15022,12 @@ pub(crate) fn hosted_file_dispatch_returned(irp_id: u64) {
     file_dispatch_handoff::dispatch_returned(irp_id);
 }
 
-pub(crate) fn root_queued_callback_exclusive_pending() -> bool {
-    ROOT_QUEUED_CALLBACK_EXCLUSIVE.load(Ordering::Acquire)
-}
-
-pub(crate) fn root_queued_callback_retry_deadline() -> Option<u64> {
-    let deadline = ROOT_QUEUED_CALLBACK_RETRY_DEADLINE.load(Ordering::Acquire);
-    (deadline != u64::MAX).then_some(deadline)
-}
-
-pub(crate) fn root_queued_callback_retry_wake_due(now: u64) -> u64 {
-    let Some(deadline) = root_queued_callback_retry_deadline() else { return 0 };
-    if now < deadline { return 0 }
-    u64::from(ROOT_QUEUED_CALLBACK_RETRY_DEADLINE.compare_exchange(
-        deadline, u64::MAX, Ordering::AcqRel, Ordering::Acquire,
-    ).is_ok())
-}
-
-/// End the root's exclusive AddDevice turn for `owner`, or name the exit reason.
-unsafe fn release_root_add_device_turn(
-    current: &mut Option<RootAddDeviceTurn>,
-    owner: RootAddDeviceOwner,
-) -> Result<(), &'static [u8]> {
-    use nt_driver_start::{root_add_device_stop_action as action, RootAddDeviceStop as Stop};
-    let Some(turn) = current.take() else { return Err(b"add-device-settle") };
-    match turn.settle(owner) {
-        Ok(None) => {}
-        Ok(Some(never)) => match never {},
-        Err(turn) => {
-            *current = Some(turn);
-            debug_assert_eq!(action(Stop::Settle), nt_driver_start::RootAddDeviceStopAction::Terminal);
-            return Err(b"add-device-settle");
-        }
-    }
-    ROOT_ADD_DEVICE_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
-    ROOT_ADD_DEVICE_AWAITING_LANE.store(false, Ordering::Release);
-    ROOT_ADD_DEVICE_EXCLUSIVE.store(false, Ordering::Release);
-    Ok(())
-}
-
 /// The parked AddDevice turn stopped with an uncertain parent (#420). Fail its devnode, keep
 /// the parent fenced, and release the turn so the service loop continues. `Ok(false)` means the
 /// devnode could not be failed and the stop remains the loop's.
 unsafe fn fail_parked_root_add_device(
     handler: &mut ExecNtHandler,
-    current: &mut Option<RootAddDeviceTurn>,
+    current: &mut ParkedTurns,
     owner: RootAddDeviceOwner,
 ) -> Result<bool, &'static [u8]> {
     use nt_driver_start::{root_add_device_stop_action, RootAddDeviceStop, RootAddDeviceStopAction};
@@ -15103,59 +15038,6 @@ unsafe fn fail_parked_root_add_device(
         return Ok(false);
     }
     release_root_add_device_turn(current, owner).map(|()| true)
-}
-
-pub(crate) fn root_add_device_exclusive_pending() -> bool {
-    ROOT_ADD_DEVICE_EXCLUSIVE.load(Ordering::Acquire)
-}
-
-pub(crate) fn root_add_device_retry_deadline() -> Option<u64> {
-    let deadline = ROOT_ADD_DEVICE_RETRY_DEADLINE.load(Ordering::Acquire);
-    (deadline != u64::MAX).then_some(deadline)
-}
-
-pub(crate) fn root_add_device_retry_wake_due(now: u64) -> u64 {
-    let Some(deadline) = root_add_device_retry_deadline() else { return 0 };
-    if now < deadline { return 0 }
-    u64::from(ROOT_ADD_DEVICE_RETRY_DEADLINE.compare_exchange(
-        deadline, u64::MAX, Ordering::AcqRel, Ordering::Acquire,
-    ).is_ok())
-}
-
-/// The parked parent owns an explicit PIT one-shot. General timer reconciliation may select an
-/// unrelated overdue source whose callback writes this retained bank, so only the exact retry
-/// shot is programmed until the parent has settled. Nested pump ticks are already ACKed there.
-unsafe fn prepare_parked_add_device_receive(
-    current: &mut Option<RootAddDeviceTurn>,
-) -> bool {
-    let Some(turn) = current.as_mut() else { return false };
-    let owner = turn.owner();
-    let pending = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
-    if pending != 0 {
-        PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
-        let now = monotonic_time_100ns();
-        let _ = root_add_device_retry_wake_due(now);
-        if turn.observe_arrival(owner, nt_driver_start::RootArrival::Timer { now }).is_err() {
-            return false;
-        }
-    }
-    if !nt_driver_start::arm_add_device_retry_shot(ROOT_ADD_DEVICE_AWAITING_LANE.load(Ordering::Acquire)) {
-        // The refused child reruns when a lane goes idle; a retry shot could only poll the
-        // busy lane (#420). A shot already programmed wakes the root once, harmlessly.
-        ROOT_ADD_DEVICE_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
-        return true;
-    }
-    let now = monotonic_time_100ns();
-    let deadline = match turn.retry_deadline(owner) {
-        Ok(Some(deadline)) if deadline > now => deadline,
-        Ok(_) => match turn.arm_retry(turn.owner(), now, 1_000_000) {
-            Ok(deadline) => deadline,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
-    };
-    ROOT_ADD_DEVICE_RETRY_DEADLINE.store(deadline, Ordering::Release);
-    delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_ADD_DEVICE_RETRY)
 }
 
 /// The root's idle receive is never reached while a lane runs: that lane's next message
@@ -15208,7 +15090,7 @@ unsafe fn running_lane_gate(
                                 if let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent {
                                     ticket, route,
                                 } = nt_driver_start::select_running_start_after_cross_lane_defer(
-                                    add_device.is_none() && !root_add_device_exclusive_pending(),
+                                    add_device.is_none() && !parked_turn_snapshot().add_device_exclusive,
                                     deferred_running.is_some_and(|owner| owner.matches_current(current)),
                                     route, &candidates,
                                 )
@@ -15216,7 +15098,7 @@ unsafe fn running_lane_gate(
                                     selected_ticket = ticket;
                                     step_code = match crate::driver_launch::run_one_exact_running_start_parent_step(
                                         ticket, route, current,
-                                        || !root_add_device_exclusive_pending(),
+                                        || !parked_turn_snapshot().add_device_exclusive,
                                     ) {
                                         crate::driver_launch::ExactStartPrerequisiteProgress::Blocked => 1,
                                         crate::driver_launch::ExactStartPrerequisiteProgress::Retained => 2,
@@ -15257,8 +15139,8 @@ unsafe fn running_lane_gate(
                                 ticket = selected;
                                 step = match crate::driver_launch::run_one_exact_running_start_parent_step(
                                     selected, route, current,
-                                    || !root_add_device_exclusive_pending()
-                                        && !root_queued_callback_exclusive_pending(),
+                                    || !parked_turn_snapshot().add_device_exclusive
+                                        && !parked_turn_snapshot().queued_callback_exclusive,
                                 ) {
                                     crate::driver_launch::ExactStartPrerequisiteProgress::Blocked => 1,
                                     crate::driver_launch::ExactStartPrerequisiteProgress::Retained => {
@@ -15501,52 +15383,6 @@ fn trace_retained_settlement_wait(add_device_turn: bool, queued_turn: bool) {
     print_str(b"\n");
 }
 
-/// Whether the newest queued-callback turn is the owner of a parkable root action (a child it
-/// needs or a restore it may retry). Read-only; `prepare_parked_queued_callback_receive`
-/// re-checks under its own witness.
-unsafe fn queued_callback_turn_can_park(current: &[RootQueuedCallbackTurn]) -> bool {
-    let Some(turn) = current.last() else { return false };
-    use crate::driver_launch::QueuedCallbackRootAction as Action;
-    matches!(crate::driver_launch::queued_callback_root_action(),
-        Some(Action::NeedsChild(selector) | Action::RetryRestore(selector))
-            if selector == turn.owner())
-}
-
-/// The queued callback's physical parent owns the root until its selected child or restore
-/// completes. A short one-shot wakes the root without dispatching unrelated timer providers.
-unsafe fn prepare_parked_queued_callback_receive(
-    current: &mut Vec<RootQueuedCallbackTurn>,
-) -> bool {
-    let Some(turn) = current.last_mut() else { return false };
-    if !refresh_queued_callback_turn_witness(turn) { return false; }
-    let owner = turn.owner();
-    use crate::driver_launch::QueuedCallbackRootAction as Action;
-    if !matches!(crate::driver_launch::queued_callback_root_action(),
-        Some(Action::NeedsChild(selector) | Action::RetryRestore(selector))
-            if selector == owner)
-    { return false; }
-    let pending = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
-    if pending != 0 {
-        PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
-        let now = monotonic_time_100ns();
-        let _ = root_queued_callback_retry_wake_due(now);
-        if turn.observe_arrival(owner, nt_driver_start::RootArrival::Timer { now }).is_err() {
-            return false;
-        }
-    }
-    let now = monotonic_time_100ns();
-    let deadline = match turn.retry_deadline(owner) {
-        Ok(Some(deadline)) if deadline > now => deadline,
-        Ok(_) => match turn.arm_retry(owner, now, 1_000_000) {
-            Ok(deadline) => deadline,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
-    };
-    ROOT_QUEUED_CALLBACK_RETRY_DEADLINE.store(deadline, Ordering::Release);
-    delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY)
-}
-
 unsafe fn service_parked_queued_callback_notification(
     badge: u64,
 ) -> Result<(), nt_status::NtStatus> {
@@ -15593,134 +15429,6 @@ impl ParkedRootQueuedCallbackPermit {
                 if selector == self.0)
             && crate::driver_launch::queued_callback_file_floor(self.0).is_some()
     }
-}
-
-/// Synchronize the retained parent stack to the newest exact queue action before any current
-/// Call is returned to ingress. The same queue claim continues its turn under a refreshed
-/// Reply; a newer callback must get its own root turn and ACK witness.
-unsafe fn ensure_queued_callback_root_turn(
-    current: &mut Vec<RootQueuedCallbackTurn>,
-    permit: &ParkedRootQueuedCallbackPermit,
-) -> bool {
-    if !permit.is_exact() {
-        trace_queued_callback_root_failure("permit-inexact", current, Some(permit));
-        return false;
-    }
-    if !settle_parked_queued_callback_turn(current) {
-        trace_queued_callback_root_failure("prior-turn-settlement", current, Some(permit));
-        return false;
-    }
-    if current.last_mut().is_some_and(|turn| !refresh_queued_callback_turn_witness(turn)) {
-        trace_queued_callback_root_failure("witness-refresh", current, Some(permit));
-        return false;
-    }
-    if current.last().is_some_and(|turn| turn.owner() == permit.0) { return true; }
-    if current.last().is_some_and(|turn|
-        !crate::driver_launch::queued_callback_newer_root_child(turn.owner(), permit.0))
-    {
-        trace_queued_callback_root_failure("not-newer-child", current, Some(permit));
-        return false;
-    }
-    if current.try_reserve(1).is_err() {
-        trace_queued_callback_root_failure("reserve", current, Some(permit));
-        return false;
-    }
-    let mut turn = RootQueuedCallbackTurn::new(permit.0);
-    if turn.retain_ingress(permit.0, Vec::new()).is_err() {
-        trace_queued_callback_root_failure("retain-ingress", current, Some(permit));
-        return false;
-    }
-    if !crate::driver_launch::watch_queued_callback_root_retirement(permit.0) {
-        trace_queued_callback_root_failure("watch-retirement", current, Some(permit));
-        return false;
-    }
-    current.push(turn);
-    ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(true, Ordering::Release);
-    true
-}
-
-/// Reserve before touching the physical ingress row. Every deferred Call stays owned by CALLS;
-/// the root turn retains an exact ticket so no later Call can overtake it at release.
-unsafe fn retain_parked_queued_callback_ingress(
-    current: &mut Vec<RootQueuedCallbackTurn>,
-    permit: &ParkedRootQueuedCallbackPermit,
-    reply: u64,
-    badge: u64,
-) -> bool {
-    if !ensure_queued_callback_root_turn(current, permit) { return false; }
-    let Some(turn) = current.last_mut() else { return false };
-    if turn.owner() != permit.0 { return false; }
-    let owner = turn.owner();
-    if turn.observe_arrival(owner, nt_driver_start::RootArrival::RetainedCall).is_err() {
-        return false;
-    }
-    let Ok(Some(tickets)) = turn.retained_ingress_mut(owner) else { return false };
-    if tickets.try_reserve(1).is_err() { return false; }
-    let Ok(ticket) = crate::spawn_hosts::shared_ingress::owner::runtime::
-        defer_hosted_delivery_for_queued_callback(reply, badge, permit)
-    else { return false };
-    tickets.push(ticket);
-    true
-}
-
-unsafe fn transfer_selected_queued_callback_ingress(
-    current: &mut Vec<RootQueuedCallbackTurn>,
-) -> bool {
-    for turn in current.iter_mut() {
-        let owner = turn.owner();
-        let Ok(Some(tickets)) = turn.retained_ingress_mut(owner) else { return false };
-        tickets.retain(|ticket| unsafe {
-            !crate::spawn_hosts::shared_ingress::owner::runtime::
-                deferred_queued_ingress_selected(ticket)
-        });
-    }
-    true
-}
-
-unsafe fn settle_parked_queued_callback_turn(
-    current: &mut Vec<RootQueuedCallbackTurn>,
-) -> bool {
-    while let Some(turn) = current.last() {
-        let owner = turn.owner();
-        // A quarantined claim keeps its row, pump, Reply and retirement watch, but can no
-        // longer own the root: end its turn. Its deferred Calls stay owned by ingress.
-        let retired = crate::driver_launch::queued_callback_root_retired(owner);
-        if !retired && !crate::driver_launch::queued_callback_claim_quarantined(owner) { break; }
-        let tickets = match turn.retained_ingress(owner) {
-            Ok(Some(tickets)) => tickets,
-            _ => {
-                trace_queued_callback_root_failure("retired-ingress-missing", current, None);
-                return false;
-            }
-        };
-        if tickets.iter().any(|ticket|
-            !crate::spawn_hosts::shared_ingress::owner::runtime::
-                deferred_parked_ingress_is_exact(ticket))
-        {
-            trace_queued_callback_root_failure("retired-ticket-inexact", current, None);
-            return false;
-        }
-        let turn = current.pop().expect("watched callback turn");
-        if retired && !crate::driver_launch::consume_queued_callback_root_retirement(owner) {
-            current.push(turn);
-            trace_queued_callback_root_failure("consume-retirement", current, None);
-            return false;
-        }
-        if let Err(turn) = turn.settle(owner) {
-            current.push(turn);
-            trace_queued_callback_root_failure("settle-turn", current, None);
-            return false;
-        }
-    }
-    if !crate::driver_launch::unsettled_queued_callback() {
-        if !current.is_empty() {
-            trace_queued_callback_root_failure("orphaned-turn", current, None);
-            return false;
-        }
-        ROOT_QUEUED_CALLBACK_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
-        ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(false, Ordering::Release);
-    }
-    true
 }
 
 fn ready_flat_root_add_device(

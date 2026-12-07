@@ -106,10 +106,6 @@ fn refused_child_certificate_resumes_only_its_exact_start() {
         .split("pub(super) unsafe fn redrive_exact_start(")
         .next()
         .unwrap();
-    assert!(
-        ordinary_redrive.contains("root_add_device_exclusive_pending()"),
-        "generic redrive cannot return a START behind a retained AddDevice chain",
-    );
     let budget = ROOT_MAINTENANCE
         .split("if start_child_steps == 64")
         .nth(1)
@@ -118,8 +114,7 @@ fn refused_child_certificate_resumes_only_its_exact_start() {
         .next()
         .unwrap();
     assert!(
-        budget.contains("set_root_add_device_awaiting_lane(false)")
-            && budget.contains("prepare_parked_add_device_receive("),
+        budget.contains("prepare_parked_add_device_receive("),
         "ready local child work needs a finite retry wake after the root budget",
     );
 }

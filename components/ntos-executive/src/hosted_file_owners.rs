@@ -387,7 +387,7 @@ pub(super) fn admission_refusals() -> u64 {
 /// Identify a no-entry File refusal while an exact AddDevice turn owns the root. This is
 /// diagnostic only: the retained row, admission decision, and Reply are unchanged.
 fn trace_add_device_admission_refusal(id: u64, irp: IrpId, major: u8) {
-    if !crate::service_sec_image::root_add_device_exclusive_pending() { return; }
+    if !crate::service_sec_image::parked_turn_snapshot().add_device_exclusive { return; }
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 32 && !n.is_power_of_two() { return; }

@@ -13,6 +13,7 @@
 //! writable in the root executive and visible read-only, as root's values, to spawned components
 //! that share the image. State a spawned component must write does not belong here.
 
+use crate::service_sec_image::parked_turns::ParkedTurnSignals;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -84,6 +85,8 @@ pub(crate) struct ExecutorLocal {
     pub(crate) scratch_base: AtomicU64,
     /// This executor's rewindable allocation lane.
     pub(crate) transient: TransientLane,
+    /// What the service loop's parked-turn owner publishes for readers without its state.
+    pub(crate) parked_turns: ParkedTurnSignals,
 }
 
 /// An executor's rewindable allocation lane: the arena the allocator routes to while a
@@ -127,6 +130,7 @@ impl ExecutorLocal {
                 depth: AtomicUsize::new(0),
                 high_water: AtomicUsize::new(0),
             },
+            parked_turns: ParkedTurnSignals::new(),
         }
     }
 
