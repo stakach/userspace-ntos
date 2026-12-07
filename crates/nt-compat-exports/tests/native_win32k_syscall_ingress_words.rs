@@ -106,14 +106,16 @@ fn win32k_component_validates_the_caller_stack_tail_before_reading_it() {
     let file = parse("win32k_subsystem.rs");
     let dispatch = function(&file, "dispatch_ssn");
     let events = events(dispatch);
-    let validate = position(&events, |event| event.ends_with("validate_user_stack_argument_tail"))
+    // `ServiceArgumentTail::admit` validates a caller-stack tail with
+    // `validate_user_stack_argument_tail` (nt-syscall-abi unit tests).
+    let validate = position(&events, |event| event.ends_with("admit"))
         .expect("a non-user caller stack must fail the call, not the component");
     let foreign_call = position(&events, |event| event == "call")
         .expect("the foreign SSDT handler call");
     assert!(validate < foreign_call);
-    let request_argument = function(&file, "current_request_argument");
-    assert!(events_contains(request_argument, "user_stack_argument_address"),
-        "nested readers of the caller stack use the same user-range check");
+    let request_argument = function(&file, "request_argument");
+    assert!(events_contains(request_argument, "slot"),
+        "readers of the caller stack use the tail's user-range checked slots");
 }
 
 fn events_contains(function: &syn::ItemFn, wanted: &str) -> bool {

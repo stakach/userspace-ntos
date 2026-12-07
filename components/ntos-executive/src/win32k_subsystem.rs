@@ -121,6 +121,7 @@ use nt_compat_exports::{
     WIN32K_HAL_IMPORTS, WIN32K_NTOSKRNL_IMPORTS,
 };
 use nt_kernel_exec::provider_pool as shared_pool;
+use nt_syscall_abi::service_argument_tail::{ServiceArgumentTail, TailSlot};
 use nt_io_manager::win32k_virtual_memory_wire::VirtualMemoryRequest;
 
 // Pure, driver-agnostic ntoskrnl byte/string primitives shared with the FSD class.
@@ -756,6 +757,9 @@ pub const WIN32K_STACK_TAIL_ARGS: usize = (WIN32K_MAX_SERVICE_ARGS - 4) as usize
 //    END exactly at SH_REQ_NARGS with no overlap — i.e. NARGS = A4 + 12*8.
 const _: () = assert!(SH_REQ_A4 > SH_FONT_SIZE);
 const _: () = assert!(SH_REQ_NARGS == SH_REQ_A4 + WIN32K_STACK_TAIL_ARGS as u64 * 8);
+const _: () = assert!(
+    WIN32K_MAX_SERVICE_ARGS == nt_syscall_abi::service_argument_tail::MAX_SERVICE_ARGUMENTS
+);
 const _: () = assert!(SH_EVENT_RECLAIM_PENDING + 8 <= SH_SAS_AHELIST);
 
 // The USER handle table (gSharedInfo.aheList) server VA — the executive captures it from the
@@ -17809,6 +17813,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     let a1 = read_volatile((WIN32K_SHARED_VADDR + SH_REQ_A1) as *const u64);
     let a2 = read_volatile((WIN32K_SHARED_VADDR + SH_REQ_A2) as *const u64);
     let a3 = read_volatile((WIN32K_SHARED_VADDR + SH_REQ_A3) as *const u64);
+    let tail = capture_request_argument_tail();
     if request_kind == WIN32K_REQUEST_PS_PROVIDER {
         let result = dispatch_ps_provider_command(a0, a1, a2);
         return (result as u32 as i32, result);
@@ -18125,20 +18130,20 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         )
     } else if ssn == SSN_NT_USER_VALIDATE_HANDLE_SECURE {
         dispatch_validate_user_handle_secure(a0)
-    } else if let Some(result) = dispatch_job_scoped_broadcast(ssn, a0, a1, a2, a3) {
+    } else if let Some(result) = dispatch_job_scoped_broadcast(ssn, a0, a1, a2, a3, &tail) {
         result
-    } else if let Some(result) = enforce_job_handle_target_policy(ssn, a0, a2) {
+    } else if let Some(result) = enforce_job_handle_target_policy(ssn, a0, a2, &tail) {
         result
     } else if let Some(denied_result) = enforce_win32_job_ui_policy(ssn, a0, a1) {
         denied_result
     } else if matches!(ssn, 0x1036 | 0x10AD) {
         let outcome = dispatch_ssn_with_job_atom_namespace(
-            process_index, ssn, a0, a1, a2, a3, handler_owner,
+            process_index, ssn, a0, a1, a2, a3, &tail, handler_owner,
         );
         handler_return = outcome.handler_return;
         outcome.result
     } else {
-        let outcome = dispatch_ssn(ssn, a0, a1, a2, a3, handler_owner);
+        let outcome = dispatch_ssn(ssn, a0, a1, a2, a3, &tail, handler_owner);
         handler_return = outcome.handler_return;
         outcome.result
     };
@@ -18709,26 +18714,29 @@ unsafe fn current_process_has_handle_restriction() -> bool {
             != 0
 }
 
-unsafe fn current_request_argument(index: u64) -> Option<u64> {
-    if !(4..WIN32K_MAX_SERVICE_ARGS).contains(&index) {
-        return None;
-    }
+/// Fix the request's stack arguments when it is accepted, with its register arguments.
+/// Pre-handler work can suspend the dispatch, and another dispatch may then publish on
+/// this page; the resume snapshot keeps such non-identity words exactly as it finds them.
+unsafe fn capture_request_argument_tail() -> ServiceArgumentTail {
     let sh = WIN32K_SHARED_VADDR;
-    let caller_sp = read_volatile((sh + SH_REQ_CALLER_SP) as *const u64);
-    if caller_sp != 0 {
-        let address =
-            nt_syscall_abi::user_stack_args::user_stack_argument_address(caller_sp, index).ok()?;
-        Some(read_volatile(address as *const u64))
-    } else {
-        let nargs = read_volatile((sh + SH_REQ_NARGS) as *const u64);
-        if nargs <= index {
-            None
-        } else {
-            Some(read_volatile(
-                (sh + SH_REQ_A4 + (index - 4) * 8) as *const u64,
-            ))
-        }
+    let mut staged = [0u64; WIN32K_STACK_TAIL_ARGS];
+    for (index, value) in staged.iter_mut().enumerate() {
+        *value = read_volatile((sh + SH_REQ_A4 + index as u64 * 8) as *const u64);
     }
+    ServiceArgumentTail::capture(
+        read_volatile((sh + SH_REQ_CALLER_SP) as *const u64),
+        read_volatile((sh + SH_REQ_NARGS) as *const u64),
+        staged,
+    )
+}
+
+/// Stack argument `index` of the captured request, read from the caller's stack if it
+/// lives there.
+unsafe fn request_argument(tail: &ServiceArgumentTail, index: u64) -> Option<u64> {
+    Some(match tail.slot(index)? {
+        TailSlot::UserAddress(address) => read_volatile(address as *const u64),
+        TailSlot::Value(value) => value,
+    })
 }
 
 /// Call the registered seven-argument `NtUserMessageCall` handler with an explicit tail. This is
@@ -18902,6 +18910,7 @@ unsafe fn dispatch_broadcast_system_message(
                 message,
                 wparam,
                 lparam,
+                &ServiceArgumentTail::REGISTERS_ONLY,
                 None,
             );
         } else {
@@ -18973,6 +18982,7 @@ unsafe fn dispatch_job_scoped_broadcast(
     a1: u64,
     a2: u64,
     a3: u64,
+    tail: &ServiceArgumentTail,
 ) -> Option<u64> {
     if !current_process_has_handle_restriction() {
         return None;
@@ -18990,7 +19000,10 @@ unsafe fn dispatch_job_scoped_broadcast(
             }
         };
         for target in targets {
-            let _ = dispatch_ssn(SSN_NT_USER_POST_MESSAGE, target.hwnd, a1, a2, a3, None);
+            let _ = dispatch_ssn(
+                SSN_NT_USER_POST_MESSAGE, target.hwnd, a1, a2, a3,
+                &ServiceArgumentTail::REGISTERS_ONLY, None,
+            );
         }
         return Some(1);
     }
@@ -18998,10 +19011,10 @@ unsafe fn dispatch_job_scoped_broadcast(
         return None;
     }
 
-    let result_info = current_request_argument(4)?;
+    let result_info = request_argument(tail, 4)?;
     // `DWORD dwType`.
-    let fnid = u64::from(nt_kernel_exec::service_arg::ulong(current_request_argument(5)?));
-    let ansi = current_request_argument(6)?;
+    let fnid = u64::from(nt_kernel_exec::service_arg::ulong(request_argument(tail, 5)?));
+    let ansi = request_argument(tail, 6)?;
     if fnid == FNID_BROADCASTSYSTEMMESSAGE {
         return Some(dispatch_broadcast_system_message(
             a1,
@@ -19063,7 +19076,9 @@ unsafe fn enforce_job_user_handle_access(handle: u64) -> bool {
     allowed
 }
 
-unsafe fn enforce_job_handle_target_policy(ssn: u64, a0: u64, a2: u64) -> Option<u64> {
+unsafe fn enforce_job_handle_target_policy(
+    ssn: u64, a0: u64, a2: u64, tail: &ServiceArgumentTail,
+) -> Option<u64> {
     if !current_process_has_handle_restriction() {
         return None;
     }
@@ -19088,9 +19103,9 @@ unsafe fn enforce_job_handle_target_policy(ssn: u64, a0: u64, a2: u64) -> Option
     if ssn == SSN_NT_USER_SET_WIN_EVENT_HOOK {
         // `DWORD idProcess, DWORD idThread`.
         let target_pid =
-            u64::from(nt_kernel_exec::service_arg::ulong(current_request_argument(5).unwrap_or(0)));
+            u64::from(nt_kernel_exec::service_arg::ulong(request_argument(tail, 5).unwrap_or(0)));
         let target_tid =
-            u64::from(nt_kernel_exec::service_arg::ulong(current_request_argument(6).unwrap_or(0)));
+            u64::from(nt_kernel_exec::service_arg::ulong(request_argument(tail, 6).unwrap_or(0)));
         let target_from_pid = (target_pid != 0).then(|| {
             process_context_index_for_pid(target_pid)
                 .map(|index| process_ctx_w32process(index))
@@ -19136,6 +19151,7 @@ unsafe fn dispatch_ssn_with_job_atom_namespace(
     a1: u64,
     a2: u64,
     a3: u64,
+    tail: &ServiceArgumentTail,
     owner: Option<nt_user_callback::ProviderPageIdentity>,
 ) -> Win32kSsnOutcome {
     let process = process_ctx_w32process(process_index);
@@ -19166,7 +19182,7 @@ unsafe fn dispatch_ssn_with_job_atom_namespace(
         session
     };
     write_volatile(cell, selected);
-    let result = dispatch_ssn(ssn, a0, a1, a2, a3, owner);
+    let result = dispatch_ssn(ssn, a0, a1, a2, a3, tail, owner);
     write_volatile(cell, previous);
     result
 }
@@ -19343,7 +19359,7 @@ unsafe fn publish_win32k_handler_return(receipt: nt_user_callback::DispatchRetur
 /// invoke its handler with the correct win64 register/stack args. Returns the pointer-width handler
 /// result (or `STATUS_INVALID_SYSTEM_SERVICE` in the low 32 bits if the SSN is invalid).
 unsafe fn dispatch_ssn(
-    ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+    ssn: u64, a0: u64, a1: u64, a2: u64, a3: u64, tail: &ServiceArgumentTail,
     owner: Option<nt_user_callback::ProviderPageIdentity>,
 ) -> Win32kSsnOutcome {
     let frame = (WIN32K_SHARED_VADDR + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
@@ -19373,33 +19389,12 @@ unsafe fn dispatch_ssn(
         return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     }
     let sh = WIN32K_SHARED_VADDR;
-    let caller_sp = read_volatile((sh + SH_REQ_CALLER_SP) as *const u64);
-    let staged_nargs = read_volatile((sh + SH_REQ_NARGS) as *const u64);
     let request_client_pi = read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64);
-    if staged_nargs > WIN32K_MAX_SERVICE_ARGS {
-        return Win32kSsnOutcome::not_entered(STATUS_INVALID_PARAMETER as u32, owner);
+    // Fail the caller exactly as NT's service entry does when its stack tail is not user
+    // memory or was not staged, rather than letting this component fault on its behalf.
+    if let Err(status) = tail.admit(nargs) {
+        return Win32kSsnOutcome::not_entered(status as u32, owner);
     }
-    if nargs > 4 {
-        if caller_sp != 0 {
-            // Fail the caller exactly as NT's service entry does when its stack tail is not
-            // user memory, rather than letting this component fault on its behalf.
-            if let Err(status) =
-                nt_syscall_abi::user_stack_args::validate_user_stack_argument_tail(caller_sp, nargs)
-            {
-                return Win32kSsnOutcome::not_entered(status as u32, owner);
-            }
-        } else if staged_nargs < nargs {
-            return Win32kSsnOutcome::not_entered(STATUS_INVALID_PARAMETER as u32, owner);
-        }
-    }
-    let s = |i: u64| {
-        let tail = i - 4;
-        if caller_sp != 0 {
-            read_volatile((caller_sp + 0x28 + tail * 8) as *const u64)
-        } else {
-            read_volatile((sh + SH_REQ_A4 + tail * 8) as *const u64)
-        }
-    }; // stack arg i (i>=4)
        // ★ BATCH 46 diagnose — winlogon's SwitchDesktop paint short-circuit. Read the two gates BEFORE the
        // handler runs: (1) gpdeskInputDesktop (if it already == the target desktop, win32k's SwitchDesktop
        // returns TRUE with ZERO paint work — desktop.c:2996); (2) NrGuiAppsRunning (if != 0, co_AddGuiApp's
@@ -19442,7 +19437,10 @@ unsafe fn dispatch_ssn(
     let mut args = [0u64; 16];
     args[..4].copy_from_slice(&[a0, a1, a2, a3]);
     for index in 4..nargs {
-        args[index as usize] = s(index);
+        let Some(value) = request_argument(tail, index) else {
+            return Win32kSsnOutcome::not_entered(STATUS_INVALID_PARAMETER as u32, owner);
+        };
+        args[index as usize] = value;
     }
     let call: unsafe extern "win64" fn(u64, *const u64, u64) -> u64 =
         core::mem::transmute(boundary as *const ());
