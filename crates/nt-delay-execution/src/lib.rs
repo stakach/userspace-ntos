@@ -472,9 +472,7 @@ impl<E: Copy + Eq> Queue<E> {
     /// The exact native worker job must have returned a no-effect receipt; no timer result or
     /// hosted Reply send may have entered for this claim.
     pub unsafe fn reoffer_executor_due_no_effect(&mut self, claim: DueClaim<E>) -> bool {
-        if self.next_due_attempt.checked_add(1).is_none()
-            || !self.due_claim_is_current(claim)
-        {
+        if self.next_due_attempt.checked_add(1).is_none() || !self.due_claim_is_current(claim) {
             return false;
         }
         let Some(slot) = self.slots.iter_mut().flatten().find(|slot| {

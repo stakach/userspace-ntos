@@ -31,7 +31,10 @@ fn executor_waiter(owner: u64, generation: u64) -> Waiter<u64> {
 }
 
 /// Read only the current reserved row; a copied sequence is not enough to enter a worker.
-fn reserved_row(queue: &Queue<u64>, reservation: &ExecutorWaitReservation<u64>) -> Option<Waiter<u64>> {
+fn reserved_row(
+    queue: &Queue<u64>,
+    reservation: &ExecutorWaitReservation<u64>,
+) -> Option<Waiter<u64>> {
     if queue.identity == 0 || queue.identity != reservation.queue_identity {
         return None;
     }
@@ -164,9 +167,7 @@ fn due_selection_leaves_the_reserved_job_untouched() {
         .unwrap();
     let active = queue.insert(executor_waiter(43, 11)).unwrap();
 
-    let due = queue
-        .begin_due(now())
-        .expect("executor row is due");
+    let due = queue.begin_due(now()).expect("executor row is due");
     assert_eq!(due.waiter().sequence, active);
     assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
     assert_eq!(
