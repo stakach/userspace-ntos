@@ -43,6 +43,7 @@ mod alpc_selftest;
 mod native_alpc_create;
 mod native_alpc_create_work;
 mod native_alpc_close_work;
+mod native_alpc_disconnect_work;
 mod native_alpc_port_security;
 mod access_denial_trace;
 mod native_alpc_connect_accept_work;

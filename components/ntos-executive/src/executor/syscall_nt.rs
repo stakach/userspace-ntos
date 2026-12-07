@@ -576,6 +576,32 @@ pub(super) unsafe fn syscall_nt_route(
                 return ControlFlow::Break(Turn::Next);
             }
         }
+    } else if nt_syscall_abi::NativeAlpcService::from_call(lp.msg.m0, native_call_transport)
+        == Some(nt_syscall_abi::NativeAlpcService::DisconnectPort)
+    {
+        sc.handled = true;
+        match crate::native_alpc_disconnect_work::begin(&mut nt_handler, [argv[0], argv[1]]) {
+            Err(status) => sc.result = status as u64,
+            Ok(()) => {
+                thread_wait_state_park_badge_waiting(&mut nt_handler, lp.msg.badge);
+                {
+                    let _message = crate::ipc_message::SavedMessageBuffer::capture();
+                    crate::native_alpc_disconnect_work::redrive(&mut nt_handler);
+                }
+                let _ = finalize_service_loop_state(&mut nt_handler);
+                let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
+                let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
+                )?;
+                lp.msg.badge = nb;
+                lp.msg.mi = nmi;
+                lp.msg.m0 = nm0;
+                lp.msg.m1 = nm1;
+                lp.msg.m2 = nm2;
+                lp.msg.m3 = nm3;
+                return ControlFlow::Break(Turn::Next);
+            }
+        }
     } else if native_call_transport && lp.msg.m0 as u32 == SSN_NT_CLOSE as u32
         && crate::native_alpc_close_work::recognizes(&nt_handler, argv[0])
     {

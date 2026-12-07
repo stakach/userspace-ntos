@@ -671,10 +671,10 @@ mod tests {
             None
         )
         .is_err());
-        let missing = format!("{test};native-route:DisconnectPort");
+        let missing = format!("{test};native-route:ImpersonateClientOfPort");
         assert!(check(
             &mut tree,
-            "NtAlpcDisconnectPort",
+            "NtAlpcImpersonateClientOfPort",
             Claim::Implemented,
             &missing,
             None
@@ -687,7 +687,15 @@ mod tests {
         let mut tree = SourceTree::repository();
         let evidence = "unsupported-service:the dispatcher reports STATUS_NOT_SUPPORTED";
         let claim = Claim::ExportedUnsupported;
-        assert!(check(&mut tree, "NtAlpcDisconnectPort", claim, evidence, None).is_ok());
+        assert!(check(
+            &mut tree,
+            "NtAlpcImpersonateClientOfPort",
+            claim,
+            evidence,
+            None
+        )
+        .is_ok());
+        assert!(check(&mut tree, "NtAlpcDisconnectPort", claim, evidence, None).is_err());
         assert!(check(&mut tree, "NtAlpcCreatePort", claim, evidence, None).is_err());
         assert!(check(&mut tree, "NtQueryTimer", claim, evidence, None).is_err());
     }

@@ -634,14 +634,14 @@ fn ntdll_create_user_process_composition_has_a_private_handle_list_service() {
 
 #[test]
 fn unimplemented_alpc_services_report_not_supported() {
-    let disconnect = ssn_of("NtAlpcDisconnectPort").unwrap();
-    assert_eq!(unregistered_service_status(disconnect as u64), STATUS_NOT_SUPPORTED);
+    let impersonate = ssn_of("NtAlpcImpersonateClientOfPort").unwrap();
+    assert_eq!(unregistered_service_status(impersonate as u64), STATUS_NOT_SUPPORTED);
     assert_eq!(
         unregistered_service_status(ssn_of("ZwAlpcCancelMessage").unwrap() as u64),
         STATUS_NOT_SUPPORTED
     );
-    // The four routed ALPC services and numbers with no service are not affected.
-    for name in ["NtAlpcCreatePort", "NtAlpcSendWaitReceivePort"] {
+    // Routed ALPC services and numbers with no service are not affected.
+    for name in ["NtAlpcCreatePort", "NtAlpcSendWaitReceivePort", "NtAlpcDisconnectPort"] {
         assert_eq!(
             unregistered_service_status(ssn_of(name).unwrap() as u64),
             STATUS_INVALID_SYSTEM_SERVICE
@@ -653,7 +653,7 @@ fn unimplemented_alpc_services_report_not_supported() {
 
 #[test]
 fn every_unsupported_alpc_service_is_an_unrouted_alpc_export() {
-    assert_eq!(UNSUPPORTED_ALPC_SERVICES.len(), 19);
+    assert_eq!(UNSUPPORTED_ALPC_SERVICES.len(), 18);
     for (index, name) in UNSUPPORTED_ALPC_SERVICES.iter().enumerate() {
         assert!(name.starts_with("NtAlpc"), "{name}");
         let ssn = ssn_of(name).unwrap_or_else(|| panic!("{name} has no service number"));
@@ -665,5 +665,24 @@ fn every_unsupported_alpc_service_is_an_unrouted_alpc_export() {
     }
     // Every native ALPC export is either routed or explicitly unsupported.
     let exported = NT_SYSCALLS.iter().filter(|entry| entry.name.starts_with("NtAlpc")).count();
-    assert_eq!(exported, UNSUPPORTED_ALPC_SERVICES.len() + 4);
+    assert_eq!(exported, UNSUPPORTED_ALPC_SERVICES.len() + 5);
+}
+
+#[test]
+fn native_alpc_disconnect_routes_from_its_released_number() {
+    use crate::{NativeAlpcService, NativeIngressRoute};
+    // NtAlpcDisconnectPort keeps its LiberNT extension number; only the native transport routes it.
+    let ssn = u64::from(ssn_of("NtAlpcDisconnectPort").unwrap());
+    assert_eq!(ssn, u64::from(LIBERNT_FULL_EXPORT_SSN_BASE + 20));
+    assert_eq!(NativeAlpcService::from_call(ssn, true), Some(NativeAlpcService::DisconnectPort));
+    assert_eq!(NativeAlpcService::from_call(ssn, false), None);
+    assert_eq!(
+        NativeIngressRoute::select(ssn, true, false),
+        Some(NativeIngressRoute::Alpc(NativeAlpcService::DisconnectPort))
+    );
+    assert_eq!(
+        Some(NativeAlpcService::DisconnectPort.argument_count()),
+        exact_argc_of("NtAlpcDisconnectPort").map(usize::from)
+    );
+    assert_eq!(ssn_of("ZwAlpcDisconnectPort").map(u64::from), Some(ssn));
 }

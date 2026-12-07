@@ -26,6 +26,8 @@ const REQUEST: u16 = 1;
 const REPLY: u16 = 2;
 const STATUS_PENDING: i32 = 0x0000_0103;
 const STATUS_SUCCESS: i32 = 0;
+const STATUS_PORT_DISCONNECTED: i32 = 0xC000_0037u32 as i32;
+const PORT_CLOSED: u16 = 5;
 
 fn utf16(s: &str) -> alloc::vec::Vec<u16> {
     s.encode_utf16().collect()
@@ -126,7 +128,8 @@ pub fn run(chan: &mut RingChannel<'_>, passed: &mut u64) {
     );
 
     // Step 4: two broker-owned ALPC connections retain exact endpoint identity
-    // across interleaved traffic and independent disconnect.
+    // across interleaved traffic and independent disconnect; the severed server
+    // endpoint gets one LPC_PORT_CLOSED.
     check(
         b"exec_alpc_exact_peer_routing",
         exact_peer_routing(chan, &mut out),
@@ -506,7 +509,15 @@ fn exact_peer_routing(chan: &mut RingChannel<'_>, out: &mut [u8]) -> bool {
         .raw(aop::ALPC_OP_DISCONNECT_PORT, &bytes(&disconnect), out)
         .0
         == STATUS_SUCCESS;
-    let stale_rejected = alpc_send(chan, server_a, &message_a, 0, &[], out).0 != STATUS_SUCCESS;
+    let stale_rejected =
+        alpc_send(chan, server_a, &message_a, 0, &[], out).0 == STATUS_PORT_DISCONNECTED;
+    // The severed server endpoint receives exactly one header-only LPC_PORT_CLOSED, then its
+    // receives report the disconnect instead of parking.
+    let (closed_status, _f, closed_len, _attrs, closed_type) = alpc_recv(chan, server_a, out);
+    let port_closed_once = closed_status == STATUS_SUCCESS
+        && closed_len as usize == core::mem::size_of::<PortMessage>()
+        && closed_type as u16 == PORT_CLOSED
+        && alpc_recv(chan, server_a, out).0 == STATUS_PORT_DISCONNECTED;
 
     let live_reply = port_message(REPLY, b"still-live");
     let live_sent = alpc_send(chan, server_b, &live_reply, 0, &[], out).0 == STATUS_PENDING;
@@ -523,6 +534,7 @@ fn exact_peer_routing(chan: &mut RingChannel<'_>, out: &mut [u8]) -> bool {
         && listen_rejected
         && disconnected
         && stale_rejected
+        && port_closed_once
         && live_sent
         && sibling_live
 }

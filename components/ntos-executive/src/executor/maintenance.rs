@@ -1038,6 +1038,7 @@ pub(super) unsafe fn maintain(
         crate::completion_retry::begin_pass();
         crate::native_alpc_create_work::redrive(&mut nt_handler);
         crate::native_alpc_close_work::redrive(&mut nt_handler);
+        crate::native_alpc_disconnect_work::redrive(&mut nt_handler);
         crate::native_alpc_connect_accept_work::redrive(&mut nt_handler);
         crate::native_srm_command_work::redrive(&mut nt_handler);
         alpc_reply_committed =
