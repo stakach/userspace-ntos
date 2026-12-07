@@ -1588,7 +1588,7 @@ fn timer_id_matches_call(row: &HostedCall, id: TimerId) -> bool {
 
 /// Only `NoEffect` permits the future live ingress adapter to send a failure status on the
 /// original selected Reply. `Retained` keeps CALLS and any reserved queue row unavailable.
-enum TimerParkFailure {
+pub(crate) enum TimerParkFailure {
     NoEffect(Error),
     Retained(Error),
 }
@@ -1598,7 +1598,7 @@ enum TimerParkFailure {
 /// removes only that reserved row. Any uncertain physical observation leaves both owners held.
 /// The live NtDelayExecution path does not call this until its due and cancellation terminals
 /// are wired to the same CALLS owner.
-unsafe fn park_timer_call(
+pub(crate) unsafe fn park_timer_call(
     caller: Binding,
     placement: PlacementIdentity,
     reply: RootReplyIdentity,
@@ -3324,6 +3324,29 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
     Ok(None)
 }
 
+/// The deferred owner, if any, that authorizes Stop/cancel of a retained Call. A row held by a
+/// deferred processor or timer phase refuses every other caller, so only the exact owner of
+/// its cancellation phase may stop or cancel it.
+#[derive(Clone, Copy)]
+enum PermittedDeferred {
+    None,
+    Processor(ProcessorDeferredTicket),
+}
+
+impl PermittedDeferred {
+    fn admit(self, row: &HostedCall) -> Result<(), Error> {
+        match self {
+            Self::Processor(ticket) if matches!(row.deferred_processor.as_ref(),
+                Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
+                && processor_ticket_matches_call(row, ticket) => Ok(()),
+            Self::Processor(_) => Err(Error::Admission),
+            Self::None if row.deferred_processor.is_some() || row.deferred_timer.is_some() =>
+                Err(Error::Retain),
+            Self::None => Ok(()),
+        }
+    }
+}
+
 /// Stop one retained physical Call. The semantic process layout may already be retired, so
 /// Authenticate its immutable admission key. A new Stop also requires the Reply still bound
 /// to the exact TCB; a prior acknowledged Stop carries its own proof after Suspend unlinks it.
@@ -3331,7 +3354,7 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
 unsafe fn stop_retained_hosted_call(
     reply: u64,
     tcb: u64,
-    permitted_processor: Option<ProcessorDeferredTicket>,
+    permitted: PermittedDeferred,
     invoke: impl FnOnce() -> u64,
 ) -> Result<(), Error> {
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))
@@ -3339,14 +3362,7 @@ unsafe fn stop_retained_hosted_call(
         .filter_map(Option::as_mut)
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .ok_or(Error::Reply)?;
-    match permitted_processor {
-        Some(ticket) if matches!(row.deferred_processor.as_ref(),
-            Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
-            && processor_ticket_matches_call(row, ticket) => {}
-        Some(_) => return Err(Error::Admission),
-        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
-        None => {}
-    }
+    permitted.admit(row)?;
     let call = row.call.as_ref().ok_or(Error::Reply)?;
     let admission = call.admission_key();
     if row.binding.tcb != tcb
@@ -3401,7 +3417,7 @@ pub(crate) unsafe fn stop_hosted_caller(
             })
             .then_some(Ok(()));
     };
-    Some(stop_retained_hosted_call(reply, tcb, None, invoke))
+    Some(stop_retained_hosted_call(reply, tcb, PermittedDeferred::None, invoke))
 }
 
 /// Containment stops the exact retained sender before cancelling its Call, without destroying
@@ -3416,7 +3432,8 @@ pub(crate) unsafe fn stop_and_cancel_hosted(reply: u64) -> Result<(), Error> {
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .map(|row| row.binding)
         .ok_or(Error::Reply)?;
-    stop_retained_hosted_call(reply, binding.tcb, None, || crate::tcb_suspend_raw_r(binding.tcb))?;
+    stop_retained_hosted_call(reply, binding.tcb, PermittedDeferred::None,
+        || crate::tcb_suspend_raw_r(binding.tcb))?;
     cancel_hosted(reply)
 }
 
@@ -3459,19 +3476,19 @@ pub(crate) unsafe fn cancel_parked_processor_for_thread(tcb: u64) -> Result<(), 
                 return Err(Error::Retain);
             }
         }
-        stop_retained_hosted_call(ticket.reply.cap(), tcb, Some(ticket),
+        stop_retained_hosted_call(ticket.reply.cap(), tcb, PermittedDeferred::Processor(ticket),
             || crate::tcb_suspend_raw_r(tcb))?;
-        cancel_hosted_inner(ticket.reply.cap(), Some(ticket))?;
+        cancel_hosted_inner(ticket.reply.cap(), PermittedDeferred::Processor(ticket))?;
     }
 }
 
 pub(crate) unsafe fn cancel_hosted(reply: u64) -> Result<(), Error> {
-    cancel_hosted_inner(reply, None)
+    cancel_hosted_inner(reply, PermittedDeferred::None)
 }
 
 unsafe fn cancel_hosted_inner(
     reply: u64,
-    permitted_processor: Option<ProcessorDeferredTicket>,
+    permitted: PermittedDeferred,
 ) -> Result<(), Error> {
     let records = &mut *core::ptr::addr_of_mut!(CALLS);
     let index = records
@@ -3487,14 +3504,7 @@ unsafe fn cancel_hosted_inner(
         })
         .ok_or(Error::Reply)?;
     let row = records[index].as_mut().expect("retained external Call");
-    match permitted_processor {
-        Some(ticket) if matches!(row.deferred_processor.as_ref(),
-            Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
-            && processor_ticket_matches_call(row, ticket) => {}
-        Some(_) => return Err(Error::Admission),
-        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
-        None => {}
-    }
+    permitted.admit(row)?;
     if let Some(completion) = row.completion {
         if completion != Completion::Cancelled {
             return Err(Error::Retirement);
@@ -3504,7 +3514,7 @@ unsafe fn cancel_hosted_inner(
     let owner = owner();
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let stopped = row.call.as_ref().is_some_and(ExternalIngress::is_stopped);
-    if permitted_processor.is_some() && !stopped { return Err(Error::Retain); }
+    if !matches!(permitted, PermittedDeferred::None) && !stopped { return Err(Error::Retain); }
     let cancellations = &mut *core::ptr::addr_of_mut!(CANCELLATIONS);
     {
         let _durable = crate::allocator::enter_durable();
@@ -3525,7 +3535,7 @@ unsafe fn cancel_hosted_inner(
     row.recycled = Some(ready);
     row.completion = Some(Completion::Cancelled);
     // Queued Calls were never handed to a legacy semantic owner.
-    if let Some(ticket) = permitted_processor {
+    if let PermittedDeferred::Processor(ticket) = permitted {
         // The move-only model owner was retained until the physical Stop and checked
         // cancellation settled. The caller can no longer enter a private worker Call.
         let Some(DeferredProcessorPhase::Cancelling { ticket: held, owner }) =
