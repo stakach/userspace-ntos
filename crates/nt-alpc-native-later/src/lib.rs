@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod disconnect;
+pub mod impersonate;
 pub mod redrive_selection;
 pub mod reply_commit;
 

@@ -577,6 +577,12 @@ pub(super) unsafe fn syscall_nt_route(
             }
         }
     } else if nt_syscall_abi::NativeAlpcService::from_call(lp.msg.m0, native_call_transport)
+        == Some(nt_syscall_abi::NativeAlpcService::ImpersonateClientOfPort)
+    {
+        sc.handled = true;
+        sc.result = u64::from(nt_handler.nt_alpc_impersonate_client_of_port(
+            [argv[0], argv[1], argv[2]]));
+    } else if nt_syscall_abi::NativeAlpcService::from_call(lp.msg.m0, native_call_transport)
         == Some(nt_syscall_abi::NativeAlpcService::DisconnectPort)
     {
         sc.handled = true;
