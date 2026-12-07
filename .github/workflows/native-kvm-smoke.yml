@@ -414,10 +414,10 @@ jobs:
           if [ ! -f native-kvm-qemu-stopped ]; then echo 'QEMU cleanup unconfirmed; skipping disk hash' >&2; exit 1; fi
           sha256sum rust-micro/.tmp/disk.img > native-kvm-image-after-boot1.sha256
           if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then
-            # Boot 2 reboots the same disk to prove the desktop persists. It also continues a
-            # disk boot 1 marked worth continuing, but the job still fails with boot 1.
-            if [ "$boot_status" -ne 0 ] && [ ! -s native-kvm-post-setup-idle.txt ] \
-                && [ ! -s native-kvm-bound-reached.txt ]; then
+            # Boot 2 reboots the same disk to prove the desktop persists. It also runs after a
+            # boot 1 whose clean sealed desktop failed only an interaction step, or that left a
+            # disk worth continuing; the job still fails with boot 1 (ci_kvm_boot_sequence.py).
+            if ! python3 scripts/ci_kvm_boot_sequence.py "$boot_status"; then
               exit "$boot_status"
             fi
             boot1_status=$boot_status
