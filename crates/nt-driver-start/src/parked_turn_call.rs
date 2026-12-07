@@ -27,15 +27,21 @@ pub enum ParkedTurnCall {
 
 /// `win32k_publication_busy`: a win32k Call while the shared publication is being settled.
 /// `journal_owns_volume`: the registry journal owns the mounted volume.
+///
+/// Both turn kinds hold only their own Reply, banks and lane, so neither defers more than the
+/// root does for every Call. A queued callback's provider lane refuses a Call aimed at it
+/// through its own lane admission, not through this policy (#382).
 pub const fn parked_turn_call(
     turn: ParkedTurn,
     win32k_publication_busy: bool,
     journal_owns_volume: bool,
 ) -> ParkedTurnCall {
     match turn {
-        ParkedTurn::AddDevice if !win32k_publication_busy && !journal_owns_volume =>
-            ParkedTurnCall::Admit,
-        // A queued-callback turn still returns every Call to its ingress row.
-        _ => ParkedTurnCall::Defer,
+        ParkedTurn::AddDevice | ParkedTurn::QueuedCallback
+            if win32k_publication_busy || journal_owns_volume =>
+        {
+            ParkedTurnCall::Defer
+        }
+        ParkedTurn::AddDevice | ParkedTurn::QueuedCallback => ParkedTurnCall::Admit,
     }
 }
