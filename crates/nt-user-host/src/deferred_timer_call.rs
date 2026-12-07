@@ -1377,4 +1377,47 @@ mod tests {
         assert!(queue.due_claim_is_current(exact));
         assert_eq!(replies.state(reply), Ok(RootReplySlotState::Used));
     }
+
+    #[test]
+    fn deferred_timer_sequence_binds_table_job_before_claim_and_reoffers_refusal() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let waiter = parked.waiter();
+        let job = timer_job(caller(10), &replies, reply, false);
+        assert_eq!(queue.waiting_by_sequence(waiter.sequence), Some(waiter),
+            "binding the table job has no queue effect");
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        let original = claimed.claim();
+        let mut selected = observed(id);
+        selected.selected_reply = reply.cap();
+        let (error, claimed) = unsafe { claimed.bind_due_job(&queue, &replies, selected, job.job) }
+            .err().expect("pre-native refusal keeps the claimed owner");
+        assert_eq!(error, TimerCallError::Queue);
+        assert!(queue.due_claim_is_current(original));
+        let job_id = job.job;
+        let table_no_effect = job.abort(&replies, reply);
+        let receipt = TimerUnstartedNoEffect::after_table_abort(
+            id, original, job_id, table_no_effect,
+        ).expect("table proved the private Call never entered");
+        let parked = claimed.reoffer_unstarted_no_effect(&mut queue, &replies, observed(id), receipt)
+            .ok().unwrap();
+        assert_eq!(queue.waiting_by_sequence(waiter.sequence), Some(waiter));
+        assert!(!queue.due_claim_is_current(original));
+        assert_eq!(replies.state(reply), Ok(RootReplySlotState::Used));
+
+        let retry = timer_job(caller(10), &replies, reply, false);
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        assert_ne!(claimed.claim(), original);
+        let due = unsafe { claimed.bind_due_job(&queue, &replies, observed(id), retry.job) }
+            .ok().unwrap();
+        assert_eq!(due.job(), retry.job);
+    }
 }
