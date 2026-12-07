@@ -123,6 +123,8 @@ pub(super) struct Ingress {
     pub(super) pending_page_busy: Option<nt_user_host::receive_page_progress::ReceivePageProgressKey>,
     /// The parked AddDevice and queued-callback turns, deleted by the later turn conversion.
     pub(super) parked_turns: ParkedTurns,
+    /// The receive receipts' last printed values (#656).
+    pub(super) receive_receipts: ReceiveReceipts,
     /// Exact START selected by one certified AddDevice no-entry refusal. This is
     /// selection metadata; the kept START row still owns its physical Reply.
     pub(super) root_start_prerequisite: Option<RootStartPrerequisite>,

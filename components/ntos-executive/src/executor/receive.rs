@@ -156,7 +156,9 @@ pub(super) unsafe fn receive(
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
     let blocking = prepare_receive(ingress, nt_handler, exit, false)?;
-    settle(ingress, nt_handler, exit, crate::executive_ingress::receive_waiting(reply(), blocking))
+    let outcome = crate::executive_ingress::receive_waiting(reply(), blocking);
+    ingress.receive_receipts.arrival(&outcome);
+    settle(ingress, nt_handler, exit, outcome)
 }
 
 /// Was `component_client_reply_recv!`. `reply_message` yields the Reply slot, the message
@@ -173,8 +175,10 @@ pub(super) unsafe fn reply_receive(
     crate::hot_service_latency_census::reply_preparing();
     let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive_waiting(reply, len, r0, r1, r2, r3, blocking))
+    let outcome =
+        crate::executive_ingress::reply_receive_waiting(reply, len, r0, r1, r2, r3, blocking);
+    ingress.receive_receipts.arrival(&outcome);
+    settle(ingress, nt_handler, exit, outcome)
 }
 
 /// The value-only send result is observed before the next receive. The normal
@@ -192,8 +196,10 @@ pub(super) unsafe fn reply_receive_observed(
     crate::hot_service_latency_census::reply_preparing();
     let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, nt_handler, exit, crate::executive_ingress::reply_receive_observed(
-        reply, len, r0, r1, r2, r3, on_send, blocking))
+    let outcome = crate::executive_ingress::reply_receive_observed(
+        reply, len, r0, r1, r2, r3, on_send, blocking);
+    ingress.receive_receipts.arrival(&outcome);
+    settle(ingress, nt_handler, exit, outcome)
 }
 
 /// What the root's next receive does under a raised queued-callback fence.
@@ -283,24 +289,33 @@ unsafe fn prepare_receive(
             Err(reason) => return fail(exit, reason),
         }
     };
-    if add_device {
+    let kind = if add_device {
         if !prepare_parked_add_device_receive(&mut ingress.parked_turns) {
             return fail(exit, receipt(b"add-device-receive", b"add-device-reply-receive"));
         }
+        ReceiveKind::AddDevice
     } else if queued_fence == QueuedFenceReceive::Parked {
         if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
             return fail(exit, receipt(b"queued-callback-receive", b"queued-callback-reply-receive"));
         }
+        ReceiveKind::QueuedCallback
     } else if queued_fence == QueuedFenceReceive::Retained {
         // Its native completion is the event; no queued-work poll may enter a provider.
+        ReceiveKind::QueuedRetained
     } else if crate::native_image_pagein_work::owns_receive_child() {
         if !crate::receive_child_pagein::prepare_receive() {
             return fail(exit, b"receive-child-pagein-shot");
         }
+        ReceiveKind::ReceiveChild
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
         if !prepare_service_receive(nt_handler) {
             return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
         }
-    }
-    ControlFlow::Continue(ingress.parked_turns.receive_blocks())
+        ReceiveKind::Idle
+    } else {
+        ReceiveKind::ReceiveChild
+    };
+    let blocks = ingress.parked_turns.receive_blocks();
+    note_receive_park(ingress, nt_handler, kind, blocks);
+    ControlFlow::Continue(blocks)
 }

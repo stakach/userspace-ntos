@@ -30,12 +30,15 @@ use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
     prepare_parked_queued_callback_receive, queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
-    settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns, RootAddDeviceTurn,
-    RootQueuedCallbackTurn,
+    settle_parked_queued_callback_turn, take_deferred_start_wake, wake_epochs, ParkedTurns,
+    RootAddDeviceTurn, RootQueuedCallbackTurn,
 };
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
 #[path = "executor/receive.rs"]
 mod loop_receive;
+#[path = "executor/receive_receipts.rs"]
+mod loop_receive_receipts;
+use loop_receive_receipts::{note_receive_park, ReceiveKind, ReceiveReceipts};
 #[path = "executor/flow.rs"]
 mod loop_flow;
 #[path = "executor/syscall.rs"]
@@ -12579,6 +12582,7 @@ pub(crate) unsafe fn service_sec_image(
             receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate::new(),
             pending_page_busy: None,
             parked_turns: ParkedTurns::new(),
+            receive_receipts: ReceiveReceipts::new(),
             root_start_prerequisite,
             add_device_selection_evidence,
             #[cfg(not(feature = "mup-provider-kernel-only"))]

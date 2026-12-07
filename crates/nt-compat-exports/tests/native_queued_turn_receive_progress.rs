@@ -156,6 +156,10 @@ unsafe fn prepare_service_receive(_: &mut ExecNtHandler) -> bool {
     effect("service-receive");
     true
 }
+/// The receive receipts (#656) decide nothing; the fixture drops them.
+#[derive(Clone, Copy)]
+enum ReceiveKind { AddDevice, QueuedCallback, QueuedRetained, ReceiveChild, Idle }
+unsafe fn note_receive_park(_: &mut Ingress, _: &ExecNtHandler, _: ReceiveKind, _: bool) {}
 unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
     effect("settle");
     let mut state = state();
