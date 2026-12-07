@@ -5833,65 +5833,6 @@ impl ExecNtHandler {
         None
     }
 
-    /// The effective OBJECT_ATTRIBUTES name for a registry open: the mirror-read `path`, or — when
-    /// that came back EMPTY because the name is an `RTL_CONSTANT_STRING` in a `.rdata` page the
-    /// process never dereferenced — the PE-backed read. (`RegOpenKeyExW(HKEY_USERS, L".Default")`
-    /// in `userenv!CreateUserHive` is exactly that case.)
-    ///
-    /// # Safety
-    /// `oa` is a caller VA read through the cross-AS reader, which bounds-checks every access.
-    unsafe fn effective_objattr_name(&self, path: &str, oa: u64) -> alloc::string::String {
-        if !path.is_empty() {
-            return alloc::string::String::from(path);
-        }
-        self.read_registry_objattr_name(oa)
-    }
-
-    /// Decode a registry UNICODE_STRING from the calling process. Prefer the ordinary live-memory
-    /// mirror (stack/heap/resident image), then fall back to the PE-backed reader for untouched DLL
-    /// `.rdata` literals. This is the CM equivalent of ProbeForRead: dynamic names created by
-    /// userenv must not be lost just because other registry callers need static-literal recovery.
-    unsafe fn read_registry_ustr_units(&self, ustr_va: u64) -> alloc::vec::Vec<u16> {
-        if ustr_va == 0 {
-            return alloc::vec::Vec::new();
-        }
-        let mut expected_units = None;
-        let mut len = [0u8; 2];
-        if self.xas_read(ustr_va, &mut len) {
-            let byte_len = u16::from_le_bytes(len) as usize;
-            if byte_len & 1 == 0 {
-                expected_units = Some((byte_len / 2).min(1024));
-            }
-        }
-        let live = smss_read_ustr(ustr_va);
-        if expected_units.is_some_and(|n| live.len() >= n)
-            || expected_units.is_none() && !live.is_empty()
-        {
-            return live;
-        }
-        let backed = self.read_ustr_pe(ustr_va);
-        if backed.len() > live.len() {
-            backed
-        } else {
-            live
-        }
-    }
-
-    unsafe fn read_registry_ustr_name(&self, ustr_va: u64) -> alloc::string::String {
-        utf16_units_to_string(&self.read_registry_ustr_units(ustr_va))
-    }
-
-    unsafe fn read_registry_objattr_name(&self, oa_va: u64) -> alloc::string::String {
-        if oa_va == 0 {
-            return alloc::string::String::new();
-        }
-        let mut p = [0u8; 8];
-        if !self.xas_read(oa_va + 0x10, &mut p) {
-            return alloc::string::String::new();
-        }
-        self.read_registry_ustr_name(u64::from_le_bytes(p))
-    }
-
     /// Split an NT registry path into its non-empty components.
     fn key_components(path: &str) -> alloc::vec::Vec<&str> {
         path.split('\\').filter(|c| !c.is_empty()).collect()
@@ -7069,7 +7010,10 @@ impl ExecNtHandler {
                 Err(status) => return status,
             }
         };
-        let target_name = self.effective_objattr_name("", target_oa);
+        let target_name = match self.capture_user_objattr_name(target_oa) {
+            Ok(name) => utf16_units_to_string(&name),
+            Err(status) => return status,
+        };
         let Some(full) = self.user_namespace_target(root_target, &target_name) else {
             // Only the `\Registry\User` namespace has hive mounts in this executive; a load
             // anywhere else is refused rather than faked.
@@ -7087,7 +7031,10 @@ impl ExecNtHandler {
         }
 
         // The source bytes need a stable allocation for the lifetime of the borrowed regf view.
-        let file16 = self.read_objattr_name_pe(source_oa);
+        let file16 = match self.capture_user_objattr_name(source_oa) {
+            Ok(name) => name,
+            Err(status) => return status,
+        };
         let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
         // Any file on the mounted volume can back a hive: where a profile lives is the caller's
@@ -7321,7 +7268,7 @@ impl ExecNtHandler {
     }
 
     unsafe fn capture_driver_service_registry_path(
-        &self,
+        &mut self,
         ustr_va: u64,
     ) -> Result<alloc::string::String, u32> {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -7333,36 +7280,21 @@ impl ExecNtHandler {
         if ustr_va == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        let mut header = [0u8; 16];
-        if !self.xas_read(ustr_va, &mut header) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let byte_len = u16::from_le_bytes([header[0], header[1]]) as usize;
-        let maximum_len = u16::from_le_bytes([header[2], header[3]]) as usize;
-        let buffer = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        if byte_len == 0 || buffer == 0 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        if (byte_len & 1) != 0 || byte_len > maximum_len || byte_len > 0xFFFC {
+        let units = self.capture_process_unicode_string16(self.pi, ustr_va, |path| {
+            if path.length == 0 || path.buffer == 0 {
+                Err(STATUS_INVALID_PARAMETER)
+            } else if !path.well_formed(0xFFFC) {
+                Err(STATUS_OBJECT_NAME_INVALID)
+            } else if path.length as usize > MAX_DRIVER_SERVICE_PATH_BYTES {
+                Err(STATUS_OBJECT_PATH_SYNTAX_BAD)
+            } else {
+                Ok(())
+            }
+        })?;
+        if units.contains(&0) {
             return Err(STATUS_OBJECT_NAME_INVALID);
         }
-        if byte_len > MAX_DRIVER_SERVICE_PATH_BYTES {
-            return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
-        }
-        let mut bytes = [0u8; MAX_DRIVER_SERVICE_PATH_BYTES];
-        if !self.xas_read(buffer, &mut bytes[..byte_len]) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let mut units = [0u16; MAX_DRIVER_SERVICE_PATH_BYTES / 2];
-        for index in 0..byte_len / 2 {
-            let unit = u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
-            if unit == 0 {
-                return Err(STATUS_OBJECT_NAME_INVALID);
-            }
-            units[index] = unit;
-        }
-        alloc::string::String::from_utf16(&units[..byte_len / 2])
-            .map_err(|_| STATUS_OBJECT_NAME_INVALID)
+        alloc::string::String::from_utf16(&units).map_err(|_| STATUS_OBJECT_NAME_INVALID)
     }
 
     unsafe fn nt_load_driver(&mut self, service_name_ustr: u64) -> u32 {
@@ -15538,27 +15470,6 @@ impl ExecNtHandler {
         Ok((caller_pid, handle))
     }
 
-    unsafe fn capture_object_attributes(
-        &self,
-        address: u64,
-    ) -> Option<nt_ntdll_layout::ObjectAttributes> {
-        let mut value = core::mem::MaybeUninit::<nt_ntdll_layout::ObjectAttributes>::uninit();
-        let bytes = core::slice::from_raw_parts_mut(
-            value.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of::<nt_ntdll_layout::ObjectAttributes>(),
-        );
-        self.xas_read(address, bytes).then(|| value.assume_init())
-    }
-
-    unsafe fn capture_client_id(&self, address: u64) -> Option<nt_ntdll_layout::ClientId> {
-        let mut value = core::mem::MaybeUninit::<nt_ntdll_layout::ClientId>::uninit();
-        let bytes = core::slice::from_raw_parts_mut(
-            value.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of::<nt_ntdll_layout::ClientId>(),
-        );
-        self.xas_read(address, bytes).then(|| value.assume_init())
-    }
-
     unsafe fn nt_open_process(
         &mut self,
         process_handle: u64,
@@ -15577,16 +15488,20 @@ impl ExecNtHandler {
             if client_id & 3 != 0 {
                 return STATUS_DATATYPE_MISALIGNMENT;
             }
-            let Some(client_id) = self.capture_client_id(client_id) else {
-                return STATUS_ACCESS_VIOLATION;
+            let client_id = match self.capture_user_value::<nt_ntdll_layout::ClientId>(client_id) {
+                Ok(client_id) => client_id,
+                Err(status) => return status,
             };
             Some(client_id)
         };
         if object_attributes & 3 != 0 {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        let Some(object_attributes) = self.capture_object_attributes(object_attributes) else {
-            return STATUS_ACCESS_VIOLATION;
+        let object_attributes = match self
+            .capture_user_value::<nt_ntdll_layout::ObjectAttributes>(object_attributes)
+        {
+            Ok(object_attributes) => object_attributes,
+            Err(status) => return status,
         };
         let (owner, handle) =
             match self.open_process_captured(object_attributes, client_id, desired_access) {
@@ -15666,16 +15581,20 @@ impl ExecNtHandler {
             if client_id & 3 != 0 {
                 return STATUS_DATATYPE_MISALIGNMENT;
             }
-            let Some(client_id) = self.capture_client_id(client_id) else {
-                return STATUS_ACCESS_VIOLATION;
+            let client_id = match self.capture_user_value::<nt_ntdll_layout::ClientId>(client_id) {
+                Ok(client_id) => client_id,
+                Err(status) => return status,
             };
             Some(client_id)
         };
         if object_attributes & 3 != 0 {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        let Some(object_attributes) = self.capture_object_attributes(object_attributes) else {
-            return STATUS_ACCESS_VIOLATION;
+        let object_attributes = match self
+            .capture_user_value::<nt_ntdll_layout::ObjectAttributes>(object_attributes)
+        {
+            Ok(object_attributes) => object_attributes,
+            Err(status) => return status,
         };
         let (owner, handle) =
             match self.open_thread_captured(object_attributes, client_id, desired_access) {
@@ -15844,10 +15763,13 @@ impl ExecNtHandler {
         if information & 7 != 0 {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        let mut descriptor = [0u8; 0x10];
-        if information == 0 || !self.xas_read(information, &mut descriptor) {
+        if information == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
+        let descriptor: [u8; 0x10] = match self.capture_user(information) {
+            Ok(descriptor) => descriptor,
+            Err(status) => return status,
+        };
         let raw_byte_length = u16::from_le_bytes(descriptor[0..2].try_into().unwrap()) as usize;
         let byte_length = raw_byte_length & !1;
         let buffer = u64::from_le_bytes(descriptor[8..16].try_into().unwrap());
@@ -15878,8 +15800,8 @@ impl ExecNtHandler {
             return 0xC000_009A;
         }
         let mut bytes = [0u8; nt_process::THREAD_NAME_MAX_UNITS * 2];
-        if !self.xas_read(buffer, &mut bytes[..byte_length]) {
-            return STATUS_ACCESS_VIOLATION;
+        if let Err(status) = self.capture_user_into(buffer, &mut bytes[..byte_length]) {
+            return status;
         }
         let mut name = [0u16; nt_process::THREAD_NAME_MAX_UNITS];
         for (index, chunk) in bytes[..byte_length].chunks_exact(2).enumerate() {
@@ -19507,10 +19429,10 @@ impl ExecNtHandler {
     }
 
     unsafe fn pnp_read_device_instance(
-        &self,
+        &mut self,
         control_buffer: u64,
     ) -> Result<alloc::string::String, u32> {
-        let name16 = self.read_unicode_string16(control_buffer)?;
+        let name16 = self.capture_user_unicode_string16(self.pi, control_buffer)?;
         let instance = utf16_units_to_string(&name16);
         if instance.is_empty() {
             Err(STATUS_INVALID_PARAMETER)
@@ -19634,7 +19556,10 @@ impl ExecNtHandler {
                     let operation = self.inspect_user(buffer.saturating_add(16)).map(u32::from_le_bytes);
                     print_u64(operation.unwrap_or(u32::MAX) as u64);
                     print_str(b" instance=");
-                    if let Ok(instance) = self.pnp_read_device_instance(buffer) {
+                    let instance = self
+                        .inspect_user_unicode_string16(buffer)
+                        .map(|name| utf16_units_to_string(&name));
+                    if let Ok(instance) = instance {
                         print_str(instance.as_bytes());
                     } else {
                         print_str(b"<unreadable>");
@@ -19653,7 +19578,7 @@ impl ExecNtHandler {
     }
 
     unsafe fn pnp_control_known_device_action(
-        &self,
+        &mut self,
         buffer: u64,
         buffer_len: usize,
         required_len: usize,
@@ -23971,41 +23896,6 @@ impl ExecNtHandler {
             let _ = self.close_process_handle(pid, handle);
         }
     }
-    /// Read an OBJECT_ATTRIBUTES.ObjectName through the current process's admitted backing.
-    pub(crate) unsafe fn read_objattr_name(&self, oa_va: u64) -> alloc::vec::Vec<u16> {
-        let mut p = [0u8; 8];
-        if !self.xas_read(oa_va + 0x10, &mut p) {
-            return alloc::vec::Vec::new();
-        }
-        let objname = u64::from_le_bytes(p);
-        if objname == 0 {
-            return alloc::vec::Vec::new();
-        }
-        self.read_lpc_name(objname)
-    }
-    pub(crate) unsafe fn read_lpc_name(&self, ustr_va: u64) -> alloc::vec::Vec<u16> {
-        if ustr_va == 0 {
-            return alloc::vec::Vec::new();
-        }
-        let mut lm = [0u8; 2];
-        let mut bp = [0u8; 8];
-        if !self.xas_read(ustr_va, &mut lm) || !self.xas_read(ustr_va + 8, &mut bp) {
-            return alloc::vec::Vec::new();
-        }
-        let buffer_va = u64::from_le_bytes(bp);
-        let n = ((u16::from_le_bytes(lm) as usize) / 2).min(1024);
-        let mut out = alloc::vec::Vec::with_capacity(n);
-        for i in 0..n {
-            let va = buffer_va + (i as u64) * 2;
-            let mut w = [0u8; 2];
-            if self.xas_read(va, &mut w) {
-                out.push(u16::from_le_bytes(w));
-                continue;
-            }
-            break;
-        }
-        out
-    }
     /// Read `dst.len()` bytes from the current process's VA `va`, resolving a page OUTSIDE the
     /// stack/heap mirrors by reading the STATIC content straight from the backing PE image
     /// (main image / ntdll / a registered DLL). Hosted GUI/service registry strings are often
@@ -24731,12 +24621,11 @@ impl ExecNtHandler {
     /// Capture an NtAddAtom/NtFindAtom explicit-length UTF-16 name from the current process. Small
     /// pointer values preserve MAKEINTATOM semantics and are returned directly without a read.
     pub(crate) unsafe fn copyin_atom_name(
-        &self,
+        &mut self,
         name_va: u64,
         byte_len: u32,
         name: &mut [u16; nt_kernel_exec::rtl_atom::NAME_CAP],
     ) -> Result<Option<u16>, u32> {
-        const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         let byte_len = byte_len as usize;
         if byte_len > nt_kernel_exec::rtl_atom::NAME_CAP * 2 || byte_len & 1 != 0 {
             return Err(nt_kernel_exec::rtl_atom::status::INVALID_PARAMETER);
@@ -24746,43 +24635,15 @@ impl ExecNtHandler {
         }
         let units = byte_len / 2;
         let mut bytes = [0u8; nt_kernel_exec::rtl_atom::NAME_CAP * 2];
-        if !self.xas_read(name_va, &mut bytes[..byte_len]) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
+        self.capture_user_into(name_va, &mut bytes[..byte_len])?;
         for i in 0..units {
             name[i] = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
         }
         Ok(None)
     }
 
-    /// Cross-AS UNICODE_STRING read (x64 {u16 Length, u16 Max, u32 pad, u64 Buffer}) via [`xas_read`],
-    /// so a Buffer in a not-yet-faulted DLL `.rdata` page resolves from the backing PE. Used for
-    /// hosted-process registry name strings (key names + value names).
-    pub(crate) unsafe fn read_ustr_pe(&self, ustr_va: u64) -> alloc::vec::Vec<u16> {
-        if ustr_va == 0 {
-            return alloc::vec::Vec::new();
-        }
-        let mut lm = [0u8; 2];
-        let mut bp = [0u8; 8];
-        if !self.xas_read(ustr_va, &mut lm) || !self.xas_read(ustr_va + 8, &mut bp) {
-            return alloc::vec::Vec::new();
-        }
-        let byte_len = u16::from_le_bytes(lm) as usize;
-        let buffer_va = u64::from_le_bytes(bp);
-        let n = (byte_len / 2).min(1024);
-        let mut out = alloc::vec::Vec::with_capacity(n);
-        for i in 0..n {
-            let mut w = [0u8; 2];
-            if !self.xas_read(buffer_va + (i as u64) * 2, &mut w) {
-                break;
-            }
-            out.push(u16::from_le_bytes(w));
-        }
-        out
-    }
-
     unsafe fn read_directory_pattern(
-        &self,
+        &mut self,
         ustr_va: u64,
         output: &mut [u16; nt_fs::MAX_DIRECTORY_NAME],
     ) -> Result<usize, u32> {
@@ -24791,47 +24652,18 @@ impl ExecNtHandler {
         if ustr_va == 0 {
             return Ok(0);
         }
-        let mut header = [0u8; 16];
-        if !self.xas_read(ustr_va, &mut header) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let byte_len = u16::from_le_bytes([header[0], header[1]]) as usize;
-        let maximum_len = u16::from_le_bytes([header[2], header[3]]) as usize;
-        let buffer = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        if byte_len & 1 != 0 || byte_len > maximum_len || byte_len / 2 > output.len() {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        if byte_len == 0 {
-            return Ok(0);
-        }
-        if buffer == 0 {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let mut bytes = [0u8; nt_fs::MAX_DIRECTORY_NAME * 2];
-        if !self.xas_read(buffer, &mut bytes[..byte_len]) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        for index in 0..byte_len / 2 {
-            output[index] = u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
-        }
-        Ok(byte_len / 2)
+        let units = self.capture_process_unicode_string16(self.pi, ustr_va, |pattern| {
+            if !pattern.well_formed(output.len() * 2) {
+                Err(STATUS_INVALID_PARAMETER)
+            } else if pattern.length != 0 && pattern.buffer == 0 {
+                Err(STATUS_ACCESS_VIOLATION)
+            } else {
+                Ok(())
+            }
+        })?;
+        output[..units.len()].copy_from_slice(&units);
+        Ok(units.len())
     }
-    /// Cross-AS OBJECT_ATTRIBUTES.ObjectName read (OA+0x10 → PUNICODE_STRING) via [`read_ustr_pe`],
-    /// so a name Buffer in a not-yet-faulted DLL `.rdata` page resolves from the PE. Used for hosted
-    /// process registry key opens (see `read_objattr_name`, whose scratch-alias fallback only reaches
-    /// already-faulted pages).
-    pub(crate) unsafe fn read_objattr_name_pe(&self, oa_va: u64) -> alloc::vec::Vec<u16> {
-        let mut p = [0u8; 8];
-        if !self.xas_read(oa_va + 0x10, &mut p) {
-            return alloc::vec::Vec::new();
-        }
-        let objname = u64::from_le_bytes(p);
-        if objname == 0 {
-            return alloc::vec::Vec::new();
-        }
-        self.read_ustr_pe(objname)
-    }
-
     /// Capture the caller-owned part of an I/O Manager file open. The fixed representation may be
     /// borrowed while resolving the device and constructing a canonical FILE_OBJECT/IRP, but no
     /// pointer into caller memory or this capture may be retained by a pending request.
@@ -29127,14 +28959,12 @@ impl ExecNtHandler {
     }
 
     unsafe fn capture_volume_driver_name(
-        &self,
+        &mut self,
         input: u64,
         length: usize,
     ) -> Result<alloc::vec::Vec<u16>, u32> {
         let mut captured = try_zeroed_transfer_buffer(length)?;
-        if !self.xas_read(input, &mut captured) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
+        self.capture_user_into(input, &mut captured)?;
         let name = nt_io_manager::volume_driver_path_name(&captured)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         let mut driver_name = alloc::vec::Vec::new();
@@ -35389,7 +35219,9 @@ impl ExecNtHandler {
                     if unicode_mask & (1 << i) == 0 {
                         continue;
                     }
-                    let text = self.read_ustr_pe(captured[i]);
+                    let text = self
+                        .capture_user_unicode_string16(self.pi, captured[i])
+                        .unwrap_or_default();
                     let ascii: alloc::vec::Vec<u8> = text
                         .iter()
                         .map(|&ch| if ch <= 0x7f { ch as u8 } else { b'?' })
@@ -35503,21 +35335,21 @@ impl ExecNtHandler {
                     print_hex_u64(args[1]);
                     print_str(b"\n");
                 }
-                // Robust .rdata-capable name read (csrss's \Windows\ApiPort name is in csrsrv .rdata,
-                // unreachable by the mirror-only smss_read_objattr_name) so the port registers under
-                // its real name → winlogon's NtSecureConnectPort matches it → the authentic CSR accept.
-                let mut name16 = self.read_objattr_name(args[1]);
-                if name16.is_empty() {
-                    name16 = smss_read_objattr_name(args[1]);
-                }
+                // The prepared capture pages in an untouched image `.rdata` name (csrss's
+                // \Windows\ApiPort is in csrsrv .rdata) through its residency owner.
+                let name16 = match self.capture_user_objattr_name(args[1]) {
+                    Ok(name) => name,
+                    Err(status) => return status,
+                };
                 if name16.is_empty() {
                     print_str(b"[lpc-port] NtCreatePort missing ObjectName -> failing\n");
                     return STATUS_OBJECT_NAME_INVALID;
                 }
 
-                let mut root_bytes = [0u8; 8];
-                let _ = self.xas_read(args[1] + 8, &mut root_bytes);
-                let root_dir = u64::from_le_bytes(root_bytes);
+                let root_dir = match self.capture_user_u64(args[1] + 8) {
+                    Ok(root) => root,
+                    Err(status) => return status,
+                };
                 let root_idx = match root_dir {
                     0 => 0,
                     _ => match self.object_namespace_index_for_handle(
@@ -35935,7 +35767,10 @@ impl ExecNtHandler {
             // ClientView=args[3], ServerSid=args[4], ServerView=args[5], MaxMsgLen=args[6],
             // ConnInfo=args[7], ConnInfoLen=args[8].
             NativeService::NtSecureConnectPort => unsafe {
-                let name16 = self.read_lpc_name(args[1]);
+                let name16 = match self.capture_user_unicode_string16(self.pi, args[1]) {
+                    Ok(name) => name,
+                    Err(status) => return status,
+                };
                 let porthandle_ptr = args[0];
                 let clientview_ptr = args[3];
                 let conninfo_ptr = args[7];
@@ -35982,7 +35817,10 @@ impl ExecNtHandler {
             // whichever real server worker receives from the named listen port. LSA remains on its
             // explicit legacy adapter until that server is converted in the next slice.
             NativeService::NtConnectPort => unsafe {
-                let name16 = self.read_lpc_name(args[1]);
+                let name16 = match self.capture_user_unicode_string16(self.pi, args[1]) {
+                    Ok(name) => name,
+                    Err(status) => return status,
+                };
                 let conn_info_ptr = args[6];
                 let conn_info_len_ptr = args[7];
                 let mut conn_info = [0u8; 0xF4];
@@ -37618,7 +37456,7 @@ impl ExecNtHandler {
                         0
                     }
                     SystemSetInformationKind::ExtendServiceTable => {
-                        let image_name = match self.read_unicode_string16(buffer) {
+                        let image_name = match self.capture_user_unicode_string16(self.pi, buffer) {
                             Ok(units) => utf16_units_to_string(&units),
                             Err(status) => return status,
                         };

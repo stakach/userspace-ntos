@@ -17,7 +17,8 @@ pub use count_probe::VmCopyCountProbe;
 #[path = "copy_prepared.rs"]
 mod prepared;
 pub use prepared::{
-    read_prepared, read_prepared_page, CopyPageStep, PrepareMode, PreparedPageSource,
+    capture_unicode_string16, read_prepared, read_prepared_page, CopyPageStep, PrepareMode,
+    PreparedPageSource, UnicodeString16,
 };
 
 /// A status alone cannot distinguish rejected user access from unavailable backing or ownership.

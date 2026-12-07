@@ -8,7 +8,7 @@
 use std::{fs, path::Path};
 
 /// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 126;
+const REMAINING_UNPREPARED_READS: usize = 102;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -116,5 +116,43 @@ fn a_read_after_dispatch_inspects_and_never_captures() {
         .expect("end of receipt operands")
         .0;
     assert!(trace.contains("self.inspect_user(buffer.saturating_add(16))"));
-    assert!(!trace.contains("pnp_read_u32("), "the receipt captures after dispatch");
+    assert!(trace.contains(".inspect_user_unicode_string16(buffer)"));
+    assert!(!trace.contains("pnp_read_u32(") && !trace.contains("pnp_read_device_instance("),
+        "the receipt captures after dispatch");
+}
+
+#[test]
+fn names_are_captured_once_through_the_prepared_unicode_reader() {
+    let executive = executive();
+    // The permissive readers (silent truncation, PE-file and mirror fallbacks) are gone.
+    for retired in [
+        "fn read_lpc_name(", "fn read_ustr_pe(", "fn read_objattr_name(", "fn read_objattr_name_pe(",
+        "fn read_registry_ustr_units(", "fn read_registry_ustr_name(", "fn read_registry_objattr_name(",
+        "fn effective_objattr_name(", "fn smss_read_ustr(", "fn smss_read_objattr_name(",
+        "fn smss_read_unicode(", "fn capture_object_attributes(", "fn capture_client_id(",
+    ] {
+        for (path, source) in &executive {
+            assert!(!source.contains(retired), "{path} still defines {retired}");
+        }
+    }
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    for (declaration, prepared) in [
+        ("unsafe fn pnp_read_device_instance(", "self.capture_user_unicode_string16(self.pi,"),
+        ("unsafe fn read_directory_pattern(", "self.capture_process_unicode_string16(self.pi,"),
+        ("unsafe fn capture_driver_service_registry_path(", "self.capture_process_unicode_string16(self.pi,"),
+        ("unsafe fn copyin_atom_name(", "self.capture_user_into(name_va,"),
+        ("unsafe fn capture_volume_driver_name(", "self.capture_user_into(input,"),
+        ("unsafe fn nt_set_thread_name(", "self.capture_user_into(buffer,"),
+    ] {
+        let body = function(handler, declaration);
+        assert!(body.contains(prepared), "{declaration} must capture via {prepared}");
+        assert!(!body.contains("xas_read("), "{declaration} reads through an unprepared alias");
+    }
+    let capture = include_str!("../../../components/ntos-executive/src/exec_user_capture.rs");
+    let name = function(capture, "unsafe fn nt_name(");
+    assert!(name.contains("self.process_unicode_string16(pi, string, mode,"));
+    let copy = include_str!("../../../components/ntos-executive/src/exec_virtual_memory_copy.rs");
+    let unicode = function(copy, "pub(crate) unsafe fn process_unicode_string16(");
+    assert!(unicode.contains("capture_unicode_string16("),
+        "the header and buffer go through the one host-tested UNICODE_STRING capture");
 }
