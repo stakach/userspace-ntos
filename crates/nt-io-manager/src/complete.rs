@@ -457,6 +457,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
     /// Queue one terminal IRP for delivery acknowledgement.
     pub(crate) fn publish_completed_irp(&mut self, irp_id: IrpId) {
         self.completed_irps.push_back(irp_id);
+        self.completion_sequence = self.completion_sequence.wrapping_add(1);
     }
 
     /// How many IRPs have been published as completed. A root turn parked on a provider
