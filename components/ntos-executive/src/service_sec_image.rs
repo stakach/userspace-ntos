@@ -14884,9 +14884,9 @@ enum RootAddDeviceOwner {
     PnpRebalance(nt_driver_start::PendingOperationReservation),
 }
 type RootStartPrerequisite = nt_driver_start::RetainedStartPrerequisite<RootAddDeviceOwner>;
-/// The root's retained AddDevice wait may return an unrelated unexecuted Call to its ingress
-/// row. This borrows the current turn and the pending table rather than copying a reservation
-/// into a second owner. Its exact generation and AddDevice wait stage are checked at commit.
+/// Proof that the parked AddDevice turn still names its exact, still-parked reservation. This
+/// borrows the current turn and the pending table rather than copying a reservation into a
+/// second owner.
 pub(crate) struct ParkedRootAddDevicePermit<'a> {
     turn: &'a RootAddDeviceTurn,
     handler: &'a ExecNtHandler,

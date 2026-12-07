@@ -191,10 +191,6 @@ pub(crate) mod runtime {
             _ => CurrentUnexecutedHostedDelivery::Refused,
         }
     }
-    /// The hosted row delivers this Call again at the root's next receive.
-    pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
-        _: u64, _: u64, _: &crate::ParkedRootAddDevicePermit,
-    ) -> Result<(), ()> { crate::effect("defer-add-device"); Ok(()) }
     pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
         reply: u64, _: u64, permit: &crate::ParkedRootQueuedCallbackPermit,
     ) -> Result<(), ()> {

@@ -1272,14 +1272,12 @@ struct Win32kBusyHandback<'a> {
 }
 
 enum ParkedRootParentProof<'a> {
-    AddDevice(&'a crate::service_sec_image::ParkedRootAddDevicePermit<'a>),
     QueuedCallback(&'a crate::service_sec_image::ParkedRootQueuedCallbackPermit),
 }
 
 impl ParkedRootParentProof<'_> {
     unsafe fn is_exact(&self) -> bool {
         match self {
-            Self::AddDevice(permit) => permit.is_exact(),
             Self::QueuedCallback(permit) => permit.is_exact(),
         }
     }
@@ -1319,16 +1317,6 @@ pub(crate) unsafe fn current_unexecuted_hosted_delivery(
         result = CurrentUnexecutedHostedDelivery::Exact;
     }
     result
-}
-
-/// This exceptional retained wait has an exact AddDevice reservation as its parent. The
-/// permit is checked again at commit; ordinary AddDevice Calls still use their normal gate.
-pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
-    reply: u64,
-    badge: u64,
-    permit: &crate::service_sec_image::ParkedRootAddDevicePermit<'_>,
-) -> Result<(), Error> {
-    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::AddDevice(permit)), None)
 }
 
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted

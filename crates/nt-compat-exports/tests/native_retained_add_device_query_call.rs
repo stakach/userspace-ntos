@@ -161,11 +161,6 @@ pub(crate) mod runtime {
             CurrentUnexecutedHostedDelivery::ChangedReply
         }
     }
-    pub(crate) unsafe fn defer_hosted_delivery_for_add_device(
-        reply: u64, badge: u64, _: &crate::ParkedRootAddDevicePermit,
-    ) -> Result<(), ()> {
-        defer_hosted_delivery(reply, badge)
-    }
 }
 mod spawn_hosts {
     pub(crate) mod shared_ingress {
