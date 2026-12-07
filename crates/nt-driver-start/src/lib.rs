@@ -30,10 +30,6 @@ pub use add_device_start_prerequisite::{
     select_running_lane_start_parent, select_running_start_after_cross_lane_defer,
     AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
 };
-pub use nt_component_suspension::{
-    RootChildArrival as RootArrival, RootChildTurn as AddDeviceRootTurn,
-    RootChildTurnError as RootTurnError,
-};
 pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
 pub use parked_turn_wake::{
     parked_turn_wake, DueOwnerGuard, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait,

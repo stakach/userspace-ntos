@@ -7,7 +7,7 @@
 //! native adapter must authenticate the parked AddDevice, the post-discard no-entry
 //! witness, and the selected START's exact kept ticket before any effect.
 
-use nt_component_suspension::{peer_registry::PeerRoute, RootChildTurn};
+use nt_component_suspension::peer_registry::PeerRoute;
 
 /// The outcome of one File child attempt. Only `NoEntry` may justify a prerequisite.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,14 +73,14 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
     /// was transferred or its own ready parent Call was redriven. A stale or
     /// uncertain witness cannot seed a continuation.
     pub fn after_progress(
-        turn: &RootChildTurn<O>,
+        parked: O,
         observed_owner: O,
         exact_parked: bool,
         epoch: u64,
         refusal: RefusedFileChild,
         selected: AddDeviceStartPrerequisite,
     ) -> Option<Self> {
-        if !exact_parked || turn.owner() != observed_owner {
+        if !exact_parked || parked != observed_owner {
             return None;
         }
         let RefusedFileChild::NoEntry {
@@ -110,7 +110,7 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
 
     /// Retain a START after a no-entry child receipt was deposited into it.
     pub fn after_transfer(
-        turn: &RootChildTurn<O>,
+        parked: O,
         observed_owner: O,
         exact_parked: bool,
         epoch: u64,
@@ -120,7 +120,14 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
         if !matches!(selected, AddDeviceStartPrerequisite::DriveExactStart { .. }) {
             return None;
         }
-        Self::after_progress(turn, observed_owner, exact_parked, epoch, refusal, selected)
+        Self::after_progress(
+            parked,
+            observed_owner,
+            exact_parked,
+            epoch,
+            refusal,
+            selected,
+        )
     }
 
     /// Select at most the exact kept START after it yielded another child. A changed
@@ -128,7 +135,7 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
     /// leaves both owners parked. Admission epoch may advance while this owner waits.
     pub fn select_next_child(
         &self,
-        turn: &RootChildTurn<O>,
+        parked: O,
         observed_owner: O,
         exact_parked: bool,
         epoch: u64,
@@ -136,7 +143,7 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
     ) -> AddDeviceStartPrerequisite {
         use AddDeviceStartPrerequisite::*;
         if !exact_parked
-            || turn.owner() != self.add_device_owner
+            || parked != self.add_device_owner
             || observed_owner != self.add_device_owner
         {
             return AwaitLaneIdle;
@@ -172,7 +179,7 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
 /// reservation, generation, wait stage and exclusive turn. A stale or ambiguous snapshot
 /// cannot authorize any child work. The adapter must revalidate after claiming the ticket.
 pub fn select_add_device_start_prerequisite<O: Copy + Eq>(
-    turn: &RootChildTurn<O>,
+    parked: O,
     observed_owner: O,
     exact_parked: bool,
     epoch: u64,
@@ -181,7 +188,7 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq>(
 ) -> AddDeviceStartPrerequisite {
     use AddDeviceStartPrerequisite::*;
 
-    if !exact_parked || turn.owner() != observed_owner {
+    if !exact_parked || parked != observed_owner {
         return AwaitLaneIdle;
     }
     let [RefusedFileChild::NoEntry {
@@ -226,14 +233,14 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq>(
 /// receive. This does not create a no-entry child observation or grant Reply authority;
 /// the native adapter rechecks the current physical dispatch and kept ticket.
 pub fn select_running_lane_start_parent<O: Copy + Eq>(
-    turn: &RootChildTurn<O>,
+    parked: O,
     observed_owner: O,
     exact_parked: bool,
     running_route: PeerRoute,
     starts: &[StartChildCandidate],
 ) -> AddDeviceStartPrerequisite {
     use AddDeviceStartPrerequisite::*;
-    if !exact_parked || turn.owner() != observed_owner {
+    if !exact_parked || parked != observed_owner {
         return AwaitLaneIdle;
     }
     select_exact_running_start_parent(running_route, starts)

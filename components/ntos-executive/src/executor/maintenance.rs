@@ -373,30 +373,22 @@ pub(super) unsafe fn maintain(
     if !root_event_consumed && parked_turn_snapshot().queued_callback_exclusive
         && (badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0)
     {
-        let Some(turn) = lp.ingress.parked_turns.queued_callback_top_mut() else {
+        if lp.ingress.parked_turns.queued_callback_top().is_none() {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"queued-callback-missing-turn");
             return ControlFlow::Break(Turn::Exit);
-        };
+        }
+        // The turn has no deadline: the notification is serviced and the pass continues.
         if service_parked_queued_callback_notification(lp.msg.badge).is_err() {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"queued-callback-notification");
             return ControlFlow::Break(Turn::Exit);
         }
-        let arrival = if badge_has_delay_timer(lp.msg.badge) {
-            nt_driver_start::RootArrival::Timer { now: monotonic_time_100ns() }
-        } else { nt_driver_start::RootArrival::Irq };
-        if turn.observe_arrival(turn.owner(), arrival).is_err() {
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-arrival");
-            return ControlFlow::Break(Turn::Exit);
-        }
         root_event_consumed = true;
     }
-    if let Some(turn) = lp.ingress.parked_turns.add_device_mut().filter(|_| !root_event_consumed) {
+    if lp.ingress.parked_turns.add_device().is_some() && !root_event_consumed {
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
             if let Err(status) = service_parked_add_device_notification(lp.msg.badge) {
                 lp.exit.stop = status.raw() as u32 as u64;
@@ -404,12 +396,9 @@ pub(super) unsafe fn maintain(
                 lp.exit.record(b"add-device-notification");
                 return ControlFlow::Break(Turn::Exit);
             }
-            let arrival = if badge_has_delay_timer(lp.msg.badge) {
-                nt_driver_start::RootArrival::Timer { now: monotonic_time_100ns() }
-            } else {
-                nt_driver_start::RootArrival::Irq
-            };
-            let _ = turn.observe_arrival(turn.owner(), arrival);
+            if badge_has_delay_timer(lp.msg.badge) {
+                lp.ingress.parked_turns.observe_add_device_timer(monotonic_time_100ns());
+            }
             root_event_consumed = true;
         }
     }
@@ -513,7 +502,7 @@ pub(super) unsafe fn maintain(
         // A retained START may have a ready File child even while a different AddDevice
         // row is ready. Run that child at the flat root before entering a new AddDevice
         // provider, which can park this turn before the later maintenance pass (#494).
-        let local_add_device = lp.ingress.parked_turns.add_device().map(|turn| match turn.owner() {
+        let local_add_device = lp.ingress.parked_turns.add_device().map(|turn| match turn {
             RootAddDeviceOwner::DriverStart(owner) => (1, owner),
             RootAddDeviceOwner::PnpRebalance(owner) => (2, owner),
         });
@@ -538,7 +527,7 @@ pub(super) unsafe fn maintain(
             let candidate = crate::driver_launch::exact_start_prerequisite_candidate(ticket, route, epoch);
             let starts: &[nt_driver_start::StartChildCandidate] = candidate.as_ref()
                 .map(core::slice::from_ref).unwrap_or(&[]);
-            match chain.select_next_child(turn, turn.owner(), exact, epoch, starts) {
+            match chain.select_next_child(turn, turn, exact, epoch, starts) {
                 selected @ (nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { .. }
                     | nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent { .. }) =>
                     Some(selected),
@@ -695,7 +684,7 @@ pub(super) unsafe fn maintain(
             owner: reservation, ran_child, refused_prerequisite,
         }) =
             selected else {
-            if let Some(owner) = lp.ingress.parked_turns.add_device().map(|turn| turn.owner()) {
+            if let Some(owner) = lp.ingress.parked_turns.add_device() {
                 if !root_add_device_owner_exact_present(&nt_handler, owner)
                     || root_add_device_still_parked(&nt_handler, owner)
                 {
@@ -738,7 +727,7 @@ pub(super) unsafe fn maintain(
             lp.ingress.root_start_prerequisite = None;
             lp.ingress.parked_turns.install_add_device(reservation);
         }
-        if lp.ingress.parked_turns.add_device().is_none_or(|turn| turn.owner() != reservation) {
+        if lp.ingress.parked_turns.add_device() != Some(reservation) {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"add-device-reservation-changed");
@@ -896,7 +885,6 @@ pub(super) unsafe fn maintain(
         lp.ingress.parked_turns.set_add_device_awaiting_connect_child(awaiting_connect_child);
         // The pass parks the AddDevice turn here; only later progress wakes it (#382).
         lp.ingress.parked_turns.observe_park();
-        let turn = lp.ingress.parked_turns.add_device_mut().expect("parked AddDevice turn");
         if !root_event_consumed && badge_has_delay_timer(lp.msg.badge)
             || !root_event_consumed && hosted_irq_lines_from_badge(lp.msg.badge) != 0
         {
@@ -906,12 +894,12 @@ pub(super) unsafe fn maintain(
                 lp.exit.record(b"add-device-notification");
                 return ControlFlow::Break(Turn::Exit);
             }
-            let arrival = if badge_has_delay_timer(lp.msg.badge) {
-                nt_driver_start::RootArrival::Timer { now: monotonic_time_100ns() }
-            } else {
-                nt_driver_start::RootArrival::Irq
-            };
-            let _ = turn.observe_arrival(reservation, arrival);
+            // Only this reservation's own turn consumes its due deadline.
+            if badge_has_delay_timer(lp.msg.badge)
+                && lp.ingress.parked_turns.add_device() == Some(reservation)
+            {
+                lp.ingress.parked_turns.observe_add_device_timer(monotonic_time_100ns());
+            }
             root_event_consumed = true;
             continue;
         }

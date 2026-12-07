@@ -425,18 +425,14 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     ingress.parked_turns.observe_park();
     if !*root_event_consumed {
         if badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0 {
-            let turn = ingress.parked_turns.queued_callback_top_mut()
-                .expect("queued callback turn");
             if service_parked_queued_callback_notification(msg.badge).is_err() {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 exit.stop_ssn = 0;
                 exit.record(b"queued-callback-notification");
                 return QueuedCallbackPark::Turn(Turn::Exit);
             }
-            let arrival = if badge_has_delay_timer(msg.badge) {
-                nt_driver_start::RootArrival::Timer { now: monotonic_time_100ns() }
-            } else { nt_driver_start::RootArrival::Irq };
-            if turn.observe_arrival(permit.0, arrival).is_err() {
+            // The serviced notification belongs to the exact turn this permit parked.
+            if ingress.parked_turns.queued_callback_top() != Some(permit.0) {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 exit.stop_ssn = 0;
                 exit.record(b"queued-callback-arrival");

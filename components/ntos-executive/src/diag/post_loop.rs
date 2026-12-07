@@ -77,7 +77,7 @@ pub(super) unsafe fn report(
     print_str(b" child-pending=");
     print_u64(u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()));
     print_str(b" add-device-owner=");
-    match root_add_device_turn.map(|turn| turn.owner()) {
+    match root_add_device_turn {
         Some(RootAddDeviceOwner::DriverStart(owner)) => {
             print_str(b"driver-start/");
             print_u64(owner.slot() as u64);

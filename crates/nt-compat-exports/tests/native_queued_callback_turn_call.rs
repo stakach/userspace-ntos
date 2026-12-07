@@ -29,7 +29,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let policy: String = POLICY.lines().filter(|line| !line.starts_with("//!"))
         .map(|line| format!("{line}\n")).collect();
     let fixture = format!(
-        "{SUPPORT}\nmod nt_driver_start {{\n{policy}\n{ARRIVAL}\n}}\n{}\n{}\n{}\n{CASES}",
+        "{SUPPORT}\nmod nt_driver_start {{\n{policy}\n}}\n{}\n{}\n{}\n{CASES}",
         function("pub(super) unsafe fn parked_turn_call("),
         function("pub(super) unsafe fn park_queued_callback_root_receive("),
         function("pub(super) unsafe fn wait_retained_settlement("),
@@ -61,7 +61,6 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
 }
 
-const ARRIVAL: &str = "pub enum RootArrival { Timer { now: u64 }, Irq }";
 
 const SUPPORT: &str = r#"
 use std::ops::ControlFlow;
@@ -83,14 +82,10 @@ enum QueuedCallbackPark { Retry, Turn(Turn), Admit(ParkedTurn) }
 use nt_driver_start::ParkedTurn;
 struct Message { badge: u64, mi: u64, m0: u64, m1: u64, m2: u64, m3: u64 }
 struct QueuedTurn;
-impl QueuedTurn {
-    fn observe_arrival(&mut self, _: u64, _: nt_driver_start::RootArrival) -> Result<(), ()> {
-        effect("arrival"); Ok(())
-    }
-}
 struct ParkedTurns { queued: QueuedTurn }
 impl ParkedTurns {
-    fn queued_callback_top_mut(&mut self) -> Option<&mut QueuedTurn> { Some(&mut self.queued) }
+    /// The newest turn is the permit's exact claim.
+    fn queued_callback_top(&self) -> Option<u64> { effect("exact-turn"); Some(CALLBACK) }
     fn add_device(&self) -> Option<&()> { state().add_device.then_some(&()) }
     fn queued_callbacks(&self) -> &[()] { &[] }
     /// The wake record's park snapshot (#382 step D), counted apart from the effects.
@@ -310,7 +305,7 @@ fn the_selected_receive_child_returns_under_the_callback_permit() {
 fn a_timer_is_serviced_as_the_turn_arrival() {
     reset(false, false, false);
     let (result, consumed, effects) = park(TIMER_BADGE, 0, 0);
-    assert_eq!(effects, ["notification", "arrival", "receive"]);
+    assert_eq!(effects, ["notification", "exact-turn", "receive"]);
     assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
     assert!(consumed);
 }

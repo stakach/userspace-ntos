@@ -28,10 +28,11 @@ pub(crate) use parked_turns::{
 };
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
-    prepare_parked_queued_callback_receive, prepare_parked_retained_receive, queued_callback_turn_can_park, queued_callback_turn_wait,
+    prepare_parked_queued_callback_receive, prepare_parked_retained_receive,
+    queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
     settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns,
-    RootAddDeviceTurn, RootQueuedCallbackTurn,
+    QueuedCallbackSelector,
 };
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
 #[path = "executor/receive_arm.rs"]
@@ -8704,7 +8705,7 @@ pub(crate) unsafe fn root_work_ready_now(
             services.ready_identity()),
         nested_runner,
         add_device_child: turns.add_device()
-            .and_then(|turn| root_add_device_disposition(handler, turn.owner()))
+            .and_then(|owner| root_add_device_disposition(handler, owner))
             .and_then(|(disposition, bits)|
                 (disposition == nt_driver_start::ParkedAddDeviceDisposition::RunChild)
                     .then_some(bits)),
@@ -14927,24 +14928,22 @@ enum RootAddDeviceOwner {
     PnpRebalance(nt_driver_start::PendingOperationReservation),
 }
 type RootStartPrerequisite = nt_driver_start::RetainedStartPrerequisite<RootAddDeviceOwner>;
-/// Proof that the parked AddDevice turn still names its exact, still-parked reservation. This
-/// borrows the current turn and the pending table rather than copying a reservation into a
-/// second owner.
+/// Proof that the parked AddDevice turn's reservation is exact and still parked. It borrows
+/// the pending table rather than copying a reservation into a second owner.
 pub(crate) struct ParkedRootAddDevicePermit<'a> {
-    turn: &'a RootAddDeviceTurn,
     handler: &'a ExecNtHandler,
     owner: RootAddDeviceOwner,
 }
 
 impl<'a> ParkedRootAddDevicePermit<'a> {
-    pub(crate) fn retained(turn: &'a RootAddDeviceTurn, handler: &'a ExecNtHandler) -> Option<Self> {
-        let permit = Self { turn, handler, owner: turn.owner() };
+    /// `owner` is the parked turn's owner, as `ParkedTurns::add_device` names it.
+    pub(crate) fn retained(owner: RootAddDeviceOwner, handler: &'a ExecNtHandler) -> Option<Self> {
+        let permit = Self { handler, owner };
         permit.is_exact().then_some(permit)
     }
 
     pub(crate) fn is_exact(&self) -> bool {
         parked_turn_snapshot().add_device_exclusive
-            && self.turn.owner() == self.owner
             && root_add_device_owner_exact_present(self.handler, self.owner)
             && root_add_device_still_parked(self.handler, self.owner)
     }
@@ -15029,7 +15028,7 @@ unsafe fn service_parked_receive_restore_notification(
 /// Failure-only root receipt. Selector snapshots are copied identities, never ACK authority.
 unsafe fn trace_queued_callback_root_failure(
     stage: &str,
-    current: &[RootQueuedCallbackTurn],
+    current: &[QueuedCallbackSelector],
     permit: Option<&ParkedRootQueuedCallbackPermit>,
 ) {
     if ROOT_QUEUED_CALLBACK_FAILURE_TRACE.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
@@ -15041,7 +15040,7 @@ unsafe fn trace_queued_callback_root_failure(
         Action::RetryRestore(selector) => ("retry-restore", selector.diagnostic_identity()),
         Action::RetryTerminalAck(selector) => ("retry-ack", selector.diagnostic_identity()),
     });
-    let top = current.last().map(|turn| turn.owner());
+    let top = current.last().copied();
     let mut record = nt_printf::record::RecordBuffer::<1536>::new();
     let _ = writeln!(record,
         "[queued-callback-root-failure] stage={} depth={} permit={:?} permit-floor/watch={:?}/{:?} top={:?} top-retired={:?} selected={:?} unsettled={}",
@@ -15088,10 +15087,10 @@ unsafe fn fail_parked_root_add_device(
 /// ready outer receive boundary is itself that continuation and is driven by the receive.
 unsafe fn running_lane_gate(
     handler: &mut ExecNtHandler,
-    add_device: Option<&RootAddDeviceTurn>,
+    add_device: Option<RootAddDeviceOwner>,
 ) -> nt_user_host::component_pump::RunningLaneGate {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
-    let add_device_owner = add_device.map(|turn| turn.owner());
+    let add_device_owner = add_device;
     let mut passes = 0u64;
     let gate = nt_user_host::component_pump::drive_running_lane_before_idle_receive(
         || if runtime::outer_boundary_ready() { None } else { runtime::hold_snapshot().running },
@@ -15264,16 +15263,15 @@ fn trace_unreserved_running_start(stage: u64, ticket: u64, step: u64, generic: u
 unsafe fn drive_exact_running_start_parent(
     running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
     handler: &ExecNtHandler,
-    turn: &RootAddDeviceTurn,
+    owner: RootAddDeviceOwner,
 ) -> bool {
     let Some(route) = running.route else { return false; };
-    let owner = turn.owner();
-    let exact = || ParkedRootAddDevicePermit::retained(turn, handler).is_some();
+    let exact = || ParkedRootAddDevicePermit::retained(owner, handler).is_some();
     let Some(candidates) = crate::driver_launch::running_start_parent_candidates(running)
     else { return false; };
     let nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } =
         nt_driver_start::select_running_lane_start_parent(
-            turn, owner, exact(), route, &candidates,
+            owner, owner, exact(), route, &candidates,
         ) else { return false; };
     crate::driver_launch::run_one_exact_running_start_parent_step(
         ticket, route, running, exact,
@@ -15782,7 +15780,7 @@ unsafe fn run_add_device_child(epoch: u64) -> AddDeviceChildRun {
 /// ready START, hand that single no-effect certificate to the START while the
 /// AddDevice turn, batch, and Reply remain parked (#589).
 unsafe fn resume_add_device_start_prerequisite(
-    turn: &RootAddDeviceTurn,
+    turn: RootAddDeviceOwner,
     handler: *const ExecNtHandler,
     owner: RootAddDeviceOwner,
     step: NestedChildStep,
