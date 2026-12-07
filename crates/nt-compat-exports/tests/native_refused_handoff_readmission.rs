@@ -33,7 +33,7 @@ fn refusal_arm(receive: &str) -> &str {
 
 #[test]
 fn refused_handoff_readmits_only_through_the_exact_owner_receipt() {
-    let receive = function(INGRESS, "receive");
+    let receive = function(INGRESS, "receive_waiting");
     let arm = refusal_arm(receive);
     let readmit = arm.find("readmit_after_refused_handoff(").expect("gate the refusal");
     let resumed = arm.find("continue;").expect("a proven quarantine re-admits other work");
@@ -52,7 +52,7 @@ fn refused_handoff_readmits_only_through_the_exact_owner_receipt() {
 
 #[test]
 fn root_receive_keeps_excluding_while_a_refusal_lacks_proof() {
-    let receive = function(INGRESS, "receive");
+    let receive = function(INGRESS, "receive_waiting");
     let gate = receive.find("admits_unrelated_work()").expect("excluded root admits nothing");
     let boundary = receive.find("runtime::take_outer_boundary()").unwrap();
     assert!(gate < boundary, "an unresolved exclusion precedes every other admission");

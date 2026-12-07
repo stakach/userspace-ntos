@@ -14,6 +14,7 @@ const SERVICE: &str = include_str!("../../../components/ntos-executive/src/servi
 const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
+const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
 const MODEL: [&str; 4] = [
     include_str!("../../nt-component-suspension/src/hosted_work_queue_claim.rs"),
     include_str!("../../nt-component-suspension/src/root_child_turn.rs"),
@@ -82,6 +83,9 @@ const QUEUE_ITEMS: &[&str] = &[
     "static mut ORPHANED_STEPS",
     "static mut ROOT_RETIREMENT_WATCHES",
     "static NEXT_SEQUENCE",
+    "static ROWS_RETIRED",
+    "static ROWS_QUARANTINED",
+    "pub(crate) fn queued_callback_settlement_epochs(",
     "pub(crate) struct QueuedCallbackClaim",
     "impl QueuedCallbackClaim",
     "pub(crate) struct QueuedCallbackSelector",
@@ -128,8 +132,8 @@ const PARKED_ITEMS: &[&str] = &[
     "pub(crate) struct ParkedTurnSnapshot",
     "pub(crate) fn parked_turn_snapshot(",
     "pub(super) struct ParkedTurns",
+    "unsafe fn wake_epochs(",
     "impl ParkedTurns",
-    "fn publish_queued_callback_retry(",
     "fn lower_queued_callback_fence(",
     "pub(super) unsafe fn settle_parked_queued_callback_turn(",
 ];
@@ -142,6 +146,10 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
         fixture.push_str(&model_module(name, source));
     }
     fixture.push_str(MODEL_STUBS);
+    fixture.push_str("}\n");
+    fixture.push_str("pub mod nt_driver_start {\n");
+    fixture.push_str("pub use crate::nt_component_suspension::RootChildTurn as AddDeviceRootTurn;\n");
+    fixture.push_str(&model_module("wake", WAKE));
     fixture.push_str("}\n");
     for declaration in QUEUE_ITEMS {
         fixture.push_str(&item(QUEUE, declaration));
@@ -306,7 +314,18 @@ unsafe fn exact_physical_identity(
 pub mod driver_launch {
     pub(crate) use super::*;
     pub(crate) unsafe fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
+    pub(crate) struct IoManager;
+    impl IoManager {
+        pub(crate) fn completion_sequence(&self) -> u64 { 0 }
+    }
+    pub(crate) unsafe fn io_manager_mut() -> &'static mut IoManager {
+        static mut IO: IoManager = IoManager;
+        &mut *core::ptr::addr_of_mut!(IO)
+    }
 }
+pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    pub fn lane_idle_epoch() -> u64 { 0 }
+}}}}
 unsafe fn trace_queued_callback_root_failure(
     stage: &str, _: &[RootQueuedCallbackTurn], _: Option<&()>,
 ) {
@@ -316,9 +335,6 @@ unsafe fn trace_queued_callback_root_failure(
 /// The parked-turn owner also holds an AddDevice turn, unused by these cases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RootAddDeviceOwner {}
-pub mod nt_driver_start {
-    pub use crate::nt_component_suspension::RootChildTurn as AddDeviceRootTurn;
-}
 struct ExecutorLocal { parked_turns: ParkedTurnSignals }
 static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: ParkedTurnSignals::new() };
 fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
@@ -378,7 +394,6 @@ fn reset() {
     LOG.lock().unwrap().clear();
     OUT.lock().unwrap().clear();
     local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
-    local().parked_turns.queued_callback_retry_deadline.store(u64::MAX, Ordering::Release);
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
 }
@@ -405,6 +420,9 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
         assert!(watch_queued_callback_root_retirement(selector));
         parked.push_queued_callback(turn);
         assert!(parked_turn_snapshot().queued_callback_exclusive);
+        parked.observe_park();
+        assert!(parked.receive_blocks(nt_driver_start::ReadyNow::NONE), "a parked turn with unchanged epochs blocks");
+        let (retired, quarantined) = queued_callback_settlement_epochs();
 
         NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
         let settlement = settle_queued_callbacks();
@@ -426,6 +444,12 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
             other => panic!("row not quarantined: {other:?}"),
         }
         assert!(row.child_step.is_none(), "the consumed step is not re-recorded");
+
+        // The quarantine is the event that wakes the parked turn, exactly once (#382).
+        assert_eq!(queued_callback_settlement_epochs(), (retired, quarantined + 1));
+        assert!(!parked.receive_blocks(nt_driver_start::ReadyNow::NONE), "the quarantine epoch wakes the parked receive");
+        assert!(parked.receive_blocks(nt_driver_start::ReadyNow::NONE), "the wake is consumed");
+        assert!(OUT.lock().unwrap().contains("[parked-turn-wake] source=quarantine count=1\n"));
 
         // It leaves selection and stops owning the root.
         assert!(queued_callback_root_action().is_none());

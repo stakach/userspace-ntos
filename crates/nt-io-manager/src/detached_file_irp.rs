@@ -967,7 +967,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         record.completion_origin = Some(IrpCompletionOrigin::NoBackendEntry);
         assert!(record.transition(IrpState::Completing));
         assert!(record.transition(IrpState::Completed));
-        self.completed_irps.push_back(id);
+        self.publish_completed_irp(id);
         Ok(RetainedExternalFileIrp { owner: prepared.0, indeterminate: false })
     }
 
@@ -1233,7 +1233,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
             Err(status) => return Err(ExternalFileIrpRejection { status, owner: terminal }),
         };
         let ExternalFileIrpTerminal { owner, completion } = terminal;
-        self.completed_irps.push_back(completion.id);
+        self.publish_completed_irp(completion.id);
         Ok(ExternalFileIrpCompletionInvocation {
             owner,
             completion,

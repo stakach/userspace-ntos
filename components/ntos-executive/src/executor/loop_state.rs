@@ -14,6 +14,9 @@ use super::*;
 /// `Exit` was `break 'service_loop`.
 pub(super) enum Turn {
     Next,
+    /// A parked turn's poll found no message (#382): the next turn is a selection pass with
+    /// no event, not a receive of a fake one.
+    Rescan,
     Exit,
 }
 

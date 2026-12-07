@@ -403,6 +403,8 @@ pub struct IoManager<P> {
     irps: GenStore<IrpId, IrpRecord>,
     hosted_domains: GenStore<HostedDomainId, HostedDomainRecord>,
     completed_irps: VecDeque<IrpId>,
+    /// IRPs published as completed, ever. Waiters compare it to an earlier snapshot.
+    completion_sequence: u64,
     manager_owned_irps: Vec<IrpId>,
     cancel_dispatch_retries: Vec<IrpId>,
     rejected_completion_acks: Vec<(usize, IrpId)>,
@@ -432,6 +434,7 @@ impl<P> IoManager<P> {
             irps: GenStore::new(),
             hosted_domains: GenStore::new(),
             completed_irps: VecDeque::new(),
+            completion_sequence: 0,
             manager_owned_irps: Vec::new(),
             cancel_dispatch_retries: Vec::new(),
             rejected_completion_acks: Vec::new(),

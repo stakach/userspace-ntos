@@ -42,7 +42,7 @@ fn exact_selected_child_retains_full_message_and_seals_before_import_effect() {
     assert!(selected.contains("root.pass.abort_import_before_effect")
         && !selected.contains("root.pass.begin_import(binding, call).ok()"),
         "only a certified no-effect callback can reopen the selected import");
-    let generic = function(ORDINARY, "receive");
+    let generic = function(ORDINARY, "receive_waiting");
     assert!(!generic.contains("take_selected_root_hosted_with"),
         "the selected adapter remains dormant until the outer handoff is reviewed");
 }
@@ -60,7 +60,7 @@ fn shared_reply_import_distinguishes_clean_refusal_from_retained_pool_effect() {
     let rollback = function(ORDINARY, "rollback_hosted_reply_import");
     assert!(rollback.contains("pool.clear(new_identity, old_identity)")
         && rollback.contains("Err(_) => HostedReplyImport::Retained"));
-    let ordinary = function(ORDINARY, "receive");
+    let ordinary = function(ORDINARY, "receive_waiting");
     assert!(ordinary.contains("install_hosted_reply(reply)"));
     assert!(ordinary.contains("runtime::take_hosted_with"));
     assert!(ordinary.contains("ReceiveOutcome::Message(materialize(message))"));
