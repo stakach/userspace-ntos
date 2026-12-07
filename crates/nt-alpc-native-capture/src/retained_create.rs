@@ -1,5 +1,6 @@
 //! Exact caller and request ownership across an uncertain ALPC create exchange.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7,6 +8,8 @@ pub struct CreateOwner {
     pub process_id: u64,
     pub thread_id: u64,
     pub process_generation: u64,
+    /// Activation of `thread_id`; zero is never a live thread.
+    pub thread_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +79,7 @@ impl RetainedCreate {
         if owner.process_id == 0
             || owner.thread_id == 0
             || owner.process_generation == 0
+            || owner.thread_generation == 0
             || token == (0, 0)
             || reply_cap == 0
             || process_handle == 0
@@ -283,11 +287,11 @@ impl RetainedCreate {
     }
 
     /// A failed Reply send returns the whole owner unchanged for retry.
-    pub fn finish_after_reply(self, acknowledged: bool) -> Result<(), Self> {
+    pub fn finish_after_reply(self, acknowledged: bool) -> Result<(), Box<Self>> {
         if acknowledged && self.reply_status().is_some() {
             Ok(())
         } else {
-            Err(self)
+            Err(Box::new(self))
         }
     }
 }
@@ -302,6 +306,7 @@ mod tests {
                 process_id: 4,
                 thread_id: 8,
                 process_generation: 12,
+                thread_generation: 14,
             },
             (12, 99),
             300,
@@ -323,7 +328,7 @@ mod tests {
         assert_eq!(call.reply_cap(), 300);
         assert_eq!(call.request(), &[1, 2, 3]);
         assert_eq!(call.terminal(), None);
-        let mut call = call.finish_after_reply(true).err().unwrap();
+        let mut call = *call.finish_after_reply(true).err().unwrap();
         call.complete(41, 0, 0xabc).unwrap();
         assert_eq!(call.terminal().unwrap().handle, 0xabc);
         call.copyout(4, true).unwrap();
@@ -371,7 +376,7 @@ mod tests {
         call.complete(41, 0, 55).unwrap();
         call.copyout(4, true).unwrap();
         call.process_handle_published(4).unwrap();
-        let call = call.finish_after_reply(false).err().unwrap();
+        let call = *call.finish_after_reply(false).err().unwrap();
         assert_eq!(call.reply_cap(), 300);
         assert_eq!(call.request(), &[1, 2, 3]);
         assert!(call.finish_after_reply(true).is_ok());
@@ -386,7 +391,7 @@ mod tests {
         call.process_handle_published(4).unwrap();
         assert_eq!(call.begin_reply(), Ok(()));
         assert_eq!(call.begin_reply(), Err(RetainedCreateError::WrongPhase));
-        let mut call = call.finish_after_reply(false).err().unwrap();
+        let mut call = *call.finish_after_reply(false).err().unwrap();
         assert_eq!(call.begin_reply(), Err(RetainedCreateError::WrongPhase));
         assert_eq!(call.reply_cap(), 300);
         assert_eq!(call.request(), &[1, 2, 3]);

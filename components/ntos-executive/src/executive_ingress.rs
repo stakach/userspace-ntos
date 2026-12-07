@@ -54,7 +54,7 @@ pub(crate) unsafe fn receive_page_holder_call(
     {
         return HolderCallCapture::RetainedFailure;
     }
-    // One second per physical acquisition, with a separate finite per-child attempt budget.
+    // One second per physical acquisition, within a separate finite per-child time window.
     // The timer is a real wake from the shared endpoint, not evidence of provider completion.
     let deadline = monotonic_time_100ns().saturating_add(10_000_000);
     if !crate::receive_child_pagein::prepare_holder_call_receive(deadline) {
@@ -78,13 +78,41 @@ pub(crate) unsafe fn retry_page_busy_boundary(
     key: runtime::ReceivePageBlocker,
 ) -> ReceiveOutcome {
     if !owns_parked_receive_child(key) {
+        trace_page_busy_retry_refusal(parked_receive_child_refusal(key));
         return ReceiveOutcome::RetainedFailure;
     }
     match runtime::take_outer_boundary() {
         Ok(Some(boundary)) => ReceiveOutcome::OuterBoundary(boundary),
         Err(runtime::Error::PageBusy(blocker)) => ReceiveOutcome::PageBusy(blocker),
-        Ok(None) | Err(_) => ReceiveOutcome::RetainedFailure,
+        Ok(None) => {
+            trace_page_busy_retry_refusal(b"no-boundary");
+            ReceiveOutcome::RetainedFailure
+        }
+        Err(_) => {
+            trace_page_busy_retry_refusal(b"boundary-error");
+            ReceiveOutcome::RetainedFailure
+        }
     }
+}
+
+/// Which clause of the parked child's ownership failed (#675 site 39). Read-only.
+unsafe fn parked_receive_child_refusal(key: runtime::ReceivePageBlocker) -> &'static [u8] {
+    if !runtime::receive_child_pending_exact(key) {
+        b"child-not-exact"
+    } else if !runtime::owns_hosted_reply(key.child.reply()) {
+        b"reply-not-owned"
+    } else if REPLY_MAIN_SLOT.load(Ordering::Relaxed) != 0 {
+        b"reply-main-slot-busy"
+    } else {
+        b"owned"
+    }
+}
+
+/// `[receive-page-busy-retry] refusal=`: why a page-busy retry kept its child retained.
+fn trace_page_busy_retry_refusal(reason: &[u8]) {
+    print_str(b"[receive-page-busy-retry] refusal=");
+    print_str(reason);
+    print_str(b"\n");
 }
 
 impl ReceiveOutcome {

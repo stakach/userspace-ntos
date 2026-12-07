@@ -232,7 +232,8 @@ unsafe fn caller(handler: &ExecNtHandler) -> Result<NativeCaller, u32> {
         .filter(|generation| *generation != 0).ok_or(STATUS_INVALID_HANDLE)?;
     let tcb = handler.hosted_thread_tcb_for_badge(badge)
         .filter(|tcb| *tcb != 0).ok_or(STATUS_INVALID_HANDLE)?;
-    Ok(NativeCaller { process, thread, generation, badge, tcb })
+    let thread_generation = handler.native_alpc_thread_generation(process, thread)?;
+    Ok(NativeCaller { process, thread, generation, thread_generation, badge, tcb })
 }
 
 unsafe fn begin_owned(handler: &mut ExecNtHandler, caller: NativeCaller,
@@ -289,7 +290,8 @@ unsafe fn begin_owned(handler: &mut ExecNtHandler, caller: NativeCaller,
         abi_size: core::mem::size_of::<nt_alpc_abi::AlpcAcknowledgeSendReceiveRequest>() as u16,
         invocation: nt_alpc_abi::AlpcCheckedInvocation {
             owner_process: caller.process, owner_thread: caller.thread,
-            owner_generation: caller.generation, invocation_hi: token.0,
+            owner_generation: caller.generation,
+            owner_thread_generation: caller.thread_generation, invocation_hi: token.0,
             invocation_lo: token.1,
         }, ..Default::default()
     };

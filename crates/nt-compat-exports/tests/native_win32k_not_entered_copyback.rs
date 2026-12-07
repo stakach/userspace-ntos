@@ -32,5 +32,8 @@ fn every_pre_handler_provider_refusal_publishes_a_not_entered_receipt() {
     assert!(!dispatch.contains("handler_return: None"));
     assert!(!PROVIDER.contains("without_handler("), "no refusal may omit its receipt");
     let refusals = dispatch.matches("Win32kSsnOutcome::not_entered(").count();
-    assert!(refusals >= 10, "dispatch_ssn refusals publish not-entered receipts: {refusals}");
+    // #673 folds the three stack-tail refusals into one ServiceArgumentTail admission.
+    assert!(refusals >= 9, "dispatch_ssn refusals publish not-entered receipts: {refusals}");
+    assert_eq!(dispatch.matches("return Win32kSsnOutcome::").count(), refusals,
+        "every pre-handler return publishes a not-entered receipt");
 }

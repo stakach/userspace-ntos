@@ -33,6 +33,7 @@
 
 pub mod native_context;
 pub mod process_creation_trace;
+pub mod service_argument_tail;
 pub mod user_stack_args;
 pub use native_context::NT_NATIVE_CONTEXT_SYSCALL_LABEL;
 
@@ -73,6 +74,7 @@ pub enum NativeAlpcService {
     CreatePort,
     SendWaitReceivePort,
     DisconnectPort,
+    ImpersonateClientOfPort,
 }
 
 impl NativeAlpcService {
@@ -83,6 +85,7 @@ impl NativeAlpcService {
             Self::CreatePort => 3,
             Self::SendWaitReceivePort => 8,
             Self::DisconnectPort => 2,
+            Self::ImpersonateClientOfPort => 3,
         }
     }
 
@@ -96,6 +99,9 @@ impl NativeAlpcService {
             n if n == (ALPC_SSN_BASE + 2) as u64 => Some(Self::CreatePort),
             n if n == (ALPC_SSN_BASE + 3) as u64 => Some(Self::SendWaitReceivePort),
             n if n == NT_ALPC_DISCONNECT_PORT_SSN as u64 => Some(Self::DisconnectPort),
+            n if n == NT_ALPC_IMPERSONATE_CLIENT_OF_PORT_SSN as u64 => {
+                Some(Self::ImpersonateClientOfPort)
+            }
             _ => None,
         }
     }
@@ -688,7 +694,7 @@ pub const NT_SYSCALLS: &[NtSyscall] = &[
     n("NtAlpcDeleteSecurityContext", LIBERNT_FULL_EXPORT_SSN_BASE + 19),
     n("NtAlpcDisconnectPort", NT_ALPC_DISCONNECT_PORT_SSN),
     n("NtAlpcImpersonateClientContainerOfPort", LIBERNT_FULL_EXPORT_SSN_BASE + 21),
-    n("NtAlpcImpersonateClientOfPort", LIBERNT_FULL_EXPORT_SSN_BASE + 22),
+    n("NtAlpcImpersonateClientOfPort", NT_ALPC_IMPERSONATE_CLIENT_OF_PORT_SSN),
     n("NtAlpcOpenSenderProcess", LIBERNT_FULL_EXPORT_SSN_BASE + 23),
     n("NtAlpcOpenSenderThread", LIBERNT_FULL_EXPORT_SSN_BASE + 24),
     n("NtAlpcQueryInformation", LIBERNT_FULL_EXPORT_SSN_BASE + 25),
@@ -1234,7 +1240,7 @@ pub const ZW_ALIASES: &[ZwAlias] = &[
     z("ZwAlpcDeleteSecurityContext", "NtAlpcDeleteSecurityContext", LIBERNT_FULL_EXPORT_SSN_BASE + 19),
     z("ZwAlpcDisconnectPort", "NtAlpcDisconnectPort", NT_ALPC_DISCONNECT_PORT_SSN),
     z("ZwAlpcImpersonateClientContainerOfPort", "NtAlpcImpersonateClientContainerOfPort", LIBERNT_FULL_EXPORT_SSN_BASE + 21),
-    z("ZwAlpcImpersonateClientOfPort", "NtAlpcImpersonateClientOfPort", LIBERNT_FULL_EXPORT_SSN_BASE + 22),
+    z("ZwAlpcImpersonateClientOfPort", "NtAlpcImpersonateClientOfPort", NT_ALPC_IMPERSONATE_CLIENT_OF_PORT_SSN),
     z("ZwAlpcOpenSenderProcess", "NtAlpcOpenSenderProcess", LIBERNT_FULL_EXPORT_SSN_BASE + 23),
     z("ZwAlpcOpenSenderThread", "NtAlpcOpenSenderThread", LIBERNT_FULL_EXPORT_SSN_BASE + 24),
     z("ZwAlpcQueryInformation", "NtAlpcQueryInformation", LIBERNT_FULL_EXPORT_SSN_BASE + 25),
@@ -1901,6 +1907,8 @@ pub const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 
 /// `NtAlpcDisconnectPort` keeps its LiberNT extension number and is routed to the port service.
 pub const NT_ALPC_DISCONNECT_PORT_SSN: u32 = LIBERNT_FULL_EXPORT_SSN_BASE + 20;
+/// `NtAlpcImpersonateClientOfPort` keeps its LiberNT extension number as well.
+pub const NT_ALPC_IMPERSONATE_CLIENT_OF_PORT_SSN: u32 = LIBERNT_FULL_EXPORT_SSN_BASE + 22;
 
 /// Native ALPC exports whose NT semantics are not implemented yet (#657). They are real
 /// services with reserved numbers, so a call reports `STATUS_NOT_SUPPORTED`, not a missing
@@ -1917,7 +1925,6 @@ pub const UNSUPPORTED_ALPC_SERVICES: &[&str] = &[
     "NtAlpcDeleteSectionView",
     "NtAlpcDeleteSecurityContext",
     "NtAlpcImpersonateClientContainerOfPort",
-    "NtAlpcImpersonateClientOfPort",
     "NtAlpcOpenSenderProcess",
     "NtAlpcOpenSenderThread",
     "NtAlpcQueryInformation",

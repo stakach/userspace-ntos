@@ -1141,6 +1141,36 @@ pub(crate) struct PendingLpcWaitDispatch {
 
 pub(super) static mut LPC_WAIT_PENDING_DISPATCH: Option<PendingLpcWaitDispatch> = None;
 
+static UNOWNED_PUMP_PAUSE_TRACES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// #671: a resume path classified a pause it has no owner for. The provider-wait, service-wait
+/// and Receive paths then report the pump's status as a failure; root maintenance retains the
+/// raw pump unclassified. Read-only evidence of which pause it was; bounded.
+pub(crate) fn trace_unowned_pump_pause(
+    path: &[u8],
+    pause: nt_user_host::pump_pause::PumpPause,
+    dispatch: UserCallbackDispatchContext,
+    client: Win32kClientContext,
+    status: i32,
+) {
+    let sample = UNOWNED_PUMP_PAUSE_TRACES
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if sample > 32 && !sample.is_power_of_two() { return; }
+    print_str(b"[pump-pause-unowned] path=");
+    print_str(path);
+    print_str(b" pause=");
+    print_str(pause.name().as_bytes());
+    print_str(b" sample/lane/lane-gen/dispatch/ssn/pi/tid/status=");
+    for value in [sample, u64::from(dispatch.lane.index), dispatch.lane.generation,
+        dispatch.dispatch_id, dispatch.ssn, client.pi as u64, client.tid,
+        status as u32 as u64] {
+        print_str(b"/");
+        print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ProviderWaitPumpCompletion {
     NestedSourceDeferred,
