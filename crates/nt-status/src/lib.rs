@@ -149,6 +149,8 @@ statuses! {
     INVALID_PORT_HANDLE = 0xC000_0042u32;
     /// A reply or impersonation request does not match a live delivered LPC request.
     REPLY_MESSAGE_MISMATCH = 0xC000_021Fu32;
+    /// A synchronous request's connection was severed before its reply arrived.
+    LPC_REPLY_LOST = 0xC000_0253u32;
     /// The end of the file / device stream was reached.
     END_OF_FILE = 0xC000_0011u32;
     /// A view size (e.g. an ALPC section view) exceeds the underlying section.

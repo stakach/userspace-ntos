@@ -48,6 +48,8 @@ impl ReadOnlyFileOpen {
 #[derive(Clone, Copy)]
 struct ReadOnlyFileOpenSlot {
     occupied: bool,
+    /// The executive's completion table holds a binding for this open.
+    completion_bound: bool,
     generation: u32,
     handle_references: u16,
     references: u16,
@@ -58,6 +60,7 @@ impl ReadOnlyFileOpenSlot {
     const fn empty() -> Self {
         Self {
             occupied: false,
+            completion_bound: false,
             generation: 0,
             handle_references: 0,
             references: 0,
@@ -102,6 +105,8 @@ impl ReadOnlyFileOpenSlot {
 /// a smaller caller-owned budget; the default does not reserve all addressable slots up front.
 pub struct ReadOnlyFileOpenTable<const SLOTS: usize = MAX_FAT_OPEN_SLOTS> {
     slots: Vec<ReadOnlyFileOpenSlot>,
+    /// Destroyed completion-bound opens; their generational ids are never reused.
+    retired_completion_bindings: Vec<u32>,
 }
 
 /// Copied accounting for diagnostics; observing it never retains or reclaims an open body.
@@ -119,7 +124,10 @@ impl<const SLOTS: usize> ReadOnlyFileOpenTable<SLOTS> {
     pub const fn new() -> Self {
         assert!(SLOTS > 0);
         assert!(SLOTS <= MAX_FAT_OPEN_SLOTS);
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            retired_completion_bindings: Vec::new(),
+        }
     }
 
     pub fn usage(&self) -> ReadOnlyFileOpenUsage {
@@ -179,6 +187,7 @@ impl<const SLOTS: usize> ReadOnlyFileOpenTable<SLOTS> {
         path[..volume_relative_path.len()].copy_from_slice(volume_relative_path);
         *slot = ReadOnlyFileOpenSlot {
             occupied: true,
+            completion_bound: false,
             generation: slot.generation,
             handle_references: 1,
             references: 1,
@@ -359,7 +368,7 @@ impl<const SLOTS: usize> ReadOnlyFileOpenTable<SLOTS> {
         slot.handle_references -= 1;
         slot.references -= 1;
         if slot.references == 0 {
-            slot.vacate();
+            self.retire(id);
         }
         Ok(())
     }
@@ -375,12 +384,38 @@ impl<const SLOTS: usize> ReadOnlyFileOpenTable<SLOTS> {
         }
         slot.references -= 1;
         if slot.references == 0 {
-            slot.vacate();
+            self.retire(id);
         }
         Ok(())
     }
 
+    /// The executive bound this open to a completion port or gave it notification modes:
+    /// report its destruction through `take_retired_completion_bindings`.
+    pub fn bind_completion_owner(&mut self, id: u32) -> Result<(), u32> {
+        self.slots
+            .get_mut(open_slot(id))
+            .filter(|slot| slot.occupied && slot.generation == open_generation(id))
+            .ok_or(STATUS_INVALID_HANDLE)?
+            .completion_bound = true;
+        Ok(())
+    }
+
+    /// Bound opens destroyed since the last call.
+    pub fn take_retired_completion_bindings(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.retired_completion_bindings)
+    }
+
+    /// Destroy the open whose last reference just went.
+    fn retire(&mut self, id: u32) {
+        let slot = &mut self.slots[open_slot(id)];
+        if slot.completion_bound {
+            self.retired_completion_bindings.push(id);
+        }
+        slot.vacate();
+    }
+
     pub fn clear(&mut self) {
+        self.retired_completion_bindings.clear();
         for slot in &mut self.slots {
             if slot.occupied {
                 slot.vacate();
@@ -418,6 +453,27 @@ mod tests {
             crate::FileMetadata::default(),
             crate::FatShortName::EMPTY,
         )
+    }
+
+    #[test]
+    fn a_bound_open_retires_after_its_last_reference() {
+        let mut table = ReadOnlyFileOpenTable::<2>::new();
+        let plain = pressure_open(&mut table).unwrap();
+        table.release(plain).unwrap();
+        assert!(table.take_retired_completion_bindings().is_empty());
+
+        let bound = pressure_open(&mut table).unwrap();
+        assert_eq!(table.bind_completion_owner(bound), Ok(()));
+        table.retain_io(bound).unwrap();
+        table.release(bound).unwrap();
+        assert!(table.take_retired_completion_bindings().is_empty());
+        table.release_io(bound).unwrap();
+        assert_eq!(table.take_retired_completion_bindings(), std::vec![bound]);
+        assert!(table.take_retired_completion_bindings().is_empty());
+        assert_eq!(
+            table.bind_completion_owner(bound),
+            Err(STATUS_INVALID_HANDLE)
+        );
     }
 
     #[test]

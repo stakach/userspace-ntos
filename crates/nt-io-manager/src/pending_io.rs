@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 static NEXT_TABLE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 pub use local_flush::{LocalFlushMode, PendingLocalFlush};
-pub use route::{LocalFileObject, PendingFileRoute};
+pub use route::{FileCompletionPacketRequest, LocalFileObject, PendingFileRoute};
 
 #[path = "pending_io/route.rs"]
 mod route;
@@ -811,7 +811,6 @@ impl PendingFileIoTable {
                     && pending.output_va == 0
                     && pending.output_len == 0
                     && pending.iosb_va != 0
-                    && !pending.publish_iocp
             }
             PendingFileIoOperation::LocalDirectoryNotify(operation) => {
                 pending.major == nt_io_abi::major::IRP_MJ_DIRECTORY_CONTROL
@@ -819,7 +818,6 @@ impl PendingFileIoTable {
                     && operation.status == nt_status::NtStatus::PENDING.raw() as u32
                     && operation.information == 0
                     && pending.iosb_va != 0
-                    && !pending.publish_iocp
             }
             PendingFileIoOperation::ObjectNameQuery(_) => {
                 pending.major == nt_io_abi::major::IRP_MJ_QUERY_INFORMATION
@@ -835,7 +833,8 @@ impl PendingFileIoTable {
                     && operation.status != nt_status::NtStatus::PENDING.raw() as u32
                     && pending.output_va == 0
                     && pending.output_len == 0
-                    && !pending.publish_iocp
+                    // Hosted inline completions never owe a port packet; local ones may.
+                    && (pending.is_local() || !pending.publish_iocp)
             }
             PendingFileIoOperation::OwnedModeInputCapture(input) => {
                 let end = input.input_va.checked_add(input.length as u64);
@@ -872,7 +871,6 @@ impl PendingFileIoTable {
                     nt_io_abi::major::IRP_MJ_READ | nt_io_abi::major::IRP_MJ_DIRECTORY_CONTROL)
                     && operation.status != nt_status::NtStatus::PENDING.raw() as u32
                     && operation.information <= u64::from(pending.output_len)
-                    && !pending.publish_iocp
                     && pending.busy.is_none()
                     && !pending.consumer_abandoned
             }
@@ -1987,6 +1985,10 @@ mod local_delivery_tests;
 #[cfg(test)]
 #[path = "pending_io/local_inline_tests.rs"]
 mod local_inline_tests;
+
+#[cfg(test)]
+#[path = "pending_io/local_completion_port_tests.rs"]
+mod local_completion_port_tests;
 
 #[cfg(test)]
 #[path = "pending_io/basic_preflight_tests.rs"]

@@ -258,8 +258,17 @@ def pointer_batches(point, screen):
     return batches
 
 
+def neutral_batches(neutral, screen):
+    """Reach a neutral point; the top-left corner is pinned without a bottom-left route."""
+    width, height = screen
+    if neutral == (0, 0):
+        return [(_rel(dx, dy), MOVE_PAUSE)
+                for dx, dy in relative_deltas(-2 * width, -2 * height, PIN_STEP)]
+    return pointer_batches(neutral, screen)
+
+
 def neutral_cursor_point(target, screen):
-    """Choose a visible point outside the target probe, close to the pin corner."""
+    """Choose a visible point outside the target probe, close to a pin corner."""
     width, height = screen
     # The old opposite-corner choice sent 256 four-pixel packets merely to
     # reach a neutral Start frame. The guest consumed those packets after QMP
@@ -269,6 +278,13 @@ def neutral_cursor_point(target, screen):
     margin = SEARCH_RADIUS + 41
     if max(abs(inset[0] - target[0]), abs(inset[1] - target[1])) >= margin:
         return inset
+    # The bottom-left pin route crosses this target's probe. A guest whose
+    # drawn pointer lags consumed packets can still show the cursor on that
+    # route at the neutral capture (KVM 47779513615). The top-left pin corner
+    # is reached by clamping alone; from a cursor outside the probe, a lagging
+    # or scaled route toward it never enters the probe.
+    if max(target) >= margin:
+        return (0, 0)
     vertical = -64 if target[1] >= 64 else 64
     for point in ((target[0] + margin, target[1] + vertical),
                   (target[0] - margin, target[1] + vertical),
@@ -905,7 +921,7 @@ class InteractionRunner:
         # (Start button and search edit are close together). Move without clicking and
         # capture a baseline with the old cursor safely outside that region.
         neutral = neutral_cursor_point(target, self.script.screen)
-        self.perform(pointer_batches(neutral, self.script.screen))
+        self.perform(neutral_batches(neutral, self.script.screen))
         prefix = self._step_capture_prefix(step)
         if _rebaseline:
             prefix = f"{prefix}-rebaseline-{_rebaseline}"
@@ -1049,8 +1065,9 @@ class InteractionRunner:
                     and not pointing and busy_cursor_near_target(
                         proof.position, proof.footprint, proof.achromatic_pixels, target)):
                 busy_wait = True
-                if _cursor_started_at is None:
-                    settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
+                # A rebaseline keeps the original aim start, so the first
+                # busy frame of either epoch grants the same total bound.
+                settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
                 candidate = None
                 calibration = None
                 # The last correction may land while the arrow is unmeasurable.

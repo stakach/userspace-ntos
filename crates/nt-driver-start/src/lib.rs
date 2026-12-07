@@ -11,6 +11,7 @@ mod add_device_start_prerequisite;
 mod parked_turn_call;
 mod parked_turn_wake;
 pub mod preload_catalog;
+mod start_device_admission;
 pub use add_device_child_wait::{
     arm_connect_child_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
 };
@@ -38,6 +39,7 @@ pub use parked_turn_wake::{
     parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, TurnWake,
     WakeEpochs, WakeSource,
 };
+pub use start_device_admission::{start_device_admission, StartDeviceAdmission};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DispatchToken {

@@ -3105,6 +3105,19 @@ pub(crate) unsafe fn release_io_reference(file_id: u64) -> Result<(), u32> {
     result
 }
 
+/// The executive's completion table now holds a binding for this FILE_OBJECT.
+pub(crate) unsafe fn bind_completion_owner(file_id: u64) -> Result<(), u32> {
+    writable_fs()?.zw_bind_completion_owner(file_id)
+}
+
+/// Bound FILE_OBJECTs destroyed since the last call; empty while the volume is unavailable.
+pub(crate) unsafe fn take_retired_completion_bindings() -> alloc::vec::Vec<u64> {
+    writable_fs().map_or_else(
+        |_| alloc::vec::Vec::new(),
+        |fs| fs.take_retired_completion_bindings(),
+    )
+}
+
 pub(crate) unsafe fn set_file_signaled(file_id: u64, signaled: bool) -> Result<(), u32> {
     writable_fs()?.zw_set_file_signaled(file_id, signaled)
 }

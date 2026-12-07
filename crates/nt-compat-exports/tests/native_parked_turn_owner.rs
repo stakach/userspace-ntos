@@ -14,6 +14,7 @@ const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const MODEL: [&str; 1] = [include_str!("../../nt-component-suspension/src/root_child_turn.rs")];
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
+const ADMISSION: &str = include_str!("../../nt-driver-start/src/start_device_admission.rs");
 
 /// One item with its attributes and doc comments, by brace matching from its declaration.
 fn item(source: &str, declaration: &str) -> String {
@@ -91,6 +92,8 @@ fn reset_signals() {
     signals.add_device_exclusive.store(false, Ordering::Release);
     signals.queued_callback_exclusive.store(false, Ordering::Release);
     signals.connect_child_retry_deadline.store(u64::MAX, Ordering::Release);
+    signals.add_device_owner_drive.store(false, Ordering::Release);
+    signals.start_deferred.store(false, Ordering::Release);
 }
 fn install_add(p: &mut Parked, owner: RootAddDeviceOwner) { p.install_add_device(owner) }
 fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device().map(|turn| turn.owner()) }
@@ -118,6 +121,13 @@ fn observed() -> (bool, bool, Option<u64>) {
         snapshot.connect_child_retry_deadline)
 }
 fn add_wake_due(now: u64) -> u64 { root_connect_child_retry_wake_due(now) }
+/// One batch drive; `turn_owner` only for the flat-root AddDevice phase's drive.
+fn batch_drive(turn_owner: bool) -> StartAdmissionDrive { StartAdmissionDrive::enter(turn_owner) }
+/// What an unentered StartDevice reached in the current batch drive gets.
+fn start_dispatched() -> bool {
+    start_device_admission() == nt_driver_start::StartDeviceAdmission::Admit
+}
+fn deferred_start_wake() -> bool { take_deferred_start_wake() }
 "#;
 
 #[test]
@@ -126,6 +136,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     fixture.push_str("pub mod nt_component_suspension {\n");
     fixture.push_str(&model_module("turn", MODEL[0]));
     fixture.push_str("}\n");
+    fixture.push_str(&model_module("start_device_admission_model", ADMISSION));
     fixture.push_str(&STUBS_DRIVER_START.replace("WAKE_MODEL", &model_module("wake", WAKE)));
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
@@ -162,7 +173,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 8 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 10 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -172,6 +183,7 @@ pub mod nt_driver_start {
     };
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct PendingOperationReservation(pub u64);
+    pub use crate::start_device_admission_model::{start_device_admission, StartDeviceAdmission};
     pub const fn arm_connect_child_retry_shot(awaiting_connect_child: bool) -> bool {
         awaiting_connect_child
     }
@@ -627,6 +639,54 @@ fn a_parked_turn_wakes_for_a_time_gated_nested_runner_deadline() {
         assert!(prepare_add(&mut p));
         assert_eq!(take_log(), vec![format!("program:70:{deadline}")],
             "a parked AddDevice turn stranded the nested runner's retry deadline");
+    }
+}
+
+/// #658 (KVM 47825354837): a Call the parked AddDevice turn admitted ran the syscall-tail
+/// pump. Its unselected redrive started storahci, E1000 and bochsmp while Disk's AddDevice
+/// was parked, and the turn's parent restore was refused from then on.
+#[test]
+fn a_parked_add_device_turn_keeps_every_other_batch_start_unentered() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        install_add(&mut p, DRIVER_START);
+        {
+            let _pump = batch_drive(false);
+            assert!(!start_dispatched(),
+                "the admitted Call's pump started another batch during the AddDevice turn");
+        }
+        {
+            let _owner = batch_drive(true);
+            assert!(start_dispatched(), "the turn owner's drive starts its own devnode");
+            {
+                let _nested = batch_drive(false);
+                assert!(!start_dispatched(),
+                    "a pump nested in the owner's drive inherited the owner's standing");
+            }
+            assert!(start_dispatched(), "the owner's standing is restored after the nested drive");
+        }
+        assert!(!deferred_start_wake(), "a deferred START is not due while the turn is held");
+        assert!(add_owner(&p) == Some(DRIVER_START));
+    }
+}
+
+#[test]
+fn the_turn_release_admits_the_deferred_start_and_wakes_it_once() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        install_add(&mut p, DRIVER_START);
+        {
+            let _pump = batch_drive(false);
+            assert!(!start_dispatched());
+        }
+        assert_eq!(release_add(&mut p, DRIVER_START), Ok(()));
+        assert!(deferred_start_wake(), "the release must redrive the deferred START");
+        assert!(!deferred_start_wake(), "the wake is consumed once");
+        let _pump = batch_drive(false);
+        assert!(start_dispatched(), "the deferred START is admitted after the turn");
+        assert!(!deferred_start_wake(), "an admitted START raises no wake");
     }
 }
 "#;

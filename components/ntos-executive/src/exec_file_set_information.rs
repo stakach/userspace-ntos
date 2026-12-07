@@ -16,7 +16,10 @@ impl ExecNtHandler {
         match self.pm.lookup_handle(pid, process_handle)? {
             nt_process::HandleObject::OverlayFile(_) => {}
             nt_process::HandleObject::DiskFile { .. }
-                if information_class == nt_fs::FILE_POSITION_INFORMATION => {}
+                if matches!(
+                    information_class,
+                    nt_fs::FILE_POSITION_INFORMATION | 30 | 41
+                ) => {}
             _ => return None,
         }
         let route = match self.local_file_io_route_for(handle) {
@@ -105,20 +108,27 @@ impl ExecNtHandler {
         let status = match value {
             Err(status) => status.raw() as u32,
             Ok(()) if basic_preparation_error.is_some() => basic_preparation_error.unwrap(),
-            Ok(()) => match route.file_object {
-                LocalFileObject::Overlay(file_id) => {
-                    // The writable volume publishes its durable mutation bit after applying
-                    // the class. File position changes owe no volume snapshot.
-                    self.set_overlay_file_information(file_id, information_class, payload)
+            Ok(()) => {
+                match self.set_local_file_completion_information(route, information_class, payload)
+                {
+                    Some(status) => status,
+                    None => match route.file_object {
+                        LocalFileObject::Overlay(file_id) => {
+                            // The writable volume publishes its durable mutation bit after applying
+                            // the class. File position changes owe no volume snapshot.
+                            self.set_overlay_file_information(file_id, information_class, payload)
+                        }
+                        LocalFileObject::ReadonlyFile(object_id) => {
+                            self.readonly_file_opens
+                                .get_mut(object_id)
+                                .expect("retained FAT File disappeared during position SET")
+                                .current_offset =
+                                u64::from_le_bytes(payload[..8].try_into().unwrap());
+                            nt_fs::STATUS_SUCCESS
+                        }
+                    },
                 }
-                LocalFileObject::ReadonlyFile(object_id) => {
-                    self.readonly_file_opens
-                        .get_mut(object_id)
-                        .expect("retained FAT File disappeared during position SET")
-                        .current_offset = u64::from_le_bytes(payload[..8].try_into().unwrap());
-                    nt_fs::STATUS_SUCCESS
-                }
-            },
+            }
         };
         assert_ne!(
             status, STATUS_PENDING,

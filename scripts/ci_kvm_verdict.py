@@ -23,6 +23,8 @@ except ImportError:
     from ci_kvm_visual_proof import VisualProof
     from ci_kvm_filebasic_receipts import FileBasicProof, prove_filebasic_receipts
 
+# The runner's stop after a scripted interaction step failed: an interaction result, not a fault.
+INTERACTION_CHECKPOINT_STOP = "interaction checkpoint failed"
 DESKTOP_SEALED = re.compile(
     rb"\[quiesce\] Explorer runtime paint milestones complete; boot-progress epoch sealed"
 )
@@ -83,6 +85,9 @@ class InteractionOutcome:
 class BootVerdict:
     passed: bool
     sealed: bool
+    # Explorer sealed the desktop and the boot neither faulted nor stopped for anything but a
+    # failed interaction step: the disk is a desktop worth rebooting for persistence evidence.
+    desktop_passed: bool
     interaction: InteractionOutcome
     faults: list = field(default_factory=list)
     reasons: list = field(default_factory=list)
@@ -110,6 +115,8 @@ def boot_verdict(serial, interaction, runner_failures=()):
     sealed = DESKTOP_SEALED.search(serial) is not None
     faults = serial_faults(serial)
     reasons = list(runner_failures) + faults
+    desktop_passed = sealed and not faults and all(
+        failure == f"guest terminal {INTERACTION_CHECKPOINT_STOP}" for failure in runner_failures)
     filebasic = (prove_filebasic_receipts(serial)
                  if interaction.required_checkpoints else None)
     if filebasic is not None and not filebasic.passed:
@@ -123,5 +130,6 @@ def boot_verdict(serial, interaction, runner_failures=()):
         if interaction.visual_proof is not None and interaction.visual_proof.error:
             reason += f": {interaction.visual_proof.error}"
         reasons.append(reason)
-    return BootVerdict(passed=not reasons, sealed=sealed, interaction=interaction,
+    return BootVerdict(passed=not reasons, sealed=sealed, desktop_passed=desktop_passed,
+                       interaction=interaction,
                        faults=faults, reasons=reasons, filebasic_receipts=filebasic)

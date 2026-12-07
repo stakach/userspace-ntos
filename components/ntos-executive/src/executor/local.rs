@@ -101,6 +101,12 @@ pub(crate) struct ParkedTurnSignals {
     pub(crate) connect_child_retry_deadline: AtomicU64,
     /// Calls a parked queued-callback turn admitted, saturating. A receipt, not authority.
     pub(crate) queued_callback_admitted: AtomicU64,
+    /// The batch drive in progress is the flat-root AddDevice phase's, which drives only the
+    /// turn owner's batch. Saved and restored around every batch drive, so a nested drive
+    /// never inherits it.
+    pub(crate) add_device_owner_drive: AtomicBool,
+    /// A StartDevice was deferred behind the AddDevice turn and is due once it is released.
+    pub(crate) start_deferred: AtomicBool,
 }
 
 impl ParkedTurnSignals {
@@ -110,6 +116,8 @@ impl ParkedTurnSignals {
             queued_callback_exclusive: AtomicBool::new(false),
             connect_child_retry_deadline: AtomicU64::new(u64::MAX),
             queued_callback_admitted: AtomicU64::new(0),
+            add_device_owner_drive: AtomicBool::new(false),
+            start_deferred: AtomicBool::new(false),
         }
     }
 }

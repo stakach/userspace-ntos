@@ -7,6 +7,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod disconnect;
 pub mod redrive_selection;
 pub mod reply_commit;
 

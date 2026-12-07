@@ -21,6 +21,7 @@
 //! root turn, which the fence must not cover, so only this owner knows when it was raised.
 //!
 //! The AddDevice fence is derived: it is up exactly while the owner holds the AddDevice turn.
+//! The owner also decides StartDevice admission under that fence ([`start_device_admission`]).
 //! The queued-callback fence is not, because it outlives its turns. Settlement pops a retired
 //! or quarantined turn while another callback can still be unsettled; the fence then stays up
 //! (and the next parked receive refuses) until no callback is unsettled.
@@ -82,6 +83,52 @@ unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
         callback_quarantined,
         completion: crate::driver_launch::io_manager_mut().completion_sequence(),
     }
+}
+
+/// One batch drive's standing toward the parked AddDevice turn (#658). Every batch drive
+/// enters one; `turn_owner` is true only for the flat-root AddDevice phase's drive, which
+/// drives only the turn owner's batch. Dropping it restores the enclosing drive's standing,
+/// so a batch a nested pump drives inside the owner's drive is not the owner.
+#[must_use = "the standing lasts only while the drive holds it"]
+pub(crate) struct StartAdmissionDrive {
+    enclosing: bool,
+}
+
+impl StartAdmissionDrive {
+    pub(crate) fn enter(turn_owner: bool) -> Self {
+        let enclosing = local().parked_turns.add_device_owner_drive
+            .swap(turn_owner, Ordering::AcqRel);
+        Self { enclosing }
+    }
+}
+
+impl Drop for StartAdmissionDrive {
+    fn drop(&mut self) {
+        local().parked_turns.add_device_owner_drive.store(self.enclosing, Ordering::Release);
+    }
+}
+
+/// The root's one decision whether an unentered StartDevice is dispatched now (#658). While
+/// an AddDevice turn is parked, only the turn owner's drive starts a devnode. Every other
+/// START stays unentered in its batch, and the turn's release redrives it.
+pub(crate) fn start_device_admission() -> nt_driver_start::StartDeviceAdmission {
+    let signals = &local().parked_turns;
+    let admission = nt_driver_start::start_device_admission(
+        signals.add_device_exclusive.load(Ordering::Acquire),
+        signals.add_device_owner_drive.load(Ordering::Acquire),
+    );
+    if admission == nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn {
+        signals.start_deferred.store(true, Ordering::Release);
+    }
+    admission
+}
+
+/// Consume the wake of a START deferred behind the AddDevice turn, once that turn is gone.
+/// The root then redrives its batches before it waits for another event.
+pub(super) fn take_deferred_start_wake() -> bool {
+    let signals = &local().parked_turns;
+    !signals.add_device_exclusive.load(Ordering::Acquire)
+        && signals.start_deferred.swap(false, Ordering::AcqRel)
 }
 
 /// The root's parked turns. Every change to a turn, its wake record or a fence goes through

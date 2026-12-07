@@ -23,13 +23,15 @@ mod loop_state;
 #[path = "executor/parked_turns.rs"]
 pub(crate) mod parked_turns;
 pub(crate) use parked_turns::{
-    parked_turn_snapshot, root_connect_child_retry_wake_due,
+    parked_turn_snapshot, root_connect_child_retry_wake_due, start_device_admission,
+    StartAdmissionDrive,
 };
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
     prepare_parked_queued_callback_receive, queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
-    settle_parked_queued_callback_turn, ParkedTurns, RootAddDeviceTurn, RootQueuedCallbackTurn,
+    settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns, RootAddDeviceTurn,
+    RootQueuedCallbackTurn,
 };
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
 #[path = "executor/receive.rs"]
@@ -18492,13 +18494,10 @@ unsafe fn pending_file_io_redrive_pass(
             && pending.publish_iocp
             && delivery_state & nt_io_manager::IO_DELIVERY_IOCP_PUBLISHED == 0
         {
-            let status = nt_handler.post_file_completion_packet(
-                hosted_file_id.expect("provider IOCP completion lost its File route"),
-                pending.apc_context,
+            let status = nt_handler.post_pending_file_completion_packet(
+                pending,
                 terminal_status,
                 terminal_information,
-                false,
-                pending.completion_port_suppressed,
             );
             if status != nt_fs::STATUS_SUCCESS {
                 FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);

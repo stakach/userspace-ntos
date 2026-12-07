@@ -225,6 +225,9 @@ pub mod opcode {
     /// request (same bytes) becomes terminal with STATUS_TIMEOUT unless it already completed,
     /// in which case its saved terminal is returned. Retire it with ALPC_OP_ACK_SEND_RECEIVE.
     pub const ALPC_OP_EXPIRE_SEND_RECEIVE: u16 = 0x2314;
+    /// `NtAlpcDisconnectPort` on an exact checked Connect/Accept communication endpoint (the
+    /// `ALPC_OP_CLOSE_LATER_PORT` request). The handle stays open; the connection is severed.
+    pub const ALPC_OP_DISCONNECT_LATER_PORT: u16 = 0x2315;
 }
 
 /// `AlpcSendReceiveRequest.flags` bits.

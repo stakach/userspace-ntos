@@ -301,13 +301,16 @@ impl FileSystem {
         let admission = (|| {
             let plan = prepare(&mut self.volume, &mut allocator)?;
             let opened_name = self.volume.create_opened_name(&plan, &mut allocator)?;
-            let handle = match self.handles.iter().position(|slot| slot.is_none()) {
-                Some(free) => free,
-                None => {
-                    allocator.reserve(&mut self.handles)?;
-                    self.handles.len()
-                }
-            };
+            let handle =
+                match self.handles.iter().enumerate().position(|(index, slot)| {
+                    slot.is_none() && !self.completion_number_retired(index)
+                }) {
+                    Some(free) => free,
+                    None => {
+                        allocator.reserve(&mut self.handles)?;
+                        self.handles.len()
+                    }
+                };
             Ok((plan, opened_name, handle))
         })();
         let (plan, opened_name, handle) = match admission {
@@ -427,6 +430,7 @@ impl FileSystem {
             cleanup_error: None,
             delete_pending: false,
             delete_on_close: options & FILE_DELETE_ON_CLOSE != 0,
+            completion_bound: false,
             query: DirectoryQueryState::new(),
         });
         let notify = match information {

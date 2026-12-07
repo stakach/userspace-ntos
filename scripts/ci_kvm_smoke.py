@@ -23,7 +23,8 @@ if __package__:
                                      neutral_cursor_point, screenshot_name)
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                      read_run_state, request_quit)
-    from .ci_kvm_verdict import DESKTOP_SEALED, EXECUTIVE_PANIC, InteractionOutcome, boot_verdict
+    from .ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
+                                 InteractionOutcome, boot_verdict)
     from .ci_kvm_visual_proof import (VisualProof, prove_attrib_help_completion,
                                       prove_basicproof_create_completion,
                                       prove_basicproof_create_input,
@@ -46,7 +47,8 @@ else:
                                     neutral_cursor_point, screenshot_name)
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                     read_run_state, request_quit)
-    from ci_kvm_verdict import DESKTOP_SEALED, EXECUTIVE_PANIC, InteractionOutcome, boot_verdict
+    from ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
+                                 InteractionOutcome, boot_verdict)
     from ci_kvm_visual_proof import (VisualProof, prove_attrib_help_completion,
                                     prove_basicproof_create_completion,
                                     prove_basicproof_create_input,
@@ -1435,7 +1437,7 @@ def main():
                             print("Guest step-2 busy cursor refused; observing without input "
                                   "for at most 90s", flush=True)
                         else:
-                            terminal_reason = "interaction checkpoint failed"
+                            terminal_reason = INTERACTION_CHECKPOINT_STOP
                             print("Guest interaction checkpoint failed; stopping bounded boot",
                                   flush=True)
                             capture_terminal_evidence(terminal_reason)
@@ -1443,7 +1445,7 @@ def main():
                 if busy_pointer_probe is not None and QMP_SOCKET.exists():
                     busy_pointer_probe.advance(time.monotonic())
                     if busy_pointer_probe.finished:
-                        terminal_reason = "interaction checkpoint failed"
+                        terminal_reason = INTERACTION_CHECKPOINT_STOP
                         print("Guest passive busy-cursor observation finished; "
                               "stopping bounded boot", flush=True)
                         capture_terminal_evidence(terminal_reason)
