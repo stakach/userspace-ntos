@@ -18482,13 +18482,10 @@ unsafe fn pending_file_io_redrive_pass(
             && pending.publish_iocp
             && delivery_state & nt_io_manager::IO_DELIVERY_IOCP_PUBLISHED == 0
         {
-            let status = nt_handler.post_file_completion_packet(
-                hosted_file_id.expect("provider IOCP completion lost its File route"),
-                pending.apc_context,
+            let status = nt_handler.post_pending_file_completion_packet(
+                pending,
                 terminal_status,
                 terminal_information,
-                false,
-                pending.completion_port_suppressed,
             );
             if status != nt_fs::STATUS_SUCCESS {
                 FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);

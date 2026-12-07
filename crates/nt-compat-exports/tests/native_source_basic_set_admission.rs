@@ -256,6 +256,16 @@ impl ExecNtHandler {
         self.file_references += 1;
         Ok(())
     }
+    // Completion-port classes (30/41) are their own owner; Basic never reaches them.
+    fn set_local_file_completion_information(
+        &mut self,
+        _: LocalByteLockRoute,
+        class: u32,
+        _: &[u8],
+    ) -> Option<u32> {
+        assert_eq!(class, nt_fs::FILE_BASIC_INFORMATION);
+        None
+    }
     fn set_overlay_file_information(&mut self, _: u64, class: u32, payload: &[u8]) -> u32 {
         assert_eq!(class, nt_fs::FILE_BASIC_INFORMATION);
         self.metadata_last_write = u64::from_le_bytes(payload[16..24].try_into().unwrap());

@@ -281,7 +281,7 @@ pub use pending_io::{
     PendingFileApcAttempt, PendingFileApcDeliveryLease, PendingFileApcDisposition,
     PendingFileApcEffect, PendingFileApcError, PendingFileApcOutcome, PendingFileApcPhase,
     PendingFileApcReceipt, PendingFileApcView,
-    LocalFileObject, PendingFileRoute,
+    FileCompletionPacketRequest, LocalFileObject, PendingFileRoute,
     FileIoBusyOwner, PendingFileBusy, PendingFileBusyError, PendingFileBusyPhase,
     PendingFileBusyReleaseAttempt, PendingFileBusyWakeAttempt,
     CompletionEvent, PendingFileCreate, PendingFileIo, PendingFileIoOperation, PendingFileIoParkError,

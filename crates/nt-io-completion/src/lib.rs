@@ -10,7 +10,9 @@ mod file_io_serialization;
 pub use file_io_serialization::FileIoSerialization;
 mod file_create_output;
 mod file_mode;
+mod local_file;
 pub use file_create_output::{file_create_output_plan, FileCreateOutputPlan};
+pub use local_file::{FileCompletionDomain, FileCompletionId, LOCAL_FILE_DEVICE};
 
 pub const STATUS_SUCCESS: u32 = 0x0000_0000;
 pub const STATUS_TIMEOUT: u32 = 0x0000_0102;
@@ -130,6 +132,7 @@ pub struct FileReferenceRelease {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FileCompletionEntry {
+    domain: FileCompletionDomain,
     file_id: u64,
     device_id: u64,
     references: u32,
@@ -151,6 +154,15 @@ struct FileCompletionEntry {
 }
 
 /// Outcome of mirroring a driver-owned FILE_OBJECT.Event edit.
+impl FileCompletionEntry {
+    fn id(&self) -> FileCompletionId {
+        FileCompletionId {
+            domain: self.domain,
+            object: self.file_id,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverEventMirror {
     Adopted,
@@ -173,6 +185,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         assert!(FILES > 0);
         Self {
             entries: [FileCompletionEntry {
+                domain: FileCompletionDomain::Hosted,
                 file_id: 0,
                 device_id: 0,
                 references: 0,
@@ -247,6 +260,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
             .find(|entry| entry.references == 0)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         *entry = FileCompletionEntry {
+            domain: FileCompletionDomain::Hosted,
             file_id,
             device_id,
             references: 1,
@@ -303,6 +317,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
             .find(|entry| entry.references == 0)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         *entry = FileCompletionEntry {
+            domain: FileCompletionDomain::Hosted,
             file_id,
             device_id,
             references: 1,
@@ -377,7 +392,10 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
     }
 
     /// Drop one non-handle file-object reference, usually held by a pending I/O operation.
-    pub fn release_file(&mut self, file_id: u64) -> Result<FileReferenceRelease, u32> {
+    pub fn release_file(
+        &mut self,
+        file_id: impl Into<FileCompletionId>,
+    ) -> Result<FileReferenceRelease, u32> {
         let entry = self.entry_mut(file_id).ok_or(STATUS_INVALID_HANDLE)?;
         if entry.handle_publication_reserved {
             return Err(STATUS_INVALID_PARAMETER);
@@ -428,14 +446,19 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         Ok(entry.handle_references == 1 && !entry.cleanup_sent)
     }
 
-    pub fn associate(&mut self, file_id: u64, binding: FileCompletionBinding) -> Result<(), u32> {
+    pub fn associate(
+        &mut self,
+        file_id: impl Into<FileCompletionId>,
+        binding: FileCompletionBinding,
+    ) -> Result<(), u32> {
+        let file_id = file_id.into();
         self.can_associate(file_id)?;
         let entry = self.entry_mut(file_id).ok_or(STATUS_INVALID_HANDLE)?;
         entry.binding = Some(binding);
         Ok(())
     }
 
-    pub fn can_associate(&self, file_id: u64) -> Result<(), u32> {
+    pub fn can_associate(&self, file_id: impl Into<FileCompletionId>) -> Result<(), u32> {
         let entry = self.entry(file_id).ok_or(STATUS_INVALID_HANDLE)?;
         if entry.io_mode.is_synchronous()
             || entry.binding.is_some()
@@ -446,11 +469,15 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         Ok(())
     }
 
-    pub fn binding(&self, file_id: u64) -> Option<FileCompletionBinding> {
+    pub fn binding(&self, file_id: impl Into<FileCompletionId>) -> Option<FileCompletionBinding> {
         self.entry(file_id).and_then(|entry| entry.binding)
     }
 
-    pub fn set_notification_modes(&mut self, file_id: u64, flags: u32) -> Result<u32, u32> {
+    pub fn set_notification_modes(
+        &mut self,
+        file_id: impl Into<FileCompletionId>,
+        flags: u32,
+    ) -> Result<u32, u32> {
         let entry = self.entry_mut(file_id).ok_or(STATUS_INVALID_HANDLE)?;
         if entry.io_mode.is_synchronous() && flags != 0 {
             return Err(STATUS_INVALID_PARAMETER);
@@ -459,7 +486,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         Ok(entry.notification_modes)
     }
 
-    pub fn notification_modes(&self, file_id: u64) -> Result<u32, u32> {
+    pub fn notification_modes(&self, file_id: impl Into<FileCompletionId>) -> Result<u32, u32> {
         self.entry(file_id)
             .map(|entry| entry.notification_modes)
             .ok_or(STATUS_INVALID_HANDLE)
@@ -609,6 +636,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
             .skip(start)
             .find_map(|(slot, entry)| {
                 (entry.references != 0
+                    && entry.domain == FileCompletionDomain::Hosted
                     && entry.cleanup_reference_held
                     && entry.cleanup_lifecycle_started)
                     .then_some((slot, entry.file_id))
@@ -730,7 +758,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
 
     pub fn should_queue_completion_packet(
         &self,
-        file_id: u64,
+        file_id: impl Into<FileCompletionId>,
         apc_context: u64,
         status: u32,
         completed_inline: bool,
@@ -749,16 +777,18 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         Ok(true)
     }
 
-    fn entry(&self, file_id: u64) -> Option<&FileCompletionEntry> {
+    fn entry(&self, id: impl Into<FileCompletionId>) -> Option<&FileCompletionEntry> {
+        let id = id.into();
         self.entries
             .iter()
-            .find(|entry| entry.references != 0 && entry.file_id == file_id)
+            .find(|entry| entry.references != 0 && entry.id() == id)
     }
 
-    fn entry_mut(&mut self, file_id: u64) -> Option<&mut FileCompletionEntry> {
+    fn entry_mut(&mut self, id: impl Into<FileCompletionId>) -> Option<&mut FileCompletionEntry> {
+        let id = id.into();
         self.entries
             .iter_mut()
-            .find(|entry| entry.references != 0 && entry.file_id == file_id)
+            .find(|entry| entry.references != 0 && entry.id() == id)
     }
 
     fn finish_release(
@@ -1466,6 +1496,9 @@ impl<const PACKETS: usize> Default for CompletionPortTable<PACKETS> {
 
 #[cfg(test)]
 mod file_io_admission_tests;
+
+#[cfg(test)]
+mod local_file_tests;
 
 #[cfg(test)]
 mod tests {

@@ -25780,7 +25780,7 @@ impl ExecFileCompletion {
 
     fn release_file(
         &mut self,
-        file_id: u64,
+        file_id: impl Into<nt_io_completion::FileCompletionId>,
     ) -> Result<nt_io_completion::FileReferenceRelease, u32> {
         // SAFETY: this wrapper is the sole owner while its handler is live.
         unsafe { (&mut *self.table).release_file(file_id) }
@@ -25809,31 +25809,65 @@ impl ExecFileCompletion {
 
     fn associate(
         &mut self,
-        file_id: u64,
+        file_id: impl Into<nt_io_completion::FileCompletionId>,
         binding: nt_io_completion::FileCompletionBinding,
     ) -> Result<(), u32> {
         // SAFETY: this wrapper is the sole owner while its handler is live.
         unsafe { (&mut *self.table).associate(file_id, binding) }
     }
 
-    fn can_associate(&self, file_id: u64) -> Result<(), u32> {
+    fn can_associate(
+        &self,
+        file_id: impl Into<nt_io_completion::FileCompletionId>,
+    ) -> Result<(), u32> {
         // SAFETY: shared access is bounded by the borrow of this sole-owner wrapper.
         unsafe { (&*self.table).can_associate(file_id) }
     }
 
-    fn binding(&self, file_id: u64) -> Option<nt_io_completion::FileCompletionBinding> {
+    fn binding(
+        &self,
+        file_id: impl Into<nt_io_completion::FileCompletionId>,
+    ) -> Option<nt_io_completion::FileCompletionBinding> {
         // SAFETY: shared access is bounded by the borrow of this sole-owner wrapper.
         unsafe { (&*self.table).binding(file_id) }
     }
 
-    fn set_notification_modes(&mut self, file_id: u64, flags: u32) -> Result<u32, u32> {
+    fn set_notification_modes(
+        &mut self,
+        file_id: impl Into<nt_io_completion::FileCompletionId>,
+        flags: u32,
+    ) -> Result<u32, u32> {
         // SAFETY: this wrapper is the sole owner while its handler is live.
         unsafe { (&mut *self.table).set_notification_modes(file_id, flags) }
     }
 
-    fn notification_modes(&self, file_id: u64) -> Result<u32, u32> {
+    fn notification_modes(
+        &self,
+        file_id: impl Into<nt_io_completion::FileCompletionId>,
+    ) -> Result<u32, u32> {
         // SAFETY: shared access is bounded by the borrow of this sole-owner wrapper.
         unsafe { (&*self.table).notification_modes(file_id) }
+    }
+
+    /// Bind a local FILE_OBJECT, admitting it on first use; a refusal changes nothing.
+    fn associate_local_file(
+        &mut self,
+        id: nt_io_completion::FileCompletionId,
+        io_mode: nt_io_completion::FileIoMode,
+        binding: nt_io_completion::FileCompletionBinding,
+    ) -> Result<bool, u32> {
+        // SAFETY: this wrapper is the sole owner while its handler is live.
+        unsafe { (&mut *self.table).associate_local_file(id, io_mode, binding) }
+    }
+
+    /// A local FILE_OBJECT's first notification modes (`insert_local_file`).
+    fn insert_local_file(
+        &mut self,
+        id: nt_io_completion::FileCompletionId,
+        io_mode: nt_io_completion::FileIoMode,
+    ) -> Result<(), u32> {
+        // SAFETY: this wrapper is the sole owner while its handler is live.
+        unsafe { (&mut *self.table).insert_local_file(id, io_mode) }
     }
 
     fn is_synchronous(&self, file_id: u64) -> Result<bool, u32> {
@@ -25998,7 +26032,7 @@ impl ExecFileCompletion {
 
     fn should_queue_completion_packet(
         &self,
-        file_id: u64,
+        file_id: impl Into<nt_io_completion::FileCompletionId>,
         apc_context: u64,
         status: u32,
         completed_inline: bool,
@@ -26140,6 +26174,16 @@ struct ExecReadOnlyFileOpens {
 }
 
 impl ExecReadOnlyFileOpens {
+    fn bind_completion_owner(&mut self, id: u32) -> Result<(), u32> {
+        // SAFETY: this wrapper is the sole owner while its handler is live.
+        unsafe { (&mut *self.table).bind_completion_owner(id) }
+    }
+
+    fn take_retired_completion_bindings(&mut self) -> alloc::vec::Vec<u32> {
+        // SAFETY: this wrapper is the sole owner while its handler is live.
+        unsafe { (&mut *self.table).take_retired_completion_bindings() }
+    }
+
     fn usage(&self) -> nt_fs::ReadOnlyFileOpenUsage {
         // Copy observations without retaining a table borrow across diagnostic emission.
         unsafe { (&*self.table).usage() }

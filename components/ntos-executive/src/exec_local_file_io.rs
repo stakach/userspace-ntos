@@ -296,6 +296,7 @@ impl ExecNtHandler {
             apc_routine: if publish { apc_routine } else { 0 },
             apc_context,
             completion_port_suppressed,
+            publish_iocp: publish && self.local_operation_publishes_iocp(file_object, apc_routine),
             signal_file: publish && (synchronous || event_obj_idx == u64::MAX),
             event_obj_idx: if publish { event_obj_idx } else { u64::MAX },
             ..nt_io_manager::PendingFileIo::default()

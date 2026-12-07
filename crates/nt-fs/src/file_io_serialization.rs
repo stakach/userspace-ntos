@@ -229,7 +229,7 @@ impl FileSystem {
             .as_ref()
             .is_some_and(|object| object.references == 0)
         {
-            self.handles[index] = None;
+            self.free_file_object(index);
             self.reap_unlinked_nodes();
         }
     }
@@ -370,7 +370,7 @@ impl FileSystem {
             .checked_sub(1)
             .expect("retained cleanup missing from pending count");
         if object.references == 0 {
-            self.handles[index] = None;
+            self.free_file_object(index);
         }
         self.reap_unlinked_nodes();
         Ok(true)
