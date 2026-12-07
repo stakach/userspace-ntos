@@ -203,6 +203,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
     ));
     source.push_str(&function(NATIVE, "fn timer_id_matches_call("));
     source.push_str(&function(NATIVE, "unsafe fn park_timer_call("));
+    source.push_str(&function(NATIVE, "unsafe fn activate_committed_timer_park("));
     source.push_str(
         r#"
         fn reset() {

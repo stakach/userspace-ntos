@@ -1711,7 +1711,13 @@ pub(crate) unsafe fn park_timer_call(
         }
         *park_committed = true;
     }
-    let binding = crate::spawn_hosts::query_component_reply_binding(caller.tcb, reply.cap())
+    activate_committed_timer_park(index, id)
+}
+
+/// Activate the queue row of a park whose Reply selector change already committed. The fresh
+/// binding query and the zero selector are the only proof; any refusal keeps the owner.
+unsafe fn activate_committed_timer_park(index: usize, id: TimerId) -> Result<TimerId, TimerParkFailure> {
+    let binding = crate::spawn_hosts::query_component_reply_binding(id.caller().tcb, id.reply().cap())
         .unwrap_or(ReplyBindingObservation::BoundElsewhere);
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index]
         .as_mut().ok_or(TimerParkFailure::Retained(Error::Retain))?;
