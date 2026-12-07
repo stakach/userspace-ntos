@@ -344,7 +344,7 @@ fn nls_is_oem_dbcs() -> bool {
     }
 }
 
-fn nls_upcase_unit(unit: u16) -> u16 {
+pub(crate) fn nls_upcase_unit(unit: u16) -> u16 {
     if unit < b'a' as u16 {
         return unit;
     }

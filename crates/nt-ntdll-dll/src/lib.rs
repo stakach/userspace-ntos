@@ -75,6 +75,9 @@ pub mod source_declared_stubs;
 /// Bounds-checked CRT string helpers exported by the released DLL.
 pub mod safe_strings;
 
+/// Bounded CRT path composition and case conversions.
+pub mod crt_path_case;
+
 /// Bounded CRT integer conversions and UTF-16 64-bit integer parsers.
 pub mod crt_integer;
 

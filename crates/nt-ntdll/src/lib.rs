@@ -60,6 +60,7 @@ pub mod alpc;
 pub mod crt;
 pub mod crt_integer;
 pub mod crt_memory;
+pub mod crt_path_case;
 pub mod crt_secure_string;
 pub mod crypto;
 pub mod csr;

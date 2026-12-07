@@ -294,39 +294,59 @@ pub struct SplitPath {
     pub ext: Vec<u8>,
 }
 
-/// `_splitpath`: split a narrow path into drive, directory, filename and extension components.
-pub fn splitpath(path: &[u8]) -> Option<SplitPath> {
-    let mut p = &path[..strlen(path)];
-    if p.starts_with(b"\\\\?\\") {
-        p = &p[4..];
-    }
-    if p.is_empty() {
-        return None;
-    }
+/// Component spans of a split path, as indices into the unterminated input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitPathSpans {
+    pub drive: core::ops::Range<usize>,
+    pub dir: core::ops::Range<usize>,
+    pub fname: core::ops::Range<usize>,
+    pub ext: core::ops::Range<usize>,
+}
 
-    let mut drive = Vec::new();
-    if p.len() >= 2 && p[1] == b':' {
-        drive.extend_from_slice(&p[..2]);
-        p = &p[2..];
-    }
-
-    let mut file_start = 0usize;
+/// Split a narrow or UTF-16 path (without its terminator) into drive, directory, filename and
+/// extension spans. A leading `\\?\` prefix is skipped, a drive is any unit followed by `:`,
+/// the directory ends at the last `\` or `/`, and the extension starts at the last `.` after it.
+pub fn split_path_spans<T: crate::crt_secure_string::CrtUnit>(path: &[T]) -> SplitPathSpans {
+    let unit = |c: u8| T::from(c);
+    let prefix = [unit(b'\\'), unit(b'\\'), unit(b'?'), unit(b'\\')];
+    let mut start = if path.starts_with(&prefix) { 4 } else { 0 };
+    let drive = if path.len() >= start + 2 && path[start + 1] == unit(b':') {
+        start += 2;
+        start - 2..start
+    } else {
+        start..start
+    };
+    let mut file_start = start;
     let mut ext_start = None;
-    for (i, &c) in p.iter().enumerate() {
-        if c == b'\\' || c == b'/' {
+    for (i, &c) in path.iter().enumerate().skip(start) {
+        if c == unit(b'\\') || c == unit(b'/') {
             file_start = i + 1;
         }
-        if c == b'.' {
+        if c == unit(b'.') {
             ext_start = Some(i);
         }
     }
-    let ext_start = ext_start.filter(|&i| i >= file_start).unwrap_or(p.len());
-
-    Some(SplitPath {
+    let ext_start = ext_start.filter(|&i| i >= file_start).unwrap_or(path.len());
+    SplitPathSpans {
         drive,
-        dir: p[..file_start].to_vec(),
-        fname: p[file_start..ext_start].to_vec(),
-        ext: p[ext_start..].to_vec(),
+        dir: start..file_start,
+        fname: file_start..ext_start,
+        ext: ext_start..path.len(),
+    }
+}
+
+/// `_splitpath`: split a narrow path into drive, directory, filename and extension components.
+pub fn splitpath(path: &[u8]) -> Option<SplitPath> {
+    let p = &path[..strlen(path)];
+    let spans = split_path_spans(p);
+    if spans.drive.start == p.len() {
+        return None;
+    }
+    Some(SplitPath {
+        drive: p[spans.drive].to_vec(),
+        dir: p[spans.dir].to_vec(),
+        fname: p[spans.fname].to_vec(),
+        ext: p[spans.ext].to_vec(),
     })
 }
 
