@@ -1138,6 +1138,11 @@ unsafe fn capture_next_deadline(handler_available: bool) -> Option<u64> {
         .map(|work| work.retry_100ns).min()
 }
 
+/// The capture retry deadline that gates `nested_work_ready` (#656).
+pub(crate) unsafe fn nested_next_deadline() -> Option<u64> {
+    capture_next_deadline(crate::service_sec_image::section_create_handler_available())
+}
+
 pub(crate) unsafe fn bootstrap_capture_ready() -> bool {
     let now = crate::monotonic_time_100ns();
     (&*core::ptr::addr_of!(CAPTURES)).iter().flatten().any(|work|

@@ -39,10 +39,45 @@ fn the_add_device_pass_redrives_its_parent_before_the_parked_receive() {
         "one parent retry per pass, then park, then the receive the next event ends");
 }
 
+/// No parent-retry shot: only the CONNECT child's, and a time-gated nested runner's own
+/// deadline (#656), which no root event follows.
 #[test]
-fn a_parked_add_device_arms_only_the_connect_child_shot() {
+fn a_parked_add_device_arms_only_the_connect_child_and_nested_runner_shots() {
     let prepare = body_of(PARKED, "pub(super) unsafe fn prepare_parked_add_device_receive(");
     assert!(prepare.contains("arm_connect_child_retry_shot(awaiting_connect_child)"));
     assert_eq!(prepare.matches("delay_timer_program(").count(), 1);
     assert!(prepare.contains("DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY"));
+    assert_eq!(prepare.matches("arm_nested_retry_shot()").count(), 2, "on both exits");
+    let nested = body_of(PARKED, "unsafe fn arm_nested_retry_shot(");
+    assert!(nested.contains("nested_hosted_file_work_next_deadline(monotonic_time_100ns())"));
+    assert!(nested.contains("DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY"));
+}
+
+const SERVICE: &str =
+    include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+
+/// #656: every time-gated runner behind `nested_hosted_file_work_ready` contributes its own
+/// deadline to the parked turn's shot, and a deadline already due arms nothing (no spin).
+#[test]
+fn the_nested_runner_shot_covers_every_time_gated_runner() {
+    let deadline = body_of(SERVICE, "pub(crate) unsafe fn nested_hosted_file_work_next_deadline(");
+    for runner in [
+        "crate::driver_launch::nested_hosted_capture_deadlines()",
+        "crate::provider_section_broker::nested_next_deadline()",
+        "crate::provider_section_map_broker::next_deadline()",
+        "provider_file_objects::device_name_next_deadline()",
+        "crate::provider_directory_broker::next_deadline()",
+    ] {
+        assert!(deadline.contains(runner), "missing {runner}");
+    }
+    assert!(deadline.contains(".filter(|deadline| *deadline > now).min()"));
+    let ready = body_of(SERVICE, "pub(crate) unsafe fn nested_hosted_file_work_ready(");
+    for gate in [
+        "crate::provider_directory_broker::nested_work_ready()",
+        "crate::provider_section_broker::nested_work_ready()",
+        "crate::provider_section_map_broker::nested_work_ready()",
+        "provider_file_objects::device_name_nested_ready()",
+    ] {
+        assert!(ready.contains(gate), "the deadline set follows the readiness gate {gate}");
+    }
 }

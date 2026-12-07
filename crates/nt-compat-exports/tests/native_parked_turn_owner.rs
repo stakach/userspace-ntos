@@ -162,7 +162,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 8 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -205,6 +205,13 @@ fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
 const DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY: u64 = 34;
+const DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY: u64 = 70;
+/// The earliest future deadline of a time-gated nested runner (the directory broker's poll of an
+/// Object Manager completion, a capture retry), as `nested_hosted_file_work_next_deadline`.
+static NESTED_DEADLINE: Mutex<Option<u64>> = Mutex::new(None);
+unsafe fn nested_hosted_file_work_next_deadline(now: u64) -> Option<u64> {
+    NESTED_DEADLINE.lock().unwrap().filter(|deadline| *deadline > now)
+}
 static PROGRAM_OK: AtomicBool = AtomicBool::new(true);
 unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
     log(format!("program:{source}:{deadline}"));
@@ -315,6 +322,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     *driver_launch::REFRESHED.lock().unwrap() = None;
     driver_launch::RETIRED.lock().unwrap().clear();
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
+    *NESTED_DEADLINE.lock().unwrap() = None;
     guard
 }
 
@@ -581,5 +589,44 @@ fn queued_turn_admissions_are_counted_with_a_bounded_receipt() {
     note_queued_callback_turn_admission();
     assert_eq!(local().parked_turns.queued_callback_admitted.load(Ordering::Relaxed), u64::MAX,
         "the count saturates");
+}
+
+/// #656 (KVM 47788636284, 47829896746): a provider's directory create was pending on the Object
+/// Manager ring (ob-owned id=168, polled once). The broker polls it again only once its retry
+/// deadline passes, and the ring's completion raises no root event. With the turn parked and no
+/// timer programmed, nothing ran that poll: the boot stopped.
+#[test]
+fn a_parked_turn_wakes_for_a_time_gated_nested_runner_deadline() {
+    let _guard = begin();
+    let mut p = parked();
+    let first = Selector { claim: 1, reply: 70 };
+    unsafe {
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(first));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+        assert!(ensure_queued(&mut p, &permit));
+        take_log();
+
+        let deadline = 1_000 + RETRY;
+        *NESTED_DEADLINE.lock().unwrap() = Some(deadline);
+        assert!(prepare_queued(&mut p));
+        assert_eq!(take_log(), vec![format!("program:70:{deadline}")],
+            "a parked queued-callback turn stranded the nested runner's retry deadline");
+
+        // A deadline already due is the pass's own work: the receive arms nothing for it.
+        *NESTED_DEADLINE.lock().unwrap() = Some(1_000);
+        assert!(prepare_queued(&mut p));
+        assert!(take_log().is_empty(), "a due deadline would program an immediate shot: a spin");
+        *NESTED_DEADLINE.lock().unwrap() = None;
+        assert!(prepare_queued(&mut p));
+        assert!(take_log().is_empty());
+
+        // The AddDevice turn's parked receive takes the same shot.
+        install_add(&mut p, DRIVER_START);
+        *NESTED_DEADLINE.lock().unwrap() = Some(deadline);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec![format!("program:70:{deadline}")],
+            "a parked AddDevice turn stranded the nested runner's retry deadline");
+    }
 }
 "#;

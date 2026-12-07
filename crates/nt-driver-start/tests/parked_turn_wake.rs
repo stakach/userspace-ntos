@@ -1,12 +1,13 @@
 //! A parked turn leaves every state through a root event, an exact epoch or a terminal
-//! transition (#382). No state waits on a generic retry shot.
+//! transition (#382). No state waits on a generic retry shot: the only shots are the CONNECT
+//! child's and a time-gated nested runner's own deadline, where no root event follows.
 
 use nt_driver_start::{
     parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, TurnWake,
     WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 12] = [
+const WAITS: [ParkedWait; 13] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
@@ -19,6 +20,7 @@ const WAITS: [ParkedWait; 12] = [
     ParkedWait::RetainedOwner,
     ParkedWait::RestoreRetry,
     ParkedWait::ParentRetry,
+    ParkedWait::NestedRunnerDeadline,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -47,8 +49,17 @@ fn no_parked_turn_state_is_strandable() {
             ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
                 assert_eq!(wake, Some(TurnWake::ConnectChildRetry))
             }
-            // Only the CONNECT empty child observation keeps a timer.
-            _ => assert_ne!(wake, Some(TurnWake::ConnectChildRetry), "{state:?}"),
+            ParkedTurnState::Parked(ParkedWait::NestedRunnerDeadline) => {
+                assert_eq!(wake, Some(TurnWake::NestedRunnerDeadline))
+            }
+            // Only those two waits, which no root event follows, keep a timer.
+            _ => assert!(
+                !matches!(
+                    wake,
+                    Some(TurnWake::ConnectChildRetry | TurnWake::NestedRunnerDeadline)
+                ),
+                "{state:?}"
+            ),
         }
     }
 }
@@ -70,6 +81,17 @@ fn an_add_device_parent_retry_wakes_on_the_next_root_event() {
     assert_eq!(
         parked_turn_wake(ParkedTurnState::Parked(ParkedWait::ParentRetry)),
         Some(TurnWake::Endpoint)
+    );
+}
+
+/// KVM 47788636284 and 47829896746 (#656): a turn's child was the directory broker's poll of a
+/// pending Object Manager ring request (ob-owned id=168). The ring's completion raises no root
+/// event, and the broker polls again only after its own retry deadline: nothing woke the root.
+#[test]
+fn a_time_gated_nested_runner_wakes_at_its_own_deadline() {
+    assert_eq!(
+        parked_turn_wake(ParkedTurnState::Parked(ParkedWait::NestedRunnerDeadline)),
+        Some(TurnWake::NestedRunnerDeadline)
     );
 }
 

@@ -8669,6 +8669,23 @@ unsafe fn redrive_nested_hosted_input_work() -> bool {
         && crate::driver_launch::redrive_nested_hosted_hook_forward()
 }
 
+/// The earliest instant after `now` at which a time-gated nested runner becomes ready (#656).
+/// These runners poll work whose completion raises no root event, such as the directory
+/// broker's Object Manager ring request or a capture retry. A parked turn's child step runs
+/// them only when the root wakes, so its receive arms a shot at this deadline. A deadline
+/// already due is the current pass's own work and arms nothing.
+pub(crate) unsafe fn nested_hosted_file_work_next_deadline(now: u64) -> Option<u64> {
+    if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 { return None; }
+    let [create, read_query, async_read] = crate::driver_launch::nested_hosted_capture_deadlines();
+    [
+        create, read_query, async_read,
+        crate::provider_section_broker::nested_next_deadline(),
+        crate::provider_section_map_broker::next_deadline(),
+        provider_file_objects::device_name_next_deadline(),
+        crate::provider_directory_broker::next_deadline(),
+    ].into_iter().flatten().filter(|deadline| *deadline > now).min()
+}
+
 /// Admit a nested pump only when a local runner can advance. Keep this gate beside the
 /// runners; a later runner is rechecked after earlier work changes its readiness.
 pub(crate) unsafe fn nested_hosted_file_work_ready() -> bool {

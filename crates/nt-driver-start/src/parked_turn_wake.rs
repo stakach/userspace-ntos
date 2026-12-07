@@ -156,6 +156,10 @@ pub enum ParkedWait {
     /// state released only while the root handles an event; the root's maintenance runs the
     /// AddDevice pass, which redrives the selected parent, at the start of every turn.
     ParentRetry,
+    /// The turn's child step waits on a time-gated nested runner: the directory broker's poll
+    /// of an Object Manager ring request, or a capture retry. That work completes with no root
+    /// event, and the runner becomes ready only at its own retry deadline (#656).
+    NestedRunnerDeadline,
 }
 
 /// The lifecycle states of a parked turn.
@@ -183,6 +187,9 @@ pub enum TurnWake {
     /// No root event is known to follow the CONNECT pump's empty child observation; it keeps
     /// one single-purpose retry shot (a documented gap, not a fallback).
     ConnectChildRetry,
+    /// A shot at the nested runner's own next deadline. Like the CONNECT shot it is a
+    /// documented gap, and arms nothing once that deadline is due (#656).
+    NestedRunnerDeadline,
     Terminal,
 }
 
@@ -198,6 +205,9 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             | ParkedWait::ParentRetry,
         ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
+        ParkedTurnState::Parked(ParkedWait::NestedRunnerDeadline) => {
+            Some(TurnWake::NestedRunnerDeadline)
+        }
         ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {
             Some(TurnWake::Epoch(WakeSource::LaneIdle))
         }
