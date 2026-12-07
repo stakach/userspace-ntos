@@ -13,7 +13,7 @@ from unittest import mock
 from scripts.ci_kvm_interaction import (
     DEFAULT_SCRIPT, InteractionRunner, Script, action_batches, chord_batches,
     held_click_batches, load_script,
-    measured_low_gain, neutral_cursor_point, parse_script, pointer_batches, relative_deltas,
+    measured_low_gain, neutral_batches, neutral_cursor_point, parse_script, pointer_batches, relative_deltas,
     relative_pointer_batches,
     screenshot_name, text_chords,
 )
@@ -1215,8 +1215,10 @@ class EventGenerationTests(unittest.TestCase):
     def test_start_neutral_is_visible_probe_safe_and_has_bounded_motion(self):
         target = (28, 743)
         neutral = neutral_cursor_point(target, (1024, 768))
-        self.assertEqual(neutral, (197, 679))
-        self.assertLessEqual(len(pointer_batches(neutral, (1024, 768))), 90)
+        # The bottom-left pin corner lies inside Start's probe (#660).
+        self.assertEqual(neutral, (0, 0))
+        self.assertLessEqual(len(neutral_batches(neutral, (1024, 768))), 90)
+        self.assertEqual(rel_sum(neutral_batches(neutral, (1024, 768))), (-2048, -1536))
         self.assertGreater(max(abs(a - b) for a, b in zip(target, neutral)), 168)
 
     def test_double_click_is_two_left_clicks_without_movement(self):
