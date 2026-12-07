@@ -1642,6 +1642,38 @@ pub unsafe extern "system" fn rtl_add_mandatory_ace(
     }
 }
 
+/// `RtlAddProcessTrustLabelAce(PACL, ULONG Revision, ULONG Flags, PSID ProcessTrustLabelSid,
+/// ULONG AceType, ACCESS_MASK Mask) -> NTSTATUS`: append a `SYSTEM_PROCESS_TRUST_LABEL_ACE`
+/// (Wine `sec.c`), after the type and mask checks of
+/// `nt_ntdll::rtl::security::check_process_trust_label_ace`.
+///
+/// # Safety
+/// `acl` a valid writable ACL with capacity; `sid` a valid SID.
+#[export_name = "RtlAddProcessTrustLabelAce"]
+pub unsafe extern "system" fn rtl_add_process_trust_label_ace(
+    acl: *mut c_void,
+    revision: u32,
+    flags: u32,
+    sid: *const c_void,
+    ace_type: u32,
+    mask: u32,
+) -> NtStatus {
+    if let Err(status) = nt_ntdll::rtl::security::check_process_trust_label_ace(ace_type, mask) {
+        return status;
+    }
+    // SAFETY: a trust-label ACE has the raw `{Header, Mask, Sid}` shape of the known ACEs.
+    unsafe {
+        add_known_ace(
+            acl,
+            revision,
+            flags as u8,
+            mask,
+            sid,
+            nt_ntdll::rtl::security::SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE,
+        )
+    }
+}
+
 // ---- Object ACE append helper (ALLOWED / DENIED / AUDIT object) ----------------------------------
 
 /// Append a `{Header, Mask, Flags, [ObjectType GUID], [InheritedObjectType GUID], Sid}` object ACE.
@@ -3598,6 +3630,7 @@ pub static SECURITY_EXPORT_ANCHOR_FN: unsafe extern "C" fn() = security_export_a
 /// Never called; it only reads the addresses of the exports to anchor them.
 pub unsafe extern "C" fn security_export_anchor() {
     let anchors: &[usize] = &[
+        rtl_add_process_trust_label_ace as *const () as usize,
         rtl_valid_sid as *const () as usize,
         rtl_equal_sid as *const () as usize,
         rtl_equal_prefix_sid as *const () as usize,

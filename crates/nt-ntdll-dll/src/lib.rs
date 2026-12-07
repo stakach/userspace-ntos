@@ -119,8 +119,11 @@ pub mod release_tail_exports;
 /// Classic ETW: trace providers, sessions and notifications.
 pub mod etw_classic_exports;
 
-/// Query whether a process handle names the current process.
+/// Query whether a process or thread handle names the caller.
 pub mod current_process;
+
+/// The intrusive red-black tree exports.
+pub mod rtl_rb_tree;
 
 /// Native architecture queries and WOW64 cross-process work-list ABI.
 pub mod wow64;
@@ -1481,6 +1484,9 @@ static KEEP_SAFE_STRINGS: unsafe extern "C" fn() = safe_strings::SAFE_STRINGS_EX
 #[used]
 static KEEP_CURRENT_PROCESS: unsafe extern "C" fn() =
     current_process::CURRENT_PROCESS_EXPORT_ANCHOR_FN;
+
+#[used]
+static KEEP_RB_TREE_EXPORTS: unsafe extern "C" fn() = rtl_rb_tree::RB_TREE_EXPORT_ANCHOR_FN;
 
 #[used]
 static KEEP_USER_THREAD_START_EXPORTS: unsafe extern "C" fn() =

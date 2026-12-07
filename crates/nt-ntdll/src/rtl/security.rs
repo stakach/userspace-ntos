@@ -21,6 +21,24 @@ use alloc::vec::Vec;
 // Re-export the shared security model at the ntdll seam.
 pub use nt_security::{Ace, Acl, GenericMapping, SecurityDescriptor, Sid};
 
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+
+/// `SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE`.
+pub const SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE: u8 = 0x14;
+/// `SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK`.
+pub const SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK: u32 = 0x00ff_ffff;
+
+/// `RtlAddProcessTrustLabelAce`'s own checks before the ACE is appended: only the trust-label
+/// ACE type, with no access bits outside the valid mask.
+pub fn check_process_trust_label_ace(ace_type: u32, mask: u32) -> Result<(), u32> {
+    if ace_type != u32::from(SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE)
+        || mask & !SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK != 0
+    {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(())
+}
+
 /// `SECURITY_DESCRIPTOR_REVISION`.
 pub const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
 /// `ACL_REVISION`.
@@ -257,6 +275,23 @@ pub fn equal_luid(low1: u32, high1: i32, low2: u32, high2: i32) -> bool {
 mod tests {
     extern crate std;
     use super::*;
+
+    /// Wine `sec.c` `RtlAddProcessTrustLabelAce` and the Windows `winnt.h` constants.
+    #[test]
+    fn process_trust_label_aces_validate_type_and_mask() {
+        let ace_type = u32::from(SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE);
+        assert_eq!(check_process_trust_label_ace(ace_type, 0x00ff_ffff), Ok(()));
+        assert_eq!(check_process_trust_label_ace(ace_type, 0), Ok(()));
+        assert_eq!(
+            check_process_trust_label_ace(ace_type, 0x0100_0000),
+            Err(0xc000_000d)
+        );
+        assert_eq!(check_process_trust_label_ace(0x11, 0x1), Err(0xc000_000d));
+        assert_eq!(
+            check_process_trust_label_ace(ace_type | 0x100, 0x1),
+            Err(0xc000_000d)
+        );
+    }
 
     #[test]
     fn sid_lengths() {

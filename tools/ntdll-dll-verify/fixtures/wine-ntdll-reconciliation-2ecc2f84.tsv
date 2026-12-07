@@ -94,10 +94,10 @@ NtdllDefWindowProc_W	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-o
 NtdllDialogWndProc_A	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	planned
 NtdllDialogWndProc_W	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	planned
 RtlAddGrowableFunctionTable	stdcall	ptr,ptr,long,long,long,long	arch=!i386	-	U1-context	ntdll	wine-spec	ptr,ptr,long,long,long,long	ntstatus	planned
-RtlAddProcessTrustLabelAce	stdcall	ptr,long,long,ptr,long,long	-	-	U3-security	ntdll	wine-spec	ptr,long,long,ptr,long,long	ntstatus	planned
+RtlAddProcessTrustLabelAce	stdcall	ptr,long,long,ptr,long,long	-	-	U3-security	ntdll	wine-spec	ptr,long,long,ptr,long,long	ntstatus	implemented
 RtlBarrier	stdcall	ptr,long	-	-	U2-sync	ntdll	wine-spec	ptr,long	bool	planned
 RtlClosePropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr	ntstatus	planned
-RtlConvertDeviceFamilyInfoToString	stdcall	ptr,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr,ptr	u32	planned
+RtlConvertDeviceFamilyInfoToString	stdcall	ptr,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr,ptr	u32	implemented
 RtlConvertUiListToApiList	stub	-	-	-	U5-nls	ntdll	nt5-source	ptr,ptr,long	ntstatus	planned
 RtlCopyContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	planned
 RtlCopyExtendedContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	planned
@@ -142,8 +142,8 @@ RtlInitializeExtendedContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec
 RtlInitializeExtendedContext2	stdcall	ptr,long,ptr,int64	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr,int64	ntstatus	planned
 RtlInitializeNtUserPfn	stdcall	ptr,long,ptr,long,ptr,long	-	-	U10-misc	ntdll	wine-spec	ptr,long,ptr,long,ptr,long	ntstatus	planned
 RtlIsCurrentProcess	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	planned
-RtlIsCurrentThread	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	planned
-RtlIsEcCode	stdcall	ptr	arch=x86_64;norelay	-	U1-context	ntdll	wine-spec	ptr	bool	planned
+RtlIsCurrentThread	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	implemented
+RtlIsEcCode	stdcall	ptr	arch=x86_64;norelay	-	U1-context	ntdll	wine-spec	ptr	bool	implemented
 RtlIsNormalizedString	stdcall	long,wstr,long,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr	ntstatus	planned
 RtlIsValidLocaleName	stdcall	wstr,long	-	-	U5-nls	ntdll	wine-spec	wstr,long	bool	planned
 RtlLocateExtendedFeature	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ptr	planned
@@ -166,8 +166,8 @@ RtlQueryPropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	ntstatus	pla
 RtlQueryRegistryValuesEx	stdcall	long,ptr,ptr,ptr,ptr	-	RtlQueryRegistryValues	U10-misc	ntdll	wine-spec	long,ptr,ptr,ptr,ptr	ntstatus	planned
 RtlQueryUnbiasedInterruptTime	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	planned
 RtlQueueApcWow64Thread	stub	-	-	-	U11-wow64	ntdll	nt5-source	long,ptr,ptr,ptr,ptr	ntstatus	planned
-RtlRbInsertNodeEx	stdcall	ptr,ptr,long,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr,long,ptr	void	planned
-RtlRbRemoveNode	stdcall	ptr,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr	void	planned
+RtlRbInsertNodeEx	stdcall	ptr,ptr,long,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr,long,ptr	void	implemented
+RtlRbRemoveNode	stdcall	ptr,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr	void	implemented
 RtlRegisterSecureMemoryCacheCallback	stub	-	-	-	U3-security	ntdll	nt5-source	ptr	ntstatus	planned
 RtlReleasePath	stdcall	ptr	-	-	U6-path	ntdll	wine-spec	ptr	void	implemented
 RtlRemoteCall	stub	-	-	-	U10-misc	ntdll	nt5-source	long,long,ptr,long,ptr,long,long	ntstatus	planned
@@ -239,7 +239,7 @@ TpWaitForWait	stdcall	ptr,long	-	-	T5-wait	ntdll	wine-spec	ptr,long	void	planned
 TpWaitForWork	stdcall	ptr,long	-	-	T3-work	ntdll	wine-spec	ptr,long	void	planned
 WinSqmIncrementDWORD	stdcall	long,long,long	-	-	S1-winsqm	ntdll	source-override	long,long,long	void	planned
 WinSqmSetDWORD	stdcall	ptr,long,long	-	-	S1-winsqm	ntdll	source-override	ptr,long,long	void	planned
-WinSqmSetIfMaxDWORD	stdcall	long,long,long	-	-	S1-winsqm	ntdll	source-override	long,long,long	void	planned
+WinSqmSetIfMaxDWORD	stdcall	long,long,long	-	-	S1-winsqm	ntdll	source-override	long,long,long	void	implemented
 ZwAccessCheckByTypeAndAuditAlarm	stdcall	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	private	NtAccessCheckByTypeAndAuditAlarm	A-native	alias	wine-spec	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	ntstatus	planned
 ZwAlertMultipleThreadByThreadId	stdcall	ptr,long,ptr,ptr	private	NtAlertMultipleThreadByThreadId	A-native	alias	wine-spec	ptr,long,ptr,ptr	ntstatus	planned
 ZwAlertResumeThread	stdcall	long,ptr	private	NtAlertResumeThread	A-native	alias	wine-spec	long,ptr	ntstatus	planned

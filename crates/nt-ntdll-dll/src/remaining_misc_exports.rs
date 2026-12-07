@@ -96,6 +96,7 @@ pub unsafe extern "system" fn rtl_get_device_family_info_enum(
     form: *mut u32,
 ) {
     let (packed, device_family, device_form) = unsafe {
+        let product_type = nt_product_type();
         let peb: u64;
         core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags, readonly));
         let peb = peb as *const u8;
@@ -107,7 +108,7 @@ pub unsafe extern "system" fn rtl_get_device_family_info_enum(
                 csd_version: 0,
                 platform: 2,
             },
-            core::ptr::read_unaligned(0x7ffe_0264 as *const u32), // KUSER NtProductType
+            product_type,
         )
     };
     unsafe {
@@ -121,6 +122,54 @@ pub unsafe extern "system" fn rtl_get_device_family_info_enum(
             *form = device_form;
         }
     }
+}
+
+/// `KUSER_SHARED_DATA.NtProductType`.
+///
+/// # Safety
+/// KUSER_SHARED_DATA is mapped.
+unsafe fn nt_product_type() -> u32 {
+    unsafe { core::ptr::read_unaligned(0x7ffe_0264 as *const u32) }
+}
+
+/// `RtlConvertDeviceFamilyInfoToString(PDWORD FamilySize, PDWORD FormSize, PWSTR Family,
+/// PWSTR Form) -> DWORD`: the names of the family and form `RtlGetDeviceFamilyInfoEnum` reports
+/// (`nt_ntdll::rtl::version::device_family_names`). When either buffer is too small both sizes
+/// receive the bytes needed with the terminator and nothing is copied (Wine `rtl.c`, pinned by
+/// Wine's Windows-run `test_RtlConvertDeviceFamilyInfoToString`).
+///
+/// # Safety
+/// Both sizes are readable and writable; each buffer holds its size in bytes.
+#[export_name = "RtlConvertDeviceFamilyInfoToString"]
+pub unsafe extern "system" fn rtl_convert_device_family_info_to_string(
+    family_size: *mut u32,
+    form_size: *mut u32,
+    family: *mut u16,
+    form: *mut u16,
+) -> u32 {
+    const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+    let (family_name, form_name) =
+        nt_ntdll::rtl::version::device_family_names(unsafe { nt_product_type() });
+    let family_bytes = (family_name.len() * 2) as u32;
+    let form_bytes = (form_name.len() * 2) as u32;
+    unsafe {
+        if *family_size < family_bytes || *form_size < form_bytes {
+            *family_size = family_bytes;
+            *form_size = form_bytes;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        core::ptr::copy_nonoverlapping(family_name.as_ptr(), family, family_name.len());
+        core::ptr::copy_nonoverlapping(form_name.as_ptr(), form, form_name.len());
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlIsEcCode(ULONG_PTR) -> BOOLEAN`: whether an address is ARM64EC code. ARM64EC code exists
+/// only in a process an ARM64 system hosts; this personality runs x64 images natively on AMD64,
+/// so no address of an x64 process is EC code (as Wine's x64 ntdll reports).
+#[export_name = "RtlIsEcCode"]
+pub extern "system" fn rtl_is_ec_code(_address: usize) -> u8 {
+    0
 }
 
 /// The ReactOS implementation does not support WOW64 APC queueing yet.
@@ -205,6 +254,11 @@ pub unsafe extern "system" fn rtl_open_cross_process_emulator_work_connection(
 #[export_name = "WinSqmIncrementDWORD"]
 pub extern "system" fn win_sqm_increment_dword(_session: u32, _counter: u32, _amount: u32) {}
 
+/// The SQM keep-maximum datapoint hook: telemetry with SQM disabled records nothing, the same
+/// no-op contract as [`win_sqm_increment_dword`].
+#[export_name = "WinSqmSetIfMaxDWORD"]
+pub extern "system" fn win_sqm_set_if_max_dword(_session: u32, _datapoint: u32, _value: u32) {}
+
 #[used]
 pub static REMAINING_MISC_EXPORT_ANCHOR_FN: unsafe extern "C" fn() = remaining_misc_export_anchor;
 
@@ -226,6 +280,9 @@ pub unsafe extern "C" fn remaining_misc_export_anchor() {
         rtl_protect_heap as *const () as usize,
         rtl_open_cross_process_emulator_work_connection as *const () as usize,
         win_sqm_increment_dword as *const () as usize,
+        win_sqm_set_if_max_dword as *const () as usize,
+        rtl_convert_device_family_info_to_string as *const () as usize,
+        rtl_is_ec_code as *const () as usize,
     ]);
 }
 
