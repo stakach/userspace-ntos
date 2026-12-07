@@ -36,6 +36,8 @@ mod irql;
 mod local_sync;
 #[path = "win32k_provider_wait_context.rs"]
 mod provider_wait_context;
+#[path = "win32k_identity_trace.rs"]
+mod identity_trace;
 #[path = "win32k_source_irp.rs"]
 mod source_irp;
 #[path = "win32k_source_irp_aux.rs"]
@@ -6904,6 +6906,8 @@ unsafe fn provider_wait_rendezvous(
                 if !wait_context.restore() {
                     park();
                 }
+                identity_trace::trace_identity_switch(
+                    b"provider-wait-resume", owner.dispatch_id, wait_context.expected_tid());
                 // A satisfied wait publishes each sync object's root-selected header. If one
                 // cannot be made coherent, the wait completes with that failure; this lane may
                 // hold root's running token, so it never stops here.
@@ -6935,6 +6939,8 @@ unsafe fn provider_wait_rendezvous(
                 if !wait_context.restore() {
                     park();
                 }
+                identity_trace::trace_identity_switch(
+                    b"provider-wait-nested-return", owner.dispatch_id, wait_context.expected_tid());
                 write_volatile((WIN32K_SHARED_VADDR + SH_REQ_STATUS) as *mut u64, info);
                 write_volatile((WIN32K_SHARED_VADDR + SH_REQ_STATUS) as *mut i32, status);
                 // The nested dispatch may have waited itself; this lane parks in its own again.
@@ -8746,6 +8752,8 @@ fn lpc_request_wait_reply_retained(
                     if !restore_user_callback_request_context(wait_context) {
                         return STATUS_INVALID_PARAMETER_I32;
                     }
+                    identity_trace::trace_identity_switch(b"lpc-wait-resume",
+                        wait_context.request_header.dispatch_id, wait_context.tid);
                     return status;
                 }
                 W32_DISPATCH_LABEL => {
@@ -8756,6 +8764,8 @@ fn lpc_request_wait_reply_retained(
                     if !restore_user_callback_request_context(wait_context) {
                         return STATUS_INVALID_PARAMETER_I32;
                     }
+                    identity_trace::trace_identity_switch(b"lpc-wait-nested-return",
+                        wait_context.request_header.dispatch_id, wait_context.tid);
                     write_volatile((WIN32K_SHARED_VADDR + SH_REQ_STATUS) as *mut u64, info);
                     write_volatile((WIN32K_SHARED_VADDR + SH_REQ_STATUS) as *mut i32, status);
                     outgoing = W32_DISPATCH_LABEL << 12;
@@ -11958,17 +11968,29 @@ extern "win64" fn s_ex_acquire_resource_exclusive_lite(resource: u64, wait: u8) 
 
 /// `BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)`.
 extern "win64" fn s_ex_acquire_resource_shared_lite(resource: u64, wait: u8) -> u8 {
-    acquire_resource_lite(
+    let acquired = acquire_resource_lite(
         resource,
         wait != 0,
         nt_kernel_exec::executive_sync::ResourceMode::Shared,
         b"ExAcquireResourceSharedLite",
-    )
+    );
+    if acquired != 0 {
+        unsafe {
+            identity_trace::trace_shared_resource(b"acquire-shared", resource, current_ethread());
+        }
+    }
+    acquired
 }
 
 /// `VOID ExReleaseResourceLite(PERESOURCE Resource)`.
 extern "win64" fn s_ex_release_resource_lite(resource: u64) {
     let thread = unsafe { current_ethread() };
+    if executive_resources_mut()
+        .ownership_snapshot(resource)
+        .is_some_and(|snapshot| !snapshot.exclusive)
+    {
+        unsafe { identity_trace::trace_shared_resource(b"release-shared", resource, thread) };
+    }
     let wake = match unsafe { executive_resources_mut().release_with_handoff(resource as *mut u8, thread) } {
         Ok(wake) => wake,
         Err(error) => reject_resource_sync(b"ExReleaseResourceLite", error, resource, thread),
@@ -15543,6 +15565,8 @@ extern "win64" fn s_ke_user_mode_callback_rendezvous(
                     if !restore_user_callback_execution_context(callback_request_context, true) {
                         return 0xC000_000Du32 as i32;
                     }
+                    identity_trace::trace_identity_switch(b"callback-resume",
+                        request.dispatch_id, callback_request_context.tid);
                     break;
                 }
                 W32_DISPATCH_LABEL => {
@@ -15553,6 +15577,8 @@ extern "win64" fn s_ke_user_mode_callback_rendezvous(
                     if !restore_user_callback_request_context(callback_request_context) {
                         return 0xC000_000Du32 as i32;
                     }
+                    identity_trace::trace_identity_switch(b"callback-nested-return",
+                        request.dispatch_id, callback_request_context.tid);
                     write_volatile((WIN32K_SHARED_VADDR + SH_REQ_STATUS) as *mut u64, info);
                     write_volatile((WIN32K_SHARED_VADDR + SH_REQ_STATUS) as *mut i32, status);
                     // The nested completion IS the next receive.
@@ -17787,6 +17813,9 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     } else {
         None
     };
+    // #680: a dispatch already active on this lane is parked below this nested one.
+    let parked_dispatch = active_provider_stack_event_activation()
+        .map_or(0, |activation| activation.dispatch_id);
     let activation = if request_kind == WIN32K_REQUEST_PS_RETIREMENT {
         capture_kernel_provider_stack_activation()
     } else {
@@ -17890,6 +17919,10 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         select_request_client_context() else {
         return (0xC000_009Au32 as i32, 0xC000_009Au32 as u64);
     };
+    if parked_dispatch != 0 {
+        // A nested dispatch must run as its own caller, never the parked dispatch's thread.
+        identity_trace::trace_identity_switch(b"nested-install", parked_dispatch, thread_id);
+    }
     let mode = if user_origin && registered_win32k_provider_argc(ssn).is_some() {
         nt_kernel_abi::ps_hosted_x64::ThreadPreviousMode::UserMode
     } else {
