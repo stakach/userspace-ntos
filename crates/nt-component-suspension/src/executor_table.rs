@@ -20,6 +20,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_types::ProcessIdentity;
 
+#[path = "executor_turn_job.rs"]
+mod turn_job;
+use turn_job::TurnJobRecord;
+pub use turn_job::{RootTurn, TurnJobId, TurnTerminal};
+
 static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 
 /// One occupant of one table's executor slot. A reused slot never repeats an earlier generation.
@@ -140,7 +145,8 @@ pub enum ExecutorError {
     FaultTerminalUncertain,
     /// A fault retirement observation was already accepted.
     FaultAlreadyRetired,
-    /// A bound live job may leave Running only through an exact normal or fault terminal.
+    /// A bound live job or root turn may leave Running only through an exact normal or fault
+    /// terminal, and a run holds at most one of either.
     LiveJobOutstanding,
     /// The normal terminal did not match the bound job, worker, Reply, or next receive.
     LiveJobIdentityMismatch,
@@ -620,6 +626,8 @@ struct Slot {
     state: ExecutorState,
     fault: Option<FaultRecord>,
     live: Option<LiveJobRecord>,
+    /// Never present together with `live`: a run carries one private Call at a time.
+    turn: Option<TurnJobRecord>,
     private_ingress: Option<PrivateWorkerIngress>,
 }
 
@@ -714,6 +722,7 @@ impl ExecutorTable {
                 self.slots[index].state = initial;
                 self.slots[index].fault = None;
                 self.slots[index].live = None;
+                self.slots[index].turn = None;
                 self.slots[index].private_ingress = None;
                 index
             }
@@ -723,6 +732,7 @@ impl ExecutorTable {
                     state: initial,
                     fault: None,
                     live: None,
+                    turn: None,
                     private_ingress: None,
                 });
                 self.slots.len() - 1
@@ -940,7 +950,7 @@ impl ExecutorTable {
             return Err((ExecutorError::FaultBindingState, run));
         }
         let slot = &self.slots[run.executor.index as usize];
-        if slot.live.is_some() {
+        if slot.live.is_some() || slot.turn.is_some() {
             return Err((ExecutorError::LiveJobOutstanding, run));
         }
         let state = match yielded {
@@ -1028,7 +1038,7 @@ impl ExecutorTable {
             return Err((ExecutorError::FaultBindingState, run, binding));
         }
         let slot = &mut self.slots[run.executor.index as usize];
-        if slot.live.is_some() {
+        if slot.live.is_some() || slot.turn.is_some() {
             return Err((ExecutorError::LiveJobOutstanding, run, binding));
         }
         if !slot.fault.as_ref().is_some_and(|fault| {
@@ -1069,7 +1079,7 @@ impl ExecutorTable {
             return Err((ExecutorError::FaultBindingState, ingress));
         }
         let slot = &self.slots[run.executor.index as usize];
-        if slot.live.is_some() {
+        if slot.live.is_some() || slot.turn.is_some() {
             return Err((ExecutorError::LiveJobOutstanding, ingress));
         }
         let Some(fault) = slot.fault.as_ref() else {
@@ -1253,6 +1263,7 @@ impl ExecutorTable {
 
     /// A checked supervisor terminal returns the unique run token. Any wrong or uncertain
     /// terminal quarantines the worker and leaves the run with its native owner for reconciliation.
+    /// A report for a root turn names no live job; the turn stays retained on the Faulted slot.
     pub fn accept_fault_terminal(
         &mut self,
         run: ExecutorRun,
@@ -1285,7 +1296,8 @@ impl ExecutorTable {
 
     /// Record one checked native retirement. The faulted slot becomes reusable only after the
     /// exact worker TCB and both private Replies have been retired. A bound live job also needs
-    /// the exact hosted caller's Reply settlement before its slot becomes reusable.
+    /// the exact hosted caller's Reply settlement before its slot becomes reusable; a root turn
+    /// has no hosted Reply, so physical retirement alone releases it.
     pub fn observe_fault_retirement(
         &mut self,
         root: &RunToken,
@@ -1335,6 +1347,7 @@ impl ExecutorTable {
             slot.state = ExecutorState::Retired;
             slot.fault = None;
             slot.live = None;
+            slot.turn = None;
         }
         Ok(())
     }
