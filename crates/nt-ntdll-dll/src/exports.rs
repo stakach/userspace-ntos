@@ -869,7 +869,7 @@ unsafe fn rtl_unicode_string_to_multibyte_string_impl(
 /// `Vec<u16>`. Empty when unavailable. Used to anchor a relative image name in the DOS→NT path
 /// conversion (real ntdll canonicalises against this CWD before prefixing `\??\`).
 #[cfg(target_arch = "x86_64")]
-fn peb_current_directory() -> alloc::vec::Vec<u16> {
+pub(crate) fn peb_current_directory() -> alloc::vec::Vec<u16> {
     // SAFETY: gs:[0x60] = PEB; +0x20 = ProcessParameters; +0x38 = CurrentDirectory.DosPath
     // UNICODE_STRING (Length@0x00 u16, Buffer@0x08 u64) — the byte-exact x64 layout.
     unsafe {
@@ -7895,7 +7895,7 @@ pub unsafe extern "system" fn ldr_unregister_dll_notification(cookie: *mut c_voi
 /// `dll_name` a valid `UNICODE_STRING*`; `base_addr` a writable `PVOID*`.
 #[export_name = "LdrLoadDll"]
 pub unsafe extern "system" fn ldr_load_dll(
-    _search_path: *mut u16,
+    search_path: *mut u16,
     _characteristics: *mut u32,
     dll_name: PCUnicodeString,
     base_addr: *mut *mut c_void,
@@ -7905,15 +7905,28 @@ pub unsafe extern "system" fn ldr_load_dll(
     }
     #[cfg(target_arch = "x86_64")]
     {
+        if dll_name.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
         let _loader_lock = match unsafe { acquire_loader_lock() } {
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        unsafe { crate::on_target::ldr_load_dll(dll_name as *const c_void, base_addr) }
+        // `search_path` is a `;`-separated path, or null / `LOAD_LIBRARY_SEARCH_*` flags tagged
+        // by its low bit, which select the `LdrGetDllPath` order for the requested name.
+        let plan = match unsafe { crate::ldr_dll_search::load_plan(search_path, dll_name) } {
+            Ok(plan) => plan,
+            Err(status) => return status,
+        };
+        unsafe {
+            crate::ldr_dll_search::with_plan(plan, || {
+                crate::on_target::ldr_load_dll(dll_name as *const c_void, base_addr)
+            })
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (dll_name, base_addr);
+        let _ = (search_path, dll_name, base_addr);
         STATUS_NOT_IMPLEMENTED
     }
 }
@@ -11566,58 +11579,6 @@ pub unsafe extern "system" fn rtl_set_current_directory_u(path: PCUnicodeString)
     }
 }
 
-/// `RtlGetFullPathName_U(PCWSTR FileName, ULONG BufferLength, PWSTR Buffer, PWSTR* FilePart)
-/// -> ULONG` — canonicalize `FileName` against the CWD. For an already-absolute path we copy it
-/// through; a relative path is prefixed with the CWD. Returns the byte length written (excl. NUL).
-///
-/// # Safety
-/// `file_name` NUL-terminated; `buffer` writable for `buffer_length` bytes; `file_part` null/writable.
-#[export_name = "RtlGetFullPathName_U"]
-pub unsafe extern "system" fn rtl_get_full_path_name_u(
-    file_name: *const u16,
-    buffer_length: u32,
-    buffer: *mut u16,
-    file_part: *mut *mut u16,
-) -> u32 {
-    if file_name.is_null() {
-        return 0;
-    }
-    // SAFETY: file_name NUL-terminated per the contract.
-    let n = unsafe { wcslen_raw(file_name) };
-    // SAFETY: file_name is valid for n UTF-16 units by the NUL-terminated contract above.
-    let name_units = unsafe { core::slice::from_raw_parts(file_name, n) };
-    #[cfg(target_arch = "x86_64")]
-    let full = {
-        let cwd = peb_current_directory();
-        nt_ntdll::rtl::environment::full_path_units(name_units, &cwd)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let full = name_units.to_vec();
-
-    let out_bytes = full.len() * 2;
-    if (buffer_length as usize) < out_bytes + 2 || buffer.is_null() {
-        return (out_bytes + 2) as u32;
-    }
-    // SAFETY: buffer valid for full.len()+1 units per the check.
-    unsafe {
-        core::ptr::copy_nonoverlapping(full.as_ptr(), buffer, full.len());
-        *buffer.add(full.len()) = 0;
-        if !file_part.is_null() {
-            // FilePart = the char after the last backslash (or NULL if none, or a DOS device).
-            let mut fp = core::ptr::null_mut();
-            let device = nt_ntdll::rtl::path::is_dos_device_name(name_units);
-            for i in (0..full.len()).rev().filter(|_| !device) {
-                if *buffer.add(i) == b'\\' as u16 {
-                    fp = buffer.add(i + 1);
-                    break;
-                }
-            }
-            *file_part = fp;
-        }
-    }
-    out_bytes as u32
-}
-
 /// `RtlGetFullPathName_UstrEx(PCUNICODE_STRING FileName, PUNICODE_STRING StaticString,
 /// PUNICODE_STRING DynamicString, PUNICODE_STRING* StringUsed, PSIZE_T FilePartPrefixCch,
 /// PBOOLEAN NameInvalid, RTL_PATH_TYPE* PathType, PSIZE_T BytesRequired) -> NTSTATUS`. The
@@ -11730,7 +11691,7 @@ pub unsafe extern "system" fn rtl_get_full_path_name_ustr_ex(
 }
 
 /// Helper: classify a UTF-16 slice as an RTL_PATH_TYPE ordinal (shared by the Ustr path fns).
-fn rtl_determine_dos_path_name_type_u_slice(s: &[u16]) -> u32 {
+pub(crate) fn rtl_determine_dos_path_name_type_u_slice(s: &[u16]) -> u32 {
     use nt_ntdll::rtl::path::DosPathType as T;
     match nt_ntdll::rtl::path::determine_dos_path_name_type(s) {
         T::Unknown => 0,
@@ -12337,18 +12298,19 @@ pub(crate) unsafe fn isolation_system_root() -> Vec<u16> {
     unsafe { core::slice::from_raw_parts(root, length) }.to_vec()
 }
 
+/// `ProcessParameters->ImagePathName` with `ProcessParameters->Flags`, resolving the offset form
+/// of a parameter block that is not yet normalized. Empty without process parameters.
+///
+/// # Safety
+/// The PEB's process parameters, when present, are a valid `RTL_USER_PROCESS_PARAMETERS`.
 #[cfg(target_arch = "x86_64")]
-unsafe fn isolation_dot_local_path(original: &[u16]) -> Result<Option<Vec<u16>>, NtStatus> {
+pub(crate) unsafe fn process_image_path_name() -> Result<(Vec<u16>, u32), NtStatus> {
     const RTL_USER_PROCESS_PARAMETERS_NORMALIZED: u32 = 1;
-    const RTL_USER_PROCESS_PARAMETERS_PRIVATE_DLL_PATH: u32 = 0x1000;
     let parameters = unsafe { core::ptr::read_unaligned((current_peb() + 0x20) as *const u64) };
     if parameters == 0 {
-        return Ok(None);
+        return Ok((Vec::new(), 0));
     }
     let flags = unsafe { core::ptr::read_unaligned((parameters as usize + 0x08) as *const u32) };
-    if flags & RTL_USER_PROCESS_PARAMETERS_PRIVATE_DLL_PATH == 0 {
-        return Ok(None);
-    }
     let mut image_path = unsafe {
         core::ptr::read_unaligned(
             (parameters as usize + 0x60) as *const nt_ntdll_layout::UnicodeString,
@@ -12360,17 +12322,26 @@ unsafe fn isolation_dot_local_path(original: &[u16]) -> Result<Option<Vec<u16>>,
             .checked_add(parameters)
             .ok_or(STATUS_NAME_TOO_LONG)?;
     }
-    let image = if image_path.length == 0 || image_path.buffer == 0 {
-        &[][..]
-    } else {
-        unsafe {
-            core::slice::from_raw_parts(
-                image_path.buffer as *const u16,
-                image_path.length as usize / 2,
-            )
-        }
+    if image_path.length == 0 || image_path.buffer == 0 {
+        return Ok((Vec::new(), flags));
+    }
+    let image = unsafe {
+        core::slice::from_raw_parts(
+            image_path.buffer as *const u16,
+            image_path.length as usize / 2,
+        )
     };
-    let names = nt_ntdll::rtl::path::compute_privatized_dll_names(image, original)
+    Ok((image.to_vec(), flags))
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn isolation_dot_local_path(original: &[u16]) -> Result<Option<Vec<u16>>, NtStatus> {
+    const RTL_USER_PROCESS_PARAMETERS_PRIVATE_DLL_PATH: u32 = 0x1000;
+    let (image, flags) = unsafe { process_image_path_name() }?;
+    if flags & RTL_USER_PROCESS_PARAMETERS_PRIVATE_DLL_PATH == 0 {
+        return Ok(None);
+    }
+    let names = nt_ntdll::rtl::path::compute_privatized_dll_names(&image, original)
         .map_err(|_| STATUS_NAME_TOO_LONG)?;
     for candidate in [names.local, names.real] {
         if candidate.contains(&0) {
@@ -31214,7 +31185,7 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_is_current_thread_attach_exempt as *const () as usize,
         rtl_get_current_directory_u as *const () as usize,
         rtl_set_current_directory_u as *const () as usize,
-        rtl_get_full_path_name_u as *const () as usize,
+        crate::rtl_search_path::rtl_get_full_path_name_u as *const () as usize,
         rtl_get_full_path_name_ustr_ex as *const () as usize,
         rtl_dos_path_name_to_relative_nt_path_name_u as *const () as usize,
         rtl_dos_path_name_to_relative_nt_path_name_u_with_status as *const () as usize,

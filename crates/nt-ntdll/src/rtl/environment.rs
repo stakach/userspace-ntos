@@ -9,7 +9,7 @@
 //! `RtlGetCurrentDirectory_U`, `RtlSetCurrentDirectory_U`, `RtlGetFullPathName_U`,
 //! `RtlNormalizeProcessParams` / `RtlDeNormalizeProcessParams`, `RtlCreateProcessParameters`.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -198,145 +198,11 @@ fn fold_env_char(c: char) -> char {
     }
 }
 
-/// The process's current directory (`RtlGetCurrentDirectory_U` / `RtlSetCurrentDirectory_U`) — a
-/// UTF-16 DOS path. Kept as a model; the live copy lives in
-/// `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CurrentDirectory {
-    /// The current directory as a DOS path (e.g. `C:\Windows\System32`).
-    pub path: String,
-}
-
-impl CurrentDirectory {
-    /// `RtlGetCurrentDirectory_U` — the current directory (always with a trailing backslash, as
-    /// Windows returns it).
-    pub fn get(&self) -> String {
-        if self.path.ends_with('\\') {
-            self.path.clone()
-        } else {
-            let mut p = self.path.clone();
-            p.push('\\');
-            p
-        }
-    }
-
-    /// `RtlSetCurrentDirectory_U` — set the current directory (strips a trailing backslash for the
-    /// stored canonical form; `get` re-adds it).
-    pub fn set(&mut self, path: &str) {
-        self.path = path.trim_end_matches('\\').into();
-    }
-
-    /// `RtlGetFullPathName_U` (the pure resolution core): resolve `name` against this current
-    /// directory. Absolute paths (`X:\...` or `\\...`) pass through; a rooted-but-driveless path
-    /// (`\foo`) takes the cwd's drive; a relative path is appended to the cwd. `.`/`..` components
-    /// are collapsed.
-    pub fn full_path(&self, name: &str) -> String {
-        let combined = if is_absolute(name) {
-            name.into()
-        } else if name.starts_with('\\') {
-            // Rooted, driveless: take the cwd drive prefix (e.g. "C:").
-            let drive = self.path.get(..2).unwrap_or("C:");
-            let mut s = String::from(drive);
-            s.push_str(name);
-            s
-        } else {
-            let mut base = self.path.trim_end_matches('\\').to_string();
-            base.push('\\');
-            base.push_str(name);
-            base
-        };
-        canonicalize(&combined)
-    }
-}
-
-/// `RtlGetFullPathName_U` over UTF-16 units (the on-target form): resolve `name` against `cwd`
-/// (a fully-qualified DOS directory, e.g. `C:\Windows`). Absolute paths pass through; a rooted
-/// driveless path (`\foo`) takes the cwd drive; a relative path is appended to the cwd; `.`/`..`
-/// collapse. Forward slashes are normalised to backslashes. Returns the full DOS path (no trailing
-/// NUL). This is what `RtlGetFullPathName_UstrEx` writes to its StaticString/DynamicString out-param.
+/// `RtlGetFullPathName_U` over UTF-16 units for callers without the per-drive `=X:` directories:
+/// [`super::full_path::full_path_name`] with another drive's relative names resolved at its root.
+/// Empty when the name has no full path.
 pub fn full_path_units(name: &[u16], cwd: &[u16]) -> Vec<u16> {
-    // RtlGetFullPathName_Ustr: a reserved DOS device name in any directory is `\\.\<token>`.
-    if let Some(span) = super::path::dos_device_name(name) {
-        let start = usize::from(span.offset_bytes) / 2;
-        let mut device: Vec<u16> = "\\\\.\\".encode_utf16().collect();
-        device.extend_from_slice(&name[start..start + usize::from(span.length_bytes) / 2]);
-        return device;
-    }
-    // Convert both to lossy Strings for the pure logic (paths are ASCII-ish DOS paths; any non-BMP is
-    // preserved via char round-trip). Using String keeps ONE canonicalization implementation.
-    let mut name_s = String::from_utf16_lossy(name);
-    name_s = name_s.replace('/', "\\");
-    let cwd_s = String::from_utf16_lossy(cwd);
-    let mut cd = CurrentDirectory::default();
-    if !cwd_s.is_empty() {
-        cd.set(&cwd_s);
-    }
-    let name_bytes = name_s.as_bytes();
-    let same_drive_relative = name_bytes.len() >= 2
-        && name_bytes[1] == b':'
-        && name_bytes.get(2) != Some(&b'\\')
-        && cwd_s.as_bytes().get(1) == Some(&b':')
-        && name_bytes[0].eq_ignore_ascii_case(&cwd_s.as_bytes()[0]);
-    let full = if same_drive_relative {
-        if name_bytes.len() == 2 {
-            canonicalize(&cwd_s)
-        } else {
-            let mut combined = cwd_s.trim_end_matches('\\').to_string();
-            combined.push('\\');
-            combined.push_str(&name_s[2..]);
-            canonicalize(&combined)
-        }
-    } else {
-        cd.full_path(&name_s)
-    };
-    full.encode_utf16()
-        .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
-        .collect()
-}
-
-/// Whether a DOS path is absolute (`X:\...` drive-absolute or `\\...` UNC).
-pub fn is_absolute(p: &str) -> bool {
-    let b = p.as_bytes();
-    (b.len() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) // X:\
-        || p.starts_with("\\\\") // UNC
-}
-
-/// Collapse `.` and `..` components in a backslash path (the `RtlGetFullPathName_U` canonicalization).
-pub fn canonicalize(path: &str) -> String {
-    // Preserve a leading drive+root, local-device, or UNC prefix. Local-device paths need their
-    // `\\.\` / `\\?\` discriminator intact: treating `\\.\pipe` as ordinary UNC collapses the
-    // `.` component and changes the native path from `\??\pipe` to `\??\UNC\pipe`.
-    let (prefix, rest) = if path.len() >= 3 && path.as_bytes()[1] == b':' {
-        (&path[..3], &path[3..])
-    } else if path.starts_with("\\\\.\\") || path.starts_with("\\\\?\\") {
-        (&path[..4], &path[4..])
-    } else if let Some(r) = path.strip_prefix("\\\\") {
-        // UNC: keep the "\\" prefix.
-        return {
-            let mut out = String::from("\\\\");
-            out.push_str(&collapse(r));
-            out
-        };
-    } else {
-        ("", path)
-    };
-    let mut out = String::from(prefix);
-    out.push_str(&collapse(rest));
-    out
-}
-
-fn collapse(rest: &str) -> String {
-    let mut comps: Vec<&str> = Vec::new();
-    for comp in rest.split('\\') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                comps.pop();
-            }
-            c => comps.push(c),
-        }
-    }
-    comps.join("\\")
+    super::full_path::full_path_name(name, cwd, |_| None).map_or_else(Vec::new, |full| full.path)
 }
 
 /// `RtlNormalizeProcessParams` — set the `NORMALIZED` flag (in the real call it also rebases the
@@ -463,30 +329,6 @@ mod tests {
     }
 
     #[test]
-    fn current_directory() {
-        let mut cd = CurrentDirectory::default();
-        cd.set("C:\\Windows\\System32");
-        assert_eq!(cd.get(), "C:\\Windows\\System32\\");
-    }
-
-    #[test]
-    fn full_path_resolution() {
-        let mut cd = CurrentDirectory::default();
-        cd.set("C:\\Windows\\System32");
-        // Relative.
-        assert_eq!(
-            cd.full_path("ntdll.dll"),
-            "C:\\Windows\\System32\\ntdll.dll"
-        );
-        // Absolute passes through (canonicalized).
-        assert_eq!(cd.full_path("D:\\a\\b"), "D:\\a\\b");
-        // Rooted driveless takes the cwd drive.
-        assert_eq!(cd.full_path("\\temp\\x"), "C:\\temp\\x");
-        // .. collapses.
-        assert_eq!(cd.full_path("..\\drivers"), "C:\\Windows\\drivers");
-    }
-
-    #[test]
     fn full_path_units_resolution() {
         let u = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
         let s = |v: &[u16]| -> String { String::from_utf16(v).unwrap() };
@@ -536,21 +378,6 @@ mod tests {
             s(&full_path_units(&u("D:\\dir\\aux.log"), &u("C:\\Windows"))),
             "\\\\.\\aux"
         );
-    }
-
-    #[test]
-    fn canonicalize_paths() {
-        assert_eq!(canonicalize("C:\\a\\.\\b\\..\\c"), "C:\\a\\c");
-        assert_eq!(canonicalize("C:\\a\\b\\..\\.."), "C:\\");
-        assert_eq!(
-            canonicalize("\\\\server\\share\\a\\..\\b"),
-            "\\\\server\\share\\b"
-        );
-        assert_eq!(
-            canonicalize("\\\\.\\pipe\\.\\rpc\\..\\lsarpc"),
-            "\\\\.\\pipe\\lsarpc"
-        );
-        assert_eq!(canonicalize("\\\\?\\C:\\a\\..\\b"), "\\\\?\\C:\\b");
     }
 
     #[test]
