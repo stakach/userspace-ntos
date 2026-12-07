@@ -8,12 +8,15 @@
 //!   `Nt*` row also names what serves it: its executive service (`service:<Name>`), whose
 //!   `NativeService::<Name>` arm must exist and not be the not-implemented arm, or the
 //!   user-mode body replacing its trap (`trap-override:<fn>`, a special `define_stub_arity!`
-//!   arm in the trap stubs).
+//!   arm in the trap stubs), or the native ingress route that serves it before the service
+//!   table (`native-route:<Variant>`, a `NativeAlpcService` the ABI routes by number).
 //! - `exported-unsupported` names its mechanism and reason (`<mechanism>:<reason>`):
 //!   `stub-macro` (a macro whose generated body only reports an unsupported result),
 //!   `stub-body` (the `#[export_name]` body only returns or raises an unsupported status),
 //!   `no-executive-service` (an `Nt*` trap stub whose service the executive does not define),
 //!   `executive-not-implemented` (the executive's arm returns `STATUS_NOT_IMPLEMENTED`),
+//!   `unsupported-service` (the dispatcher's reserved-but-unimplemented service list, which
+//!   answers `STATUS_NOT_SUPPORTED`),
 //!   or `alias-of-unsupported` (a `Zw*` alias of such an `Nt*` row).
 //! - `exported-untested` names the file that defines the export (`source:<path>`): real
 //!   behaviour without a qualifying host test.
@@ -26,6 +29,7 @@ use std::path::{Path, PathBuf};
 const DLL_SOURCE: &str = "crates/nt-ntdll-dll/src";
 const TRAP_STUBS: &str = "crates/nt-ntdll/src/trap_stubs.rs";
 const NATIVE_SERVICES: &str = "crates/nt-syscall/src/lib.rs";
+const SYSCALL_ABI: &str = "crates/nt-syscall-abi/src/lib.rs";
 const EXECUTIVE_HANDLER: &str = "components/ntos-executive/src/exec_handler.rs";
 const WORKSPACE_MANIFEST: &str = "Cargo.toml";
 
@@ -170,6 +174,7 @@ fn check_implemented(tree: &mut SourceTree, name: &str, evidence: &str) -> Resul
     let mut tests = 0;
     let mut service = None;
     let mut user_mode = None;
+    let mut route = None;
     for item in evidence.split(';') {
         if let Some(reference) = item.strip_prefix("test:") {
             let (path, function) = reference
@@ -198,6 +203,8 @@ fn check_implemented(tree: &mut SourceTree, name: &str, evidence: &str) -> Resul
             service = Some(service_name.to_string());
         } else if let Some(function) = item.strip_prefix("trap-override:") {
             user_mode = Some(function.to_string());
+        } else if let Some(variant) = item.strip_prefix("native-route:") {
+            route = Some(variant.to_string());
         } else {
             return Err(format!("unknown implemented evidence {item:?}"));
         }
@@ -209,6 +216,21 @@ fn check_implemented(tree: &mut SourceTree, name: &str, evidence: &str) -> Resul
         return Err("the export's body is an unsupported stub".to_string());
     }
     let kernel_service = name.starts_with("Nt") && !name.starts_with("Ntdll");
+    if let Some(variant) = route {
+        if service.is_some() || user_mode.is_some() || name != format!("NtAlpc{variant}") {
+            return Err(format!("{name} is not served by native route {variant}"));
+        }
+        let routed = tree.file(SYSCALL_ABI).is_some_and(|text| {
+            alpc_route_section(text).contains(&format!("Some(Self::{variant})"))
+        });
+        return if routed {
+            Ok(())
+        } else {
+            Err(format!(
+                "{SYSCALL_ABI} routes no NativeAlpcService::{variant}"
+            ))
+        };
+    }
     if let Some(function) = user_mode {
         if !kernel_service || service.is_some() {
             return Err("only an Nt row without a service cites a trap override".to_string());
@@ -408,6 +430,16 @@ fn check_unsupported(
                 None => Err("the executive has no arm for this service".to_string()),
             }
         }
+        "unsupported-service" => {
+            let listed = tree.file(SYSCALL_ABI).is_some_and(|text| {
+                unsupported_service_list(text).contains(&format!("\"{name}\""))
+            });
+            if listed {
+                Ok(())
+            } else {
+                Err(format!("{SYSCALL_ABI} does not list {name} as unsupported"))
+            }
+        }
         "alias-of-unsupported" => {
             if !name.starts_with("Zw") || alias_target_claim != Some(Claim::ExportedUnsupported) {
                 Err("only a Zw alias of an exported-unsupported Nt row".to_string())
@@ -417,6 +449,28 @@ fn check_unsupported(
         }
         other => Err(format!("unknown unsupported mechanism {other:?}")),
     }
+}
+
+/// The body of `NativeAlpcService::from_call`, which maps native numbers to routed services.
+fn alpc_route_section(text: &str) -> &str {
+    text.find("impl NativeAlpcService")
+        .and_then(|start| {
+            let rest = &text[start..];
+            let call = rest.find("fn from_call")?;
+            function_body(&rest[call..])
+        })
+        .unwrap_or("")
+}
+
+/// The `UNSUPPORTED_ALPC_SERVICES` list the dispatcher answers with `STATUS_NOT_SUPPORTED`.
+fn unsupported_service_list(text: &str) -> &str {
+    text.find("pub const UNSUPPORTED_ALPC_SERVICES")
+        .and_then(|start| {
+            let rest = &text[start..];
+            let end = rest.find("];")?;
+            Some(&rest[..end])
+        })
+        .unwrap_or("")
 }
 
 /// The macro whose still-open invocation `prefix` ends inside, if any.
@@ -584,6 +638,58 @@ mod tests {
             Some("unsupported_void")
         );
         assert_eq!(enclosing_macro("unsupported_void!(a, \"B\");\nfoo("), None);
+    }
+
+    #[test]
+    fn routed_alpc_services_cite_their_native_route() {
+        let mut tree = SourceTree::repository();
+        let test = "test:crates/nt-alpc/src/tests.rs::checked_create_reconciles_only_exact_owner_token_and_request";
+        let routed = format!("{test};native-route:CreatePort");
+        assert!(check(
+            &mut tree,
+            "NtAlpcCreatePort",
+            Claim::Implemented,
+            &routed,
+            None
+        )
+        .is_ok());
+        // The route must be the service's own, and a test is still required.
+        let wrong = format!("{test};native-route:ConnectPort");
+        assert!(check(
+            &mut tree,
+            "NtAlpcCreatePort",
+            Claim::Implemented,
+            &wrong,
+            None
+        )
+        .is_err());
+        assert!(check(
+            &mut tree,
+            "NtAlpcCreatePort",
+            Claim::Implemented,
+            "native-route:CreatePort",
+            None
+        )
+        .is_err());
+        let missing = format!("{test};native-route:DisconnectPort");
+        assert!(check(
+            &mut tree,
+            "NtAlpcDisconnectPort",
+            Claim::Implemented,
+            &missing,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unsupported_services_must_be_listed_by_the_dispatcher() {
+        let mut tree = SourceTree::repository();
+        let evidence = "unsupported-service:the dispatcher reports STATUS_NOT_SUPPORTED";
+        let claim = Claim::ExportedUnsupported;
+        assert!(check(&mut tree, "NtAlpcDisconnectPort", claim, evidence, None).is_ok());
+        assert!(check(&mut tree, "NtAlpcCreatePort", claim, evidence, None).is_err());
+        assert!(check(&mut tree, "NtQueryTimer", claim, evidence, None).is_err());
     }
 
     #[test]
