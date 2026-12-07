@@ -75,7 +75,7 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-07): 347 of the 372 baseline names are exported and 25 remain absent. The
-ledger records 89 implemented, 13 alias, 66 exported-untested, 179 exported-unsupported, 19 planned,
+ledger records 110 implemented, 13 alias, 61 exported-untested, 163 exported-unsupported, 19 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
@@ -154,13 +154,13 @@ exports would create unsafe cleanup and refcount behavior.
 
 | group | count | required contract |
 |---|---:|---|
-| `T1-pool` | 6 | Three priority queues, min/max workers, busy accounting, stack reserve/commit, environment versions 1/3, and exact invalid stack-info failures. |
-| `T2-cleanup` | 3 | Group membership/refcounts, optional cancellation, wait-running behavior, caller data, and safe self-release/reentrancy. |
-| `T3-work` | 5 | Each post is an independent pending unit; waits optionally cancel pending work and wait for running callbacks; simple post propagates allocation/queue failures. |
+| `T1-pool` | 6 | Implemented in `rtl::threadpool`, after Wine's `threadpool.c`: three priority queues, min/max workers (default max 500), busy accounting, stack reserve/commit from the image, environment versions 1/3 (others and bad priorities fail with invalid-parameter; an activation context is refused as unsupported). Each pool starts its own workers with `RtlCreateUserThread`; an idle worker leaves after 5 s above the minimum, or when its pool has no objects. One process-wide critical section guards the bookkeeping; callbacks run outside it. |
+| `T2-cleanup` | 3 | Implemented: members are detached and referenced, optionally cancelled, waited for until no callback runs, given one cancel callback on the releasing thread unless they were released or finished as simple callbacks, then released. |
+| `T3-work` | 5 | Implemented on the Wine-design pool (replacing the `RtlQueueWorkItem` adapter): each post is a pending unit, objects with several posts take turns, waits optionally cancel pending posts and wait for associated callbacks, and simple posts run once then release. |
 | `T4-timer` | 5 | Absolute/relative/immediate due times, period/window, disarm, armed query, generation-safe rearm, and cancel-pending/wait-running behavior. |
 | `T5-wait` | 4 | Duplicate the waited handle, support signal and absolute/relative timeout, one callback per registration generation, disable, cancellation, and wait-running. |
 | `T6-io` | 5 | Associate the file with a pool IOCP; Start/Cancel/completion balance outstanding counts exactly and dispatch ordered completion data. |
-| `T7-callback` | 7 | Deferred cleanup actions execute after callbacks, first registration wins, MayRunLong reports wrong-thread/max-worker failures, and Disassociate releases waiters without ending execution. |
+| `T7-callback` | 7 | Implemented: completion actions run after the callback and its finalization callback in Wine's order (critical section, mutex, semaphore, event, DLL), first registration wins, and a failed release skips the rest. MayRunLong grows a busy pool or reports `STATUS_TOO_MANY_THREADS`; it and Disassociate ignore a call from another thread. Disassociate releases object waits but not cleanup-group waits. |
 
 ## Loader, CSR, and compatibility slices
 

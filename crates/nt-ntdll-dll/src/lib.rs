@@ -143,13 +143,10 @@ pub mod unicode_normalization;
 /// Process-local address waits backed by native thread-alert syscalls.
 pub mod wait_address;
 
-/// Work callback ownership and cancellation state, separately host-testable.
-mod threadpool_state;
-
-/// Object threadpool work exports on the existing native completion-port worker.
+/// Wine-design thread pool: pools, work and simple callbacks, cleanup groups, instances.
 pub mod threadpool;
 
-/// Fail-closed Tp ABI entries awaiting native timer, wait, IO, ALPC, and pool ownership.
+/// Fail-closed Tp ABI entries awaiting native timer, wait, IO and ALPC ownership.
 pub mod threadpool_unavailable;
 
 /// Windows x64 extended-context ABI over the currently supported legacy context.
@@ -220,7 +217,7 @@ unsafe fn allocate_heap_peer_slots(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn current_thread_id() -> u64 {
+pub(crate) fn current_thread_id() -> u64 {
     let thread_id: u64;
     unsafe {
         core::arch::asm!(

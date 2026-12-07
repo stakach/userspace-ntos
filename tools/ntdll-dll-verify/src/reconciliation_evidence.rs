@@ -689,12 +689,14 @@ mod tests {
         .is_err());
         assert!(check(
             &mut tree,
-            "TpAllocPool",
+            "TpAllocTimer",
             unsupported,
-            "stub-macro:no pool",
+            "stub-macro:no timer queue",
             None
         )
         .is_ok());
+        // The Wine-design pool replaced its stub: the claim no longer matches the source.
+        assert!(check(&mut tree, "TpAllocPool", unsupported, "stub-macro:x", None).is_err());
         assert!(check(
             &mut tree,
             "TpIsTimerSet",
