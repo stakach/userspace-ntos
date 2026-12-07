@@ -41,6 +41,8 @@ pub use endpoint_lifetime::PortEndpointLifetime;
 mod disconnect_tests;
 #[cfg(test)]
 mod endpoint_lifetime_tests;
+#[cfg(test)]
+mod sender_tests;
 
 /// PORT_MESSAGE `u2.s2.Type` values — the dispatch key shared by LPC and ALPC
 /// (both frame messages with the same 40-byte x64 `PORT_MESSAGE` header).
@@ -279,6 +281,8 @@ pub struct QueuedMessage {
 struct StoredMessage {
     message: QueuedMessage,
     pool_charge: u32,
+    /// Exact sender activations of a synchronous request, when the adapter knows them.
+    sender: Option<SenderLifetime>,
 }
 
 /// The broker pool account a stored message is charged to, and the charge it replaces there.
@@ -300,6 +304,7 @@ pub struct MessageIdentity {
 struct DeliveredRequest {
     identity: MessageIdentity,
     pool_charge: u32,
+    sender: Option<SenderLifetime>,
 }
 
 /// Broker-owned security and connection identity for one request currently held by a server.
@@ -308,6 +313,18 @@ pub struct DeliveredRequestInfo {
     pub connection_id: u64,
     pub client: ClientId,
     pub security: ConnectionSecurity,
+    /// The sender's exact process and thread activations, when the adapter recorded them.
+    pub sender: Option<SenderLifetime>,
+    /// The connection port was created with `ALPC_PORFLG_ALLOWIMPERSONATION`.
+    pub allow_impersonation: bool,
+}
+
+/// The exact activations of a request's sending process and thread. With the request's client id
+/// they name the sender; a recycled PID or TID carries a different generation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SenderLifetime {
+    pub process_generation: u64,
+    pub thread_generation: u64,
 }
 
 /// Base for allocated port / comm-port handles (a distinct, recognizable range —
@@ -1577,6 +1594,17 @@ impl PortCore {
         attrs: MessageAttrs,
         identity: MessageIdentity,
     ) -> Result<(), NtStatus> {
+        self.queue_request_message(from_handle, bytes, attrs, identity, None)
+    }
+
+    fn queue_request_message(
+        &mut self,
+        from_handle: u64,
+        bytes: &[u8],
+        attrs: MessageAttrs,
+        identity: MessageIdentity,
+        sender: Option<SenderLifetime>,
+    ) -> Result<(), NtStatus> {
         if identity.message_id == 0 {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -1615,8 +1643,22 @@ impl PortCore {
             port_context,
             Some(identity),
         )?;
-        self.connections[connection_index].server_inbox.push(stored);
+        self.connections[connection_index]
+            .server_inbox
+            .push(StoredMessage { sender, ..stored });
         Ok(())
+    }
+
+    /// Queue a synchronous request whose sender lifetime is known exactly.
+    pub fn send_request_message_as(
+        &mut self,
+        from_handle: u64,
+        bytes: &[u8],
+        attrs: MessageAttrs,
+        identity: MessageIdentity,
+        sender: SenderLifetime,
+    ) -> Result<(), NtStatus> {
+        self.queue_request_message(from_handle, bytes, attrs, identity, Some(sender))
     }
 
     /// Queue a synchronous request through a kernel-retained connection or communication port.
@@ -2287,16 +2329,7 @@ impl PortCore {
             if connection.state != ConnState::Connected {
                 return Err(NtStatus::PORT_DISCONNECTED);
             }
-            return connection
-                .delivered_requests
-                .iter()
-                .any(|request| request.identity == identity)
-                .then_some(DeliveredRequestInfo {
-                    connection_id: connection.id,
-                    client: identity.client,
-                    security: connection.security,
-                })
-                .ok_or(NtStatus::REPLY_MESSAGE_MISMATCH);
+            return self.delivered_request_info(connection, identity);
         }
         let port = self
             .ports
@@ -2314,9 +2347,12 @@ impl PortCore {
                 connection_id: 0,
                 client: identity.client,
                 security: ConnectionSecurity::default(),
+                sender: None,
+                allow_impersonation: false,
             });
         }
-        self.connections
+        let connection = self
+            .connections
             .iter()
             .find(|connection| {
                 connection.state == ConnState::Connected
@@ -2328,12 +2364,34 @@ impl PortCore {
                         .iter()
                         .any(|request| request.identity == identity)
             })
-            .map(|connection| DeliveredRequestInfo {
-                connection_id: connection.id,
-                client: identity.client,
-                security: connection.security,
-            })
-            .ok_or(NtStatus::REPLY_MESSAGE_MISMATCH)
+            .ok_or(NtStatus::REPLY_MESSAGE_MISMATCH)?;
+        self.delivered_request_info(connection, identity)
+    }
+
+    /// The broker record of one request `connection` currently holds, with the impersonation
+    /// policy of the connection port it was accepted from.
+    fn delivered_request_info(
+        &self,
+        connection: &Connection,
+        identity: MessageIdentity,
+    ) -> Result<DeliveredRequestInfo, NtStatus> {
+        let request = connection
+            .delivered_requests
+            .iter()
+            .find(|request| request.identity == identity)
+            .ok_or(NtStatus::REPLY_MESSAGE_MISMATCH)?;
+        let allow_impersonation = self
+            .ports
+            .iter()
+            .find(|port| port.object_id == connection.port_object_id)
+            .is_some_and(|port| port.admission.allow_impersonation);
+        Ok(DeliveredRequestInfo {
+            connection_id: connection.id,
+            client: identity.client,
+            security: connection.security,
+            sender: request.sender,
+            allow_impersonation,
+        })
     }
 
     /// Inspect the next queued message length without consuming it. The search
@@ -2512,6 +2570,7 @@ impl PortCore {
                     .push(DeliveredRequest {
                         identity,
                         pool_charge: delivered_charge,
+                        sender: stored.sender,
                     });
             } else {
                 self.replace_pool_charge(account, stored.pool_charge, 0)
@@ -2565,6 +2624,7 @@ impl PortCore {
                     .push(DeliveredRequest {
                         identity,
                         pool_charge: delivered_charge,
+                        sender: stored.sender,
                     });
             } else {
                 self.replace_pool_charge(account, stored.pool_charge, 0)
@@ -2637,6 +2697,7 @@ impl PortCore {
                 request_identity,
             },
             pool_charge,
+            sender: None,
         })
     }
 
@@ -3416,6 +3477,8 @@ mod tests {
                 connection_id: connection,
                 client: client_id,
                 security,
+                sender: None,
+                allow_impersonation: true,
             }
         );
         assert_eq!(

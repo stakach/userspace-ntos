@@ -221,6 +221,9 @@ pub mod opcode {
     /// `NtAlpcDisconnectPort` on an exact checked Connect/Accept communication endpoint (the
     /// `ALPC_OP_CLOSE_LATER_PORT` request). The handle stays open; the connection is severed.
     pub const ALPC_OP_DISCONNECT_LATER_PORT: u16 = 0x2315;
+    /// Report the exact sender of one request the caller's server port currently holds
+    /// (`AlpcQueryDeliveredSenderRequest` → `AlpcDeliveredSenderInfo`). It has no effect.
+    pub const ALPC_OP_QUERY_DELIVERED_SENDER: u16 = 0x2316;
 }
 
 /// `AlpcSendReceiveRequest.flags` bits.
@@ -273,12 +276,14 @@ pub struct AlpcCreatePortCheckedRequest {
     pub owner_thread: u64,
     /// Kernel-authenticated process incarnation, not a reusable PID.
     pub owner_generation: u64,
+    /// Kernel-authenticated activation of the owner thread, not a reusable TID.
+    pub owner_thread_generation: u64,
     pub invocation_hi: u64,
     pub invocation_lo: u64,
 }
 
 /// Native checked create with the caller's complete copied `ALPC_PORT_ATTRIBUTES`.
-/// The 64-byte checked prefix remains supported for older in-tree callers.
+/// The 72-byte checked prefix remains supported for older in-tree callers.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct AlpcCreatePortOwnedRequest {
@@ -388,6 +393,9 @@ pub struct AlpcCheckedInvocation {
     pub owner_process: u64,
     pub owner_thread: u64,
     pub owner_generation: u64,
+    /// Kernel-authenticated activation of `owner_thread`; with the process generation it makes
+    /// the owner an exact sender identity rather than a reusable PID/TID pair.
+    pub owner_thread_generation: u64,
     pub invocation_hi: u64,
     pub invocation_lo: u64,
 }
@@ -454,6 +462,41 @@ pub struct AlpcHandleRequest {
     pub handle: u64,
 }
 
+/// `ALPC_OP_QUERY_DELIVERED_SENDER`: the request identity copied from the delivered
+/// `PORT_MESSAGE`, on a connection or server communication port owned by `owner_process`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct AlpcQueryDeliveredSenderRequest {
+    pub abi_size: u16,
+    pub _reserved: u16,
+    pub message_id: u32,
+    pub port_handle: u64,
+    /// Kernel-authenticated process that owns `port_handle`.
+    pub owner_process: u64,
+    pub client_process: u64,
+    pub client_thread: u64,
+}
+
+/// The broker's record of one held request: its exact sender and the connection's QoS.
+/// Zero generations mean the sender was not recorded exactly (a classic-LPC sender).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct AlpcDeliveredSenderInfo {
+    pub abi_size: u16,
+    pub dynamic_tracking: u8,
+    pub effective_only: u8,
+    /// `SECURITY_IMPERSONATION_LEVEL` the client requested at connect.
+    pub impersonation_level: u32,
+    pub message_id: u32,
+    /// 1 when the connection port carries `ALPC_PORFLG_ALLOWIMPERSONATION`.
+    pub allow_impersonation: u32,
+    pub connection_id: u64,
+    pub client_process: u64,
+    pub client_thread: u64,
+    pub process_generation: u64,
+    pub thread_generation: u64,
+}
+
 /// A generic reply carried in the SURT CQE. `status` is an `NTSTATUS` as `i32`.
 /// Per op: `detail0` = a handle (port / comm-port / section), `detail1` = a
 /// connection id or received-message type; `information` = out-payload byte
@@ -484,20 +527,22 @@ const _: () = {
     assert!(size_of::<AlpcTokenAttr>() == 24);
     // Service wire structs.
     assert!(size_of::<AlpcCreatePortRequest>() == 24);
-    assert!(size_of::<AlpcCreatePortCheckedRequest>() == 64);
-    assert!(size_of::<AlpcCreatePortOwnedRequest>() == 136);
-    assert!(size_of::<AlpcCreatePortSecuredRequest>() == 144);
+    assert!(size_of::<AlpcCreatePortCheckedRequest>() == 72);
+    assert!(size_of::<AlpcCreatePortOwnedRequest>() == 144);
+    assert!(size_of::<AlpcCreatePortSecuredRequest>() == 152);
     assert!(size_of::<AlpcLookupCreatePortRequest>() == 48);
     assert!(size_of::<AlpcCloseCreatedPortRequest>() == 56);
     assert!(size_of::<AlpcConnectPortRequest>() == 40);
     assert!(size_of::<AlpcAcceptConnectRequest>() == 24);
     assert!(size_of::<AlpcSendReceiveRequest>() == 40);
-    assert!(size_of::<AlpcCheckedInvocation>() == 40);
-    assert!(size_of::<AlpcConnectPortCheckedRequest>() == 160);
-    assert!(size_of::<AlpcConnectPortAuthorizedRequest>() == 176);
-    assert!(size_of::<AlpcAcceptConnectCheckedRequest>() == 80);
-    assert!(size_of::<AlpcSendReceiveCheckedRequest>() == 80);
+    assert!(size_of::<AlpcCheckedInvocation>() == 48);
+    assert!(size_of::<AlpcConnectPortCheckedRequest>() == 168);
+    assert!(size_of::<AlpcConnectPortAuthorizedRequest>() == 184);
+    assert!(size_of::<AlpcAcceptConnectCheckedRequest>() == 88);
+    assert!(size_of::<AlpcSendReceiveCheckedRequest>() == 88);
     assert!(size_of::<AlpcHandleRequest>() == 16);
+    assert!(size_of::<AlpcQueryDeliveredSenderRequest>() == 40);
+    assert!(size_of::<AlpcDeliveredSenderInfo>() == 56);
     assert!(size_of::<AlpcReply>() == 24);
 };
 

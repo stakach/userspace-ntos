@@ -55,6 +55,7 @@ impl CapturedCreatePort {
         if owner.process_id == 0
             || owner.thread_id == 0
             || owner.process_generation == 0
+            || owner.thread_generation == 0
             || token == (0, 0)
         {
             return Err(STATUS_INVALID_PARAMETER);
@@ -124,6 +125,7 @@ impl CapturedCreatePort {
                 owner_process: owner.process_id,
                 owner_thread: owner.thread_id,
                 owner_generation: owner.process_generation,
+                owner_thread_generation: owner.thread_generation,
                 invocation_hi: token.0,
                 invocation_lo: token.1,
             },
@@ -340,6 +342,7 @@ mod tests {
             process_id: 41,
             thread_id: 51,
             process_generation: 61,
+            thread_generation: 5,
         };
         let wire = captured.checked_wire(owner, (71, 81)).unwrap();
         let size = core::mem::size_of::<AlpcCreatePortOwnedRequest>();
@@ -384,6 +387,7 @@ mod tests {
             process_id: 41,
             thread_id: 51,
             process_generation: 61,
+            thread_generation: 5,
         };
         let wire = captured.checked_wire(owner, (71, 81)).unwrap();
         let request: AlpcCreatePortOwnedRequest = bytemuck::pod_read_unaligned(
@@ -440,6 +444,7 @@ mod tests {
             process_id: 41,
             thread_id: 51,
             process_generation: 61,
+            thread_generation: 5,
         };
         let wire = captured.checked_wire(owner, (71, 81)).unwrap();
         assert!(wire.windows(owned.len()).any(|part| part == owned));
@@ -452,6 +457,7 @@ mod tests {
             process_id: 1,
             thread_id: 2,
             process_generation: 3,
+            thread_generation: 5,
         };
         captured.root_directory = 9;
         assert_eq!(

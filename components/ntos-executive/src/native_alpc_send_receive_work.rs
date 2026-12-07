@@ -193,7 +193,8 @@ pub(crate) unsafe fn begin(handler: &mut ExecNtHandler, args: [u64; 8]) -> Resul
         .filter(|generation| *generation != 0).ok_or(STATUS_INVALID_HANDLE)?;
     let tcb = handler.hosted_thread_tcb_for_badge(badge)
         .filter(|tcb| *tcb != 0).ok_or(STATUS_INVALID_HANDLE)?;
-    let caller = NativeCaller { process, thread, generation, badge, tcb };
+    let thread_generation = handler.native_alpc_thread_generation(process, thread)?;
+    let caller = NativeCaller { process, thread, generation, thread_generation, badge, tcb };
     let handler_ptr: *mut ExecNtHandler = handler;
     let mut captured = nt_alpc_native_later::capture_send_wait_receive(
         args,
@@ -262,6 +263,7 @@ pub(crate) unsafe fn begin(handler: &mut ExecNtHandler, args: [u64; 8]) -> Resul
         abi_size: core::mem::size_of::<nt_alpc_abi::AlpcAcknowledgeSendReceiveRequest>() as u16,
         invocation: nt_alpc_abi::AlpcCheckedInvocation {
             owner_process: process, owner_thread: thread, owner_generation: generation,
+            owner_thread_generation: caller.thread_generation,
             invocation_hi: token.0, invocation_lo: token.1,
         },
         ..Default::default()

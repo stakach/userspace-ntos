@@ -9,7 +9,7 @@ fn read_image(image: &[u8], address: u64, out: &mut [u8]) -> bool {
 }
 
 fn caller() -> NativeCaller {
-    NativeCaller { process: 4, thread: 8, generation: 12, badge: 16, tcb: 20 }
+    NativeCaller { process: 4, thread: 8, generation: 12, thread_generation: 14, badge: 16, tcb: 20 }
 }
 
 #[test]
@@ -379,12 +379,13 @@ fn checked_send_wire_carries_exact_owner_token_and_copied_payload() {
         send_attributes: None, receive: None, timeout: None,
     };
     let wire = captured.checked_wire(caller(), (7,9)).unwrap();
-    let header: AlpcSendReceiveCheckedRequest = bytemuck::pod_read_unaligned(&wire[..80]);
-    assert_eq!(header.send_receive.abi_size, 80);
-    assert_eq!(header.send_receive.message_offset, 80);
+    let header: AlpcSendReceiveCheckedRequest = bytemuck::pod_read_unaligned(&wire[..88]);
+    assert_eq!(header.send_receive.abi_size, 88);
+    assert_eq!(header.send_receive.message_offset, 88);
     assert_eq!(header.invocation.owner_generation, 12);
+    assert_eq!(header.invocation.owner_thread_generation, 14);
     assert_eq!((header.invocation.invocation_hi, header.invocation.invocation_lo), (7,9));
-    assert_eq!(&wire[80..], &[1,2,3,4]);
+    assert_eq!(&wire[88..], &[1,2,3,4]);
 }
 
 #[test]
@@ -397,25 +398,25 @@ fn checked_connect_and_accept_wires_bind_owner_and_connection() {
         send_attributes: None, timeout: None,
     };
     let wire = connect.checked_wire(caller(), (7,9)).unwrap();
-    let header: AlpcConnectPortCheckedRequest = bytemuck::pod_read_unaligned(&wire[..160]);
-    assert_eq!(header.connect.abi_size, 160);
-    assert_eq!(header.connect.name_offset, 160);
+    let header: AlpcConnectPortCheckedRequest = bytemuck::pod_read_unaligned(&wire[..168]);
+    assert_eq!(header.connect.abi_size, 168);
+    assert_eq!(header.connect.name_offset, 168);
     assert_eq!(header.invocation.owner_thread, 8);
     assert_eq!(header.has_port_attributes, 0);
-    assert_eq!(wire.len(), 180);
+    assert_eq!(wire.len(), 188);
     let accept = CapturedAcceptConnect {
         output: 16, listen_port: 77, connection_id: 59, port_context: 44, accept: true,
         message: vec![0; 40],
     };
     let wire = accept.checked_wire(caller(), (7,10)).unwrap();
-    let header: AlpcAcceptConnectCheckedRequest = bytemuck::pod_read_unaligned(&wire[..80]);
-    assert_eq!(header.accept.abi_size, 80);
+    let header: AlpcAcceptConnectCheckedRequest = bytemuck::pod_read_unaligned(&wire[..88]);
+    assert_eq!(header.accept.abi_size, 88);
     assert_eq!(header.accept.connection_id, 59);
     assert_eq!(header.listen_port, 77);
     assert_eq!(header.invocation.invocation_lo, 10);
-    assert_eq!(header.message_offset, 80);
+    assert_eq!(header.message_offset, 88);
     assert_eq!(header.message_len_bytes, 40);
-    assert_eq!(&wire[80..], &[0; 40]);
+    assert_eq!(&wire[88..], &[0; 40]);
 }
 
 #[test]
