@@ -114,7 +114,7 @@ pub(crate) fn rtl_exit_pool_thread_hook() -> u64 {
 /// Process-wide loader lock in the exact x64 `RTL_CRITICAL_SECTION` layout. The no-debug sentinel
 /// makes the statically initialized lock valid before the process heap exists.
 #[repr(C, align(8))]
-struct LoaderCriticalSection {
+pub(crate) struct LoaderCriticalSection {
     debug_info: u64,
     lock_count: AtomicI32,
     recursion_count: i32,
@@ -123,24 +123,24 @@ struct LoaderCriticalSection {
     spin_count: usize,
 }
 
-static mut LDR_LOADER_LOCK: LoaderCriticalSection = LoaderCriticalSection {
-    debug_info: u64::MAX,
-    lock_count: AtomicI32::new(-1),
-    recursion_count: 0,
-    owning_thread: AtomicU64::new(0),
-    lock_semaphore: AtomicU64::new(0),
-    spin_count: 0,
-};
+impl LoaderCriticalSection {
+    /// An unowned lock with the no-debug sentinel, valid before the process heap exists.
+    pub(crate) const fn new() -> Self {
+        Self {
+            debug_info: u64::MAX,
+            lock_count: AtomicI32::new(-1),
+            recursion_count: 0,
+            owning_thread: AtomicU64::new(0),
+            lock_semaphore: AtomicU64::new(0),
+            spin_count: 0,
+        }
+    }
+}
+
+static mut LDR_LOADER_LOCK: LoaderCriticalSection = LoaderCriticalSection::new();
 
 /// Process-wide PEB lock. The static no-debug form is valid before the process heap exists.
-static mut FAST_PEB_LOCK: LoaderCriticalSection = LoaderCriticalSection {
-    debug_info: u64::MAX,
-    lock_count: AtomicI32::new(-1),
-    recursion_count: 0,
-    owning_thread: AtomicU64::new(0),
-    lock_semaphore: AtomicU64::new(0),
-    spin_count: 0,
-};
+static mut FAST_PEB_LOCK: LoaderCriticalSection = LoaderCriticalSection::new();
 
 #[repr(C, align(8))]
 struct FlsBitmapHeader {
@@ -163,23 +163,9 @@ static mut FLS_BITMAP_HEADER: FlsBitmapHeader = FlsBitmapHeader {
     buffer: 0,
 };
 
-static mut LDR_DLL_NOTIFICATION_LOCK: LoaderCriticalSection = LoaderCriticalSection {
-    debug_info: u64::MAX,
-    lock_count: AtomicI32::new(-1),
-    recursion_count: 0,
-    owning_thread: AtomicU64::new(0),
-    lock_semaphore: AtomicU64::new(0),
-    spin_count: 0,
-};
+static mut LDR_DLL_NOTIFICATION_LOCK: LoaderCriticalSection = LoaderCriticalSection::new();
 
-static mut RTL_ACTIVATION_CONTEXT_LOCK: LoaderCriticalSection = LoaderCriticalSection {
-    debug_info: u64::MAX,
-    lock_count: AtomicI32::new(-1),
-    recursion_count: 0,
-    owning_thread: AtomicU64::new(0),
-    lock_semaphore: AtomicU64::new(0),
-    spin_count: 0,
-};
+static mut RTL_ACTIVATION_CONTEXT_LOCK: LoaderCriticalSection = LoaderCriticalSection::new();
 
 #[cfg(target_arch = "x86_64")]
 const RTL_ACTIVATION_CONTEXT_CAP: usize = 256;

@@ -689,17 +689,21 @@ mod tests {
         .is_err());
         assert!(check(
             &mut tree,
-            "TpAllocPool",
+            "TpAllocAlpcCompletion",
             unsupported,
-            "stub-macro:no pool",
+            "stub-macro:no ALPC completion",
             None
         )
         .is_ok());
+        // The Wine-design pool and timer queue replaced their stubs: the claim no longer
+        // matches the source.
+        assert!(check(&mut tree, "TpAllocPool", unsupported, "stub-macro:x", None).is_err());
+        assert!(check(&mut tree, "TpAllocTimer", unsupported, "stub-macro:x", None).is_err());
         assert!(check(
             &mut tree,
-            "TpIsTimerSet",
+            "TpWaitForAlpcCompletion",
             unsupported,
-            "stub-macro:no timer",
+            "stub-macro:no ALPC completion",
             None
         )
         .is_ok());
