@@ -1,7 +1,6 @@
 """Scripted desktop interaction: strict step parsing, exact PS/2 event paths, safe pacing."""
 
 import copy
-import dataclasses
 import gzip
 import hashlib
 import json
@@ -81,11 +80,6 @@ def recorded_start_search_edit_proof(path, visible_frame):
     return VisualProof(visible, image_name=path.name,
                        image_sha256=hashlib.sha256(data).hexdigest(),
                        search_rect=(12, 678, 239, 708) if visible else None)
-
-
-def post_shell_script():
-    """Recorded step replays begin where the runner has already seen a ready shell."""
-    return dataclasses.replace(load_script(DEFAULT_SCRIPT), arm="seal")
 
 
 class RecordedMovedHoverArrowTests(unittest.TestCase):
@@ -298,7 +292,7 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             clock = [0.0]
             def capture(name):
                 (root / name).write_bytes(focused if clock[0] >= 20.0 else absent)
-            loaded = post_shell_script()
+            loaded = load_script(DEFAULT_SCRIPT)
             script = Script(loaded.screen, loaded.settle_seconds, loaded.steps[:4], loaded.arm)
             runner = InteractionRunner(script, lambda _batches: None, capture,
                                        root / "interaction.jsonl", clock=lambda: clock[0],
@@ -334,7 +328,7 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             def proof(name, passed):
                 return VisualProof(passed, image_name=name,
                                    image_sha256=hashlib.sha256((root / name).read_bytes()).hexdigest())
-            loaded = post_shell_script()
+            loaded = load_script(DEFAULT_SCRIPT)
             script = Script(loaded.screen, loaded.settle_seconds, loaded.steps[:5], loaded.arm)
             runner = InteractionRunner(script, lambda _batches: None, capture,
                                        root / "interaction.jsonl", clock=lambda: clock[0],
@@ -399,7 +393,7 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             def menu_proof(name):
                 return prove_start_menu_search_box(root / name)
 
-            script = post_shell_script()
+            script = load_script(DEFAULT_SCRIPT)
             runner = InteractionRunner(script, perform, capture, root / "interaction.jsonl",
                                        clock=lambda: clock[0],
                                        checks={"command-prompt-search": query_proof,
@@ -444,7 +438,7 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             def proof(name, passed):
                 return VisualProof(passed, image_name=name,
                                    image_sha256=hashlib.sha256((root / name).read_bytes()).hexdigest())
-            script = post_shell_script()
+            script = load_script(DEFAULT_SCRIPT)
             runner = InteractionRunner(script, lambda _batches: None, capture,
                                        root / "interaction.jsonl", clock=lambda: clock[0],
                                        checks={"command-prompt-search": lambda name: proof(name, False),
@@ -488,7 +482,7 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
                     neutral.write_bytes(gzip.decompress((fixture / f"{neutral_name}.ppm.gz").read_bytes()))
                     self.assertEqual(hashlib.sha256(start.read_bytes()).hexdigest(), start_sha)
                     self.assertEqual(hashlib.sha256(neutral.read_bytes()).hexdigest(), neutral_sha)
-                    script = post_shell_script()
+                    script = load_script(DEFAULT_SCRIPT)
                     runner = InteractionRunner(
                         script, lambda _batches: None, lambda _name: None,
                         root / f"{start_name}-interaction.jsonl",
@@ -550,7 +544,7 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
                                and proof.passed, image_name=after,
                                image_sha256=proof.image_sha256,
                                search_rect=proof.search_rect)
-        script = post_shell_script()
+        script = load_script(DEFAULT_SCRIPT)
         runner = InteractionRunner(
             script, perform, capture, root / "interaction.jsonl",
             clock=lambda: clock[0],
@@ -598,7 +592,7 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             frames = recorded_start_search_occlusion_frames(root)
-            script = post_shell_script()
+            script = load_script(DEFAULT_SCRIPT)
             clock = [0.0]
             inputs = []
             def perform(batches):
@@ -701,7 +695,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 return VisualProof(visible, image_name=name,
                                    image_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
-            script = post_shell_script()
+            script = load_script(DEFAULT_SCRIPT)
             runner = InteractionRunner(
                 script, perform, capture, root / "interaction.jsonl",
                 clock=lambda: clock[0],
@@ -738,7 +732,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 return VisualProof(path.read_bytes() != frames["aim"].read_bytes(),
                                    image_name=name,
                                    image_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-            script = post_shell_script()
+            script = load_script(DEFAULT_SCRIPT)
             runner = InteractionRunner(
                 script, perform, capture, root / "interaction.jsonl",
                 clock=lambda: clock[0],
@@ -805,7 +799,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 return VisualProof(visible, image_name=after,
                                    image_sha256=hashlib.sha256(current).hexdigest(),
                                    search_rect=(12, 678, 239, 708) if visible else None)
-            script = post_shell_script()
+            script = load_script(DEFAULT_SCRIPT)
             runner = InteractionRunner(
                 script, perform, capture, root / "interaction.jsonl",
                 clock=lambda: clock[0], checks={
@@ -1085,8 +1079,7 @@ class ParseScriptTests(unittest.TestCase):
 
     def test_arm_mode_selects_seal_or_sealed_idle(self):
         self.assertEqual(parse_script({**DOCUMENT, "arm": "idle"}).arm, "idle")
-        self.assertEqual(parse_script({**DOCUMENT, "arm": "shell"}).arm, "shell")
-        self.assertEqual(load_script(DEFAULT_SCRIPT).arm, "shell")
+        self.assertEqual(load_script(DEFAULT_SCRIPT).arm, "seal")
         for bad in ("later", "", 1, None):
             with self.subTest(bad), self.assertRaises(ValueError):
                 parse_script({**DOCUMENT, "arm": bad})
@@ -1096,8 +1089,7 @@ class ParseScriptTests(unittest.TestCase):
         # KVM 46740216664 sealed a real Explorer desktop at 385 s, but an
         # installer child kept the disk busy through the 600 s deadline. Waiting
         # for whole-guest idle prevented all seven interaction steps from running.
-        # #666: it arms at the seal, then holds its first step for visible shell readiness.
-        self.assertEqual(script.arm, "shell")
+        self.assertEqual(script.arm, "seal")
         self.assertEqual(script.settle_seconds, 10)
         # All three desktop profiles share the seal gate and focus gesture.
         # KVM 46251335393 caught a startup console painting between those steps
@@ -1117,16 +1109,11 @@ class ParseScriptTests(unittest.TestCase):
             now = [100.0]
             interaction = InteractionRunner(
                 script, lambda _batches: None, screenshots.append,
-                Path(directory) / "interaction.jsonl", clock=lambda: now[0],
-                shell_ready=lambda name: VisualProof(True, image_name=name,
-                                                     image_sha256="ready"),
-                shell_stable=lambda _before, _after: True)
+                Path(directory) / "interaction.jsonl", clock=lambda: now[0])
             interaction.arm(now[0])
-            for now[0] in (100.0, 105.0, 115.0):
-                interaction.advance(now[0])
-            self.assertEqual(screenshots, ["native-kvm-interact-00-shell-ready-01.ppm",
-                                           "native-kvm-interact-00-shell-ready-02.ppm",
-                                           "native-kvm-interact-01-baseline.ppm"])
+            now[0] = 110.0
+            interaction.advance(now[0])
+            self.assertEqual(screenshots, ["native-kvm-interact-01-baseline.ppm"])
 
     def test_recorded_search_ibeam_uses_post_click_focus_proof(self):
         # KVM 46747425432: the Start edit was not focused. Aim 1 measured an
@@ -1171,7 +1158,7 @@ class ParseScriptTests(unittest.TestCase):
         # proven result avoids sending Enter to that unrelated console.
         script = load_script(DEFAULT_SCRIPT)
         launch = next(step for step in script.steps if step.name == "command-prompt")
-        self.assertEqual(script.arm, "shell")
+        self.assertEqual(script.arm, "seal")
         self.assertEqual(launch.actions, (("verified_click", (100, 261)),),
                          "a late foreground console can consume an unbound Enter")
 

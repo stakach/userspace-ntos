@@ -54,8 +54,6 @@ class InteractionOutcome:
     required_checkpoints: tuple = ()
     cursor_receipts: list = field(default_factory=list)
     visual_proof: VisualProof | None = None
-    # Seconds from the seal until the shell was visibly ready; None if never observed.
-    shell_ready_seconds: float | None = None
 
     def receipts_passed(self):
         return self.requested and self.armed and self.total > 0 \

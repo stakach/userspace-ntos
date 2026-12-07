@@ -23,7 +23,6 @@ if __package__:
                                      neutral_cursor_point, screenshot_name)
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                      read_run_state, request_quit)
-    from .ci_kvm_shell_ready import prove_shell_ready, shell_frames_stable
     from .ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
                                  InteractionOutcome, boot_verdict)
     from .ci_kvm_visual_proof import (VisualProof, prove_attrib_help_completion,
@@ -48,7 +47,6 @@ else:
                                     neutral_cursor_point, screenshot_name)
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                     read_run_state, request_quit)
-    from ci_kvm_shell_ready import prove_shell_ready, shell_frames_stable
     from ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
                                  InteractionOutcome, boot_verdict)
     from ci_kvm_visual_proof import (VisualProof, prove_attrib_help_completion,
@@ -1305,9 +1303,6 @@ def main():
                 serial_offset=lambda: LOG.stat().st_size,
                 focus_observer_ready=(None if focus_observer is None else
                                       lambda: focus_observer.poll(LOG)),
-                shell_ready=lambda name: prove_shell_ready(ROOT / name),
-                shell_stable=lambda before, after: shell_frames_stable(ROOT / before,
-                                                                       ROOT / after),
                 cursor_probe=lambda before, after, target: prove_cursor_position(
                     ROOT / before, ROOT / after, target,
                     neutral=neutral_cursor_point(target, interaction_script.screen)),
@@ -1426,13 +1421,11 @@ def main():
                 if (interaction is not None and not desktop_sealed
                         and seal_detector.poll() is not None):
                     desktop_sealed = True
-                    if interaction_script.arm in ("seal", "shell"):
+                    if interaction_script.arm == "seal":
                         interaction.arm(time.monotonic())
-                        start = ("visible shell readiness, then "
-                                 if interaction_script.arm == "shell" else "")
                         print(f"Interaction armed {time.monotonic() - started:.0f}s: desktop "
-                              f"sealed; first step after {start}"
-                              f"{interaction_script.settle_seconds:.0f}s", flush=True)
+                              f"sealed; first step after {interaction_script.settle_seconds:.0f}s",
+                              flush=True)
                     else:
                         print(f"Desktop sealed {time.monotonic() - started:.0f}s; interaction "
                               "waits for the guest to go idle", flush=True)
@@ -1615,16 +1608,11 @@ def main():
                                   checkpoints=interaction.checkpoints,
                                   required_checkpoints=required_checkpoints,
                                   cursor_receipts=interaction.cursor_receipts,
-                                  visual_proof=visual_proof,
-                                  shell_ready_seconds=interaction.shell_ready_seconds))
+                                  visual_proof=visual_proof))
     verdict = boot_verdict(serial, outcome, runner_failures)
     if interaction is not None:
         seal = "Explorer desktop sealed" if verdict.sealed else "Explorer desktop never sealed"
         print(f"Interaction outcome: {seal}; {outcome.describe()}", flush=True)
-        if interaction_script.arm == "shell":
-            print("Explorer shell ready after seal: "
-                  + ("never" if outcome.shell_ready_seconds is None
-                     else f"{outcome.shell_ready_seconds:.0f}s"), flush=True)
     VERDICT.write_text(json.dumps({**verdict.to_json(), "stationary": stationary_reason,
                                    "panic_site": panic_site}, indent=2) + "\n")
     if not verdict.passed:
