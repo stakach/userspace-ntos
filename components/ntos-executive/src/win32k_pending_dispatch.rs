@@ -1185,6 +1185,20 @@ pub(crate) enum ProviderWaitPumpCompletion {
     Failed(i32),
 }
 
+/// What a provider-wait resume returns. A pause whose owner is not implemented yet (#676,
+/// #628) is not a provider completion: the caller retains it raw with its prior owner.
+pub(crate) enum ProviderWaitResume {
+    Pump(ProviderWaitPumpCompletion),
+    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+        crate::spawn_hosts::PumpChannel),
+}
+
+impl From<ProviderWaitPumpCompletion> for ProviderWaitResume {
+    fn from(completion: ProviderWaitPumpCompletion) -> Self {
+        Self::Pump(completion)
+    }
+}
+
 pub(crate) enum LpcWaitPumpCompletion {
     Completed(CompletedWin32kDispatch),
     ProviderReparked(PendingProviderWaitDispatch),
@@ -1193,6 +1207,9 @@ pub(crate) enum LpcWaitPumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     UserCallbackSuspended,
     CaptureRefused(PendingLpcWaitDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
+    /// A pause whose owner is not implemented yet; the caller retains it with its prior owner.
+    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+        crate::spawn_hosts::PumpChannel),
     RetainedFailure(PendingLpcWaitDispatch, i32),
     Failed(i32),
 }

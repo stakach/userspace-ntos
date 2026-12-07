@@ -115,6 +115,9 @@ pub(crate) enum ReceivePumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
         crate::service_sec_image::GuiCallbackTransfer),
+    /// A pause whose owner is not implemented yet (#676, #628), retained raw.
+    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+        crate::spawn_hosts::PumpChannel, crate::service_sec_image::GuiCallbackTransfer),
     Deferred(runtime::ReceiveSettlementBoundary),
     /// Physical parent or page restoration has an uncertain effect; exact owners remain fenced.
     Fenced,
@@ -125,6 +128,9 @@ pub(crate) enum ServiceWaitPumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     ReceiveReparked(PendingReceiveDispatch),
     CaptureRefused(PendingServiceWaitDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
+    /// A pause whose owner is not implemented yet (#676, #628), retained raw.
+    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+        crate::spawn_hosts::PumpChannel),
     /// The continuation's authority was refused before anything reached the provider.
     ResumeRefused(i32),
     /// A direct source child or physical restore has an uncertain effect. Keep both owners.
@@ -1791,6 +1797,12 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             pending.snapshot.arg_snapshot,
             pump,
         ),
+        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
+        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
+            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
+            | PumpPause::NestedRestoreQuarantined) => {
+            return ReceivePumpCompletion::PauseRetained(retained, pump, channel, callback_transfer);
+        }
         unowned => {
             trace_unowned_pump_pause(b"receive", unowned, pending.snapshot.dispatch,
                 pending.snapshot.client, pump.status);
@@ -1833,6 +1845,7 @@ pub(crate) unsafe fn trace_callback_service_wait_resumed(
         ServiceWaitPumpCompletion::Restored(Provider::NestedSourceDeferred) => 9,
         ServiceWaitPumpCompletion::ResumeRefused(_) => 10,
         ServiceWaitPumpCompletion::Fenced => 11,
+        ServiceWaitPumpCompletion::PauseRetained(..) => 12,
     };
     print_str(b"[callback-return-service-wait] stage=resumed sample/dispatch/ssn/pi/tid/lane/service-token/callback-token/outcome=");
     for value in [sample, dispatch.dispatch_id, dispatch.ssn, client.pi as u64, client.tid,
@@ -2031,6 +2044,12 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             pending.snapshot.arg_snapshot,
             pump,
         ),
+        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
+        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
+            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
+            | PumpPause::NestedRestoreQuarantined) => {
+            return ServiceWaitPumpCompletion::PauseRetained(retained, pump, channel);
+        }
         unowned => {
             trace_unowned_pump_pause(b"service-wait", unowned, pending.snapshot.dispatch,
                 pending.snapshot.client, pump.status);

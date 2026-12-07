@@ -2055,6 +2055,10 @@ enum ComponentPumpCompletion {
     Completed(win32k_glue::CompletedWin32kDispatch),
     Reparked(PendingComponentDispatch),
     CaptureRefused(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel),
+    /// A legitimate pause with no owner yet (#676, #628): its raw pump and Reply stay in
+    /// terminal quarantine, never reduced to a status.
+    PauseRetained(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel,
+        nt_user_host::pump_pause::PumpPause),
     UserCallbackSuspended,
     FailedRetained(PendingComponentDispatch, i32),
     Failed(i32),
