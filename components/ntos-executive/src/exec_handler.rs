@@ -209,6 +209,8 @@ mod disk_file;
 
 #[path = "exec_virtual_memory_copy.rs"]
 mod virtual_memory_copy;
+#[path = "exec_user_capture.rs"]
+mod user_capture;
 #[path = "exec_virtual_memory_resident.rs"]
 mod virtual_memory_resident;
 pub(crate) use virtual_memory_resident::CopyPageAdmission;
@@ -3136,22 +3138,6 @@ unsafe fn retire_unspawned_dynamic_hosted_identity(
     retire_dynamic_hosted_identity_attachments(ctx, target, 0)
 }
 
-/// `NtCreateToken`'s bounded reader over the CALLING process' address space — the executive's
-/// cross-address-space copy-in behind the pure `nt_security::ClientMemory` capture contract.
-/// `xas_read` resolves the stack/heap mirrors, the persistent frame aliases, and finally the
-/// backing PE, and returns `false` for anything it cannot reach — which the capture turns into
-/// `STATUS_ACCESS_VIOLATION` rather than reading garbage.
-struct ExecClientMemory<'a> {
-    handler: &'a ExecNtHandler,
-}
-
-impl nt_security::ClientMemory for ExecClientMemory<'_> {
-    fn read(&self, va: u64, dst: &mut [u8]) -> bool {
-        // SAFETY: `xas_read` only reads through the executive's own mirrors/aliases for the
-        // handler's current process index; `dst` is a live local slice.
-        unsafe { self.handler.xas_read(va, dst) }
-    }
-}
 
 /// Render a `TOKEN_SOURCE::SourceName` (8 raw bytes, not NUL-terminated) printably.
 fn captured_source_bytes(packed: u64) -> [u8; 8] {
@@ -15879,8 +15865,8 @@ impl ExecNtHandler {
         if raw_byte_length != 0 && buffer & 1 != 0 {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        if !self.probe_user_input(buffer, raw_byte_length) {
-            return STATUS_ACCESS_VIOLATION;
+        if let Err(status) = self.probe_user_input(buffer, raw_byte_length) {
+            return status;
         }
         if byte_length == 0 {
             return self
@@ -17394,9 +17380,14 @@ impl ExecNtHandler {
         Ok((tid, mechanism, tcb))
     }
 
-    unsafe fn user_memory_read(&self, memory: SyscallUserMemory, va: u64, dst: &mut [u8]) -> bool {
+    unsafe fn user_memory_read(
+        &mut self,
+        memory: SyscallUserMemory,
+        va: u64,
+        dst: &mut [u8],
+    ) -> Result<(), u32> {
         match memory {
-            SyscallUserMemory::CurrentProcess => self.xas_read(va, dst),
+            SyscallUserMemory::CurrentProcess => self.capture_user_into(va, dst),
         }
     }
 
@@ -18174,8 +18165,11 @@ impl ExecNtHandler {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
                 let mut encoded = [0u8; OBJECT_HANDLE_FLAG_INFORMATION_SIZE];
-                if information == 0 || !self.user_memory_read(memory, information, &mut encoded) {
+                if information == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, information, &mut encoded) {
+                    return status;
                 }
                 if handle == u64::MAX || handle == u64::MAX - 1 || handle >= OBJ_HANDLE_BASE {
                     return STATUS_INVALID_HANDLE;
@@ -18998,9 +18992,12 @@ impl ExecNtHandler {
         {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        if new_time != 0 && !self.probe_user_input(new_time, 8)
-            || previous_time != 0 && !self.probe_user_output(previous_time, 8)
-        {
+        if new_time != 0 {
+            if let Err(status) = self.probe_user_input(new_time, 8) {
+                return status;
+            }
+        }
+        if previous_time != 0 && !self.probe_user_output(previous_time, 8) {
             return STATUS_ACCESS_VIOLATION;
         }
         if ctx.previous_mode != nt_syscall::ProcessorMode::KernelMode
@@ -19495,20 +19492,18 @@ impl ExecNtHandler {
         result
     }
 
-    unsafe fn pnp_read_u32(&self, va: u64) -> Result<u32, u32> {
-        let mut bytes = [0u8; 4];
-        if va == 0 || !self.xas_read(va, &mut bytes) {
+    unsafe fn pnp_read_u32(&mut self, va: u64) -> Result<u32, u32> {
+        if va == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        Ok(u32::from_le_bytes(bytes))
+        self.capture_user_u32(va)
     }
 
-    unsafe fn pnp_read_u64(&self, va: u64) -> Result<u64, u32> {
-        let mut bytes = [0u8; 8];
-        if va == 0 || !self.xas_read(va, &mut bytes) {
+    unsafe fn pnp_read_u64(&mut self, va: u64) -> Result<u64, u32> {
+        if va == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        Ok(u64::from_le_bytes(bytes))
+        self.capture_user_u64(va)
     }
 
     unsafe fn pnp_read_device_instance(
@@ -19635,7 +19630,9 @@ impl ExecNtHandler {
                     print_str(b"/");
                     print_u64(self.hosted_process_generation(self.pi).unwrap_or(0));
                     print_str(b" operation=");
-                    print_u64(self.pnp_read_u32(buffer.saturating_add(16)).unwrap_or(u32::MAX) as u64);
+                    // After dispatch: inspect, never capture (#677).
+                    let operation = self.inspect_user(buffer.saturating_add(16)).map(u32::from_le_bytes);
+                    print_u64(operation.unwrap_or(u32::MAX) as u64);
                     print_str(b" instance=");
                     if let Ok(instance) = self.pnp_read_device_instance(buffer) {
                         print_str(instance.as_bytes());
@@ -20728,12 +20725,9 @@ impl ExecNtHandler {
         }
 
         let object_types = if by_type {
-            let memory = ExecClientMemory { handler: &*self };
-            match nt_security::capture_object_type_list(
-                &memory,
-                object_type_list,
-                object_type_count,
-            ) {
+            match self.capture_client(|memory| {
+                nt_security::capture_object_type_list(memory, object_type_list, object_type_count)
+            }) {
                 Ok(list) => list,
                 Err(status) => return status,
             }
@@ -20747,10 +20741,9 @@ impl ExecNtHandler {
             generic_execute: u32::from_le_bytes(mapping_bytes[8..12].try_into().unwrap()),
             generic_all: u32::from_le_bytes(mapping_bytes[12..16].try_into().unwrap()),
         };
-        let sd = {
-            let memory = ExecClientMemory { handler: &*self };
-            nt_security::capture_security_descriptor_for_access(&memory, security_descriptor)
-        };
+        let sd = self.capture_client(|memory| {
+            nt_security::capture_security_descriptor_for_access(memory, security_descriptor)
+        });
         let sd = match sd {
             Ok(sd) => sd,
             Err(status) => return status,
@@ -20759,13 +20752,16 @@ impl ExecNtHandler {
             return nt_security::STATUS_INVALID_SECURITY_DESCR;
         }
         let principal_self = if by_type && principal_self != 0 {
-            let memory = ExecClientMemory { handler: &*self };
-            match nt_security::capture_sid(&memory, principal_self) {
+            match self.capture_client(|memory| nt_security::capture_sid(memory, principal_self)) {
                 Ok(sid) => Some(sid),
                 Err(status) => return status,
             }
         } else {
             None
+        };
+        // The captures above borrow the handler mutably; the checked token is looked up again.
+        let Some(token) = self.token_store.get(token_id) else {
+            return STATUS_INVALID_HANDLE;
         };
 
         let mode = if ctx.previous_mode == nt_syscall::ProcessorMode::KernelMode {
@@ -20939,8 +20935,11 @@ impl ExecNtHandler {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
         let mut captured = [0u8; 16];
-        if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut captured) {
+        if args[2] == 0 {
             return STATUS_ACCESS_VIOLATION;
+        }
+        if let Err(status) = self.user_memory_read(memory, args[2], &mut captured) {
+            return status;
         }
         let token_handle = u64::from_le_bytes(captured[..8].try_into().unwrap());
         let caller = match self.pm_pid_for_pi(self.pi) {
@@ -21036,8 +21035,11 @@ impl ExecNtHandler {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
                 let mut value = [0u8; 4];
-                if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut value) {
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
+                    return status;
                 }
                 let raw = u32::from_le_bytes(value);
                 let base_priority = (raw & !0x8000_0000) as i32;
@@ -21063,8 +21065,11 @@ impl ExecNtHandler {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
                 let mut value = [0u8; 8];
-                if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut value) {
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
+                    return status;
                 }
                 if !self.current_token_has_privilege(nt_security::SE_TCB) {
                     return STATUS_PRIVILEGE_NOT_HELD;
@@ -21137,8 +21142,11 @@ impl ExecNtHandler {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
                 let mut value = [0u8; 4];
-                if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut value) {
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
+                    return status;
                 }
                 self.pm
                     .set_process_default_hard_error_processing(pid, u32::from_le_bytes(value))
@@ -21149,8 +21157,11 @@ impl ExecNtHandler {
                     return nt_process::STATUS_INFO_LENGTH_MISMATCH;
                 }
                 let mut value = [0u8; 2];
-                if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut value) {
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
+                    return status;
                 }
                 let priority_class = value[1];
                 if priority_class == nt_process::PROCESS_PRIORITY_CLASS_REALTIME
@@ -21174,8 +21185,11 @@ impl ExecNtHandler {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
                 let mut value = [0u8; 4];
-                if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut value) {
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
+                    return status;
                 }
                 if !self.current_token_has_privilege(nt_security::SE_TCB) {
                     return STATUS_PRIVILEGE_NOT_HELD;
@@ -21189,8 +21203,11 @@ impl ExecNtHandler {
                     return nt_process::STATUS_INFO_LENGTH_MISMATCH;
                 }
                 let mut value = [0u8; 1];
-                if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut value) {
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
+                    return status;
                 }
                 self.pm
                     .set_process_foreground(pid, value[0] != 0)
@@ -21204,8 +21221,11 @@ impl ExecNtHandler {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
                 let mut value = [0u8; 4];
-                if args[2] == 0 || !self.user_memory_read(memory, args[2], &mut value) {
+                if args[2] == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
+                    return status;
                 }
                 if !self.current_token_has_privilege(nt_security::SE_DEBUG) {
                     return STATUS_PRIVILEGE_NOT_HELD;
@@ -22756,8 +22776,7 @@ impl ExecNtHandler {
         // The bounded cross-address-space capture. Scoped so the immutable borrow of `self` ends
         // before the token store is mutated.
         let captured = {
-            let memory = ExecClientMemory { handler: &*self };
-            nt_security::capture_token(&memory, &request, level)
+            self.capture_client(|memory| nt_security::capture_token(memory, &request, level))
         };
         let captured = match captured {
             Ok(captured) => captured,
@@ -23087,9 +23106,10 @@ impl ExecNtHandler {
         if message & 7 != 0 {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
-        if message == 0 || !self.probe_user_input(message, PORT_MESSAGE_HEADER_LEN) {
+        if message == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
+        self.probe_user_input(message, PORT_MESSAGE_HEADER_LEN)?;
         let mut header = [0u8; PORT_MESSAGE_HEADER_LEN];
         if !self.xas_read(message, &mut header) {
             return Err(STATUS_ACCESS_VIOLATION);
@@ -23210,8 +23230,11 @@ impl ExecNtHandler {
         if qos_pointer & 3 != 0 {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        if qos_pointer == 0 || !self.probe_user_input(qos_pointer, QOS_SIZE) {
+        if qos_pointer == 0 {
             return STATUS_ACCESS_VIOLATION;
+        }
+        if let Err(status) = self.probe_user_input(qos_pointer, QOS_SIZE) {
+            return status;
         }
         let mut qos_bytes = [0u8; QOS_SIZE];
         if !self.xas_read(qos_pointer, &mut qos_bytes) {
@@ -23467,7 +23490,7 @@ impl ExecNtHandler {
     }
 
     unsafe fn capture_token_groups_input(
-        &self,
+        &mut self,
         address: u64,
     ) -> Result<alloc::vec::Vec<(nt_security::Sid, u32)>, u32> {
         const TOKEN_GROUPS_HEADER_SIZE: usize = 24;
@@ -23482,15 +23505,13 @@ impl ExecNtHandler {
         let groups_address = address
             .checked_add(nt_security::TOKEN_GROUPS_ARRAY_OFFSET)
             .ok_or(STATUS_ACCESS_VIOLATION)?;
-        nt_security::capture_sid_and_attributes_array(
-            &ExecClientMemory { handler: self },
-            groups_address,
-            count,
-        )
+        self.capture_client(|memory| {
+            nt_security::capture_sid_and_attributes_array(memory, groups_address, count)
+        })
     }
 
     unsafe fn capture_token_privileges_input(
-        &self,
+        &mut self,
         address: u64,
     ) -> Result<alloc::vec::Vec<(nt_security::Luid, u32)>, u32> {
         const TOKEN_PRIVILEGES_HEADER_SIZE: usize = 16;
@@ -23505,11 +23526,9 @@ impl ExecNtHandler {
         let privileges_address = address
             .checked_add(nt_security::TOKEN_PRIVILEGES_ARRAY_OFFSET)
             .ok_or(STATUS_ACCESS_VIOLATION)?;
-        nt_security::capture_luid_and_attributes_array(
-            &ExecClientMemory { handler: self },
-            privileges_address,
-            count,
-        )
+        self.capture_client(|memory| {
+            nt_security::capture_luid_and_attributes_array(memory, privileges_address, count)
+        })
     }
 
     unsafe fn nt_filter_token(&mut self, args: &[u64]) -> u32 {
@@ -23819,10 +23838,8 @@ impl ExecNtHandler {
 
         match plan.class {
             Owner => {
-                let owner = match nt_security::capture_sid(
-                    &ExecClientMemory { handler: self },
-                    u64::from_le_bytes(captured),
-                ) {
+                let owner = u64::from_le_bytes(captured);
+                let owner = match self.capture_client(|memory| nt_security::capture_sid(memory, owner)) {
                     Ok(owner) => owner,
                     Err(status) => return status,
                 };
@@ -23832,10 +23849,8 @@ impl ExecNtHandler {
                     .unwrap_or(0)
             }
             PrimaryGroup => {
-                let primary_group = match nt_security::capture_sid(
-                    &ExecClientMemory { handler: self },
-                    u64::from_le_bytes(captured),
-                ) {
+                let group = u64::from_le_bytes(captured);
+                let primary_group = match self.capture_client(|memory| nt_security::capture_sid(memory, group)) {
                     Ok(primary_group) => primary_group,
                     Err(status) => return status,
                 };
@@ -23849,8 +23864,7 @@ impl ExecNtHandler {
                 let default_dacl = if acl_pointer == 0 {
                     None
                 } else {
-                    match nt_security::capture_acl(&ExecClientMemory { handler: self }, acl_pointer)
-                    {
+                    match self.capture_client(|memory| nt_security::capture_acl(memory, acl_pointer)) {
                         Ok(acl) => Some(acl),
                         Err(status) => return status,
                     }
@@ -24092,19 +24106,15 @@ impl ExecNtHandler {
         true
     }
 
-    fn read_user_i64(&self, va: u64) -> Result<i64, u32> {
+    fn read_user_i64(&mut self, va: u64) -> Result<i64, u32> {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         if va == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        let mut bytes = [0u8; 8];
-        if !unsafe { self.xas_read(va, &mut bytes) } {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        Ok(i64::from_le_bytes(bytes))
+        unsafe { self.capture_user(va) }.map(i64::from_le_bytes)
     }
 
-    pub(crate) fn wait_timeout_interval(&self, timeout_ptr: u64) -> Result<Option<i64>, u32> {
+    pub(crate) fn wait_timeout_interval(&mut self, timeout_ptr: u64) -> Result<Option<i64>, u32> {
         if timeout_ptr == 0 {
             return Ok(None);
         }
@@ -24182,25 +24192,21 @@ impl ExecNtHandler {
 
     /// Probe an arbitrary readable user range, including image and DLL `.rdata` that has not faulted
     /// into the process yet.
-    pub(crate) unsafe fn probe_user_input(&self, va: u64, len: usize) -> bool {
+    /// Probe input through the same preparation as the capture that follows: every page of
+    /// the range is made current and readable, and the exact refusal is returned.
+    pub(crate) unsafe fn probe_user_input(&mut self, va: u64, len: usize) -> Result<(), u32> {
         if len == 0 {
-            return true;
+            return Ok(());
         }
-        if va == 0 || va.checked_add(len as u64).is_none() {
-            return false;
+        let chunks = va
+            .checked_add(len as u64)
+            .filter(|end| va != 0 && *end <= USER_ADDRESS_LIMIT)
+            .and_then(|_| nt_address_space::page_chunks(va, len))
+            .ok_or(STATUS_ACCESS_VIOLATION)?;
+        for chunk in chunks {
+            self.prepare_copy_page(self.pi, chunk.page_base, nt_address_space::FaultAccess::Read)?;
         }
-        let mut address = va;
-        let mut remaining = len;
-        let mut bytes = [0u8; 8];
-        while remaining != 0 {
-            let chunk = remaining.min(bytes.len());
-            if !self.xas_read(address, &mut bytes[..chunk]) {
-                return false;
-            }
-            address += chunk as u64;
-            remaining -= chunk;
-        }
-        true
+        Ok(())
     }
 
     /// Probe output through the same protection and residency boundary as the subsequent write.
@@ -30623,7 +30629,7 @@ impl ExecNtHandler {
     }
 
     unsafe fn lpc_capture_port_message(
-        &self,
+        &mut self,
         memory: SyscallUserMemory,
         message: u64,
     ) -> Result<alloc::vec::Vec<u8>, u32> {
@@ -30631,15 +30637,11 @@ impl ExecNtHandler {
             return Ok(alloc::vec::Vec::new());
         }
         let mut header = [0u8; 4];
-        if !self.user_memory_read(memory, message, &mut header) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
+        self.user_memory_read(memory, message, &mut header)?;
         let total =
             nt_lpc_abi::port_message_total_length(header).ok_or(STATUS_INVALID_PARAMETER)?;
         let mut bytes = alloc::vec![0u8; total];
-        if !self.user_memory_read(memory, message, &mut bytes) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
+        self.user_memory_read(memory, message, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -31024,7 +31026,7 @@ impl ExecNtHandler {
     }
 
     unsafe fn lpc_capture_connection_response(
-        &self,
+        &mut self,
         message: u64,
     ) -> Result<(u64, alloc::vec::Vec<u8>), u32> {
         if message == 0 {
@@ -31330,29 +31332,15 @@ impl ExecNtHandler {
             .1)
     }
 
-    unsafe fn lpc_user_memory_read(
-        &self,
+    pub(crate) unsafe fn lpc_user_memory_read(
+        &mut self,
         pi: usize,
         memory: SyscallUserMemory,
         va: u64,
         dst: &mut [u8],
-    ) -> bool {
+    ) -> Result<(), u32> {
         match memory {
-            SyscallUserMemory::CurrentProcess if pi == self.pi => self.xas_read(va, dst),
-            SyscallUserMemory::CurrentProcess => {
-                let Some(ctx) = self.loop_ctx else {
-                    return false;
-                };
-                let procs = &*ctx.procs;
-                pi < MAX_PI
-                    && self.capture_process_identity(pi).is_some_and(|process| client_copyin_process_mapped_for(
-                        pi as u64,
-                        process,
-                        va,
-                        dst,
-                        procs[pi].scratch_base,
-                    ))
-            }
+            SyscallUserMemory::CurrentProcess => self.process_memory_read_status(pi, va, dst),
         }
     }
 
@@ -36949,8 +36937,11 @@ impl ExecNtHandler {
                 if period < 0 {
                     return 0xC000_00F4; // STATUS_INVALID_PARAMETER_6
                 }
-                if due_time_ptr == 0 || !self.probe_user_input(due_time_ptr, 8) {
+                if due_time_ptr == 0 {
                     return 0xC000_0005;
+                }
+                if let Err(status) = self.probe_user_input(due_time_ptr, 8) {
+                    return status;
                 }
                 if previous_state != 0 && !self.probe_event_output(previous_state, 1) {
                     return 0xC000_0005;
@@ -38195,10 +38186,7 @@ impl ExecNtHandler {
                             Ok(descriptor) => alloc::vec::Vec::from(descriptor),
                             Err(status) => return status,
                         };
-                        let memory = ExecClientMemory { handler: self };
-                        let modification = match nt_security::capture_security_descriptor_bytes(
-                            &memory, args[2],
-                        ) {
+                        let modification = match self.capture_user_security_descriptor(args[2]) {
                             Ok(descriptor) => descriptor,
                             Err(status) => return status,
                         };
@@ -38230,10 +38218,7 @@ impl ExecNtHandler {
                             Ok(descriptor) => alloc::vec::Vec::from(descriptor),
                             Err(status) => return status,
                         };
-                        let memory = ExecClientMemory { handler: self };
-                        let modification = match nt_security::capture_security_descriptor_bytes(
-                            &memory, args[2],
-                        ) {
+                        let modification = match self.capture_user_security_descriptor(args[2]) {
                             Ok(descriptor) => descriptor,
                             Err(status) => return status,
                         };
@@ -38264,10 +38249,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 if self.pm.lookup_native_object_directory_handle(caller, args[0], 0).is_ok() {
-                    let memory = ExecClientMemory { handler: self };
-                    let modification = match nt_security::capture_security_descriptor_bytes(
-                        &memory, args[2],
-                    ) {
+                    let modification = match self.capture_user_security_descriptor(args[2]) {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
@@ -38291,10 +38273,7 @@ impl ExecNtHandler {
                     return status;
                 }
                 if self.pm.lookup_native_section_handle(caller, args[0]).is_ok() {
-                    let memory = ExecClientMemory { handler: self };
-                    let modification = match nt_security::capture_security_descriptor_bytes(
-                        &memory, args[2],
-                    ) {
+                    let modification = match self.capture_user_security_descriptor(args[2]) {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
@@ -38312,9 +38291,8 @@ impl ExecNtHandler {
                 ) {
                     // The descriptor is captured before the driver's answer matters, as the
                     // syscall captures it before building the IRP.
-                    let memory = ExecClientMemory { handler: self };
                     if let Err(status) =
-                        nt_security::capture_security_descriptor_bytes(&memory, args[2])
+                        self.capture_user_security_descriptor(args[2])
                     {
                         return status;
                     }
@@ -38327,10 +38305,7 @@ impl ExecNtHandler {
                     if granted & required_access != required_access {
                         return nt_security::STATUS_ACCESS_DENIED;
                     }
-                    let memory = ExecClientMemory { handler: self };
-                    let modification = match nt_security::capture_security_descriptor_bytes(
-                        &memory, args[2],
-                    ) {
+                    let modification = match self.capture_user_security_descriptor(args[2]) {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
@@ -38382,10 +38357,7 @@ impl ExecNtHandler {
                             return 0xC000_00A3;
                         }
                         if matches!(route, Some(nt_fs::BlockSourceKind::Native)) {
-                            let memory = ExecClientMemory { handler: self };
-                            let modification = match nt_security::capture_security_descriptor_bytes(
-                                &memory, args[2],
-                            ) {
+                            let modification = match self.capture_user_security_descriptor(args[2]) {
                                 Ok(descriptor) => descriptor,
                                 Err(status) => return status,
                             };
@@ -38401,8 +38373,7 @@ impl ExecNtHandler {
                     }
                 }
                 let prepared = (|| -> Result<_, u32> {
-                    let memory = ExecClientMemory { handler: self };
-                    let modification = nt_security::capture_security_descriptor_bytes(&memory, args[2])?;
+                    let modification = self.capture_user_security_descriptor(args[2])?;
                     let information = match retained.as_ref() {
                         Some(owner) => {
                             let information = unsafe { owner.information() }?;
@@ -39385,8 +39356,11 @@ impl ExecNtHandler {
                 if iosb & 7 != 0 || input & (contract.alignment() as u64 - 1) != 0 {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
-                if !self.probe_user_output(iosb, 16) || !self.probe_user_input(input, length) {
+                if !self.probe_user_output(iosb, 16) {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.probe_user_input(input, length) {
+                    return status;
                 }
                 let hosted_capture = match self.capture_hosted_file_unless_local(args[0]) {
                     Ok(capture) => capture,
@@ -40042,8 +40016,11 @@ impl ExecNtHandler {
                         STATUS_DATATYPE_MISALIGNMENT
                     };
                 }
-                if !self.probe_user_output(iosb, 16) || !self.probe_user_input(input, length) {
+                if !self.probe_user_output(iosb, 16) {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.probe_user_input(input, length) {
+                    return status;
                 }
                 let capture = match self.capture_hosted_file_with_access(
                     args[0],
@@ -40212,8 +40189,11 @@ impl ExecNtHandler {
                         STATUS_DATATYPE_MISALIGNMENT
                     };
                 }
-                if !self.probe_user_output(iosb, 16) || !self.probe_user_input(input, length) {
+                if !self.probe_user_output(iosb, 16) {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.probe_user_input(input, length) {
+                    return status;
                 }
                 let capture = match self.capture_hosted_file_with_access(
                     args[0],
@@ -41984,8 +41964,8 @@ impl ExecNtHandler {
                     if let Err(status) = self.probe_file_mode_input_extent(args[2], length) {
                         return status;
                     }
-                } else if !self.probe_user_input(args[2], length) {
-                    return STATUS_ACCESS_VIOLATION;
+                } else if let Err(status) = self.probe_user_input(args[2], length) {
+                    return status;
                 }
                 let capture = match self.capture_hosted_file_unless_local_with_access(
                     args[0], |access| contract.access_granted(access),
@@ -43262,8 +43242,11 @@ impl ExecNtHandler {
                 {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
-                if information == 0 || !self.probe_user_input(information, required) {
+                if information == 0 {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if let Err(status) = self.probe_user_input(information, required) {
+                    return status;
                 }
                 let mut encoded = [0u8; 4];
                 if !self.xas_read(information, &mut encoded) {

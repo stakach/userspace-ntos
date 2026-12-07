@@ -14,6 +14,11 @@ pub use continuation::VmCopyContinuation;
 #[path = "copy_count_probe.rs"]
 mod count_probe;
 pub use count_probe::VmCopyCountProbe;
+#[path = "copy_prepared.rs"]
+mod prepared;
+pub use prepared::{
+    read_prepared, read_prepared_page, CopyPageStep, PrepareMode, PreparedPageSource,
+};
 
 /// A status alone cannot distinguish rejected user access from unavailable backing or ownership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +211,10 @@ pub fn read_kernel_buffer(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "copy_prepared_tests.rs"]
+mod prepared_tests;
 
 #[cfg(test)]
 #[path = "copy_read_kernel_buffer_tests.rs"]

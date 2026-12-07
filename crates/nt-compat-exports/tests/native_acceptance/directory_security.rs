@@ -410,7 +410,7 @@ fn retained_directory_security_allocations_are_durable_before_capture_and_public
     for (name, first_effect) in [
         (
             "capture_named_creator_security_descriptor",
-            "capture_security_descriptor_bytes",
+            "capture_user_security_descriptor",
         ),
         ("prepare_directory_object_security", "capture"),
         ("commit_directory_object_security", "try_reserve"),

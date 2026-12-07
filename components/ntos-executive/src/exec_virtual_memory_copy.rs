@@ -3,8 +3,8 @@
 use super::*;
 use nt_address_space::copy::{
     copy_page_plan_checked, copy_virtual_memory, probe_write_scalar, probe_write_user_range,
-    CopyPagePlan, MemoryCopyFailure, VirtualMemoryCopy, WriteProbeMemory,
-    STATUS_GUARD_PAGE_VIOLATION,
+    read_prepared, read_prepared_page, CopyPageStep, MemoryCopyFailure, PrepareMode,
+    PreparedPageSource, VirtualMemoryCopy, WriteProbeMemory, STATUS_GUARD_PAGE_VIOLATION,
 };
 use nt_address_space::{FaultAccess, PAGE_SIZE};
 
@@ -12,6 +12,27 @@ struct ProcessMemoryCopy<'a> {
     handler: &'a mut ExecNtHandler,
     source_pi: usize,
     destination_pi: usize,
+}
+
+/// The one user-memory reader: each page is prepared under `mode`, then copied.
+struct ProcessPageReader<'a> {
+    handler: &'a mut ExecNtHandler,
+    pi: usize,
+    mode: PrepareMode,
+}
+
+impl PreparedPageSource for ProcessPageReader<'_> {
+    fn prepare(&mut self, address: u64) -> Result<(), u32> {
+        unsafe {
+            self.handler
+                .prepare_copy_page_checked(self.pi, address, FaultAccess::Read, self.mode)
+                .map_err(MemoryCopyFailure::status)
+        }
+    }
+
+    fn copy(&mut self, address: u64, output: &mut [u8]) -> Result<(), u32> {
+        unsafe { self.handler.copy_prepared_page(self.pi, address, output) }
+    }
 }
 
 pub(super) struct ProcessWriteProbe<'a> {
@@ -226,12 +247,33 @@ impl ExecNtHandler {
         address: u64,
         output: &mut [u8],
     ) -> Result<(), u32> {
+        self.process_memory_read_mode(pi, address, output, PrepareMode::Capture)
+    }
+
+    /// A read after dispatch: it never consumes a guard page and never names a page-in the
+    /// syscall tail would take for this call's own failed capture.
+    pub(crate) unsafe fn process_memory_inspect_status(
+        &mut self,
+        pi: usize,
+        address: u64,
+        output: &mut [u8],
+    ) -> Result<(), u32> {
+        self.process_memory_read_mode(pi, address, output, PrepareMode::Inspect)
+    }
+
+    unsafe fn process_memory_read_mode(
+        &mut self,
+        pi: usize,
+        address: u64,
+        output: &mut [u8],
+        mode: PrepareMode,
+    ) -> Result<(), u32> {
         hosted_thread_memory_access(pi as u64, address, output.len() as u64)?;
-        nt_address_space::copy::read_kernel_buffer(
+        read_prepared(
             address,
             output,
             USER_ADDRESS_LIMIT,
-            |va, bytes| self.copy_read_page(pi, va, bytes),
+            &mut ProcessPageReader { handler: self, pi, mode },
         )
     }
 
@@ -259,7 +301,7 @@ impl ExecNtHandler {
         address: u64,
         access: FaultAccess,
     ) -> Result<(), u32> {
-        self.prepare_copy_page_checked(pi, address, access)
+        self.prepare_copy_page_checked(pi, address, access, PrepareMode::Capture)
             .map_err(MemoryCopyFailure::status)
     }
 
@@ -268,6 +310,7 @@ impl ExecNtHandler {
         pi: usize,
         address: u64,
         access: FaultAccess,
+        mode: PrepareMode,
     ) -> Result<(), MemoryCopyFailure> {
         hosted_thread_memory_access(pi as u64, address & !(PAGE_SIZE - 1), PAGE_SIZE)
             .map_err(MemoryCopyFailure::Retry)?;
@@ -291,16 +334,38 @@ impl ExecNtHandler {
                     other => other,
                 }
             })?;
-        match plan {
-            CopyPagePlan::Resident(plan) => self
-                .ensure_residency_page(pi, plan)
+        match mode.step(plan) {
+            CopyPageStep::MakeResident(plan) => self
+                .ensure_copy_page_residency(pi, plan, mode)
                 .map_err(MemoryCopyFailure::Retry),
-            CopyPagePlan::ConsumeGuard(plan) => {
+            CopyPageStep::ConsumeGuard(plan) => {
                 self.consume_copy_guard(pi, info, plan)
                     .map_err(MemoryCopyFailure::Retry)?;
                 Err(MemoryCopyFailure::UserFault(STATUS_GUARD_PAGE_VIOLATION))
             }
+            CopyPageStep::Refuse(status) => Err(MemoryCopyFailure::UserFault(status)),
         }
+    }
+
+    /// An inspection never names a page-in: the syscall tail would take it for this call's
+    /// failed capture. One the residency path named is withdrawn and the read refused.
+    unsafe fn ensure_copy_page_residency(
+        &mut self,
+        pi: usize,
+        plan: nt_address_space::VmResidencyPagePlan,
+        mode: PrepareMode,
+    ) -> Result<(), u32> {
+        if mode.defers_routed_page_in() {
+            return self.ensure_residency_page(pi, plan);
+        }
+        const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
+        let named = self.routed_input_pagein;
+        let result = self.ensure_residency_page(pi, plan);
+        if self.routed_input_pagein != named {
+            self.routed_input_pagein = named;
+            return Err(STATUS_IN_PAGE_ERROR);
+        }
+        result
     }
 
     pub(crate) unsafe fn consume_copy_guard(
@@ -446,13 +511,20 @@ impl ExecNtHandler {
         address: u64,
         output: &mut [u8],
     ) -> Result<(), u32> {
-        if output.is_empty() {
-            return Ok(());
-        }
-        if output.len() as u64 > PAGE_SIZE - address % PAGE_SIZE {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        self.prepare_copy_page(pi, address, FaultAccess::Read)?;
+        read_prepared_page(
+            &mut ProcessPageReader { handler: self, pi, mode: PrepareMode::Capture },
+            address,
+            output,
+        )
+    }
+
+    /// Copy page-contained bytes from the frame `prepare_copy_page` established.
+    unsafe fn copy_prepared_page(
+        &mut self,
+        pi: usize,
+        address: u64,
+        output: &mut [u8],
+    ) -> Result<(), u32> {
         if address & !(PAGE_SIZE - 1) == KUSER_VA {
             let alias = kuser_page_alias_get(pi);
             if alias == 0 {
@@ -501,7 +573,7 @@ impl ExecNtHandler {
         if input.len() as u64 > PAGE_SIZE - address % PAGE_SIZE {
             return Err(MemoryCopyFailure::Retry(STATUS_ACCESS_VIOLATION));
         }
-        self.prepare_copy_page_checked(pi, address, FaultAccess::Write)?;
+        self.prepare_copy_page_checked(pi, address, FaultAccess::Write, PrepareMode::Capture)?;
         let ctx = self
             .loop_ctx
             .and_then(|ctx| ctx.for_process(pi))

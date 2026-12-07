@@ -31,6 +31,24 @@ fn alpc_connect_reads_the_callers_image_through_the_residency_path() {
         .split_once("unsafe fn copy_write_page(")
         .expect("end of page reader")
         .0;
-    assert!(reader.contains("self.prepare_copy_page(pi, address, FaultAccess::Read)?"));
-    assert!(reader.contains("client_copyin_process_mapped_for("));
+    // #677: the page reader prepares through `ProcessPageReader` before its prepared copy.
+    assert!(reader.contains("read_prepared_page("));
+    assert!(reader.contains("ProcessPageReader { handler: self, pi, mode: PrepareMode::Capture }"));
+    let source = copy
+        .split_once("impl PreparedPageSource for ProcessPageReader<'_> {")
+        .expect("prepared page source")
+        .1
+        .split_once("pub(super) struct ProcessWriteProbe")
+        .expect("end of prepared page source")
+        .0;
+    assert!(source.contains("prepare_copy_page_checked(self.pi, address, FaultAccess::Read, self.mode)"));
+    assert!(source.contains("copy_prepared_page(self.pi, address, output)"));
+    let copy_prepared = copy
+        .split_once("unsafe fn copy_prepared_page(")
+        .expect("prepared copy")
+        .1
+        .split_once("pub(crate) unsafe fn copy_write_page(")
+        .expect("end of prepared copy")
+        .0;
+    assert!(copy_prepared.contains("client_copyin_process_mapped_for("));
 }
