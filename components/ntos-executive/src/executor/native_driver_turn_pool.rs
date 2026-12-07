@@ -60,6 +60,7 @@ impl NativeWorkerProbe {
                 stack: slot.stack,
                 ipc: slot.ipc,
                 transient: Some(slot.transient),
+                supervisor: Some(slot.supervisor),
             };
             // Capacity was reserved with the probe, so this push never moves a member.
             self.driver_turns.push(super::NativePassiveWorker::try_new(cell)?);

@@ -65,9 +65,20 @@ impl NativeSupervisorProbe {
     }
 
     pub(crate) fn try_new_boxed_for_worker(worker_index: usize) -> Result<Box<Self>, ProbeFailure> {
-        let _durable = allocator::enter_durable();
         let slot = nt_executive_layout::root::executor_fault_supervisor_slot(worker_index)
             .ok_or(ProbeFailure::at(b"supervisor-address-slot", worker_index as u64))?;
+        Self::try_new_boxed_for_slot(slot)
+    }
+
+    /// A supervisor over `slot`'s own pages: a typed worker's supervisor half-cell, or the
+    /// supervisor pages of a driver-turn member's cell (#382 step 2a).
+    pub(crate) fn try_new_boxed_for_slot(
+        slot: nt_executive_layout::root::ExecutorWorkerSlot,
+    ) -> Result<Box<Self>, ProbeFailure> {
+        if slot.stack.len != SUPERVISOR_SLOT.stack.len || slot.stack.base != slot.guard.end() {
+            return Err(ProbeFailure::at(b"supervisor-slot-shape", slot.stack.len));
+        }
+        let _durable = allocator::enter_durable();
         try_box(
             Self {
                 slot,
