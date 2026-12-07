@@ -22,9 +22,7 @@ struct Row {
     /// A native capture, page write, or Reply can reenter this owner and grow ROWS. Fence the
     /// exact ticket before releasing its row borrow; reentry may not repeat that effect.
     native_in_flight: bool,
-    root_reply: Option<u64>,
-    root_parked: bool,
-    destination: Option<crate::service_sec_image::HostedContinuationDestination>,
+    origin: Origin,
     page_restored: bool,
     reply_gate: nt_component_suspension::GuiCopyoutReplyGate,
     classified: Option<ProviderWaitPumpCompletion>,
@@ -33,6 +31,26 @@ struct Row {
     callback_transfer: Option<crate::service_sec_image::GuiCallbackTransfer>,
     terminal: Option<nt_component_suspension::TerminalIdentity>,
     due_at: u64,
+}
+
+/// Who receives this row's result once the GUI Reply is classified.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Origin {
+    /// Retained by the initial dispatch before its outer return target was attached.
+    Unattached,
+    /// The initial dispatch's root Reply and destination; `parked` once RootReplyPark rotated.
+    Root {
+        reply: u64,
+        destination: crate::service_sec_image::HostedContinuationDestination,
+        parked: bool,
+    },
+}
+
+impl Origin {
+    /// The owner may drive the retained Reply: its result has a receiver.
+    const fn attached(self) -> bool {
+        matches!(self, Self::Root { parked: true, .. })
+    }
 }
 
 enum Slot {
@@ -115,9 +133,7 @@ pub(crate) unsafe fn retain_ordinary_gui_copyout(
         },
         effect_entered: quarantined || pump.gui_copyout_reply.is_some(),
         native_in_flight: false,
-        root_reply: None,
-        root_parked: false,
-        destination: None,
+        origin: Origin::Unattached,
         page_restored: false,
         reply_gate: {
             let mut gate = nt_component_suspension::GuiCopyoutReplyGate::new();
@@ -141,7 +157,7 @@ fn exact(row: &Row, ticket: Ticket) -> bool {
 pub(crate) unsafe fn pending_dispatch() -> Option<u64> {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten().find_map(|slot| {
         let Slot::Retained(row) = slot else { return None; };
-        (row.root_reply.is_none()).then_some(row.snapshot.dispatch.dispatch_id)
+        (row.origin == Origin::Unattached).then_some(row.snapshot.dispatch.dispatch_id)
     })
 }
 
@@ -156,14 +172,15 @@ pub(crate) unsafe fn return_target(
 ) -> Option<(u64, crate::service_sec_image::HostedContinuationDestination)> {
     let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
         .get(ticket.index).and_then(Option::as_ref) else { return None; };
-    (exact(row, ticket) && row.root_parked).then_some((row.root_reply?, row.destination?))
+    let Origin::Root { reply, destination, parked: true } = row.origin else { return None; };
+    exact(row, ticket).then_some((reply, destination))
 }
 
 pub(crate) unsafe fn needs_callback_reservation(ticket: Ticket) -> bool {
     (&*core::ptr::addr_of!(ROWS)).get(ticket.index)
         .and_then(Option::as_ref)
         .is_some_and(|slot| matches!(slot,
-            Slot::Retained(row) if exact(row, ticket) && row.root_parked
+            Slot::Retained(row) if exact(row, ticket) && row.origin.attached()
                 && !row.reply_gate.entered() && !row.reply_gate.quarantined()))
 }
 
@@ -173,7 +190,7 @@ pub(crate) unsafe fn classify_once(ticket: Ticket) -> Option<ProviderWaitPumpCom
     let (snapshot, pump) = {
         let row = match (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut) {
-            Some(Slot::Retained(row)) if exact(row, ticket) && row.root_parked
+            Some(Slot::Retained(row)) if exact(row, ticket) && row.origin.attached()
                 && row.reply_gate.entered() && !row.reply_gate.quarantined()
                 && row.terminal.is_none() => row,
             _ => return None,
@@ -213,7 +230,7 @@ pub(crate) unsafe fn can_retire_terminal(
     (&*core::ptr::addr_of!(ROWS)).get(ticket.index)
         .and_then(Option::as_ref)
         .is_some_and(|slot| matches!(slot,
-            Slot::Retained(row) if exact(row, ticket) && row.root_parked
+            Slot::Retained(row) if exact(row, ticket) && row.origin.attached()
                 && row.terminal == Some(terminal)))
 }
 
@@ -302,31 +319,35 @@ pub(crate) unsafe fn attach_root(
 ) -> bool {
     let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
-    if !exact(row, ticket) || row.root_parked || root_reply == 0 {
+    if !exact(row, ticket) || root_reply == 0 {
         return false;
     }
-    if row.root_reply.is_some() {
-        return row.root_reply == Some(root_reply) && row.destination == Some(destination);
+    match row.origin {
+        Origin::Unattached => {
+            row.origin = Origin::Root { reply: root_reply, destination, parked: false };
+            true
+        }
+        Origin::Root { reply, destination: attached, parked: false } =>
+            reply == root_reply && attached == destination,
+        Origin::Root { parked: true, .. } => false,
     }
-    row.root_reply = Some(root_reply);
-    row.destination = Some(destination);
-    true
 }
 
 pub(crate) unsafe fn mark_root_parked(ticket: Ticket, root_reply: u64) -> bool {
     let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
-    if !exact(row, ticket) || row.root_reply != Some(root_reply) || row.root_parked {
+    let Origin::Root { reply, destination, parked: false } = row.origin else { return false; };
+    if !exact(row, ticket) || reply != root_reply {
         return false;
     }
-    row.root_parked = true;
+    row.origin = Origin::Root { reply, destination, parked: true };
     true
 }
 
 pub(crate) unsafe fn next_unparked() -> Option<Ticket> {
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, slot)| {
         let Slot::Retained(row) = slot.as_ref()? else { return None; };
-        (!row.root_parked).then_some(Ticket { index, generation: row.generation })
+        (!row.origin.attached()).then_some(Ticket { index, generation: row.generation })
     })
 }
 
@@ -357,7 +378,7 @@ pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<c
             .get_mut(ticket.index).and_then(Option::as_mut) else {
                 return Err(nt_process::STATUS_INVALID_PARAMETER);
             };
-        if !exact(row, ticket) || row.reply_gate.quarantined() || !row.root_parked {
+        if !exact(row, ticket) || row.reply_gate.quarantined() || !row.origin.attached() {
             return Err(nt_process::STATUS_INVALID_PARAMETER);
         }
         if row.native_in_flight { return Ok(None); }
@@ -595,7 +616,7 @@ pub(crate) unsafe fn next_retry() -> Option<Ticket> {
     let now = monotonic_time_100ns();
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, slot)| {
         let Slot::Retained(row) = slot.as_ref()? else { return None; };
-        (row.root_parked && !row.native_in_flight && !row.reply_gate.quarantined()
+        (row.origin.attached() && !row.native_in_flight && !row.reply_gate.quarantined()
             && row.terminal.is_none()
             && row.due_at <= now).then_some(Ticket { index, generation: row.generation })
     })
@@ -608,7 +629,7 @@ pub(crate) unsafe fn defer_retry(ticket: Ticket) {
     if let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut)
     {
-        if exact(row, ticket) && row.root_parked && !row.native_in_flight
+        if exact(row, ticket) && row.origin.attached() && !row.native_in_flight
             && !row.reply_gate.quarantined() && row.terminal.is_none()
         {
             row.due_at = due_at;
@@ -619,7 +640,7 @@ pub(crate) unsafe fn defer_retry(ticket: Ticket) {
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten().filter_map(|slot| {
         let Slot::Retained(row) = slot else { return None; };
-        (row.root_parked && !row.native_in_flight && !row.reply_gate.quarantined()
+        (row.origin.attached() && !row.native_in_flight && !row.reply_gate.quarantined()
             && row.terminal.is_none()).then_some(row.due_at)
     }).min()
 }
