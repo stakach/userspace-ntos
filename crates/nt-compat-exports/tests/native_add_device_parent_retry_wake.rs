@@ -61,6 +61,9 @@ const SERVICE: &str =
 #[test]
 fn the_nested_runner_shot_covers_every_time_gated_runner() {
     let deadline = body_of(SERVICE, "pub(crate) unsafe fn nested_hosted_file_work_next_deadline(");
+    assert!(deadline.contains("nested_runner_deadlines().into_iter()"));
+    // The same deadline list identifies the ready nested runners for the ready-now poll.
+    let runners = body_of(SERVICE, "unsafe fn nested_runner_deadlines(");
     for runner in [
         "crate::driver_launch::nested_hosted_capture_deadlines()",
         "crate::provider_section_broker::nested_next_deadline()",
@@ -68,7 +71,7 @@ fn the_nested_runner_shot_covers_every_time_gated_runner() {
         "provider_file_objects::device_name_next_deadline()",
         "crate::provider_directory_broker::next_deadline()",
     ] {
-        assert!(deadline.contains(runner), "missing {runner}");
+        assert!(runners.contains(runner), "missing {runner}");
     }
     assert!(deadline.contains(".filter(|deadline| *deadline > now).min()"));
     let ready = body_of(SERVICE, "pub(crate) unsafe fn nested_hosted_file_work_ready(");

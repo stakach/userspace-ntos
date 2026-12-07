@@ -90,6 +90,8 @@ pub struct ServiceContinuations<K, T, S, P, E, R> {
     rows: Vec<Row<K, T, S, P, E, R>>,
     /// Rows promised to outstanding [`ServiceReservation`]s; their capacity is already held.
     reserved: usize,
+    /// Counts each row made drivable by progress: an intercepted reply or a kept follow-on pump.
+    progress: u64,
 }
 
 /// One row's capacity, held before a service enters its dispatch. Registering with it can
@@ -125,7 +127,7 @@ pub enum TailCompletion<S, P, R> {
 }
 
 impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
-    pub const fn new() -> Self { Self { rows: Vec::new(), reserved: 0 } }
+    pub const fn new() -> Self { Self { rows: Vec::new(), reserved: 0, progress: 0 } }
 
     /// Hold one row's capacity before the service enters anything.
     pub fn reserve(&mut self) -> Result<ServiceReservation, RegistrationRefusal> {
@@ -210,7 +212,9 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
                 Phase::TailPending { parent, step, envelope },
             _ => unreachable!("matched above"),
         };
-        Ok(row.key)
+        let key = row.key;
+        self.progress = self.progress.wrapping_add(1);
+        Ok(key)
     }
 
     /// Whether `key`'s service is still unsettled. Its parent's restore is then a no-effect
@@ -247,6 +251,13 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
 
     /// Whether any service's pump may be driven.
     pub fn has_drivable(&self) -> bool { self.drivable().next().is_some() }
+
+    /// The identity of the drivable pumps and tails, or `None` if there are none (#656). It
+    /// changes when a lane's reply is intercepted or a step keeps another pump, never when a
+    /// drive is refused with no effect, so a root polling once per identity cannot spin.
+    pub fn ready_identity(&self) -> Option<u64> {
+        (self.has_drivable() || self.drivable_tails().next().is_some()).then_some(self.progress)
+    }
 
     /// Tails whose provider result is already retained and whose Reply was intercepted.
     pub fn drivable_tails(&self) -> impl Iterator<Item = K> + '_ {
@@ -320,6 +331,7 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
             core::mem::replace(&mut row.phase, Phase::Moving)
         else { unreachable!("matched above") };
         row.phase = Phase::Awaiting { parent, step, pump, envelope };
+        self.progress = self.progress.wrapping_add(1);
         Ok(())
     }
 
@@ -474,6 +486,29 @@ mod tests {
         complete: impl FnOnce(u8, i32) -> (u64, i32)) -> Option<SettledParent<u32, &'static str>> {
         drive_one(services, |services| services, key, advance,
             |step, outcome| Completion::Reply(complete(step, outcome)))
+    }
+
+    /// #656: the root polls once per identity of ready kept pumps, so the identity must move
+    /// with progress and stay put across a no-effect refusal.
+    #[test]
+    fn the_ready_identity_moves_only_with_progress() {
+        let mut services = Services::new();
+        assert_eq!(services.ready_identity(), None, "nothing registered is ready");
+        services.register(3, "parent", 7, 2).unwrap();
+        assert_eq!(services.ready_identity(), None, "a lane that has not replied is not ready");
+        assert_eq!(services.intercept(|owner| owner == 3, 0xE), Ok(3));
+        let first = services.ready_identity().expect("an intercepted lane is ready");
+        assert_eq!(drive(&mut services, 3, |_, _| panic!("step ran early")), None);
+        assert_eq!(services.ready_identity(), Some(first), "a refused drive is not progress");
+        services.register(4, "parent", 7, 0).unwrap();
+        assert_eq!(services.intercept(|owner| owner == 4, 0xF), Ok(4));
+        let second = services.ready_identity().expect("two lanes are ready");
+        assert_ne!(second, first, "another lane's reply is new ready work");
+        let pump = services.take_pump(4).unwrap();
+        assert_eq!(advance(pump), PumpProgress::Finished(0x10));
+        let step = services.finished(4).unwrap();
+        services.continue_with(4, step, 1).ok().unwrap();
+        assert_ne!(services.ready_identity(), Some(second), "a kept follow-on pump is progress");
     }
 
     #[test]

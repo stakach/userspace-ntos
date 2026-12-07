@@ -116,6 +116,7 @@ pub(super) unsafe fn note_receive_park(
     // A kept service pump whose lane has replied: drivable only by a root pass.
     let (kept_drivable, kept_tails) = crate::driver_launch::with_service_continuations(|services|
         (services.drivable().count() as u64, services.drivable_tails().count() as u64));
+    let ready = root_work_ready_now(handler, &ingress.parked_turns).source();
     let epochs = wake_epochs();
     let epochs = [epochs.lane_idle, epochs.callback_retired, epochs.callback_quarantined,
         epochs.completion];
@@ -125,6 +126,7 @@ pub(super) unsafe fn note_receive_park(
         add_device.map_or(u64::MAX, |(disposition, bits)| ((disposition as u64) << 32) | bits),
         timer.map_or(u64::MAX, |(source, _)| source), timer.map_or(u64::MAX, |(_, deadline)| deadline),
         nested.unwrap_or(u64::MAX), u64::from(nested_ready), kept_drivable, kept_tails,
+        ready.map_or(u64::MAX, |source| source.name().as_ptr() as u64),
         epochs[0], epochs[1], epochs[2], epochs[3],
     ]);
     if core::mem::replace(&mut ingress.receive_receipts.park, code) == code { return; }
@@ -164,6 +166,8 @@ pub(super) unsafe fn note_receive_park(
     print_u64(kept_drivable);
     print_str(b" kept-tails=");
     print_u64(kept_tails);
+    print_str(b" ready=");
+    print_str(ready.map_or(&b"none"[..], |source| source.name()));
     print_str(b" now=");
     print_u64(now);
     print_str(b" epochs=");

@@ -123,6 +123,13 @@ pub(crate) fn start_device_admission() -> nt_driver_start::StartDeviceAdmission 
     admission
 }
 
+/// Whether a START deferred behind the AddDevice turn is admissible again: work ready now.
+pub(super) fn deferred_start_ready() -> bool {
+    let signals = &local().parked_turns;
+    !signals.add_device_exclusive.load(Ordering::Acquire)
+        && signals.start_deferred.load(Ordering::Acquire)
+}
+
 /// Consume the wake of a START deferred behind the AddDevice turn, once that turn is gone.
 /// The root then redrives its batches before it waits for another event.
 pub(super) fn take_deferred_start_wake() -> bool {
@@ -172,10 +179,11 @@ impl ParkedTurns {
     }
 
     /// Whether the root's next receive may block. A parked turn polls instead when an epoch
-    /// advanced since its pass began or its budget left work; each poll consumes its cause.
-    pub(super) unsafe fn receive_blocks(&mut self) -> bool {
+    /// advanced since its pass began, its budget left work, or `ready` holds work it has not
+    /// polled for (#656); each poll consumes its cause.
+    pub(super) unsafe fn receive_blocks(&mut self, ready: nt_driver_start::ReadyNow) -> bool {
         if self.add_device.is_none() && self.queued_callbacks.is_empty() { return true; }
-        match self.wake.before_receive(wake_epochs()) {
+        match self.wake.before_receive(wake_epochs(), ready) {
             nt_driver_start::ParkedReceive::Block => true,
             nt_driver_start::ParkedReceive::Poll(source) => {
                 self.wakes = self.wakes.saturating_add(1);

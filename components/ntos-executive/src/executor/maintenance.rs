@@ -257,7 +257,7 @@ pub(super) unsafe fn maintain(
                 }
             }
         }
-        let blocking = lp.ingress.parked_turns.receive_blocks();
+        let blocking = super::loop_receive::parked_receive_blocks(&mut lp.ingress, nt_handler);
         let received = crate::executive_ingress::receive_waiting(
             local().reply_main_slot.load(Ordering::Relaxed), blocking);
         let received = match received {

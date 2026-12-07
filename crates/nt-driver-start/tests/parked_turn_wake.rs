@@ -3,8 +3,8 @@
 //! child's and a time-gated nested runner's own deadline, where no root event follows.
 
 use nt_driver_start::{
-    parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, TurnWake,
-    WakeEpochs, WakeSource,
+    parked_turn_wake, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow,
+    TurnWake, WakeEpochs, WakeSource,
 };
 
 const WAITS: [ParkedWait; 13] = [
@@ -120,7 +120,7 @@ fn advance(epochs: &mut WakeEpochs, source: WakeSource) {
         WakeSource::CallbackRetire => epochs.callback_retired += 1,
         WakeSource::Quarantine => epochs.callback_quarantined += 1,
         WakeSource::Completion => epochs.completion += 1,
-        WakeSource::Budget => unreachable!("the budget is not an epoch"),
+        source => unreachable!("{source:?} is not an epoch"),
     }
 }
 
@@ -140,11 +140,14 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
         };
         let mut wake = ParkedTurnWake::new();
         wake.observe_park(epochs);
-        assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+        assert_eq!(
+            wake.before_receive(epochs, ReadyNow::NONE),
+            ParkedReceive::Block
+        );
         // An admitted Call or a serviced IRQ made progress after the pass's last check.
         advance(&mut epochs, source);
         assert_eq!(
-            wake.before_receive(epochs),
+            wake.before_receive(epochs, ReadyNow::NONE),
             ParkedReceive::Poll(source),
             "{source:?}"
         );
@@ -166,13 +169,22 @@ fn n_rescans_each_need_a_distinct_advance() {
     let mut polls = 0;
     for source in sources {
         advance(&mut epochs, source);
-        assert_eq!(wake.before_receive(epochs), ParkedReceive::Poll(source));
+        assert_eq!(
+            wake.before_receive(epochs, ReadyNow::NONE),
+            ParkedReceive::Poll(source)
+        );
         polls += 1;
         // The poll consumed the advance: without another, the next receive blocks, whether
         // or not a rescan pass ran in between.
-        assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+        assert_eq!(
+            wake.before_receive(epochs, ReadyNow::NONE),
+            ParkedReceive::Block
+        );
         wake.observe_park(epochs);
-        assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+        assert_eq!(
+            wake.before_receive(epochs, ReadyNow::NONE),
+            ParkedReceive::Block
+        );
     }
     assert_eq!(polls, sources.len());
 }
@@ -184,10 +196,13 @@ fn a_spent_budget_polls_once_per_pass() {
     wake.observe_park(epochs);
     wake.note_budget_remaining();
     assert_eq!(
-        wake.before_receive(epochs),
+        wake.before_receive(epochs, ReadyNow::NONE),
         ParkedReceive::Poll(WakeSource::Budget)
     );
-    assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+    assert_eq!(
+        wake.before_receive(epochs, ReadyNow::NONE),
+        ParkedReceive::Block
+    );
 }
 
 #[test]
@@ -200,7 +215,10 @@ fn a_pass_that_parks_again_without_an_advance_blocks() {
         epochs.lane_idle += 1;
         epochs.completion += 1;
         wake.observe_park(epochs);
-        assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+        assert_eq!(
+            wake.before_receive(epochs, ReadyNow::NONE),
+            ParkedReceive::Block
+        );
     }
 }
 
@@ -211,10 +229,13 @@ fn a_spent_budget_survives_the_park_snapshot() {
     wake.note_budget_remaining();
     wake.observe_park(epochs);
     assert_eq!(
-        wake.before_receive(epochs),
+        wake.before_receive(epochs, ReadyNow::NONE),
         ParkedReceive::Poll(WakeSource::Budget)
     );
-    assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+    assert_eq!(
+        wake.before_receive(epochs, ReadyNow::NONE),
+        ParkedReceive::Block
+    );
 }
 
 /// The root's message queue and its parked START work, modelled at turn granularity.
@@ -244,7 +265,7 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
         }
         wake.observe_park(epochs);
         // The turn's receive.
-        match wake.before_receive(epochs) {
+        match wake.before_receive(epochs, ReadyNow::NONE) {
             ParkedReceive::Poll(_) => {
                 if let Some(call) = pending_calls.pop_front() {
                     trace.push(Step::Call(call));
@@ -272,5 +293,127 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
             Step::Slice(3)
         ],
         "the Call runs after the first slice, and the work finishes without a timer"
+    );
+}
+
+/// Every kind of work the root can run now, each alone with its identity.
+fn ready_now_states() -> [(ReadyNow, WakeSource); 4] {
+    [
+        (
+            ReadyNow {
+                kept_pumps: Some(12),
+                ..ReadyNow::NONE
+            },
+            WakeSource::KeptPump,
+        ),
+        (
+            ReadyNow {
+                nested_runner: Some(0x5eed),
+                ..ReadyNow::NONE
+            },
+            WakeSource::NestedRunner,
+        ),
+        (
+            ReadyNow {
+                add_device_child: Some(81),
+                ..ReadyNow::NONE
+            },
+            WakeSource::AddDeviceChild,
+        ),
+        (
+            ReadyNow {
+                deferred_start: Some(0),
+                ..ReadyNow::NONE
+            },
+            WakeSource::DeferredStart,
+        ),
+    ]
+}
+
+/// KVM 47836735695 and 47836742106 (#656): a pass parked its turn with work ready to run and no
+/// epoch moved. Main's 100 ms queued-callback shot ran the next pass by accident; step D removed
+/// it, and the root blocked forever. Ready work never lets a parked receive block.
+#[test]
+fn each_ready_now_state_makes_the_parked_receive_poll() {
+    for (ready, source) in ready_now_states() {
+        let epochs = WakeEpochs {
+            lane_idle: 3,
+            completion: 9,
+            ..WakeEpochs::default()
+        };
+        let mut wake = ParkedTurnWake::new();
+        wake.observe_park(epochs);
+        assert_eq!(
+            wake.before_receive(epochs, ready),
+            ParkedReceive::Poll(source),
+            "{source:?} was ready and the receive blocked"
+        );
+    }
+}
+
+/// No spin: with nothing ready and no epoch moved, the receive blocks.
+#[test]
+fn a_parked_receive_with_nothing_ready_blocks() {
+    let epochs = WakeEpochs::default();
+    let mut wake = ParkedTurnWake::new();
+    wake.observe_park(epochs);
+    for _ in 0..3 {
+        assert_eq!(
+            wake.before_receive(epochs, ReadyNow::NONE),
+            ParkedReceive::Block
+        );
+    }
+}
+
+/// No spin: ready work a full pass left with the same identity was refused (a kept pump's
+/// no-effect retry, a CONNECT child's empty observation) and waits on its own event. Progress
+/// gives it a new identity, which polls once more.
+#[test]
+fn ready_work_polls_once_per_identity() {
+    for (ready, source) in ready_now_states() {
+        let epochs = WakeEpochs::default();
+        let mut wake = ParkedTurnWake::new();
+        wake.observe_park(epochs);
+        assert_eq!(
+            wake.before_receive(epochs, ready),
+            ParkedReceive::Poll(source)
+        );
+        wake.observe_park(epochs);
+        assert_eq!(
+            wake.before_receive(epochs, ready),
+            ParkedReceive::Block,
+            "{source:?} unchanged after its pass must not poll again"
+        );
+        let progressed = ReadyNow {
+            kept_pumps: ready.kept_pumps.map(|identity| identity + 1),
+            nested_runner: ready.nested_runner.map(|identity| identity + 1),
+            add_device_child: ready.add_device_child.map(|identity| identity + 1),
+            deferred_start: ready.deferred_start.map(|identity| identity + 1),
+        };
+        assert_eq!(
+            wake.before_receive(epochs, progressed),
+            ParkedReceive::Poll(source)
+        );
+    }
+}
+
+/// Work that stops being ready and becomes ready again with the same identity is new work.
+#[test]
+fn ready_work_that_was_consumed_polls_again() {
+    let (ready, source) = ready_now_states()[0];
+    let epochs = WakeEpochs::default();
+    let mut wake = ParkedTurnWake::new();
+    wake.observe_park(epochs);
+    assert_eq!(
+        wake.before_receive(epochs, ready),
+        ParkedReceive::Poll(source)
+    );
+    assert_eq!(
+        wake.before_receive(epochs, ReadyNow::NONE),
+        ParkedReceive::Block
+    );
+    assert_eq!(
+        wake.before_receive(epochs, ready),
+        ParkedReceive::Poll(source)
     );
 }

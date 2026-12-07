@@ -421,7 +421,7 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
         parked.push_queued_callback(turn);
         assert!(parked_turn_snapshot().queued_callback_exclusive);
         parked.observe_park();
-        assert!(parked.receive_blocks(), "a parked turn with unchanged epochs blocks");
+        assert!(parked.receive_blocks(nt_driver_start::ReadyNow::NONE), "a parked turn with unchanged epochs blocks");
         let (retired, quarantined) = queued_callback_settlement_epochs();
 
         NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
@@ -447,8 +447,8 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
 
         // The quarantine is the event that wakes the parked turn, exactly once (#382).
         assert_eq!(queued_callback_settlement_epochs(), (retired, quarantined + 1));
-        assert!(!parked.receive_blocks(), "the quarantine epoch wakes the parked receive");
-        assert!(parked.receive_blocks(), "the wake is consumed");
+        assert!(!parked.receive_blocks(nt_driver_start::ReadyNow::NONE), "the quarantine epoch wakes the parked receive");
+        assert!(parked.receive_blocks(nt_driver_start::ReadyNow::NONE), "the wake is consumed");
         assert!(OUT.lock().unwrap().contains("[parked-turn-wake] source=quarantine count=1\n"));
 
         // It leaves selection and stops owning the root.

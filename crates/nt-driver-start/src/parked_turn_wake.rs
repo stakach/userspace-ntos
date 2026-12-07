@@ -7,6 +7,11 @@
 //! advances an exact epoch. A turn snapshots the epochs at the point its pass parks it, after
 //! the pass's own work, and compares them before it blocks: if one advanced, or its finite START budget left work, the
 //! receive does not block, and an empty receive runs another selection pass with no message.
+//!
+//! The root also never blocks while work is ready now (#656): work a pass left runnable with no
+//! event to follow, such as a kept service pump its lane replied to after the pass drove the
+//! pumps. Each kind of ready work carries an identity. A turn polls once for each identity;
+//! work a full pass then left with the same identity was refused, and waits on its own event.
 
 /// Exact progress counters the root's parked turns wait on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -30,6 +35,14 @@ pub enum WakeSource {
     Completion,
     /// The turn's START budget ended with ready work left.
     Budget,
+    /// A kept service pump or tail its lane replied to is drivable.
+    KeptPump,
+    /// A time-gated nested runner's deadline is due.
+    NestedRunner,
+    /// The parked AddDevice's child at the cursor is ready to run.
+    AddDeviceChild,
+    /// A START deferred behind the AddDevice turn is admissible again.
+    DeferredStart,
 }
 
 impl WakeSource {
@@ -41,6 +54,50 @@ impl WakeSource {
             Self::Quarantine => b"quarantine",
             Self::Completion => b"completion",
             Self::Budget => b"budget",
+            Self::KeptPump => b"kept-pump",
+            Self::NestedRunner => b"nested-runner",
+            Self::AddDeviceChild => b"add-device-child",
+            Self::DeferredStart => b"deferred-start",
+        }
+    }
+}
+
+/// Work the root can run now with no further event (#656). Each field is the identity of one
+/// kind of ready work, or `None` when that kind has none. An identity changes only with
+/// progress, never with a refusal, so polling once per identity cannot spin.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadyNow {
+    /// Drivable kept service pumps and tails: the registry's progress sequence.
+    pub kept_pumps: Option<u64>,
+    /// Due time-gated nested runners: a digest of their deadlines.
+    pub nested_runner: Option<u64>,
+    /// The parked AddDevice's `RunChild` disposition: its readiness bits.
+    pub add_device_child: Option<u64>,
+    /// A START deferred behind a released AddDevice turn.
+    pub deferred_start: Option<u64>,
+}
+
+impl ReadyNow {
+    /// Nothing is ready.
+    pub const NONE: Self = Self {
+        kept_pumps: None,
+        nested_runner: None,
+        add_device_child: None,
+        deferred_start: None,
+    };
+
+    /// The first kind of ready work, if any.
+    pub const fn source(&self) -> Option<WakeSource> {
+        if self.kept_pumps.is_some() {
+            Some(WakeSource::KeptPump)
+        } else if self.nested_runner.is_some() {
+            Some(WakeSource::NestedRunner)
+        } else if self.add_device_child.is_some() {
+            Some(WakeSource::AddDeviceChild)
+        } else if self.deferred_start.is_some() {
+            Some(WakeSource::DeferredStart)
+        } else {
+            None
         }
     }
 }
@@ -59,6 +116,9 @@ pub enum ParkedReceive {
 pub struct ParkedTurnWake {
     observed: Option<WakeEpochs>,
     budget_remaining: bool,
+    /// The ready work the last poll covered. Its pass ran it, so the same identity again is
+    /// refused work, not new work.
+    ready_polled: Option<ReadyNow>,
 }
 
 impl ParkedTurnWake {
@@ -66,6 +126,7 @@ impl ParkedTurnWake {
         Self {
             observed: None,
             budget_remaining: false,
+            ready_polled: None,
         }
     }
 
@@ -82,14 +143,28 @@ impl ParkedTurnWake {
     }
 
     /// Decide the receive a parked turn is about to make. A poll consumes what caused it, so
-    /// every further poll needs a distinct advance or a newly spent budget: no busy loop.
-    pub fn before_receive(&mut self, current: WakeEpochs) -> ParkedReceive {
+    /// every further poll needs a distinct advance, a newly spent budget or ready work with a
+    /// new identity: no busy loop.
+    pub fn before_receive(&mut self, current: WakeEpochs, ready: ReadyNow) -> ParkedReceive {
+        let fresh_ready = if self.ready_polled == Some(ready) {
+            None
+        } else {
+            ready.source()
+        };
         let source = if self.budget_remaining {
             Some(WakeSource::Budget)
         } else {
-            self.observed.and_then(|seen| advanced(seen, current))
+            self.observed
+                .and_then(|seen| advanced(seen, current))
+                .or(fresh_ready)
         };
         self.budget_remaining = false;
+        // Ready work is covered by whichever poll runs the next pass; consumed work is forgotten.
+        self.ready_polled = match (source, ready.source()) {
+            (_, None) => None,
+            (Some(_), Some(_)) => Some(ready),
+            (None, Some(_)) => self.ready_polled,
+        };
         match source {
             Some(source) => {
                 self.observed = Some(current);

@@ -100,7 +100,8 @@ fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device().map(|tur
 fn set_awaiting(p: &mut Parked, awaiting: bool) { p.set_add_device_awaiting_connect_child(awaiting) }
 unsafe fn park(p: &mut Parked) { p.observe_park() }
 fn budget_left(p: &mut Parked) { p.note_budget_remaining() }
-unsafe fn blocks(p: &mut Parked) -> bool { p.receive_blocks() }
+/// The root's receive decision with the ready-now facts the test set.
+unsafe fn blocks(p: &mut Parked) -> bool { p.receive_blocks(*READY.lock().unwrap()) }
 unsafe fn prepare_add(p: &mut Parked) -> bool { prepare_parked_add_device_receive(p) }
 unsafe fn release_add(p: &mut Parked, owner: RootAddDeviceOwner) -> Result<(), &'static [u8]> {
     release_root_add_device_turn(p, owner)
@@ -173,7 +174,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 10 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 11 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -221,6 +222,8 @@ const DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY: u64 = 70;
 /// The earliest future deadline of a time-gated nested runner (the directory broker's poll of an
 /// Object Manager completion, a capture retry), as `nested_hosted_file_work_next_deadline`.
 static NESTED_DEADLINE: Mutex<Option<u64>> = Mutex::new(None);
+/// What `root_work_ready_now` would report (#656).
+static READY: Mutex<nt_driver_start::ReadyNow> = Mutex::new(nt_driver_start::ReadyNow::NONE);
 unsafe fn nested_hosted_file_work_next_deadline(now: u64) -> Option<u64> {
     NESTED_DEADLINE.lock().unwrap().filter(|deadline| *deadline > now)
 }
@@ -335,6 +338,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     driver_launch::RETIRED.lock().unwrap().clear();
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
     *NESTED_DEADLINE.lock().unwrap() = None;
+    *READY.lock().unwrap() = nt_driver_start::ReadyNow::NONE;
     guard
 }
 
@@ -539,6 +543,48 @@ fn a_refreshed_claim_keeps_its_turn_and_settling_a_newer_turn_reveals_it() {
         assert!(settle_queued(&mut p));
         assert_eq!(queued_owners(&p), vec![refreshed]);
         assert!(observed().1, "the older callback still owns the root");
+    }
+}
+
+/// #656 (KVM 47836735695, 47836742106): each pass parked its turn with work ready to run and no
+/// epoch moved: a kept service pump its lane replied to, a ready AddDevice child. Main's 100 ms
+/// shot ran the next pass by accident. The root must never block while work is ready now, and
+/// must block once a pass leaves that work unchanged (a refusal), or it would spin.
+#[test]
+fn a_parked_receive_polls_for_work_ready_now_and_blocks_once_it_is_unchanged() {
+    let _guard = begin();
+    use nt_driver_start::ReadyNow;
+    let kinds = [
+        (ReadyNow { kept_pumps: Some(4), ..ReadyNow::NONE }, "kept-pump"),
+        (ReadyNow { nested_runner: Some(9), ..ReadyNow::NONE }, "nested-runner"),
+        (ReadyNow { add_device_child: Some(81), ..ReadyNow::NONE }, "add-device-child"),
+        (ReadyNow { deferred_start: Some(0), ..ReadyNow::NONE }, "deferred-start"),
+    ];
+    for install_queued in [false, true] {
+        for (ready, source) in kinds {
+            let mut p = parked();
+            unsafe {
+                if install_queued {
+                    let owner = driver_launch::QueuedCallbackSelector { claim: 1, reply: 70 };
+                    *driver_launch::ACTION.lock().unwrap() =
+                        Some(driver_launch::QueuedCallbackRootAction::NeedsChild(owner));
+                    driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+                    let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+                    assert!(ensure_queued(&mut p, &permit));
+                } else {
+                    install_add(&mut p, DRIVER_START);
+                }
+                park(&mut p);
+                *READY.lock().unwrap() = ReadyNow::NONE;
+                assert!(blocks(&mut p), "{source}: nothing ready blocks");
+                *READY.lock().unwrap() = ready;
+                take_log();
+                assert!(!blocks(&mut p), "{source}: ready work must not let the receive block");
+                assert!(take_log().contains(&format!("print:{source}")), "{source}: wake receipt");
+                park(&mut p);
+                assert!(blocks(&mut p), "{source}: unchanged after its pass, it must not spin");
+            }
+        }
     }
 }
 

@@ -8681,6 +8681,11 @@ unsafe fn redrive_nested_hosted_input_work() -> bool {
 /// already due is the current pass's own work and arms nothing.
 pub(crate) unsafe fn nested_hosted_file_work_next_deadline(now: u64) -> Option<u64> {
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 { return None; }
+    nested_runner_deadlines().into_iter().flatten().filter(|deadline| *deadline > now).min()
+}
+
+/// Every time-gated nested runner's retry deadline.
+unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] {
     let [create, read_query, async_read] = crate::driver_launch::nested_hosted_capture_deadlines();
     [
         create, read_query, async_read,
@@ -8688,7 +8693,31 @@ pub(crate) unsafe fn nested_hosted_file_work_next_deadline(now: u64) -> Option<u
         crate::provider_section_map_broker::next_deadline(),
         provider_file_objects::device_name_next_deadline(),
         crate::provider_directory_broker::next_deadline(),
-    ].into_iter().flatten().filter(|deadline| *deadline > now).min()
+    ]
+}
+
+/// The work the root can run now with no further event, with each kind's identity (#656).
+/// A parked receive polls for it instead of blocking: the root never blocks while work is
+/// ready now. Each identity moves only with progress, so a refusal cannot make it spin.
+pub(crate) unsafe fn root_work_ready_now(
+    handler: &ExecNtHandler,
+    turns: &ParkedTurns,
+) -> nt_driver_start::ReadyNow {
+    let nested_runner = nested_hosted_file_work_ready().then(|| {
+        nested_runner_deadlines().into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, deadline|
+            (hash ^ deadline.unwrap_or(u64::MAX)).wrapping_mul(0x100_0000_01b3))
+    });
+    nt_driver_start::ReadyNow {
+        kept_pumps: crate::driver_launch::with_service_continuations(|services|
+            services.ready_identity()),
+        nested_runner,
+        add_device_child: turns.add_device()
+            .and_then(|turn| root_add_device_disposition(handler, turn.owner()))
+            .and_then(|(disposition, bits)|
+                (disposition == nt_driver_start::ParkedAddDeviceDisposition::RunChild)
+                    .then_some(bits)),
+        deferred_start: parked_turns::deferred_start_ready().then_some(0),
+    }
 }
 
 /// Admit a nested pump only when a local runner can advance. Keep this gate beside the
