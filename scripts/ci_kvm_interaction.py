@@ -1065,8 +1065,9 @@ class InteractionRunner:
                     and not pointing and busy_cursor_near_target(
                         proof.position, proof.footprint, proof.achromatic_pixels, target)):
                 busy_wait = True
-                if _cursor_started_at is None:
-                    settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
+                # A rebaseline keeps the original aim start, so the first
+                # busy frame of either epoch grants the same total bound.
+                settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
                 candidate = None
                 calibration = None
                 # The last correction may land while the arrow is unmeasurable.
