@@ -112,6 +112,20 @@ impl WorkerCell {
         Self { stack: slot.stack, ipc: slot.ipc, transient: None }
     }
 
+    /// The block this cell's executor runs with: the IPC page its TCB is given, its own
+    /// transient lane (a typed worker keeps the lane it had), and the boot client.
+    fn member_seed(&self) -> Result<super::MemberSeed, ProbeFailure> {
+        Ok(super::MemberSeed {
+            ipc_buffer: core::num::NonZeroU64::new(self.ipc.base)
+                .ok_or(ProbeFailure::at(b"ipc-va", 0))?,
+            transient: match self.transient {
+                Some(lane) => super::TransientLane::private(lane.end() as usize, lane.len as usize),
+                None => super::TransientLane::root(),
+            },
+            client: super::ClientContext::BOOT,
+        })
+    }
+
     fn pages(region: nt_executive_layout::Region) -> usize {
         (region.len / nt_executive_layout::PAGE) as usize
     }
@@ -454,10 +468,7 @@ impl NativeWorkerProbe {
             .map_err(|_| ProbeFailure::at(b"register-unready", u64::MAX))?;
         worker.executor = Some(executor);
         // A pool member's transient scopes carve only its own cell's lane.
-        let payload = match worker.slot.transient {
-            Some(lane) => ExecutorLocal::with_private_transient(lane.end() as usize, lane.len as usize),
-            None => ExecutorLocal::new(),
-        };
+        let payload = ExecutorLocal::member(worker.slot.member_seed()?);
         let payload = try_box(payload, b"local-alloc")?;
         unsafe { payload.initialize_self_anchor() };
         worker.unbound_local = Some(payload);

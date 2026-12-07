@@ -12,7 +12,13 @@
 //! The block is an ordinary image static, with the same mapping as the statics it replaces:
 //! writable in the root executive and visible read-only, as root's values, to spawned components
 //! that share the image. State a spawned component must write does not belong here.
+//!
+//! A block is built only here: root's static by [`ExecutorLocal::root`], every other executor's
+//! by [`ExecutorLocal::member`] from a [`MemberSeed`] that names each seeded input (#382 step
+//! 2a). A private field keeps a struct literal out of every other module, so a member without
+//! its IPC buffer, its client or root's parked-turn signals cannot be written down.
 
+use core::num::NonZeroU64;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -44,7 +50,8 @@ pub(crate) struct ExecutorLocal {
     /// a TCB's FS base; retain a worker's boxed block until that physical TCB is retired.
     pub(crate) self_anchor: AtomicPtr<ExecutorLocal>,
     /// VA of this executor's seL4 IPC buffer. Message registers 4 and above, and the extra-cap
-    /// words of an invocation, are staged here. Zero until boot publishes the BootInfo address.
+    /// words of an invocation, are staged here. A member's is seeded at construction; root's is
+    /// zero only until boot publishes the BootInfo address ([`publish_root_ipc_buffer`]).
     pub(crate) ipc_buffer: AtomicU64,
     /// Reply object slot that identifies the hosted Call currently delivered to this executor.
     /// Zero means no hosted Call is delivered.
@@ -84,9 +91,46 @@ pub(crate) struct ExecutorLocal {
     pub(crate) scratch_base: AtomicU64,
     /// This executor's rewindable allocation lane.
     pub(crate) transient: TransientLane,
-    /// What the service loop's parked-turn owner publishes for readers without its state.
-    pub(crate) parked_turns: ParkedTurnSignals,
+    /// What the service loop's parked-turn owner publishes for readers without its state. One
+    /// set for every executor: a member reads root's fences, never an empty copy of its own.
+    pub(crate) parked_turns: &'static ParkedTurnSignals,
+    /// Built only in this module.
+    _sealed: Sealed,
 }
+
+/// The private witness that a block came from [`ExecutorLocal::root`] or
+/// [`ExecutorLocal::member`].
+struct Sealed;
+
+/// The hosted process an executor's client copies resolve against, and its scratch window.
+/// Process index zero is a real process, so the pair is always named, never defaulted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClientContext {
+    pub(crate) pi: u64,
+    pub(crate) scratch_base: u64,
+}
+
+impl ClientContext {
+    /// Before the first event is admitted, boot work addresses the first hosted process.
+    pub(crate) const BOOT: Self = Self {
+        pi: 0,
+        scratch_base: crate::SMSS_SCRATCH_BASE,
+    };
+}
+
+/// Everything a non-root executor's block is seeded with. Each field must be named: there is
+/// no default, and the IPC buffer cannot be zero.
+pub(crate) struct MemberSeed {
+    /// The VA this executor's TCB is given as its IPC buffer.
+    pub(crate) ipc_buffer: NonZeroU64,
+    /// Its rewindable allocation lane.
+    pub(crate) transient: TransientLane,
+    /// The client it starts serving; each turn installs its own.
+    pub(crate) client: ClientContext,
+}
+
+/// The one set of parked-turn signals. Only root's service-loop owner writes them.
+static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
 
 /// What the service loop's parked-turn owner (`service_sec_image::parked_turns::ParkedTurns`)
 /// publishes for readers outside the service loop. Only that owner writes these words; readers
@@ -193,7 +237,11 @@ impl TransientLane {
         let (start, top) = self.bounds(root_top, root_capacity);
         let used = self.used.load(Ordering::Relaxed);
         let capacity = top - start;
-        let shortfall = |overflow| TransientShortfall { used, overflow, capacity };
+        let shortfall = |overflow| TransientShortfall {
+            used,
+            overflow,
+            capacity,
+        };
         let Some(unrounded) = top.saturating_sub(used).checked_sub(size) else {
             return Err(shortfall(true));
         };
@@ -211,10 +259,20 @@ impl TransientLane {
 }
 
 impl ExecutorLocal {
-    pub(crate) const fn new() -> Self {
+    /// Root's block, the only one whose IPC buffer is published after construction.
+    const fn root() -> Self {
+        Self::seeded(0, TransientLane::root(), ClientContext::BOOT)
+    }
+
+    /// Every other executor's block: a pool member, a typed worker, a fault supervisor.
+    pub(crate) const fn member(seed: MemberSeed) -> Self {
+        Self::seeded(seed.ipc_buffer.get(), seed.transient, seed.client)
+    }
+
+    const fn seeded(ipc_buffer: u64, transient: TransientLane, client: ClientContext) -> Self {
         Self {
             self_anchor: AtomicPtr::new(core::ptr::null_mut()),
-            ipc_buffer: AtomicU64::new(0),
+            ipc_buffer: AtomicU64::new(ipc_buffer),
             reply_main_slot: AtomicU64::new(0),
             scheduler_depth: AtomicU64::new(0),
             receive_depth: AtomicU64::new(0),
@@ -225,17 +283,12 @@ impl ExecutorLocal {
             gui_mouse_message_traces: AtomicU64::new(0),
             explorer_focus_call_traces: AtomicU64::new(0),
             explorer_char_dispatch_traces: AtomicU64::new(0),
-            // Before the first event is admitted, boot work addresses the first hosted process.
-            client_pi: AtomicU64::new(0),
-            scratch_base: AtomicU64::new(crate::SMSS_SCRATCH_BASE),
-            transient: TransientLane::root(),
-            parked_turns: ParkedTurnSignals::new(),
+            client_pi: AtomicU64::new(client.pi),
+            scratch_base: AtomicU64::new(client.scratch_base),
+            transient,
+            parked_turns: &ROOT_PARKED_TURN_SIGNALS,
+            _sealed: Sealed,
         }
-    }
-
-    /// A worker's block whose transient scopes carve only `[top - capacity, top)`.
-    pub(crate) const fn with_private_transient(top: usize, capacity: usize) -> Self {
-        Self { transient: TransientLane::private(top, capacity), ..Self::new() }
     }
 
     /// Prepare the first word before a native SetTLSBase invocation can select this block.
@@ -253,7 +306,14 @@ impl ExecutorLocal {
 const _: () = assert!(core::mem::offset_of!(ExecutorLocal, self_anchor) == 0);
 
 /// The root executor's block.
-static ROOT_EXECUTOR_LOCAL: ExecutorLocal = ExecutorLocal::new();
+static ROOT_EXECUTOR_LOCAL: ExecutorLocal = ExecutorLocal::root();
+
+/// Publish root's IPC buffer from BootInfo. Only root's block is published after construction.
+pub(crate) fn publish_root_ipc_buffer(ipc_buffer: NonZeroU64) {
+    ROOT_EXECUTOR_LOCAL
+        .ipc_buffer
+        .store(ipc_buffer.get(), Ordering::Relaxed);
+}
 
 /// Install an executor-local block on the current root TCB. The invocation updates both the
 /// live FS base and the TCB's saved base, so context switches preserve the same selection.
@@ -301,8 +361,14 @@ pub(crate) fn install_root() -> bool {
     select_current_tcb(&ROOT_EXECUTOR_LOCAL) == 0
 }
 
+/// A second root-shaped block. The FS probe selects it on root's own TCB before boot publishes
+/// anything, so it is seeded exactly as root's block is.
 #[cfg(feature = "executor-local-fs-probe")]
-pub(crate) fn probe_fs_selection(other: &'static ExecutorLocal) -> bool {
+static FS_PROBE_LOCAL: ExecutorLocal = ExecutorLocal::root();
+
+#[cfg(feature = "executor-local-fs-probe")]
+pub(crate) fn probe_fs_selection() -> bool {
+    let other = &FS_PROBE_LOCAL;
     let select_reply = select_current_tcb(other);
     let other_seen = if select_reply == 0 {
         local() as *const ExecutorLocal as u64
@@ -381,6 +447,14 @@ pub(crate) const REPLY_MAIN_SLOT: ReplyMainSlot = ReplyMainSlot;
 mod tests {
     use super::*;
 
+    fn member(transient: TransientLane) -> ExecutorLocal {
+        ExecutorLocal::member(MemberSeed {
+            ipc_buffer: NonZeroU64::new(0x4000_1000).unwrap(),
+            transient,
+            client: ClientContext::BOOT,
+        })
+    }
+
     #[test]
     fn root_and_boxed_probe_place_distinct_self_pointers_at_fs_offset_zero() {
         assert_eq!(core::mem::offset_of!(ExecutorLocal, self_anchor), 0);
@@ -388,14 +462,17 @@ mod tests {
             core::mem::size_of::<AtomicPtr<ExecutorLocal>>(),
             core::mem::size_of::<usize>()
         );
-        let probe = Box::new(ExecutorLocal::new());
+        let probe = Box::new(member(TransientLane::root()));
         unsafe {
             ROOT_EXECUTOR_LOCAL.initialize_self_anchor();
             probe.initialize_self_anchor();
         }
         let root = &ROOT_EXECUTOR_LOCAL as *const ExecutorLocal as *mut ExecutorLocal;
         let probe_address = &*probe as *const ExecutorLocal as *mut ExecutorLocal;
-        assert_eq!(ROOT_EXECUTOR_LOCAL.self_anchor.load(Ordering::Acquire), root);
+        assert_eq!(
+            ROOT_EXECUTOR_LOCAL.self_anchor.load(Ordering::Acquire),
+            root
+        );
         assert_eq!(probe.self_anchor.load(Ordering::Acquire), probe_address);
         assert_ne!(root, probe_address);
     }
@@ -405,18 +482,29 @@ mod tests {
     fn two_worker_blocks_keep_disjoint_transient_lanes() {
         const LANE: usize = 0x1000;
         const ROOT_TOP: usize = 0x10_0000;
-        let first = Box::new(ExecutorLocal::with_private_transient(0x8000, LANE));
-        let second = Box::new(ExecutorLocal::with_private_transient(0x8000 + LANE, LANE));
+        let first = Box::new(member(TransientLane::private(0x8000, LANE)));
+        let second = Box::new(member(TransientLane::private(0x8000 + LANE, LANE)));
         let (first_lane, second_lane) = (&first.transient, &second.transient);
         assert_eq!(first_lane.bounds(ROOT_TOP, LANE), (0x7000, 0x8000));
         assert_eq!(second_lane.bounds(ROOT_TOP, LANE), (0x8000, 0x9000));
         let a = first_lane.carve(ROOT_TOP, LANE, 0x100, 16).unwrap();
         let b = second_lane.carve(ROOT_TOP, LANE, 0x100, 16).unwrap();
-        assert_eq!((a, b), (0x7f00, 0x8f00), "each lane carves from its own top");
+        assert_eq!(
+            (a, b),
+            (0x7f00, 0x8f00),
+            "each lane carves from its own top"
+        );
         // Filling one lane neither spills into nor moves the other's mark.
         assert_eq!(first_lane.carve(ROOT_TOP, LANE, 0xf00, 16), Ok(0x7000));
         let refused = first_lane.carve(ROOT_TOP, LANE, 16, 16).unwrap_err();
-        assert_eq!(refused, TransientShortfall { used: LANE, overflow: false, capacity: LANE });
+        assert_eq!(
+            refused,
+            TransientShortfall {
+                used: LANE,
+                overflow: false,
+                capacity: LANE
+            }
+        );
         assert_eq!(second_lane.used.load(Ordering::Relaxed), 0x100);
         assert_eq!(second_lane.carve(ROOT_TOP, LANE, 0x100, 16), Ok(0x8e00));
         assert_eq!(first_lane.high_water.load(Ordering::Relaxed), LANE);
@@ -425,21 +513,35 @@ mod tests {
 
     #[test]
     fn the_root_block_carves_the_root_reservation() {
-        let root = ExecutorLocal::new();
-        assert_eq!(root.transient.bounds(0x10_0000, 0x1000), (0xf_f000, 0x10_0000));
-        assert_eq!(root.transient.carve(0x10_0000, 0x1000, 0x30, 64), Ok(0xf_ffc0));
-        let overflow = TransientLane::private(0x40, 0x40).carve(0, 0, 0x80, 16).unwrap_err();
-        assert!(overflow.overflow, "a block below address zero is not a lane shortfall");
+        let root = ExecutorLocal::root();
+        assert_eq!(
+            root.transient.bounds(0x10_0000, 0x1000),
+            (0xf_f000, 0x10_0000)
+        );
+        assert_eq!(
+            root.transient.carve(0x10_0000, 0x1000, 0x30, 64),
+            Ok(0xf_ffc0)
+        );
+        let overflow = TransientLane::private(0x40, 0x40)
+            .carve(0, 0, 0x80, 16)
+            .unwrap_err();
+        assert!(
+            overflow.overflow,
+            "a block below address zero is not a lane shortfall"
+        );
     }
 
     #[test]
     fn boxed_worker_keeps_its_self_pointer_when_the_owner_moves() {
-        let worker = Box::new(ExecutorLocal::new());
+        let worker = Box::new(member(TransientLane::root()));
         assert!(worker.self_anchor.load(Ordering::Acquire).is_null());
         unsafe { worker.initialize_self_anchor() };
         let address = &*worker as *const ExecutorLocal as *mut ExecutorLocal;
         let owner = worker;
         assert_eq!(owner.self_anchor.load(Ordering::Acquire), address);
-        assert_eq!(&*owner as *const ExecutorLocal as *mut ExecutorLocal, address);
+        assert_eq!(
+            &*owner as *const ExecutorLocal as *mut ExecutorLocal,
+            address
+        );
     }
 }

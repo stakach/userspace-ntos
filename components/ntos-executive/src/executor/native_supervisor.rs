@@ -181,7 +181,14 @@ impl NativeSupervisorProbe {
                 .map_err(|status| ProbeFailure::at(b"supervisor-sc", status))?,
         );
 
-        let local = try_box(ExecutorLocal::new(), b"supervisor-local-alloc")?;
+        let seed = super::MemberSeed {
+            ipc_buffer: core::num::NonZeroU64::new(self.slot.ipc.base)
+                .ok_or(ProbeFailure::at(b"supervisor-ipc-va", 0))?,
+            // A supervisor runs no transient scope; it keeps the typed workers' lane choice.
+            transient: super::TransientLane::root(),
+            client: super::ClientContext::BOOT,
+        };
+        let local = try_box(ExecutorLocal::member(seed), b"supervisor-local-alloc")?;
         unsafe { local.initialize_self_anchor() };
         self.local = Some(local);
         let base = self
