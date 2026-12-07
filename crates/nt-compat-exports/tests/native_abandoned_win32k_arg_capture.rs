@@ -98,7 +98,7 @@ struct SharedPageClientIdentity { pi: u64, generation: u64 }
 struct SharedPageLeaseIdentity { dispatch: DispatchContext, client: SharedPageClientIdentity }
 
 #[derive(Clone, Copy)]
-pub enum DispatchReturn { HandlerReturned(u64), Refused(u64) }
+pub enum DispatchReturn { HandlerReturned(u64), Refused(u64), NotEntered(u64) }
 
 #[derive(Clone, Copy)]
 struct CompletedWin32kDispatch {
@@ -117,7 +117,13 @@ impl CompletedWin32kDispatch {
 
 impl DispatchReturn {
     fn handler_value(self) -> Option<u64> {
-        match self { Self::HandlerReturned(value) => Some(value), Self::Refused(_) => None }
+        match self { Self::HandlerReturned(value) => Some(value), _ => None }
+    }
+    fn completes(self, result: u64) -> bool {
+        match self {
+            Self::HandlerReturned(value) | Self::NotEntered(value) => value == result,
+            Self::Refused(_) => false,
+        }
     }
 }
 
@@ -150,7 +156,7 @@ mod win32k_bulk_mapping {
         returned: Option<DispatchReturn>, result: u64,
     ) -> bool {
         context.client_generation == generation
-            && matches!(returned, Some(DispatchReturn::HandlerReturned(value)) if value == result)
+            && returned.is_some_and(|returned| returned.completes(result))
     }
 }
 
@@ -164,7 +170,7 @@ mod win32k_arg_capture {
     ) -> Result<(), u32> {
         if !INPUT_LEASE.load(Ordering::SeqCst)
             || exact.is_none_or(|identity| identity.dispatch.dispatch_id != dispatch_id)
-            || !matches!(returned, Some(DispatchReturn::HandlerReturned(value)) if value == result)
+            || !returned.is_some_and(|returned| returned.completes(result))
         { return Err(nt_process::STATUS_INVALID_HANDLE); }
         Ok(())
     }
@@ -220,16 +226,19 @@ fn reset_stages() {
 
 #[test]
 fn exact_abandoned_terminal_retires_input_and_disposes_output_without_client_write() {
-    reset_stages();
-    let result = unsafe {
-        process_abandoned_output(abandoned(), &terminal(Some(DispatchReturn::HandlerReturned(17)), 17, 7))
-    };
-    assert_eq!(result, Ok(()));
-    assert!(!INPUT_LEASE.load(Ordering::SeqCst),
-        "exact abandoned terminal kept an entered ARG capture lease");
-    assert!(!PARKED_OUTPUT.load(Ordering::SeqCst),
-        "exact abandoned terminal kept a captured output plan");
-    assert_eq!(CLIENT_WRITES.load(Ordering::SeqCst), 0);
+    // #670: a provider refusal before the handler is an exact terminal too.
+    for returned in [DispatchReturn::HandlerReturned(17), DispatchReturn::NotEntered(17)] {
+        reset_stages();
+        let result = unsafe {
+            process_abandoned_output(abandoned(), &terminal(Some(returned), 17, 7))
+        };
+        assert_eq!(result, Ok(()));
+        assert!(!INPUT_LEASE.load(Ordering::SeqCst),
+            "exact abandoned terminal kept an entered ARG capture lease");
+        assert!(!PARKED_OUTPUT.load(Ordering::SeqCst),
+            "exact abandoned terminal kept a captured output plan");
+        assert_eq!(CLIENT_WRITES.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]

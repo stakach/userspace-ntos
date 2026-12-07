@@ -225,8 +225,9 @@ impl<const N: usize> ArgSlotPool<N> {
         Ok(())
     }
 
-    /// Retire all slots only after the original handler's exact return was authenticated
-    /// by the native adapter and every output was copied back or captured for copyback.
+    /// Retire all slots only after the original handler's exact return (or the provider's
+    /// refusal before entering it) was authenticated by the native adapter and every output
+    /// was copied back, captured for copyback, or proven never written.
     /// The adapter must pass only a `DispatchReturn` from the physical completion receipt;
     /// constructing `HandlerReturned` from an ordinary result would forfeit authority.
     /// Incomplete, refused, mismatched, or unsettled results retain every entered slot.
@@ -258,7 +259,7 @@ impl<const N: usize> ArgSlotPool<N> {
         if !exact.is_valid() {
             return Err(ArgSlotError::InvalidIdentity);
         }
-        if returned.handler_value() != Some(result) {
+        if !returned.completes(result) {
             return Err(ArgSlotError::UnmatchedReturn);
         }
         if !outputs_settled {

@@ -4,7 +4,7 @@
 //! its caller transfers the complete validated publication into the top lease. The lease is
 //! returned once to the existing durable pending owner; it is not an independent identity cache.
 
-use crate::{CallbackHeader, DispatchContext, DispatchReturn, DispatchReturnReceipt, SharedCallbackPublication};
+use crate::{CallbackHeader, DispatchContext, DispatchReturnReceipt, SharedCallbackPublication};
 
 /// Exact client identity attached to an active win32k dispatch and its shared request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -677,7 +677,8 @@ pub enum SharedPageTerminalContract {
 }
 
 /// A completed SSDT service-wait releases its page only when the matching provider handler
-/// returned. Missing, zeroed, refused, or unauthenticated receipts leave its owner active.
+/// returned, or the provider refused it before entering the handler. Missing, zeroed,
+/// transport-refused, or unauthenticated receipts leave its owner active.
 pub fn completed_pump_page_settlement(
     contract: SharedPageTerminalContract,
     receipt: Option<DispatchReturnReceipt>,
@@ -693,9 +694,7 @@ pub fn completed_pump_page_settlement(
         return SharedPagePumpSettlement::Completed;
     }
     match receipt.map(|receipt| receipt.authenticate(dispatch_id, ssn, result, completed)) {
-        Some(Ok(DispatchReturn::HandlerReturned(value))) if value == result => {
-            SharedPagePumpSettlement::Completed
-        }
+        Some(Ok(returned)) if returned.completes(result) => SharedPagePumpSettlement::Completed,
         _ => SharedPagePumpSettlement::Retained,
     }
 }

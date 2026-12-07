@@ -125,9 +125,11 @@ def prove_recorded_ver_result(interaction, script, log_path, root):
     if not isinstance(filename, str):
         return VisualProof(False, error="completed ver capture receipt absent", fatal=True)
     base = screenshot_name(number, step).removesuffix(".ppm")
+    # A polled ver step names each readiness probe; the passing one is receipted last.
     if (Path(filename).name != filename
             or (filename != base + ".ppm" and not re.fullmatch(
-                re.escape(base) + r"-rearm-[1-9][0-9]*\.ppm", filename))):
+                re.escape(base) + r"(?:-rearm-[1-9][0-9]*)?(?:-probe-[0-9]{2,})?\.ppm",
+                filename))):
         return VisualProof(False, error="ver capture receipt names another frame", fatal=True)
 
     image = Path(root) / filename
@@ -1281,6 +1283,11 @@ def main():
                 "basicproof-readback": lambda name: prove_readonly_attribute(
                     ROOT / name, "basicproof.txt", readonly=True),
             }
+            if any(step.name == "ver" and step.readiness_poll_seconds is not None
+                   for step in interaction_script.steps):
+                # The console can paint the typed command and its result long after
+                # cmd.exe read it (KVM 47830493355); poll the same proof the gate uses.
+                checks["ver"] = lambda name: prove_ver_result(ROOT / name)
             interaction = InteractionRunner(
                 interaction_script, send_input_batches,
                 lambda name: capture_framebuffer(ROOT / name), INTERACTION_LOG,

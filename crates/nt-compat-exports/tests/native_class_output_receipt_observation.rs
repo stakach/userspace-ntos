@@ -35,7 +35,7 @@ fn completion_receipts_use_authenticated_return_and_captured_bytes_before_settle
         && output.contains("fnv1a64"),
         "capture receipt must hash validated retained bytes, including their UTF-16 NUL");
     let terminal = between(TERMINAL, "unsafe fn process_output(", "unsafe fn retire_reply(");
-    let authentication = terminal.find("dispatch.dispatch_return.and_then(")
+    let authentication = terminal.find("returned.completes(dispatch.status)")
         .expect("authenticated physical handler return");
     let capture = terminal.find("class_output_capture_receipt(")
         .expect("existing retained output snapshot");

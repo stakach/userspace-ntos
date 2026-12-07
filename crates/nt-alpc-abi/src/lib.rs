@@ -198,16 +198,9 @@ pub mod opcode {
     pub const ALPC_OP_SEND_RECEIVE: u16 = 0x2304;
     pub const ALPC_OP_DISCONNECT_PORT: u16 = 0x2305;
     pub const ALPC_OP_RECEIVE: u16 = 0x2306;
-    // Port sections / views (defined; server-modeled in the first increment).
-    pub const ALPC_OP_CREATE_PORT_SECTION: u16 = 0x2307;
-    pub const ALPC_OP_DELETE_PORT_SECTION: u16 = 0x2308;
-    pub const ALPC_OP_CREATE_SECTION_VIEW: u16 = 0x2309;
-    pub const ALPC_OP_DELETE_SECTION_VIEW: u16 = 0x230a;
+    // 0x2307-0x230a and 0x230c-0x230d are reserved for port sections and section views,
+    // which will be rebuilt on memory-manager sections mapped into the caller (#657 step 4).
     pub const ALPC_OP_CLOSE_PORT: u16 = 0x230b;
-    // Section-view data plane: write/read bytes THROUGH a mapped view into the
-    // section's shared backing store (the ALPC big-data / WOW64 mechanism).
-    pub const ALPC_OP_WRITE_SECTION_VIEW: u16 = 0x230c;
-    pub const ALPC_OP_READ_SECTION_VIEW: u16 = 0x230d;
     /// Look up the recorded result of one checked port-create invocation.
     pub const ALPC_OP_LOOKUP_CREATE_PORT: u16 = 0x230e;
     /// Close only the result of an exact checked create after caller copyout failed.
@@ -457,52 +450,7 @@ pub struct AlpcAcknowledgeSendReceiveRequest {
     pub invocation: AlpcCheckedInvocation,
 }
 
-/// `ALPC_OP_CREATE_PORT_SECTION` — create a shared-memory section on a port.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct AlpcCreatePortSectionRequest {
-    pub abi_size: u16,
-    pub _reserved: u16,
-    pub flags: u32,
-    pub port_handle: u64,
-    pub section_handle: u64,
-    pub section_size: u64,
-}
-
-/// `ALPC_OP_CREATE_SECTION_VIEW` — map a view of a port section.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct AlpcCreateSectionViewRequest {
-    pub abi_size: u16,
-    pub _reserved: u16,
-    pub flags: u32,
-    pub port_handle: u64,
-    pub alpc_section_handle: u64,
-    pub view_size: u64,
-}
-
-/// `ALPC_OP_WRITE_SECTION_VIEW` / `ALPC_OP_READ_SECTION_VIEW` — transfer bytes
-/// THROUGH a mapped section view into (write) or out of (read) the section's
-/// shared backing store. On a write the payload rides at `data_offset` in the
-/// request frame; on a read `data_len_bytes` bytes are returned in the reply
-/// frame. `view_offset` is the byte offset WITHIN the view.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct AlpcViewIoRequest {
-    pub abi_size: u16,
-    pub _reserved: u16,
-    pub flags: u32,
-    /// The `ViewBase` returned by `ALPC_OP_CREATE_SECTION_VIEW`.
-    pub view_base: u64,
-    /// Byte offset within the view.
-    pub view_offset: u64,
-    /// Where the write payload sits in the request frame (write only).
-    pub data_offset: u32,
-    /// Number of bytes to write (from the request frame) or read (into the reply).
-    pub data_len_bytes: u32,
-}
-
-/// `ALPC_OP_DISCONNECT_PORT` / `ALPC_OP_CLOSE_PORT` / `ALPC_OP_DELETE_*` —
+/// `ALPC_OP_DISCONNECT_PORT` / `ALPC_OP_CLOSE_PORT` —
 /// tear-down ops keyed by a single handle/id.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -510,7 +458,7 @@ pub struct AlpcHandleRequest {
     pub abi_size: u16,
     pub _reserved: u16,
     pub flags: u32,
-    /// A port handle, connection id, section handle, or view base per the op.
+    /// A port handle or connection id per the op.
     pub handle: u64,
 }
 
@@ -592,9 +540,6 @@ const _: () = {
     assert!(size_of::<AlpcConnectPortAuthorizedRequest>() == 184);
     assert!(size_of::<AlpcAcceptConnectCheckedRequest>() == 88);
     assert!(size_of::<AlpcSendReceiveCheckedRequest>() == 88);
-    assert!(size_of::<AlpcCreatePortSectionRequest>() == 32);
-    assert!(size_of::<AlpcCreateSectionViewRequest>() == 32);
-    assert!(size_of::<AlpcViewIoRequest>() == 32);
     assert!(size_of::<AlpcHandleRequest>() == 16);
     assert!(size_of::<AlpcQueryDeliveredSenderRequest>() == 40);
     assert!(size_of::<AlpcDeliveredSenderInfo>() == 56);

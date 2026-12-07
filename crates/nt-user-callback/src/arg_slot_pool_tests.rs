@@ -158,3 +158,16 @@ fn exact_terminal_preflight_keeps_entered_slot_until_output_is_disposed() {
     slots.complete(live, returned, 17, true).unwrap();
     assert!(!slots.owns(lease, outer));
 }
+
+/// #670: a provider that refused the dispatch before its handler never read the slot.
+#[test]
+fn a_dispatch_the_provider_never_entered_releases_its_slot() {
+    let mut slots = ArgSlotPool::<1>::new();
+    let outer = owner(95, 1);
+    slots.reserve(outer).unwrap();
+    let live = entered(outer, 7);
+    slots.enter(outer, live).unwrap();
+    assert!(slots.complete(live, DispatchReturn::NotEntered(0xC000_000D), 0xC000_000C, true).is_err());
+    slots.complete(live, DispatchReturn::NotEntered(0xC000_000D), 0xC000_000D, true).unwrap();
+    slots.reserve(owner(96, 1)).expect("the never-entered dispatch released its slot");
+}
