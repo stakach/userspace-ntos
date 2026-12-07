@@ -13,14 +13,50 @@ PROBES = (
 )
 
 
+TIMER_WORKER_PASS = b"[executor-timer-worker] PASS slot=2 supervisor=2"
+DELAY_PARKED = re.compile(rb"\[delay-route\] parked pi=[0-9]+ tid=[0-9]+ n=[0-9]+")
+DELAY_SETTLED = re.compile(
+    rb"\[delay-route\] pi=[0-9]+ pid=[0-9]+ tid=[0-9]+ badge=[0-9]+ seq=[0-9]+ "
+    rb"status=0x0 latency_100ns=[0-9]+"
+)
+
+
+def verify_delay_route(lines):
+    """NtDelayExecution parks in CALLS and settles through the slot-2 timer worker."""
+    errors = []
+    worker = [index for index, line in enumerate(lines) if line == TIMER_WORKER_PASS]
+    parked = [index for index, line in enumerate(lines) if DELAY_PARKED.fullmatch(line)]
+    settled = [index for index, line in enumerate(lines) if DELAY_SETTLED.fullmatch(line)]
+    if any(line.startswith(b"[executor-timer-worker] FAIL") for line in lines):
+        errors.append("timer worker reported a native refusal")
+    if len(worker) != 1:
+        errors.append("delay route needs one exact slot-2 timer worker proof")
+    if not parked:
+        errors.append("no NtDelayExecution parked in its CALLS row")
+    elif worker and not worker[0] < parked[0]:
+        errors.append("a delay parked before the timer worker passed")
+    if not settled:
+        errors.append("no parked delay settled through the timer worker")
+    elif parked and not parked[0] < settled[0]:
+        errors.append("a delay settled before any park")
+    if any(line.startswith(b"[delay-route] FAIL") for line in lines):
+        errors.append("delay route reported a retained failure")
+    if any(b"rejected-reply-retained" in line or b"delay-route-retained" in line
+           for line in lines):
+        errors.append("the service loop exited on a retained hosted Reply")
+    return errors
+
+
 def verify_probe_markers(log: bytes, *, require_passive=False, require_supervisor=False,
-                         require_processor_route=False, require_timer_worker=False):
+                         require_processor_route=False, require_timer_worker=False,
+                         require_delay_route=False):
     """Return failures; a later PASS cannot erase a prior refusal in this boot."""
     required = PROBES if require_supervisor else PROBES[:1] if require_passive else ()
-    if not required and not require_processor_route and not require_timer_worker:
+    if (not required and not require_processor_route and not require_timer_worker
+            and not require_delay_route):
         return []
     lines = [line.strip() for line in log.splitlines()]
-    errors = []
+    errors = verify_delay_route(lines) if require_delay_route else []
     pass_positions = []
     for name, marker in required:
         if any(line.startswith(marker + b" FAIL") for line in lines):
@@ -34,7 +70,7 @@ def verify_probe_markers(log: bytes, *, require_passive=False, require_superviso
         errors.append("native executor proofs appeared out of order")
     if require_timer_worker:
         timer_marker = b"[executor-timer-worker]"
-        timer_pass = timer_marker + b" PASS slot=2 supervisor=2"
+        timer_pass = TIMER_WORKER_PASS
         timer_positions = [index for index, line in enumerate(lines) if line == timer_pass]
         if any(line.startswith(timer_marker + b" FAIL") for line in lines):
             errors.append("timer worker reported a native refusal")
@@ -106,6 +142,7 @@ def main(argv=None):
     parser.add_argument("--require-supervisor", action="store_true")
     parser.add_argument("--require-processor-route", action="store_true")
     parser.add_argument("--require-timer-worker", action="store_true")
+    parser.add_argument("--require-delay-route", action="store_true")
     args = parser.parse_args(argv)
     try:
         log = args.log.read_bytes()
@@ -117,6 +154,7 @@ def main(argv=None):
         require_supervisor=args.require_supervisor,
         require_processor_route=args.require_processor_route,
         require_timer_worker=args.require_timer_worker,
+        require_delay_route=args.require_delay_route,
     )
     for error in errors:
         print(f"native executor proof: {error}", file=sys.stderr)
