@@ -168,7 +168,7 @@ exports would create unsafe cleanup and refcount behavior.
 
 | group | count | required contract |
 |---|---:|---|
-| `C2-integer` | 11 | Secure conversions validate destination/radix, clear writable output on failure, handle exact signed minima, and distinguish invalid from range. `_wcstoi64` handles base 0/2..36, whitespace/sign/prefix/end, saturation, and per-thread errno. |
+| `C2-integer` | 11 | Implemented. Secure conversions leave a null or zero-sized destination untouched (`EINVAL`), clear `str[0]` for an invalid radix (`EINVAL`), and on `ERANGE` store the reversed low digits after the sign slot before clearing `str[0]`, as Wine's Windows-verified msvcrt tests and the ReactOS CRT do. `_wcstoi64` shares `_wcstoui64`'s scan: invalid bases leave `endptr` untouched, Wine's Unicode zero blocks fold to digits, whitespace follows this DLL's `iswspace`, and overflow saturates toward the sign. Like Wine's ntdll and ReactOS' `_LIBCNT_` build, the ntdll forms do not write `errno`. |
 | `C3-path-case` | 8 | Validate every pointer/size pair, plan before publishing, clear all supplied outputs on split failure, insert path punctuation exactly, and require a NUL within bounded case-conversion input. |
 | `C4-printf` | 12 | Use `nt-printf` and a real scanner. Counts exclude NUL; secure forms clear and return -1 on overflow, support `_TRUNCATE`, and preserve exact varargs. Scanner supports width, suppression, bases, lengths, `%c/%s/%[]/%n`, assignment count, and EOF. |
 | `C5-classify` | 4 | Return matching C1 masks (not normalized one) except boolean `iswascii`; zero for unsupported/nonmatching input. |

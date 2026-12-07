@@ -246,7 +246,7 @@ type PCUnicodeString = *const UnicodeString;
 ///
 /// # Safety
 /// `p` must be null or a valid, NUL-terminated UTF-16 string.
-unsafe fn wcslen_raw(p: *const u16) -> usize {
+pub(crate) unsafe fn wcslen_raw(p: *const u16) -> usize {
     if p.is_null() {
         return 0;
     }
@@ -8837,23 +8837,6 @@ pub unsafe extern "C" fn wcstoul(s: *const u16, endptr: *mut *mut u16, base: i32
         unsafe { *endptr = s.add(n) as *mut u16 };
     }
     v
-}
-
-/// `_wcstoui64(const wchar_t* s, wchar_t** endptr, int base) -> u64`.
-///
-/// # Safety
-/// `s` NUL-terminated; `endptr` null or writable.
-#[export_name = "_wcstoui64"]
-pub unsafe extern "C" fn wcstoui64(s: *const u16, endptr: *mut *mut u16, base: i32) -> u64 {
-    // SAFETY: caller contract.
-    let n = unsafe { wcslen_raw(s) };
-    let ws = unsafe { core::slice::from_raw_parts(s, n) };
-    let (value, consumed) = nt_ntdll::crt::wcstoui64(ws, base as u32);
-    if !endptr.is_null() {
-        // SAFETY: endptr writable per the contract.
-        unsafe { *endptr = s.add(consumed) as *mut u16 };
-    }
-    value
 }
 
 unsafe fn write_narrow_ascii(buf: *mut u8, bytes: &[u8]) -> *mut u8 {
@@ -30295,7 +30278,6 @@ pub unsafe extern "C" fn export_anchor() {
         strtoul as *const () as usize,
         wcstol as *const () as usize,
         wcstoul as *const () as usize,
-        wcstoui64 as *const () as usize,
         itoa as *const () as usize,
         ltoa as *const () as usize,
         ultoa as *const () as usize,
