@@ -90,6 +90,10 @@ pub mod crt_state;
 /// Raw-array CRT sorting and binary search, plain and secure.
 pub mod crt_sort;
 
+/// Full DOS path names, the SearchPath/exe search strings and the search-path mode.
+#[cfg(target_arch = "x86_64")]
+pub mod rtl_search_path;
+
 /// Intrusive dynamic hash-table ABI with process-heap-owned buckets.
 pub mod hash_table;
 
