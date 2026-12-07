@@ -9,6 +9,7 @@
 use std::process::Command;
 
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const MODEL: [&str; 1] = [include_str!("../../nt-component-suspension/src/root_child_turn.rs")];
@@ -125,6 +126,10 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     fixture.push_str("}\n");
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
+        fixture.push('\n');
+    }
+    for declaration in ["pub(crate) struct ParkedTurnSignals", "impl ParkedTurnSignals"] {
+        fixture.push_str(&item(LOCAL, declaration));
         fixture.push('\n');
     }
     fixture.push_str(&parked_owner());

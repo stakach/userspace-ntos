@@ -26,29 +26,6 @@ pub(super) type RootQueuedCallbackTurn = nt_component_suspension::RootChildTurn<
     Vec<crate::spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress>,
 >;
 
-/// What [`ParkedTurns`] publishes for readers outside the service loop. The fields are private
-/// to this file, so the owner is their only writer; a deadline of `u64::MAX` means no retry is
-/// armed, and the PIT stays one-shot and idle without retained work.
-pub(crate) struct ParkedTurnSignals {
-    add_device_exclusive: AtomicBool,
-    queued_callback_exclusive: AtomicBool,
-    /// A wake request only. The exact batch reservation remains the sole parent authority.
-    add_device_retry_deadline: AtomicU64,
-    /// A wake request only; neither the timer nor another Call may replace the callback owner.
-    queued_callback_retry_deadline: AtomicU64,
-}
-
-impl ParkedTurnSignals {
-    pub(crate) const fn new() -> Self {
-        Self {
-            add_device_exclusive: AtomicBool::new(false),
-            queued_callback_exclusive: AtomicBool::new(false),
-            add_device_retry_deadline: AtomicU64::new(u64::MAX),
-            queued_callback_retry_deadline: AtomicU64::new(u64::MAX),
-        }
-    }
-}
-
 /// A copy of the published parked-turn state. It grants no authority over either turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ParkedTurnSnapshot {
