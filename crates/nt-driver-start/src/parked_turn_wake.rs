@@ -151,6 +151,11 @@ pub enum ParkedWait {
     /// yet ready). Each refusal is root state, released only while the root handles an event:
     /// the turn's pass retries once after every root event, so that event is its wake.
     RestoreRetry,
+    /// A parked AddDevice's parent restore (`ParkedAddDeviceDisposition::RetryParent`) was
+    /// refused with no effect. Like a queued callback's restore retry, every refusal is root
+    /// state released only while the root handles an event; the root's maintenance runs the
+    /// AddDevice pass, which redrives the selected parent, at the start of every turn.
+    ParentRetry,
 }
 
 /// The lifecycle states of a parked turn.
@@ -189,7 +194,8 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             ParkedWait::ChildCall
             | ParkedWait::Irq
             | ParkedWait::RetainedOwner
-            | ParkedWait::RestoreRetry,
+            | ParkedWait::RestoreRetry
+            | ParkedWait::ParentRetry,
         ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
         ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {

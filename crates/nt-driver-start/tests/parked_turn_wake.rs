@@ -6,7 +6,7 @@ use nt_driver_start::{
     WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 11] = [
+const WAITS: [ParkedWait; 12] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
@@ -18,6 +18,7 @@ const WAITS: [ParkedWait; 11] = [
     ParkedWait::BusyLaneCall,
     ParkedWait::RetainedOwner,
     ParkedWait::RestoreRetry,
+    ParkedWait::ParentRetry,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -58,6 +59,16 @@ fn no_parked_turn_state_is_strandable() {
 fn a_restore_retry_wakes_on_the_next_root_event() {
     assert_eq!(
         parked_turn_wake(ParkedTurnState::Parked(ParkedWait::RestoreRetry)),
+        Some(TurnWake::Endpoint)
+    );
+}
+
+/// KVM 47825354837 (main): a parked AddDevice refused its parent restore on every pass. Without
+/// main's 100 ms shot (#382 step D), only the next root event may retry it, never a timer.
+#[test]
+fn an_add_device_parent_retry_wakes_on_the_next_root_event() {
+    assert_eq!(
+        parked_turn_wake(ParkedTurnState::Parked(ParkedWait::ParentRetry)),
         Some(TurnWake::Endpoint)
     );
 }
