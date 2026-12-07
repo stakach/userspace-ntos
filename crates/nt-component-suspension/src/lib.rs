@@ -99,6 +99,12 @@ mod hosted_work_queue_claims;
 pub use hosted_work_queue_claims::{
     HostedWorkQueueClaims, HostedWorkQueueClaimsError, HostedWorkQueueWorker,
 };
+mod queued_callback_continuation;
+pub use queued_callback_continuation::{
+    queued_callback_lane_admission, queued_callback_row_fenced, queued_callback_rows_unsettled,
+    select_queued_callback_row, QueuedCallbackContinuation, QueuedCallbackLaneAdmission,
+    QueuedCallbackOccupancy,
+};
 mod hosted_work_queue_admission;
 pub use hosted_work_queue_admission::{
     HostedWorkQueueAdmission, HostedWorkQueueAdmissionError, HostedWorkQueueCursors,

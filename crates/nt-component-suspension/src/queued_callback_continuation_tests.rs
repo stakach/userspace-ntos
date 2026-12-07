@@ -1,0 +1,121 @@
+use super::*;
+use QueuedCallbackOccupancy::{Absent, Parked, Quarantined, Resuming};
+
+/// A pump with a physical Reply and a parked parent, neither copyable.
+#[derive(Debug, Eq, PartialEq)]
+struct Pump {
+    reply: u64,
+    parent: Option<alloc::boxed::Box<u64>>,
+}
+
+/// The authenticated witness at quarantine: claim generation, lane, epoch and Reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Witness {
+    sequence: u64,
+    lane: u32,
+    generation: u64,
+    epoch: u64,
+    reply: u64,
+}
+
+const WITNESS: Witness = Witness { sequence: 5, lane: 2, generation: 7, epoch: 41, reply: 79 };
+
+fn pump() -> Pump { Pump { reply: 79, parent: Some(alloc::boxed::Box::new(3)) } }
+
+fn quarantined() -> QueuedCallbackContinuation<Pump, Witness> {
+    let mut row = QueuedCallbackContinuation::new();
+    row.retain(pump()).unwrap();
+    let resumed = row.begin_resume().expect("parked pump");
+    row.quarantine_resume(resumed, WITNESS).unwrap();
+    row
+}
+
+#[test]
+fn quarantined_row_retains_its_pump_reply_parent_and_witness() {
+    let row = quarantined();
+    assert_eq!(row.occupancy(), Quarantined);
+    assert_eq!(row.quarantine_witness(), Some(&WITNESS));
+    match &row {
+        QueuedCallbackContinuation::Quarantined { pump, witness } => {
+            assert_eq!(pump.reply, 79, "the physical Reply stays with the row");
+            assert_eq!(pump.parent.as_deref(), Some(&3), "the parked parent stays owned");
+            assert_eq!(witness.reply, pump.reply);
+        }
+        other => panic!("not quarantined: {other:?}"),
+    }
+}
+
+#[test]
+fn quarantined_row_has_no_redispatch_retry_or_release_path() {
+    let mut row = quarantined();
+    assert!(row.parked().is_none(), "the root is never offered a quarantined pump");
+    assert!(row.begin_resume().is_none(), "no resume or retry can take the pump");
+    assert_eq!(row.occupancy(), Quarantined, "a refused resume leaves the row unchanged");
+    let stale = Pump { reply: 80, parent: None };
+    assert_eq!(row.retain(stale), Err(Pump { reply: 80, parent: None }),
+        "a second callback entry cannot replace the retained pump");
+    assert!(row.settle_resume(Pump { reply: 81, parent: None }).is_err());
+    let foreign = Witness { sequence: 6, ..WITNESS };
+    assert!(row.quarantine_resume(Pump { reply: 82, parent: None }, foreign).is_err(),
+        "a foreign generation cannot overwrite the recorded witness");
+    assert_eq!(row.quarantine_witness(), Some(&WITNESS));
+    assert!(!row.is_resuming());
+}
+
+#[test]
+fn only_a_resuming_row_can_enter_quarantine() {
+    let mut absent: QueuedCallbackContinuation<Pump, Witness> = QueuedCallbackContinuation::new();
+    assert!(absent.quarantine_resume(pump(), WITNESS).is_err(), "nothing was entered");
+    let mut parked = QueuedCallbackContinuation::new();
+    parked.retain(pump()).unwrap();
+    assert!(parked.quarantine_resume(Pump { reply: 1, parent: None }, WITNESS).is_err(),
+        "a parked row's pump is not the resume's result");
+    assert_eq!(parked.parked().map(|pump| pump.reply), Some(79));
+}
+
+#[test]
+fn quarantined_row_leaves_lifo_selection() {
+    // Index, sequence, occupancy.
+    assert_eq!(select_queued_callback_row([(2, 5, Quarantined)]), None);
+    assert_eq!(
+        select_queued_callback_row([(2, 5, Quarantined), (4, 9, Parked)]),
+        Some(4),
+        "a newer callback on another lane is driven while the quarantined row stays retained"
+    );
+    assert_eq!(select_queued_callback_row([(2, 5, Quarantined), (4, 9, Resuming)]), None);
+    assert_eq!(select_queued_callback_row([(4, 9, Parked), (1, 3, Absent)]), Some(4));
+}
+
+#[test]
+fn quarantined_row_fences_only_older_rows() {
+    let rows = [(3, Parked), (5, Quarantined), (9, Parked)];
+    assert!(queued_callback_row_fenced(rows, 3), "an older row is physically beneath it");
+    assert!(!queued_callback_row_fenced(rows, 9), "a newer row is not ordered behind it");
+    assert_eq!(
+        select_queued_callback_row([(1, 3, Parked), (2, 5, Quarantined)]),
+        None,
+        "an older row cannot overtake the quarantined newer one"
+    );
+    assert!(!queued_callback_row_fenced([(5, Quarantined), (3, Absent)], 5),
+        "the quarantined row itself has nothing newer");
+}
+
+#[test]
+fn quarantined_row_is_excluded_from_the_unsettled_predicate() {
+    assert!(!queued_callback_rows_unsettled([Quarantined, Absent]),
+        "a quarantined row no longer owns the root");
+    assert!(queued_callback_rows_unsettled([Quarantined, Parked]));
+    assert!(queued_callback_rows_unsettled([Resuming]));
+    assert!(!queued_callback_rows_unsettled([Absent]));
+}
+
+#[test]
+fn quarantined_lane_is_fenced_without_suspending_other_lanes() {
+    assert_eq!(queued_callback_lane_admission(None), QueuedCallbackLaneAdmission::Admit);
+    assert_eq!(queued_callback_lane_admission(Some(Quarantined)), QueuedCallbackLaneAdmission::Fenced,
+        "its own provider claims nothing new, but the drain continues to other lanes");
+    for owner in [Absent, Parked, Resuming] {
+        assert_eq!(queued_callback_lane_admission(Some(owner)),
+            QueuedCallbackLaneAdmission::SettleFirst);
+    }
+}
