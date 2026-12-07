@@ -311,14 +311,12 @@ pub(crate) unsafe fn begin_connect(handler: &mut ExecNtHandler,
     args: [u64; 11]) -> Result<(), u32> {
     if lpc_client().is_none() { return Err(STATUS_DEVICE_NOT_READY); }
     let caller = caller(handler)?;
-    let handler_ptr: *mut ExecNtHandler = handler;
-    let captured = nt_alpc_native_later::capture_connect_port(args,
-        |address, out| {
-            // The port name can live in an unresident, dynamically mapped SEC_IMAGE view.
-            let pi = (*handler_ptr).pi;
-            (*handler_ptr).process_memory_read_status(pi, address, out).is_ok()
-        },
-        |address, len| (*handler_ptr).probe_user_output(address, len))?;
+    // The port name can live in an unresident, dynamically mapped SEC_IMAGE view.
+    let captured = handler.capture_client(|memory| {
+        nt_alpc_native_later::capture_connect_port(args,
+            |address, out| nt_security::ClientMemory::read(memory, address, out),
+            |address, len| memory.probe_output(address, len))
+    })?;
     if captured.timeout.is_some() || captured.send_attributes.is_some()
     { return Err(STATUS_NOT_SUPPORTED); }
     // A required server SID is an authorization condition on the exact
@@ -372,14 +370,13 @@ pub(crate) unsafe fn begin_accept(handler: &mut ExecNtHandler,
     if handler.pi == 10 { print_str(b"[alpc-accept-diag] lsass ingress\n"); }
     if lpc_client().is_none() { return Err(STATUS_DEVICE_NOT_READY); }
     let caller = caller(handler)?;
-    let mut connection_id = [0u8; 4];
     let id_address = args[6].checked_add(24).ok_or(STATUS_INVALID_PARAMETER)?;
-    if !handler.xas_read(id_address, &mut connection_id) { return Err(STATUS_ACCESS_VIOLATION); }
-    let handler_ptr: *mut ExecNtHandler = handler;
-    let mut captured = nt_alpc_native_later::capture_accept_connect(args,
-        u32::from_le_bytes(connection_id),
-        |address, out| (*handler_ptr).xas_read(address, out),
-        |address, len| (*handler_ptr).probe_user_output(address, len))?;
+    let connection_id = handler.capture_user_u32(id_address)?;
+    let mut captured = handler.capture_client(|memory| {
+        nt_alpc_native_later::capture_accept_connect(args, connection_id,
+            |address, out| nt_security::ClientMemory::read(memory, address, out),
+            |address, len| memory.probe_output(address, len))
+    })?;
     if handler.pi == 10 { print_str(b"[alpc-accept-diag] captured id="); print_hex(captured.connection_id); print_str(b"\n"); }
     let handle_caller = handler.native_handle_caller(nt_syscall::ProcessorMode::UserMode)?;
     let listen = handler.pm.lookup_native_alpc_port(handle_caller,

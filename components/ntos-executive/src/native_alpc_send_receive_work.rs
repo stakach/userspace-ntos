@@ -195,12 +195,13 @@ pub(crate) unsafe fn begin(handler: &mut ExecNtHandler, args: [u64; 8]) -> Resul
         .filter(|tcb| *tcb != 0).ok_or(STATUS_INVALID_HANDLE)?;
     let thread_generation = handler.native_alpc_thread_generation(process, thread)?;
     let caller = NativeCaller { process, thread, generation, thread_generation, badge, tcb };
-    let handler_ptr: *mut ExecNtHandler = handler;
-    let mut captured = nt_alpc_native_later::capture_send_wait_receive(
-        args,
-        |address, out| (*handler_ptr).xas_read(address, out),
-        |address, len| (*handler_ptr).probe_user_output(address, len),
-    )?;
+    let mut captured = handler.capture_client(|memory| {
+        nt_alpc_native_later::capture_send_wait_receive(
+            args,
+            |address, out| nt_security::ClientMemory::read(memory, address, out),
+            |address, len| memory.probe_output(address, len),
+        )
+    })?;
     // Relative (negative) or absolute NT time; zero polls once.
     let deadline = nt_time::Deadline::from_nt_timeout(captured.timeout, nt_time_snapshot());
     let target_capacity = captured.receive.as_ref().map_or(0, |target| target.capacity);

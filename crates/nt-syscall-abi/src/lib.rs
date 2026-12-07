@@ -331,13 +331,16 @@ impl SyscallRetryReply {
     }
 }
 
-/// Address of the two-byte `syscall` instruction that returned to `resume_ip`, given the bytes
-/// read from just before it. Any other instruction cannot be reissued by rewinding.
-pub const fn unknown_syscall_retry_ip(resume_ip: u64, instruction: [u8; 2]) -> Option<u64> {
-    if instruction[0] != 0x0f || instruction[1] != 0x05 {
-        return None;
-    }
-    resume_ip.checked_sub(2)
+/// Length of `syscall` (0F 05). On x86_64 the kernel raises an UnknownSyscall fault only from
+/// its SYSCALL entry, so this is the entry instruction of every unknown-syscall ingress.
+pub const SYSCALL_INSTRUCTION_LENGTH: u64 = 2;
+
+/// Address of the `syscall` instruction that returned to `resume_ip`, for a reissue. Like a
+/// ReactOS trap handler rewinding by its trap instruction's architectural length, the entry
+/// kind fixes the length: no user memory is read, so a trimmed code page cannot fail a valid
+/// call. `None` only for a frame no SYSCALL could have produced.
+pub const fn unknown_syscall_retry_ip(resume_ip: u64) -> Option<u64> {
+    resume_ip.checked_sub(SYSCALL_INSTRUCTION_LENGTH)
 }
 
 /// Resume coordinates retained for deferred syscall and callback handling.

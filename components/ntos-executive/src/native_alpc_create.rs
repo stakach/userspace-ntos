@@ -188,11 +188,13 @@ impl crate::ExecNtHandler {
             .filter(|generation| *generation != 0)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         let output_valid = self.probe_user_output(args[0], 8);
-        let mut captured = nt_alpc_native_capture::capture(
-            args,
-            |address, out| self.xas_read(address, out),
-            |_, _| output_valid,
-        )?;
+        let mut captured = self.capture_client(|memory| {
+            nt_alpc_native_capture::capture(
+                args,
+                |address, out| nt_security::ClientMemory::read(memory, address, out),
+                |_, _| output_valid,
+            )
+        })?;
         if let Some(creator) = captured.security_descriptor_bytes.as_deref() {
             let primary = self.pm.process_primary_token(process_id as nt_process::ProcessId)
                 .ok_or(STATUS_INVALID_HANDLE)?;

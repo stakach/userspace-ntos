@@ -599,10 +599,11 @@ fn unknown_syscall_retry_reply_restores_the_frame_at_the_syscall_instruction() {
 }
 
 #[test]
-fn unknown_syscall_retry_ip_requires_the_syscall_instruction() {
-    assert_eq!(unknown_syscall_retry_ip(0x1002, [0x0f, 0x05]), Some(0x1000));
-    assert_eq!(unknown_syscall_retry_ip(0x1002, [0xcd, 0x2e]), None);
-    assert_eq!(unknown_syscall_retry_ip(1, [0x0f, 0x05]), None);
+fn unknown_syscall_retry_ip_rewinds_by_the_syscall_instruction_length() {
+    // The UnknownSyscall entry is SYSCALL (0F 05): the rewind is architectural, not read.
+    assert_eq!(SYSCALL_INSTRUCTION_LENGTH, 2);
+    assert_eq!(unknown_syscall_retry_ip(0x1002), Some(0x1000));
+    assert_eq!(unknown_syscall_retry_ip(1), None);
 }
 
 #[test]

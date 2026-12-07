@@ -12651,7 +12651,6 @@ pub(crate) unsafe fn service_sec_image(
             census_prev_t,
             census_prev_badge,
             alpc_create_ingress_trace: AtomicU64::new(0),
-            alpc_send_ingress_trace: AtomicU64::new(0),
         },
     };
     while loop_body::turn(&mut lp).is_continue() {}

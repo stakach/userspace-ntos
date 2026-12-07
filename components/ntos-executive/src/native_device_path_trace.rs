@@ -94,7 +94,7 @@ pub(crate) struct StagedCreate {
 /// Name a staged pended CREATE. One opened relative to a RootDirectory handle is traced on its
 /// own per-File budget from here to its final reply.
 pub(crate) fn staged_create(
-    handler: &ExecNtHandler,
+    handler: &mut ExecNtHandler,
     service: Option<NativeService>,
     args: &[u64],
     generation: Option<u64>,
@@ -103,10 +103,10 @@ pub(crate) fn staged_create(
         return None;
     }
     let file = handler.pending_file_io_transfer?.route.hosted_file_id().unwrap_or(0);
-    let mut header = [0u8; 0x10];
     let root = args.get(2)
-        .filter(|&&attributes| attributes != 0 && unsafe { handler.xas_read(attributes, &mut header) })
-        .map_or(0, |_| u64::from_le_bytes(header[8..16].try_into().unwrap()));
+        .filter(|&&attributes| attributes != 0)
+        .and_then(|&attributes| unsafe { handler.inspect_user::<0x10>(attributes) }.ok())
+        .map_or(0, |header| u64::from_le_bytes(header[8..16].try_into().unwrap()));
     if root != 0 && file != 0 {
         // SAFETY: only the single root dispatch executor records this trace.
         unsafe {
@@ -119,22 +119,21 @@ pub(crate) fn staged_create(
 }
 
 /// The object name and root of an OBJECT_ATTRIBUTES in the caller, up to 96 UTF-16 units.
-unsafe fn object_name(handler: &ExecNtHandler, attributes: u64, out: &mut [u16; 96]) -> Option<(u64, usize)> {
-    let mut header = [0u8; 0x18];
-    if attributes == 0 || !handler.xas_read(attributes, &mut header) {
+unsafe fn object_name(handler: &mut ExecNtHandler, attributes: u64, out: &mut [u16; 96]) -> Option<(u64, usize)> {
+    if attributes == 0 {
         return None;
     }
+    let header = handler.inspect_user::<0x18>(attributes).ok()?;
     let root = u64::from_le_bytes(header[8..16].try_into().unwrap());
     let name = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let mut string = [0u8; 16];
-    if name == 0 || !handler.xas_read(name, &mut string) {
+    let Some(string) = (name != 0).then(|| handler.inspect_user::<16>(name).ok()).flatten() else {
         return Some((root, 0));
-    }
+    };
     let length = (u16::from_le_bytes([string[0], string[1]]) / 2) as usize;
     let buffer = u64::from_le_bytes(string[8..16].try_into().unwrap());
     let units = length.min(out.len());
     let mut bytes = [0u8; 192];
-    if buffer == 0 || !handler.xas_read(buffer, &mut bytes[..units * 2]) {
+    if buffer == 0 || handler.inspect_user_into(buffer, &mut bytes[..units * 2]).is_err() {
         return Some((root, 0));
     }
     for (index, unit) in out.iter_mut().take(units).enumerate() {
@@ -152,7 +151,7 @@ fn is_device_path(name: &[u16]) -> bool {
 }
 
 pub(crate) fn record(
-    handler: &ExecNtHandler,
+    handler: &mut ExecNtHandler,
     service: Option<NativeService>,
     args: &[u64],
     pi: usize,

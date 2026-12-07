@@ -175,17 +175,11 @@ impl ExecNtHandler {
         );
         waiter.transfer_parameters = self.current_file_transfer_parameters;
         waiter.transfer_event = self.current_file_transfer_event;
-        // Capture before counting contention: copyin can re-enter the executive. A bad retry
-        // frame matters only if this acquisition actually needs to park.
+        // A bad retry frame matters only if this acquisition actually needs to park.
         let retry_ip = if waiter.native_call_transport {
             Ok(0)
         } else {
-            let mut instruction = [0u8; 2];
-            waiter.resume_ip.checked_sub(2)
-                .filter(|ip| self.xas_read(*ip, &mut instruction))
-                .and_then(|_| nt_syscall_abi::unknown_syscall_retry_ip(
-                    waiter.resume_ip, instruction))
-                .ok_or(STATUS_ACCESS_VIOLATION)
+            nt_syscall_abi::unknown_syscall_retry_ip(waiter.resume_ip).ok_or(STATUS_ACCESS_VIOLATION)
         };
         if self.owned_file_io_mode(wait_route).map(|mode| mode.is_synchronous()) != Ok(mode.is_synchronous()) {
             assert!((&mut *core::ptr::addr_of_mut!(SYNCHRONOUS_FILE_WAITERS))

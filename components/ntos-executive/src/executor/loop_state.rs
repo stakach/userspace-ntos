@@ -95,9 +95,8 @@ pub(super) struct Diag {
     /// between two consecutive loop tops to the badge that was serviced in between.
     pub(super) census_prev_t: u64,
     pub(super) census_prev_badge: usize,
-    /// Print budgets of the ALPC create and send ingress traces.
+    /// Print budget of the ALPC create ingress trace.
     pub(super) alpc_create_ingress_trace: AtomicU64,
-    pub(super) alpc_send_ingress_trace: AtomicU64,
 }
 
 /// The event being served: the badge and message registers of the last receive.
