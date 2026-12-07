@@ -398,16 +398,15 @@ pub(super) unsafe fn park_queued_callback_root_receive(
             return QueuedCallbackPark::Turn(Turn::Exit);
         }
     };
-    if !ensure_queued_callback_root_turn(&mut ingress.root_queued_callback_turn, &permit) {
+    if !ensure_queued_callback_root_turn(&mut ingress.parked_turns, &permit) {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;
         exit.record(b"queued-callback-owner-changed");
         return QueuedCallbackPark::Turn(Turn::Exit);
     }
-    ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(true, Ordering::Release);
     if !*root_event_consumed {
         if badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0 {
-            let turn = ingress.root_queued_callback_turn.last_mut()
+            let turn = ingress.parked_turns.queued_callback_top_mut()
                 .expect("queued callback turn");
             if service_parked_queued_callback_notification(msg.badge).is_err() {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -437,7 +436,7 @@ pub(super) unsafe fn park_queued_callback_root_receive(
                     .is_ok()
             } else {
                 retain_parked_queued_callback_ingress(
-                    &mut ingress.root_queued_callback_turn, &permit, reply, msg.badge)
+                    &mut ingress.parked_turns, &permit, reply, msg.badge)
             };
             if !retained {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -464,7 +463,7 @@ pub(super) unsafe fn park_queued_callback_root_receive(
             }
         }
     }
-    if !prepare_parked_queued_callback_receive(&mut ingress.root_queued_callback_turn) {
+    if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;
         exit.record(b"queued-callback-receive-prepare");
@@ -494,17 +493,17 @@ pub(super) unsafe fn wait_retained_settlement(
     retry: bool,
 ) -> QueuedCallbackPark {
     trace_retained_settlement_wait(
-        ingress.root_add_device_turn.is_some(),
-        !ingress.root_queued_callback_turn.is_empty(),
+        ingress.parked_turns.add_device().is_some(),
+        !ingress.parked_turns.queued_callbacks().is_empty(),
     );
-    if ingress.root_add_device_turn.is_none()
-        && queued_callback_turn_can_park(&ingress.root_queued_callback_turn)
+    if ingress.parked_turns.add_device().is_none()
+        && queued_callback_turn_can_park(&ingress.parked_turns)
     {
         return park_queued_callback_root_receive(
             msg, ingress, nt_handler, exit, root_event_consumed, retry,
         );
     }
-    if let Some(turn) = ingress.root_add_device_turn.as_ref() {
+    if let Some(turn) = ingress.parked_turns.add_device() {
         use crate::spawn_hosts::shared_ingress::owner::runtime::{
             current_unexecuted_hosted_delivery, defer_hosted_delivery_for_add_device,
             CurrentUnexecutedHostedDelivery as Delivery,
@@ -535,8 +534,8 @@ pub(super) unsafe fn wait_retained_settlement(
             Delivery::None => {}
         }
     }
-    if ingress.root_add_device_turn.is_some()
-        && !prepare_parked_add_device_receive(&mut ingress.root_add_device_turn)
+    if ingress.parked_turns.add_device().is_some()
+        && !prepare_parked_add_device_receive(&mut ingress.parked_turns)
     {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;

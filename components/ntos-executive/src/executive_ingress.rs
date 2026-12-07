@@ -391,8 +391,8 @@ pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
         // while a held Receive parent awaits its child.
         if !runtime::receive_child_pending()
             && !crate::writable_fs::volume_owner::owns_volume()
-            && !crate::service_sec_image::root_add_device_exclusive_pending()
-            && !crate::service_sec_image::root_queued_callback_exclusive_pending()
+            && !crate::service_sec_image::parked_turn_snapshot().add_device_exclusive
+            && !crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
             && !crate::driver_launch::unsettled_queued_callback()
         {
             if runtime::service_autonomous()

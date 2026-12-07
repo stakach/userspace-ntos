@@ -31,8 +31,7 @@ fn reply_prepare_gates_before_receive(source: &str) {
     let prepare = function_body(source, "unsafe fn prepare_reply_receive(");
     let gate = prepare.find("drive_running_lane(ingress, nt_handler, exit)?;")
         .expect("running-lane gate in shared reply preparation");
-    let receive_preparation = prepare.find("root_add_device_exclusive_pending()")
-        .expect("reply receive preparation");
+    let receive_preparation = prepare.find("prepare_").expect("reply receive preparation");
     assert!(gate < receive_preparation,
         "running-lane gate must precede reply receive preparation");
 }
@@ -69,7 +68,7 @@ fn the_gate_drives_owners_and_never_waits_on_a_running_lane() {
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
     let direct = function_body(receive, "pub(super) unsafe fn receive(");
     let gate = direct.find("drive_running_lane(ingress, nt_handler, exit)?;").expect("gate");
-    let prepare = direct.find("root_add_device_exclusive_pending()").unwrap();
+    let prepare = direct.find("prepare_").expect("receive preparation");
     assert!(gate < prepare, "direct receive must gate before any preparation");
     for entry in ["pub(super) unsafe fn reply_receive(",
         "pub(super) unsafe fn reply_receive_observed("] {

@@ -122,6 +122,10 @@ pub enum ExecutorError {
     WrongDispatch,
     /// Another executor is already parked on this route.
     RouteOccupied,
+    /// A refreshed wait named another route: that is a different claim, not a new witness.
+    ForeignWait,
+    /// A refreshed wait must name a strictly newer dispatch on the parked route's own lane.
+    StaleWitness,
     /// Only an unready executor may be activated by both physical worker proofs.
     NotUnready,
     /// FS publication and checked passive receive refer to different physical workers.
@@ -950,6 +954,33 @@ impl ExecutorTable {
         self.slots[run.executor.index as usize].state = state;
         self.slots[run.executor.index as usize].fault = None;
         Ok(run.token)
+    }
+
+    /// Follow a parked executor to its provider job's refreshed witness (#598 class): the same
+    /// route's lane began a newer dispatch for the parked claim, for example under a new Reply.
+    /// Only the exact executor parked on `retired` advances, and only to a newer dispatch on
+    /// the same route. A refusal changes nothing, so the old witness still selects it.
+    pub fn advance_wait(
+        &mut self,
+        executor: ExecutorHandle,
+        retired: ExecutorWait,
+        current: ExecutorWait,
+    ) -> Result<(), ExecutorError> {
+        let ExecutorState::Parked(parked) = self.state(executor)? else {
+            return Err(ExecutorError::NotParked);
+        };
+        if parked != retired {
+            return Err(ExecutorError::WrongDispatch);
+        }
+        // `ExecutorWait::new` keeps each dispatch on its route's own lane.
+        if current.route != retired.route {
+            return Err(ExecutorError::ForeignWait);
+        }
+        if current.dispatch.epoch() <= retired.dispatch.epoch() {
+            return Err(ExecutorError::StaleWitness);
+        }
+        self.slots[executor.index as usize].state = ExecutorState::Parked(current);
+        Ok(())
     }
 
     /// Retain the exact worker and Reply identities before the native Call. A normal return may

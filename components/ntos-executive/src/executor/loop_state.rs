@@ -107,7 +107,7 @@ pub(super) struct Message {
     pub(super) m3: u64,
 }
 
-/// Receive state. The two root-turn fields are deleted by the later turn conversion.
+/// Receive state.
 pub(super) struct Ingress {
     pub(super) fault_ep: u64,
     pub(super) receive_boundary: Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>,
@@ -118,12 +118,12 @@ pub(super) struct Ingress {
     pub(super) receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate,
     /// A held child must retry its settlement before the old event reaches maintenance again.
     pub(super) pending_page_busy: Option<nt_user_host::receive_page_progress::ReceivePageProgressKey>,
-    pub(super) root_add_device_turn: Option<RootAddDeviceTurn>,
+    /// The parked AddDevice and queued-callback turns, deleted by the later turn conversion.
+    pub(super) parked_turns: ParkedTurns,
     /// Exact START selected by one certified AddDevice no-entry refusal. This is
     /// selection metadata; the kept START row still owns its physical Reply.
     pub(super) root_start_prerequisite: Option<RootStartPrerequisite>,
     pub(super) add_device_selection_evidence: nt_driver_start::AddDeviceSelectionEvidence<RootAddDeviceOwner>,
-    pub(super) root_queued_callback_turn: Vec<RootQueuedCallbackTurn>,
     #[cfg(not(feature = "mup-provider-kernel-only"))]
     pub(super) primary_alias_activation: nt_hosted_runtime::PrimaryAliasActivation,
 }

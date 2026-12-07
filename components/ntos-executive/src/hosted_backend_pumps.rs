@@ -690,13 +690,13 @@ pub(super) unsafe fn redrive() -> usize {
     // A child may have entered a reverse callback or another physical File parent.
     // Settle those younger owners at the flat root before restoring START.
     let younger_owner = crate::driver_launch::unsettled_queued_callback()
-        || crate::service_sec_image::root_queued_callback_exclusive_pending()
+        || crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
         || crate::driver_launch::generic_file_pump_unsettled_after(0);
     // The parked AddDevice turn may have one recorded START prerequisite. Generic
     // root restores cannot return that START behind the retained chain or enter
     // an unrelated START; only the route-checked exact redrive below may do so.
     let start_fenced = younger_owner
-        || crate::service_sec_image::root_add_device_exclusive_pending();
+        || crate::service_sec_image::parked_turn_snapshot().add_device_exclusive;
     let ready = |kept: &KeptBackend| kept.continuation.retryable()
         && (kept.start_irp_id.is_none() || !start_fenced);
     let count = kept().resumable(ready).count();
@@ -774,7 +774,7 @@ fn trace_exact_start_redrive(stage: u64, id: u64, returned: bool) {
         }
     });
     let fences = u64::from(unsafe { crate::driver_launch::unsettled_queued_callback() })
-        | (u64::from(crate::service_sec_image::root_queued_callback_exclusive_pending()) << 1)
+        | (u64::from(crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive) << 1)
         | (u64::from(crate::driver_launch::generic_file_pump_unsettled_after(0)) << 2);
     print_str(b"[start-exact-redrive] n/stage/id/returned/row/retryable/ready/kind/own-wake/fences=");
     for value in [n, stage, id, u64::from(returned), row_state[0], row_state[1],
@@ -791,7 +791,7 @@ pub(super) unsafe fn exact_start_resume_allowed() -> bool {
         nt_hosted_runtime::ScopedResume::Resume,
     ) { return false; }
     if crate::driver_launch::unsettled_queued_callback()
-        || crate::service_sec_image::root_queued_callback_exclusive_pending()
+        || crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
         || crate::driver_launch::generic_file_pump_unsettled_after(0)
     { return false; }
     true

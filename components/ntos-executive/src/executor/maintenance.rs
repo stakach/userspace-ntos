@@ -48,13 +48,13 @@ pub(super) unsafe fn maintain(
         crate::ipc_message::preserving_received(|| {
             // Restores no continuation kept are root-owned (#333); retry them before admitting work.
             drain_root_restores();
-            let queued_callback_fences_providers = root_queued_callback_exclusive_pending()
+            let queued_callback_fences_providers = parked_turn_snapshot().queued_callback_exclusive
                 || crate::driver_launch::unsettled_queued_callback();
             // A dependent service has already parked its Reply before publishing a queued worker.
             // Start at most one worker here, on the outer root turn, after old root restores and
             // before a new event is admitted. A selected child must settle before this startup pump.
             if !queued_callback_fences_providers
-                && !root_add_device_exclusive_pending()
+                && !parked_turn_snapshot().add_device_exclusive
                 && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
             {
                 crate::driver_launch::hosted_provider_export_lane::drain_queued_startups();
@@ -201,21 +201,21 @@ pub(super) unsafe fn maintain(
         }
         if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
             component_resume::run_outer(core::ptr::from_mut(&mut *nt_handler));
-            if root_add_device_exclusive_pending() {
-                if !prepare_parked_add_device_receive(&mut lp.ingress.root_add_device_turn) {
+            if parked_turn_snapshot().add_device_exclusive {
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"restored-add-device-receive");
                     return ControlFlow::Break(Turn::Exit);
                 }
-            } else if root_queued_callback_exclusive_pending() {
-                if !prepare_parked_queued_callback_receive(&mut lp.ingress.root_queued_callback_turn) {
+            } else if parked_turn_snapshot().queued_callback_exclusive {
+                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"restored-queued-callback-receive");
                     return ControlFlow::Break(Turn::Exit);
                 }
-                if !transfer_selected_queued_callback_ingress(&mut lp.ingress.root_queued_callback_turn) {
+                if !transfer_selected_queued_callback_ingress(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"restored-queued-callback-child-transfer");
@@ -266,10 +266,10 @@ pub(super) unsafe fn maintain(
     nt_handler.loop_ctx = nt_handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
     if lp.ingress.receive_boundary.is_none()
         && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-        && lp.ingress.root_add_device_turn.is_none()
-        && lp.ingress.root_queued_callback_turn.is_empty()
-        && !root_add_device_exclusive_pending()
-        && !root_queued_callback_exclusive_pending()
+        && lp.ingress.parked_turns.add_device().is_none()
+        && lp.ingress.parked_turns.queued_callbacks().is_empty()
+        && !parked_turn_snapshot().add_device_exclusive
+        && !parked_turn_snapshot().queued_callback_exclusive
         && !crate::driver_launch::unsettled_queued_callback()
     {
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
@@ -340,10 +340,10 @@ pub(super) unsafe fn maintain(
     // settle any inner CONNECT, then resume that same batch before general redrives.
     // The sealed child step is deposited before any subsequent batch borrow.
     let mut root_event_consumed = false;
-    if root_queued_callback_exclusive_pending()
+    if parked_turn_snapshot().queued_callback_exclusive
         && (badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0)
     {
-        let Some(turn) = lp.ingress.root_queued_callback_turn.last_mut() else {
+        let Some(turn) = lp.ingress.parked_turns.queued_callback_top_mut() else {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"queued-callback-missing-turn");
@@ -365,7 +365,7 @@ pub(super) unsafe fn maintain(
             return ControlFlow::Break(Turn::Exit);
         }
         root_event_consumed = true;
-    } else if root_queued_callback_exclusive_pending() {
+    } else if parked_turn_snapshot().queued_callback_exclusive {
         // Keep original ingress order: a newer Call Y cannot overtake an older deferred
         // Call X if this callback happens to settle while Y is the current delivery.
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
@@ -382,7 +382,7 @@ pub(super) unsafe fn maintain(
                 return ControlFlow::Break(Turn::Exit);
             };
             if !retain_parked_queued_callback_ingress(
-                &mut lp.ingress.root_queued_callback_turn, &permit, reply, lp.msg.badge)
+                &mut lp.ingress.parked_turns, &permit, reply, lp.msg.badge)
             {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
@@ -392,7 +392,7 @@ pub(super) unsafe fn maintain(
             root_event_consumed = true;
         }
     }
-    if let Some(turn) = lp.ingress.root_add_device_turn.as_mut() {
+    if let Some(turn) = lp.ingress.parked_turns.add_device_mut() {
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
             if let Err(status) = service_parked_add_device_notification(lp.msg.badge) {
                 lp.exit.stop = status.raw() as u32 as u64;
@@ -411,24 +411,24 @@ pub(super) unsafe fn maintain(
     }
     let mut start_child_steps = 0;
     'queued_callback_settlement: loop {
-        if lp.ingress.root_add_device_turn.is_none() {
+        if lp.ingress.parked_turns.add_device().is_none() {
             lp.ingress.root_start_prerequisite = None;
         }
         // Every receive below arms the turn's retry shot unless this pass finds its child
         // awaiting a lane going idle (#420).
-        set_root_add_device_awaiting_lane(false);
+        lp.ingress.parked_turns.set_add_device_awaiting_lane(false);
         // A callback reached by the preceding AddDevice child owns a nested physical
         // Reply. Settle it before running another AddDevice child or resuming the batch.
         // Passive work may enter a provider and retain a physical callback Reply. Only
         // this root boundary can hand that owner to the callback settlement below.
         crate::driver_launch::trace_queued_callback_drain_gate(
-            lp.ingress.root_add_device_turn.is_some(),
-            !lp.ingress.root_queued_callback_turn.is_empty(),
-            root_queued_callback_exclusive_pending(),
+            lp.ingress.parked_turns.add_device().is_some(),
+            !lp.ingress.parked_turns.queued_callbacks().is_empty(),
+            parked_turn_snapshot().queued_callback_exclusive,
         );
-        if lp.ingress.root_add_device_turn.is_none()
-            && lp.ingress.root_queued_callback_turn.is_empty()
-            && !root_queued_callback_exclusive_pending()
+        if lp.ingress.parked_turns.add_device().is_none()
+            && lp.ingress.parked_turns.queued_callbacks().is_empty()
+            && !parked_turn_snapshot().queued_callback_exclusive
         {
             let queued_admission = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
@@ -447,7 +447,7 @@ pub(super) unsafe fn maintain(
         };
         match callback_settlement {
             ConnectPumpSettlement::Settled => {
-                if !settle_parked_queued_callback_turn(&mut lp.ingress.root_queued_callback_turn) {
+                if !settle_parked_queued_callback_turn(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"queued-callback-settle");
@@ -455,7 +455,7 @@ pub(super) unsafe fn maintain(
                 }
             }
             ConnectPumpSettlement::AwaitingLocalChild => {
-                if lp.ingress.root_add_device_turn.is_none() {
+                if lp.ingress.parked_turns.add_device().is_none() {
                     match park_queued_callback_root_receive(
                         &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
                     ) {
@@ -463,7 +463,7 @@ pub(super) unsafe fn maintain(
                         QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
                     };
                 }
-                if !prepare_parked_add_device_receive(&mut lp.ingress.root_add_device_turn) {
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"add-device-child-receive");
@@ -504,12 +504,12 @@ pub(super) unsafe fn maintain(
         // A retained START may have a ready File child even while a different AddDevice
         // row is ready. Run that child at the flat root before entering a new AddDevice
         // provider, which can park this turn before the later maintenance pass (#494).
-        let local_add_device = lp.ingress.root_add_device_turn.as_ref().map(|turn| match turn.owner() {
+        let local_add_device = lp.ingress.parked_turns.add_device().map(|turn| match turn.owner() {
             RootAddDeviceOwner::DriverStart(owner) => (1, owner),
             RootAddDeviceOwner::PnpRebalance(owner) => (2, owner),
         });
-        let add_device_exclusive = root_add_device_exclusive_pending();
-        let queued_callback_exclusive = root_queued_callback_exclusive_pending();
+        let add_device_exclusive = parked_turn_snapshot().add_device_exclusive;
+        let queued_callback_exclusive = parked_turn_snapshot().queued_callback_exclusive;
         let queued_callback_unsettled = crate::driver_launch::unsettled_queued_callback();
         let generic_file_unsettled = crate::driver_launch::generic_file_pump_unsettled_after(0);
         let hook_source_unsettled = crate::driver_launch::hook_source_unsettled();
@@ -522,7 +522,7 @@ pub(super) unsafe fn maintain(
         // to one retained START. Its later child yields remain eligible under this
         // exact parked turn; the ordinary newest-START selector stays fenced.
         let exact_start_work = lp.ingress.root_start_prerequisite.as_ref().and_then(|chain| {
-            let turn = lp.ingress.root_add_device_turn.as_ref()?;
+            let turn = lp.ingress.parked_turns.add_device()?;
             let exact = ParkedRootAddDevicePermit::retained(turn, &*nt_handler).is_some();
             let epoch = crate::driver_launch::hosted_admission_epoch();
             let (ticket, route) = chain.selected_start();
@@ -545,7 +545,7 @@ pub(super) unsafe fn maintain(
             let (ran_start_child, exact_start_returned) = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 if let Some(selected) = exact_start_work {
-                    let turn = lp.ingress.root_add_device_turn.as_ref()
+                    let turn = lp.ingress.parked_turns.add_device()
                         .expect("retained START has a parked AddDevice turn");
                     let progress = match selected {
                         nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } =>
@@ -577,7 +577,7 @@ pub(super) unsafe fn maintain(
                 start_child_steps += 1;
                 match settle_queued_callbacks() {
                     ConnectPumpSettlement::Settled => {
-                        if !settle_parked_queued_callback_turn(&mut lp.ingress.root_queued_callback_turn) {
+                        if !settle_parked_queued_callback_turn(&mut lp.ingress.parked_turns) {
                             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                             lp.exit.stop_ssn = 0;
                             lp.exit.record(b"start-child-callback-settle");
@@ -643,11 +643,11 @@ pub(super) unsafe fn maintain(
         // A finite root pass cannot admit another AddDevice while ready START children
         // may remain. Continue ordinary maintenance and take a fresh root retry shot.
         if start_child_steps == 64 {
-            if lp.ingress.root_add_device_turn.is_some() {
+            if lp.ingress.parked_turns.add_device().is_some() {
                 // Ready local work still exists, so a lane-idle-only wait would
                 // never wake this turn. Arm one finite retry shot for the next pass.
-                set_root_add_device_awaiting_lane(false);
-                if !prepare_parked_add_device_receive(&mut lp.ingress.root_add_device_turn) {
+                lp.ingress.parked_turns.set_add_device_awaiting_lane(false);
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"start-prerequisite-budget-retry");
@@ -685,19 +685,16 @@ pub(super) unsafe fn maintain(
             owner: reservation, ran_child, awaiting_lane_idle, refused_prerequisite,
         }) =
             selected else {
-            if let Some(turn) = lp.ingress.root_add_device_turn.take() {
-                let owner = turn.owner();
+            if let Some(owner) = lp.ingress.parked_turns.add_device().map(|turn| turn.owner()) {
                 if !root_add_device_owner_exact_present(&nt_handler, owner)
-                    || root_add_device_still_parked(&nt_handler, turn.owner())
+                    || root_add_device_still_parked(&nt_handler, owner)
                 {
-                    lp.ingress.root_add_device_turn = Some(turn);
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"add-device-owner-changed");
                     return ControlFlow::Break(Turn::Exit);
                 }
-                lp.ingress.root_add_device_turn = Some(turn);
-                match release_root_add_device_turn(&mut lp.ingress.root_add_device_turn, owner) {
+                match release_root_add_device_turn(&mut lp.ingress.parked_turns, owner) {
                     Ok(()) => { lp.ingress.root_start_prerequisite = None; }
                     Err(reason) => {
                         lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -722,25 +719,23 @@ pub(super) unsafe fn maintain(
             redrive_flat_root_add_device_selected(&mut nt_handler, ready);
             if root_add_device_still_parked(&nt_handler, ready) {
                 lp.ingress.root_start_prerequisite = None;
-                lp.ingress.root_add_device_turn = Some(nt_driver_start::AddDeviceRootTurn::new(ready));
-                ROOT_ADD_DEVICE_EXCLUSIVE.store(true, Ordering::Release);
+                lp.ingress.parked_turns.install_add_device(ready);
                 continue;
             }
             break;
         };
-        if lp.ingress.root_add_device_turn.is_none() {
+        if lp.ingress.parked_turns.add_device().is_none() {
             lp.ingress.root_start_prerequisite = None;
-            lp.ingress.root_add_device_turn = Some(nt_driver_start::AddDeviceRootTurn::new(reservation));
-            ROOT_ADD_DEVICE_EXCLUSIVE.store(true, Ordering::Release);
+            lp.ingress.parked_turns.install_add_device(reservation);
         }
-        if lp.ingress.root_add_device_turn.as_ref().is_none_or(|turn| turn.owner() != reservation) {
+        if lp.ingress.parked_turns.add_device().is_none_or(|turn| turn.owner() != reservation) {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"add-device-reservation-changed");
             return ControlFlow::Break(Turn::Exit);
         }
         if let Some((step, witness)) = refused_prerequisite {
-            let turn = lp.ingress.root_add_device_turn.as_ref().expect("parked AddDevice turn");
+            let turn = lp.ingress.parked_turns.add_device().expect("parked AddDevice turn");
             if resume_add_device_start_prerequisite(
                 turn, nt_handler as *const _, reservation, step, witness,
                 &mut lp.ingress.root_start_prerequisite,
@@ -836,7 +831,7 @@ pub(super) unsafe fn maintain(
             crate::driver_launch::hosted_connect_root_probe_origin_bits());
         if !still_parked {
             if let Err(reason) =
-                release_root_add_device_turn(&mut lp.ingress.root_add_device_turn, reservation)
+                release_root_add_device_turn(&mut lp.ingress.parked_turns, reservation)
             {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
@@ -857,7 +852,7 @@ pub(super) unsafe fn maintain(
             // devnode and keeps enumerating (#420): its Reply, banks and its driver's rows stay
             // fenced in the batch, and the released turn lets the rest of boot proceed.
             match fail_parked_root_add_device(
-                &mut nt_handler, &mut lp.ingress.root_add_device_turn, reservation,
+                &mut nt_handler, &mut lp.ingress.parked_turns, reservation,
             ) {
                 Ok(true) => {
                     lp.ingress.root_start_prerequisite = None;
@@ -880,8 +875,8 @@ pub(super) unsafe fn maintain(
         if ran_child && !awaiting_connect_child { continue }
         // A child no lane admitted reruns once a lane goes idle, which only a root event can
         // cause: wait for it with no retry shot. A CONNECT child keeps its retry shot.
-        set_root_add_device_awaiting_lane(awaiting_lane_idle && !awaiting_connect_child);
-        let turn = lp.ingress.root_add_device_turn.as_mut().expect("parked AddDevice turn");
+        lp.ingress.parked_turns.set_add_device_awaiting_lane(awaiting_lane_idle && !awaiting_connect_child);
+        let turn = lp.ingress.parked_turns.add_device_mut().expect("parked AddDevice turn");
         if !root_event_consumed && badge_has_delay_timer(lp.msg.badge)
             || !root_event_consumed && hosted_irq_lines_from_badge(lp.msg.badge) != 0
         {
@@ -926,7 +921,7 @@ pub(super) unsafe fn maintain(
                     ).expect("unexecuted Call retains its exact ingress owner"),
             }
         }
-        let prepared = prepare_parked_add_device_receive(&mut lp.ingress.root_add_device_turn);
+        let prepared = prepare_parked_add_device_receive(&mut lp.ingress.parked_turns);
         trace_connect_add_device_boundary(4, u64::from(prepared));
         if !prepared {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -943,8 +938,8 @@ pub(super) unsafe fn maintain(
     // A nested provider can select a Receive child after the early guard was sampled.
     // Import that exact child before any ordinary provider redrive in this event.
     if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
-        if root_event_consumed && !root_add_device_exclusive_pending()
-            && !root_queued_callback_exclusive_pending()
+        if root_event_consumed && !parked_turn_snapshot().add_device_exclusive
+            && !parked_turn_snapshot().queued_callback_exclusive
             && !delay_timer_rearm(&nt_handler).owner_available()
         {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -954,7 +949,7 @@ pub(super) unsafe fn maintain(
         }
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
             if !root_event_consumed {
-                let notification = if root_queued_callback_exclusive_pending() {
+                let notification = if parked_turn_snapshot().queued_callback_exclusive {
                     service_parked_queued_callback_notification(lp.msg.badge)
                 } else {
                     service_parked_add_device_notification(lp.msg.badge)
@@ -968,7 +963,7 @@ pub(super) unsafe fn maintain(
             }
         } else if !root_event_consumed {
             let reply = local().reply_main_slot.load(Ordering::Relaxed);
-            let selected_callback_child = root_queued_callback_exclusive_pending()
+            let selected_callback_child = parked_turn_snapshot().queued_callback_exclusive
                 && hosted_ingress_binding(lp.msg.badge).is_some_and(|binding|
                     crate::spawn_hosts::shared_ingress::owner::runtime::
                         receive_child_is_current(binding, reply));
@@ -1101,7 +1096,7 @@ pub(super) unsafe fn maintain(
         trace_connect_root_checkpoint(3, Some(&queue_settlement));
         match queue_settlement {
             ConnectPumpSettlement::Settled => {
-                if !settle_parked_queued_callback_turn(&mut lp.ingress.root_queued_callback_turn) {
+                if !settle_parked_queued_callback_turn(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"queued-callback-settle");

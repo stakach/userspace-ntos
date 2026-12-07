@@ -75,7 +75,7 @@ static ROOT_IDLE_PRIMARY_WAIT_SAMPLES: AtomicU64 = AtomicU64::new(0);
 pub(super) unsafe fn trace_primary_wait_before_root_idle() {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
 
-    if !crate::service_sec_image::root_add_device_exclusive_pending() {
+    if !crate::service_sec_image::parked_turn_snapshot().add_device_exclusive {
         return;
     }
     let Some(instances) = (&*core::ptr::addr_of!(DRIVER_INSTANCES)).as_ref() else {

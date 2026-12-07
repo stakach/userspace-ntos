@@ -168,9 +168,9 @@ pub(super) unsafe fn admit<'a>(
         );
         // No attachment, process scratch, provider, timer or legacy fault policy runs here.
         // The canonical root pager revalidated the captured resident frame or stack guard.
-        if root_queued_callback_exclusive_pending()
+        if parked_turn_snapshot().queued_callback_exclusive
             && crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            && !transfer_selected_queued_callback_ingress(&mut lp.ingress.root_queued_callback_turn)
+            && !transfer_selected_queued_callback_ingress(&mut lp.ingress.parked_turns)
         {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
