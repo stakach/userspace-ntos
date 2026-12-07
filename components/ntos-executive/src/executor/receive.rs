@@ -66,8 +66,8 @@ pub(super) unsafe fn page_busy_turn(
         return Turn::Next;
     }
     // Terminal-only receipt: 0 no holder pass, 1 no exact wait evidence,
-    // 2 the holder's time window closed or no exact permit, 3 permit issued,
-    // 4 native Call capture refused.
+    // 2 the holder's time window closed or no exact permit, 3 native Call capture refused
+    // (a captured or handled Call is not terminal).
     let mut acquire_stage = 0;
     if let Some(pass) = pass.as_ref() {
         acquire_stage = 1;
@@ -76,7 +76,6 @@ pub(super) unsafe fn page_busy_turn(
             if let Some(permit) = ingress.receive_page_holder_ingress.permit(
                 blocker, pass.after, yielded, evidence, monotonic_time_100ns(),
             ) {
-                acquire_stage = 3;
                 match crate::executive_ingress::receive_page_holder_call(permit) {
                     crate::executive_ingress::HolderCallCapture::Captured
                     | crate::executive_ingress::HolderCallCapture::NotificationHandled => {
@@ -84,7 +83,7 @@ pub(super) unsafe fn page_busy_turn(
                         return Turn::Next;
                     }
                     crate::executive_ingress::HolderCallCapture::RetainedFailure => {
-                        acquire_stage = 4;
+                        acquire_stage = 3;
                     }
                 }
             }
