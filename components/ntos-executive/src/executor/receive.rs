@@ -184,7 +184,7 @@ pub(super) unsafe fn receive(
             return ControlFlow::Break(Turn::Exit);
         }
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
-        if !prepare_service_receive(&mut *ingress.delay_queue, nt_handler) {
+        if !prepare_service_receive(nt_handler) {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"queued-work-receive-poll");
@@ -266,7 +266,7 @@ unsafe fn prepare_reply_receive(
             return ControlFlow::Break(Turn::Exit);
         }
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
-        if !prepare_service_receive(&mut *ingress.delay_queue, nt_handler) {
+        if !prepare_service_receive(nt_handler) {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"queued-work-reply-poll");

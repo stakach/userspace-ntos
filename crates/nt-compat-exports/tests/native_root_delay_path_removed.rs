@@ -31,6 +31,15 @@ fn no_root_reply_delay_insert_due_or_cancel_path_remains() {
 }
 
 #[test]
+fn no_root_delay_queue_is_threaded_through_the_executive() {
+    for (name, source) in [("main.rs", MAIN), ("service_sec_image.rs", SERVICE)] {
+        for removed in ["ServiceDelayQueue", "SERVICE_DELAY_DRAIN_QUEUE", "SERVICE_DELAY_QUEUE_WORK"] {
+            assert!(!source.contains(removed), "{name} still threads the root delay queue: {removed}");
+        }
+    }
+}
+
+#[test]
 fn nested_wake_census_is_gone() {
     assert!(!CENSUS.contains("NestedScope") && !CENSUS.contains("observe_woken"));
     assert!(!SERVICE.contains("delay_route_census::NestedScope"));

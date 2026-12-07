@@ -16,10 +16,6 @@
 
 extern crate alloc;
 
-/// The one native delay queue can retain either a root Reply or an exact live executor job.
-/// Timer worker routing is admitted separately; root still owns the existing Reply effects.
-pub(crate) type ServiceDelayQueue = nt_delay_execution::Queue<nt_component_suspension::LiveJobId>;
-
 // Re-export the kernel ABI at crate root so `server` can `use crate::*`.
 pub use sel4_rt::*;
 mod serial_records;
@@ -2808,7 +2804,6 @@ pub(crate) fn pipe_fid_name_hash(fid: u64) -> u64 {
             .unwrap_or(0)
     }
 }
-const DELAY_WAITER_INITIAL_RESERVE: usize = HOSTED_THREAD_WAIT_INITIAL_RESERVE;
 pub(crate) const DELAY_TIMER_BADGE: u64 = nt_component_suspension::badge::TIMER_BADGE;
 /// Bound-notification namespace for genuine hosted hardware IRQs. Payload bits identify dynamic
 /// live route slots rather than physical GSIs, so sparse/high firmware interrupt numbers do not
@@ -2919,7 +2914,7 @@ fn watchdog_deadline() -> Option<u64> {
 /// Arm the deadman. Scoped ON once the GUI stack has produced authentic desktop pixels. From there
 /// the boot frontier includes SCM/EventLog/shell work that can block inside nested component receives;
 /// any true silence must produce diagnostics instead of leaving the run to hang.
-pub(crate) unsafe fn watchdog_arm(queue: &crate::ServiceDelayQueue, handler: &ExecNtHandler) {
+pub(crate) unsafe fn watchdog_arm(handler: &ExecNtHandler) {
     if !EXEC_DEADMAN_WATCHDOG || WATCHDOG_ARMED.swap(1, Ordering::Relaxed) != 0 {
         return;
     }
@@ -2932,7 +2927,7 @@ pub(crate) unsafe fn watchdog_arm(queue: &crate::ServiceDelayQueue, handler: &Ex
         Ordering::Relaxed,
     );
     WATCHDOG_LAST_SEEN_MSGS.store(u64::MAX, Ordering::Relaxed);
-    delay_timer_rearm(queue, handler);
+    delay_timer_rearm(handler);
     print_str(b"[deadman] in-recv watchdog ARMED (period 20s, trip = two silent periods)\n");
 }
 
@@ -3291,7 +3286,6 @@ static KUSER_CLOCK_PUBLISH_COUNT: AtomicU64 = AtomicU64::new(0);
 static DELAY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static DELAY_PARKED_COUNT: AtomicU64 = AtomicU64::new(0);
 static DELAY_WOKEN_COUNT: AtomicU64 = AtomicU64::new(0);
-static DELAY_OTHER_BADGE_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static DELAY_TIMER_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Set once lsass signals LSA_RPC_SERVER_ACTIVE (its essential init is complete: the LSA RPC server is
 /// up). After this, an unrecoverable fault on lsass' MAIN thread (e.g. rpcrt4 NdrSimpleTypeUnmarshall
@@ -10286,23 +10280,6 @@ pub(crate) fn print_pool_census(tag: &[u8]) {
     print_u64(reply_pool_retype_fails);
     print_str(b"/");
     print_u64(reply_pool_store_fails);
-    let (
-        delay_wait_live,
-        delay_wait_records,
-        delay_wait_cap,
-        delay_wait_alloc_fails,
-        delay_wait_store_fails,
-    ) = service_delay_queue_stats();
-    print_str(b" delay-wait=");
-    print_u64(delay_wait_live as u64);
-    print_str(b"/");
-    print_u64(delay_wait_records as u64);
-    print_str(b"/");
-    print_u64(delay_wait_cap as u64);
-    print_str(b"/");
-    print_u64(delay_wait_alloc_fails);
-    print_str(b"/");
-    print_u64(delay_wait_store_fails);
     let (
         object_wait_live,
         object_wait_records,
@@ -17739,18 +17716,14 @@ unsafe fn delay_timer_init() -> bool {
 }
 
 unsafe fn delay_timer_next_deadline(
-    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
 ) -> Option<(u64, u64)> {
     timer_deadline::next(now, timer_deadline::OwnerDeadlines {
         dispatcher: nt_user_host::dispatcher_deadlines::DispatcherDeadlines::collect(
-            queue,
+            spawn_hosts::shared_ingress::owner::runtime::timer_call_next_deadline(now),
             handler.provider_timers.as_ref(),
             now,
-        )
-        .with_executor_delay(
-            spawn_hosts::shared_ingress::owner::runtime::timer_call_next_deadline(now),
         ),
         user_timer: handler.user_timer_next_deadline(now),
         job_time: handler.job_time_sample_next_deadline(),
@@ -17847,35 +17820,31 @@ unsafe fn arm_nested_registry_retry_before_receive() -> bool {
 }
 
 unsafe fn delay_timer_rearm(
-    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
 ) -> nt_kernel_exec::TimerRearmOutcome {
-    delay_timer_rearm_with_snapshot(queue, handler, nt_time_snapshot)
+    delay_timer_rearm_with_snapshot(handler, nt_time_snapshot)
 }
 
 /// Keep an independent physical wake armed while the root may block in Receive. A work-item
 /// producer can publish just after the last queue scan without sending an endpoint message.
 /// The poll deadline is stable across unrelated timer rearms and is consumed only when due.
 unsafe fn delay_timer_arm_queued_work_receive_poll(
-    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
 ) -> bool {
     timer_deadline::arm_queued_work_receive_poll(monotonic_time_100ns());
-    delay_timer_rearm(queue, handler).deadline_programmed()
+    delay_timer_rearm(handler).deadline_programmed()
 }
 
 /// Select deadlines from one caller-owned causal snapshot. The physical PIT
 /// programming path still samples time afresh after selection.
 unsafe fn delay_timer_rearm_at(
-    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
     selection_time: nt_time::TimeSnapshot,
 ) -> nt_kernel_exec::TimerRearmOutcome {
-    delay_timer_rearm_with_snapshot(queue, handler, || selection_time)
+    delay_timer_rearm_with_snapshot(handler, || selection_time)
 }
 
 unsafe fn delay_timer_rearm_with_snapshot(
-    queue: &crate::ServiceDelayQueue,
     handler: &ExecNtHandler,
     selection_time: impl FnOnce() -> nt_time::TimeSnapshot,
 ) -> nt_kernel_exec::TimerRearmOutcome {
@@ -17886,7 +17855,7 @@ unsafe fn delay_timer_rearm_with_snapshot(
         provider_directory_broker::trace_token_two_pending(b"rearm", None, 0, 0);
         return TimerRearmOutcome::Unavailable;
     }
-    let selected = delay_timer_next_deadline(queue, handler, selection_time());
+    let selected = delay_timer_next_deadline(handler, selection_time());
     let outcome = if let Some((deadline, source)) = selected {
         if delay_timer_program(deadline, source) {
             TimerRearmOutcome::Programmed
@@ -17918,11 +17887,10 @@ fn directory_timer_rearm_code(outcome: nt_kernel_exec::TimerRearmOutcome) -> u64
 }
 
 unsafe fn delay_timer_rearm_and_drain_overdue(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> u64 {
-    delay_timer_rearm(queue, handler);
-    delay_timer_drain_overdue_without_badge(queue, handler)
+    delay_timer_rearm(handler);
+    delay_timer_drain_overdue_without_badge(handler)
 }
 
 /// Copied timing from the exact CALLS timer row parked for the registered subsystem role,
@@ -18156,7 +18124,6 @@ unsafe fn timer_hosted_driver_wake_due(
 /// Every source uses the scan's clock generation, even if hosted IPC adjusts system time.
 /// A subsequent scan/rearm samples the new clock rather than mixing anchors within this pass.
 unsafe fn delay_timer_drain_due_work(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
     now: nt_time::TimeSnapshot,
     probe: Option<&mut hosted_timer_source6_probe::Scan>,
@@ -18192,7 +18159,7 @@ unsafe fn delay_timer_drain_due_work(
         + timer_deadline::queued_work_receive_poll_wake_due(now_100ns)
         + installer_child_span_census::consume_due_gap_deadlines(now_100ns)
         + service_sec_image::primary_alias_retry_wake_due(now_100ns)
-        + hosted_spawn_uncertainty::wake_due(queue, handler, now_100ns)
+        + hosted_spawn_uncertainty::wake_due(handler, now_100ns)
         + service_sec_image::component_resume::wake_due(&handler.pm, now_100ns)
         + driver_launch::hosted_dpc_wake_due(now_100ns)
         + driver_launch::hosted_driver_pnp_notification_wake_due()
@@ -18201,7 +18168,6 @@ unsafe fn delay_timer_drain_due_work(
 }
 
 pub(crate) unsafe fn delay_timer_drain_overdue_without_badge(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> u64 {
     let Some(_delivery) = TIMER_DELIVERY_GATE.try_enter() else {
@@ -18213,7 +18179,7 @@ pub(crate) unsafe fn delay_timer_drain_overdue_without_badge(
     DRAIN_CALLS.fetch_add(1, Ordering::Relaxed);
     let scan_started = disk_census_ticks();
     let now = nt_time_snapshot();
-    let next = delay_timer_next_deadline(queue, handler, now);
+    let next = delay_timer_next_deadline(handler, now);
     let now_100ns = now.monotonic_100ns;
     DRAIN_SCAN_TICKS.fetch_add(
         disk_census_ticks().wrapping_sub(scan_started),
@@ -18228,14 +18194,14 @@ pub(crate) unsafe fn delay_timer_drain_overdue_without_badge(
     DRAIN_DUE_HITS.fetch_add(1, Ordering::Relaxed);
     let work_started = disk_census_ticks();
     let mut source6_probe = hosted_timer_source6_probe::select(now, next);
-    let woken = delay_timer_drain_due_work(queue, handler, now, source6_probe.as_mut());
+    let woken = delay_timer_drain_due_work(handler, now, source6_probe.as_mut());
     if let Some(probe) = source6_probe { probe.publish(); }
-    teardown_pending_job_time_terminations(queue, handler);
+    teardown_pending_job_time_terminations(handler);
     let work_ticks = disk_census_ticks().wrapping_sub(work_started);
     DRAIN_WORK_TICKS.fetch_add(work_ticks, Ordering::Relaxed);
     TIMER_DUE_WORK_DRAINS.fetch_add(1, Ordering::Relaxed);
     let rearm_started = disk_census_ticks();
-    delay_timer_rearm(queue, handler);
+    delay_timer_rearm(handler);
     if delay_timer_ack_irq().is_err() {
         return woken;
     }
@@ -18435,23 +18401,21 @@ fn thread_wait_state_stats() -> (usize, usize, usize, u64, u64) {
 }
 
 unsafe fn teardown_pending_job_time_terminations(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) {
     let process_indices = core::mem::take(&mut handler.pending_job_terminations);
     if !process_indices.is_empty() {
-        teardown_job_terminated_processes(process_indices, u8::MAX, None, queue, handler);
+        teardown_job_terminated_processes(process_indices, u8::MAX, None, handler);
     }
 }
 
 unsafe fn delay_timer_interrupt(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) {
     let delivery = TIMER_DELIVERY_GATE
         .try_enter()
         .expect("outer timer delivery reentered an active scan");
-    delay_timer_interrupt_claimed(queue, handler, &delivery);
+    delay_timer_interrupt_claimed(handler, &delivery);
 }
 
 /// A physically parked AddDevice bank excludes ordinary timer callbacks that may write that
@@ -18506,7 +18470,6 @@ unsafe fn receive_parked_receive_restore_notification()
 }
 
 unsafe fn delay_timer_interrupt_claimed(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
     _delivery: &nt_time::TimerDeliveryGuard<'_>,
 ) {
@@ -18517,13 +18480,13 @@ unsafe fn delay_timer_interrupt_claimed(
     LAST_REARM_AUTHORITY.invalidate();
     let now = nt_time_snapshot();
     let now_100ns = now.monotonic_100ns;
-    let selected = delay_timer_next_deadline(queue, handler, now);
+    let selected = delay_timer_next_deadline(handler, now);
     let early_or_stale = selected.is_none_or(|(deadline, _)| deadline > now_100ns);
     let mut source6_probe = hosted_timer_source6_probe::select(now, selected);
-    let woken = delay_timer_drain_due_work(queue, handler, now, source6_probe.as_mut());
+    let woken = delay_timer_drain_due_work(handler, now, source6_probe.as_mut());
     if let Some(probe) = source6_probe { probe.publish(); }
     (*core::ptr::addr_of_mut!(TIMER_DEADLINE_CENSUS)).observe(selected, now_100ns, woken);
-    teardown_pending_job_time_terminations(queue, handler);
+    teardown_pending_job_time_terminations(handler);
     TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
     if woken == 0 && early_or_stale {
         TIMER_TICKS_EARLY_STALE.fetch_add(1, Ordering::Relaxed);
@@ -18540,8 +18503,6 @@ unsafe fn delay_timer_interrupt_claimed(
             print_u64(LAST_REARM_DEADLINE.load(Ordering::Relaxed));
             print_str(b" now100=");
             print_u64(monotonic_time_100ns());
-            print_str(b" delayq=");
-            print_u64(queue.len() as u64);
             let completion_waiters = &*core::ptr::addr_of!(IO_COMPLETION_WAITERS);
             print_str(b" iocp-deadline=");
             match completion_waiters.next_deadline(nt_time_snapshot()) {
@@ -18553,7 +18514,7 @@ unsafe fn delay_timer_interrupt_claimed(
             print_str(b"\n");
         }
     }
-    let rearm = delay_timer_rearm(queue, handler);
+    let rearm = delay_timer_rearm(handler);
     let ack = delay_timer_ack_irq();
     provider_directory_broker::trace_token_two_pending(
         b"irq", selected, woken,
@@ -18578,9 +18539,9 @@ unsafe fn delay_timer_interrupt_claimed(
     }
 }
 
-unsafe fn delay_timer_shutdown(queue: &crate::ServiceDelayQueue, handler: &ExecNtHandler) {
+unsafe fn delay_timer_shutdown(handler: &ExecNtHandler) {
     if DELAY_TIMER_HANDLER.load(Ordering::Relaxed) == 0
-        || delay_timer_next_deadline(queue, handler, nt_time_snapshot()).is_some()
+        || delay_timer_next_deadline(handler, nt_time_snapshot()).is_some()
     {
         return;
     }
@@ -19570,7 +19531,6 @@ unsafe fn release_hosted_thread_win32_context(
 /// or process, so a live caller is untouched.
 pub(crate) unsafe fn reconcile_timer_caller_termination(
     handler: &mut ExecNtHandler,
-    queue: &mut crate::ServiceDelayQueue,
     caller: nt_user_host::thread_binding::ThreadBinding<crate::HostedThreadRole>,
 ) {
     let Some(runtime) = handler.thread_runtime.get_by_tid(caller.tid)
@@ -19582,12 +19542,11 @@ pub(crate) unsafe fn reconcile_timer_caller_termination(
     let Ok(logical) = nt_user_host::provider_logical_caller::ProviderLogicalCaller::capture(
         runtime.binding(), lifetime,
     ) else { return; };
-    let _ = hosted_termination::reconcile(handler, queue, logical);
+    let _ = hosted_termination::reconcile(handler, logical);
 }
 
 unsafe fn terminate_hosted_thread_mechanism(
     tid: u64,
-    delay_queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> bool {
     if handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId) {
@@ -19659,7 +19618,7 @@ unsafe fn terminate_hosted_thread_mechanism(
     if !thread_alert::cancel_thread(handler, tid) { return false; }
     if !io_completion_cancel_thread(handler, tid) { return false; }
     let _ = handler.user_timer_cancel_thread(tid);
-    delay_timer_rearm(delay_queue, handler);
+    delay_timer_rearm(handler);
     wait_cancel_thread(handler, tid);
     keyed_wait_cancel_thread(handler, tid);
     keyed_release_wait_cancel_thread(handler, tid);
@@ -19755,7 +19714,6 @@ unsafe fn terminate_hosted_thread_mechanism(
 unsafe fn terminate_hosted_process_mechanisms(
     process_index: u8,
     preserve_tid: Option<u64>,
-    delay_queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> usize {
     let Some(pid) = handler.pm_pid_for_pi(process_index as usize) else {
@@ -19869,7 +19827,7 @@ unsafe fn terminate_hosted_process_mechanisms(
         if preserve_tid == Some(tid) {
             continue;
         }
-        if terminate_hosted_thread_mechanism(tid, delay_queue, handler) {
+        if terminate_hosted_thread_mechanism(tid, handler) {
             reclaimed += 1;
         }
     }
@@ -19878,7 +19836,7 @@ unsafe fn terminate_hosted_process_mechanisms(
     }
     handler.clear_hosted_tp_worker_windows(process_index as usize);
     if !io_completion_cancel_process(handler, process_index) { return reclaimed; }
-    delay_timer_rearm(delay_queue, handler);
+    delay_timer_rearm(handler);
     reclaimed
 }
 
@@ -19886,7 +19844,6 @@ unsafe fn teardown_job_terminated_processes(
     process_indices: Vec<u8>,
     caller_process_index: u8,
     skip_process_index: Option<u8>,
-    delay_queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) {
     for process_index in process_indices {
@@ -19894,7 +19851,7 @@ unsafe fn teardown_job_terminated_processes(
             continue;
         }
         let reclaimed =
-            terminate_hosted_process_mechanisms(process_index, None, delay_queue, handler);
+            terminate_hosted_process_mechanisms(process_index, None, handler);
         if let Some(pid) = handler.pm_pid_for_pi(process_index as usize) {
             let _ = handler.try_delete_hosted_process_object(pid);
         }
@@ -34864,8 +34821,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     print_hex(DELAY_PARKED_COUNT.load(Ordering::Relaxed) as u32);
     print_str(b" woken=0x");
     print_hex(DELAY_WOKEN_COUNT.load(Ordering::Relaxed) as u32);
-    print_str(b" multiplex=0x");
-    print_hex(DELAY_OTHER_BADGE_PROGRESS.load(Ordering::Relaxed) as u32);
     print_str(b"\n");
 
     // --- Phase 2 (graphics): PROTOTYPE-bind the real ReactOS win32k.sys against the driver-host

@@ -109,7 +109,6 @@ fn native_delay_ingress_uses_timer_call_ownership() {
                 pub struct TimerCallId(pub u64);
             }
         }
-        type LiveJobId = u64;
         type Binding = nt_user_host::thread_binding::ThreadBinding;
         type PlacementIdentity = nt_user_host::thread_physical_placement::PlacementIdentity;
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,7 +136,6 @@ fn native_delay_ingress_uses_timer_call_ownership() {
         }
         static REPLY_MAIN_SLOT: AtomicU64 = AtomicU64::new(300);
         type TimerId = nt_user_host::deferred_timer_call::TimerCallId;
-        type ServiceDelayQueue = nt_delay_execution::Queue<LiveJobId>;
         type TimerCallQueue =
             nt_delay_execution::Queue<nt_user_host::deferred_timer_call::TimerCallId>;
         static TIMER_CALL_QUEUE: Mutex<TimerCallQueue> = Mutex::new(TimerCallQueue {
@@ -291,49 +289,26 @@ fn native_delay_ingress_uses_timer_call_ownership() {
     "#,
     );
     source.push_str(&function(NATIVE, "unsafe fn delay_park("));
-    source.push_str(r#"
-        unsafe fn call_park(handler: &mut ExecNtHandler, caller: HostedThreadRuntime,
-            deadline: nt_delay_execution::Deadline, reply: u64, _: &mut ServiceDelayQueue)
-            -> ParkClass {
-            delay_park(handler, caller, deadline, reply).class()
-        }
-    "#);
-    if NATIVE.contains("fn delay_park_tail(") {
-        source.push_str("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n");
-        source.push_str(&function(NATIVE, "enum DelayParkTail"));
-        source.push_str(&function(NATIVE, "fn delay_park_tail("));
-    } else {
-        source.push_str(r#"
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        enum DelayParkTail { Receive, Fail(u64), Reject, Exit }
-        fn delay_park_tail(_: &Result<(), TimerParkFailure>, _: u64, _: u64) -> DelayParkTail {
-            panic!("the delay tail has no NoEffect/Retained decision")
-        }
-        "#);
-    }
+    source.push_str("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n");
+    source.push_str(&function(NATIVE, "enum DelayParkTail"));
+    source.push_str(&function(NATIVE, "fn delay_park_tail("));
     source.push_str(
         r#"
-        fn park(mode: u64, reply: u64) -> (ParkClass, ServiceDelayQueue) {
+        fn park(mode: u64, reply: u64) -> ParkClass {
             reset();
             PARK_BOUNDARY_MODE.store(mode, Ordering::Relaxed);
             REPLY_MAIN_SLOT.store(reply, Ordering::Relaxed);
             let mut handler = ExecNtHandler { badge: 200, tid: 7 };
-            let mut root_queue = ServiceDelayQueue::new();
-            let class = unsafe { call_park(
-                &mut handler, runtime(), nt_delay_execution::Deadline(200), reply,
-                &mut root_queue,
-            ) };
-            (class, root_queue)
+            unsafe { delay_park(&mut handler, runtime(), nt_delay_execution::Deadline(200), reply) }
+                .class()
         }
 
         #[test]
-        fn timed_native_delay_uses_calls_queue_and_leaves_root_queue_empty() {
-            let (class, root_queue) = park(0, 300);
+        fn timed_native_delay_parks_in_the_calls_queue() {
+            let class = park(0, 300);
             assert_eq!(PARK_BOUNDARY_CALLS.load(Ordering::Relaxed), 1,
                 "live ingress must enter the exact CALLS timer park boundary");
             assert_eq!(class, ParkClass::Parked);
-            assert!(root_queue.rows.is_empty(),
-                "root-only delay queue must not own NtDelayExecution");
             let calls = TIMER_CALL_QUEUE.lock().unwrap();
             let waiter = calls.rows[0].expect("one CALLS timer wait");
             assert_eq!(waiter.sequence, 1, "queue issues the timer ticket");
@@ -355,10 +330,9 @@ fn native_delay_ingress_uses_timer_call_ownership() {
 
         #[test]
         fn no_effect_keeps_reply_selected_and_fails_the_call() {
-            let (class, root_queue) = park(1, 300);
+            let class = park(1, 300);
             assert_eq!(PARK_BOUNDARY_CALLS.load(Ordering::Relaxed), 1);
             assert_eq!(class, ParkClass::NoEffect);
-            assert!(root_queue.rows.is_empty());
             assert_eq!(HOSTED_REPLY_SENDS.load(Ordering::Relaxed), 0);
             assert_eq!(MARKED_WAITING.load(Ordering::Relaxed), 0);
             assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed), 300);
@@ -369,23 +343,21 @@ fn native_delay_ingress_uses_timer_call_ownership() {
 
         #[test]
         fn unknown_reply_or_caller_is_no_effect_before_the_boundary() {
-            let (class, root_queue) = park(0, 301);
+            let class = park(0, 301);
             assert_eq!(class, ParkClass::NoEffect);
-            assert!(root_queue.rows.is_empty());
             assert_eq!(PARK_BOUNDARY_CALLS.load(Ordering::Relaxed), 0);
             reset();
             let mut handler = ExecNtHandler { badge: 201, tid: 7 };
-            let class = unsafe { call_park(&mut handler, runtime(),
-                nt_delay_execution::Deadline(200), 300, &mut ServiceDelayQueue::new()) };
+            let class = unsafe { delay_park(&mut handler, runtime(),
+                nt_delay_execution::Deadline(200), 300) }.class();
             assert_eq!(class, ParkClass::NoEffect);
             assert_eq!(PARK_BOUNDARY_CALLS.load(Ordering::Relaxed), 0);
         }
 
         #[test]
         fn retained_with_selected_reply_rejects_ingress_without_send() {
-            let (class, root_queue) = park(2, 300);
+            let class = park(2, 300);
             assert_eq!(class, ParkClass::Retained);
-            assert!(root_queue.rows.is_empty(), "no root insert");
             assert_eq!(HOSTED_REPLY_SENDS.load(Ordering::Relaxed), 0, "no send");
             assert_eq!(delay_park_tail(
                 &Err(TimerParkFailure::Retained(Error::Retain)),
@@ -395,9 +367,8 @@ fn native_delay_ingress_uses_timer_call_ownership() {
 
         #[test]
         fn retained_with_detached_selector_receives_with_zero() {
-            let (class, root_queue) = park(3, 300);
+            let class = park(3, 300);
             assert_eq!(class, ParkClass::Retained);
-            assert!(root_queue.rows.is_empty());
             assert_eq!(HOSTED_REPLY_SENDS.load(Ordering::Relaxed), 0);
             assert_eq!(delay_park_tail(
                 &Err(TimerParkFailure::Retained(Error::Retain)),
@@ -449,12 +420,4 @@ fn native_delay_ingress_uses_timer_call_ownership() {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-}
-
-#[test]
-fn delay_park_no_longer_takes_the_root_queue() {
-    let park = function(NATIVE, "unsafe fn delay_park(");
-    let signature = &park[..park.find('{').unwrap()];
-    assert!(!signature.contains("ServiceDelayQueue"),
-        "NtDelayExecution must not reach the root-only delay queue");
 }

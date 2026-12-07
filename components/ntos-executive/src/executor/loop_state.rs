@@ -110,9 +110,6 @@ pub(super) struct Message {
 /// Receive state. The two root-turn fields are deleted by the later turn conversion.
 pub(super) struct Ingress {
     pub(super) fault_ep: u64,
-    /// Bootstrap and runtime retain one queue at the same address; only the stable owner
-    /// address is kept across nested driver dispatch.
-    pub(super) delay_queue: *mut crate::ServiceDelayQueue,
     pub(super) receive_boundary: Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>,
     /// The exact physical stage retained across a notification-gated no-effect retry.
     pub(super) receive_restore_step: Option<nt_user_host::physical_execution_restore::RestoreStep>,

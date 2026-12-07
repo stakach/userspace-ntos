@@ -50,7 +50,7 @@ fn a_settled_or_activated_row_retries_the_refused_termination() {
         "unsafe fn terminate_hosted_thread_mechanism(");
     assert!(helper.contains("runtime.binding() == caller"),
         "the retry names the exact settled caller");
-    assert!(helper.contains("hosted_termination::reconcile(handler, queue, logical)"),
+    assert!(helper.contains("hosted_termination::reconcile(handler, logical)"),
         "only the retained termination owner decides; a live caller is untouched");
 }
 
@@ -60,7 +60,7 @@ fn an_unsettled_row_is_revisited_without_new_ingress() {
     // Due or Claimed row even when no Call or notification arrives for it.
     let prepare = between(SERVICE, "unsafe fn prepare_service_receive(",
         "unsafe fn redrive_nested_hosted_input_work(");
-    assert!(prepare.contains("return delay_timer_arm_queued_work_receive_poll(queue, handler)"));
+    assert!(prepare.contains("return delay_timer_arm_queued_work_receive_poll(handler)"));
     let block = between(MAINTENANCE, "// Top level only: at most one due CALLS timer",
         "// A selected child is serviced");
     assert!(block.find("reconcile_active_timer_call(").unwrap()

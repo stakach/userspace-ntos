@@ -23,7 +23,7 @@ fn terminal_close_publishes_a_one_shot_before_physical_rearm() {
     assert!(route.contains("installer_child_span_census::returned(")
         && route.contains("if installer_gap_timer_rearm")
         && route.contains("SavedMessageBuffer::capture()")
-        && route.contains("delay_timer_rearm(&*delay_queue, &nt_handler)"));
+        && route.contains("delay_timer_rearm(&nt_handler)"));
     assert!(LEDGER.contains("last.at_100ns.checked_add(OPEN_CLOSE_GAP_THRESHOLD_100NS)"));
 }
 

@@ -391,7 +391,6 @@ unsafe fn finish(handler: &mut ExecNtHandler, identity: Identity) {
 
 pub(crate) unsafe fn redrive_terminated_runtimes(
     handler: &mut ExecNtHandler,
-    queue: &mut crate::ServiceDelayQueue,
 ) {
     if TERMINATION_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
@@ -422,7 +421,7 @@ pub(crate) unsafe fn redrive_terminated_runtimes(
             continue;
         }
         let caller = view.payload.logical;
-        let retired = hosted_termination::reconcile(handler, queue, caller);
+        let retired = hosted_termination::reconcile(handler, caller);
         if retired {
             finish(handler, identity);
         } else {

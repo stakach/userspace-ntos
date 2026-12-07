@@ -5,7 +5,6 @@ use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
 pub(crate) unsafe fn reconcile(
     handler: &mut ExecNtHandler,
-    queue: &mut crate::ServiceDelayQueue,
     caller: ProviderLogicalCaller,
 ) -> bool {
     let tid = caller.thread().thread_id();
@@ -19,7 +18,7 @@ pub(crate) unsafe fn reconcile(
     {
         // A process-wide barrier may have stopped termination before visiting any peer threads.
         if let Ok(pi) = u8::try_from(caller.pi()) {
-            let _ = terminate_hosted_process_mechanisms(pi, None, queue, handler);
+            let _ = terminate_hosted_process_mechanisms(pi, None, handler);
         }
         return !handler.thread_runtime.has_process(caller.pi());
     }
@@ -43,7 +42,7 @@ pub(crate) unsafe fn reconcile(
         .thread(tid)
         .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
     {
-        let _ = terminate_hosted_thread_mechanism(u64::from(tid), queue, handler);
+        let _ = terminate_hosted_thread_mechanism(u64::from(tid), handler);
         return !same_thread(handler);
     }
     false

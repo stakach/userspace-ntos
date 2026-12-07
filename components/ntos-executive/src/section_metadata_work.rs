@@ -630,7 +630,7 @@ enum Step {
     Done,
 }
 
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::ServiceDelayQueue) {
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     // No retained row means no due decision to make, so the clock is not read.
     if has_work() && completion_retry::due() {
         // A kept pump returned while a row's copy or ACK waited for it (#420).
@@ -669,7 +669,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::Ser
                 work.flags,
                 work.native_call_transport,
                 work.service_number,
-                |handler| advance(handler, queue, &mut work),
+                |handler| advance(handler, &mut work),
             );
             let step = match step {
                 Some(step) => step,
@@ -687,7 +687,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::Ser
                         }) =>
                 {
                     work.cancelled = true;
-                    advance(handler, queue, &mut work)
+                    advance(handler, &mut work)
                 }
                 None => break,
             };
@@ -903,7 +903,6 @@ fn finish_file_extension(work: &mut Work, status: u32) {
 
 unsafe fn advance(
     handler: &mut ExecNtHandler,
-    queue: &mut crate::ServiceDelayQueue,
     work: &mut Work,
 ) -> Step {
     work.cancelled |=
@@ -1683,7 +1682,7 @@ unsafe fn advance(
         }
         Phase::ReconcileRuntime => {
             EXECUTING_ADMISSION_RELEASED.store(true, Ordering::Release);
-            if !hosted_termination::reconcile(handler, queue, work.logical) {
+            if !hosted_termination::reconcile(handler, work.logical) {
                 return Step::Wait;
             }
             work.reference

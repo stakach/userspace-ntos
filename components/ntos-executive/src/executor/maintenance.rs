@@ -30,7 +30,6 @@ pub(super) unsafe fn maintain(
     let mut nt_handler = &mut *lp.handler;
     let nt_dispatcher = lp.dispatcher;
     let fault_ep = lp.ingress.fault_ep;
-    let delay_queue = lp.ingress.delay_queue;
     let procs = &mut *lp.procs.procs;
     let pfilled = &mut *lp.procs.pfilled;
     let exe_images = &mut *lp.images.exe_images;
@@ -65,7 +64,7 @@ pub(super) unsafe fn maintain(
                 service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
             }
             if !queued_callback_fences_providers {
-                hosted_spawn_uncertainty::redrive(&mut *delay_queue, &mut nt_handler);
+                hosted_spawn_uncertainty::redrive(&mut nt_handler);
                 // An exit callback still running in its provider continues here, at a root
                 // boundary, as does a ticket no earlier turn could enter (#420).
                 crate::process_terminal_receipt::drain_hosted_process_exit_notifications(&mut *nt_handler);
@@ -73,7 +72,7 @@ pub(super) unsafe fn maintain(
                 for (pi, identity) in crate::provider_process_termination::take() {
                     if nt_handler.capture_process_identity(pi as usize) == Some(identity) {
                         super::loop_process_termination::teardown_remote_process(
-                            &mut *nt_handler, &mut *delay_queue, pi,
+                            &mut *nt_handler, pi,
                         );
                     }
                 }
@@ -197,7 +196,7 @@ pub(super) unsafe fn maintain(
             let ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
             if ticks != 0 {
                 PUMP_TIMER_TICKS_DRAINED.fetch_add(ticks, Ordering::Relaxed);
-                delay_timer_interrupt(&mut *delay_queue, &mut nt_handler);
+                delay_timer_interrupt(&mut nt_handler);
             }
         }
         if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
@@ -223,7 +222,7 @@ pub(super) unsafe fn maintain(
                     return ControlFlow::Break(Turn::Exit);
                 }
             } else {
-                if !prepare_service_receive(&mut *delay_queue, &mut nt_handler) {
+                if !prepare_service_receive(&mut nt_handler) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"restored-queued-work-poll");
@@ -311,7 +310,7 @@ pub(super) unsafe fn maintain(
         });
         if let Ok(Some(id)) = activated {
             crate::ipc_message::preserving_received(|| unsafe {
-                reconcile_timer_caller_termination(&mut nt_handler, &mut *delay_queue, id.caller());
+                reconcile_timer_caller_termination(&mut nt_handler, id.caller());
             });
         }
         let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
@@ -328,7 +327,7 @@ pub(super) unsafe fn maintain(
             });
             if let Some(caller) = settled {
                 crate::ipc_message::preserving_received(|| unsafe {
-                    reconcile_timer_caller_termination(&mut nt_handler, &mut *delay_queue, caller);
+                    reconcile_timer_caller_termination(&mut nt_handler, caller);
                 });
             }
         }
@@ -944,7 +943,7 @@ pub(super) unsafe fn maintain(
     if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
         if root_event_consumed && !root_add_device_exclusive_pending()
             && !root_queued_callback_exclusive_pending()
-            && !delay_timer_rearm(&*delay_queue, &nt_handler).owner_available()
+            && !delay_timer_rearm(&nt_handler).owner_available()
         {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
@@ -1002,7 +1001,7 @@ pub(super) unsafe fn maintain(
         // The parked ACK-only timer deliberately retained unrelated due owners. The
         // AddDevice bank has now settled, so restore their ordinary shared one-shot before
         // waiting for the next real ingress. A failed arm cannot be treated as an idle wait.
-        if !delay_timer_rearm(&*delay_queue, &nt_handler).owner_available() {
+        if !delay_timer_rearm(&nt_handler).owner_available() {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"timer-rearm");
@@ -1040,11 +1039,10 @@ pub(super) unsafe fn maintain(
         crate::native_srm_command_work::redrive(&mut nt_handler);
         alpc_reply_committed =
             crate::native_alpc_send_receive_work::redrive(&mut nt_handler);
-        crate::registry_mutation_work::redrive(&mut nt_handler, &mut *delay_queue);
-        crate::mutable_hive_mutation_work::redrive(&mut nt_handler, &mut *delay_queue);
-        crate::section_metadata_work::redrive(&mut nt_handler, &mut *delay_queue);
-        crate::process_image_snapshot_work::redrive(&mut nt_handler, &mut *delay_queue,
-            ntdll, fault_ep, procs, exe_images, &*exe_image_catalog,
+        crate::registry_mutation_work::redrive(&mut nt_handler);
+        crate::mutable_hive_mutation_work::redrive(&mut nt_handler);
+        crate::section_metadata_work::redrive(&mut nt_handler);
+        crate::process_image_snapshot_work::redrive(&mut nt_handler, ntdll, fault_ep, procs, exe_images, &*exe_image_catalog,
             hosted_loaded_images_ptr);
         crate::section_pagein_work::redrive(&mut nt_handler);
         crate::provider_section_map_work::redrive(&mut nt_handler);
@@ -1178,12 +1176,10 @@ pub(super) unsafe fn maintain(
         crate::driver_launch::win32k_file_owners::redrive();
         crate::provider_file_wait::redrive(&mut nt_handler);
         crate::current_apc::redrive(&mut nt_handler);
-        crate::current_apc::redrive_terminated_runtimes(&mut nt_handler, &mut *delay_queue);
+        crate::current_apc::redrive_terminated_runtimes(&mut nt_handler);
         crate::object_wait_reply::redrive(&mut nt_handler);
-        crate::object_wait_reply::redrive_terminated_runtimes(&mut nt_handler, &mut *delay_queue);
-        crate::service_sec_image::kernel_provider_activation::redrive_ps_callouts(
-            &mut nt_handler, &mut *delay_queue,
-        );
+        crate::object_wait_reply::redrive_terminated_runtimes(&mut nt_handler);
+        crate::service_sec_image::kernel_provider_activation::redrive_ps_callouts(&mut nt_handler);
         inline_file_retirement::redrive(&mut nt_handler);
         // A provider may clear the shared publication fence in this pass. Retry the
         // exact parked first-thread Reply after settlement, before receiving again.
@@ -1313,7 +1309,7 @@ pub(super) unsafe fn maintain(
         let drained = if lp.msg.badge == DELAY_TIMER_BADGE {
             0
         } else {
-            delay_timer_drain_overdue_without_badge(&mut *delay_queue, &mut nt_handler)
+            delay_timer_drain_overdue_without_badge(&mut nt_handler)
         };
         crate::LOOP_DRAIN_TICKS.fetch_add(
             crate::disk_census_ticks().wrapping_sub(started),
@@ -1472,18 +1468,18 @@ pub(super) unsafe fn maintain(
             || WINLOGON_DIALOG_FB_VERIFIED.load(Ordering::Relaxed) != 0
             || WINLOGON_LOGON_TOKEN_QUERIES.load(Ordering::Relaxed) != 0)
     {
-        crate::watchdog_arm(&mut *delay_queue, &nt_handler);
+        crate::watchdog_arm(&nt_handler);
     }
     // ★ DRAIN timer ticks a COMPONENT PUMP absorbed. The HPET notification is bound to the root
     // TCB, so it can cancel ANY blocking recv the executive makes — including `pump_recv`'s,
-    // which cannot service it (the delay queue lives here). The pump latches it instead; this
+    // which cannot service it (the timer route runs here). The pump latches it instead; this
     // runs the same `delay_timer_interrupt` the badge arm below would have, one dispatch later.
     // Multiple pump receives can absorb ticks before this loop top; service the coalesced timer
     // state once, but account for every delivery the pump deferred.
     let pump_ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::Relaxed);
     if pump_ticks != 0 {
         PUMP_TIMER_TICKS_DRAINED.fetch_add(pump_ticks, Ordering::Relaxed);
-        delay_timer_interrupt(&mut *delay_queue, &mut nt_handler);
+        delay_timer_interrupt(&mut nt_handler);
         #[cfg(not(feature = "mup-provider-kernel-only"))]
         service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
         let _ = pump_hosted_io_and_redrive_driver_starts(
@@ -1492,16 +1488,6 @@ pub(super) unsafe fn maintain(
         );
     }
     if lp.msg.badge == DELAY_TIMER_BADGE {
-        if (&*delay_queue).len() != 0 && (&*delay_queue).has_badge_other_than(lp.msg.badge) {
-            let progress = DELAY_OTHER_BADGE_PROGRESS.fetch_add(1, Ordering::Relaxed);
-            if progress < 8 {
-                print_str(
-                    b"[delay] timer badge progressed while client waiter parked: queued=",
-                );
-                print_u64((&*delay_queue).len() as u64);
-                print_str(b"\n");
-            }
-        }
         let timer_trace = DELAY_TIMER_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
         if timer_trace < 8 {
             print_str(b"[delay] TIMER-NOTIFICATION msginfo_label=");
@@ -1510,7 +1496,7 @@ pub(super) unsafe fn maintain(
             print_hex_u64(lp.msg.m0);
             print_str(b"\n");
         }
-        delay_timer_interrupt(&mut *delay_queue, &mut nt_handler);
+        delay_timer_interrupt(&mut nt_handler);
         #[cfg(not(feature = "mup-provider-kernel-only"))]
         service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
         let _ = pump_hosted_io_and_redrive_driver_starts(
@@ -1553,16 +1539,6 @@ pub(super) unsafe fn maintain(
         lp.msg.m2 = received.4;
         lp.msg.m3 = received.5;
         return ControlFlow::Break(Turn::Next);
-    }
-    if (&*delay_queue).len() != 0 && (&*delay_queue).has_badge_other_than(lp.msg.badge) {
-        let progress = DELAY_OTHER_BADGE_PROGRESS.fetch_add(1, Ordering::Relaxed);
-        if progress < 8 {
-            print_str(b"[delay] unrelated badge progressed while waiter parked: badge=");
-            print_u64(lp.msg.badge);
-            print_str(b" queued=");
-            print_u64((&*delay_queue).len() as u64);
-            print_str(b"\n");
-        }
     }
     // Complete durable publications and filesystem checkpoints before accepting the next
     // dispatch. Ordinary temporary ownership is reclaimed by Drop/free-list reuse, while

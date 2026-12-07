@@ -697,7 +697,7 @@ fn release_completion(handler: &mut ExecNtHandler, caller: &mut HostedCaller) {
 }
 
 unsafe fn advance(
-    handler: &mut ExecNtHandler, queue: Option<&mut crate::ServiceDelayQueue>, work: &mut Work,
+    handler: &mut ExecNtHandler, outer: bool, work: &mut Work,
     earlier_unpublished: bool,
 ) -> Result<bool, u32> {
     work.cancelled |= match &work.caller {
@@ -960,8 +960,8 @@ unsafe fn advance(
             work.phase = Phase::ReconcileRuntime;
         }
         Phase::ReconcileRuntime => {
-            let queue = queue.expect("hosted runtime reconciles only at the outer loop");
-            if !hosted_termination::reconcile(handler, queue, work.caller.hosted().logical) {
+            assert!(outer, "hosted runtime reconciles only at the outer loop");
+            if !hosted_termination::reconcile(handler, work.caller.hosted().logical) {
                 return Err(0xC000_00A3);
             }
             release_completion(handler, work.caller.hosted());
@@ -979,10 +979,8 @@ fn blocks_later_preparation(phase: &Phase) -> bool {
 }
 
 /// The outer service loop advances every row, including each hosted Reply.
-pub(crate) unsafe fn redrive(
-    handler: &mut ExecNtHandler, queue: &mut crate::ServiceDelayQueue,
-) {
-    redrive_rows(handler, Some(queue));
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
+    redrive_rows(handler, true);
 }
 
 /// A nested provider pump may be waiting on a provider row: a driver or win32k whose service
@@ -996,7 +994,7 @@ pub(crate) unsafe fn redrive_nested() -> bool {
         || ACTIVE.load(Ordering::Acquire) { return false; }
     let Ok(handler) = crate::service_sec_image::registry_live_handler() else { return false; };
     let before = PENDING.load(Ordering::Acquire);
-    redrive_rows(handler, None);
+    redrive_rows(handler, false);
     PENDING.load(Ordering::Acquire) != before
 }
 
@@ -1009,15 +1007,12 @@ pub(crate) fn pending_nested_hive_wal_io() -> Option<u64> {
             .filter(|&id| writable_fs::hive_wal::native_hive_journal_io_active(id))) }
 }
 
-unsafe fn redrive_rows(
-    handler: &mut ExecNtHandler, mut queue: Option<&mut crate::ServiceDelayQueue>,
-) {
+unsafe fn redrive_rows(handler: &mut ExecNtHandler, outer: bool) {
     let ready_journal = HIVE_COMPLETION.current();
     let Some(pass) = nt_config_client::mutation_retry_schedule::mutable_hive_pass(
         PENDING.load(Ordering::Acquire), monotonic_time_100ns(),
         NEXT.load(Ordering::Acquire), ready_journal) else { return; };
     if ACTIVE.swap(true, Ordering::AcqRel) { return; }
-    let outer = queue.is_some();
     if outer && pass.is_timed() { NOTIFY_READY.store(false, Ordering::Release); }
     let mut failed = false;
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -1040,7 +1035,7 @@ unsafe fn redrive_rows(
             } else {
                 work.caller.hosted_tid()
             }, Ordering::Release);
-            match advance(handler, queue.as_deref_mut(), &mut work, earlier_unpublished) {
+            match advance(handler, outer, &mut work, earlier_unpublished) {
                 Ok(true) => { completed = true; break; },
                 // Still in flight: one attempt per turn.
                 Ok(false) if matches!(work.phase, Phase::Durable | Phase::Notify) => break,

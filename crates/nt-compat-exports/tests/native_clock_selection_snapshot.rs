@@ -8,7 +8,7 @@ fn component_reconcile_reuses_its_clock_snapshot_for_timer_selection() {
         .map(|(body, _)| body)
         .expect("focused component reconcile path");
     assert_eq!(reconcile.matches("monotonic_time_100ns()").count(), 1);
-    assert!(reconcile.contains("delay_timer_rearm_at(&*queue, handler, nt_time_snapshot_at(now))"));
+    assert!(reconcile.contains("delay_timer_rearm_at(handler, nt_time_snapshot_at(now))"));
 
     let program = main
         .split_once("unsafe fn delay_timer_program(")
