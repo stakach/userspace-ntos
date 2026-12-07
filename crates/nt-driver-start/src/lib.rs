@@ -12,7 +12,7 @@ mod parked_turn_call;
 mod parked_turn_wake;
 pub mod preload_catalog;
 pub use add_device_child_wait::{
-    arm_add_device_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
+    arm_connect_child_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
 };
 pub use add_device_root_policy::{
     parked_add_device_disposition, root_add_device_stop_action, FailedAddDevice,

@@ -532,7 +532,10 @@ pub(super) unsafe fn wait_retained_settlement(
             CurrentUnexecutedHostedDelivery as Delivery,
         };
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
-        match current_unexecuted_hosted_delivery(reply, msg.badge) {
+        // A rescan's or a consumed event's message is not a current delivery.
+        let delivery = if *root_event_consumed { Delivery::None }
+            else { current_unexecuted_hosted_delivery(reply, msg.badge) };
+        match delivery {
             Delivery::Exact => {
                 let Some(permit) = ParkedRootAddDevicePermit::retained(turn, nt_handler) else {
                     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -564,7 +567,10 @@ pub(super) unsafe fn wait_retained_settlement(
             CurrentUnexecutedHostedDelivery as Delivery,
         };
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
-        match current_unexecuted_hosted_delivery(reply, msg.badge) {
+        // A rescan's or a consumed event's message is not a current delivery.
+        let delivery = if *root_event_consumed { Delivery::None }
+            else { current_unexecuted_hosted_delivery(reply, msg.badge) };
+        match delivery {
             Delivery::Exact => {
                 match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
                     nt_driver_start::ParkedTurnCall::Admit => return QueuedCallbackPark::Admit,

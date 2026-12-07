@@ -189,7 +189,9 @@ pub(super) unsafe fn admit<'a>(
                 return ControlFlow::Break(super::loop_receive::page_busy_turn(
                     &mut lp.ingress, nt_handler, &mut lp.exit, blocker));
             }
-            crate::executive_ingress::ReceiveOutcome::Message(_) => panic!("Receive ACK requires exact settlement boundary"),
+            crate::executive_ingress::ReceiveOutcome::Message(_)
+            | crate::executive_ingress::ReceiveOutcome::Empty =>
+                panic!("Receive ACK requires exact settlement boundary"),
         }
     }
     lp.exit.iters += 1;

@@ -43,6 +43,8 @@ fn settle(
             exit.record(b"ingress-retained");
             ControlFlow::Break(Turn::Exit)
         }
+        // A parked turn's poll found nothing: its next turn is a selection pass alone.
+        crate::executive_ingress::ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan),
     }
 }
 
@@ -153,37 +155,8 @@ pub(super) unsafe fn receive(
     reply: impl FnOnce() -> u64,
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
-    drive_running_lane(ingress, nt_handler, exit)?;
-    if parked_turn_snapshot().add_device_exclusive {
-        if !prepare_parked_add_device_receive(&mut ingress.parked_turns) {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"add-device-receive");
-            return ControlFlow::Break(Turn::Exit);
-        }
-    } else if parked_turn_snapshot().queued_callback_exclusive {
-        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"queued-callback-receive");
-            return ControlFlow::Break(Turn::Exit);
-        }
-    } else if crate::native_image_pagein_work::owns_receive_child() {
-        if !crate::receive_child_pagein::prepare_receive() {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"receive-child-pagein-shot");
-            return ControlFlow::Break(Turn::Exit);
-        }
-    } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
-        if !prepare_service_receive(nt_handler) {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"queued-work-receive-poll");
-            return ControlFlow::Break(Turn::Exit);
-        }
-    }
-    settle(ingress, nt_handler, exit, crate::executive_ingress::receive(reply()))
+    let blocking = prepare_receive(ingress, nt_handler, exit, false)?;
+    settle(ingress, nt_handler, exit, crate::executive_ingress::receive_waiting(reply(), blocking))
 }
 
 /// Was `component_client_reply_recv!`. `reply_message` yields the Reply slot, the message
@@ -196,10 +169,12 @@ pub(super) unsafe fn reply_receive(
     ep: u64,
     reply_message: impl FnOnce() -> (u64, u64, u64, u64, u64, u64),
 ) -> ControlFlow<Turn, Received> {
-    prepare_reply_receive(ingress, nt_handler, exit, ep)?;
+    assert!(crate::executive_ingress::handles(ep));
+    crate::hot_service_latency_census::reply_preparing();
+    let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
     settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive(reply, len, r0, r1, r2, r3))
+        crate::executive_ingress::reply_receive_waiting(reply, len, r0, r1, r2, r3, blocking))
 }
 
 /// The value-only send result is observed before the next receive. The normal
@@ -213,49 +188,48 @@ pub(super) unsafe fn reply_receive_observed(
     reply_message: impl FnOnce() -> (u64, u64, u64, u64, u64, u64),
     on_send: impl FnOnce(crate::ClientReplyTimingObservation),
 ) -> ControlFlow<Turn, Received> {
-    prepare_reply_receive(ingress, nt_handler, exit, ep)?;
+    assert!(crate::executive_ingress::handles(ep));
+    crate::hot_service_latency_census::reply_preparing();
+    let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive_observed(reply, len, r0, r1, r2, r3, on_send))
+    settle(ingress, nt_handler, exit, crate::executive_ingress::reply_receive_observed(
+        reply, len, r0, r1, r2, r3, on_send, blocking))
 }
 
-unsafe fn prepare_reply_receive(
+/// Ready the root's next receive and say whether it may block. A parked turn's receive polls
+/// when its wake record says progress it has not seen was made (#382). `reply` selects the
+/// exit receipts of the reply paths.
+unsafe fn prepare_receive(
     ingress: &mut Ingress,
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
-    ep: u64,
-) -> ControlFlow<Turn, ()> {
-    assert!(crate::executive_ingress::handles(ep));
-    crate::hot_service_latency_census::reply_preparing();
+    reply: bool,
+) -> ControlFlow<Turn, bool> {
+    let fail = |exit: &mut LoopExit, receipt: &'static [u8]| {
+        exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        exit.stop_ssn = 0;
+        exit.record(receipt);
+        ControlFlow::Break(Turn::Exit)
+    };
     drive_running_lane(ingress, nt_handler, exit)?;
+    let receipt = |receive: &'static [u8], reply_receive: &'static [u8]|
+        if reply { reply_receive } else { receive };
     if parked_turn_snapshot().add_device_exclusive {
         if !prepare_parked_add_device_receive(&mut ingress.parked_turns) {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"add-device-reply-receive");
-            return ControlFlow::Break(Turn::Exit);
+            return fail(exit, receipt(b"add-device-receive", b"add-device-reply-receive"));
         }
     } else if parked_turn_snapshot().queued_callback_exclusive {
         if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"queued-callback-reply-receive");
-            return ControlFlow::Break(Turn::Exit);
+            return fail(exit, receipt(b"queued-callback-receive", b"queued-callback-reply-receive"));
         }
     } else if crate::native_image_pagein_work::owns_receive_child() {
         if !crate::receive_child_pagein::prepare_receive() {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"receive-child-pagein-shot");
-            return ControlFlow::Break(Turn::Exit);
+            return fail(exit, b"receive-child-pagein-shot");
         }
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
         if !prepare_service_receive(nt_handler) {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"queued-work-reply-poll");
-            return ControlFlow::Break(Turn::Exit);
+            return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
         }
     }
-    ControlFlow::Continue(())
+    ControlFlow::Continue(ingress.parked_turns.receive_blocks())
 }

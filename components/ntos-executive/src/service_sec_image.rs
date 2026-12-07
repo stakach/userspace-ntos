@@ -23,7 +23,7 @@ mod loop_state;
 #[path = "executor/parked_turns.rs"]
 pub(crate) mod parked_turns;
 pub(crate) use parked_turns::{
-    parked_turn_snapshot, root_add_device_retry_wake_due, root_queued_callback_retry_wake_due,
+    parked_turn_snapshot, root_connect_child_retry_wake_due,
 };
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
@@ -15388,7 +15388,7 @@ unsafe fn service_parked_queued_callback_notification(
     let _ = driver_launch::latch_hosted_irq_badge(badge);
     let _ = driver_launch::drain_pending_hosted_irqs();
     if badge_has_delay_timer(badge) {
-        ack_parked_queued_callback_retry_timer()?;
+        ack_parked_queued_callback_timer()?;
     }
     Ok(())
 }

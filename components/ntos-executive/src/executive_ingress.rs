@@ -15,6 +15,8 @@ pub(crate) enum ReceiveOutcome {
     PageBusy(runtime::ReceivePageBlocker),
     /// The current Reply remains owned after a refused or uncertain release.
     RetainedFailure,
+    /// A polling receive found no message (#382). Only a parked turn's poll yields it.
+    Empty,
 }
 
 pub(crate) enum HolderCallCapture {
@@ -96,6 +98,7 @@ impl ReceiveOutcome {
             Self::PageBusy(_) => {
                 panic!("page-blocked receive requires the outer service boundary")
             }
+            Self::Empty => panic!("only a parked turn's poll can find no message"),
             Self::RetainedFailure => {
                 panic!("retained ingress requires the outer service boundary")
             }
@@ -299,6 +302,12 @@ unsafe fn readmit_after_refused_handoff(
 /// This runs only at a root event boundary. Nested pumps enqueue hosted Calls without touching
 /// REPLY_MAIN_SLOT, which may still be the Reply of their outer blocked syscall.
 pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
+    receive_waiting(reply_cptr, true)
+}
+
+/// Like `receive`; with `blocking` unset it polls the endpoint once, and an empty endpoint
+/// yields `ReceiveOutcome::Empty` (#382).
+pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> ReceiveOutcome {
     assert_eq!(
         reply_cptr,
         REPLY_MAIN_SLOT.load(Ordering::Relaxed),
@@ -403,7 +412,7 @@ pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
         }
         runtime::trace_ifeo_root_receive();
         crate::driver_launch::trace_primary_wait_before_root_idle();
-        let arrival = match runtime::receive(IngressExecutionOwner::Idle, ROOT_THREAD_CAP, true, false) {
+        let arrival = match runtime::receive(IngressExecutionOwner::Idle, ROOT_THREAD_CAP, blocking, false) {
             Ok(arrival) => arrival,
             Err(error) => {
                 print_str(b"[ingress-receive-error] root kind=");
@@ -438,6 +447,10 @@ pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
             }
         };
         match arrival {
+            // An empty poll proved NoCall with a free Reply and carries no badge or label.
+            runtime::Arrival::Notification(message)
+                if !blocking && message.badge() == 0 && message.info() == 0 =>
+                return ReceiveOutcome::Empty,
             runtime::Arrival::Notification(message) => {
                 return ReceiveOutcome::Message(materialize(message))
             }
@@ -454,8 +467,21 @@ pub(crate) unsafe fn reply_receive(
     r2: u64,
     r3: u64,
 ) -> ReceiveOutcome {
+    reply_receive_waiting(reply_cptr, info, r0, r1, r2, r3, true)
+}
+
+/// `reply_receive`, then `receive_waiting`.
+pub(crate) unsafe fn reply_receive_waiting(
+    reply_cptr: u64,
+    info: u64,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    blocking: bool,
+) -> ReceiveOutcome {
     let delivered = client_reply_on(reply_cptr, info, r0, r1, r2, r3);
-    receive_after_reply(reply_cptr, delivered)
+    receive_after_reply(reply_cptr, delivered, blocking)
 }
 
 /// The observer receives a typed Reply result immediately after the native
@@ -469,16 +495,17 @@ pub(crate) unsafe fn reply_receive_observed(
     r2: u64,
     r3: u64,
     on_send: impl FnOnce(crate::ClientReplyTimingObservation),
+    blocking: bool,
 ) -> ReceiveOutcome {
     // One-way acknowledged reply separates outgoing ownership from receive admission. The
     // unified receiver retains arrivals between these operations, including hosted reentry.
     let observation = client_reply_on_observed(reply_cptr, info, r0, r1, r2, r3);
     on_send(observation);
-    receive_after_reply(reply_cptr, observation.delivered())
+    receive_after_reply(reply_cptr, observation.delivered(), blocking)
 }
 
 #[inline(always)]
-unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool) -> ReceiveOutcome {
+unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool) -> ReceiveOutcome {
     if !delivered {
         // The retained hosted Call still owns its exact Reply after a refused or
         // indeterminate send. Quarantine that pool slot before accepting another Call;
@@ -487,9 +514,9 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool) -> ReceiveOutcom
             && REPLY_MAIN_SLOT.load(Ordering::Relaxed) == reply_cptr
             && crate::root_reply_park::quarantine_current_hosted_reply()
         {
-            return receive(0);
+            return receive_waiting(0, blocking);
         }
         return ReceiveOutcome::RetainedFailure;
     }
-    receive(REPLY_MAIN_SLOT.load(Ordering::Relaxed))
+    receive_waiting(REPLY_MAIN_SLOT.load(Ordering::Relaxed), blocking)
 }

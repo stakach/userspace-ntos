@@ -96,10 +96,9 @@ pub(crate) struct ExecutorLocal {
 pub(crate) struct ParkedTurnSignals {
     pub(crate) add_device_exclusive: AtomicBool,
     pub(crate) queued_callback_exclusive: AtomicBool,
-    /// A wake request only. The exact batch reservation remains the sole parent authority.
-    pub(crate) add_device_retry_deadline: AtomicU64,
-    /// A wake request only; neither the timer nor another Call may replace the callback owner.
-    pub(crate) queued_callback_retry_deadline: AtomicU64,
+    /// The parked AddDevice's CONNECT-child retry shot (#382). A wake request only: the exact
+    /// batch reservation remains the sole parent authority.
+    pub(crate) connect_child_retry_deadline: AtomicU64,
     /// Calls a parked queued-callback turn admitted, saturating. A receipt, not authority.
     pub(crate) queued_callback_admitted: AtomicU64,
 }
@@ -109,8 +108,7 @@ impl ParkedTurnSignals {
         Self {
             add_device_exclusive: AtomicBool::new(false),
             queued_callback_exclusive: AtomicBool::new(false),
-            add_device_retry_deadline: AtomicU64::new(u64::MAX),
-            queued_callback_retry_deadline: AtomicU64::new(u64::MAX),
+            connect_child_retry_deadline: AtomicU64::new(u64::MAX),
             queued_callback_admitted: AtomicU64::new(0),
         }
     }
