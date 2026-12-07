@@ -75,7 +75,7 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-07): 347 of the 372 baseline names are exported and 25 remain absent. The
-ledger records 128 implemented, 17 alias, 61 exported-untested, 141 exported-unsupported, 19 planned,
+ledger records 129 implemented, 18 alias, 61 exported-untested, 139 exported-unsupported, 19 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
@@ -89,7 +89,7 @@ Group notes below describe behaviour; the catalog state is authoritative for tes
 | `K-io` | 6 | Cancellation selects real live IRPs by file/thread/IOSB and drains the selection before return. DeleteFile uses open-for-delete and filesystem share/disposition rules. FlushBuffersFileEx validates flag-specific input. IOCP Ex calls preserve packet order, counts, timeout/APC behavior, and reserve-object consumption. |
 | `K-config` | 9 | Multi-key notification and multi-value query use one coherent registry snapshot. QueryMultipleValueKey owns buffer length in/out, offsets, types, and required length. Rename is atomic under one parent. The first SetInformationKey slice supports exact-size `KeyWriteTimeInformation` and `KeyUserFlagsInformation`; other classes return `STATUS_INVALID_INFO_CLASS`. Transacted calls wait for a real config/KTM transaction view. |
 | `K-lpc` | 3 | Read/WriteRequestData validate port, message/client provenance, data-info index, bounds, and cross-process copy. ReplyWaitReceivePortEx combines reply and receive in order and honors timeout without consuming an unrelated message. |
-| `K-alpc` | 6 | Create, connect, accept and send/wait/receive are implemented: our ntdll calls them on `ALPC_SSN_BASE` (0x700), native ingress routes them to the port service before the service table, and they share the classic-LPC port core without ever falling back to LPC. The 19 other ALPC services (DisconnectPort and ImpersonateClientOfPort among the cataloged six) are reserved services the dispatcher answers with `STATUS_NOT_SUPPORTED` until each lands (#657). |
+| `K-alpc` | 6 | Create, connect, accept and send/wait/receive are implemented: our ntdll calls them on `ALPC_SSN_BASE` (0x700), native ingress routes them to the port service before the service table, and they share the classic-LPC port core without ever falling back to LPC. DisconnectPort keeps its LiberNT extension number and is routed the same way; it severs the connection, loses parked replies, and posts one `LPC_PORT_CLOSED` to the server when the client disconnects. The 18 other ALPC services (ImpersonateClientOfPort among the cataloged six) are reserved services the dispatcher answers with `STATUS_NOT_SUPPORTED` until each lands (#657). |
 | `K-nls` | 2 | Initialize maps authoritative system NLS data and returns base/default LCID/size. Section lookup caches the requested real type/id mapping and reports unknown types or IDs exactly. |
 | `K-time` | 6 | UUID allocation persists monotonic time/sequence/node state. Timer query supports only exact-size `TimerBasicInformation`. Resolution calls expose actual scheduler increments, maintain per-process requests, and recompute global resolution; a clearing process with no request gets `STATUS_TIMER_RESOLUTION_NOT_SET`. Profiling and auxiliary-counter conversion must affect real clock domains or return a defined unsupported status. |
 | `K-system` | 6 | CurrentProcessorNumber reports the current logical CPU. Initial SystemInformationEx classes are logical-processor relationships, CPU sets, idle cycles, and supported architectures with class-specific length failures. Firmware query uses the real platform store. Debug requires privilege and per-command sizes. ETW/trace needs real session/event state and never drops work with success. |
@@ -118,7 +118,8 @@ Twenty-seven names retain their ReactOS `sysfuncs.lst` SSNs:
 `NtCreateThreadEx` already has argc 11 and an executive mechanism, but the self-test-private SSN
 `0xA5` collides with the fixed ReactOS table and must be retired. Allocate public post-ReactOS
 services from a named project extension range. The routed ALPC services use the separately
-reserved `ALPC_SSN_BASE` range (0x700), below the 0x1000 win32k shadow table. Never reuse Wine
+reserved `ALPC_SSN_BASE` range (0x700), below the 0x1000 win32k shadow table; DisconnectPort is
+routed from its LiberNT extension number. Never reuse Wine
 ordinals.
 
 Strongest local sources are NT5 timer/mutant/config/LPC implementations, ReactOS

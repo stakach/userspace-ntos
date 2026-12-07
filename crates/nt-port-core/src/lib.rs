@@ -38,6 +38,8 @@ use nt_status::NtStatus;
 mod endpoint_lifetime;
 pub use endpoint_lifetime::PortEndpointLifetime;
 #[cfg(test)]
+mod disconnect_tests;
+#[cfg(test)]
 mod endpoint_lifetime_tests;
 
 /// PORT_MESSAGE `u2.s2.Type` values — the dispatch key shared by LPC and ALPC
@@ -54,6 +56,9 @@ pub mod port_message_type {
     pub const CONNECTION_REQUEST: u16 = 10;
     pub const CONNECTION_REFUSED: u16 = 11;
 }
+
+/// Length of the x64 `PORT_MESSAGE` header shared by LPC and ALPC.
+pub const PORT_MESSAGE_HEADER_LEN: usize = 0x28;
 
 /// How the core resolves a connect on a registered port.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -338,6 +343,17 @@ fn queued_message_pool_charge(bytes: usize, attrs: &MessageAttrs) -> Result<u32,
         .and_then(aligned_pool_charge)
 }
 
+/// The x64 `PORT_MESSAGE` header of the `LPC_PORT_CLOSED` notice a server receives when its client
+/// disconnects: no data, the client's id, and no message id.
+fn port_closed_header(client: ClientId) -> [u8; PORT_MESSAGE_HEADER_LEN] {
+    let mut header = [0u8; PORT_MESSAGE_HEADER_LEN];
+    header[2..4].copy_from_slice(&(PORT_MESSAGE_HEADER_LEN as u16).to_le_bytes());
+    header[4..6].copy_from_slice(&port_message_type::PORT_CLOSED.to_le_bytes());
+    header[8..16].copy_from_slice(&client.process.to_le_bytes());
+    header[16..24].copy_from_slice(&client.thread.to_le_bytes());
+    header
+}
+
 fn delivered_request_pool_charge() -> u32 {
     aligned_pool_charge(core::mem::size_of::<DeliveredRequest>())
         .expect("a fixed broker request record fits in ULONG accounting")
@@ -423,6 +439,8 @@ struct Connection {
     server_inbox: Vec<StoredMessage>,
     /// Requests actually delivered to a server thread and still awaiting a matching reply.
     delivered_requests: Vec<DeliveredRequest>,
+    /// Severed by an explicit disconnect while both handles stayed with their owners.
+    disconnected: bool,
 }
 
 struct PoolAccount {
@@ -1410,16 +1428,85 @@ impl PortCore {
         }
     }
 
-    /// Disconnect a connection by id (marks it refused/closed). Idempotent.
-    pub fn disconnect(&mut self, connection_id: u64) {
-        if let Some(connection_index) = self.connections.iter().position(|c| c.id == connection_id)
-        {
-            self.release_connection_storage(connection_index, true, true, true);
-            let conn = &mut self.connections[connection_index];
-            conn.state = ConnState::Refused;
-            conn.client_open = false;
-            conn.server_open = false;
-            self.retire_unreferenced_ports();
+    /// Sever the connection of the communication port `handle` (`NtAlpcDisconnectPort`). Both
+    /// handles stay with their owners; queued traffic and held requests are discarded, so a parked
+    /// requester's reply is lost and a parked receiver sees `PORT_DISCONNECTED`. A client-side
+    /// disconnect posts exactly one `LPC_PORT_CLOSED` datagram to a still-open server. The notice
+    /// is allocated in the same pool update that releases the discarded traffic, so a failure
+    /// leaves the connection untouched.
+    pub fn disconnect_port(&mut self, handle: u64) -> Result<(), NtStatus> {
+        let connection_index = self
+            .connections
+            .iter()
+            .position(|connection| {
+                handle != 0
+                    && ((connection.client_open && connection.client_handle == handle)
+                        || (connection.server_open && connection.server_handle == handle))
+            })
+            .ok_or(NtStatus::INVALID_PORT_HANDLE)?;
+        let connection = &self.connections[connection_index];
+        if connection.disconnected || connection.state != ConnState::Connected {
+            return Err(NtStatus::PORT_DISCONNECTED);
+        }
+        let released = connection
+            .client_inbox
+            .iter()
+            .chain(&connection.server_inbox)
+            .map(|message| message.pool_charge)
+            .chain(
+                connection
+                    .delivered_requests
+                    .iter()
+                    .map(|request| request.pool_charge),
+            )
+            .try_fold(0u32, u32::checked_add)
+            .expect("a connection's broker charges fit its pool account");
+        let account = connection.pool_account;
+        let notice = if connection.client_handle == handle && connection.server_open {
+            let provenance = MessageProvenance {
+                connection_id: connection.id,
+                client: connection.client_id,
+            };
+            let header = port_closed_header(connection.client_id);
+            Some(self.allocate_stored_message(
+                MessageCharge {
+                    account,
+                    replaced: released,
+                },
+                &header,
+                MessageAttrs::default(),
+                provenance,
+                0,
+                None,
+            )?)
+        } else {
+            self.replace_pool_charge(account, released, 0)
+                .expect("released broker allocations were previously charged");
+            None
+        };
+        let connection = &mut self.connections[connection_index];
+        connection.client_inbox.clear();
+        connection.server_inbox.clear();
+        connection.delivered_requests.clear();
+        connection.state = ConnState::Refused;
+        connection.disconnected = true;
+        connection.server_inbox.extend(notice);
+        Ok(())
+    }
+
+    /// The status for a send on `handle` that matched no connected route: an open endpoint of a
+    /// disconnected connection reports `PORT_DISCONNECTED`, anything else is not a usable port.
+    fn unrouted_send_status(&self, handle: u64) -> NtStatus {
+        let disconnected = handle != 0
+            && self.connections.iter().any(|connection| {
+                connection.disconnected
+                    && ((connection.client_open && connection.client_handle == handle)
+                        || (connection.server_open && connection.server_handle == handle))
+            });
+        if disconnected {
+            NtStatus::PORT_DISCONNECTED
+        } else {
+            NtStatus::INVALID_PORT_HANDLE
         }
     }
 
@@ -1477,7 +1564,7 @@ impl PortCore {
             }
             return Ok(());
         }
-        Err(NtStatus::INVALID_PORT_HANDLE)
+        Err(self.unrouted_send_status(from_handle))
     }
 
     /// Queue a synchronous request from a client communication port. The adapter has already
@@ -1503,7 +1590,7 @@ impl PortCore {
                     && from_handle != 0
                     && connection.client_handle == from_handle
             })
-            .ok_or(NtStatus::INVALID_PORT_HANDLE)?;
+            .ok_or_else(|| self.unrouted_send_status(from_handle))?;
         let conn = &self.connections[connection_index];
         if identity.client.process != conn.client_id.process {
             return Err(NtStatus::REPLY_MESSAGE_MISMATCH);
@@ -1806,12 +1893,7 @@ impl PortCore {
                     .remove(request_index);
                 return Ok(Some(stored.message));
             }
-            let connection = &self.connections[connection_index];
-            return if connection.state == ConnState::Connected && connection.server_open {
-                Ok(None)
-            } else {
-                Err(NtStatus::PORT_DISCONNECTED)
-            };
+            return self.connections[connection_index].unanswered_reply_status();
         }
         let connection_index = self
             .connections
@@ -1838,12 +1920,7 @@ impl PortCore {
                 .expect("dequeued broker reply was previously charged");
             return Ok(Some(stored.message));
         }
-        let connection = &self.connections[connection_index];
-        if connection.state == ConnState::Connected && connection.server_open {
-            Ok(None)
-        } else {
-            Err(NtStatus::PORT_DISCONNECTED)
-        }
+        self.connections[connection_index].unanswered_reply_status()
     }
 
     /// Roll back one synchronous request when its kernel continuation cannot be retained. The
@@ -2100,7 +2177,7 @@ impl PortCore {
             .ports
             .iter()
             .find(|port| port.user_open && port.handle == from_handle)
-            .ok_or(NtStatus::INVALID_PORT_HANDLE)?;
+            .ok_or_else(|| self.unrouted_send_status(from_handle))?;
         if let Some(endpoint_index) = self.kernel_endpoints.iter().position(|endpoint| {
             endpoint.port_object_id == port.object_id
                 && endpoint
@@ -2745,11 +2822,24 @@ impl Connection {
             client_inbox: Vec::new(),
             server_inbox: Vec::new(),
             delivered_requests: Vec::new(),
+            disconnected: false,
         }
     }
 
     fn client_live(&self) -> bool {
         self.client_open || self.client_kernel_refs != 0
+    }
+
+    /// The outcome of waiting for a reply that is not queued: keep waiting while connected, report
+    /// a lost reply once the connection was explicitly severed, otherwise the port is gone.
+    fn unanswered_reply_status(&self) -> Result<Option<QueuedMessage>, NtStatus> {
+        if self.state == ConnState::Connected && self.server_open {
+            Ok(None)
+        } else if self.disconnected {
+            Err(NtStatus::LPC_REPLY_LOST)
+        } else {
+            Err(NtStatus::PORT_DISCONNECTED)
+        }
     }
 }
 
@@ -3847,10 +3937,10 @@ mod tests {
             b"reply-b"
         );
 
-        core.disconnect(connections[1]);
+        core.disconnect_port(clients[1]).unwrap();
         assert_eq!(
             core.send_message(servers[1], b"stale", MessageAttrs::default()),
-            Err(NtStatus::INVALID_PORT_HANDLE),
+            Err(NtStatus::PORT_DISCONNECTED),
             "a stale communication handle cannot reuse prior receive provenance"
         );
     }

@@ -272,6 +272,14 @@ struct CheckedAccept {
     acknowledged: bool,
 }
 
+/// A validated checked Connect/Accept endpoint: its result token, its side, and whether the
+/// owner already closed it.
+struct CheckedLaterPort {
+    token: (u64, u64),
+    endpoint: PortHandleEndpoint,
+    closed: bool,
+}
+
 /// Compact authority retained after a checked receive's large output is ACKed.
 struct ConnectionReceipt {
     owner: ClientId,
@@ -379,6 +387,7 @@ impl AlpcServer {
             opcode::ALPC_OP_ACK_SEND_RECEIVE => self.op_ack_send_receive(in_buf),
             opcode::ALPC_OP_EXPIRE_SEND_RECEIVE => self.op_expire_send_receive(in_buf, out_buf),
             opcode::ALPC_OP_CLOSE_LATER_PORT => self.op_close_later_port(core, in_buf),
+            opcode::ALPC_OP_DISCONNECT_LATER_PORT => self.op_disconnect_later_port(core, in_buf),
             opcode::ALPC_OP_ACK_CONNECT_PORT => self.op_ack_later(in_buf, false),
             opcode::ALPC_OP_ACK_ACCEPT_CONNECT => self.op_ack_later(in_buf, true),
             opcode::ALPC_OP_CONNECT_PORT => self.op_connect_port(core, in_buf, out_buf),
@@ -606,16 +615,17 @@ impl AlpcServer {
         Ok(ok())
     }
 
-    fn op_close_later_port(&mut self, core: &mut PortCore,
-        buf: &[u8]) -> Result<AlpcReply, NtStatus> {
-        let req: AlpcCloseCreatedPortRequest = read_req(buf)?;
+    /// Resolve an exact checked Connect/Accept communication endpoint: the request's token must
+    /// name a recorded result owned by the same process generation and handle, and the live broker
+    /// handle must still be that owner's endpoint of the recorded side.
+    fn checked_later_port(&self, core: &PortCore, req: &AlpcCloseCreatedPortRequest)
+        -> Result<CheckedLaterPort, NtStatus> {
         if req.abi_size as usize != size_of::<AlpcCloseCreatedPortRequest>()
             || req._reserved != 0 || req._reserved2 != 0 || req.handle == 0
             || req.owner_process == 0 || req.owner_thread == 0 || req.owner_generation == 0
             || (req.invocation_hi, req.invocation_lo) == (0, 0)
         { return Err(NtStatus::INVALID_PARAMETER); }
         let token = (req.invocation_hi, req.invocation_lo);
-        let owner = ClientId { process: req.owner_process, thread: req.owner_thread };
         let (endpoint, saved_owner, saved_generation, saved_handle, closed) =
             if let Some(saved) = self.connect_results.iter().find(|saved| saved.token == token) {
                 (PortHandleEndpoint::ClientCommPort, saved.owner, saved.owner_generation,
@@ -624,25 +634,45 @@ impl AlpcServer {
                 (PortHandleEndpoint::ServerCommPort, saved.owner, saved.owner_generation,
                     saved.result.detail0, saved.closed)
             } else { return Err(NtStatus::OBJECT_NAME_NOT_FOUND); };
-        if saved_owner.process != owner.process || saved_generation != req.owner_generation
+        if saved_owner.process != req.owner_process || saved_generation != req.owner_generation
             || saved_handle != req.handle
         { return Err(NtStatus::OBJECT_NAME_COLLISION); }
-        if closed { return Ok(ok()); }
+        if closed { return Ok(CheckedLaterPort { token, endpoint, closed }); }
         let info = core.handle_info(req.handle).ok_or(NtStatus::INVALID_PORT_HANDLE)?;
         if info.endpoint != endpoint || info.api != PortApi::Alpc
             || match endpoint {
                 PortHandleEndpoint::ClientCommPort => info.client_id
-                    .is_none_or(|client| client.process != owner.process),
-                PortHandleEndpoint::ServerCommPort => info.server_id.process != owner.process,
+                    .is_none_or(|client| client.process != req.owner_process),
+                PortHandleEndpoint::ServerCommPort => info.server_id.process != req.owner_process,
                 PortHandleEndpoint::ListenPort => true,
             }
         { return Err(NtStatus::INVALID_PORT_HANDLE); }
+        Ok(CheckedLaterPort { token, endpoint, closed })
+    }
+
+    fn op_close_later_port(&mut self, core: &mut PortCore,
+        buf: &[u8]) -> Result<AlpcReply, NtStatus> {
+        let req: AlpcCloseCreatedPortRequest = read_req(buf)?;
+        let CheckedLaterPort { token, endpoint, closed } = self.checked_later_port(core, &req)?;
+        if closed { return Ok(ok()); }
         core.close_port_checked(req.handle)?;
         if endpoint == PortHandleEndpoint::ClientCommPort {
             self.connect_results.iter_mut().find(|saved| saved.token == token).unwrap().closed = true;
         } else {
             self.accept_results.iter_mut().find(|saved| saved.token == token).unwrap().closed = true;
         }
+        Ok(ok())
+    }
+
+    /// `NtAlpcDisconnectPort` on an exact checked communication endpoint. A closed endpoint has
+    /// no handle left to sever.
+    fn op_disconnect_later_port(&mut self, core: &mut PortCore,
+        buf: &[u8]) -> Result<AlpcReply, NtStatus> {
+        let req: AlpcCloseCreatedPortRequest = read_req(buf)?;
+        if self.checked_later_port(core, &req)?.closed {
+            return Err(NtStatus::INVALID_PORT_HANDLE);
+        }
+        core.disconnect_port(req.handle)?;
         Ok(ok())
     }
 
@@ -1349,8 +1379,11 @@ impl AlpcServer {
             // detail0 = connection id (feed to accept), detail1 = CONNECTION_REQUEST.
             return Ok(reply(NtStatus::SUCCESS, 0, connection_id, msg_type as u64));
         }
-        // A valid listen port with nothing pending must park, not error.
-        let is_listen_port = conn_try.is_ok();
+        // A valid listen port with nothing pending must park, not error, and so does a
+        // reply-and-wait whose receive belongs to the parent connection port. A plain receive on
+        // a communication port reports its connection's end (PORT_DISCONNECTED).
+        let is_listen_port = conn_try.is_ok() && (reply_wait || core.handle_info(req.port_handle)
+            .is_some_and(|info| info.endpoint == PortHandleEndpoint::ListenPort));
         // Reply-and-wait answers on the previous client's communication handle, then receives
         // the next request from the parent connection port. The next request can belong to a
         // different accepted client, so the receive half cannot stay connection-local.
@@ -1444,8 +1477,7 @@ impl AlpcServer {
         if info.endpoint == PortHandleEndpoint::ListenPort || info.api != PortApi::Alpc {
             return Err(NtStatus::INVALID_PORT_HANDLE);
         }
-        let connection_id = info.connection_id;
-        core.disconnect(connection_id);
+        core.disconnect_port(req.handle)?;
         Ok(ok())
     }
 

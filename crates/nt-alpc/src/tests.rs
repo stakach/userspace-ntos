@@ -490,6 +490,69 @@ fn checked_later_ports_close_by_exact_token_then_ack_without_replay() {
 }
 
 #[test]
+fn checked_later_port_disconnect_requires_the_exact_owner_and_notifies_the_server_once() {
+    let mut core = PortCore::new();
+    core.set_accept_policy(AcceptPolicy::Manual);
+    let mut alpc = AlpcServer::new();
+    let server = nt_port_core::ClientId { process: 7, thread: 11 };
+    let client = nt_port_core::ClientId { process: 8, thread: 12 };
+    let name = utf16("\\SmApiPort");
+    let created = alpc.dispatch(&mut core, aop::ALPC_OP_CREATE_PORT,
+        &enc_checked_create_port(&name, server, (3, 80)), &mut []);
+    let connect = enc_checked_connect(&name, client, (3, 81),
+        &port_message(msg_type::CONNECTION_REQUEST, b"hello"));
+    let pending = alpc.dispatch(&mut core, aop::ALPC_OP_CONNECT_PORT, &connect, &mut []);
+    let mut received = [0u8; 128];
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_SEND_RECEIVE,
+        &enc_checked_receive(created.detail0, server, (3, 82)), &mut received).status, SUCCESS);
+    let accepted = alpc.dispatch(&mut core, aop::ALPC_OP_ACCEPT_CONNECT,
+        &enc_checked_accept(created.detail0, pending.detail1, server, (3, 83)), &mut []);
+    assert_eq!(accepted.status, SUCCESS);
+    let connected = alpc.dispatch(&mut core, aop::ALPC_OP_CONNECT_PORT, &connect, &mut []);
+    assert_eq!(connected.status, SUCCESS);
+    let disconnect = |owner: nt_port_core::ClientId, token: (u64, u64), handle: u64| {
+        bytes(&AlpcCloseCreatedPortRequest {
+            abi_size: size_of::<AlpcCloseCreatedPortRequest>() as u16,
+            handle, owner_process: owner.process, owner_thread: owner.thread,
+            owner_generation: 1, invocation_hi: token.0, invocation_lo: token.1,
+            ..Default::default()
+        })
+    };
+
+    // The server's token cannot sever the client's handle, nor a listen port be named.
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_DISCONNECT_LATER_PORT,
+        &disconnect(server, (3, 83), connected.detail0), &mut []).status,
+        nt_status::NtStatus::OBJECT_NAME_COLLISION.0);
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_DISCONNECT_LATER_PORT,
+        &disconnect(server, (3, 80), created.detail0), &mut []).status,
+        nt_status::NtStatus::OBJECT_NAME_NOT_FOUND.0);
+    assert_eq!(core.connection_state(pending.detail1), Some(ConnState::Connected));
+
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_DISCONNECT_LATER_PORT,
+        &disconnect(client, (3, 81), connected.detail0), &mut []).status, SUCCESS);
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_DISCONNECT_LATER_PORT,
+        &disconnect(client, (3, 81), connected.detail0), &mut []).status,
+        nt_status::NtStatus::PORT_DISCONNECTED.0, "a repeated disconnect posts nothing");
+
+    let mut notice = [0u8; 128];
+    let closed = alpc.dispatch(&mut core, aop::ALPC_OP_RECEIVE,
+        &enc_send_receive(accepted.detail0, None, 0, &[]), &mut notice);
+    assert_eq!(closed.status, SUCCESS);
+    assert_eq!(closed.information as usize, size_of::<PortMessage>());
+    assert_eq!(closed.detail1, u64::from(msg_type::PORT_CLOSED));
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_RECEIVE,
+        &enc_send_receive(accepted.detail0, None, 0, &[]), &mut notice).status,
+        nt_status::NtStatus::PORT_DISCONNECTED.0);
+
+    // The handles stay with their owners until the exact close.
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_CLOSE_LATER_PORT,
+        &disconnect(client, (3, 81), connected.detail0), &mut []).status, SUCCESS);
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_DISCONNECT_LATER_PORT,
+        &disconnect(client, (3, 81), connected.detail0), &mut []).status,
+        nt_status::NtStatus::INVALID_PORT_HANDLE.0);
+}
+
+#[test]
 fn checked_receive_terminal_ack_retires_output_without_permitting_token_replay() {
     let mut core = PortCore::new();
     core.set_accept_policy(AcceptPolicy::Manual);
@@ -2223,7 +2286,7 @@ fn exact_alpc_connections_do_not_share_receive_or_disconnect_state() {
     assert_eq!(
         alpc.dispatch(&mut core, aop::ALPC_OP_SEND_RECEIVE, &stale_send, &mut [])
             .status,
-        NtStatus::INVALID_PORT_HANDLE.raw()
+        NtStatus::PORT_DISCONNECTED.raw()
     );
 
     let live_reply = port_message(msg_type::REPLY, b"live");
