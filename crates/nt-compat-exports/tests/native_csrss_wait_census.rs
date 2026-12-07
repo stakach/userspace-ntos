@@ -3,6 +3,8 @@
 const ALPC: &str = include_str!("../../../components/ntos-executive/src/native_alpc_send_receive_work.rs");
 const OBJECT: &str = include_str!("../../../components/ntos-executive/src/object_wait_reply.rs");
 const DELAY: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+const ROUTE: &str =
+    include_str!("../../../components/ntos-executive/src/executor/native_timer_route.rs");
 const INGRESS: &str = include_str!("../../../components/ntos-executive/src/ingress_observation.rs");
 
 #[test]
@@ -31,7 +33,7 @@ fn startup_waits_sample_captured_generations_without_new_wake_authority() {
         && activation.contains("WaitActivation"),
         "delay ownership needs captured process and thread generations");
     let delay_park = DELAY.split("unsafe fn delay_park(").nth(1).unwrap()
-        .split("unsafe fn delay_wake_due(").next().unwrap();
+        .split("enum DelayParkTail").next().unwrap();
     for required in ["hosted_thread_pi_for_badge", "hosted_thread_tid_for_badge",
         "delay_wait_activation(handler, caller.pi, caller.tid)",
         "HostedProcessRole::Win32Subsystem"] {
@@ -40,9 +42,13 @@ fn startup_waits_sample_captured_generations_without_new_wake_authority() {
     // The diagnostic travels with the CALLS timer row from its park.
     assert!(delay_park.find("let diagnostic =").unwrap()
         < delay_park.find("park_timer_call(caller.binding(), placement, reply, activation, deadline, diagnostic)").unwrap());
-    let wake = DELAY.split("unsafe fn delay_wake_due(").nth(1).unwrap()
-        .split("unsafe fn delay_timer_drain_due_work(").next().unwrap();
-    assert!(wake.contains("trace_subsystem_delay_observation(waiter"));
+    // The timer route samples the settled CALLS row; it reports, never decides.
+    assert!(ROUTE.contains("crate::trace_subsystem_delay_settlement(waiter, id.admission_sequence(), now.monotonic_100ns)"));
+    let settle = ROUTE.split("let waiter = match unsafe { finish_deferred_timer(id, settlement) }")
+        .nth(1).unwrap();
+    assert!(settle.find("crate::thread_wait_state_clear_badge_ready").unwrap()
+        < settle.find("crate::trace_subsystem_delay_settlement").unwrap(),
+        "the sample follows the finished settlement");
     assert!(DELAY.contains("SAMPLES.fetch_add(1")
         && DELAY.contains("let Some(observation) = waiter.observation"));
 }

@@ -303,20 +303,8 @@ fn native_delay_ingress_uses_timer_call_ownership() {
                 Some(nt_exe_image::HostedProcessRole::Other)
             }
         }
-        mod root_reply_park {
-            pub struct RootReplyPark;
-            impl RootReplyPark {
-                pub fn prepare() -> Option<Self> { Some(Self) }
-                pub fn commit(self) {}
-            }
-        }
         static DELAY_PARKED_COUNT: AtomicU64 = AtomicU64::new(0);
-        static DELAY_WAKE_LAST_BADGE: AtomicU64 = AtomicU64::new(0);
-        static DELAY_WAKE_REPLY_TICKS: AtomicU64 = AtomicU64::new(0);
-        static DELAY_WAKE_OTHER_TICKS: AtomicU64 = AtomicU64::new(0);
-        static DELAY_WOKEN_COUNT: AtomicU64 = AtomicU64::new(0);
         static HOSTED_REPLY_SENDS: AtomicU64 = AtomicU64::new(0);
-        static ROOT_CANCEL_SENDS: AtomicU64 = AtomicU64::new(0);
         fn delay_timer_init() -> bool { true }
         fn delay_wait_activation(_: &ExecNtHandler, _: usize, _: u64)
             -> Option<nt_delay_execution::WaitActivation> {
@@ -342,35 +330,15 @@ fn native_delay_ingress_uses_timer_call_ownership() {
                 crate::PARKED_TRACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        fn delay_wake_due(_: &mut ExecNtHandler, _: &mut ServiceDelayQueue, _: nt_time::TimeSnapshot) -> u64 { 0 }
-        fn thread_wait_state_clear_badge_ready(_: &ExecNtHandler, _: u64) {}
-        fn delay_timer_rearm_and_drain_overdue(
-            _: &mut ServiceDelayQueue, _: &mut ExecNtHandler,
-        ) -> u64 { 0 }
-        fn disk_census_ticks() -> u64 { 1 }
         fn reply_parked_syscall(_: u64, _: u64) -> bool {
             HOSTED_REPLY_SENDS.fetch_add(1, Ordering::Relaxed);
             true
         }
-        fn release_reply_pool_cap(_: u64) {}
-        fn cancel_parked_reply_transport(_: u64) -> bool {
-            ROOT_CANCEL_SENDS.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        fn delay_timer_rearm(_: &ServiceDelayQueue, _: &ExecNtHandler) {}
-        fn print_str(_: &[u8]) {}
-        fn print_u64(_: u64) {}
-        fn print_hex_u64(_: u64) {}
-        fn trace_subsystem_delay_observation(
-            _: nt_delay_execution::Waiter<LiveJobId>,
-            _: u64, _: u64, _: bool,
-        ) {}
         fn reset() {
             TIMER_CALL_QUEUE.lock().unwrap().rows.clear();
             PARK_BOUNDARY_MODE.store(0, Ordering::Relaxed);
             PARK_BOUNDARY_CALLS.store(0, Ordering::Relaxed);
             HOSTED_REPLY_SENDS.store(0, Ordering::Relaxed);
-            ROOT_CANCEL_SENDS.store(0, Ordering::Relaxed);
             MARKED_WAITING.store(0, Ordering::Relaxed);
             PARKED_TRACES.store(0, Ordering::Relaxed);
             REPLY_MAIN_SLOT.store(300, Ordering::Relaxed);
@@ -388,28 +356,14 @@ fn native_delay_ingress_uses_timer_call_ownership() {
         }
     "#,
     );
-    let park = function(NATIVE, "unsafe fn delay_park(");
-    // The pre-switch body still takes the root queue. Adapt it so the RED is an executed
-    // assertion about ownership rather than a compile error.
-    let legacy = park.contains("queue: &mut crate::ServiceDelayQueue");
-    source.push_str(&park);
-    source.push_str(if legacy {
-        r#"
-        unsafe fn call_park(handler: &mut ExecNtHandler, caller: HostedThreadRuntime,
-            deadline: nt_delay_execution::Deadline, reply: u64, root: &mut ServiceDelayQueue)
-            -> ParkClass {
-            delay_park(handler, root, deadline, reply, caller.tid, caller.badge).class()
-        }
-        "#
-    } else {
-        r#"
+    source.push_str(&function(NATIVE, "unsafe fn delay_park("));
+    source.push_str(r#"
         unsafe fn call_park(handler: &mut ExecNtHandler, caller: HostedThreadRuntime,
             deadline: nt_delay_execution::Deadline, reply: u64, _: &mut ServiceDelayQueue)
             -> ParkClass {
             delay_park(handler, caller, deadline, reply).class()
         }
-        "#
-    });
+    "#);
     if NATIVE.contains("fn delay_park_tail(") {
         source.push_str("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n");
         source.push_str(&function(NATIVE, "enum DelayParkTail"));

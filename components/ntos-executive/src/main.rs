@@ -6844,15 +6844,6 @@ pub(crate) static SUBDRAIN_TICKS: [AtomicU64; SUBDRAIN_N] =
 pub(crate) static SUBDRAIN_WOKEN: [AtomicU64; SUBDRAIN_N] =
     [const { AtomicU64::new(0) }; SUBDRAIN_N];
 
-/// Inside `delay_wake_due`: the reply-send is not just bookkeeping. Sending on a reply cap makes
-/// the target runnable and the kernel may switch to it directly, so the syscall does not return
-/// until the executive is scheduled again — i.e. after the woken thread has run. Timing the send
-/// separately from the surrounding bookkeeping is what distinguishes "our wake path is slow" from
-/// "the thread we woke ran for a long time".
-pub(crate) static DELAY_WAKE_REPLY_TICKS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static DELAY_WAKE_OTHER_TICKS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static DELAY_WAKE_LAST_BADGE: AtomicU64 = AtomicU64::new(0);
-
 /// Time one sub-drain into slot `$slot`, returning the number of waiters it woke.
 macro_rules! subdrain {
     ($slot:expr, $body:expr) => {{
@@ -7534,12 +7525,6 @@ fn print_periodic_census_heartbeat(n: u64, now: u64) {
     }
     print_str(b" armguard_us=");
     print_u64(DELAY_TIMER_MIN_ARM_100NS / 10);
-    print_str(b" delaywake=");
-    print_u64(DELAY_WAKE_REPLY_TICKS.load(Ordering::Relaxed) / 1_000_000);
-    print_str(b"reply/");
-    print_u64(DELAY_WAKE_OTHER_TICKS.load(Ordering::Relaxed) / 1_000_000);
-    print_str(b"other ms b=");
-    print_u64(DELAY_WAKE_LAST_BADGE.load(Ordering::Relaxed));
     print_str(b" subdrain:");
     for slot in 0..SUBDRAIN_N {
         let ms = SUBDRAIN_TICKS[slot].load(Ordering::Relaxed) / 1_000_000;
@@ -17940,24 +17925,20 @@ unsafe fn delay_timer_rearm_and_drain_overdue(
     delay_timer_drain_overdue_without_badge(queue, handler)
 }
 
-/// Copied timing from the exact waiter parked for the registered subsystem role.
-/// It never decides whether a timer is due or whether a Reply may be sent.
-fn trace_subsystem_delay_observation(
-    waiter: nt_delay_execution::Waiter<nt_component_suspension::LiveJobId>,
-    now_100ns: u64, cause: u64, reply_effect: bool,
+/// Copied timing from the exact CALLS timer row parked for the registered subsystem role,
+/// observed after the timer route settled it. It never decides whether a timer is due or
+/// whether a Reply may be sent. `admission` is the settled Call's admission sequence.
+pub(crate) fn trace_subsystem_delay_settlement<E>(
+    waiter: nt_delay_execution::Waiter<E>, admission: u64, now_100ns: u64,
 ) {
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
     let Some(observation) = waiter.observation else { return; };
     let Some(age) = now_100ns.checked_sub(observation.parked_at_100ns) else { return; };
     if age < 10_000_000 || SAMPLES.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
-    print_str(b"[csrss-wait] kind=delay pi/pid/pgen/tid/tgen/badge/seq/reply/cause/effect/age-ms=");
-    let nt_delay_execution::WaitOwner::RootReply(reply_cap) = waiter.owner else {
-        return;
-    };
+    print_str(b"[csrss-wait] kind=delay pi/pid/pgen/tid/tgen/badge/seq/admission/age-ms=");
     for (index, value) in [observation.process_index as u64, observation.process_id,
         observation.process_generation, waiter.thread_id, observation.thread_generation,
-        waiter.badge, waiter.sequence, reply_cap.get(), cause, u64::from(reply_effect),
-        age / 10_000].into_iter().enumerate() {
+        waiter.badge, waiter.sequence, admission, age / 10_000].into_iter().enumerate() {
         if index != 0 { print_str(b"/"); }
         print_u64(value);
     }
@@ -18056,46 +18037,6 @@ fn delay_park_tail(
             DelayParkTail::Reject,
         _ => DelayParkTail::Exit,
     }
-}
-
-unsafe fn delay_wake_due(
-    handler: &mut ExecNtHandler,
-    queue: &mut crate::ServiceDelayQueue,
-    now: nt_time::TimeSnapshot,
-) -> u64 {
-    let mut woken = 0;
-    while let Some(due) = queue.begin_root_due(now) {
-        let waiter = due.waiter();
-        let Some(reply_cap) = queue.checked_root_reply_due(due).map(|cap| cap.get()) else {
-            // A stale or changed claim has no hosted Reply authority.
-            break;
-        };
-        let other_started = disk_census_ticks();
-        DELAY_WAKE_LAST_BADGE.store(waiter.badge, Ordering::Relaxed);
-        let reply_started = disk_census_ticks();
-        let replied = reply_parked_syscall(reply_cap, 0);
-        trace_subsystem_delay_observation(waiter, now.monotonic_100ns, 1, replied);
-        let reply_done = disk_census_ticks();
-        DELAY_WAKE_REPLY_TICKS.fetch_add(reply_done.wrapping_sub(reply_started), Ordering::Relaxed);
-        if queue.finish_due_exact(due, replied).is_some() {
-            release_reply_pool_cap(reply_cap);
-            thread_wait_state_clear_badge_ready(handler, waiter.badge);
-            DELAY_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
-            woken += 1;
-            delay_route_census::observe_woken(
-                waiter.activation.process.pid as u64,
-                waiter.thread_id,
-                waiter.badge,
-            );
-        }
-        DELAY_WAKE_OTHER_TICKS.fetch_add(
-            disk_census_ticks()
-                .wrapping_sub(other_started)
-                .wrapping_sub(reply_done.wrapping_sub(reply_started)),
-            Ordering::Relaxed,
-        );
-    }
-    woken
 }
 
 unsafe fn io_completion_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot) -> u64 {
@@ -18223,8 +18164,7 @@ unsafe fn delay_timer_drain_due_work(
     let now_100ns = now.monotonic_100ns;
     let watchdog_tick = subdrain!(8, watchdog_take_timer_work(now_100ns));
     let wal_fold_due = service_sec_image::record_due_system_wal_fold(now_100ns);
-    subdrain!(0, delay_wake_due(handler, queue, now))
-        + subdrain!(1, wait_wake_due(handler, now))
+    subdrain!(1, wait_wake_due(handler, now))
         + subdrain!(2, keyed_wait_wake_due(handler, now))
         + subdrain!(3, keyed_release_wait_wake_due(handler, now))
         + subdrain!(4, io_completion_wake_due(handler, now))
@@ -18647,39 +18587,6 @@ unsafe fn delay_timer_shutdown(queue: &crate::ServiceDelayQueue, handler: &ExecN
     // A channel-0 one-shot stops itself. Keep the executive event notification bound: a cancelled
     // shot may deliver once, and hosted hardware IRQs share this notification independently.
     LAST_REARM_AUTHORITY.invalidate();
-}
-
-unsafe fn delay_cancel_thread(
-    queue: &mut crate::ServiceDelayQueue,
-    handler: &ExecNtHandler,
-    thread_id: u64,
-) -> bool {
-    if !queue.has_thread_id(thread_id) { return true; }
-    let Some(activation) = handler.hosted_thread_pi_for_tid(thread_id)
-        .and_then(|pi| delay_wait_activation(handler, pi, thread_id))
-    else { return false; };
-    while let Some(waiter) = queue.oldest_root_thread_exact(thread_id, activation) {
-        let Some(cancel) = queue.begin_cancel_exact(waiter) else { return false; };
-        let Some(cap) = queue.checked_root_reply_cancel(cancel).map(|cap| cap.get()) else {
-            // The selected root owner remains retained until its cancellation effect completes.
-            return false;
-        };
-        let cancelled = cancel_parked_reply_transport(cap);
-        trace_subsystem_delay_observation(waiter, monotonic_time_100ns(), 2, cancelled);
-        if queue.finish_cancel_exact(cancel, cancelled).is_some() {
-            release_reply_pool_cap(cap);
-        }
-        print_str(b"[delay] CANCEL tid=");
-        print_u64(thread_id);
-        print_str(b" reply=0x");
-        print_hex_u64(cap);
-        print_str(b" cancelled=");
-        print_u64(cancelled as u64);
-        print_str(b"\n");
-        if !cancelled { return false; }
-    }
-    delay_timer_rearm(queue, handler);
-    !queue.has_thread_activation(thread_id, activation)
 }
 
 unsafe fn io_completion_cancel_thread(handler: &mut ExecNtHandler, thread_id: u64) -> bool {
@@ -19749,7 +19656,6 @@ unsafe fn terminate_hosted_thread_mechanism(
     if handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId) {
         return false;
     }
-    if !delay_cancel_thread(delay_queue, handler, tid) { return false; }
     if !thread_alert::cancel_thread(handler, tid) { return false; }
     if !io_completion_cancel_thread(handler, tid) { return false; }
     let _ = handler.user_timer_cancel_thread(tid);
@@ -34952,104 +34858,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         );
     }
 
-    // SELF-CONTAINED delay specs: exercise the `nt_delay_execution` PUBLIC interface directly
-    // (the deadline arithmetic + the park/wake queue), rather than depending on a hosted process
-    // incidentally issuing NtDelayExecution during boot. The old runtime-counter assertions were
-    // trajectory-fragile — they went red when winlogon's worker started deadlocking earlier (before
-    // any delay fired). The counters below remain as a diagnostic of whether the LIVE path was hit.
-    let delay_park_wake_ok = {
-        use nt_delay_execution::{due_time, Deadline, Queue, TimeSnapshot, Waiter};
-        let at = |monotonic_100ns, system_time_100ns| TimeSnapshot {
-            monotonic_100ns,
-            system_time_100ns,
-            clock_generation: 0,
-        };
-        // Deadline arithmetic: interval 0 fires immediately; a relative (negative) interval parks
-        // at now + |interval| on the monotonic clock.
-        let immediate = due_time(0, 1000, 2000).is_due(at(1000, 2000));
-        let future = due_time(-500, 1000, 2000)
-            == Deadline::Relative {
-                monotonic_100ns: 1500,
-            };
-        // Park/wake: a waiter is NOT due before its deadline; positive completion retires it.
-        let mut q: Queue = Queue::new();
-        let w = Waiter {
-            deadline: Deadline::Relative {
-                monotonic_100ns: 1500,
-            },
-            sequence: 0,
-            owner: nt_delay_execution::WaitOwner::RootReply(
-                core::num::NonZeroU64::new(1).unwrap(),
-            ),
-            thread_id: 7,
-            badge: 3,
-            activation: nt_delay_execution::WaitActivation {
-                process: nt_types::ProcessIdentity {
-                    pid: 4, generation: nt_types::ProcessGeneration::Hosted(1),
-                },
-                thread_generation: 1,
-            },
-            observation: None,
-        };
-        let inserted = q.insert(w).is_ok();
-        let parked =
-            q.next_deadline(at(1000, 2000)) == Some(1500) && q.begin_due(at(1499, 2499)).is_none();
-        let woken = q.begin_due(at(1500, 2500))
-            .and_then(|due| q.finish_due_exact(due, true))
-            .map(|waiter| waiter.thread_id) == Some(7) && q.len() == 0;
-        immediate && future && inserted && parked && woken
-    };
-    check(
-        b"exec_delay_execution_park_wake",
-        delay_park_wake_ok,
-        &mut passed,
-    );
-    let delay_multiplex_ok = {
-        use nt_delay_execution::{Deadline, Queue, TimeSnapshot, Waiter};
-        let at = |monotonic_100ns| TimeSnapshot {
-            monotonic_100ns,
-            system_time_100ns: 2000 + monotonic_100ns,
-            clock_generation: 0,
-        };
-        let mk = |deadline_100ns: u64, thread_id: u64, badge: u64| Waiter {
-            deadline: Deadline::Relative {
-                monotonic_100ns: deadline_100ns,
-            },
-            sequence: 0,
-            owner: nt_delay_execution::WaitOwner::RootReply(
-                core::num::NonZeroU64::new(1).unwrap(),
-            ),
-            thread_id,
-            badge,
-            activation: nt_delay_execution::WaitActivation {
-                process: nt_types::ProcessIdentity {
-                    pid: 4, generation: nt_types::ProcessGeneration::Hosted(1),
-                },
-                thread_generation: thread_id,
-            },
-            observation: None,
-        };
-        // Multiplex property: waiters from DIFFERENT badges park concurrently, so while one badge
-        // is parked the loop can still progress another. Wakes happen in deadline order regardless
-        // of badge (the earlier-deadline badge-5 waiter wakes before the badge-3 one).
-        let mut q: Queue = Queue::new();
-        let ins1 = q.insert(mk(2000, 1, 3)).is_ok();
-        let ins2 = q.insert(mk(1000, 2, 5)).is_ok();
-        let cross = q.has_badge_other_than(3) && q.has_badge_other_than(5);
-        let first = q.begin_due(at(1000))
-            .and_then(|due| q.finish_due_exact(due, true))
-            .map(|waiter| (waiter.thread_id, waiter.badge)) == Some((2, 5));
-        let second_not_yet = q.begin_due(at(1500)).is_none();
-        let second = q.begin_due(at(2000))
-            .and_then(|due| q.finish_due_exact(due, true))
-            .map(|waiter| (waiter.thread_id, waiter.badge)) == Some((1, 3));
-        ins1 && ins2 && cross && first && second_not_yet && second
-    };
-    check(
-        b"exec_delay_execution_multiplex",
-        delay_multiplex_ok,
-        &mut passed,
-    );
     print_str(b"[ntos-exec] delay calls=0x");
     print_hex(DELAY_TRACE_COUNT.load(Ordering::Relaxed) as u32);
     print_str(b" parked=0x");
