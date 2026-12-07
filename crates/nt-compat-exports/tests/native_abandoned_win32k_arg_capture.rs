@@ -134,7 +134,7 @@ struct NativeTerminal {
     returned: NativeReturn,
     status: u64,
     rejected_repark: Option<()>,
-    capture_refused: Option<()>,
+    retained_pump: Option<()>,
     callback: Option<()>,
 }
 
@@ -205,7 +205,7 @@ fn terminal(returned: Option<DispatchReturn>, status: u64, generation: u64) -> N
         }),
         status,
         rejected_repark: None,
-        capture_refused: None,
+        retained_pump: None,
         callback: None,
     }
 }

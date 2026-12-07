@@ -166,6 +166,21 @@ pub(crate) unsafe fn run_hosted(
                 resume.key.id,
                 resume.completion.status,
             );
+            let resumed = match resumed {
+                win32k_glue::ProviderWaitResume::Pump(completion) => completion,
+                // #676/#628: no owner yet; the raw pump and Reply stay with the prior owner.
+                win32k_glue::ProviderWaitResume::PauseRetained(pause, pump, channel) => {
+                    clock.pump_finished();
+                    return finish_hosted_resume(
+                        nt_handler, lane, lane_resume.binding, admitted_dispatch, resume, frame,
+                        continuation, callback_transfer,
+                        ComponentPumpCompletion::PauseRetained(
+                            continuation.pending, pump, channel, pause,
+                        ),
+                        false,
+                    );
+                }
+            };
             trace_provider_wait_resume_outcome(
                 pending.dispatch.dispatch_id, pending.client.pi, pending.client.tid,
                 resume.key.id, resume.completion.status, &resumed,
@@ -243,6 +258,9 @@ pub(crate) unsafe fn run_hosted(
                         continuation.pending, pump, channel,
                     )
                 }
+                win32k_glue::LpcWaitPumpCompletion::PauseRetained(pause, pump, channel) => {
+                    ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel, pause)
+                }
                 win32k_glue::LpcWaitPumpCompletion::RetainedFailure(pending, status) => {
                     ComponentPumpCompletion::FailedRetained(
                         PendingComponentDispatch::Lpc(pending), status,
@@ -308,6 +326,8 @@ pub(crate) unsafe fn run_hosted(
                     ComponentPumpCompletion::CaptureRefused(
                         continuation.pending, pump, channel,
                     ),
+                win32k_glue::ServiceWaitPumpCompletion::PauseRetained(pause, pump, channel) =>
+                    ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel, pause),
             }
         }
     };
@@ -329,6 +349,7 @@ pub(crate) unsafe fn run_hosted(
             ComponentPumpCompletion::UserCallbackSuspended => (0, 9),
             ComponentPumpCompletion::CaptureRefused(_, _, _) => (0, 10),
             ComponentPumpCompletion::ResumeRefused(_) => (0, 11),
+            ComponentPumpCompletion::PauseRetained(_, _, _, _) => (0, 12),
         };
         trace_nested_provider_outer(b"pump-return", resume.key,
             frame.owner.dispatch_id, next_wait, detail);
@@ -451,7 +472,11 @@ pub(crate) unsafe fn run_receive(
         win32k_glue::ReceivePumpCompletion::Restored(completion, transfer) =>
             (Ok(completion), transfer),
         win32k_glue::ReceivePumpCompletion::CaptureRefused(_, pump, channel, transfer) =>
-            (Err((pump, channel)), transfer),
+            (Err(ComponentPumpCompletion::CaptureRefused(continuation.pending, pump, channel)),
+                transfer),
+        win32k_glue::ReceivePumpCompletion::PauseRetained(pause, pump, channel, transfer) =>
+            (Err(ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel,
+                pause)), transfer),
         win32k_glue::ReceivePumpCompletion::Reparked(next) => {
             assert!(
                 next.yielded.replaces == Some(frame.key) && next.yielded.owner == frame.owner,
@@ -512,9 +537,7 @@ pub(crate) unsafe fn run_receive(
         win32k_glue::ReceivePumpCompletion::Fenced => return Err(()),
     };
     let pump_completion = match restored {
-        Err((pump, channel)) => {
-            ComponentPumpCompletion::CaptureRefused(continuation.pending, pump, channel)
-        }
+        Err(retained) => retained,
         Ok(pump_completion) => match pump_completion {
         win32k_glue::ProviderWaitPumpCompletion::NestedSourceDeferred => {
             runtime::nested::trace_deferred_resume_owner(lane, frame.key, frame.owner);
@@ -667,6 +690,14 @@ unsafe fn finish_hosted_resume(
                 frame.owner,
                 Some(next),
                 status as u32,
+            );
+            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+        }
+        ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) => {
+            // #671: a legitimate pause whose owner is not implemented yet (#676, #628). Its
+            // raw pump and Reply stay in the terminal quarantine; it is never a status.
+            component_terminal::retain_unowned_pause(
+                lane, reply_object, resume.key, frame.owner, previous, pump, channel, pause,
             );
             return Some(ComponentSuspensionRuntimeOutcome::Terminal);
         }

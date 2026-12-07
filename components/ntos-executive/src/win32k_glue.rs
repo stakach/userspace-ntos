@@ -53,7 +53,7 @@ pub(crate) use pending_dispatch::{
     pending_yield_observation, fence_pending_yield,
     restore_pending_lpc_wait_dispatch, restore_pending_provider_wait_dispatch,
     LpcWaitPumpCompletion,
-    PendingLpcWaitDispatch, PendingProviderWaitDispatch, ProviderWaitPumpCompletion,
+    PendingLpcWaitDispatch, PendingProviderWaitDispatch, ProviderWaitPumpCompletion, ProviderWaitResume,
     PendingReceiveDispatch, ReceiveYield, take_pending_receive_dispatch,
     restore_pending_receive_dispatch,
     PendingRootIngressDispatch, RootIngressYield,
@@ -5111,15 +5111,15 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     pending: PendingProviderWaitDispatch,
     wait_id: u64,
     status: i32,
-) -> ProviderWaitPumpCompletion {
+) -> ProviderWaitResume {
     if !win32k_client_context_is_admitted(pending.client) {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     }
     let Some(request) = pending.request.validate().ok() else {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     };
     let Some(client) = request.owner.hosted_client() else {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     };
     if request.wait_id != wait_id
         || client.client_pi != pending.client.pi
@@ -5128,7 +5128,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         || client.client_badge != pending.client.badge
         || request.owner.dispatch_id != pending.dispatch.dispatch_id
     {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     }
 
     let Some(mut channel) = win32k_lane_channel(
@@ -5139,7 +5139,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         true,
         true,
     ) else {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     };
     let yield_caps = nt_user_host::component_pump::resume_yield_caps(
         pending.nested_user_callback, channel.logical_caller.is_some(),
@@ -5147,17 +5147,17 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     channel.caps.hosted_receive_yield = yield_caps.hosted_receive;
     channel.caps.nested_service_wait_yield = yield_caps.nested_service_wait;
     let Some(shared_resume) = pending.shared_resume else {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     };
     // The singleton page may now belong to a different dispatch. Restore the exact
     // retained header and payload before a resumed pump can yield another Receive.
     if !select_and_restore_shared_resume_snapshot(
         shared_resume, pending.dispatch, pending.client,
     ).1 {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     }
     if !restore_wait_argument_snapshot(&pending.arg_snapshot, pending.arg_snapshot_len) {
-        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
+        return ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32).into();
     }
     use crate::spawn_hosts::shared_ingress::owner::runtime::nested;
     let source_ioctl = nested::park_resuming_source_ioctl(pending.dispatch, pending.client);
@@ -5170,7 +5170,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     match source_ioctl {
         nested::SourceIoctlPark::NoChild => {}
         nested::SourceIoctlPark::RequeuedNoEffect => {
-            return ProviderWaitPumpCompletion::NestedSourceDeferred;
+            return ProviderWaitPumpCompletion::NestedSourceDeferred.into();
         }
         nested::SourceIoctlPark::Parked(handle) => {
             if matches!(nested::redrive_selected_source_ioctl_terminal(&handle, handler), Ok(true)) {
@@ -5181,22 +5181,22 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
                 trace_source_ioctl_page(b"resume-parent-restore", pending.dispatch,
                     pending.client, 0, 0, true, false, restored);
             }
-            return ProviderWaitPumpCompletion::NestedSourceDeferred;
+            return ProviderWaitPumpCompletion::NestedSourceDeferred.into();
         }
         nested::SourceIoctlPark::RefusedNoEffect(source) => {
             if let Err((_, source)) = nested::requeue_no_effect_source_ioctl(source) {
                 nested::quarantine_refused_source_ioctl(source);
             }
-            return ProviderWaitPumpCompletion::NestedSourceDeferred;
+            return ProviderWaitPumpCompletion::NestedSourceDeferred.into();
         }
         nested::SourceIoctlPark::Retained => {
-            return ProviderWaitPumpCompletion::NestedSourceDeferred;
+            return ProviderWaitPumpCompletion::NestedSourceDeferred.into();
         }
     }
     let Some(page) = provider_wait_page_for_lane(pending.dispatch.lane) else {
         return ProviderWaitPumpCompletion::RetainedFailure(
             pending, 0xC000_000Du32 as i32,
-        );
+        ).into();
     };
     core::ptr::write_volatile(
         core::ptr::addr_of_mut!((*page).result),
@@ -5217,7 +5217,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         core::ptr::write(
             core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous_dispatch,
         );
-        return ProviderWaitPumpCompletion::CaptureRefused(pending, pump, channel);
+        return ProviderWaitPumpCompletion::CaptureRefused(pending, pump, channel).into();
     }
     pump.dispatch_return = capture_win32k_dispatch_return(
         pump.dispatch_return_receipt, pending.dispatch.dispatch_id, pending.dispatch.ssn,
@@ -5264,7 +5264,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         print_str(b"/"); print_u64(pump.wall_label); print_str(b"\n");
     }
 
-    match pause {
+    let completion = match pause {
         PumpPause::Receive => {
             let yielded = pump.receive_yield().expect("classified Receive");
             ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
@@ -5322,12 +5322,19 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         PumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
         PumpPause::Completed => complete_resumed_dispatch(pending.dispatch, client,
             pending.nested_user_callback, pending.arg_snapshot_len, pending.arg_snapshot, pump),
+        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
+        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
+            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
+            | PumpPause::NestedRestoreQuarantined) => {
+            return ProviderWaitResume::PauseRetained(retained, pump, channel);
+        }
         unowned => {
             trace_unowned_pump_pause(b"provider-wait", unowned, pending.dispatch, client,
                 pump.status);
             ProviderWaitPumpCompletion::Failed(pump.status)
         }
-    }
+    };
+    completion.into()
 }
 
 unsafe fn complete_resumed_dispatch(
@@ -5636,6 +5643,12 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
         }
         PumpPause::Callback => return LpcWaitPumpCompletion::UserCallbackSuspended,
         PumpPause::Completed => {}
+        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
+        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
+            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
+            | PumpPause::NestedRestoreQuarantined) => {
+            return LpcWaitPumpCompletion::PauseRetained(retained, pump, channel);
+        }
         unowned => {
             trace_unowned_pump_pause(b"lpc-wait", unowned, pending.dispatch, client, pump.status);
             return LpcWaitPumpCompletion::Failed(pump.status);
