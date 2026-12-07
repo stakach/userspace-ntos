@@ -66,14 +66,15 @@ pub(super) unsafe fn page_busy_turn(
         return Turn::Next;
     }
     // Terminal-only receipt: 0 no holder pass, 1 no exact wait evidence,
-    // 2 no finite ingress permit, 3 permit issued, 4 native Call capture refused.
+    // 2 the holder's time window closed or no exact permit, 3 permit issued,
+    // 4 native Call capture refused.
     let mut acquire_stage = 0;
     if let Some(pass) = pass.as_ref() {
         acquire_stage = 1;
         if let Some((yielded, evidence)) = crate::component_resume::page_holder_wait_evidence(pass) {
             acquire_stage = 2;
             if let Some(permit) = ingress.receive_page_holder_ingress.permit(
-                blocker, pass.after, yielded, evidence,
+                blocker, pass.after, yielded, evidence, monotonic_time_100ns(),
             ) {
                 acquire_stage = 3;
                 match crate::executive_ingress::receive_page_holder_call(permit) {

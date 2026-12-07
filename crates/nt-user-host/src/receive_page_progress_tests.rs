@@ -3,7 +3,8 @@ use crate::receive_page_progress::{
     ReceivePageHolderIngressGate, ReceivePageProgressGate, ReceivePageProgressKey,
     ReceivePageProgressReceipt, ReceivePageTerminalReceipt, ServiceWaitReadiness,
     ServiceWaitReadinessEvidence, ServiceWaitReadinessIdentity,
-    MAX_HOLDER_INGRESS_ACQUISITIONS, MAX_SAME_CHILD_PROGRESS_PASSES,
+    receive_child_wake, ReceiveChildWake, HOLDER_INGRESS_WINDOW_100NS,
+    MAX_SAME_CHILD_PROGRESS_PASSES,
 };
 use crate::receive_page_claim_owner::{
     ClaimedReceiveOwner, ClaimedReceivePhase, ClaimedReceiveRollbackRefusal,
@@ -198,18 +199,66 @@ fn exact_acknowledged_page_holder_gets_a_bounded_ingress_acquisition() {
         can_resume: Some(true), next_call: Some(false),
     };
     let mut gate = ReceivePageHolderIngressGate::new();
-    let permit = gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
+    let permit = gate
+        .permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence, T)
         .expect("exact ACKed holder must be allowed to acquire its missing Call");
     assert_eq!(permit.into_parts(), (child, wait));
-    for _ in 1..MAX_HOLDER_INGRESS_ACQUISITIONS {
-        assert!(gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
-            .is_some());
-    }
-    assert!(gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
+    assert!(gate
+        .permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence,
+            T + HOLDER_INGRESS_WINDOW_100NS)
         .is_none(), "the same selected child cannot acquire ingress forever");
     gate.clear();
-    assert!(gate.permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence)
+    assert!(gate
+        .permit(child, waiting_service_wait_receipt(holder, wait.token), wait, evidence,
+            T + HOLDER_INGRESS_WINDOW_100NS)
         .is_some(), "an explicit finished-child reset restores the budget");
+}
+
+/// An arbitrary monotonic instant, in 100 ns units.
+const T: u64 = 0x1_fc58_5d69;
+const MS: u64 = 10_000;
+
+/// #675 (KVM 47848473403b, site 123): every acquisition wake counted against a 16-wake budget.
+/// A stale page-in deadline made each wake 1 ms, so the holder had 0.3 s, not 16 s, to send
+/// its next Call. The budget is the holder's time, however many wakes arrive in it.
+#[test]
+fn holder_ingress_budget_is_time_bounded() {
+    let (holder, _) = holder_and_terminal();
+    let wait = service_wait_identity(42, 43);
+    let evidence = ServiceWaitReadinessEvidence {
+        expected: wait, observed: Ok(Some(wait)), acknowledged: Some(true),
+        can_resume: Some(true), next_call: Some(false),
+    };
+    let receipt = || waiting_service_wait_receipt(holder, wait.token);
+    let mut gate = ReceivePageHolderIngressGate::new();
+    let child = key(61);
+    for wake in 0..64 {
+        assert!(gate.permit(child, receipt(), wait, evidence, T + wake * MS).is_some(),
+            "wake {wake}: notifications must not exhaust the holder's window");
+    }
+    assert!(gate.permit(child, receipt(), wait, evidence, T + HOLDER_INGRESS_WINDOW_100NS - 1)
+        .is_some(), "the window is the holder's whole time");
+    assert!(gate.permit(child, receipt(), wait, evidence, T + HOLDER_INGRESS_WINDOW_100NS)
+        .is_none(), "the window is finite");
+    let other = key(62);
+    assert!(gate.permit(other, receipt(), wait, evidence, T + HOLDER_INGRESS_WINDOW_100NS)
+        .is_some(), "a new selected child starts its own window");
+    assert!(gate.permit(child, receipt(), wait, evidence, T + 2 * HOLDER_INGRESS_WINDOW_100NS)
+        .is_some(), "returning to a child is a new selection with its own window");
+}
+
+/// #675: the holder-call receive cannot run the child's page-in, a native block or a DPC, so
+/// their deadlines must not set its shot. The finished page-in row kept a past deadline, so
+/// every holder-call receive armed an already-due shot and woke about 1 ms later.
+#[test]
+fn holder_call_wake_ignores_stale_pagein_deadline() {
+    let child = [Some(T - 1000), None, Some(T + 50)];
+    assert_eq!(receive_child_wake(T, child, Some(T + 1000 * MS)),
+        Some(ReceiveChildWake::Holder(T + 1000 * MS)));
+    assert_eq!(receive_child_wake(T, child, Some(T)), None, "an expired holder deadline arms nothing");
+    // Outside holder-call mode the child's own earliest deadline still wakes it.
+    assert_eq!(receive_child_wake(T, child, None), Some(ReceiveChildWake::Child(T - 1000)));
+    assert_eq!(receive_child_wake(T, [None; 3], None), None);
 }
 
 #[test]
@@ -248,7 +297,7 @@ fn page_holder_ingress_rejects_changed_wait_identity_and_uncertain_readiness() {
             ..exact
         },
     ] {
-        assert!(ReceivePageHolderIngressGate::new().permit(child, current, wait, evidence).is_none());
+        assert!(ReceivePageHolderIngressGate::new().permit(child, current, wait, evidence, T).is_none());
     }
 }
 
@@ -277,7 +326,7 @@ fn page_holder_ingress_rejects_foreign_page_or_nonwaiting_frame() {
         },
     });
     for case in cases {
-        assert!(ReceivePageHolderIngressGate::new().permit(child, case, wait, evidence).is_none());
+        assert!(ReceivePageHolderIngressGate::new().permit(child, case, wait, evidence, T).is_none());
     }
 }
 
