@@ -145,6 +145,11 @@ impl<R: Copy + Eq> TimerUnstartedNoEffect<R> {
         }
         Ok(Self { id, claim, no_effect })
     }
+
+    /// Return the table's receipt after a refused reoffer, so the caller keeps retaining it.
+    pub fn into_table_no_effect(self) -> LiveJobNoEffect {
+        self.no_effect
+    }
 }
 
 /// A due claim bound to one table-issued private job. CALLS must retain this move-only owner
