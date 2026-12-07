@@ -133,21 +133,37 @@ pub(crate) struct MemberSeed {
 static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
 
 /// What the service loop's parked-turn owner (`service_sec_image::parked_turns::ParkedTurns`)
-/// publishes for readers outside the service loop. Only that owner writes these words; readers
-/// use its `parked_turn_snapshot`. A deadline of `u64::MAX` means no retry is armed, and the PIT
-/// stays one-shot and idle without retained work. Defined here, as plain atomics, so this block
-/// stays self-contained for its host layout test.
+/// publishes for readers outside the service loop. There is one set, a root static, and every
+/// executor's block holds it as this read-only view: the fields are private and only getters
+/// are visible, so a block cannot write a fence. Writes go only through
+/// [`ParkedTurnPublisher`], which only `executor/parked_turns.rs` names.
+///
+/// Concurrency (#382 step 2a): every word is an atomic, and executive code runs on one executor
+/// at a time. A pool member or typed worker is a passive TCB that runs only on the scheduling
+/// context root donates through its private Call, while root is blocked in that Call until the
+/// member's exact yield or terminal returns the run token (`ExecutorTable::resume` and
+/// `accept_yield`). A fault supervisor has its own scheduling context but reads only its entry
+/// arguments, never this set. Writers, all on the executor holding the run token:
+/// - `add_device_exclusive`, `queued_callback_exclusive`, `queued_callback_admitted`: root's
+///   service-loop owner only.
+/// - `add_device_owner_drive`: the batch drive in progress (`StartAdmissionDrive`), saved and
+///   restored LIFO around each drive.
+/// - `start_deferred`: set by `start_device_admission` in a batch drive, cleared by root's
+///   service loop.
+///
+/// Batch drives run only on root today. Defined here, as plain atomics, so this block stays
+/// self-contained for its host layout test.
 pub(crate) struct ParkedTurnSignals {
-    pub(crate) add_device_exclusive: AtomicBool,
-    pub(crate) queued_callback_exclusive: AtomicBool,
+    add_device_exclusive: AtomicBool,
+    queued_callback_exclusive: AtomicBool,
     /// Calls a parked queued-callback turn admitted, saturating. A receipt, not authority.
-    pub(crate) queued_callback_admitted: AtomicU64,
+    queued_callback_admitted: AtomicU64,
     /// The batch drive in progress is the flat-root AddDevice phase's, which drives only the
     /// turn owner's batch. Saved and restored around every batch drive, so a nested drive
     /// never inherits it.
-    pub(crate) add_device_owner_drive: AtomicBool,
+    add_device_owner_drive: AtomicBool,
     /// A StartDevice was deferred behind the AddDevice turn and is due once it is released.
-    pub(crate) start_deferred: AtomicBool,
+    start_deferred: AtomicBool,
 }
 
 impl ParkedTurnSignals {
@@ -160,6 +176,83 @@ impl ParkedTurnSignals {
             start_deferred: AtomicBool::new(false),
         }
     }
+
+    pub(crate) fn add_device_exclusive(&self) -> bool {
+        self.add_device_exclusive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn queued_callback_exclusive(&self) -> bool {
+        self.queued_callback_exclusive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn queued_callback_admitted(&self) -> u64 {
+        self.queued_callback_admitted.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn add_device_owner_drive(&self) -> bool {
+        self.add_device_owner_drive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn start_deferred(&self) -> bool {
+        self.start_deferred.load(Ordering::Acquire)
+    }
+}
+
+/// The only writer of the parked-turn signals. See [`ParkedTurnSignals`] for who holds it.
+pub(crate) struct ParkedTurnPublisher(&'static ParkedTurnSignals);
+
+impl ParkedTurnPublisher {
+    pub(crate) fn set_add_device_exclusive(&self, exclusive: bool) {
+        self.0
+            .add_device_exclusive
+            .store(exclusive, Ordering::Release);
+    }
+
+    pub(crate) fn set_queued_callback_exclusive(&self, exclusive: bool) {
+        self.0
+            .queued_callback_exclusive
+            .store(exclusive, Ordering::Release);
+    }
+
+    /// Count one admitted Call, saturating, and return the new total.
+    pub(crate) fn note_queued_callback_admitted(&self) -> u64 {
+        let admitted = self
+            .0
+            .queued_callback_admitted
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+        self.0
+            .queued_callback_admitted
+            .store(admitted, Ordering::Relaxed);
+        admitted
+    }
+
+    /// Enter a batch drive's standing; returns the enclosing drive's.
+    pub(crate) fn swap_add_device_owner_drive(&self, turn_owner: bool) -> bool {
+        self.0
+            .add_device_owner_drive
+            .swap(turn_owner, Ordering::AcqRel)
+    }
+
+    pub(crate) fn restore_add_device_owner_drive(&self, enclosing: bool) {
+        self.0
+            .add_device_owner_drive
+            .store(enclosing, Ordering::Release);
+    }
+
+    pub(crate) fn defer_start(&self) {
+        self.0.start_deferred.store(true, Ordering::Release);
+    }
+
+    /// Consume a deferred START's wake.
+    pub(crate) fn take_start_deferred(&self) -> bool {
+        self.0.start_deferred.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// The writer of root's one set of parked-turn signals.
+pub(crate) fn parked_turn_publisher() -> ParkedTurnPublisher {
+    ParkedTurnPublisher(&ROOT_PARKED_TURN_SIGNALS)
 }
 
 /// An executor's rewindable allocation lane: the arena the allocator routes to while a

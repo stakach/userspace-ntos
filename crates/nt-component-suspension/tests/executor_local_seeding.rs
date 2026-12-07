@@ -39,20 +39,14 @@ fn a_member_block_carries_its_seeded_ipc_buffer_client_and_roots_parked_turn_sig
     // Without the FS selection feature, `local()` is root's block.
     let root = native_local::local();
     assert!(core::ptr::eq(member.parked_turns, root.parked_turns));
-    root.parked_turns
-        .add_device_exclusive
-        .store(true, Ordering::Release);
-    assert!(member
-        .parked_turns
-        .add_device_exclusive
-        .load(Ordering::Acquire));
-    root.parked_turns
-        .add_device_exclusive
-        .store(false, Ordering::Release);
+    native_local::parked_turn_publisher().set_add_device_exclusive(true);
+    assert!(member.parked_turns.add_device_exclusive());
+    native_local::parked_turn_publisher().set_add_device_exclusive(false);
+    assert!(!member.parked_turns.add_device_exclusive());
 }
 
-/// What code outside `local.rs` must not be able to write.
-const ZERO_STATE: &[(&str, &str)] = &[
+/// What code outside `local.rs` must not be able to write: a zero-state block or a fence write.
+const FORBIDDEN: &[(&str, &str)] = &[
     (
         "defaulted constructor",
         "let _ = native_local::ExecutorLocal::new();",
@@ -85,6 +79,16 @@ const ZERO_STATE: &[(&str, &str)] = &[
     (
         "a defaulted seed",
         "let _: native_local::MemberSeed = Default::default();",
+    ),
+    // A block holds a read-only view of root's parked-turn signals: it cannot write a fence.
+    (
+        "a fence written through a block",
+        "native_local::local().parked_turns.add_device_exclusive.store(
+            true, core::sync::atomic::Ordering::Release);",
+    ),
+    (
+        "a publisher made from a block's view",
+        "let _ = native_local::ParkedTurnPublisher(native_local::local().parked_turns);",
     ),
 ];
 
@@ -138,7 +142,7 @@ fn a_zero_state_block_does_not_compile_outside_its_module() {
         "control fixture:\n{}",
         String::from_utf8_lossy(&control.stderr)
     );
-    for (index, (what, body)) in ZERO_STATE.iter().enumerate() {
+    for (index, (what, body)) in FORBIDDEN.iter().enumerate() {
         let output = compile(&format!("zero{index}"), body);
         assert!(
             !output.status.success(),
@@ -158,4 +162,45 @@ fn no_executive_code_builds_a_block_through_a_defaulted_constructor() {
         assert!(!source.contains("ExecutorLocal::new("));
         assert!(!source.contains("with_private_transient("));
     }
+}
+
+/// Root's service-loop owner is the only code that writes the shared parked-turn signals, and a
+/// fault supervisor (its own scheduling context, possibly running while root is blocked) never
+/// touches them.
+#[test]
+fn only_the_parked_turn_owner_names_the_publisher() {
+    let executive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../components/ntos-executive/src");
+    let mut writers = Vec::new();
+    let mut pending = vec![executive.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                && std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("parked_turn_publisher")
+            {
+                writers.push(path.strip_prefix(&executive).unwrap().display().to_string());
+            }
+        }
+    }
+    writers.sort();
+    assert_eq!(
+        writers,
+        [
+            "executor/local.rs",
+            "executor/mod.rs",
+            "executor/parked_turns.rs"
+        ]
+    );
+    let supervisor =
+        include_str!("../../../components/ntos-executive/src/executor/native_supervisor.rs");
+    let entry = supervisor
+        .split_once("extern \"C\" fn supervisor_entry(")
+        .unwrap()
+        .1;
+    assert!(!entry.contains("local()") && !entry.contains("parked_turn"));
 }
