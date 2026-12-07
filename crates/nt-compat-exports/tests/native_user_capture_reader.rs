@@ -91,10 +91,30 @@ fn client_memory_captures_prepare_every_read_and_keep_its_status() {
 fn the_copy_path_prepares_before_it_copies() {
     let copy = include_str!("../../../components/ntos-executive/src/exec_virtual_memory_copy.rs");
     let status = function(copy, "pub(crate) unsafe fn process_memory_read_status(");
-    assert!(status.contains("read_prepared("));
-    assert!(status.contains("mode: PrepareMode::Capture"));
+    assert!(status.contains("PrepareMode::Capture"));
+    let inspect = function(copy, "pub(crate) unsafe fn process_memory_inspect_status(");
+    assert!(inspect.contains("PrepareMode::Inspect"));
+    let mode = function(copy, "unsafe fn process_memory_read_mode(");
+    assert!(mode.contains("read_prepared("));
+    assert!(mode.contains("ProcessPageReader { handler: self, pi, mode }"));
     let page = function(copy, "pub(crate) unsafe fn copy_read_page(");
     assert!(page.contains("read_prepared_page("));
     assert!(!page.contains("client_copyin_process_mapped_for("),
         "the page reader copies only through the source's prepared copy");
+}
+
+#[test]
+fn a_read_after_dispatch_inspects_and_never_captures() {
+    // A capture after dispatch could name a page-in; for a failed call the syscall tail would
+    // then reissue a call that already ran.
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let trace = handler
+        .split_once("print_str(b\"[pnp-device-status-result] caller-pid/gen=\");")
+        .expect("PnP device-status receipt")
+        .1
+        .split_once("print_str(b\" status=0x\");")
+        .expect("end of receipt operands")
+        .0;
+    assert!(trace.contains("self.inspect_user(buffer.saturating_add(16))"));
+    assert!(!trace.contains("pnp_read_u32("), "the receipt captures after dispatch");
 }

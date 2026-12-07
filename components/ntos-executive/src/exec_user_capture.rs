@@ -20,6 +20,13 @@ impl ExecNtHandler {
         self.capture_user(address).map(u64::from_le_bytes)
     }
 
+    /// Read `N` bytes of the calling process after dispatch, without any NT-visible effect.
+    pub(crate) unsafe fn inspect_user<const N: usize>(&mut self, address: u64) -> Result<[u8; N], u32> {
+        let mut bytes = [0u8; N];
+        self.process_memory_inspect_status(self.pi, address, &mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Capture into a caller-owned buffer of the calling process.
     pub(crate) unsafe fn capture_user_into(&mut self, address: u64, output: &mut [u8]) -> Result<(), u32> {
         self.process_memory_read_status(self.pi, address, output)

@@ -247,12 +247,33 @@ impl ExecNtHandler {
         address: u64,
         output: &mut [u8],
     ) -> Result<(), u32> {
+        self.process_memory_read_mode(pi, address, output, PrepareMode::Capture)
+    }
+
+    /// A read after dispatch: it never consumes a guard page and never names a page-in the
+    /// syscall tail would take for this call's own failed capture.
+    pub(crate) unsafe fn process_memory_inspect_status(
+        &mut self,
+        pi: usize,
+        address: u64,
+        output: &mut [u8],
+    ) -> Result<(), u32> {
+        self.process_memory_read_mode(pi, address, output, PrepareMode::Inspect)
+    }
+
+    unsafe fn process_memory_read_mode(
+        &mut self,
+        pi: usize,
+        address: u64,
+        output: &mut [u8],
+        mode: PrepareMode,
+    ) -> Result<(), u32> {
         hosted_thread_memory_access(pi as u64, address, output.len() as u64)?;
         read_prepared(
             address,
             output,
             USER_ADDRESS_LIMIT,
-            &mut ProcessPageReader { handler: self, pi, mode: PrepareMode::Capture },
+            &mut ProcessPageReader { handler: self, pi, mode },
         )
     }
 

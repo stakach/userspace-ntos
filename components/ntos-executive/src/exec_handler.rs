@@ -19630,7 +19630,9 @@ impl ExecNtHandler {
                     print_str(b"/");
                     print_u64(self.hosted_process_generation(self.pi).unwrap_or(0));
                     print_str(b" operation=");
-                    print_u64(self.pnp_read_u32(buffer.saturating_add(16)).unwrap_or(u32::MAX) as u64);
+                    // After dispatch: inspect, never capture (#677).
+                    let operation = self.inspect_user(buffer.saturating_add(16)).map(u32::from_le_bytes);
+                    print_u64(operation.unwrap_or(u32::MAX) as u64);
                     print_str(b" instance=");
                     if let Ok(instance) = self.pnp_read_device_instance(buffer) {
                         print_str(instance.as_bytes());
