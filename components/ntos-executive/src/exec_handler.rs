@@ -639,7 +639,6 @@ static LPC_PORT_CREATE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static SETUP_PROVISION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 // The hosted syscall lane is single-dispatch today; keep overlay copy chunks out of the bump heap.
 pub(crate) const LOCAL_FILE_TRANSFER_CAP: usize = 64 * 1024;
-static mut OVERLAY_WRITE_SCRATCH: [u8; LOCAL_FILE_TRANSFER_CAP] = [0; LOCAL_FILE_TRANSFER_CAP];
 static mut SETUP_UNATTEND_SCRATCH: [u8; 4096] = [0; 4096];
 static mut NT_QUERY_ATTR_FOLDED_SCRATCH: [u8; 1024] = [0; 1024];
 static mut NT_QUERY_ATTR_RELATIVE_SCRATCH: [u8; FILE_VOLUME_RELATIVE_CAP] =
@@ -7958,63 +7957,6 @@ impl ExecNtHandler {
         })
     }
 
-    unsafe fn read_user_data_vec(
-        &self,
-        data_ptr: u64,
-        data_size: usize,
-        scratch_cap: usize,
-    ) -> Result<alloc::vec::Vec<u8>, u32> {
-        if data_size == 0 {
-            return Ok(alloc::vec::Vec::new());
-        }
-        if data_ptr == 0 {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let mut data = alloc::vec::Vec::new();
-        if data.try_reserve_exact(data_size).is_err() {
-            return Err(0xC000_009A);
-        }
-        let scratch = core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(OVERLAY_WRITE_SCRATCH) as *mut u8,
-            scratch_cap,
-        );
-        let mut offset = 0usize;
-        while offset < data_size {
-            let chunk = (data_size - offset).min(scratch_cap);
-            if !self.xas_read(data_ptr + offset as u64, &mut scratch[..chunk]) {
-                return Err(STATUS_ACCESS_VIOLATION);
-            }
-            data.extend_from_slice(&scratch[..chunk]);
-            offset += chunk;
-        }
-        Ok(data)
-    }
-
-    unsafe fn user_data_equals(&self, data_ptr: u64, expected: &[u8], scratch_cap: usize) -> bool {
-        if expected.is_empty() {
-            return true;
-        }
-        if data_ptr == 0 {
-            return false;
-        }
-        let scratch = core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(OVERLAY_WRITE_SCRATCH) as *mut u8,
-            scratch_cap,
-        );
-        let mut offset = 0usize;
-        while offset < expected.len() {
-            let chunk = (expected.len() - offset).min(scratch_cap);
-            if !self.xas_read(data_ptr + offset as u64, &mut scratch[..chunk]) {
-                return false;
-            }
-            if scratch[..chunk] != expected[offset..offset + chunk] {
-                return false;
-            }
-            offset += chunk;
-        }
-        true
-    }
-
     fn registry_path_exists(&self, canon: &str) -> Result<bool, u32> {
         if matches!(
             canon,
@@ -9399,25 +9341,6 @@ impl ExecNtHandler {
             .filter(|teb| *teb != 0)
     }
 
-    fn current_hosted_thread_user_stack_range(&self) -> Option<(u64, u64)> {
-        if self.thread_runtime.pending_for_badge(self.current_badge) {
-            return None;
-        }
-        let runtime = self
-            .thread_runtime
-            .executable_by_badge(self.current_badge)
-            .or_else(|| self.thread_runtime.executable_by_tid(self.current_tid))?;
-        if runtime.pi != self.pi {
-            return None;
-        }
-        let allocation_base = runtime.user_stack_allocation_base;
-        let stack_base = runtime.user_stack_base;
-        if allocation_base == 0 || stack_base <= allocation_base {
-            return None;
-        }
-        Some((allocation_base, stack_base))
-    }
-
     pub(crate) fn hosted_thread_user_stack_for_badge(
         &self,
         badge: u64,
@@ -9433,17 +9356,6 @@ impl ExecNtHandler {
             return None;
         }
         Some((allocation_base, stack_base, runtime.role))
-    }
-
-    fn current_hosted_thread_user_stack_contains(&self, va: u64, len: usize) -> bool {
-        let Some(end) = va.checked_add(len as u64) else {
-            return false;
-        };
-        let Some((allocation_base, stack_base)) = self.current_hosted_thread_user_stack_range()
-        else {
-            return false;
-        };
-        va >= allocation_base && end <= stack_base
     }
 
     pub(crate) fn remember_hosted_thread_user_stack(
@@ -23914,106 +23826,6 @@ impl ExecNtHandler {
             let _ = self.close_process_handle(pid, handle);
         }
     }
-    /// Read `dst.len()` bytes from the current process's VA `va`, resolving a page OUTSIDE the
-    /// stack/heap mirrors by reading the STATIC content straight from the backing PE image
-    /// (main image / ntdll / a registered DLL). Hosted GUI/service registry strings are often
-    /// `RTL_CONSTANT_STRING` literals in DLL `.rdata` pages the process never dereferences (the
-    /// executive is the first reader), so the page is not demand-faulted and not in any mirror or
-    /// frame table — but its bytes are exactly the (relocation-free) `.rdata` file content, which we
-    /// read via the loaded PE. Handles a read that spans a page boundary.
-    pub(crate) unsafe fn xas_read(&self, va: u64, dst: &mut [u8]) -> bool {
-        if va.checked_add(dst.len() as u64).is_none() {
-            return false;
-        }
-        let context = match self.loop_ctx {
-            Some(ctx) => match ctx.for_process(self.pi) {
-                Some(ctx) => Some(ctx),
-                None => return false,
-            },
-            None => None,
-        };
-        let ctx = match context.as_ref() {
-            Some(c) => c,
-            None => return smss_copyin(va, dst),
-        };
-        let Some(process) = self.capture_process_identity(self.pi) else {
-            return false;
-        };
-        if process.pid != ctx.owner_pid
-            || process.generation != nt_memory_manager::ProcessGeneration::Hosted(ctx.owner_generation) {
-            return false;
-        }
-        let stack_read = self.current_hosted_thread_user_stack_contains(va, dst.len());
-        if client_copyin_process_mapped_for(
-            self.pi as u64,
-            process,
-            va,
-            dst,
-            ctx.scratch_base,
-        ) {
-            return true;
-        }
-        if stack_read {
-            return false;
-        }
-        if hosted_thread_memory_access(self.pi as u64, va, dst.len() as u64).is_err() {
-            return false;
-        }
-        let Some(chunks) = nt_address_space::page_chunks(va, dst.len()) else {
-            return false;
-        };
-        for chunk in chunks {
-            let page = chunk.page_base;
-            let backing = match nt_memory_manager::admit_client_copy_backing(
-                self.pi as u64,
-                process,
-                page,
-                &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY),
-                shared_image_mapping_identity(self.pi as u64, page),
-            ) {
-                Ok(backing) => backing,
-                Err(_) => return false,
-            };
-            if backing.resident.is_some() || backing.shared_image
-                || !matches!(client_copyin_frame_lookup_for(self.pi as u64, process, page), Ok(None))
-            {
-                return false;
-            }
-        }
-        let reg = &*ctx.reg;
-        let dll_pes = ctx.dll_pes();
-        let mut done = 0usize;
-        while done < dst.len() {
-            let cur = va + done as u64;
-            let (pe, byte_rva): (&nt_pe_loader::PeFile, u32) =
-                if cur >= ctx.img_base && cur < ctx.img_end {
-                    let Some(pe) = ctx.main_image() else {
-                        return false;
-                    };
-                    (pe, (cur - ctx.img_base) as u32)
-                } else if !ctx.ntdll_pe.is_null() && cur >= ctx.nt_base && cur < ctx.nt_end {
-                    (&*ctx.ntdll_pe, (cur - ctx.nt_base) as u32)
-                } else if let Some((i, rva)) = reg.dll_for_page(self.pi, cur) {
-                    match dll_pes[i].as_ref() {
-                        Some(pe) => (pe, rva),
-                        None => return false,
-                    }
-                } else {
-                    return false;
-                };
-            let off = (cur & 0xFFF) as usize;
-            let n = (0x1000 - off).min(dst.len() - done);
-            for j in 0..n {
-                match pe_byte_at_rva(pe, byte_rva + j as u32) {
-                    Some(b) => dst[done + j] = b,
-                    None => return false,
-                }
-            }
-            done += n;
-        }
-        true
-    }
-
     fn read_user_i64(&mut self, va: u64) -> Result<i64, u32> {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         if va == 0 {
@@ -25059,32 +24871,6 @@ impl ExecNtHandler {
             path,
             original_path,
         })
-    }
-
-    unsafe fn read_unicode_string16(&self, ustr_va: u64) -> Result<alloc::vec::Vec<u16>, u32> {
-        const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
-        if ustr_va == 0 {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let mut ustr = [0u8; 16];
-        if !self.xas_read(ustr_va, &mut ustr) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let length = u16::from_le_bytes(ustr[0..2].try_into().unwrap()) as usize;
-        let maximum = u16::from_le_bytes(ustr[2..4].try_into().unwrap()) as usize;
-        let buffer = u64::from_le_bytes(ustr[8..16].try_into().unwrap());
-        if length & 1 != 0 || length > maximum || length > 2048 || (length != 0 && buffer == 0) {
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
-        let mut bytes = alloc::vec![0u8; length];
-        if length != 0 && !self.xas_read(buffer, &mut bytes) {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        Ok(bytes
-            .chunks_exact(2)
-            .map(|word| u16::from_le_bytes([word[0], word[1]]))
-            .collect())
     }
 
     fn event_root_index(&self, root: u64) -> Result<usize, u32> {

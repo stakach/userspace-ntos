@@ -65,7 +65,7 @@ fn native_provider_preserves_input_case_through_canonical_and_local_admission() 
 
     let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
     let capture = handler.split("unsafe fn capture_named_object_attributes(")
-        .nth(1).expect("native object name capture").split("unsafe fn read_unicode_string16(")
+        .nth(1).expect("native object name capture").split("fn event_root_index(")
         .next().unwrap();
     assert!(capture.contains("original_path[index] = unit as u8;"),
         "native capture must retain exact spelling before local folding");

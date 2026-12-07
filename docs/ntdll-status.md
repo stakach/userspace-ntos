@@ -691,7 +691,7 @@ Sanity anchors that must stay PASS: `exec_win32k_desktop_painted` (768/768 px @
 > including `TokenSource` at the very last slot). Six of the thirteen point at **variable-length
 > structures in lsass' address space**, several of them arrays of pointers to SIDs; that walk is the
 > pure, host-tested `nt_security::create_token` capture behind a `ClientMemory` trait (the executive
-> plugs in `xas_read`). It fails closed at every step: the SID header is validated *before* its
+> plugs in `PreparedClientMemory`, which prepares each page before copying it). It fails closed at every step: the SID header is validated *before* its
 > sub-authority tail is read, `GroupCount`/`PrivilegeCount` are bounded, the ACL is read exactly
 > `AclSize` bytes and structurally validated, and every allocation goes through `try_reserve_exact`.
 > **`SeCreateTokenPrivilege` is enforced** (ReactOS' order: token type first, then

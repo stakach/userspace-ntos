@@ -2,13 +2,10 @@
 //! the page, so a read after re-backing or a COW promotion returned the superseded frame (KVM
 //! 47858691047: SMSS's `\Device\Null` symbolic-link target read as a `\Device\MailSlot`
 //! remnant, stop c000021a). Every caller moves to `process_memory_read_status`, which prepares
-//! each page before copying it. This ratchet only ever goes down; it reaches zero when
-//! `xas_read` is deleted.
+//! each page before copying it. The migration ratchet reached zero and `xas_read` is deleted:
+//! the ban below keeps any unprepared alias reader from coming back.
 
 use std::{fs, path::Path};
-
-/// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 4;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -30,13 +27,8 @@ fn executive() -> Vec<(String, String)> {
     out
 }
 
-fn unprepared_reads(source: &str) -> usize {
-    source
-        .lines()
-        .filter(|line| !line.contains("fn xas_read(") && !line.contains("fn read_unicode_string16("))
-        .map(|line| line.matches(".xas_read(").count() + line.matches("read_unicode_string16(").count())
-        .sum()
-}
+/// The deleted unprepared readers, by any spelling a reintroduction would use.
+const BANNED_READERS: [&str; 2] = ["xas_read(", "read_unicode_string16("];
 
 /// One function's text, from its declaration to its closing brace at four-space indent.
 fn function<'a>(source: &'a str, declaration: &str) -> &'a str {
@@ -46,12 +38,15 @@ fn function<'a>(source: &'a str, declaration: &str) -> &'a str {
 }
 
 #[test]
-fn unprepared_reads_only_decrease() {
-    let remaining: usize = executive().iter().map(|(_, source)| unprepared_reads(source)).sum();
-    assert!(remaining <= REMAINING_UNPREPARED_READS,
-        "{remaining} unprepared user-memory reads; new code captures through the prepared reader");
-    assert_eq!(remaining, REMAINING_UNPREPARED_READS,
-        "a slice migrated more sites: lower REMAINING_UNPREPARED_READS to {remaining}");
+fn unprepared_alias_readers_are_banned() {
+    let sources = executive();
+    assert!(sources.len() > 100, "the executive sources were found");
+    for (path, source) in &sources {
+        for banned in BANNED_READERS {
+            assert!(!source.contains(banned),
+                "{path} names `{banned}`: caller memory is read only through the prepared reader");
+        }
+    }
 }
 
 #[test]
