@@ -177,8 +177,8 @@ fn entered_receive_keeps_its_owner_row_until_the_return_is_stored() {
         .split("fn result_kind(").next().unwrap();
     let state_guard = store.find("if row.state != State::Resuming")
         .expect("only a resuming owner accepts a returned receive");
-    let duplicate_guard = store.find("if row.post_pump.is_some()")
-        .expect("an already stored return cannot be replaced");
+    let duplicate_guard = store.find("if (row.post_pump.is_some() && !replacing_gui)")
+        .expect("only the exact in-flight GUI phase may replace an already stored return");
     let stored = store.find("row.post_pump = Some(PostPump { result")
         .expect("the first authenticated return is retained");
     assert!(state_guard < stored && duplicate_guard < stored);

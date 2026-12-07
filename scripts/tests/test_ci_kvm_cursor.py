@@ -30,6 +30,7 @@ SEARCH_IBEAM = Path(__file__).with_name("fixtures")
 LOW_CONTRAST_SEARCH_IBEAM = SEARCH_IBEAM / "search_ibeam_46775189670"
 ICON_SELECTION = Path(__file__).with_name("fixtures") / "icon_selection_45196431411"
 LOW_GAIN = Path(__file__).with_name("fixtures") / "cursor_46217025324"
+CHANGING_START_DESKTOP = Path(__file__).with_name("fixtures") / "cursor_47175175535"
 LOW_GAIN_SHA256 = {
     "neutral": "d6481e90d3f4626915b58270c18547f5c9516408f450be417fe91b50b2c09690",
     "aim-1": "fcfa8246f978c47b7054a25c2976175737430c869e2d29c8319e3eb7a169534e",
@@ -40,6 +41,31 @@ ORIGIN = (32, 430)
 
 
 class CursorProofTests(unittest.TestCase):
+    def test_recorded_start_arrow_lost_against_changing_desktop_baseline(self):
+        # KVM 47175175535, crop x=0..159/y=610..767 from the exact saved frames.
+        # The cursor remains visibly off Start at (64,710), but later desktop
+        # repaint makes neutral-to-aim differencing unmeasurable. No target proof.
+        digests = {
+            "neutral": "38e0a66ac4dcaff12963be74dc354ed1c195e563568b8e403175d7c04d2eeefb",
+            "aim-20": "71b0e8b366b41db0fb307437afd447168623e4f8c52629c2fa43a2a4e093cbee",
+            "aim-21": "4f04a6b8d172fa17ba7c587fa944f2a8e5664389d48b709dac4725ec10401808",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for label, digest in digests.items():
+                raw = gzip.decompress((CHANGING_START_DESKTOP / f"{label}.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+                frame = Path(directory) / f"{label}.ppm"
+                frame.write_bytes(raw)
+                frames[label] = frame
+            target = (28, 133)
+            measured = prove_cursor_position(frames["neutral"], frames["aim-20"], target)
+            self.assertEqual(measured.position, (64, 100))
+            self.assertEqual(measured.footprint, (11, 20))
+            self.assertFalse(cursor_is_at_target(measured.position, target))
+            self.assertIsNone(prove_cursor_position(
+                frames["neutral"], frames["aim-21"], target).position)
+
     def test_recorded_low_contrast_search_ibeam_is_measured_without_placeholder_noise(self):
         # KVM 46775189670: the black I-beam changes an RGB(30,30,30) search
         # background by exactly 30 per channel. Its two settled frames agree,

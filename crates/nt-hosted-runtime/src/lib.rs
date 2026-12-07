@@ -36,6 +36,8 @@ mod hosted_file_rpc_phase;
 mod hosted_install_pipe_diagnostic;
 mod installer_syscall_span;
 mod root_service_gap;
+mod start_menu_phase;
+mod start_thread_call_timing;
 mod root_gap_route;
 mod setup_owner_census;
 mod setup_registry_write_receipt;
@@ -94,8 +96,14 @@ pub use driver_load_receipt::{DriverLoadPhase, RetainedEffectState};
 pub use installer_syscall_span::{CensusEpochGate, CloseUnmapRuntimeTotals, InstallerFaultTicket, InstallerSyscallSpans, LongestGap, OpenCloseGap, OpenCloseGapSampleBudget, PairedRuntimeSample, RuntimeSample, SpanOwner, SpanSample, SpanSnapshot, SsnTotal, TransitionPairTotal, OPEN_CLOSE_GAP_THRESHOLD_100NS};
 pub use root_service_gap::{CounterDelta, HotIoCost, HotProcessCost, HotProcessDelta,
     HotProcessRank, RootGapBaselineBudget, RootGapObservation, RootRuntimeDelta,
-    RootServiceGapLedger, exact_dispatch_generation, rank_hot_process_deltas,
+    RootServiceGapLedger, classify_runtime_delta, exact_dispatch_generation, rank_hot_process_deltas,
     top_counter_deltas};
+pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPositionCompletion,
+    StartMenuPositionEvent, StartMenuPositionObservation, StartMenuRequest,
+    StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow};
+pub use start_thread_call_timing::{CallToken, HandlerState, OpenCallObservation, OpenCallPhase, ReplyKey, ReplyReceipt, ReplyToPositionGap, SettledState,
+    StartCallEnvelope, StartThreadCallTiming, TimingInterval, TimingIntervalKind, TimingRefusal,
+    TimingSnapshot};
 pub use root_gap_route::{GapFileRoute, GapIoDisposition, GapIoKind, GapIoObservation,
     GapRouteEntry, GapRouteKey, GapRouteSnapshot, GapRouteStats, RootGapRouteLedger};
 pub use setup_owner_census::{OwnerTableCost, SetupOwnerCensusGate, SetupOwnerIdentity,

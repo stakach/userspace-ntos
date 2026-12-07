@@ -2,7 +2,11 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
+use nt_component_suspension::{
+    peer_registry::PeerRoute, LaneDispatchIdentity, NestedChildRedrive, NestedOwnedCompletion,
+    NestedOwnedEffectPhase, NestedOwnedEffectRow, NestedOwnedPublicationPhase,
+    NestedOwnedPublicationRow, NestedPublicationObservation, NestedRetainedReplyPhase,
+};
 use nt_object_manager::directory::{plan_directory_entries, DirectoryPackPlan};
 use nt_process::native_handle::NativeHandleCaller;
 use nt_process::native_handle::NativeThreadProcessReference;
@@ -16,7 +20,9 @@ use nt_user_host::provider_directory_query::{
 };
 use nt_user_host::canonical_directory_backing::{BackingError, Publication};
 
-use crate::exec_handler::directory_object::{DirectoryPublishProgress, ReservedProviderDirectoryObject};
+use crate::exec_handler::directory_object::{
+    CanonicalPublicationReceipt, DirectoryPublishProgress, ReservedProviderDirectoryObject,
+};
 use crate::ExecNtHandler;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 
@@ -685,7 +691,10 @@ unsafe fn settle_publish_reply(handler: &mut ExecNtHandler, entry: &mut Pending)
 /// Poll one retained provider publication. The shared-ingress Reply is owned
 /// by the exact service-wait token until transport ACK, independently of the
 /// provider's later directory-upload ACK (op 8).
-unsafe fn redrive_one(handler: &mut ExecNtHandler) -> bool {
+unsafe fn redrive_one(
+    handler: &mut ExecNtHandler,
+    observed: &mut Option<(EffectCompletionOwner, NestedPublicationObservation)>,
+) -> bool {
     let broker = &mut *core::ptr::addr_of_mut!(BROKER);
     let len = broker.pending.len();
     if len == 0 { return false; }
@@ -783,6 +792,7 @@ unsafe fn redrive_one(handler: &mut ExecNtHandler) -> bool {
         }
     }
     if work.phase == PublishPhase::CanonicalPending {
+        let before_receipt = handler.canonical_publication_receipt(&entry.staged);
         if entry.staged.canonical_retry_without_effect() {
             if let Err(status) = work.reference.validate(&handler.pm) {
                 if !handler.abort_reserved_provider_directory_object(&mut entry.staged) {
@@ -800,7 +810,27 @@ unsafe fn redrive_one(handler: &mut ExecNtHandler) -> bool {
                 work.phase = PublishPhase::ReadyReply;
                 return true;
             }
-            DirectoryPublishProgress::Pending => return false,
+            DirectoryPublishProgress::Pending => {
+                let after_receipt = handler.canonical_publication_receipt(&entry.staged);
+                let owner = EffectCompletionOwner {
+                    route: owner.route, dispatch: owner.dispatch.0,
+                    reply: work.reply, token: work.token,
+                };
+                match (before_receipt, after_receipt) {
+                    (Some(CanonicalPublicationReceipt::BusyNoEffect),
+                     Some(CanonicalPublicationReceipt::PendingEffect(_))) => return true,
+                    (Some(CanonicalPublicationReceipt::BusyNoEffect),
+                     Some(CanonicalPublicationReceipt::BusyNoEffect)) => {
+                        *observed = Some((owner, NestedPublicationObservation::CertifiedNoEffect));
+                    }
+                    (Some(CanonicalPublicationReceipt::PendingEffect(before)),
+                     Some(CanonicalPublicationReceipt::PendingEffect(after))) if before == after => {
+                        *observed = Some((owner, NestedPublicationObservation::PolledPendingEffect));
+                    }
+                    _ => {}
+                }
+                return false;
+            }
         }
     }
     if cancelled {
@@ -846,7 +876,102 @@ fn retry_definite_close(work: &mut EffectWork) -> bool {
     true
 }
 
-unsafe fn redrive_effect_one(handler: &mut ExecNtHandler) -> bool {
+type EffectCompletionOwner = NestedOwnedCompletion<PeerRoute, LaneDispatchIdentity>;
+type SelectedEffect = (EffectCompletionOwner, u64);
+type EffectSnapshot = NestedOwnedEffectRow<PeerRoute, LaneDispatchIdentity, EffectKind>;
+type PublicationReservation = (u64, Option<nt_object_client::PendingDirectoryCallIdentity>);
+type PublicationSnapshot = NestedOwnedPublicationRow<
+    PeerRoute, LaneDispatchIdentity, (bool, u64), PublicationReservation,
+>;
+
+fn effect_completion_owner(work: &EffectWork) -> EffectCompletionOwner {
+    EffectCompletionOwner {
+        route: work.route, dispatch: work.dispatch, reply: work.reply, token: work.token,
+    }
+}
+
+/// A phase name is not proof that the native Reply entered: the wait becomes ReplyEntered
+/// before the send. Only the exact stored acknowledgement can prove that transition.
+unsafe fn effect_reply_phase(owner: EffectCompletionOwner) -> Option<NestedRetainedReplyPhase> {
+    runtime::retained_service_reply_owned_phase(
+        owner.route, owner.dispatch, owner.reply, owner.token,
+    ).ok()
+}
+
+unsafe fn effect_snapshot(broker: &Broker) -> Option<Vec<EffectSnapshot>> {
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(broker.effects.len()).ok()?;
+    for work in &broker.effects {
+        let owner = effect_completion_owner(work);
+        rows.push(EffectSnapshot {
+            owner,
+            object_identity: work.identity,
+            kind: work.kind,
+            phase: match work.phase {
+                EffectPhase::CanonicalStart => NestedOwnedEffectPhase::CanonicalStart,
+                EffectPhase::CanonicalPending => NestedOwnedEffectPhase::CanonicalPending,
+                EffectPhase::ReadyReply => NestedOwnedEffectPhase::ReadyReply,
+                EffectPhase::ReplyEntered => NestedOwnedEffectPhase::ReplyEntered,
+                EffectPhase::Indeterminate => NestedOwnedEffectPhase::Indeterminate,
+            },
+            reply_phase: effect_reply_phase(owner)?,
+        });
+    }
+    Some(rows)
+}
+
+unsafe fn publication_snapshot(
+    handler: &ExecNtHandler, broker: &Broker,
+) -> Option<Vec<PublicationSnapshot>> {
+    if broker.pending.iter().any(|entry| entry.phase == PendingPhase::EffectUncertain) {
+        return None;
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(broker.pending.len()).ok()?;
+    for entry in &broker.pending {
+        if entry.phase != PendingPhase::Publishing { continue; }
+        let work = entry.publish.as_ref()?;
+        let owner = EffectCompletionOwner {
+            route: entry.owner.route, dispatch: entry.owner.dispatch.0,
+            reply: work.reply, token: work.token,
+        };
+        let receipt = if work.phase == PublishPhase::CanonicalPending {
+            handler.canonical_publication_receipt(&entry.staged)
+        } else { None };
+        let phase = match work.phase {
+            PublishPhase::Start => NestedOwnedPublicationPhase::Start,
+            PublishPhase::CanonicalPending => match receipt {
+                Some(CanonicalPublicationReceipt::BusyNoEffect) =>
+                    NestedOwnedPublicationPhase::BusyNoEffect,
+                Some(CanonicalPublicationReceipt::PendingEffect(_)) =>
+                    NestedOwnedPublicationPhase::PendingEffect,
+                None => NestedOwnedPublicationPhase::Indeterminate,
+            },
+            PublishPhase::CanonicalRollback => NestedOwnedPublicationPhase::Indeterminate,
+            PublishPhase::ReadyReply => NestedOwnedPublicationPhase::ReadyReply,
+            PublishPhase::ReplyEntered => NestedOwnedPublicationPhase::ReplyEntered,
+        };
+        let request = match receipt {
+            Some(CanonicalPublicationReceipt::PendingEffect(request)) => Some(request),
+            _ => None,
+        };
+        rows.push(PublicationSnapshot {
+            owner,
+            canonical_reservation: entry.staged.canonical_reservation_key(),
+            reservation: (entry.staged.value(), request),
+            phase,
+            reply_phase: runtime::retained_service_reply_owned_phase(
+                owner.route, owner.dispatch, owner.reply, owner.token,
+            ).ok()?,
+        });
+    }
+    Some(rows)
+}
+
+unsafe fn redrive_effect_one(
+    handler: &mut ExecNtHandler,
+    polled_pending: &mut Option<SelectedEffect>,
+) -> bool {
     let broker = &mut *core::ptr::addr_of_mut!(BROKER);
     let len = broker.effects.len();
     if len == 0 { return false; }
@@ -932,7 +1057,10 @@ unsafe fn redrive_effect_one(handler: &mut ExecNtHandler) -> bool {
                 work.phase = EffectPhase::ReadyReply;
                 return true;
             }
-            Ok(None) | Ok(Some(Publication::Pending)) => return false,
+            Ok(None) | Ok(Some(Publication::Pending)) => {
+                *polled_pending = Some((effect_completion_owner(work), work.identity));
+                return false;
+            }
             Err(BackingError::NoEffect(status)) => {
                 if work.kind == EffectKind::Close {
                     work.status = status;
@@ -1006,7 +1134,17 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
 }
 
 pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    if handler.is_null() || REDRIVE_ACTIVE.swap(true, Ordering::AcqRel) { return false; }
+    redrive_nested_ready_outcome(handler) == NestedChildRedrive::Progressed
+}
+
+/// The nested parent needs to distinguish a known in-flight close from a no-effect refusal
+/// and from an uncertain native effect. Only this broker can attest its exact retained row.
+pub(crate) unsafe fn redrive_nested_ready_outcome(
+    handler: *mut ExecNtHandler,
+) -> NestedChildRedrive {
+    if handler.is_null() || REDRIVE_ACTIVE.swap(true, Ordering::AcqRel) {
+        return NestedChildRedrive::Uncertain;
+    }
     TOKEN_TWO_PROBE_SEQUENCE.fetch_add(1, Ordering::AcqRel);
     TOKEN_TWO_PROBE_ACTIVE.store(false, Ordering::Relaxed);
     trace_redrive_entry(b"nested");
@@ -1015,23 +1153,61 @@ pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
     // on this Reply sees no ready child meanwhile (boot 44975664572). Every row has finitely
     // many forward phases, so the bound is reached only if rows keep progressing; then the
     // rows stay due now for the next nested child step.
-    let bound = {
+    let (bound, before, publications_before) = {
         let broker = &*core::ptr::addr_of!(BROKER);
-        (broker.pending.len() + broker.effects.len())
+        let before = effect_snapshot(broker);
+        let publications = publication_snapshot(&*handler, broker);
+        ((broker.pending.len() + broker.effects.len())
             .saturating_mul(PHASES_PER_ROW + MAX_DEFINITE_CLOSE_RETRIES as usize)
-            .saturating_add(1)
+            .saturating_add(1), before, publications)
     };
+    let mut polled_pending = None;
+    let mut observed_publication = None;
     let pass = nt_hosted_runtime::drive_until_settled(bound,
-        || redrive_one(&mut *handler) | redrive_effect_one(&mut *handler));
+        || redrive_one(&mut *handler, &mut observed_publication)
+            | redrive_effect_one(&mut *handler, &mut polled_pending));
     trace_redrive_entry(b"nested-return");
     let delay = if pass == nt_hosted_runtime::RedrivePass::Exhausted { 0 } else { RETRY_DELAY_100NS };
     NEXT_RETRY.store(crate::monotonic_time_100ns().saturating_add(delay), Ordering::Release);
+    let (after, publications_after) = {
+        let broker = &*core::ptr::addr_of!(BROKER);
+        (effect_snapshot(broker), publication_snapshot(&*handler, broker))
+    };
+    let observed = polled_pending.and_then(|(owner, identity)| {
+        before.as_ref()?.iter().any(|row| row.owner == owner
+            && row.object_identity == identity
+            && row.phase == NestedOwnedEffectPhase::CanonicalPending)
+            .then_some(owner)
+    });
     publish_token_two_probe();
     TOKEN_TWO_PROBE_SEQUENCE.fetch_add(1, Ordering::Release);
     REDRIVE_ACTIVE.store(false, Ordering::Release);
     trace_token_two_pending(b"redrive", None, u64::from(pass.progressed()), delay);
     crate::service_sec_image::rearm_registered_active_delay_timer_with_handler(&*handler);
-    pass.progressed()
+    match (before.as_deref(), after.as_deref(),
+           publications_before.as_deref(), publications_after.as_deref()) {
+        (Some(before), Some(after), Some(publications_before), Some(publications_after)) => {
+            if let Some(publication) = observed_publication {
+                let outcome = nt_component_suspension::nested_child_redrive_for_owned_publication_rows(
+                    pass.progressed(), publications_before, publications_after,
+                    Some(publication), before, after,
+                );
+                if observed.is_none() || outcome == NestedChildRedrive::Uncertain {
+                    return outcome;
+                }
+                let effect = nt_component_suspension::nested_child_redrive_for_owned_effect_rows(
+                    pass.progressed(), false, before, after, observed, false,
+                );
+                return nt_component_suspension::fold_nested_child_redrive(Some(outcome), effect)
+                    .unwrap_or(NestedChildRedrive::Uncertain);
+            }
+            nt_component_suspension::nested_child_redrive_for_owned_effect_rows(
+                pass.progressed(), false, before, after, observed,
+                !publications_before.is_empty() || !publications_after.is_empty(),
+            )
+        }
+        _ => nt_component_suspension::nested_child_redrive(pass.progressed(), false),
+    }
 }
 
 fn publish_token_two_probe() {

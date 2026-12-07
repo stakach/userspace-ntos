@@ -3,6 +3,25 @@
 use super::*;
 
 #[test]
+fn native_request_preserves_full_wire_info_across_unknown_syscall_relabel() {
+    // The native-call adapter keeps only the low length bits when it changes
+    // the label to UnknownSyscall. Exact retained-Call matching needs the
+    // original message info, including its other low bits.
+    let wire_info = (NT_NATIVE_SYSCALL_LABEL << 12) | (0b101 << 9) | (0b10 << 7) | 2;
+    let request = NativeSyscallRequest::capture(
+        wire_info,
+        [77, 0x7000, 0, 0],
+        |_| unreachable!(),
+    )
+    .unwrap();
+    let relabeled_info = (2u64 << 12) | (wire_info & 0x7f);
+
+    assert_eq!(request.length(), 2);
+    assert_ne!(relabeled_info, wire_info);
+    assert_eq!(request.wire_info(), wire_info);
+}
+
+#[test]
 fn native_request_keeps_exact_arguments_when_nested_ipc_reuses_receive_buffer() {
     let mut receive_words = [0u64; NT_NATIVE_REQUEST_WORDS];
     receive_words[4] = 1; // KeyValueFullInformation

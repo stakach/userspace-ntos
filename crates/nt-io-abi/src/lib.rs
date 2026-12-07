@@ -13,6 +13,7 @@ pub mod device_mutation;
 pub mod device_pointer;
 pub mod ioctl;
 pub mod major;
+pub mod mouse_input;
 pub mod opcodes;
 pub mod power_dispatch;
 pub mod power_report;

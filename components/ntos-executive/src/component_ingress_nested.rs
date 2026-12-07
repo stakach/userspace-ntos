@@ -24,6 +24,8 @@ use nt_component_suspension::NestedPreEntryCheckpoint;
 use nt_component_suspension::NestedPreEntryParentParkReceipt;
 use nt_component_suspension::NestedPreEntryParentRestoreReceipt;
 use nt_component_suspension::NestedPreEntryPhase;
+use nt_user_host::receive_page_claim_owner::{ClaimedReceiveOwner, ClaimedReceivePhase};
+use nt_user_host::receive_page_progress::ReceivePageProgressKey;
 
 const ABORT_RETRY_100NS: u64 = 1_600_000;
 static ABORT_WAKE: CoalescedRetryWake = CoalescedRetryWake::new();
@@ -212,6 +214,7 @@ struct Parent {
     child: Option<ParentChild>,
     receive_restore:
         Option<nt_user_host::receive_child_barrier::ReceiveRestorePermit<crate::HostedThreadRole>>,
+    claimed_receive: Option<ClaimedReceiveOwner<ReceiveResources>>,
     root_ingress_restore:
         Option<nt_user_host::root_ingress_pass::RootIngressRestorePermit<crate::HostedThreadRole>>,
     root_lane_begun: bool,
@@ -269,6 +272,8 @@ enum ParentPhase {
     AbortAttempt,
     /// Native entry or identity is uncertain. Retain all resources, never replay an effect.
     Quarantined,
+    /// Physical parent release acknowledged; the exact page claim still awaits its own ACK.
+    ReceiveParentRestored,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -280,12 +285,14 @@ enum ParentChild {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum RestoreOwner {
     Ordinary,
+    ClaimedReceive,
     RootIngress,
     UndeliveredRoot,
 }
 
 enum RestoreReceipt {
     Ordinary,
+    ClaimedReceive(NestedRestoreTicket),
     RootIngress(nt_user_host::root_ingress_pass::RootIngressRestorePermit<crate::HostedThreadRole>),
     UndeliveredRoot(nt_user_host::root_ingress_pass::UndeliveredRootIngress<crate::HostedThreadRole>),
 }
@@ -649,6 +656,7 @@ unsafe fn park_current_attempt(
         scope: None,
         child: None,
         receive_restore: None,
+        claimed_receive: None,
         root_ingress_restore: None,
         root_lane_begun: false,
         undelivered_root: None,
@@ -884,6 +892,97 @@ pub(crate) unsafe fn undelivered_root_parent_candidate(
         })
 }
 
+/// The exact page claim and the storage reserved before consuming the child's one-shot
+/// settlement. Neither resource can be recreated after the Receive frame starts resuming.
+#[must_use = "retain with the physical Receive parent until page restoration acknowledges"]
+pub(crate) struct ReceiveResources {
+    pub(crate) page_claim: crate::win32k_shared_page_authority::ParkedPageClaim,
+    pub(crate) callback_transfer: crate::service_sec_image::GuiCallbackTransfer,
+}
+
+// The shared page admits only one Receive claim at a time. A claim that cannot be installed
+// in its parent is fenced here rather than dropped when exact no-effect rollback refuses.
+static mut FENCED_UNINSTALLED_RECEIVE: Option<(ReceivePageProgressKey, ReceiveResources)> = None;
+
+pub(crate) unsafe fn quarantine_uninstalled_receive_resources(
+    handle: &ParkedParentHandle,
+    key: ReceivePageProgressKey,
+    resources: ReceiveResources,
+) -> Result<(), Error> {
+    if (&*core::ptr::addr_of!(FENCED_UNINSTALLED_RECEIVE)).is_some() {
+        // A second outstanding claim violates singleton page authority. Preserve the new
+        // resource in a separate allocation even in this impossible corruption case.
+        let _ = Box::leak(Box::new((key, resources)));
+        return Err(Error::Retain);
+    }
+    *core::ptr::addr_of_mut!(FENCED_UNINSTALLED_RECEIVE) = Some((key, resources));
+    if let Some(parent) = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(handle.index).and_then(Option::as_mut)
+    {
+        if row_matches(handle, parent) {
+            parent.phase = ParentPhase::Quarantined;
+        }
+    }
+    Ok(())
+}
+
+/// Move ownership into the retained physical Parent before the child settlement changes state.
+/// A refusal returns both resources, so the caller can certify a no-effect page rollback.
+pub(crate) unsafe fn install_receive_resources(
+    handle: &ParkedParentHandle,
+    key: ReceivePageProgressKey,
+    resources: ReceiveResources,
+) -> Result<(), (Error, ReceiveResources)> {
+    let Some(parent) = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(handle.index).and_then(Option::as_mut) else {
+        return Err((Error::Admission, resources));
+    };
+    if !row_matches(handle, parent) || key.parent != handle.identity
+        || parent.phase != ParentPhase::Parked
+        || parent.child != Some(ParentChild::Receive)
+        || parent.receive_restore.is_some() || parent.claimed_receive.is_some()
+        || !parent.physical.canonical_pending() || !parent.physical.held()
+    {
+        return Err((Error::Admission, resources));
+    }
+    parent.claimed_receive = Some(ClaimedReceiveOwner::new(key, resources));
+    Ok(())
+}
+
+/// Only a pre-settlement owner can return its page claim. Failed rollback keeps the exact
+/// resources in the Parent row, quarantined; no caller may reuse the page or replay the child.
+pub(crate) unsafe fn rollback_unsettled_receive_resources(
+    handle: &ParkedParentHandle, key: ReceivePageProgressKey,
+) -> Result<(), Error> {
+    let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(handle.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
+    if !row_matches(handle, parent) || parent.phase != ParentPhase::Parked
+        || parent.receive_restore.is_some()
+        || parent.claimed_receive.as_ref().is_none_or(|owner| {
+            owner.key() != key || owner.phase() != ClaimedReceivePhase::Claimed
+        })
+    {
+        return Err(Error::Admission);
+    }
+    let owner = parent.claimed_receive.take().ok_or(Error::Admission)?;
+    match owner.rollback_unsettled(key, |resources| {
+        let ReceiveResources { page_claim, callback_transfer } = resources;
+        match page_claim.return_no_effect() {
+            Ok(()) => Ok(()),
+            Err((error, page_claim)) => Err((error, ReceiveResources {
+                page_claim, callback_transfer,
+            })),
+        }
+    }) {
+        Ok(()) => Ok(()),
+        Err((_reason, owner)) => {
+            parent.claimed_receive = Some(owner);
+            parent.phase = ParentPhase::Quarantined;
+            Err(Error::Retain)
+        }
+    }
+}
+
 /// Transfer the one-shot child receipt into the existing physical parent owner before returning
 /// any outer-boundary ticket. Failure never drops an entered permit or releases the parent hold.
 pub(crate) unsafe fn consume_receive_settlement(
@@ -898,11 +997,46 @@ pub(crate) unsafe fn consume_receive_settlement(
     if !row_matches(handle, parent) || parent.phase != ParentPhase::Parked
         || !parent.physical.canonical_pending()
         || parent.receive_restore.is_some()
+        || parent.child != Some(ParentChild::Receive)
+        || parent.claimed_receive.as_ref().is_none_or(|owner| {
+            owner.key().parent != handle.identity
+                || owner.key().child != barrier.admission_key()
+                || owner.phase() != ClaimedReceivePhase::Claimed
+        })
     {
         return Err(Error::Admission);
     }
     let permit = barrier.begin_restore(scope).map_err(|_| Error::Admission)?;
     parent.receive_restore = Some(permit);
+    let claimed_receive = parent.claimed_receive.as_mut().ok_or(Error::Admission)?;
+    if claimed_receive.child_settled(claimed_receive.key()).is_err() {
+        parent.phase = ParentPhase::Quarantined;
+        return Err(Error::Retain);
+    }
+    Ok(())
+}
+
+/// Record the acknowledged lane Waiting-to-Resuming transition once. A later parent refusal
+/// may redrive only physical restoration, never this one-shot lane transition.
+pub(crate) unsafe fn record_receive_frame_resuming(
+    handle: &ParkedParentHandle, key: ReceivePageProgressKey,
+) -> Result<(), Error> {
+    let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(handle.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
+    if !row_matches(handle, parent) || parent.phase != ParentPhase::Parked
+        || parent.child != Some(ParentChild::Receive)
+        || parent.receive_restore.as_ref().is_none_or(|permit| {
+            permit.parent() != key.parent || permit.admission_key() != key.child
+        })
+    {
+        return Err(Error::Admission);
+    }
+    if parent.claimed_receive.as_mut().ok_or(Error::Admission)?
+        .frame_resuming(key).is_err()
+    {
+        parent.phase = ParentPhase::Quarantined;
+        return Err(Error::Retain);
+    }
     Ok(())
 }
 
@@ -922,6 +1056,11 @@ pub(crate) unsafe fn with_receive_restore<T>(
     let permit = parent.receive_restore.as_ref().ok_or(Error::Admission)?;
     if !row_matches(handle, parent) || parent.phase != ParentPhase::Parked
         || !permit.matches_scope(scope) || !parent.physical.canonical_pending()
+        || parent.claimed_receive.as_ref().is_none_or(|owner| {
+            owner.key().parent != handle.identity
+                || owner.key().child != permit.admission_key()
+                || owner.phase() != ClaimedReceivePhase::ChildSettled
+        })
     {
         return Err(Error::Admission);
     }
@@ -1002,7 +1141,17 @@ unsafe fn restore_stages(
         return Err(Error::Admission);
     }
     if restore_owner == RestoreOwner::Ordinary
-        && (parent.root_admission.is_some() || parent.child == Some(ParentChild::RootIngress))
+        && (parent.root_admission.is_some() || parent.child == Some(ParentChild::RootIngress)
+            || parent.claimed_receive.is_some())
+    {
+        return Err(Error::Admission);
+    }
+    if restore_owner == RestoreOwner::ClaimedReceive
+        && (parent.child != Some(ParentChild::Receive)
+            || parent.claimed_receive.as_ref().is_none_or(|owner| {
+                !matches!(owner.phase(), ClaimedReceivePhase::FrameResuming
+                    | ClaimedReceivePhase::ParentRestorePending)
+            }))
     {
         return Err(Error::Admission);
     }
@@ -1066,12 +1215,25 @@ unsafe fn restore_stages(
     }
     let restored = match restore_owner {
         RestoreOwner::Ordinary => RestoreReceipt::Ordinary,
+        RestoreOwner::ClaimedReceive => {
+            let key = parent.claimed_receive.as_ref().ok_or(Error::Admission)?.key();
+            if parent.claimed_receive.as_mut().ok_or(Error::Admission)?
+                .parent_restored(key).is_err()
+            {
+                parent.phase = ParentPhase::Quarantined;
+                return Err(Error::Retain);
+            }
+            parent.phase = ParentPhase::ReceiveParentRestored;
+            RestoreReceipt::ClaimedReceive(ticket.ticket())
+        }
         RestoreOwner::RootIngress => RestoreReceipt::RootIngress(
             parent.root_ingress_restore.take().ok_or(Error::Admission)?),
         RestoreOwner::UndeliveredRoot => RestoreReceipt::UndeliveredRoot(
             parent.undelivered_root.take().ok_or(Error::Admission)?),
     };
-    rows[index] = None;
+    if restore_owner != RestoreOwner::ClaimedReceive {
+        rows[index] = None;
+    }
     *handle = None;
     Ok(restored)
 }
@@ -1087,6 +1249,7 @@ pub(crate) unsafe fn mark_restore_pending(
         .and_then(Option::as_mut)
         .ok_or(Error::Admission)?;
     if !row_matches(ticket, parent) || parent.root_admission.is_some()
+        || parent.claimed_receive.is_some()
         || !matches!(parent.phase, ParentPhase::Parked | ParentPhase::RestorePending)
     {
         return Err(Error::Admission);
@@ -1151,6 +1314,198 @@ fn restore_refusal_is_retryable(parent: &Parent) -> bool {
         Ok(RestoreStep::Canonical | RestoreStep::Projection | RestoreStep::Finalize))
 }
 
+/// A claimed Receive has its own physical restore path. Both refusal variants keep the page
+/// claim and callback storage in the Parent row; only `Restored` permits a page write.
+pub(crate) enum ClaimedReceiveParentRestore {
+    Restored(NestedRestoreTicket),
+    NoEffectPending(NestedRestoreTicket),
+    Fenced(NestedRestoreTicket),
+}
+
+pub(crate) unsafe fn restore_claimed_receive_parent(
+    handle: &mut Option<ParkedParentHandle>, key: ReceivePageProgressKey,
+) -> Result<ClaimedReceiveParentRestore, Error> {
+    let ticket = handle.as_ref().ok_or(Error::Admission)?.ticket();
+    let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(ticket.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
+    if !ticket_matches(ticket, parent) || key.parent != ticket.identity
+        || parent.child != Some(ParentChild::Receive)
+        || !matches!(parent.phase, ParentPhase::Parked | ParentPhase::RestorePending)
+        || parent.receive_restore.as_ref().is_none_or(|permit| {
+            permit.parent() != key.parent || permit.admission_key() != key.child
+        })
+        || parent.claimed_receive.as_ref().is_none_or(|owner| {
+            owner.key() != key || !matches!(owner.phase(),
+                ClaimedReceivePhase::FrameResuming | ClaimedReceivePhase::ParentRestorePending)
+        })
+    {
+        return Err(Error::Admission);
+    }
+    if !parent.physical.held() {
+        parent.phase = ParentPhase::Quarantined;
+        let _ = parent.claimed_receive.as_mut().ok_or(Error::Admission)?
+            .parent_restore_uncertain(key);
+        return Ok(ClaimedReceiveParentRestore::Fenced(ticket));
+    }
+    parent.phase = ParentPhase::RestoreAttempt;
+    match restore_stages(handle, RestoreOwner::ClaimedReceive) {
+        Ok(RestoreReceipt::ClaimedReceive(ticket)) => {
+            Ok(ClaimedReceiveParentRestore::Restored(ticket))
+        }
+        Ok(_) => Err(Error::Admission),
+        Err(_error) => {
+            retain_restore_refusal(handle);
+            let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
+                .get_mut(ticket.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
+            if !ticket_matches(ticket, parent) { return Err(Error::Admission); }
+            let owner = parent.claimed_receive.as_mut().ok_or(Error::Admission)?;
+            if parent.phase == ParentPhase::RestorePending {
+                if owner.parent_restore_no_effect(key).is_err() {
+                    parent.phase = ParentPhase::Quarantined;
+                    return Ok(ClaimedReceiveParentRestore::Fenced(ticket));
+                }
+                Ok(ClaimedReceiveParentRestore::NoEffectPending(ticket))
+            } else {
+                parent.phase = ParentPhase::Quarantined;
+                let _ = owner.parent_restore_uncertain(key);
+                Ok(ClaimedReceiveParentRestore::Fenced(ticket))
+            }
+        }
+    }
+}
+
+/// A returned root stack may drop its handle after a certified no-effect refusal. Only the
+/// exact retained row can reconstruct an attempt; the Receive frame is never begun again.
+pub(crate) unsafe fn restore_pending_claimed_receive_parent(
+    ticket: NestedRestoreTicket, key: ReceivePageProgressKey,
+) -> Result<ClaimedReceiveParentRestore, Error> {
+    let parent = (&*core::ptr::addr_of!(PARENTS))
+        .get(ticket.index).and_then(Option::as_ref).ok_or(Error::Admission)?;
+    if !ticket_matches(ticket, parent) || key.parent != ticket.identity
+        || parent.phase != ParentPhase::RestorePending
+        || !restore_refusal_is_retryable(parent)
+        || parent.claimed_receive.as_ref().is_none_or(|owner| {
+            owner.key() != key || owner.phase() != ClaimedReceivePhase::ParentRestorePending
+        })
+    {
+        return Err(Error::Admission);
+    }
+    let mut handle = Some(ParkedParentHandle {
+        index: ticket.index, generation: ticket.generation, identity: ticket.identity,
+    });
+    let restored = restore_claimed_receive_parent(&mut handle, key);
+    let _ = claim_refused(&mut handle);
+    restored
+}
+
+/// Observe the current physical restore stage only for the exact retained no-effect Receive.
+/// A caller can distinguish stage progress from a repeated refusal without entering seL4 or
+/// recreating the one-shot lane transition. This selector confers no restore authority.
+pub(crate) unsafe fn claimed_receive_restore_step(
+    ticket: NestedRestoreTicket, key: ReceivePageProgressKey,
+) -> Result<RestoreStep, Error> {
+    let parent = (&*core::ptr::addr_of!(PARENTS))
+        .get(ticket.index).and_then(Option::as_ref).ok_or(Error::Admission)?;
+    if !ticket_matches(ticket, parent) || key.parent != ticket.identity
+        || parent.child != Some(ParentChild::Receive)
+        || parent.phase != ParentPhase::RestorePending
+        || !restore_refusal_is_retryable(parent)
+        || parent.claimed_receive.as_ref().is_none_or(|owner| {
+            owner.key() != key || owner.phase() != ClaimedReceivePhase::ParentRestorePending
+        })
+    {
+        return Err(Error::Admission);
+    }
+    parent.physical.restore_step()
+}
+
+/// Terminal mismatch or an uncertain native effect keeps the exact physical Parent, Reply,
+/// page claim and callback storage fenced. The ticket authenticates the parent and derives its
+/// own selected child key; a possibly malformed caller key cannot decide which row to fence.
+pub(crate) unsafe fn quarantine_claimed_receive_parent(
+    ticket: NestedRestoreTicket,
+) -> Result<(), Error> {
+    let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(ticket.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
+    if !ticket_matches(ticket, parent) || parent.child != Some(ParentChild::Receive)
+        || !matches!(parent.phase,
+            ParentPhase::Parked | ParentPhase::RestorePending | ParentPhase::RestoreAttempt
+                | ParentPhase::ReceiveParentRestored | ParentPhase::Quarantined)
+        || parent.claimed_receive.as_ref().is_none_or(|owner| {
+            owner.key().parent != ticket.identity
+        })
+    {
+        return Err(Error::Admission);
+    }
+    let owner = parent.claimed_receive.as_mut().ok_or(Error::Admission)?;
+    let key = owner.key();
+    if matches!(owner.phase(),
+        ClaimedReceivePhase::FrameResuming | ClaimedReceivePhase::ParentRestorePending)
+    {
+        let _ = owner.parent_restore_uncertain(key);
+    } else if owner.phase() == ClaimedReceivePhase::ParentRestored {
+        let _ = owner.page_restore_uncertain(key);
+    }
+    parent.phase = ParentPhase::Quarantined;
+    Ok(())
+}
+
+/// Borrow the exact claim while the Parent still owns it. A page refusal or uncertain write
+/// leaves the move-only claim in that row for quarantine rather than dropping it on the stack.
+pub(crate) unsafe fn with_restored_receive_page_claim<T>(
+    ticket: NestedRestoreTicket,
+    key: ReceivePageProgressKey,
+    use_claim: impl FnOnce(&crate::win32k_shared_page_authority::ParkedPageClaim) -> T,
+) -> Result<T, Error> {
+    let parent = (&*core::ptr::addr_of!(PARENTS))
+        .get(ticket.index).and_then(Option::as_ref).ok_or(Error::Admission)?;
+    if !ticket_matches(ticket, parent) || key.parent != ticket.identity
+        || parent.phase != ParentPhase::ReceiveParentRestored
+        || !matches!(parent.physical.restore_step(), Ok(RestoreStep::Done))
+    {
+        return Err(Error::Admission);
+    }
+    let resources = parent.claimed_receive.as_ref().ok_or(Error::Admission)?
+        .claimed_resource(key).map_err(|_| Error::Admission)?;
+    Ok(use_claim(&resources.page_claim))
+}
+
+/// After a positive page effect, validate every pure prerequisite, acknowledge and transfer
+/// resources in one parent-row operation. There is no failing step after the claim moves out.
+pub(crate) unsafe fn take_and_ack_restored_receive_resources(
+    ticket: NestedRestoreTicket, key: ReceivePageProgressKey,
+) -> Result<ReceiveResources, Error> {
+    let rows = &mut *core::ptr::addr_of_mut!(PARENTS);
+    let parent = rows.get_mut(ticket.index).and_then(Option::as_mut)
+        .ok_or(Error::Admission)?;
+    if !ticket_matches(ticket, parent) || key.parent != ticket.identity
+        || parent.phase != ParentPhase::ReceiveParentRestored
+        || !matches!(parent.physical.restore_step(), Ok(RestoreStep::Done))
+    {
+        return Err(Error::Admission);
+    }
+    let resources = parent.claimed_receive.as_mut().ok_or(Error::Admission)?
+        .acknowledge_restored_page(key).map_err(|_| Error::Admission)?;
+    rows[ticket.index] = None;
+    Ok(resources)
+}
+
+pub(crate) unsafe fn quarantine_receive_page_restore(
+    ticket: NestedRestoreTicket, key: ReceivePageProgressKey,
+) -> Result<(), Error> {
+    let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(ticket.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
+    if !ticket_matches(ticket, parent) || key.parent != ticket.identity
+        || parent.phase != ParentPhase::ReceiveParentRestored
+    {
+        return Err(Error::Admission);
+    }
+    parent.claimed_receive.as_mut().ok_or(Error::Admission)?
+        .page_restore_uncertain(key).map_err(|_| Error::Admission)?;
+    parent.phase = ParentPhase::Quarantined;
+    Ok(())
+}
+
 /// Keep a refused parent discoverable after the caller's stack frame ends. The wrapper never
 /// retries inside the same pump or turns a physical uncertainty into a transport wall.
 pub(crate) unsafe fn restore_or_retain(
@@ -1194,7 +1549,7 @@ pub(crate) struct RetainedChildWorkCensus {
     pub(crate) route_parent_count: usize,
     pub(crate) exact_parent_count: usize,
     pub(crate) parent_reply: u64,
-    /// 0 means no exact row; otherwise 1..=8 follow `ParentPhase` declaration order.
+    /// 0 means no exact row; otherwise 1..=9 follow `ParentPhase` declaration order.
     pub(crate) parent_phase: u64,
     pub(crate) flags: u64,
 }
@@ -1214,6 +1569,58 @@ impl RetainedChildWorkCensus {
     pub(crate) const CHILD_WORK_RETAINED: u64 = 1 << 9;
     pub(crate) const RESTORE_PENDING: u64 = 1 << 10;
     pub(crate) const PARENT_REPLY_MATCH: u64 = 1 << 11;
+}
+
+/// Read-only witness for a hosted primary temporarily parked by an entered nested child.
+/// The exact native row and scope, rather than the diagnostic receive stack, supply identity.
+/// A caller must recheck this witness after any worker preparation before admitting its Call.
+pub(crate) unsafe fn transient_nested_parent(
+    route: PeerRoute,
+) -> Option<nt_component_suspension::TransientNestedParent<PeerRoute, LaneDispatchIdentity>> {
+    let source = physical_source(route).ok()?;
+    if source.kind != PhysicalSourceKind::Primary
+        || !matches!(source.domain, PhysicalDomain::Hosted(_))
+        || source.tcb != route.identity().executor
+    {
+        return None;
+    }
+    let dispatch = dispatch(route).ok()?;
+    let reply = current_reply(route).ok()?;
+    if reply == 0 { return None; }
+
+    // A second row for this route fences its physical executor even when its old dispatch
+    // differs. Do not infer one unique parent from the first matching slot alone.
+    let mut parents = (&*core::ptr::addr_of!(PARENTS))
+        .iter().flatten().filter(|parent| parent.route == route);
+    let parent = parents.next()?;
+    if parents.next().is_some()
+        || parent.dispatch != dispatch
+        || parent.reply != reply
+        || parent.phase != ParentPhase::Parked
+        || parent.child_work_retained
+        || parent.root_admission.is_some()
+        || parent.physical.route() != route
+        || !parent.physical.held()
+        || !parent.physical.canonical_pending()
+    {
+        return None;
+    }
+    let scope = parent.scope.as_ref()?;
+    let identity = scope.identity();
+    let sequence = identity.sequence();
+    if scope.is_consumed()
+        || identity.route() != route
+        || identity.dispatch() != dispatch
+        || sequence == 0
+        || lanes().phase(route.identity().lane).ok()?
+            != nt_component_suspension::LanePhase::NestedExecution(sequence)
+    {
+        return None;
+    }
+    Some(nt_component_suspension::TransientNestedParent {
+        route, dispatch, reply, scope_sequence: sequence, unique: true, parked: true,
+        physical_held: true, canonical_pending: true, root_admission_absent: true,
+    })
 }
 
 /// Snapshot the current route and its exact retained parent without changing eligibility or
@@ -1422,6 +1829,7 @@ pub(crate) unsafe fn pending_ticket(ticket: NestedRestoreTicket) -> bool {
         .and_then(Option::as_ref)
         .is_some_and(|parent| {
             parent.root_admission.is_none()
+                && parent.claimed_receive.is_none()
                 && ticket_matches(ticket, parent)
                 && match parent.phase {
                     ParentPhase::RestorePending => restore_refusal_is_retryable(parent),
@@ -1611,6 +2019,7 @@ pub(crate) fn claim_refused(handle: &mut Option<ParkedParentHandle>) -> Option<N
 fn ordinary_row(parent: &Parent) -> bool {
     parent.root_admission.is_none() && parent.undelivered_root.is_none()
         && parent.source_ioctl.is_none()
+        && parent.claimed_receive.is_none()
 }
 
 /// The `Drop` half of the ownership rule. A row still parked, restored, or owned elsewhere is

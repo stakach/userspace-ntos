@@ -64,8 +64,26 @@ fn gui_dispatch_provenance_originates_after_the_actual_ssdt_handler_return() {
         invoke < retained,
         "handler receipt is not dispatch or context-admission intent"
     );
-    struct ReceiptArguments(bool);
+    struct ReceiptArguments {
+        filtered_owner: bool,
+        actual_return: bool,
+    }
     impl<'ast> Visit<'ast> for ReceiptArguments {
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if matches!(&local.pat, syn::Pat::Ident(ident) if ident.ident == "foreign_owner") {
+                let init = local.init.as_ref().expect("foreign owner must be filtered");
+                let mut names = Names::default();
+                names.visit_expr(&init.expr);
+                for required in ["owner", "filter", "dispatch_id", "ssn"] {
+                    assert!(
+                        names.0.iter().any(|name| name == required),
+                        "foreign owner must retain original {required}"
+                    );
+                }
+                self.filtered_owner = true;
+            }
+            visit::visit_local(self, local);
+        }
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
             if matches!(&*call.func, syn::Expr::Path(path)
                 if path.path.segments.last().unwrap().ident == "from_foreign_handler")
@@ -74,20 +92,23 @@ fn gui_dispatch_provenance_originates_after_the_actual_ssdt_handler_return() {
                 for argument in &call.args {
                     names.visit_expr(argument);
                 }
-                for required in ["dispatch_id", "ssn", "ret", "owner"] {
+                for required in ["ret", "foreign_owner"] {
                     assert!(
                         names.0.iter().any(|name| name == required),
-                        "actual handler receipt must retain original {required}"
+                        "actual handler receipt must use {required}"
                     );
                 }
-                self.0 = true;
+                self.actual_return = true;
             }
             visit::visit_expr_call(self, call);
         }
     }
-    let mut receipt = ReceiptArguments(false);
+    let mut receipt = ReceiptArguments {
+        filtered_owner: false,
+        actual_return: false,
+    };
     receipt.visit_item_fn(&dispatch);
-    assert!(receipt.0);
+    assert!(receipt.filtered_owner && receipt.actual_return);
 
     let terminal = function(&source("win32k_subsystem.rs"), "win32k_dispatch");
     let names = calls(&terminal);

@@ -67,6 +67,24 @@ pub struct PendingDirectoryCall {
     _request: Vec<u8>,
 }
 
+/// Exact transport identity of a retained directory create/open request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingDirectoryCallIdentity {
+    client_id: u64,
+    request_id: u64,
+    create: bool,
+}
+
+impl PendingDirectoryCall {
+    pub const fn identity(&self) -> PendingDirectoryCallIdentity {
+        PendingDirectoryCallIdentity {
+            client_id: self.client_id,
+            request_id: self.request_id,
+            create: self.create,
+        }
+    }
+}
+
 pub enum DirectoryOwnedOutcome {
     NoEffect(NtStatus),
     Completed(DirectoryOwnedTerminal),

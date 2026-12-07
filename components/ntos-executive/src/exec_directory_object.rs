@@ -29,6 +29,12 @@ pub(crate) struct ReservedDirectoryObjectOpen {
 
 pub(crate) type ReservedProviderDirectoryObject = ReservedDirectoryObjectOpen;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum CanonicalPublicationReceipt {
+    BusyNoEffect,
+    PendingEffect(nt_object_client::PendingDirectoryCallIdentity),
+}
+
 #[derive(Clone, Copy)]
 enum CanonicalDirectoryReservation {
     Existing(u64),
@@ -51,6 +57,37 @@ impl ReservedDirectoryObjectOpen {
 
     pub(crate) fn canonical_retry_without_effect(&self) -> bool {
         self.canonical_publish.retry_without_effect()
+    }
+
+    pub(crate) fn canonical_reservation_key(&self) -> (bool, u64) {
+        match self.canonical {
+            CanonicalDirectoryReservation::Existing(identity) => (false, identity),
+            CanonicalDirectoryReservation::Reserved(owner) => (true, owner),
+        }
+    }
+}
+
+impl ExecNtHandler {
+    /// Certify the native state behind a broker's `CanonicalPending` label without polling or
+    /// changing ownership. Both the staged admission and its exact backing row must agree.
+    pub(crate) fn canonical_publication_receipt(
+        &self, staged: &ReservedProviderDirectoryObject,
+    ) -> Option<CanonicalPublicationReceipt> {
+        if staged.canonical_quarantined { return None; }
+        let CanonicalDirectoryReservation::Reserved(owner) = staged.canonical else {
+            return None;
+        };
+        if staged.canonical_publish.retry_without_effect()
+            && self.canonical_directories.reserved_for_publish(owner)
+        {
+            return Some(CanonicalPublicationReceipt::BusyNoEffect);
+        }
+        if staged.canonical_publish.pending_effect() {
+            let pending = self.canonical_directories.pending_publish(owner)?;
+            let request = pending.publication_identity()?;
+            return Some(CanonicalPublicationReceipt::PendingEffect(request));
+        }
+        None
     }
 }
 

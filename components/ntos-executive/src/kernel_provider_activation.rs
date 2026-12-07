@@ -330,7 +330,7 @@ unsafe fn drive_kernel_job(
                 return Ok(KernelJobRun::Incomplete(nt_process::STATUS_PENDING));
             }
         }
-        let arrival = ingress::receive(nt_component_suspension::IngressExecutionOwner::Idle, 1, true)
+        let arrival = ingress::receive(nt_component_suspension::IngressExecutionOwner::Idle, 1, true, false)
             .map_err(|_| nt_process::STATUS_UNSUCCESSFUL)?;
         heartbeat.arrived(&arrival);
         if let ingress::Arrival::Notification(message) = arrival {

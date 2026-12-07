@@ -26,6 +26,7 @@ fn only_the_exact_observed_scsi_claim_records_the_sample() {
         && helper.contains("owner.record_scheduler_service(*sample)"),
         "RED: record the returned sample only through the admitted SCSI owner claim");
     assert!(helper.contains("scope.service_irq_yield(channel.shared_va)"));
-    assert!(drive.contains("drive_scheduler_receive_once(scope, &mut entered, timeline.as_mut(), observed_owner)"),
-        "the entered pump must pass its exact observed owner to each scheduler service slice");
+    assert!(drive.contains("drive_scheduler_receive_once(scope, &mut entered, timeline.as_mut(), observed_owner,")
+        && drive.contains("root_page.as_deref_mut())"),
+        "the entered pump must pass its exact observed owner and page to each scheduler service slice");
 }

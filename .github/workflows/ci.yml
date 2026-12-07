@@ -77,6 +77,7 @@ jobs:
       - name: KVM runner and desktop gate specs
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_*.py' 2>&1 | tee kvm-runner-specs.log
+          python3 -m unittest scripts/tests/test_focus_sampling_policy.py scripts/tests/test_menu_observer_policy.py
           python3 -m unittest scripts/tests/test_native_root_stack_frame.py
       - name: Native acceptance log verifier specs
         run: |

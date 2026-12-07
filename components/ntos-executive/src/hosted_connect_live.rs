@@ -701,6 +701,9 @@ pub(crate) enum PortConnectPumpProgress {
     Returned,
     Yielded,
     Retained,
+    /// The retained pump stopped before its next receive behind another exact
+    /// running dispatch. Its Reply and any earlier restores remain owned.
+    DeferredRunning(component_scheduler::DeferredRunningLane),
     Blocked,
 }
 
@@ -718,7 +721,10 @@ pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress
             hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
                 PortConnectPumpProgress::Yielded,
             hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _) =>
-                PortConnectPumpProgress::Retained,
+                work.port.deferred_running_lane().map_or(
+                    PortConnectPumpProgress::Retained,
+                    PortConnectPumpProgress::DeferredRunning,
+                ),
             hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked =>
                 PortConnectPumpProgress::Blocked,
             _ if observed => PortConnectPumpProgress::Returned,
@@ -780,7 +786,10 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
             PortConnectPumpProgress::Yielded,
         hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _)
         | hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _) =>
-            PortConnectPumpProgress::Retained,
+            work.port.deferred_running_lane().map_or(
+                PortConnectPumpProgress::Retained,
+                PortConnectPumpProgress::DeferredRunning,
+            ),
         hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked =>
             PortConnectPumpProgress::Blocked,
         _ if observed => PortConnectPumpProgress::Returned,

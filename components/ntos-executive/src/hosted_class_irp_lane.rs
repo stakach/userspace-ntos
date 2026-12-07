@@ -719,6 +719,30 @@ pub(super) unsafe fn startup_retry_progress(
     })
 }
 
+/// The exact READY Call for a retained worker startup, observed without consuming it. The
+/// startup pump still owns both Replies and alone may resume the receive. A generic pending
+/// message or another domain's READY cannot wake a lower-edge owner.
+pub(super) unsafe fn startup_ready_receipt(
+    instance_index: usize,
+) -> Option<(PeerRoute, nt_component_suspension::LaneDispatchIdentity, u64)> {
+    let inst = instance(instance_index)?;
+    let domain = instance_domain_identity(inst)?;
+    let (index, row) = (&*core::ptr::addr_of!(LANES)).iter().enumerate().find(|(_, row)| {
+        row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase == Phase::Preparing && row.startup_yield.is_some()
+    })?;
+    let route = row.route?;
+    let dispatch = row.startup_dispatch?;
+    if runtime::dispatch(route).ok()? != dispatch { return None; }
+    let worker = worker(instance_index, row.ordinal)?;
+    let ch = channel(index, worker, crate::spawn_hosts::InitialAction::RecvFirst).ok()?;
+    let words = [row.ordinal, row.domain.domain_id.raw(), row.domain.cookie,
+        row.component_shared, row.handle];
+    if !validate_startup_ready(&ch, words) { return None; }
+    let (incoming, _) = runtime::next_message(route).ok()??;
+    Some((route, dispatch, incoming))
+}
+
 pub(super) unsafe fn select_callback(instance_index: usize) -> Option<Selection> {
     select(instance_index, SelectionPurpose::Callback)
 }

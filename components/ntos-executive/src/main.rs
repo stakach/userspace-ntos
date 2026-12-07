@@ -69,6 +69,7 @@ mod hosted_routed_file_close_work;
 mod registry_key_targets;
 mod registry_security_audit;
 mod diagnostic_receipt_budget;
+mod explorer_text_paint_trace;
 mod diagnostic_repeat_filter;
 mod registry_checkpoint_audit;
 mod registry_query_audit;
@@ -3241,6 +3242,9 @@ const DELAY_TIMER_SOURCE_WIN32K_FILE_OBJECT_DEVICE_NAME: u64 = 64;
 const DELAY_TIMER_SOURCE_SOURCE_PNP_CAPTURE: u64 = 65;
 const DELAY_TIMER_SOURCE_SOURCE_IOCTL_CAPTURE: u64 = 66;
 const DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE: u64 = 67;
+const DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY: u64 = 68;
+/// Bounded shared ingress while an acknowledged Receive child waits for its page holder's Call.
+const DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL: u64 = 69;
 /// Exact terminal installer NtClose return, observed once after 500 ms if still open.
 const DELAY_TIMER_SOURCE_INSTALLER_CLOSE_GAP: u64 = 55;
 const DELAY_TIMER_SOURCE_WIN32K_PROCESS_QUERY: u64 = 56;
@@ -10726,7 +10730,11 @@ pub(crate) static EXPLORER_GDI_BATCH_RECORDS: AtomicU64 = AtomicU64::new(0);
 /// observer never starts a second dispatch or publishes completion evidence.
 pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     client: win32k_glue::Win32kClientContext,
+    handler: Option<*const ExecNtHandler>,
     teb_alias: u64,
+    dispatch: u64,
+    ssn: u64,
+    source: &'static str,
 ) -> u32 {
     if !GDI_USER_BATCH_FLUSH || client.teb == 0 || teb_alias == 0 {
         return 0;
@@ -10747,9 +10755,19 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     }
     // Keep the existing host-tested walk as a measurement/readback hook; win32k performs the draw.
     let buffer = teb_alias + GDI_TEB_BATCH_BUFFER;
+    let hdc = core::ptr::read_volatile((teb_alias + nt_user_callback::TEB_GDI_TEB_BATCH_HDC) as *const u64);
     let mut records = [0u8; nt_user_callback::GDI_BATCH_BUF_SIZE as usize];
     core::ptr::copy_nonoverlapping(buffer as *const u8, records.as_mut_ptr(), records.len());
+    let mut selected_edit_paint = false;
     nt_user_callback::walk_gdi_batch(&records, offset, count, |record| {
+        if let Some(paint) = record.paint {
+            let text = record.text.and_then(|(chars, start)| {
+                let end = (start as usize).checked_add((chars as usize).checked_mul(2)?)?;
+                records.get(start as usize..end)
+            });
+            selected_edit_paint |= explorer_text_paint_trace::batch_pre(
+                client, handler, dispatch, ssn, hdc, paint, text, source);
+        }
         if let Some((chars, start)) = record.text {
             let want = nt_user_callback::LOGON_USERNAME.len();
             if chars as usize == want {
@@ -10762,6 +10780,10 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
             }
         }
     });
+    if selected_edit_paint {
+        explorer_text_paint_trace::batch_witness_pre(
+            client, dispatch, hdc, count, offset, &records);
+    }
     count
 }
 
@@ -16988,6 +17010,17 @@ unsafe fn client_reply_on(
     r3: u64,
 ) -> bool {
     if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(reply_cptr) {
+        if start_menu_latency_trace::has_parked_reply_candidate(reply_cptr) {
+            // The cap is only a cheap observer prefilter. The receipt names the
+            // admitted Call; the diagnostic matches its complete handoff key.
+            let status_shape = msginfo == 1;
+            let send_started_100ns = monotonic_time_100ns();
+            let observation = client_reply_on_observed(reply_cptr, msginfo, r0, r1, r2, r3);
+            start_menu_latency_trace::observe_parked_reply(
+                reply_cptr, status_shape, r0, send_started_100ns, observation,
+            );
+            return observation.delivered();
+        }
         let delivered = spawn_hosts::shared_ingress::owner::runtime::reply_hosted(
             reply_cptr, msginfo, [r0, r1, r2, r3],
         ).is_ok();
@@ -16996,7 +17029,6 @@ unsafe fn client_reply_on(
         return delivered;
     }
     if spawn_hosts::shared_ingress::owner::runtime::owns_ingress_reply(reply_cptr) {
-        // A stale legacy snapshot cannot send through a pooled or component-owned Reply.
         CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -17012,6 +17044,68 @@ unsafe fn client_reply_on(
         print_str(b"\n");
     }
     label == 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClientReplyTimingObservation {
+    NewlyAcknowledged(nt_user_host::root_handoff_readmission::HandoffKey<HostedThreadRole>),
+    AlreadyAcknowledged,
+    UnverifiedDelivered,
+    Refused,
+}
+
+impl ClientReplyTimingObservation {
+    pub(crate) const fn delivered(self) -> bool {
+        !matches!(self, Self::Refused)
+    }
+}
+
+unsafe fn client_reply_on_observed(
+    reply_cptr: u64,
+    msginfo: u64,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> ClientReplyTimingObservation {
+    if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(reply_cptr) {
+        let reply = spawn_hosts::shared_ingress::owner::runtime::reply_hosted_observed(
+            reply_cptr, msginfo, [r0, r1, r2, r3],
+        );
+        let delivered = reply.is_ok();
+        CLIENT_REPLY_BOUND.fetch_add(1, Ordering::Relaxed);
+        if !delivered { CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed); }
+        return match reply {
+            Ok(spawn_hosts::shared_ingress::owner::runtime::HostedReplyTimingReceipt::NewlyAcknowledged(key)) =>
+                ClientReplyTimingObservation::NewlyAcknowledged(key),
+            Ok(spawn_hosts::shared_ingress::owner::runtime::HostedReplyTimingReceipt::AlreadyAcknowledged) =>
+                ClientReplyTimingObservation::AlreadyAcknowledged,
+            Ok(spawn_hosts::shared_ingress::owner::runtime::HostedReplyTimingReceipt::Unverified) =>
+                ClientReplyTimingObservation::UnverifiedDelivered,
+            Err(_) => ClientReplyTimingObservation::Refused,
+        };
+    }
+    if spawn_hosts::shared_ingress::owner::runtime::owns_ingress_reply(reply_cptr) {
+        // A stale legacy snapshot cannot send through a pooled or component-owned Reply.
+        CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return ClientReplyTimingObservation::Refused;
+    }
+    let label = reply_on(reply_cptr, msginfo, r0, r1, r2, r3);
+    CLIENT_REPLY_BOUND.fetch_add(1, Ordering::Relaxed);
+    if label != 0 && CLIENT_REPLY_ERRORS.fetch_add(1, Ordering::Relaxed) < 8 {
+        print_str(b"[client-reply] UNBOUND reply object cptr=");
+        print_u64(reply_cptr);
+        print_str(b" label=");
+        print_u64(label);
+        print_str(b" mi=");
+        print_u64(msginfo);
+        print_str(b"\n");
+    }
+    if label == 0 {
+        ClientReplyTimingObservation::UnverifiedDelivered
+    } else {
+        ClientReplyTimingObservation::Refused
+    }
 }
 
 /// Complete through the retained Reply capability with only the terminal status. The canonical
@@ -17676,6 +17770,7 @@ unsafe fn delay_timer_next_deadline(
         component_resume: service_sec_image::component_resume::next_deadline(&handler.pm),
         root_add_device: service_sec_image::root_add_device_retry_deadline(),
         root_queued_callback: service_sec_image::root_queued_callback_retry_deadline(),
+        root_receive_restore: service_sec_image::root_receive_restore_retry_deadline(),
         primary_alias: service_sec_image::primary_alias_retry_deadline(),
         hosted_spawn_abort: hosted_spawn_uncertainty::next_deadline(),
     })
@@ -18400,9 +18495,9 @@ unsafe fn ack_parked_add_device_retry_timer() -> Result<(), nt_status::NtStatus>
     delay_timer_ack_irq()
 }
 
-/// ACK only the Receive child page-in shot while the held parent awaits its child's settlement.
-/// Overdue general timers are drained by the ordinary loop after that parent is restored.
-unsafe fn ack_receive_child_pagein_timer() -> Result<(), nt_status::NtStatus> {
+/// ACK a one-shot while a selected Receive child holds its parent. Overdue general timers
+/// remain for the ordinary loop after the parent and shared page have been restored.
+unsafe fn ack_held_receive_timer() -> Result<(), nt_status::NtStatus> {
     let _delivery = TIMER_DELIVERY_GATE.try_enter()
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     LAST_REARM_AUTHORITY.invalidate();
@@ -18419,6 +18514,24 @@ unsafe fn ack_parked_queued_callback_retry_timer() -> Result<(), nt_status::NtSt
     let _ = service_sec_image::root_queued_callback_retry_wake_due(monotonic_time_100ns());
     TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
     delay_timer_ack_irq()
+}
+
+/// ACK the physical one-shot while the Parent holds all provider projections.
+unsafe fn ack_parked_receive_restore_retry_timer() -> Result<(), nt_status::NtStatus> {
+    let _delivery = TIMER_DELIVERY_GATE.try_enter()
+        .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+    LAST_REARM_AUTHORITY.invalidate();
+    let _ = service_sec_image::root_receive_restore_retry_wake_due(monotonic_time_100ns());
+    TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
+    delay_timer_ack_irq()
+}
+
+/// The notification cap has no hosted endpoint Calls or physical Reply to admit.
+unsafe fn receive_parked_receive_restore_notification()
+    -> Result<u64, nt_status::NtStatus>
+{
+    let notification = executive_event_notification()?;
+    Ok(ep_recv_full(notification).0)
 }
 
 unsafe fn delay_timer_interrupt_claimed(
@@ -18671,6 +18784,7 @@ unsafe fn wait_park(
     alertable: bool,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
+    start_timing_token: Option<start_menu_latency_trace::StartCallTimingToken>,
 ) -> bool {
     // Single-object wait = a 1-object WaitAny set.
     wait_park_multi(
@@ -18682,6 +18796,7 @@ unsafe fn wait_park(
         alertable,
         tid,
         deadline,
+        start_timing_token,
     )
 }
 
@@ -19842,6 +19957,7 @@ unsafe fn wait_park_multi(
     alertable: bool,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
+    start_timing_token: Option<start_menu_latency_trace::StartCallTimingToken>,
 ) -> bool {
     if objects.is_empty()
         || objects.len() > WAITER_MAX_EVENTS
@@ -19905,6 +20021,7 @@ unsafe fn wait_park_multi(
         wait_all,
         alertable,
         stolen,
+        start_timing_token,
         handler.current_resume_ip,
         handler.current_sp,
         handler.current_flags,

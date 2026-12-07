@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 use nt_component_suspension::{NestedRestoreChain, NestedRestoreResultKey};
 use nt_time::CoalescedRetryWake;
 pub(crate) use nt_user_host::win32k_dispatch_outcome::{
-    Win32kDispatchOutcome, Win32kDispatchWithReceipt, Win32kProcessCreateResult,
+    Win32kDispatchOutcome, Win32kDispatchWithReceipt, Win32kPreEntryBusyReceipt,
+    Win32kPreEntryBusyStage, Win32kProcessCreateResult,
 };
 
 #[path = "win32k_pending_dispatch.rs"]
@@ -35,12 +36,18 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
     resume_root_ingress_after_unwind_receive,
     resume_suspended_nested_restore_receive, resume_nested_gui_copyout_capture,
     resume_nested_gui_copyout_reply,
+    resume_root_maintenance_gui_copyout_reply, RootGuiReplyError,
+    resume_root_maintenance_gui_copyout_capture, RootGuiCaptureError,
     NestedRestorePumpCompletion,
     settle_nested_restore_result};
 pub(crate) use pending_dispatch::{
     shared_page_client_identity, try_capture_exact_shared_resume_snapshot,
     select_and_restore_shared_resume_snapshot,
+    select_and_restore_claimed_page_snapshot,
     select_and_restore_shared_resume_snapshot_outcome, SharedResumeSelection,
+    RootMaintenanceReceivePage, RootMaintenancePagePhase, RootMaintenancePageError,
+    settle_root_maintenance_pump_page,
+    SuspendedPumpSnapshot,
     restore_shared_resume_snapshot_effect, SharedResumeRestoreEffect, SharedResumeSnapshot,
     take_pending_lpc_wait_dispatch, take_pending_provider_wait_dispatch,
     pending_yield_observation, fence_pending_yield,
@@ -55,6 +62,7 @@ pub(crate) use pending_dispatch::{
     TakenRootIngressDispatch,
     take_pending_root_ingress_dispatch, restore_pending_root_ingress_dispatch,
     PendingServiceWaitDispatch, ServiceWaitYield, take_pending_service_wait_dispatch,
+    DirectSourcePageRestore,
     KernelJobPublication, park_kernel_job_publication, restore_kernel_job_publication,
     restore_pending_service_wait_dispatch,
     PendingRootMaintenanceDispatch, RootMaintenanceYield, take_pending_root_maintenance_dispatch,
@@ -68,7 +76,6 @@ use pending_dispatch::{
     capture_shared_resume_snapshot, park_callback_suspended_page, park_deferred_source_ioctl_page,
     reacquire_parked_callback_page,
     settle_pump_page, settle_service_wait_pump_page,
-    SuspendedPumpSnapshot,
     LPC_WAIT_LAST_PUMP_SUSPENDED, LPC_WAIT_PENDING_DISPATCH, PROVIDER_WAIT_LAST_PUMP_SUSPENDED,
     PROVIDER_WAIT_PENDING_DISPATCH,
     RECEIVE_PENDING_DISPATCH, ROOT_INGRESS_PENDING_DISPATCH,
@@ -113,6 +120,8 @@ static USER_CALLBACK_REAL_RETURNS: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_RESUME_IP_REJECTS: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTEXT_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_WM_CREATE_GATE_TRACES: AtomicU64 = AtomicU64::new(0);
+static USER_CALLBACK_MOUSE_ROUTE_SELECTED_TRACES: AtomicU64 = AtomicU64::new(0);
+static USER_CALLBACK_MOUSE_ROUTE_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_REAL_RESOURCE_STARTED: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTINUATION_PUSHES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTINUATION_UNWINDS: AtomicU64 = AtomicU64::new(0);
@@ -124,6 +133,113 @@ static NESTED_PROVIDER_RESUME_SHAPE_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_NESTED_SSN_1298: AtomicU64 = AtomicU64::new(0);
 static WIN32K_WINDOW_EXTRA_INGRESS_TRACES: AtomicU64 = AtomicU64::new(0);
 static WIN32K_BUSY_INGRESS_TRACES: AtomicU64 = AtomicU64::new(0);
+static SOURCE_IOCTL_PAGE_TRACES: AtomicU64 = AtomicU64::new(0);
+static SOURCE_IOCTL_HANDOFF_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only evidence. These words never authorize a page write or Reply.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceIoctlPageObservation {
+    header_dispatch: u64,
+    request_kind: u64,
+    request_ssn: u64,
+    client_pi: u64,
+    client_tid: u64,
+    client_badge: u64,
+    holder_kind: u64,
+    holder_dispatch: u64,
+    holder_lane_generation: u64,
+    holder_client_generation: u64,
+}
+
+impl SourceIoctlPageObservation {
+    pub(crate) fn words(self) -> [u64; 10] {
+        [self.header_dispatch, self.request_kind, self.request_ssn,
+            self.client_pi, self.client_tid, self.client_badge,
+            self.holder_kind, self.holder_dispatch,
+            self.holder_lane_generation, self.holder_client_generation]
+    }
+}
+
+pub(crate) unsafe fn source_ioctl_page_observation() -> SourceIoctlPageObservation {
+    use nt_user_callback::SharedPageCurrentHolder as Holder;
+    let (holder_kind, holder_dispatch, holder_lane_generation, holder_client_generation) =
+        match crate::win32k_shared_page_authority::current_holder() {
+            Holder::None => (0, 0, 0, 0),
+            Holder::Reserved(owner) =>
+                (1, owner.dispatch_id, 0, owner.client.generation),
+            Holder::Active(owner) => (2, owner.dispatch.dispatch_id,
+                owner.dispatch.lane.generation, owner.client.generation),
+            Holder::Restoring(owner) => (3, owner.dispatch.dispatch_id,
+                owner.dispatch.lane.generation, owner.client.generation),
+            Holder::Uncertain(owner) => (4, owner.dispatch.dispatch_id,
+                owner.dispatch.lane.generation, owner.client.generation),
+            Holder::UncertainReservation(owner) =>
+                (5, owner.dispatch_id, 0, owner.client.generation),
+        };
+    let sh = win32k_subsystem::WIN32K_SHARED_VADDR;
+    let frame = (sh + win32k_subsystem::SH_USER_CALLBACK)
+        as *const nt_user_callback::CallbackFrame;
+    let header = core::ptr::read_volatile(core::ptr::addr_of!((*frame).header));
+    SourceIoctlPageObservation {
+        header_dispatch: header.dispatch_id,
+        request_kind: core::ptr::read_volatile((sh + win32k_subsystem::SH_REQ_KIND) as *const u64),
+        request_ssn: core::ptr::read_volatile((sh + win32k_subsystem::SH_REQ_SSN) as *const u64),
+        client_pi: header.client_pi as u64,
+        client_tid: header.client_tid,
+        client_badge: header.client_badge,
+        holder_kind, holder_dispatch, holder_lane_generation, holder_client_generation,
+    }
+}
+
+fn source_ioctl_handoff_sample() -> Option<u64> {
+    let sample = SOURCE_IOCTL_HANDOFF_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    (sample <= 2048 || sample.is_power_of_two()).then_some(sample)
+}
+
+unsafe fn trace_source_ioctl_handoff(
+    stage: &[u8], dispatch_id: u64, packet: u64, length: u64,
+    prior_dispatch: u64, parent_selected: bool, parent_restored: bool,
+    completed: bool,
+    before: SourceIoctlPageObservation, after: SourceIoctlPageObservation,
+) {
+    let Some(sample) = source_ioctl_handoff_sample() else { return; };
+    print_str(b"[source-ioctl-handoff] stage/sample/child-dispatch/packet/length/prior/parent-selected/parent-restored/completed=");
+    print_str(stage);
+    for value in [sample, dispatch_id, packet, length, prior_dispatch,
+        u64::from(parent_selected), u64::from(parent_restored),
+        u64::from(completed)] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b" before-id/kind/ssn/pi/tid/badge/holder-kind/id/lane-gen/client-gen=");
+    for value in before.words() { print_str(b"/"); print_hex_u64(value); }
+    print_str(b" after-id/kind/ssn/pi/tid/badge/holder-kind/id/lane-gen/client-gen=");
+    for value in after.words() { print_str(b"/"); print_hex_u64(value); }
+    print_str(b"\n");
+}
+
+/// #615: observe the physical source-terminal child and its page authority separately from
+/// packet preparation. The child is named by its exact dispatch/client/lane identity; the
+/// prior dispatch id is only a diagnostic hint. This never grants a restore or changes a Reply.
+unsafe fn trace_source_ioctl_page(
+    stage: &[u8], dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext, prior_dispatch: u64, packet_hint: u64, completed: bool,
+    page_yielded: bool, restored: bool,
+) {
+    let sample = SOURCE_IOCTL_PAGE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    let restore_refusal = stage == b"displaced-parent" && completed && !restored;
+    if !restore_refusal && sample > 96 && !sample.is_power_of_two() { return; }
+    let page = source_ioctl_page_observation();
+    print_str(b"[source-ioctl-page] stage/sample/dispatch/ssn/lane/lane-gen/pi/pid/pgen/tid/badge/prior/packet-hint/completed/yielded/local-restore/page-id/page-kind/holder-kind/holder-id=");
+    print_str(stage);
+    for value in [sample, dispatch.dispatch_id, dispatch.ssn,
+        dispatch.lane.index as u64, dispatch.lane.generation, client.pi as u64,
+        client.pid, client.generation, client.tid, client.badge, prior_dispatch, packet_hint,
+        u64::from(completed), u64::from(page_yielded), u64::from(restored),
+        page.header_dispatch, page.request_kind, page.holder_kind, page.holder_dispatch] {
+        print_str(b"/"); print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
 static USER_CALLBACK_NESTED_SSN_126B: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_SEQUENCE_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 /// Bitmask of client `pi`s whose callback-running thread has DIED (crash-park / critical
@@ -1612,6 +1728,21 @@ pub(crate) fn release_win32k_paint_stage(stage: nt_user_callback::DispatchOutput
     WIN32K_PAINT_STAGE_LEASES.fetch_and(!bit, Ordering::AcqRel) & bit != 0
 }
 
+/// The provider may diagnose a paint output only while the exact slot acquired
+/// by the caller remains leased. This read does not grant authority to publish
+/// an output; the completed dispatch and probe witness are checked separately.
+pub(crate) fn win32k_paint_stage_is_leased(pointer: u64) -> bool {
+    let Some(offset) = pointer.checked_sub(win32k_subsystem::WIN32K_PAINT_STAGE_BASE) else {
+        return false;
+    };
+    if offset % win32k_subsystem::WIN32K_PAINT_STAGE_SLOT_BYTES != 0 {
+        return false;
+    }
+    let index = offset / win32k_subsystem::WIN32K_PAINT_STAGE_SLOT_BYTES;
+    index < win32k_subsystem::WIN32K_PAINT_STAGE_SLOTS
+        && WIN32K_PAINT_STAGE_LEASES.load(Ordering::Acquire) & (1u64 << index) != 0
+}
+
 pub(crate) unsafe fn published_win32k_paint_output_length(
     stage: nt_user_callback::DispatchOutputStage,
 ) -> Option<u32> {
@@ -1746,6 +1877,12 @@ impl StagedUserCallbackContext {
 
 #[derive(Clone, Copy)]
 pub(crate) enum CompletedUserCallback {
+    /// The exact callback page is parked, but another dispatch still holds the singleton.
+    /// The caller retains its callback frame and original NtCallbackReturn Reply for retry.
+    PageBusy,
+    /// The callback page or its physical restore could not be authenticated. No callback
+    /// result or Reply may be published from this attempt.
+    PageFenced,
     Completed {
         outer_dispatch: Option<CompletedWin32kDispatch>,
         callback_context: StagedUserCallbackContext,
@@ -1784,6 +1921,7 @@ pub(crate) enum UserCallbackReturnReadiness {
     Missing,
     Ready,
     Deferred,
+    Fenced,
 }
 
 /// The win32k dispatch currently being serviced. The dispatch a SUSPENDED callback belongs to is
@@ -2714,9 +2852,28 @@ pub(crate) unsafe fn user_callback_return_readiness(
     }
     let correlation = nt_user_callback::CallbackCorrelation::from_request(frame.request());
     match active.is_lane_top(correlation) {
-        Ok(true) if callback_frame_can_resume(frame) => UserCallbackReturnReadiness::Ready,
-        Ok(true) => UserCallbackReturnReadiness::Deferred,
-        Ok(false) => UserCallbackReturnReadiness::Deferred,
+        Ok(true) if callback_frame_can_resume(frame) => {
+            let Some(client) = callback_client_from_frame(*frame.request(), *frame) else {
+                return UserCallbackReturnReadiness::Fenced;
+            };
+            if frame.shared_publication().is_none() {
+                return UserCallbackReturnReadiness::Fenced;
+            }
+            let page_identity = nt_user_callback::SharedPageLeaseIdentity {
+                dispatch: *frame.dispatch_context(),
+                client: shared_page_client_identity(win32k_client_context_from_callback_client(client)),
+            };
+            match crate::win32k_shared_page_authority::reacquire_readiness(page_identity) {
+                Ok(nt_user_callback::SharedPageReacquireReadiness::Ready) => {
+                    UserCallbackReturnReadiness::Ready
+                }
+                Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)) => {
+                    UserCallbackReturnReadiness::Deferred
+                }
+                Err(_) => UserCallbackReturnReadiness::Fenced,
+            }
+        }
+        Ok(true) | Ok(false) => UserCallbackReturnReadiness::Deferred,
         Err(_) => UserCallbackReturnReadiness::Missing,
     }
 }
@@ -3539,6 +3696,9 @@ pub(crate) unsafe fn reassert_top_client_callback_window(
 unsafe fn restore_all_client_callback_windows() {
     let active = &mut *core::ptr::addr_of_mut!(USER_CALLBACK_ACTIVE);
     while let Some(frame) = active.discard_top() {
+        // The aborted continuation cannot reacquire this parked page. Retire the
+        // exact dispatch while its popped frame still carries that identity.
+        crate::win32k_shared_page_authority::retire_parked(frame.dispatch_context().dispatch_id);
         release_dispatch_output_stage(*frame.dispatch_context());
         restore_client_callback_window(frame);
     }
@@ -3550,16 +3710,6 @@ unsafe fn abort_controlled_user_callbacks() {
         return;
     }
     restore_all_client_callback_windows();
-    // #419: with their continuations discarded, these callbacks' dispatches never take their
-    // pages back. Retire the parked pages so the authority's table cannot fill.
-    {
-        let active = &*core::ptr::addr_of!(USER_CALLBACK_ACTIVE);
-        for index in 0..active.len() {
-            if let Some(frame) = active.frame(index) {
-                crate::win32k_shared_page_authority::retire_parked(frame.dispatch_context().dispatch_id);
-            }
-        }
-    }
     *core::ptr::addr_of_mut!(USER_CALLBACK_CONTINUATIONS) =
         nt_user_callback::ContinuationStack::new();
     clear_user_callback_client_registry();
@@ -4118,6 +4268,28 @@ pub(crate) unsafe fn service_user_callback(
                 print_u64((request.input_length >= 0x40 + 0x50) as u64);
                 print_str(b"/");
                 print_u64(first_sas_create as u64);
+                print_str(b"\n");
+            }
+            // A class read does not identify the GUI recipient. Observe only callbacks selected
+            // after the exact registered client and window binding gates, without altering input.
+            if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+                && matches!(window_message, 0x0021 | 0x0201 | 0x0202 | 0x00a1 | 0x00a2)
+                && USER_CALLBACK_MOUSE_ROUTE_SELECTED_TRACES.fetch_add(1, Ordering::Relaxed) < 64
+            {
+                print_str(b"[user-callback-mouse-route] phase=selected dispatch/callback/pi/pid/pgen/tid/badge/hwnd/owner-known/owner-pi/msg/wparam/lparam=");
+                print_u64(request.dispatch_id);
+                print_str(b"/"); print_u64(request.callback_id as u64);
+                print_str(b"/"); print_u64(client.pi as u64);
+                print_str(b"/"); print_u64(client.pid);
+                print_str(b"/"); print_u64(client.generation);
+                print_str(b"/"); print_u64(client.tid);
+                print_str(b"/"); print_hex_u64(client.badge);
+                print_str(b"/"); print_hex_u64(window_hwnd);
+                print_str(b"/"); print_u64(u64::from(window_owner_pi.is_some()));
+                print_str(b"/"); print_u64(window_owner_pi.unwrap_or(0) as u64);
+                print_str(b"/"); print_hex(window_message);
+                print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x20));
+                print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x28));
                 print_str(b"\n");
             }
             if callback_trace {
@@ -4742,13 +4914,19 @@ fn callback_client_from_frame(
 
 /// Read the batch a returned callback left in its TEB before the provider consumes it.
 /// The flush itself is the resumed continuation's work, on its own lane.
-unsafe fn observe_returned_user_callback_gdi_batch(client: crate::spawn_hosts::UserCallbackClient) {
+unsafe fn observe_returned_user_callback_gdi_batch(
+    client: crate::spawn_hosts::UserCallbackClient, dispatch: u64,
+) {
     let Some(teb_alias) = client_callback_teb_alias(client) else {
         return;
     };
     crate::observe_gdi_batch_before_dispatch(
         win32k_client_context_from_callback_client(client),
+        None,
         teb_alias,
+        dispatch,
+        0,
+        "callback-return",
     );
 }
 
@@ -4997,7 +5175,11 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         nested::SourceIoctlPark::Parked(handle) => {
             if matches!(nested::redrive_selected_source_ioctl_terminal(&handle, handler), Ok(true)) {
                 let mut handle = Some(handle);
-                let _ = nested::restore_settled_source_ioctl_parent(&mut handle);
+                trace_source_ioctl_page(b"resume-parent-attempt", pending.dispatch,
+                    pending.client, 0, 0, true, false, false);
+                let restored = nested::restore_settled_source_ioctl_parent(&mut handle).is_ok();
+                trace_source_ioctl_page(b"resume-parent-restore", pending.dispatch,
+                    pending.client, 0, 0, true, false, restored);
             }
             return ProviderWaitPumpCompletion::NestedSourceDeferred;
         }
@@ -5092,6 +5274,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, dispatch: pending.dispatch, client: pending.client,
@@ -5232,6 +5415,7 @@ pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, shared_resume: capture_shared_resume_snapshot(dispatch, client), ..snapshot
@@ -5404,6 +5588,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
     }
     if let Some(yielded) = pump.service_wait_yield {
         return LpcWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump, channel, dispatch: pending.dispatch, client: pending.client,
@@ -5999,6 +6184,40 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         abort_controlled_user_callbacks();
         return None;
     }
+    // The callback's saved publication must be restored before any access to the singleton
+    // callback payload. A lane-ready callback can still be blocked by another active dispatch.
+    let Some(saved_publication) = active_frame.shared_publication() else {
+        return Some(CompletedUserCallback::PageFenced);
+    };
+    let completed_context = win32k_client_context_from_callback_client(completed_client);
+    let page_identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch: *active_frame.dispatch_context(),
+        client: shared_page_client_identity(completed_context),
+    };
+    match crate::win32k_shared_page_authority::reacquire_readiness(page_identity) {
+        Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)) => {
+            return Some(CompletedUserCallback::PageBusy);
+        }
+        Ok(nt_user_callback::SharedPageReacquireReadiness::Ready) => {}
+        Err(_) => return Some(CompletedUserCallback::PageFenced),
+    }
+    match select_and_restore_shared_resume_snapshot_outcome(
+        SharedResumeSnapshot::from_callback_publication(request, saved_publication),
+        *active_frame.dispatch_context(), completed_context,
+    ) {
+        SharedResumeSelection::Applied => {}
+        SharedResumeSelection::RefusedNoEffect => {
+            return Some(match crate::win32k_shared_page_authority::reacquire_readiness(page_identity) {
+                Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)) => {
+                    CompletedUserCallback::PageBusy
+                }
+                _ => CompletedUserCallback::PageFenced,
+            });
+        }
+        SharedResumeSelection::Indeterminate { .. } => {
+            return Some(CompletedUserCallback::PageFenced);
+        }
+    }
     if result_length != 0 {
         if !copy_callback_result_to_shared(
             completed_client,
@@ -6140,7 +6359,7 @@ pub(crate) unsafe fn complete_controlled_user_callback(
     // returns, on the returning thread. The provider does that as its continuation resumes
     // (`flush_returned_callback_gdi_batch`), so a wait the flush issues is a wait of this
     // dispatch on its own lane. The root only reads the batch here, before it is consumed.
-    observe_returned_user_callback_gdi_batch(completed_client);
+    observe_returned_user_callback_gdi_batch(completed_client, request.dispatch_id);
     reassert_top_client_callback_window(&identity);
     // Keep the active frame and its parked continuation if the retained caller cannot resume.
     let frame_still_current = {
@@ -6150,17 +6369,6 @@ pub(crate) unsafe fn complete_controlled_user_callback(
             && callback_frame_can_resume(&active_frame)
     };
     if !frame_still_current {
-        return None;
-    }
-    let completed_client = callback_client_from_frame(request, active_frame)?;
-    let saved_publication = active_frame.shared_publication()?;
-    let completed_context = win32k_client_context_from_callback_client(completed_client);
-    if !select_and_restore_shared_resume_snapshot(
-        SharedResumeSnapshot::from_callback_publication(request, saved_publication),
-        *active_frame.dispatch_context(), completed_context,
-    ).1
-    {
-        abort_controlled_user_callbacks();
         return None;
     }
     let claim = reserve_callback_resume(active_frame)?;
@@ -6181,6 +6389,26 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         print_str(b"[user-callback] NtCallbackReturn continuation correlation rejected\n");
         abort_controlled_user_callbacks();
         return None;
+    }
+    // A selected WM_MOUSEACTIVATE can consume the button (MA_*ANDEAT). Record its actual
+    // callback result only after exact output copy, reply publication and continuation unwind.
+    if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+        && matches!(request_window_message, 0x0021 | 0x0201 | 0x0202 | 0x00a1 | 0x00a2)
+        && result_length >= 0x40
+        && USER_CALLBACK_MOUSE_ROUTE_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) < 64
+    {
+        print_str(b"[user-callback-mouse-route] phase=returned dispatch/callback/pi/pid/pgen/tid/hwnd/msg/result/status=");
+        print_u64(request.dispatch_id);
+        print_str(b"/"); print_u64(request.callback_id as u64);
+        print_str(b"/"); print_u64(completed_client.pi as u64);
+        print_str(b"/"); print_u64(completed_client.pid);
+        print_str(b"/"); print_u64(completed_client.generation);
+        print_str(b"/"); print_u64(completed_client.tid);
+        print_str(b"/"); print_hex_u64(request_window);
+        print_str(b"/"); print_hex(request_window_message);
+        print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x38));
+        print_str(b"/"); print_hex(callback_status as u32);
+        print_str(b"\n");
     }
     if sas_sequence_matches(&request) {
         let sequence = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_SAS_SEQUENCE));
@@ -6345,6 +6573,7 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         };
         let callback_token = completed_frame.external_token();
         let pending = PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
             yielded,
             snapshot: SuspendedPumpSnapshot {
                 pump: component, channel, dispatch: dispatch_context,
@@ -7249,7 +7478,7 @@ unsafe fn dispatch_source_terminal(
     let Win32kDispatchOutcome::Known { value: result, completed } = win32k_dispatch_wide_observed_inner(
         dispatch_id, 0, packet_va, len, 0, 0, 0, &[], [packet_va, len, 0, 0],
         None, None, executive_win32k_client(), request_kind,
-        false, Some(&mut entered), None, None, None, None, DispatchMode::Source(&mut retained),
+        false, Some(&mut entered), None, None, None, None, None, DispatchMode::Source(&mut retained),
     );
     if let Some(owner) = retained { return SourcePnpTerminalDispatch::Retained(owner); }
     if selected_ioctl {
@@ -7552,12 +7781,14 @@ pub(crate) unsafe fn win32k_dispatch_wide_with_return_receipt(
     dispatch_context: &mut Option<nt_user_callback::DispatchContext>,
 ) -> Win32kDispatchWithReceipt {
     let mut dispatch_return = None;
+    let mut pre_entry_busy = None;
     let outcome = win32k_dispatch_wide_observed_inner(
         dispatch_id, ssn, a0, a1, a2, a3, caller_sp, stack_args, completion_args, output_stage,
         paint_output, client, win32k_subsystem::WIN32K_REQUEST_SSDT, true,
-        Some(entered), None, Some(&mut dispatch_return), None, Some(dispatch_context), DispatchMode::Standard,
+        Some(entered), None, Some(&mut dispatch_return), None, Some(dispatch_context),
+        Some(&mut pre_entry_busy), DispatchMode::Standard,
     );
-    Win32kDispatchWithReceipt { outcome, dispatch_return }
+    Win32kDispatchWithReceipt { outcome, dispatch_return, pre_entry_busy }
 }
 
 fn capture_win32k_dispatch_return(
@@ -7567,14 +7798,22 @@ fn capture_win32k_dispatch_return(
     let outcome = receipt
         .ok_or(nt_user_callback::DispatchReturnError::Incomplete)
         .and_then(|receipt| receipt.authenticate(dispatch_id, ssn, result, completed));
-    if ssn == 0x1008 && outcome.is_err() {
-        static BITBLT_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
-        if BITBLT_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed) < 32 {
+    if outcome.is_err()
+        && matches!(ssn, 0x1008 | win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT | win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL)
+    {
+        static WIN32K_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+        static DPI_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+        let ordinal = if ssn == win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
+            DPI_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed)
+        } else {
+            WIN32K_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed)
+        };
+        if ordinal < 32 {
             use core::fmt::Write;
             let mut record = nt_printf::record::RecordBuffer::<320>::new();
             let _ = writeln!(record,
-                "[win32k-return-refusal] dispatch={} result=0x{:x} completed={} receipt={:?} error={:?}",
-                dispatch_id, result, completed, receipt.map(|receipt| receipt.words()),
+                "[win32k-return-refusal] dispatch={} ssn=0x{:x} result=0x{:x} completed={} receipt={:?} error={:?}",
+                dispatch_id, ssn, result, completed, receipt.map(|receipt| receipt.words()),
                 outcome.as_ref().err(),
             );
             sel4_rt::print_record(record.bytes());
@@ -7653,7 +7892,7 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
             dispatch_id, 0, command, expected_provider_state, flags, 0, 0, &[],
             [command, expected_provider_state, flags, 0], None, None,
             client, win32k_subsystem::WIN32K_REQUEST_PS_RETIREMENT, true,
-            Some(&mut entered), Some(&mut execute), None, None, None, DispatchMode::Standard,
+            Some(&mut entered), Some(&mut execute), None, None, None, None, DispatchMode::Standard,
         );
     }
     win32k_dispatch_wide_with_completion_args_and_kind(
@@ -7688,7 +7927,7 @@ pub(crate) unsafe fn win32k_create_process_before_loader(
     let outcome = win32k_dispatch_wide_observed_inner(
         dispatch_id, 0, command, 0, 0, 0, 0, &[], [command, 0, 0, 0], None, None,
         client, win32k_subsystem::WIN32K_REQUEST_PS_PROVIDER, true, Some(&mut entered),
-        None, None, Some(&mut suspended), None, DispatchMode::Standard,
+        None, None, Some(&mut suspended), None, None, DispatchMode::Standard,
     );
     match outcome.process_create(entered, suspended) {
         Win32kProcessCreateResult::NotEntered(nt_process::STATUS_DEVICE_BUSY) =>
@@ -7774,7 +8013,7 @@ unsafe fn win32k_dispatch_wide_observed(
     };
     win32k_dispatch_wide_observed_inner(
         dispatch_id, ssn, a0, a1, a2, a3, caller_sp, stack_args, completion_args, output_stage,
-        paint_output, client, request_kind, attach_client, entered, None, None, None, None, DispatchMode::Standard,
+        paint_output, client, request_kind, attach_client, entered, None, None, None, None, None, DispatchMode::Standard,
     )
 }
 
@@ -7806,7 +8045,7 @@ unsafe fn win32k_dispatch_kernel_job_observed(
     win32k_dispatch_wide_observed_inner(
         dispatch_id, 0, arguments[0], arguments[1], arguments[2], arguments[3], 0, &[],
         [0; 4], None, None, client, request_kind, false, Some(entered),
-        Some(&mut execute), None, None, None, DispatchMode::Standard,
+        Some(&mut execute), None, None, None, None, DispatchMode::Standard,
     )
 }
 
@@ -7984,6 +8223,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     dispatch_return_out: Option<&mut Option<nt_user_callback::DispatchReturn>>,
     mut suspended_out: Option<&mut bool>,
     dispatch_context_out: Option<&mut Option<nt_user_callback::DispatchContext>>,
+    mut pre_entry_busy_out: Option<&mut Option<Win32kPreEntryBusyReceipt>>,
     mut mode: DispatchMode<'_>,
 ) -> Win32kDispatchOutcome {
     let source_kind = matches!(request_kind,
@@ -7993,6 +8233,9 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     if source_kind != matches!(&mode, DispatchMode::Source(_)) {
         return (nt_process::STATUS_INVALID_PARAMETER as u64, false).into();
     }
+    let provisional = nt_user_callback::SharedPageProvisionalIdentity {
+        dispatch_id, client: shared_page_client_identity(client), request_ssn: ssn, request_kind,
+    };
     // Reject before attachment or shared request writes, not only at later lane acquisition.
     if ssn == nt_user_callback::NTUSER_SET_WINDOW_LONG_PTR_SSN
         && nt_kernel_exec::service_arg::ulong(a1) < 64
@@ -8022,6 +8265,11 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     }
     if shared_busy {
         // This shared publication has another retained owner. No provider effect was entered.
+        if let Some(out) = pre_entry_busy_out.as_deref_mut() {
+            *out = Some(Win32kPreEntryBusyReceipt {
+                identity: provisional, stage: Win32kPreEntryBusyStage::FreshPublication,
+            });
+        }
         return (nt_process::STATUS_DEVICE_BUSY as u64, false).into();
     }
     if crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_child_blocks_fresh_dispatch(
@@ -8035,6 +8283,10 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         return (0xC000_0001u64, false).into();
     }
     let active_parent = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
+    let source_before_page = if request_kind ==
+        win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        Some(source_ioctl_page_observation())
+    } else { None };
     let displaced_parent = match crate::nested_restore_owner::capture_displaced_shared_resume(
         active_parent,
     ) {
@@ -8046,17 +8298,21 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     // #419: hold the singleton page before any client selection, grant or request write. Root
     // ingress may already have reserved it for this dispatch; otherwise reserve it here. A
     // busy page refuses with no effect; a later local refusal drops the reservation unused.
-    let page_reservation = nt_user_callback::SharedPageProvisionalIdentity {
-        dispatch_id, client: shared_page_client_identity(client), request_ssn: ssn, request_kind,
-    };
+    let page_reservation = provisional;
     let (page_reservation, _funnel_page_reservation) =
         match crate::win32k_shared_page_authority::root_reservation(dispatch_id) {
             Some(root) => (root, None),
             None => match crate::win32k_shared_page_authority::reserve(page_reservation) {
                 Ok(held) => (page_reservation, Some(held)),
                 Err(_) if crate::win32k_shared_page_authority::ENFORCING => {
-                    if let Some(ticket) = displaced_parent {
-                        let _ = crate::nested_restore_owner::abort_displaced_shared_resume(ticket);
+                    let parent_restored = displaced_parent.is_none_or(|ticket|
+                        crate::nested_restore_owner::abort_displaced_shared_resume(ticket));
+                    if parent_restored {
+                        if let Some(out) = pre_entry_busy_out.as_deref_mut() {
+                            *out = Some(Win32kPreEntryBusyReceipt {
+                                identity: provisional, stage: Win32kPreEntryBusyStage::PageReservation,
+                            });
+                        }
                     }
                     return (nt_process::STATUS_DEVICE_BUSY as u64, false).into();
                 }
@@ -8213,6 +8469,10 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         dispatch, request_kind, client, [a0, a1, a2, a3], stack_args,
         nested_user_callback, dispatch_context_out,
     );
+    if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        trace_source_ioctl_page(b"published", dispatch, client,
+            previous_dispatch.dispatch_id, a0, false, false, false);
+    }
     crate::service_sec_image::trace_cursor_lookup_lane(
         "published", client, ssn, dispatch_id, lane,
     );
@@ -8558,6 +8818,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
         core::ptr::write(core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH),
             Some(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
                 yielded,
                 snapshot: SuspendedPumpSnapshot {
                     pump: pr, channel: ch,
@@ -8678,6 +8939,11 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     }
     // #419: a yielding dispatch parks its exact page; a returned one leaves the page free.
     settle_pump_page(dispatch, client, &pr, b"funnel");
+    if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        trace_source_ioctl_page(b"pump-settled", dispatch, client,
+            previous_dispatch.dispatch_id, a0, pr.completed, pr.page_yielded(), false);
+    }
+    let mut source_parent_restored = false;
     if let Some(ticket) = displaced_parent {
         let child_suspended = pr.page_yielded();
         // These paths published a full PumpResult into a pending owner above. Callback,
@@ -8691,9 +8957,15 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         let yielded = child_suspended.then(||
             try_capture_exact_shared_resume_snapshot(dispatch, client)
         ).flatten();
-        if !crate::nested_restore_owner::finish_displacing_child(
+        let parent_restored = crate::nested_restore_owner::finish_displacing_child(
             ticket, dispatch, client, terminal, yielded,
-        ) {
+        );
+        source_parent_restored = parent_restored;
+        if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+            trace_source_ioctl_page(b"displaced-parent", dispatch, client,
+                previous_dispatch.dispatch_id, a0, pr.completed, child_suspended, parent_restored);
+        }
+        if !parent_restored {
             if let Some(claim) = source_claim.as_mut() {
                 let _ = crate::win32k_pump_owner::quarantine_capture(claim.ticket);
                 quarantine_source_terminal_route(&ch);
@@ -8769,6 +9041,18 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             quarantine_source_terminal_route(&ch);
             *claim.out = Some(crate::win32k_pump_owner::SourcePumpRetained::Ticket(claim.ticket));
             return (nt_process::STATUS_UNSUCCESSFUL as u64, false).into();
+        }
+    }
+    if request_kind == win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL {
+        trace_source_ioctl_page(b"return", dispatch, client,
+            previous_dispatch.dispatch_id, a0, pr.completed, pr.page_yielded(),
+            displaced_parent.is_some());
+        if let Some(before) = source_before_page {
+            trace_source_ioctl_handoff(
+                b"return", dispatch_id, a0, a1, active_parent.dispatch_id,
+                displaced_parent.is_some(), source_parent_restored, pr.completed,
+                before, source_ioctl_page_observation(),
+            );
         }
     }
     (pr.result, pr.completed).into()

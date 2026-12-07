@@ -118,6 +118,10 @@ pub(crate) unsafe fn run_hosted(
             u64::from(reply_ready) | (u64::from(client_ready) << 1));
         return None;
     }
+    if page_resume_admission(continuation.pending) == PageResumeAdmission::Busy {
+        trace_preclaim_refusal(b"page-busy", trace_lane, trace_key, trace_owner, 0);
+        return None;
+    }
     // Reserve all handoff storage before entering a provider that may yield a callback.
     // Refusal leaves the selected source wait and its reply authority unchanged.
     let Ok(callback_transfer) = component_callback_transfer::CallbackTransfer::reserve() else {
@@ -295,6 +299,7 @@ pub(crate) unsafe fn run_hosted(
                 },
                 win32k_glue::ServiceWaitPumpCompletion::ResumeRefused(status) =>
                     ComponentPumpCompletion::ResumeRefused(status),
+                win32k_glue::ServiceWaitPumpCompletion::Fenced => return None,
                 win32k_glue::ServiceWaitPumpCompletion::ServiceReparked(pending) =>
                     ComponentPumpCompletion::Reparked(PendingComponentDispatch::ServiceWait(pending)),
                 win32k_glue::ServiceWaitPumpCompletion::ReceiveReparked(pending) =>
@@ -348,18 +353,17 @@ pub(crate) unsafe fn run_hosted(
 pub(crate) unsafe fn run_receive(
     nt_handler: *mut ExecNtHandler,
     boundary: crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary,
-) -> Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary> {
+) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>, ()> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let mut frame_begun = false;
     let prepared = (|| {
         let handle = boundary.parent.as_ref()?;
-        let (lane, binding, dispatch, frame, continuation, pending) =
-            runtime::nested::with_receive_restore(handle, |scope, permit| {
+        let capture = |dispatch: nt_component_suspension::LaneDispatchIdentity| {
                 // Settlement certifies the captured child lifetime. Its current row may have retired
                 // or been reused after ACK; re-admission cannot revoke that exact settled receipt.
-                let dispatch = scope.dispatch();
                 let lane = dispatch.lane();
                 let key = nt_component_suspension::SuspensionKey::receive(
-                    permit.admission_key().admission_sequence(),
+                    boundary.key.child.admission_sequence(),
                 );
                 let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
                 let frame = lanes
@@ -373,8 +377,8 @@ pub(crate) unsafe fn run_receive(
                 let PendingComponentDispatch::Receive(pending) = continuation.pending else {
                     return Err(runtime::Error::Admission);
                 };
-                if pending.yielded.parent != scope.identity()
-                    || pending.yielded.child != permit.admission_key()
+                if pending.yielded.parent != boundary.key.parent
+                    || pending.yielded.child != boundary.key.child
                     || pending.yielded.owner != frame.owner
                     || !continuation.return_target.can_resume()
                     || !win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
@@ -383,22 +387,45 @@ pub(crate) unsafe fn run_receive(
                 }
                 let binding = lanes.binding(lane).map_err(|_| runtime::Error::Admission)?;
                 Ok((lane, binding, dispatch, frame, continuation, pending))
-            })
-            .ok()?;
-        let callback_transfer = component_callback_transfer::CallbackTransfer::reserve().ok()?;
-        let resume = runtime::nested::with_receive_restore(handle, |scope, permit| {
-            // Internal readiness only: no completion value is delivered to a provider or user.
-            (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .begin_receive_restore(
-                    scope,
-                    frame.key,
-                    frame.owner,
-                    permit.settlement(),
-                    ComponentSuspensionCompletion::receive_ready(),
-                )
-                .map_err(|_| runtime::Error::Admission)
-        })
-        .ok()?;
+        };
+        let (lane, binding, dispatch, frame, continuation, pending) = if boundary.restore_pending {
+            // The Parent row authenticates the exact pending phase before its physical retry.
+            // The lane has already consumed Waiting; never enter begin_receive_restore again.
+            capture(boundary.key.parent.dispatch()).ok()?
+        } else {
+            runtime::nested::with_receive_restore(handle, |scope, permit| {
+                if scope.identity() != boundary.key.parent
+                    || permit.admission_key() != boundary.key.child
+                {
+                    return Err(runtime::Error::Admission);
+                }
+                capture(scope.dispatch())
+            }).ok()?
+        };
+        let resume = if boundary.restore_pending {
+            let nt_component_suspension::SuspensionPhase::Resuming { completion, cancelled } =
+                &frame.phase else { return None };
+            nt_component_suspension::SuspensionResume {
+                key: frame.key,
+                completion: completion.clone(),
+                cancelled: *cancelled,
+            }
+        } else {
+            let resume = runtime::nested::with_receive_restore(handle, |scope, permit| {
+                // Internal readiness only: no completion value reaches a provider or user.
+                (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                    .begin_receive_restore(
+                        scope, frame.key, frame.owner, permit.settlement(),
+                        ComponentSuspensionCompletion::receive_ready(),
+                    )
+                    .map_err(|_| runtime::Error::Admission)
+            }).ok()?;
+            frame_begun = true;
+            if runtime::nested::record_receive_frame_resuming(handle, boundary.key).is_err() {
+                return None;
+            }
+            resume
+        };
         Some((
             lane,
             binding,
@@ -406,18 +433,25 @@ pub(crate) unsafe fn run_receive(
             frame,
             continuation,
             pending,
-            callback_transfer,
             resume,
         ))
     })();
-    let Some((lane, binding, dispatch, frame, continuation, pending, callback_transfer, resume)) =
+    let Some((lane, binding, dispatch, frame, continuation, pending, resume)) =
         prepared
     else {
-        return Some(boundary);
+        if frame_begun {
+            if let Some(parent) = boundary.parent.as_ref() {
+                let _ = runtime::nested::quarantine_claimed_receive_parent(parent.ticket());
+            }
+            return Err(());
+        }
+        return Ok(Some(boundary));
     };
-    let pump_completion = match win32k_glue::resume_suspended_receive_component(pending, boundary) {
-        restored @ win32k_glue::ReceivePumpCompletion::Restored(_) => restored,
-        refused @ win32k_glue::ReceivePumpCompletion::CaptureRefused(_, _, _) => refused,
+    let (restored, callback_transfer) = match win32k_glue::resume_suspended_receive_component(pending, boundary) {
+        win32k_glue::ReceivePumpCompletion::Restored(completion, transfer) =>
+            (Ok(completion), transfer),
+        win32k_glue::ReceivePumpCompletion::CaptureRefused(_, pump, channel, transfer) =>
+            (Err((pump, channel)), transfer),
         win32k_glue::ReceivePumpCompletion::Reparked(next) => {
             assert!(
                 next.yielded.replaces == Some(frame.key) && next.yielded.owner == frame.owner,
@@ -447,7 +481,7 @@ pub(crate) unsafe fn run_receive(
             .expect(
                 "Receive repark retains both sealed child and original continuation on refusal",
             );
-            return None;
+            return Ok(None);
         }
         win32k_glue::ReceivePumpCompletion::ServiceReparked(next) => {
             let yielded = next.yielded;
@@ -468,22 +502,23 @@ pub(crate) unsafe fn run_receive(
                 .unwrap_or_else(|(error, _)| {
                     panic!("Receive to service wait transfer lost exact owner: {:?}", error)
                 });
-            return None;
+            return Ok(None);
         }
         win32k_glue::ReceivePumpCompletion::Deferred(boundary) => {
             // No callback input or capability has been captured into this reserved storage.
             // The exact Parent, child permit and Resuming frame remain retained by their owners.
-            return Some(boundary);
+            return Ok(Some(boundary));
         }
+        win32k_glue::ReceivePumpCompletion::Fenced => return Err(()),
     };
-    let pump_completion = match pump_completion {
-        win32k_glue::ReceivePumpCompletion::CaptureRefused(_, pump, channel) => {
+    let pump_completion = match restored {
+        Err((pump, channel)) => {
             ComponentPumpCompletion::CaptureRefused(continuation.pending, pump, channel)
         }
-        win32k_glue::ReceivePumpCompletion::Restored(pump_completion) => match pump_completion {
+        Ok(pump_completion) => match pump_completion {
         win32k_glue::ProviderWaitPumpCompletion::NestedSourceDeferred => {
             runtime::nested::trace_deferred_resume_owner(lane, frame.key, frame.owner);
-            return None;
+            return Ok(None);
         }
         win32k_glue::ProviderWaitPumpCompletion::Completed(dispatch) => {
             ComponentPumpCompletion::Completed(dispatch)
@@ -515,7 +550,6 @@ pub(crate) unsafe fn run_receive(
             )
         }
         },
-        _ => unreachable!("receive repark and deferral return before classification"),
     };
     let outcome = finish_hosted_resume(
         nt_handler,
@@ -533,7 +567,7 @@ pub(crate) unsafe fn run_receive(
         outcome.is_some(),
         "restored Receive retains its terminal or re-wait owner"
     );
-    None
+    Ok(None)
 }
 
 unsafe fn finish_hosted_resume(

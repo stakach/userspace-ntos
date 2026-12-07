@@ -94,6 +94,25 @@ impl CaptureScope {
     pub(crate) const fn error(&self) -> Option<ArgSlotError> {
         self.error
     }
+
+    /// Certify that every slot owned by this never-entered root call was
+    /// cancelled before its physical Call/Reply may be returned to ingress.
+    pub(crate) fn cancel_no_effect(
+        &mut self,
+        owner: SharedPageProvisionalIdentity,
+    ) -> Result<(), ArgSlotError> {
+        if self.owner != Some(owner) {
+            return Err(ArgSlotError::WrongOwner);
+        }
+        for lease in &mut self.leases[..self.count] {
+            if let Some(held) = *lease {
+                transition(|pool| pool.cancel(held, owner))?;
+                *lease = None;
+            }
+        }
+        self.owner = None;
+        Ok(())
+    }
 }
 
 impl Drop for CaptureScope {

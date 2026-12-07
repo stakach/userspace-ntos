@@ -1,5 +1,14 @@
 # Lessons
 
+## Clean Worktrees Without Losing Shared Git Objects
+- Before deleting an inactive worktree, check its source status, submodule status, open file handles, and whether any surviving submodule object store names it in `objects/info/alternates`. A clean checkout can still be an object source for another checkout.
+- If a removed alternate is already missing, restore reachable objects from an independent remote clone, verify `git fsck --connectivity-only`, then remove the dead alternate. A normal fetch can fail with unresolved deltas while it trusts the missing alternate.
+- Local branch names do not need to survive disk cleanup when they are merged into the current mainline, unoccupied by a worktree, and have no open PR. Keep branches with unique commits or active work.
+
+## Prove A Visual Target Is Geometrically Covered
+- A missing expected pixel at a click point proves the target is not visible there; it does not prove another window covers that coordinate. Compare the actual window bounds and detect the target surface before naming occlusion.
+- OCR of a foreground window title establishes that window is present in the frame, not that it overlaps the click point or caused a missing panel. Keep absent-menu, covered-target, and scene-change rearm decisions separate, and preserve the original interaction deadline.
+
 ## Prove A GUI Wrapper Reached Its Callback
 - ReactOS `rundll32` tries `W`, then `A`, then the unsuffixed export. W/A lookup misses alone do not show that the unsuffixed export failed or that the callback ran.
 - For a zero-argument NT syscall, use a source-built caller with an exact import and call, and require a native route receipt. Keep the caller in an isolated image profile so production LiberNT binaries and the accepted disk remain unchanged.
@@ -1012,11 +1021,15 @@ diagnosis-free failure.
   child as if it were a fresh instruction; check history and communicate the authoritative
   user-supplied version explicitly.
 - When the user replaces that workflow again, change the repository instructions and active
-  integration path before starting another increment. The current workflow records plans and
-  verification on milestone issues, tests focused crates and the native build before a
-  fast-forward push to `main`, then checks CI at the exact pushed commit and fixes forward if
-  it fails. Preserve unrelated edits and do not start a new PR or feature branch while this
-  direct-main instruction applies.
+  integration path before starting another increment. The former direct-main workflow recorded
+  plans and verification on milestone issues, tested before a fast-forward push, then checked
+  exact-head CI. Preserve unrelated edits when changing workflows.
+- The user later supplied a worktree path and a replacement PR workflow while the active
+  implementation had been using a separate runner checkout with a stale direct-main file.
+  Check the supplied cwd, branch ancestry and both copies of `AGENTS.md` before delegating or
+  committing. Follow the latest user-supplied workflow, align the active checkout instructions,
+  and keep independent runner WIP untouched while migrating only the relevant source. The
+  current user-supplied workflow uses milestone issues, PR review sections and squash merges.
 
 ## Read The Pinned Guest Source Before Explaining A Boot Trace
 - A current LiberNT branch used a different `cmd.exe` implementation from the pinned released
@@ -1043,3 +1056,26 @@ diagnosis-free failure.
 
 ## Distinguish Handler Entry From User-Mode Return
 - A serial line emitted inside `NtDisplayString` proves that the handler ran, but it does not prove its Reply reached the caller or that the caller entered the next syscall. Place the next fixture marker after the first call returns, and trace exact ingress before diagnosing the later route.
+
+## Do Not Treat Missing GitHub Job Steps As An Inert Runner
+- GitHub's jobs API reported zero steps and intermittent 502 responses for active CI and KVM workflows while tests, native build, disk migration, and guest boot were advancing. It still reported zero steps after CI succeeded, and a KVM evidence artifact appeared before the workflow finished. Cancelling on step count alone can interrupt a healthy boot.
+- Before stopping a remote validation owner, check run artifacts and their timestamps, live logs when available, and any guest or host progress receipts. If the API is inconsistent, keep the owner reserved until a terminal verdict or a separate trustworthy stall signal; never use a fixed zero-step timeout as proof of inactivity.
+
+## Read The Fatal Syscall Wall Before Classifying A Scalar Return
+- A successful `NtUserGetThreadDpiAwarenessContext` return of `0x6011` did not explain Explorer's boot failure. The later `0x80000011` WALL on the same service number led directly to an unrecoverable unhandled-syscall park. Search the full boot trace for terminal WALL and park receipts before concluding that a sampled successful scalar is the final result.
+- A numeric Busy status alone does not prove a provider was never entered. Carry a typed receipt from the exact pre-write branch, validate the dispatch identity and absent return/context, cancel each pre-entry lease, then revalidate the original physical Call and Reply before handback.
+- If an issue plan calls a native diagnostic bounded, verify the actual print site has a sampling guard. An unconditional receipt in a retry path can flood serial output; sample the first few events and powers of two.
+- A sampled refusal line still needs the exact caller identity and the outcome of physical handback. Record cleanup success separately from whether handback was attempted and succeeded, so a lease refusal cannot be mistaken for a stale ticket.
+- For a failed desktop OCR checkpoint, compare the original PPM pixels before concluding that the target vanished. In KVM 47512230463 the Start menu anchors and uncovered result row were unchanged; the measured arrow alone covered the Command Prompt glyphs. A transient pointer mask can permit further bounded observation, but cannot authorize a click until the live result and target position are proven again.
+- A successful native build does not enforce the executive static-layout rule. Run `scripts/check_executive_layout_statics.sh` before KVM validation; route-local diagnostic counters in `executor/` belong in `ExecutorLocal`.
+
+## Prune Stale Git References After Worktree Cleanup
+- Removing an inactive worktree does not remove its local branch. After confirming the branch is unoccupied, merged into the active history, and has no open PR, delete the stale local ref with `git branch -d`; preserve unique or unmerged work until its ownership is understood.
+- A local branch is also disposable when its tip is byte-for-byte the same commit as an occupied, retained branch. Verify both object IDs before deleting that duplicate. A squash-merged branch may require `git branch -D` after checking the PR's merged state and its worktree; do not keep a stale name only because `git branch -d` cannot follow squash ancestry.
+
+## Keep Win32k Page and Provider Service Identities Separate
+- A Win32k `DispatchContext.dispatch_id` names the physical shared-page publication; a provider `LaneDispatchIdentity.epoch()` names a separate service dispatch. A Ps exit callout carried both, and equating them refused its valid parked source Work before page lending. Authenticate the service through its retained activation and exact wait, and authenticate the page through the checked physical lease transition. Do not join these namespaces by equal numeric IDs.
+
+## Keep Missing Service-Wait Evidence Distinct From A Mismatch
+- Acknowledgement of a retained ServiceWait is not proof that its holder can resume: the exact external token must be resumable and its route must retain a next Call. Check the full route, generation-bearing dispatch, Reply, and token before describing readiness.
+- A failed identity read, missing exact row, or duplicate row is uncertain evidence. Report `WrongIdentity` only when a successfully read identity explicitly differs. A bounded native probe must also record a typed holder whose wait key or route fails authentication instead of silently omitting it.

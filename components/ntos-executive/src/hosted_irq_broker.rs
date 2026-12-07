@@ -85,9 +85,10 @@ struct ClassCallbackAck {
 /// proves only host injection; this receipt proves the authenticated port record reached the
 /// class callback and reports how many records kbdclass consumed in the same batch.
 static KEYBOARD_CLASS_RECORD_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
-// Trace button transitions rather than every relative-motion packet so a long
-// pointer move cannot exhaust the bounded receipt budget before a click.
-static MOUSE_CLASS_BUTTON_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+// Trace consumed motion and button records for the bounded KVM input gate.
+// The cap covers the full seven-step desktop interaction without unbounded
+// serial output if a guest floods mouse input.
+static MOUSE_CLASS_RECORD_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn trace_keyboard_class_records(
     pin: &hosted_device_allocations::TemporaryPoolPin,
@@ -134,7 +135,7 @@ unsafe fn trace_keyboard_class_records(
     }
 }
 
-unsafe fn trace_mouse_class_button_records(
+unsafe fn trace_mouse_class_records(
     pin: &hosted_device_allocations::TemporaryPoolPin,
     start: u64,
     bytes: usize,
@@ -142,11 +143,12 @@ unsafe fn trace_mouse_class_button_records(
 ) {
     const RECORD_BYTES: usize = 24; // MOUSE_INPUT_DATA
     const LEFT_BUTTON_TRANSITIONS: u16 = 0x0003;
+    const TRACE_LIMIT: u64 = 16_384;
     let Some(source_offset) = start.checked_sub(pin.allocation().component_address) else {
         return;
     };
     for index in 0..bytes / RECORD_BYTES {
-        if MOUSE_CLASS_BUTTON_TRACE_COUNT.load(Ordering::Relaxed) >= 1024 {
+        if MOUSE_CLASS_RECORD_TRACE_COUNT.load(Ordering::Relaxed) >= TRACE_LIMIT {
             break;
         }
         let Some(offset) = source_offset.checked_add((index * RECORD_BYTES) as u64) else {
@@ -158,17 +160,24 @@ unsafe fn trace_mouse_class_button_records(
         }
         // ntddmou.h: ButtonFlags occupies bytes 4..6 of MOUSE_INPUT_DATA.
         let buttons = u16::from_le_bytes([record[4], record[5]]);
-        if buttons & LEFT_BUTTON_TRANSITIONS == 0 {
+        // MOUSE_INPUT_DATA.LastX and LastY are signed 32-bit values at 12/16.
+        let last_x = u32::from_le_bytes([record[12], record[13], record[14], record[15]]);
+        let last_y = u32::from_le_bytes([record[16], record[17], record[18], record[19]]);
+        if buttons & LEFT_BUTTON_TRANSITIONS == 0 && last_x == 0 && last_y == 0 {
             continue;
         }
-        let sequence = MOUSE_CLASS_BUTTON_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
-        if sequence >= 1024 {
+        let sequence = MOUSE_CLASS_RECORD_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+        if sequence >= TRACE_LIMIT {
             break;
         }
         print_str(b"[mouse-class-record] sequence=");
         print_u64(sequence + 1);
         print_str(b" buttons=");
         print_hex(buttons as u32);
+        print_str(b" last-x=");
+        print_hex(last_x);
+        print_str(b" last-y=");
+        print_hex(last_y);
         print_str(b" index=");
         print_u64(index as u64);
         print_str(b" batch=");
@@ -1334,7 +1343,7 @@ impl HostedIrqRootSession {
                 trace_keyboard_class_records(&input, command.arguments[1], bytes, consumed);
             }
             nt_io_manager::retained_connect_forward::ConnectControl::Mouse => {
-                trace_mouse_class_button_records(&input, command.arguments[1], bytes, consumed);
+                trace_mouse_class_records(&input, command.arguments[1], bytes, consumed);
             }
         }
         self.class_acks.push(ClassCallbackAck {

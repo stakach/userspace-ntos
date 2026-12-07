@@ -1,0 +1,29 @@
+{
+  "run_id": 47573413935,
+  "screen": [
+    1024,
+    768
+  ],
+  "target": [
+    28,
+    743
+  ],
+  "neutral_requested": [
+    197,
+    679
+  ],
+  "frames": {
+    "neutral": {
+      "source_file": "native-kvm-interact-03-start-menu-rebaseline-1-neutral.ppm",
+      "source_sha256": "0a1e0eee166fa9721e1ef2b9f0cd5c8f64562ba7ff6d09d292410bb45a865535"
+    },
+    "lost_arrow": {
+      "source_file": "native-kvm-interact-03-start-menu-rebaseline-1-aim-4.ppm",
+      "source_sha256": "5c1152402e5b613dd460afe045ab4c49bc9a9957017fc265f38337d012d1ad83"
+    },
+    "busy_ring": {
+      "source_file": "native-kvm-interact-03-start-menu-rebaseline-1-aim-23.ppm",
+      "source_sha256": "d40582d8ab6f43fe45e9dfe6a3a51209c9857bbbf9eaf3e5405205e04f1f8af8"
+    }
+  }
+}

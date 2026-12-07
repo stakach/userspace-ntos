@@ -13,6 +13,38 @@ fn section(start: &str, end: &str) -> &'static str {
 }
 
 #[test]
+fn provider_projection_uses_the_selected_lanes_capability_space_on_entry_and_resume() {
+    let projection = section(
+        "unsafe fn project_provider_device_dispatch_state(",
+        "\nunsafe fn import_provider_device_dispatch_state(",
+    );
+    assert!(projection.contains("provider_cnode: u64"));
+    assert!(projection.contains("hosted_io_port_cap_effect_pending(binding, provider_cnode)"));
+    assert!(projection.contains("copy_hosted_io_port_caps_to_cnode(provider_cnode, state)"));
+    assert!(!SOURCE.contains("copy_hosted_io_port_caps_to_instance("));
+
+    let entry = section(
+        "unsafe fn dispatch_irp_for_instance_exact_inner(",
+        "\nimpl FileIrpPumpContinuation {",
+    );
+    assert!(entry.contains(
+        "let cnode = class_selection.as_ref().map_or(d.cnode, |selection| selection.cnode);",
+    ));
+    assert!(entry.contains(
+        "project_provider_device_dispatch_state(binding, dependent_inst.exec_shared_va, cnode, sh)",
+    ));
+
+    let resume = section(
+        "unsafe fn reproject_resource_bank(&self)",
+        "    /// Resume the receive half after an outer-loop child step.",
+    );
+    assert!(resume.contains(
+        "let cnode = self.class_selection.as_ref().map_or(self.d.cnode, |selection| selection.cnode);",
+    ));
+    assert!(resume.contains("self.dependent_inst.exec_shared_va,\n                cnode,"));
+}
+
+#[test]
 fn physical_worker_cnode_receives_its_projected_port_cap() {
     let restore = section(
         "unsafe fn clear_hosted_io_port_caps(",

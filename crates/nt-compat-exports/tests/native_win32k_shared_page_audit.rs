@@ -101,9 +101,14 @@ fn callback_replies_are_written_only_after_the_page_is_reacquired() {
         assert!(claim - reacquire < 600,
             "{failure}: the page is taken back before the resume is claimed");
     }
-    let reply = GLUE.find("if !publish_callback_reply(").unwrap();
-    let restore = GLUE[..reply].rfind("select_and_restore_shared_resume_snapshot(").unwrap();
-    assert!(reply - restore < 2000, "the NtCallbackReturn reply follows its page restore");
+    let completion = GLUE.split_once("pub(crate) unsafe fn complete_controlled_user_callback(")
+        .and_then(|(_, body)| body.split_once("\n}\n").map(|(body, _)| body))
+        .expect("NtCallbackReturn completion");
+    let restore = completion.find("select_and_restore_shared_resume_snapshot_outcome(").unwrap();
+    let copy = completion.find("copy_callback_result_to_shared(").unwrap();
+    let reply = completion.find("if !publish_callback_reply(").unwrap();
+    assert!(restore < copy && copy < reply,
+        "NtCallbackReturn must restore its page before payload copy and Reply publication");
 }
 
 // #419 boot 44660203546: every NtCallbackReturn restore was "restore-not-applied". The page was

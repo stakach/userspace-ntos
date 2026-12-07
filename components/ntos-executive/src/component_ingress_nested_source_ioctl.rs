@@ -16,6 +16,34 @@ enum QuarantinedSourcePreflight {
 // A preflight requeue refusal has no physical Parent row yet. Keep the exact move-only
 // selection and checkpoint in this one-slot quarantine while the Resuming frame fences the page.
 static mut QUARANTINED_PREFLIGHT: Option<QuarantinedSourcePreflight> = None;
+static SOURCE_IOCTL_CHILD_STEP_TRACES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// #615: packet preparation is not child settlement. Name the selected Work and the exact
+/// physical parent when the step returns, without affecting its retained Reply or page lease.
+fn trace_source_ioctl_child_step(source: &SourceIoctlParent, stage: &[u8]) {
+    let sample = SOURCE_IOCTL_CHILD_STEP_TRACES.fetch_add(
+        1, core::sync::atomic::Ordering::Relaxed,
+    ) + 1;
+    // The selected path's ACK and restore result must survive a long boot's
+    // ordinary sampling budget. These are terminal transitions, not retries.
+    let terminal = stage == b"settled" || stage == b"checkpoint-ack"
+        || stage == b"page-reacquired" || stage == b"page-reacquire-refused"
+        || stage == b"page-write-applied" || stage == b"page-write-refused"
+        || stage == b"page-write-uncertain";
+    if !terminal && sample > 64 && !sample.is_power_of_two() { return; }
+    crate::print_str(b"[source-ioctl-child-step] stage/sample/parent-dispatch/parent-ssn/lane/lane-gen/pi/pgen/tid/badge/child-dispatch/nonce/ticket/checkpoint=");
+    crate::print_str(stage);
+    for value in [sample, source.dispatch.dispatch_id, source.dispatch.ssn,
+        source.dispatch.lane.index as u64, source.dispatch.lane.generation,
+        source.client.pi as u64,
+        source.client.generation, source.client.tid, source.client.badge,
+        source.child_dispatch.unwrap_or(0), source.key.nonce,
+        source.key.source_ticket, source.checkpoint.phase() as u64] {
+        crate::print_str(b"/"); crate::print_hex_u64(value);
+    }
+    crate::print_str(b"\n");
+}
 
 unsafe fn quarantine_preflight(owner: QuarantinedSourcePreflight, stage: &[u8]) {
     trace_source_ioctl_preflight(stage);
@@ -395,6 +423,15 @@ pub(crate) unsafe fn redrive_selected_source_ioctl_terminal(
         return Err(Error::Admission);
     }
     source.selection = Some(selection);
+    let step_stage: &[u8] = match &step {
+        Step::PreEntryRetained => b"pre-entry-retained",
+        Step::ReturnedNotReady => b"returned-not-ready",
+        Step::ReturnedAwaitingAck => b"returned-awaiting-ack",
+        Step::PacketAckRetained => b"packet-ack-retained",
+        Step::Settled(_) => b"settled",
+        Step::Indeterminate => b"indeterminate",
+    };
+    trace_source_ioctl_child_step(source, step_stage);
     match step {
         Step::PreEntryRetained => {
             if source.checkpoint.phase() == NestedPreEntryPhase::ChildReserved {
@@ -414,6 +451,7 @@ pub(crate) unsafe fn redrive_selected_source_ioctl_terminal(
             }
             source.checkpoint.acknowledge_child(receipt)
                 .map_err(|_| Error::Admission)?;
+            trace_source_ioctl_child_step(source, b"checkpoint-ack");
             Ok(true)
         }
         Step::Indeterminate => {
@@ -471,15 +509,28 @@ pub(crate) unsafe fn restore_settled_source_ioctl_parent(
                 }
             }
             // #419: take back the page the parent parked for its child before writing it.
-            if crate::win32k_shared_page_authority::audit_reacquire(
+            let reacquired = crate::win32k_shared_page_authority::audit_reacquire(
                 identity, Some(page), b"source-ioctl-restore",
-            ).is_err() && crate::win32k_shared_page_authority::ENFORCING {
+            );
+            let reacquire_stage: &[u8] = if reacquired.is_ok() {
+                b"page-reacquired"
+            } else {
+                b"page-reacquire-refused"
+            };
+            trace_source_ioctl_child_step(source, reacquire_stage);
+            if reacquired.is_err() && crate::win32k_shared_page_authority::ENFORCING {
                 // The child still holds the page: nothing is written, and this restore retries.
                 return Err(Error::Admission);
             }
             let effect = win32k_glue::restore_shared_resume_snapshot_effect(
                 source.shared_resume, source.dispatch, source.client,
             );
+            let page_stage: &[u8] = match effect {
+                win32k_glue::SharedResumeRestoreEffect::Applied(_) => b"page-write-applied",
+                win32k_glue::SharedResumeRestoreEffect::NoPageWrite => b"page-write-refused",
+                win32k_glue::SharedResumeRestoreEffect::Uncertain => b"page-write-uncertain",
+            };
+            trace_source_ioctl_child_step(source, page_stage);
             crate::win32k_shared_page_authority::audit_restored(identity, match effect {
                 win32k_glue::SharedResumeRestoreEffect::Applied(applied) =>
                     applied.lease_snapshot(source.client),
@@ -575,6 +626,16 @@ pub(crate) unsafe fn drain_source_ioctl_parent(
             Err(_) => return false,
         }
     }
+    let restore_trace = (&*core::ptr::addr_of!(PARENTS))[handle.index]
+        .as_ref().and_then(|parent| parent.source_ioctl.as_ref())
+        .map(|source| (source.dispatch.lane, source.dispatch.dispatch_id, source.key));
     let mut handle = Some(handle);
-    restore_settled_source_ioctl_parent(&mut handle).is_ok()
+    let restored = restore_settled_source_ioctl_parent(&mut handle).is_ok();
+    if let Some((lane, dispatch_id, key)) = restore_trace {
+        let stage: &[u8] = if restored { b"restore-applied" } else { b"restore-refused" };
+        trace_source_ioctl_park_transition(
+            stage, lane, dispatch_id, key,
+        );
+    }
+    restored
 }

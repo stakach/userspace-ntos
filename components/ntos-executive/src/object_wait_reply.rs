@@ -133,7 +133,15 @@ unsafe fn send(
     if let Err(status) = parked_reply::validate_saved(record.reply_cap) {
         return Outcome::NotEntered(status);
     }
-    if !reply_parked_syscall(record.reply_cap, attempt.status()) {
+    let delivered = if let Some(token) = record.start_timing_token {
+        start_menu_latency_trace::parked_reply_ready(token, attempt.status());
+        let observation = client_reply_on_observed(record.reply_cap, 1, attempt.status(), 0, 0, 0);
+        start_menu_latency_trace::reply_send_result(token, observation);
+        observation.delivered()
+    } else {
+        reply_parked_syscall(record.reply_cap, attempt.status())
+    };
+    if !delivered {
         return Outcome::Indeterminate(nt_status::NtStatus::UNSUCCESSFUL.raw() as u32);
     }
     (&mut *core::ptr::addr_of_mut!(OBJECT_WAITERS))

@@ -21,6 +21,10 @@ TARGET_TOLERANCE = 3
 # Run 46031955425 measured a guest-accelerated cursor 76 pixels beyond the target.
 # Keep the search local, but include a bounded overshoot before declaring it unmeasurable.
 SEARCH_RADIUS = 128
+# A busy ring can be measured at the intended target while the old neutral
+# arrow disappears elsewhere inside the wider correction search.
+TARGET_BUSY_SEARCH_RADIUS = 64
+BUSY_CURSOR_TARGET_RADIUS = 32
 # The fallback covers a 65-pixel-wide strip along the known corner-to-target
 # movement. Adjacent windows overlap enough to contain a full 11x21 arrow.
 CORRIDOR_RADIUS = 32
@@ -32,6 +36,13 @@ HOVER_ARROW_FOOTPRINT = (11, 20)
 HOVER_ARROW_SEARCH_RADIUS = 24
 HOVER_ARROW_MIN_WHITE_INK = 30
 HOVER_ARROW_MAX_WHITE_INK = 45
+# The 37 white pixels of the pinned 11x20 pointing arrow (KVM 46812112335).
+# Unlike a broad frame diff, this silhouette remains local when a result row repaints.
+HOVER_ARROW_WHITE_INK = frozenset(
+    [(x, y) for y in range(3, 10) for x in range(1, y - 1)]
+    + [(x, 10) for x in range(1, 5)]
+    + [(1, 11), (5, 12), (6, 14), (6, 15), (7, 17)]
+)
 TEXT_IBEAM_DIFFERENCE_THRESHOLD = 30
 TEXT_IBEAM_SEARCH_RADIUS = 24
 TEXT_IBEAM_FOOTPRINT = (7, 16)
@@ -106,6 +117,29 @@ def cursor_is_at_target(position, target):
             and abs(position[1] - target[1]) <= TARGET_TOLERANCE)
 
 
+def busy_cursor_near_target(position, footprint, achromatic_pixels, target):
+    """Recognize a measured blue ring near a pointer target."""
+    if position is None or footprint is None or achromatic_pixels != 0:
+        return False
+    width, height = footprint
+    return (13 <= width <= 22 and 13 <= height <= 22
+            and max(abs(axis - requested)
+                    for axis, requested in zip(position, target))
+            <= BUSY_CURSOR_TARGET_RADIUS)
+
+
+def _new_white_ink(width, old, new, position, footprint):
+    """Count white arrow pixels drawn in the current frame, not the old one."""
+    x, y = position
+    shape_width, shape_height = footprint
+    return sum(old[(row * width + column) * 3:(row * width + column) * 3 + 3]
+               != b"\xff\xff\xff"
+               and new[(row * width + column) * 3:(row * width + column) * 3 + 3]
+               == b"\xff\xff\xff"
+               for row in range(y, y + shape_height)
+               for column in range(x, x + shape_width))
+
+
 def _corridor_arrows(width, height, old, new, neutral, target):
     """Return every exact arrow candidate along the known movement corridor."""
     if not all(0 <= point[0] < width and 0 <= point[1] < height
@@ -114,8 +148,9 @@ def _corridor_arrows(width, height, old, new, neutral, target):
     dx, dy = target[0] - neutral[0], target[1] - neutral[1]
     steps = math.ceil(max(abs(dx), abs(dy)) / CORRIDOR_STEP)
     candidates = {}
-    # Skip the neutral corner: its disappearing cursor is not an acquired aim.
-    for index in range(2, steps + 1):
+    # The first window is one full step away from the neutral corner, so it
+    # excludes the pinned cursor but admits a fully drawn near-corner arrow.
+    for index in range(1, steps + 1):
         x = round(neutral[0] + dx * index / steps)
         y = round(neutral[1] + dy * index / steps)
         search = (max(0, x - CORRIDOR_RADIUS), max(0, y - CORRIDOR_RADIUS),
@@ -124,9 +159,67 @@ def _corridor_arrows(width, height, old, new, neutral, target):
         position, footprint, achromatic = _geometry_from_pixels(
             width, height, old, new, search=search)
         if (footprint == CORRIDOR_ARROW_FOOTPRINT
-                and achromatic >= CORRIDOR_ARROW_ACHROMATIC_PIXELS):
+                and achromatic >= CORRIDOR_ARROW_ACHROMATIC_PIXELS
+                and _new_white_ink(width, old, new, position, footprint)
+                >= HOVER_ARROW_MIN_WHITE_INK):
             candidates[position] = max(candidates.get(position, 0), achromatic)
     return candidates
+
+
+def _hover_arrow_from_shape(width, height, old, new, target):
+    """Find one newly drawn pointer even when hover repaints the whole result row.
+
+    The white arrow silhouette is checked against the current frame, not inferred
+    from the row's changed pixels. A stationary or ambiguous shape grants no proof.
+    """
+    position = _unique_white_arrow(width, height, new, target,
+                                   HOVER_ARROW_FOOTPRINT,
+                                   HOVER_ARROW_WHITE_INK, old=old)
+    if position is None:
+        return None
+    x, y = position
+    arrow_width, arrow_height = HOVER_ARROW_FOOTPRINT
+    achromatic = 0
+    for dy in range(arrow_height):
+        for dx in range(arrow_width):
+            offset = ((y + dy) * width + x + dx) * 3
+            pixel = new[offset:offset + 3]
+            if (max(pixel) - min(pixel) < 40
+                    and sum(abs(old[offset + channel] - pixel[channel])
+                            for channel in range(3)) > DIFFERENCE_THRESHOLD):
+                achromatic += 1
+    # A dark hover tile leaves much of the black outline unchanged from
+    # neutral. Admit its exact newly drawn white silhouette only when the
+    # repaint remains local to the target; a foreground scene change can draw
+    # the same pixels without leaving the intended button available.
+    if (achromatic < len(HOVER_ARROW_WHITE_INK)
+            or (achromatic < CORRIDOR_ARROW_ACHROMATIC_PIXELS
+                and not _local_hover_repaint(width, height, old, new, target))):
+        return None
+    return position, HOVER_ARROW_FOOTPRINT, achromatic
+
+
+def _local_hover_repaint(width, height, old, new, target):
+    """Reject a broad scene change when only a low-contrast arrow is visible."""
+    left = max(0, target[0] - SEARCH_RADIUS)
+    top = max(0, target[1] - SEARCH_RADIUS)
+    right = min(width, target[0] + SEARCH_RADIUS + 1)
+    bottom = min(height, target[1] + SEARCH_RADIUS + 1)
+    min_x, min_y = right, bottom
+    max_x, max_y = left - 1, top - 1
+    max_width = 2 * HOVER_ARROW_SEARCH_RADIUS + HOVER_ARROW_FOOTPRINT[0]
+    max_height = 2 * HOVER_ARROW_SEARCH_RADIUS + HOVER_ARROW_FOOTPRINT[1]
+    for y in range(top, bottom):
+        for x in range(left, right):
+            offset = (y * width + x) * 3
+            if sum(abs(old[offset + channel] - new[offset + channel])
+                   for channel in range(3)) <= DIFFERENCE_THRESHOLD:
+                continue
+            min_x, min_y = min(min_x, x), min(min_y, y)
+            max_x, max_y = max(max_x, x), max(max_y, y)
+            if max_x - min_x + 1 > max_width or max_y - min_y + 1 > max_height:
+                return False
+    return max_x >= min_x
 
 
 def prove_cursor_position(before, after, target, neutral=None):
@@ -142,6 +235,24 @@ def prove_cursor_position(before, after, target, neutral=None):
     bottom = min(height, target[1] + SEARCH_RADIUS + 1)
     position, footprint, achromatic_pixels = _geometry_from_pixels(
         width, height, old, new, search=(left, top, right, bottom))
+    if (position is not None and achromatic_pixels > 0
+            and _new_white_ink(width, old, new, position, footprint)
+            < HOVER_ARROW_MIN_WHITE_INK):
+        # A disappeared neutral arrow also makes a compact achromatic diff.
+        # Its white ink belonged to the old frame and cannot prove motion.
+        position, footprint, achromatic_pixels = None, None, 0
+    if position is None:
+        radius = TARGET_BUSY_SEARCH_RADIUS
+        local = _geometry_from_pixels(width, height, old, new, search=(
+            max(0, target[0] - radius), max(0, target[1] - radius),
+            min(width, target[0] + radius + 1),
+            min(height, target[1] + radius + 1)))
+        if busy_cursor_near_target(*local, target):
+            position, footprint, achromatic_pixels = local
+    if position is None:
+        arrow = _hover_arrow_from_shape(width, height, old, new, target)
+        if arrow is not None:
+            position, footprint, achromatic_pixels = arrow
     if neutral is not None:
         candidates = _corridor_arrows(
             width, height, old, new, neutral, target)
@@ -205,6 +316,32 @@ def _white_at(frame, width, x, y):
     return frame[offset:offset + 3] == b"\xff\xff\xff"
 
 
+def _unique_white_arrow(width, height, frame, target, footprint, ink, old=None):
+    """Find one exact white silhouette near the target; refuse an ambiguous match."""
+    arrow_width, arrow_height = footprint
+    left = max(0, target[0] - HOVER_ARROW_SEARCH_RADIUS)
+    top = max(0, target[1] - HOVER_ARROW_SEARCH_RADIUS)
+    right = min(width - arrow_width, target[0] + HOVER_ARROW_SEARCH_RADIUS)
+    bottom = min(height - arrow_height, target[1] + HOVER_ARROW_SEARCH_RADIUS)
+    found = None
+    for y in range(top, bottom + 1):
+        for x in range(left, right + 1):
+            if not all(_white_at(frame, width, x + dx, y + dy)
+                       and (old is None or not _white_at(old, width, x + dx, y + dy))
+                       for dx, dy in ink):
+                continue
+            current_white = {(dx, dy)
+                             for dy in range(arrow_height)
+                             for dx in range(arrow_width)
+                             if _white_at(frame, width, x + dx, y + dy)}
+            if current_white != ink:
+                continue
+            if found is not None:
+                return None
+            found = (x, y)
+    return found
+
+
 def _measured_hover_arrow_ink(baseline, prior_aim, prior_proof):
     """Recover white ink only from the independently measured prior arrow."""
     prior_aim = Path(prior_aim)
@@ -253,26 +390,13 @@ def prove_moved_hover_arrow(baseline, prior_aim, after, target, prior_proof):
     new_width, new_height, current = read_ppm(after)
     if (width, height) != (new_width, new_height):
         raise ValueError("hover cursor frame dimensions differ")
-    arrow_width, arrow_height = HOVER_ARROW_FOOTPRINT
-    left = max(0, target[0] - HOVER_ARROW_SEARCH_RADIUS)
-    top = max(0, target[1] - HOVER_ARROW_SEARCH_RADIUS)
-    right = min(width - arrow_width, target[0] + HOVER_ARROW_SEARCH_RADIUS)
-    bottom = min(height - arrow_height, target[1] + HOVER_ARROW_SEARCH_RADIUS)
-    candidates = []
-    for y in range(top, bottom + 1):
-        for x in range(left, right + 1):
-            current_white = {(dx, dy)
-                             for dy in range(arrow_height)
-                             for dx in range(arrow_width)
-                             if _white_at(current, width, x + dx, y + dy)}
-            if current_white == prior_white and all(
-                    _white_at(current, width, x + dx, y + dy) for dx, dy in ink):
-                candidates.append((x, y))
-                if len(candidates) > 1:
-                    return refused
-    if len(candidates) != 1:
+    position = _unique_white_arrow(width, height, current, target,
+                                   HOVER_ARROW_FOOTPRINT, prior_white)
+    if position is None or not all(_white_at(current, width,
+                                             position[0] + dx, position[1] + dy)
+                                   for dx, dy in ink):
         return refused
-    return CursorProof(candidates[0], after.name, digest,
+    return CursorProof(position, after.name, digest,
                        HOVER_ARROW_FOOTPRINT, len(ink))
 
 

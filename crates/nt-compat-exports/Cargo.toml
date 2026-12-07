@@ -34,4 +34,5 @@ nt-driver-runtime = { path = "../nt-driver-runtime" }
 nt-dma-manager = { path = "../nt-dma-manager" }
 nt-hosted-runtime = { path = "../nt-hosted-runtime" }
 nt-user-callback = { path = "../nt-user-callback" }
+nt-component-suspension = { path = "../nt-component-suspension" }
 syn = { version = "2", features = ["full", "visit"] }

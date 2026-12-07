@@ -724,16 +724,16 @@ pub(crate) unsafe fn unmap_client(
     Ok(())
 }
 
-/// Resolve a pointer read from the real client's PEB to its exact mapped Section. The return
-/// value is the coherent provider server view, never inferred from the client's VA or byte size.
-pub(crate) unsafe fn server_view_for_client_alias(
+/// Resolve the exact live client alias to a fully published provider mapping.
+unsafe fn published_source_for_client_alias(
     handler: *const ExecNtHandler,
     pi: usize,
     client_base: u64,
-) -> Option<(u64, u64)> {
+) -> Option<(*const Mapping, u64)> {
     let process = (*handler).capture_process_identity(pi)?;
     let sections = table(handler as *mut ExecNtHandler).ok()?;
     (&*core::ptr::addr_of!(OBJECTS)).iter().find_map(|row| {
+        if !row.published || row.retiring || row.uncertain { return None; }
         row.clients.iter().find_map(|client| {
             let alias = client.alias?;
             if client.pi != pi || client.process != process || client.base != client_base
@@ -743,9 +743,71 @@ pub(crate) unsafe fn server_view_for_client_alias(
             row.maps.iter().find(|mapping| mapping.view == alias.source
                 && mapping.published && !mapping.retiring && !mapping.uncertain)
                 .and_then(|mapping| (&*sections).section(alias.source.section.index())
-                    .map(|section| (mapping.view.base, section.size)))
+                    .filter(|section| (&*sections).section_identity(
+                        alias.source.section.index()) == Some(alias.source.section)
+                        && mapping.view.size >= section.size)
+                    .map(|section| (&**mapping as *const Mapping, section.size)))
         })
     })
+}
+
+/// Resolve a pointer read from the real client's PEB to its exact mapped Section. The return
+/// value is the coherent provider server view, never inferred from the client's VA or byte size.
+pub(crate) unsafe fn server_view_for_client_alias(
+    handler: *const ExecNtHandler,
+    pi: usize,
+    client_base: u64,
+) -> Option<(u64, u64)> {
+    let (mapping, size) = published_source_for_client_alias(handler, pi, client_base)?;
+    Some(((*mapping).view.base, size))
+}
+
+/// Copy a bounded range from the Section's root-owned frame caps into local diagnostic bytes.
+/// The provider VA is not mapped in the executive. The source caps and extent are captured
+/// before temporary read-only aliases perform any kernel calls; no guest bytes are written.
+pub(crate) unsafe fn copy_published_client_alias_bytes(
+    handler: *const ExecNtHandler,
+    pi: usize,
+    client_base: u64,
+    offset: u64,
+    output: &mut [u8],
+    scratch_base: u64,
+) -> Option<u64> {
+    if output.is_empty() || output.len() > 24 || scratch_base == 0 {
+        return None;
+    }
+    let (mapping, size) = published_source_for_client_alias(handler, pi, client_base)?;
+    let end = offset.checked_add(output.len() as u64)?;
+    if end > size { return None; }
+    let first_page = (offset / 0x1000) as usize;
+    let last_page = ((end - 1) / 0x1000) as usize;
+    if last_page > first_page + 1 { return None; }
+    let caps = {
+        let mapping = &*mapping;
+        let mut caps = [0u64; 2];
+        for (index, page) in (first_page..=last_page).enumerate() {
+            let cap = mapping.frames.get(page)?;
+            if !cap.mapped || cap.uncertain || cap.slot == 0 { return None; }
+            caps[index] = cap.slot;
+        }
+        caps
+    };
+    // All Section ledger borrows end before the temporary alias maps a copied cap.
+    let mut copied = 0usize;
+    while copied < output.len() {
+        let at = offset + copied as u64;
+        let within = (at & 0xfff) as usize;
+        let chunk = (0x1000 - within).min(output.len() - copied);
+        let cap = caps[(at / 0x1000) as usize - first_page];
+        crate::temporary_frame_alias::with_scratch_range(
+            cap, scratch_base, within..within + chunk, false, |alias| {
+                core::ptr::copy_nonoverlapping(
+                    alias as *const u8, output.as_mut_ptr().add(copied), chunk);
+            },
+        ).ok()?;
+        copied += chunk;
+    }
+    Some(size)
 }
 
 /// Called after the process-generation cap bank proves every copied alias leaf retired.

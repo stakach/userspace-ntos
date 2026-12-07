@@ -14,6 +14,49 @@ pub const DN_HAS_PROBLEM: u32 = 0x0000_0400;
 /// manager cannot obtain from the driver, alongside `CM_PROB_FAILED_ADD`.
 pub const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
 
+/// Native AddDevice facts sampled for one exact retained Ready-cursor parent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ParkedAddDeviceReadiness {
+    pub blocked: bool,
+    pub quarantined: bool,
+    pub child_ready: bool,
+    /// The selected child already returned a one-use receipt; resume that exact parent.
+    pub child_recorded: bool,
+    pub retry_parent: bool,
+    pub awaiting_own_wake: bool,
+    pub awaiting_connect: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedAddDeviceDisposition {
+    RunChild,
+    RetryParent,
+    AwaitOwnWake,
+    AwaitConnect,
+    Uncertain,
+}
+
+/// Select one action for the exact retained AddDevice parent. A physical own-wake
+/// remains a live owner even when no child is ready and no immediate retry is legal.
+pub const fn parked_add_device_disposition(
+    readiness: ParkedAddDeviceReadiness,
+) -> ParkedAddDeviceDisposition {
+    if readiness.blocked || readiness.quarantined {
+        ParkedAddDeviceDisposition::Uncertain
+    } else if readiness.awaiting_connect {
+        ParkedAddDeviceDisposition::AwaitConnect
+    } else if readiness.awaiting_own_wake {
+        ParkedAddDeviceDisposition::AwaitOwnWake
+    } else if readiness.retry_parent || readiness.child_recorded {
+        // A deposited child needs its one permitted restore by this exact parent.
+        ParkedAddDeviceDisposition::RetryParent
+    } else if readiness.child_ready {
+        ParkedAddDeviceDisposition::RunChild
+    } else {
+        ParkedAddDeviceDisposition::Uncertain
+    }
+}
+
 /// Why the parked AddDevice turn stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootAddDeviceStop {

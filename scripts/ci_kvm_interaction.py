@@ -10,6 +10,7 @@ Interaction is evidence, never a verdict: failures are recorded, not raised.
 """
 
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -18,13 +19,13 @@ import time
 try:
     from .ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                 CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
-                                SEARCH_RADIUS,
+                                SEARCH_RADIUS, busy_cursor_near_target,
                                 cursor_is_at_target, prove_moved_hover_arrow,
                                 prove_stable_hover_arrow)
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
-                               SEARCH_RADIUS,
+                               SEARCH_RADIUS, busy_cursor_near_target,
                                cursor_is_at_target, prove_moved_hover_arrow,
                                prove_stable_hover_arrow)
 
@@ -49,12 +50,15 @@ MAX_CURSOR_CORRECTIONS = 7
 MAX_CURSOR_SETTLE_SECONDS = 30
 MAX_CURSOR_SAMPLES = 48
 MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before remeasuring
-# A previously measured arrow may turn into the guest's animated busy ring at
-# the target. Extend only passive observation; no movement or button is allowed
-# until two fresh arrow receipts recover at the exact target.
+# A changing desktop can invalidate the neutral frame while a pointing arrow
+# remains off target. Re-pin once and require fresh measurements before a press.
+MAX_CURSOR_REBASELINES = 1
+CURSOR_REBASELINE_MISSES = 3
+# Explorer may show its animated busy ring at the desktop or Start target before
+# the first arrow, or after a measured arrow. Extend only passive observation;
+# no movement or button is allowed until two fresh arrow receipts recover.
 BUSY_CURSOR_SETTLE_SECONDS = 90
 BUSY_CURSOR_MAX_SAMPLES = 128
-BUSY_CURSOR_TARGET_RADIUS = 32
 # A pinned corner and two stable arrow receipts can measure a consistently low
 # guest gain. Only that mode sends larger staged movement, still remeasuring
 # after every stage and bounding the predicted guest movement to 128 pixels.
@@ -71,12 +75,18 @@ CURSOR_JITTER_PIXELS = 1
 CURSOR_SHAPE_SETTLE = 0.8  # observe still frames while queued motion or busy artwork settles
 MIN_CURSOR_ACHROMATIC_PIXELS = 8  # enough outline/fill pixels to reject blue busy animation
 MAX_SEARCH_RESULT_REARMS = 1  # a scene change may invalidate the result once per boot
+MAX_START_REARMS = 1  # one measured reopen after a console appears with no Start target
 SEARCH_RESULT_REARM_PAUSE = 0.3
+START_CONSOLE_TITLE = re.compile(
+    # KVM 47504608734 OCR read the drive-root slash as `A` in `CAWindows`.
+    r"(?im)^[^\w\r\n]{0,3}[a-z](?::?\\|A)Windows\\system32\\cmd\.exe[ \t]*$"
+)
 # The Start search caret blinks. Sample the neutral, pre-click framebuffer for
 # a short finite interval before attempting a cursor measurement over its edit.
 SEARCH_FOCUS_PRECHECK_SAMPLES = 5
 SEARCH_FOCUS_PRECHECK_PAUSE = 0.6
 POLL_SCHEDULING_SLACK = 1.0  # the bounded boot loop polls at most once per second
+FOCUS_OBSERVER_READY_SECONDS = 300  # RunOnce startup precedes the observer's Run-key launch
 CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
                "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
                ";": "semicolon", "'": "apostrophe"}
@@ -249,13 +259,24 @@ def pointer_batches(point, screen):
 
 
 def neutral_cursor_point(target, screen):
-    """Choose a corner whose cursor cannot overlap the target's probe area."""
+    """Choose a visible point outside the target probe, close to the pin corner."""
     width, height = screen
-    point = (width - 1 if target[0] < width // 2 else 0,
-             height - 1 if target[1] < height // 2 else 0)
-    if max(abs(point[0] - target[0]), abs(point[1] - target[1])) <= SEARCH_RADIUS + 40:
-        raise RuntimeError("frame too small to isolate the cursor before a verified click")
-    return point
+    # The old opposite-corner choice sent 256 four-pixel packets merely to
+    # reach a neutral Start frame. The guest consumed those packets after QMP
+    # had already acknowledged the next aim. Keep the arrow visible and avoid
+    # an unnecessary screen-width motion train.
+    inset = (min(16, width - 1), max(0, height - 22))
+    margin = SEARCH_RADIUS + 41
+    if max(abs(inset[0] - target[0]), abs(inset[1] - target[1])) >= margin:
+        return inset
+    vertical = -64 if target[1] >= 64 else 64
+    for point in ((target[0] + margin, target[1] + vertical),
+                  (target[0] - margin, target[1] + vertical),
+                  (target[0], target[1] - margin),
+                  (target[0], target[1] + margin)):
+        if (0 <= point[0] <= width - 11 and 0 <= point[1] <= height - 21):
+            return point
+    raise RuntimeError("frame too small to isolate the cursor before a verified click")
 
 
 def chord_batches(codes):
@@ -334,18 +355,6 @@ def measured_low_gain(neutral, target, position, footprint, achromatic_pixels):
     return gain
 
 
-def busy_cursor_near_target(proof, target):
-    """Recognize the bounded blue ring seen after a verified arrow correction."""
-    if (proof.position is None or proof.footprint is None
-            or proof.achromatic_pixels != 0):
-        return False
-    width, height = proof.footprint
-    return (13 <= width <= 22 and 13 <= height <= 22
-            and max(abs(axis - requested)
-                    for axis, requested in zip(proof.position, target))
-            <= BUSY_CURSOR_TARGET_RADIUS)
-
-
 def held_click_batches():
     return [(_button(True), CLICK_HOLD), (_button(False), BUTTON_PAUSE)]
 
@@ -364,7 +373,8 @@ class InteractionRunner:
 
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
-                 search_surface=None, search_hover=None):
+                 search_surface=None, search_hover=None, search_pointer_masked=None,
+                 focus_observer_ready=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -384,14 +394,29 @@ class InteractionRunner:
         self.text_cursor_probe = text_cursor_probe
         self.search_surface = search_surface
         self.search_hover = search_hover
+        self.search_pointer_masked = search_pointer_masked
+        self.focus_observer_ready = focus_observer_ready
+        self.focus_observer_wait_since = None
+        self.focus_observer_admitted = False
         self.search_result_reference = None
+        self.search_result_reference_cursor = None
         self.hover_result_active = False
+        self.pointer_masked_active = False
         self.serial_offset = serial_offset
         self.cursor_receipts = []
         self.last_capture = None
         self.halted = False
         self.last_failure = None
         self.search_result_rearms = 0
+        self.start_rearms = 0
+        self.start_attempts = 0
+        self.capture_generation = 0
+        self._start_retry_deadline = None
+        self._start_retry_started_at = None
+        self._search_focus_precheck = None
+        self._search_focus_click_skipped = False
+        self._search_focus_absent = 0
+        self._search_focus_retry_deadline = None
         self.query_focus_absent = 0
         self._rearmed = False
 
@@ -419,9 +444,42 @@ class InteractionRunner:
         while self.in_progress and now >= self.next_at:
             step = self.script.steps[self.index]
             if not self.acted:
+                if (self.focus_observer_ready is not None
+                        and step.name == "start-menu"
+                        and not self.focus_observer_admitted):
+                    try:
+                        ready_pid = self.focus_observer_ready()
+                    except (OSError, ValueError) as error:
+                        self._fail(step, "focus observer", error)
+                        self.halted = True
+                        break
+                    if ready_pid is None:
+                        if self.focus_observer_wait_since is None:
+                            self.focus_observer_wait_since = now
+                        if now - self.focus_observer_wait_since >= FOCUS_OBSERVER_READY_SECONDS:
+                            self._fail(step, "focus observer",
+                                       RuntimeError("focus observer READY absent before Start input"))
+                            self.halted = True
+                            break
+                        self.next_at = now + 1.0
+                        break
+                    if isinstance(ready_pid, bool) or not isinstance(ready_pid, int) or ready_pid <= 0:
+                        self._fail(step, "focus observer", ValueError("invalid READY process identity"))
+                        self.halted = True
+                        break
+                    self.focus_observer_admitted = True
+                    self._record({"event": "focus-observer-ready", "step": self.index + 1,
+                                  "name": step.name, "pid": ready_pid})
                 if (step.readiness_poll_seconds is not None
                         and step.name not in self.checks):
                     self._fail(step, "readiness", RuntimeError("polled step has no visual check"))
+                    self.halted = True
+                    break
+                if (step.name in ("start-menu", "search-focus")
+                        and self._search_focus_retry_deadline is not None
+                        and self.clock() >= self._search_focus_retry_deadline):
+                    self._fail(step, "readiness",
+                               RuntimeError("search focus retry exceeded original deadline"))
                     self.halted = True
                     break
                 prior_failures = self.failures
@@ -434,10 +492,26 @@ class InteractionRunner:
                     self.halted = True
                     break
                 self.acted = True
-                self.step_started_at = self.clock()
-                self.step_deadline = self.step_started_at + step.wait_seconds
+                acted_at = self.clock()
+                if step.name == "start-menu" and self._start_retry_deadline is not None:
+                    self.step_started_at = self._start_retry_started_at
+                    self.step_deadline = self._start_retry_deadline
+                else:
+                    self.step_started_at = acted_at
+                    self.step_deadline = acted_at + step.wait_seconds
+                if (step.name in ("start-menu", "search-focus")
+                        and self._search_focus_retry_deadline is not None):
+                    self.step_deadline = min(self.step_deadline,
+                                             self._search_focus_retry_deadline)
+                if acted_at > self.step_deadline:
+                    reason = ("search focus retry exceeded original deadline"
+                              if self._search_focus_retry_deadline is not None
+                              else "Start retry exceeded original deadline")
+                    self._fail(step, "readiness", RuntimeError(reason))
+                    self.halted = True
+                    break
                 self.poll_attempt = 0
-                self.next_at = (self.step_started_at + step.readiness_poll_seconds
+                self.next_at = (min(self.step_deadline, acted_at + step.readiness_poll_seconds)
                                 if step.readiness_poll_seconds is not None
                                 else self.step_deadline)
                 now = self.clock()
@@ -449,7 +523,7 @@ class InteractionRunner:
                 break
             if polling:
                 self.poll_attempt += 1
-            name = screenshot_name(self.index + 1, step)
+            name = self._step_capture_prefix(step) + ".ppm"
             if polling:
                 name = name.removesuffix(".ppm") + f"-probe-{self.poll_attempt:02d}.ppm"
             shots.append(name)
@@ -493,6 +567,13 @@ class InteractionRunner:
                         if not proof.passed:
                             if step.name == "command-prompt-search" and not proof.fatal:
                                 self._observe_query_focus(name, proof.image_sha256)
+                            if self._rearm_lost_start(step, name, proof, completed_at):
+                                self._rearmed = False
+                                break
+                            if self._rearm_skipped_search_focus(
+                                    step, name, proof, completed_at):
+                                self._rearmed = False
+                                break
                             if (not polling or proof.fatal
                                     or completed_at >= self.step_deadline):
                                 if not self._rearm_lost_search_focus(step, name, proof):
@@ -512,6 +593,11 @@ class InteractionRunner:
                         self.halted = True
             if self.halted:
                 break
+            if step.name == "start-menu":
+                self._start_retry_deadline = None
+                self._start_retry_started_at = None
+            if step.name == "search-focus":
+                self._search_focus_retry_deadline = None
             self.index += 1
             self.acted = False
             now = self.clock()
@@ -519,6 +605,8 @@ class InteractionRunner:
         return shots
 
     def _act(self, step):
+        if step.name == "start-menu":
+            self.start_attempts += 1
         for number, action in enumerate(step.actions, 1):
             try:
                 if action[0] in (VERIFIED_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION,
@@ -531,6 +619,8 @@ class InteractionRunner:
                         return
                     if self.halted:
                         return
+                    if step.name == "search-focus":
+                        self._search_focus_click_skipped = button_sent is False
                     self._record({"event": "action", "step": self.index + 1,
                                   "name": step.name, "action": number,
                                   "kind": action[0], "argument": list(action[1]),
@@ -547,14 +637,14 @@ class InteractionRunner:
                 self.halted = True
                 return
 
-    def _search_result_visible(self, frame, *, allow_hover=False):
+    def _search_result_visible(self, frame, *, allow_hover=False, cursor=None):
         check = self.checks.get("command-prompt-search")
         if check is None:
             raise RuntimeError("verified result click has no search-result check")
         proof = check(frame)
-        if proof.image_name != frame or not proof.image_sha256.strip():
-            raise RuntimeError("search-result proof has no exact frame identity")
+        self._require_exact_target_frame(proof, frame, "search-result")
         self.hover_result_active = False
+        self.pointer_masked_active = False
         if (not proof.passed and not proof.fatal and allow_hover
                 and self.search_hover is not None and self.search_result_reference is not None):
             previous, digest = self.search_result_reference
@@ -567,27 +657,129 @@ class InteractionRunner:
             if hovered.passed:
                 proof = hovered
                 self.hover_result_active = True
-        if proof.passed and not self.hover_result_active:
+        if (not proof.passed and not proof.fatal and allow_hover
+                and self.search_pointer_masked is not None
+                and self.search_result_reference is not None
+                and self.search_result_reference_cursor is not None
+                and cursor is not None):
+            previous, digest = self.search_result_reference
+            masked = self.search_pointer_masked(
+                previous, digest, frame, self.search_result_reference_cursor, cursor)
+            if (masked.image_name != frame or not masked.image_sha256.strip()
+                    or masked.image_sha256 != proof.image_sha256):
+                raise RuntimeError("pointer-masked search proof does not identify the captured frame")
+            if masked.fatal:
+                raise RuntimeError(masked.error or "pointer-masked search proof failed")
+            if masked.passed:
+                proof = masked
+                self.pointer_masked_active = True
+        if proof.passed and not self.hover_result_active and not self.pointer_masked_active:
             self.search_result_reference = (frame, proof.image_sha256)
+            self.search_result_reference_cursor = cursor
         self._record({"event": "target-visibility", "step": self.index + 1,
-                      "file": frame, "passed": proof.passed,
-                      "image_sha256": proof.image_sha256, "error": proof.error,
-                      "hovered": self.hover_result_active})
+                      "file": frame, "passed": proof.passed and not self.pointer_masked_active,
+                      "image_sha256": proof.image_sha256,
+                      "error": ("pointer masks result glyphs" if self.pointer_masked_active
+                                else proof.error),
+                      "hovered": self.hover_result_active,
+                      "pointer_masked": self.pointer_masked_active})
         if proof.fatal:
             raise RuntimeError(proof.error or "search-result proof failed")
         return proof.passed
+
+    @staticmethod
+    def _require_exact_target_frame(proof, frame, target):
+        if proof.image_name != frame or not proof.image_sha256.strip():
+            raise RuntimeError(f"{target} proof has no exact frame identity")
+
+    def _search_edit_visible(self, frame, baseline=None):
+        expected_rect = baseline[2] if baseline is not None else None
+        if baseline is None:
+            # The Start step already authenticated an exact frame and edit.
+            # A neutral pointer may mask one unrelated panel sample while the
+            # same edit remains clickable. Recheck that prior surface instead
+            # of repeating the strict initial menu discovery.
+            prior = self.checkpoints.get("start-menu")
+            if (prior is not None and prior.passed and prior.search_rect is not None
+                    and self.search_surface is not None):
+                if not prior.image_name or not prior.image_sha256.strip():
+                    raise RuntimeError("verified search edit click has no exact Start frame")
+                proof = self.search_surface(prior.image_name,
+                                            prior.image_sha256, frame)
+                expected_rect = prior.search_rect
+            else:
+                check = self.checks.get("start-menu")
+                if check is None:
+                    raise RuntimeError("verified search edit click has no Start-menu check")
+                proof = check(frame)
+        else:
+            if self.search_surface is None:
+                raise RuntimeError("verified search edit click has no surface check")
+            previous, digest, _rect = baseline
+            proof = self.search_surface(previous, digest, frame)
+        self._require_exact_target_frame(proof, frame, "search-edit")
+        if proof.passed and proof.search_rect is None:
+            raise RuntimeError("search-edit proof has no pixel geometry")
+        same_rect = expected_rect is None or proof.search_rect == expected_rect
+        visible = proof.passed and same_rect
+        error = (proof.error if same_rect else "search edit geometry changed")
+        self._record({"event": "target-visibility", "step": self.index + 1,
+                      "target": "search-edit", "file": frame,
+                      "passed": visible, "image_sha256": proof.image_sha256,
+                      "search_rect": list(proof.search_rect) if proof.search_rect else None,
+                      "error": error})
+        if proof.fatal:
+            raise RuntimeError(proof.error or "search-edit proof failed")
+        return visible, proof.image_sha256, proof.search_rect if visible else None
 
     def _rearm_command_prompt_search(self, frame):
         self._rearm_search_sequence(frame, "start-menu",
                                     "search result occluded before measured click",
                                     close_menu=True)
 
+    def _rearm_search_edit(self, frame):
+        self._rearm_search_sequence(frame, "start-menu",
+                                    "search edit occluded before measured click",
+                                    close_menu=True)
+
+    def _rearm_skipped_search_focus(self, step, frame, proof, completed_at):
+        """Repair only a skipped focus click after two failed caret observations."""
+        if (step.name != "search-focus" or not self._search_focus_click_skipped
+                or proof.fatal or self._search_focus_precheck is None):
+            return False
+        if proof.image_name != frame or not proof.image_sha256.strip():
+            raise RuntimeError("search focus failure has no exact frame identity")
+        self._search_focus_absent += 1
+        if self._search_focus_absent < 2:
+            return False  # One absent caret can be its normal blink phase.
+        prior_frame, prior_sha, prior_rect = self._search_focus_precheck
+        if prior_rect is None or self.search_surface is None:
+            return False
+        surface = self.search_surface(prior_frame, prior_sha, frame)
+        if (surface.fatal or surface.image_name != frame
+                or surface.image_sha256 != proof.image_sha256):
+            raise RuntimeError("search focus surface proof changed captured frame")
+        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
+            raise RuntimeError("search focus lost after bounded rearm")
+        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
+                    else min(self.step_deadline, self._search_focus_retry_deadline))
+        if completed_at + SEARCH_RESULT_REARM_PAUSE >= deadline:
+            raise RuntimeError("search focus retry exceeded original deadline")
+        self._search_focus_retry_deadline = deadline
+        same_edit = surface.passed and surface.search_rect == prior_rect
+        self._rearm_search_sequence(
+            frame, "search-focus" if same_edit else "start-menu",
+            "search caret absent on unchanged edit" if same_edit
+            else "search edit occluded after skipped focus click",
+            close_menu=not same_edit)
+        return True
+
     def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu):
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
-            raise RuntimeError("Command Prompt search result disappeared after bounded rearm")
+            raise RuntimeError("search target disappeared after bounded rearm")
         start = next((index for index, step in enumerate(self.script.steps)
                       if step.name == restart_at), None)
-        if start is None or start >= self.index:
+        if start is None or start > self.index:
             raise RuntimeError(f"search result has no earlier {restart_at} step to rearm")
         if close_menu:
             # The result was occluded before its click. Close any partly visible
@@ -601,19 +793,67 @@ class InteractionRunner:
         stale = ("start-menu", "search-focus", "command-prompt-search", "command-prompt")
         if restart_at == "search-focus":
             stale = stale[1:]
+        self._restart_at(start, frame, stale)
+
+    def _restart_at(self, start, frame, stale):
+        """Reset only the invalidated visual gates before repeating a measured action."""
+        self.capture_generation += 1
         for name in stale:
             self.checkpoints.pop(name, None)
         self.query_focus_absent = 0
+        self._search_focus_precheck = None
+        self._search_focus_click_skipped = False
+        self._search_focus_absent = 0
         self.search_result_reference = None
+        self.search_result_reference_cursor = None
         self.hover_result_active = False
+        self.pointer_masked_active = False
         self.index = start
         self.acted = False
         self.step_started_at = None
         self.step_deadline = None
         self.poll_attempt = 0
-        self.last_capture = None
+        # A rearmed verified Start click needs a prior captured frame. The
+        # pointer path takes a fresh neutral frame after moving, so this
+        # failed Start frame is only the proof that rearm began from observation.
+        self.last_capture = frame
         self.next_at = self.clock() + SEARCH_RESULT_REARM_PAUSE
         self._rearmed = True
+
+    def _step_capture_prefix(self, step):
+        prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
+        if self.capture_generation:
+            prefix += f"-rearm-{self.capture_generation}"
+        if step.name == "start-menu" and self.start_attempts > 1:
+            suffix = (f"start-retry-{self.start_rearms}"
+                      if self.start_attempts == 2 and self.start_rearms
+                      else f"start-attempt-{self.start_attempts}")
+            prefix += "-" + suffix
+        return prefix
+
+    def _rearm_lost_start(self, step, frame, proof, completed_at):
+        if (step.name != "start-menu" or len(step.actions) != 1
+                or step.actions[0][0] != VERIFIED_POINTER_ACTION
+                or proof.passed or proof.fatal
+                or self.start_rearms >= MAX_START_REARMS
+                or proof.error not in ("Start search click point covered",
+                                       "Start menu search box not visible")
+                or proof.image_name != frame or not proof.image_sha256.strip()
+                or START_CONSOLE_TITLE.search(proof.ocr_text) is None
+                or completed_at + SEARCH_RESULT_REARM_PAUSE >= self.step_deadline):
+            return False
+        self._start_retry_deadline = self.step_deadline
+        self._start_retry_started_at = self.step_started_at
+        self.start_rearms += 1
+        self._record({"event": "rearm", "step": self.index + 1,
+                      "from": step.name, "to": step.name, "file": frame,
+                      "image_sha256": proof.image_sha256,
+                      "reason": "Start search target absent with console title visible",
+                      "deadline_remaining_seconds": round(self.step_deadline - completed_at, 2)})
+        self._restart_at(self.index, frame,
+                         ("start-menu", "search-focus", "command-prompt-search",
+                          "command-prompt"))
+        return True
 
     def _observe_query_focus(self, frame, query_digest):
         check = self.checks.get("search-focus")
@@ -651,24 +891,45 @@ class InteractionRunner:
                                     "search focus lost after query input", close_menu=False)
         return True
 
-    def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False):
+    def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False,
+                        _rebaseline=0, _cursor_started_at=None,
+                        _cursor_budget=None, _samples_used=0):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         if text_edit and self.text_cursor_probe is None:
             raise RuntimeError("verified text click requires a text cursor probe")
+        if (_cursor_started_at is not None
+                and self.clock() >= _cursor_started_at + _cursor_budget):
+            raise RuntimeError("guest cursor did not settle within bounded time")
         # The prior frame can contain the old cursor inside the target's search region
         # (Start button and search edit are close together). Move without clicking and
         # capture a baseline with the old cursor safely outside that region.
         neutral = neutral_cursor_point(target, self.script.screen)
         self.perform(pointer_batches(neutral, self.script.screen))
-        prefix = screenshot_name(self.index + 1, step).removesuffix(".ppm")
+        prefix = self._step_capture_prefix(step)
+        if _rebaseline:
+            prefix = f"{prefix}-rebaseline-{_rebaseline}"
         baseline = prefix + "-neutral.ppm"
         self.capture(baseline)
         if step.name == "command-prompt":
             self.search_result_reference = None
+            self.search_result_reference_cursor = None
         if step.name == "command-prompt" and not self._search_result_visible(baseline):
             self._rearm_command_prompt_search(baseline)
             return None
+        search_edit_baseline = None
+        if step.name == "search-focus":
+            visible, digest, rect = self._search_edit_visible(baseline)
+            if not visible:
+                self._rearm_search_edit(baseline)
+                return None
+            search_edit_baseline = (baseline, digest, rect)
+            if text_edit:
+                left, top, right, bottom = rect
+                if not (left + 4 <= target[0] < right - 4
+                        and top + 12 < bottom - 4):
+                    raise RuntimeError("search edit has no safe click point")
+                target = (target[0], top + 12)
         if skip_if_ready:
             if step.name not in self.checks:
                 raise RuntimeError("conditional click requires a visual readiness check")
@@ -681,6 +942,12 @@ class InteractionRunner:
                     self.perform([([], SEARCH_FOCUS_PRECHECK_PAUSE)])
                     baseline = f"{prefix}-focus-precheck-{attempt}.ppm"
                     self.capture(baseline)
+                if search_edit_baseline is not None and attempt > 1:
+                    visible, _digest, _rect = self._search_edit_visible(
+                        baseline, search_edit_baseline)
+                    if not visible:
+                        self._rearm_search_edit(baseline)
+                        return None
                 proof = self.checks[step.name](baseline)
                 if proof.fatal:
                     raise RuntimeError(proof.error or "search focus precheck failed")
@@ -693,12 +960,19 @@ class InteractionRunner:
                 if proof.passed:
                     # The ordinary post-step readiness capture must still
                     # prove focus again before the query can be typed.
+                    if step.name == "search-focus":
+                        self._search_focus_precheck = (
+                            baseline, proof.image_sha256, proof.search_rect)
                     return False
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
+        if (_cursor_started_at is not None
+                and self.clock() >= _cursor_started_at + _cursor_budget):
+            raise RuntimeError("guest cursor did not settle within bounded time")
         self.perform(pointer_batches(target, self.script.screen))
-        aim_started_at = self.clock()
-        settle_deadline = aim_started_at + MAX_CURSOR_SETTLE_SECONDS
+        aim_started_at = self.clock() if _cursor_started_at is None else _cursor_started_at
+        settle_budget = (_cursor_budget if _cursor_budget is not None
+                         else MAX_CURSOR_SETTLE_SECONDS)
         corrections = 0
         candidate = None
         calibration = None
@@ -707,18 +981,29 @@ class InteractionRunner:
         busy_wait = False
         previous_aim = None
         measured_arrow = None
+        last_off_target = None
+        missing_after_off_target = 0
+        initial_nulls = 0
+        previous_null_sha = None
         for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
-            if attempt > MAX_CURSOR_SAMPLES and not busy_wait:
+            total_samples = _samples_used + attempt
+            if total_samples > BUSY_CURSOR_MAX_SAMPLES or (
+                    total_samples > MAX_CURSOR_SAMPLES and not busy_wait):
                 raise RuntimeError("guest cursor did not settle within bounded samples")
-            if self.clock() > settle_deadline:
+            if self.clock() > aim_started_at + settle_budget:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             name = f"{prefix}-aim-{attempt}.ppm"
             self.capture(name)
+            proof = self.cursor_probe(baseline, name, target)
             if step.name == "command-prompt" and not self._search_result_visible(
-                    name, allow_hover=True):
+                    name, allow_hover=True, cursor=proof):
                 self._rearm_command_prompt_search(name)
                 return None
-            proof = self.cursor_probe(baseline, name, target)
+            if search_edit_baseline is not None:
+                visible, _digest, _rect = self._search_edit_visible(name, search_edit_baseline)
+                if not visible:
+                    self._rearm_search_edit(name)
+                    return None
             hover_arrow = False
             if (not text_edit and proof.position is None
                     and measured_arrow is not None):
@@ -758,12 +1043,20 @@ class InteractionRunner:
                                   for old, new in zip(candidate[0], proof.position)))))
             shape_changed = (reference_footprint is not None
                              and proof.footprint != reference_footprint)
-            if (not busy_wait and reference_footprint == CORRIDOR_ARROW_FOOTPRINT
-                    and not pointing and busy_cursor_near_target(proof, target)):
+            if (not busy_wait and (reference_footprint == CORRIDOR_ARROW_FOOTPRINT
+                                   or (reference_footprint is None
+                                       and step.name in ("desktop-pointer", "start-menu")))
+                    and not pointing and busy_cursor_near_target(
+                        proof.position, proof.footprint, proof.achromatic_pixels, target)):
                 busy_wait = True
-                settle_deadline = aim_started_at + BUSY_CURSOR_SETTLE_SECONDS
+                if _cursor_started_at is None:
+                    settle_budget = max(settle_budget, BUSY_CURSOR_SETTLE_SECONDS)
                 candidate = None
                 calibration = None
+                # The last correction may land while the arrow is unmeasurable.
+                # Admit one fresh bounded correction epoch after busy recovery;
+                # busy_wait prevents a second reset under the same deadline.
+                corrections = 0
             receipt = {"event": "cursor-aim", "step": self.index + 1,
                        "attempt": attempt, "target": list(target),
                        "position": list(proof.position) if proof.position else None,
@@ -786,9 +1079,79 @@ class InteractionRunner:
                 receipt["shape_adopted"] = True
             self.cursor_receipts.append(receipt)
             self._record(receipt)
-            if (busy_wait and pointing and not text_verified
-                    and proof.footprint != reference_footprint):
-                raise RuntimeError("busy cursor recovered with a different pointing shape")
+            if pointing:
+                last_off_target = (proof.image_name, proof.image_sha256,
+                                   proof.position, proof.footprint) if not cursor_is_at_target(
+                                       proof.position, target) else None
+                missing_after_off_target = 0
+            elif (not busy_wait and proof.position is None and proof.footprint is None
+                  and last_off_target is not None):
+                missing_after_off_target += 1
+                if (missing_after_off_target >= CURSOR_REBASELINE_MISSES
+                        and _rebaseline < MAX_CURSOR_REBASELINES):
+                    measured_file, measured_sha, measured_position, measured_footprint = last_off_target
+                    self._record({"event": "cursor-rebaseline", "step": self.index + 1,
+                                  "prior_baseline_file": baseline,
+                                  "last_measured_file": measured_file,
+                                  "last_measured_sha256": measured_sha,
+                                  "last_measured_position": list(measured_position),
+                                  "last_measured_footprint": list(measured_footprint),
+                                  "missing_frames": missing_after_off_target})
+                    return self._verified_click(
+                        step, target, skip_if_ready=skip_if_ready,
+                        text_edit=text_edit, _rebaseline=_rebaseline + 1,
+                        _cursor_started_at=aim_started_at,
+                        _cursor_budget=settle_budget,
+                        _samples_used=total_samples)
+            else:
+                last_off_target = None
+                missing_after_off_target = 0
+            # The initial arrow can be lost if the console repaints between
+            # the neutral capture and the first aim. Require three null proofs
+            # and two byte-identical, independently identified frames before
+            # spending the existing one-time neutral recapture. Nothing in the
+            # old frames can authorize a correction or button.
+            if (step.name == "start-menu" and _rebaseline < MAX_CURSOR_REBASELINES
+                    and not busy_wait and corrections == 0
+                    and proof.position is None and proof.footprint is None):
+                try:
+                    current_sha = hashlib.sha256(
+                        (self.log_path.parent / name).read_bytes()).hexdigest()
+                except OSError:
+                    current_sha = None
+                if (current_sha is not None and proof.image_name == name
+                        and proof.image_sha256 == current_sha):
+                    initial_nulls += 1
+                    if initial_nulls >= CURSOR_REBASELINE_MISSES and (
+                            previous_null_sha == current_sha):
+                        self._record({"event": "cursor-rebaseline", "step": self.index + 1,
+                                      "prior_baseline_file": baseline,
+                                      "stable_frame_file": name,
+                                      "stable_frame_sha256": current_sha,
+                                      "missing_frames": initial_nulls,
+                                      "reason": "initial cursor unmeasurable after repaint"})
+                        return self._verified_click(
+                            step, target, skip_if_ready=skip_if_ready,
+                            text_edit=text_edit, _rebaseline=_rebaseline + 1,
+                            _cursor_started_at=aim_started_at,
+                            _cursor_budget=settle_budget,
+                            _samples_used=total_samples)
+                    previous_null_sha = current_sha
+                else:
+                    initial_nulls = 0
+                    previous_null_sha = None
+            else:
+                initial_nulls = 0
+                previous_null_sha = None
+            if busy_wait and pointing and not text_verified:
+                if reference_footprint is not None:
+                    recovered_shapes = (reference_footprint,)
+                elif step.name == "start-menu":
+                    recovered_shapes = (CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT)
+                else:
+                    recovered_shapes = (CORRIDOR_ARROW_FOOTPRINT,)
+                if proof.footprint not in recovered_shapes:
+                    raise RuntimeError("busy cursor recovered with a different pointing shape")
             if not pointing or not stable:
                 # A QMP movement ACK is not proof that the guest consumed every
                 # PS/2 packet. Wait for two same-shape, still pointing frames;
@@ -801,8 +1164,8 @@ class InteractionRunner:
                     and low_gain is None):
                 low_gain = measured_low_gain(neutral, target, proof.position,
                                              proof.footprint, proof.achromatic_pixels)
-                if low_gain is not None:
-                    settle_deadline = aim_started_at + LOW_GAIN_SETTLE_SECONDS
+                if low_gain is not None and _cursor_started_at is None:
+                    settle_budget = max(settle_budget, LOW_GAIN_SETTLE_SECONDS)
             if low_gain is not None and shape_changed and not text_verified:
                 raise RuntimeError("low-gain cursor shape changed before click")
             if shape_changed:
@@ -839,9 +1202,23 @@ class InteractionRunner:
                                 raise RuntimeError("low-gain cursor response changed unexpectedly")
                             low_gain = gain
                 calibration = None
-            if self.clock() > settle_deadline:
+            if self.clock() > aim_started_at + settle_budget:
                 raise RuntimeError("guest cursor did not settle within bounded time")
             if cursor_is_at_target(proof.position, target):
+                if step.name == "command-prompt" and self.pointer_masked_active:
+                    # A measured arrow can temporarily cover the result glyphs.
+                    # Continue observing under the same bound; only a fresh
+                    # selected-row or exact OCR proof may authorize the click.
+                    self.perform([([], CURSOR_SHAPE_SETTLE)])
+                    continue
+                if (step.name == "start-menu" and self._start_retry_deadline is not None
+                        and self.clock() + CLICK_HOLD + BUTTON_PAUSE > self._start_retry_deadline):
+                    raise RuntimeError("Start retry pointer settled after original deadline")
+                if (step.name in ("start-menu", "search-focus")
+                        and self._search_focus_retry_deadline is not None
+                        and self.clock() + CLICK_HOLD + BUTTON_PAUSE
+                        > self._search_focus_retry_deadline):
+                    raise RuntimeError("search focus retry pointer settled after original deadline")
                 self.perform(held_click_batches())
                 return True
             correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None

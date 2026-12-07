@@ -7,6 +7,12 @@ use nt_component_suspension::{LaneResume, ResumeDemand, ResumePass, ResumeWake, 
 mod execute;
 pub(super) use execute::{run_hosted, run_receive};
 
+#[path = "component_resume_receive_page.rs"]
+mod receive_page;
+pub(crate) use receive_page::{claim_receive_page, pending_is_page_holder,
+    page_holder_wait_evidence, progress_receive_page_holder,
+    trace_receive_page_holder_final};
+
 #[path = "component_resume_maintenance.rs"]
 mod maintenance;
 pub(crate) use maintenance::{run_root_maintenance, RootMaintenanceResumeOutcome};
@@ -173,6 +179,55 @@ pub(super) struct Candidate {
     pub(super) continuation: ComponentNativeContinuation,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PageResumeAdmission {
+    Ready,
+    /// Another exact dispatch owns the singleton publication. The selected frame and Reply
+    /// remain untouched, so a later pass can retry after that owner parks or completes.
+    Busy,
+    /// A missing/stale/uncertain page is handled by the existing physical refusal path.
+    Refused,
+}
+
+/// Scheduling observes the exact parked owner without consuming a page claim. The check is
+/// repeated just before begin_resume; the subsequent physical reacquire remains authoritative.
+unsafe fn page_resume_admission(pending: PendingComponentDispatch) -> PageResumeAdmission {
+    use nt_user_callback::{SharedPageReacquireReadiness as Readiness, SharedPageLeaseIdentity};
+    use PageResumeAdmission::{Busy, Ready, Refused};
+    let (dispatch, client, snapshot) = match pending {
+        PendingComponentDispatch::Provider(pending) =>
+            (pending.dispatch, pending.client, pending.shared_resume),
+        PendingComponentDispatch::Lpc(pending) =>
+            (pending.dispatch, pending.client, pending.shared_resume),
+        PendingComponentDispatch::ServiceWait(pending) => {
+            if !matches!(pending.direct_page_restore, win32k_glue::DirectSourcePageRestore::None) {
+                return if crate::service_sec_image::direct_source_page::restored_page_is_current(pending) {
+                    Ready
+                } else {
+                    Refused
+                };
+            }
+            (pending.snapshot.dispatch, pending.snapshot.client,
+                Some(pending.snapshot.shared_resume))
+        }
+        _ => return Ready,
+    };
+    let identity = SharedPageLeaseIdentity {
+        dispatch, client: win32k_glue::shared_page_client_identity(client),
+    };
+    // An older retained copy may predate a nested publication. It must still name the same
+    // owner; the physical reacquire chooses the authority's latest full parked snapshot.
+    if !snapshot.and_then(|page| page.lease_snapshot(client))
+        .is_some_and(|page| page.matches(identity)) {
+        return Refused;
+    }
+    match crate::win32k_shared_page_authority::reacquire_readiness(identity) {
+        Ok(Readiness::Ready) => Ready,
+        Ok(Readiness::Busy(_)) => Busy,
+        Err(_) => Refused,
+    }
+}
+
 unsafe fn eligible(
     pm: &nt_process::ProcessManager,
     continuation: ComponentNativeContinuation,
@@ -200,6 +255,7 @@ unsafe fn eligible(
                 }
             }
             reply_ready && client_ready
+                && page_resume_admission(hosted.pending) != PageResumeAdmission::Busy
         }
         ComponentNativeContinuation::Kernel(capture) => {
             kernel_provider_activation::wait_resume_is_eligible(pm, capture)
@@ -258,6 +314,26 @@ unsafe fn next_in_pass(pm: &nt_process::ProcessManager, pass: &mut ResumePass) -
 
 /// ACK plus a retained next Call transfers the external service token to its
 /// waiting syscall continuation. Neither observation alone authorizes resume.
+unsafe fn select_ready_service_wait(
+    key: nt_component_suspension::SuspensionKey,
+    owner: SuspensionOwner,
+    yielded: win32k_glue::ServiceWaitYield,
+) -> bool {
+    let ready = crate::spawn_hosts::shared_ingress::owner::runtime::resume_service_component_wait(
+        yielded.route, yielded.dispatch, yielded.reply, yielded.token, key, owner,
+    );
+    if matches!(ready, Ok(true)) {
+        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+            .select(key, ComponentSuspensionCompletion::receive_ready())
+            .expect("ACKed service wait retains its typed continuation");
+        true
+    } else {
+        false
+    }
+}
+
+/// Select all ordinary ready waits at a root boundary. A held Receive child instead drives
+/// only its authenticated page holder through the exact-holder progress path.
 unsafe fn select_ready_service_waits() {
     let waits: Vec<_> = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .frames()
@@ -269,19 +345,11 @@ unsafe fn select_ready_service_waits() {
                 return None;
             };
             (pending.yielded.route.identity().lane == lane)
-                .then_some((frame.key, frame.owner, pending))
+                .then_some((frame.key, frame.owner, pending.yielded))
         })
         .collect();
-    for (key, owner, pending) in waits {
-        let yielded = pending.yielded;
-        let ready = crate::spawn_hosts::shared_ingress::owner::runtime::resume_service_component_wait(
-            yielded.route, yielded.dispatch, yielded.reply, yielded.token, key, owner,
-        );
-        if matches!(ready, Ok(true)) {
-            (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .select(key, ComponentSuspensionCompletion::receive_ready())
-                .expect("ACKed service wait retains its typed continuation");
-        }
+    for (key, owner, yielded) in waits {
+        let _ = select_ready_service_wait(key, owner, yielded);
     }
 }
 
@@ -329,8 +397,8 @@ pub(super) unsafe fn drain_hosted_ready(handler: *mut ExecNtHandler) -> u64 {
                 RootMaintenanceResumeOutcome::Parked | RootMaintenanceResumeOutcome::Terminal => {
                     continue;
                 }
-                RootMaintenanceResumeOutcome::DeferredRetry
-                | RootMaintenanceResumeOutcome::RetainedFailure => break,
+                RootMaintenanceResumeOutcome::DeferredRetry => continue,
+                RootMaintenanceResumeOutcome::RetainedFailure => break,
             }
         }
         let t = begin();
@@ -375,7 +443,13 @@ fn runtime_ready(handler: *const ExecNtHandler) -> bool {
 pub(crate) unsafe fn next_deadline(pm: &nt_process::ProcessManager) -> Option<u64> {
     let nested = nested_restore_owner::next_deadline();
     let gui = win32k_glue::ordinary_gui_copyout_owner::next_deadline();
+    let root = root_maintenance_owner::next_deadline();
     let retained = match (nested, gui) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    };
+    let retained = match (retained, root) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
         (None, None) => None,
@@ -915,7 +989,7 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
                     progressed |= drain_terminals(handler);
                     continue;
                 }
-                RootMaintenanceResumeOutcome::DeferredRetry => break,
+                RootMaintenanceResumeOutcome::DeferredRetry => continue,
                 RootMaintenanceResumeOutcome::RetainedFailure => {
                     report_retained(nt_process::STATUS_UNSUCCESSFUL);
                     break;
