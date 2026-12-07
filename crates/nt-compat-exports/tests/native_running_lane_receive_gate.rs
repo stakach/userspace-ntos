@@ -27,13 +27,13 @@ fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
         .split("\n}\n").next().expect("function end")
 }
 
-fn reply_prepare_gates_before_receive(source: &str) {
-    let prepare = function_body(source, "unsafe fn prepare_reply_receive(");
+fn shared_prepare_gates_before_receive(source: &str) {
+    let prepare = function_body(source, "unsafe fn prepare_receive(");
     let gate = prepare.find("drive_running_lane(ingress, nt_handler, exit)?;")
-        .expect("running-lane gate in shared reply preparation");
-    let receive_preparation = prepare.find("prepare_").expect("reply receive preparation");
+        .expect("running-lane gate in shared receive preparation");
+    let receive_preparation = prepare.find("prepare_").expect("receive preparation");
     assert!(gate < receive_preparation,
-        "running-lane gate must precede reply receive preparation");
+        "running-lane gate must precede receive preparation");
 }
 
 /// Every direct native ingress receive in the executor is preceded by the running-lane gate,
@@ -45,7 +45,9 @@ fn every_executor_ingress_receive_passes_the_running_lane_gate() {
         for (at, _) in text.match_indices("crate::executive_ingress::") {
             let call = &text[at..];
             if !(call.starts_with("crate::executive_ingress::receive(")
+                || call.starts_with("crate::executive_ingress::receive_waiting(")
                 || call.starts_with("crate::executive_ingress::reply_receive(")
+                || call.starts_with("crate::executive_ingress::reply_receive_waiting(")
                 || call.starts_with("crate::executive_ingress::reply_receive_observed("))
             {
                 continue;
@@ -54,29 +56,25 @@ fn every_executor_ingress_receive_passes_the_running_lane_gate() {
             let function_start = text[..at].rfind("fn ").expect("enclosing function");
             let prefix = &text[function_start..at];
             assert!(prefix.contains("drive_running_lane(")
-                || prefix.contains("prepare_reply_receive(ingress, nt_handler, exit, ep)?;"),
+                || prefix.contains("prepare_receive(ingress, nt_handler, exit, "),
                 "{file}: ingress receive at byte {at} bypasses the running-lane gate");
         }
     }
     assert_eq!(sites, 5, "enumerated executor ingress receive sites changed; review the gate");
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
-    reply_prepare_gates_before_receive(receive);
+    shared_prepare_gates_before_receive(receive);
 }
 
 #[test]
 fn the_gate_drives_owners_and_never_waits_on_a_running_lane() {
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
-    let direct = function_body(receive, "pub(super) unsafe fn receive(");
-    let gate = direct.find("drive_running_lane(ingress, nt_handler, exit)?;").expect("gate");
-    let prepare = direct.find("prepare_").expect("receive preparation");
-    assert!(gate < prepare, "direct receive must gate before any preparation");
-    for entry in ["pub(super) unsafe fn reply_receive(",
+    for entry in ["pub(super) unsafe fn receive(", "pub(super) unsafe fn reply_receive(",
         "pub(super) unsafe fn reply_receive_observed("] {
         let body = function_body(receive, entry);
-        assert!(body.contains("prepare_reply_receive(ingress, nt_handler, exit, ep)?;"),
-            "{entry}: reply receives must share the running-lane preparation");
+        assert!(body.contains("prepare_receive(ingress, nt_handler, exit, "),
+            "{entry}: every receive must share the running-lane preparation");
     }
-    reply_prepare_gates_before_receive(receive);
+    shared_prepare_gates_before_receive(receive);
     assert!(receive.contains("exit.record(b\"idle-receive-running-lane\")"));
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
