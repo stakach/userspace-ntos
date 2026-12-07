@@ -2058,7 +2058,7 @@ enum ComponentPumpCompletion {
     /// A legitimate pause with no owner yet (#676, #628): its raw pump and Reply stay in
     /// terminal quarantine, never reduced to a status.
     PauseRetained(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel,
-        nt_user_host::pump_pause::PumpPause),
+        nt_user_host::pump_pause::ResumePumpPause),
     UserCallbackSuspended,
     FailedRetained(PendingComponentDispatch, i32),
     Failed(i32),

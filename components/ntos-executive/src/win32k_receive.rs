@@ -116,7 +116,7 @@ pub(crate) enum ReceivePumpCompletion {
     CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
         crate::service_sec_image::GuiCallbackTransfer),
     /// A pause whose owner is not implemented yet (#676, #628), retained raw.
-    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+    PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel, crate::service_sec_image::GuiCallbackTransfer),
     Deferred(runtime::ReceiveSettlementBoundary),
     /// Physical parent or page restoration has an uncertain effect; exact owners remain fenced.
@@ -129,7 +129,7 @@ pub(crate) enum ServiceWaitPumpCompletion {
     ReceiveReparked(PendingReceiveDispatch),
     CaptureRefused(PendingServiceWaitDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     /// A pause whose owner is not implemented yet (#676, #628), retained raw.
-    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+    PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel),
     /// The continuation's authority was refused before anything reached the provider.
     ResumeRefused(i32),
@@ -1723,13 +1723,13 @@ pub(crate) unsafe fn resume_suspended_receive_component(
     };
     settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
         b"receive-resume");
-    use nt_user_host::pump_pause::PumpPause;
-    let pause = pump.pause();
+    use nt_user_host::pump_pause::ResumePumpPause;
+    let pause = pump.pause().resumed();
     match pause {
-        PumpPause::CaptureRefused => {
+        ResumePumpPause::CaptureRefused => {
             return ReceivePumpCompletion::CaptureRefused(pending, pump, channel, callback_transfer);
         }
-        PumpPause::Receive => {
+        ResumePumpPause::Receive => {
             let yielded = pump.receive_yield().expect("classified Receive");
             return ReceivePumpCompletion::Reparked(PendingReceiveDispatch {
                 yielded,
@@ -1740,7 +1740,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
                 },
             });
         }
-        PumpPause::ServiceWait => {
+        ResumePumpPause::ServiceWait => {
             let yielded = pump.service_wait_yield.expect("classified service wait");
             return ReceivePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
                 direct_page_restore: DirectSourcePageRestore::None,
@@ -1767,7 +1767,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
     );
     retire_win32k_on_wall(&pump);
     let completion = match pause {
-        PumpPause::ProviderWait => {
+        ResumePumpPause::ProviderWait => {
             let request = pump.provider_wait_request.expect("classified provider wait");
             ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
                 request,
@@ -1779,7 +1779,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
                 arg_snapshot: pending.snapshot.arg_snapshot,
             })
         }
-        PumpPause::LpcWait => capture_lpc_wait_repark(
+        ResumePumpPause::LpcWait => capture_lpc_wait_repark(
             pending.snapshot.dispatch,
             pending.snapshot.client,
             false,
@@ -1788,8 +1788,8 @@ pub(crate) unsafe fn resume_suspended_receive_component(
         )
         .map(ProviderWaitPumpCompletion::LpcReparked)
         .unwrap_or(ProviderWaitPumpCompletion::Failed(0xC000_0001u32 as i32)),
-        PumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
-        PumpPause::Completed => complete_resumed_dispatch(
+        ResumePumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
+        ResumePumpPause::Completed => complete_resumed_dispatch(
             pending.snapshot.dispatch,
             pending.snapshot.client,
             false,
@@ -1798,13 +1798,18 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             pump,
         ),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
-            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
-            | PumpPause::NestedRestoreQuarantined) => {
+        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+            | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ReceivePumpCompletion::PauseRetained(retained, pump, channel, callback_transfer);
         }
+        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
+        // pump and Reply stay retained for good. This is the wall's owner.
+        wall @ ResumePumpPause::Wall => {
+            return ReceivePumpCompletion::PauseRetained(wall, pump, channel, callback_transfer);
+        }
         unowned => {
-            trace_unowned_pump_pause(b"receive", unowned, pending.snapshot.dispatch,
+            trace_unowned_pump_pause(b"receive", unowned.into(), pending.snapshot.dispatch,
                 pending.snapshot.client, pump.status);
             ProviderWaitPumpCompletion::Failed(pump.status)
         }
@@ -1935,13 +1940,13 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
     };
     settle_service_wait_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
         b"service-wait-resume");
-    use nt_user_host::pump_pause::PumpPause;
-    let pause = pump.pause();
+    use nt_user_host::pump_pause::ResumePumpPause;
+    let pause = pump.pause().resumed();
     match pause {
-        PumpPause::CaptureRefused => {
+        ResumePumpPause::CaptureRefused => {
             return ServiceWaitPumpCompletion::CaptureRefused(pending, pump, channel);
         }
-        PumpPause::ServiceWait => {
+        ResumePumpPause::ServiceWait => {
             let yielded = pump.service_wait_yield.expect("classified service wait");
             return ServiceWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
                 direct_page_restore: DirectSourcePageRestore::None,
@@ -1953,7 +1958,7 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
                 },
             });
         }
-        PumpPause::Receive => {
+        ResumePumpPause::Receive => {
             let yielded = pump.receive_yield().expect("classified Receive");
             return ServiceWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
                 yielded,
@@ -1979,7 +1984,7 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
     );
     retire_win32k_on_wall(&pump);
     let completion = match pause {
-        PumpPause::ProviderWait => {
+        ResumePumpPause::ProviderWait => {
             let request = pump.provider_wait_request.expect("classified provider wait");
             let client = pending.snapshot.client;
             let expected_owner = if win32k_client_context_is_admitted(client)
@@ -2026,7 +2031,7 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
                 )
             }
         }
-        PumpPause::LpcWait => capture_lpc_wait_repark(
+        ResumePumpPause::LpcWait => capture_lpc_wait_repark(
             pending.snapshot.dispatch,
             pending.snapshot.client,
             nested,
@@ -2035,8 +2040,8 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
         )
         .map(ProviderWaitPumpCompletion::LpcReparked)
         .unwrap_or(ProviderWaitPumpCompletion::Failed(0xC000_0001u32 as i32)),
-        PumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
-        PumpPause::Completed => complete_resumed_dispatch(
+        ResumePumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
+        ResumePumpPause::Completed => complete_resumed_dispatch(
             pending.snapshot.dispatch,
             pending.snapshot.client,
             nested,
@@ -2045,13 +2050,18 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             pump,
         ),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        retained @ (PumpPause::RootIngress | PumpPause::NestedRestore
-            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
-            | PumpPause::NestedRestoreQuarantined) => {
+        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+            | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ServiceWaitPumpCompletion::PauseRetained(retained, pump, channel);
         }
+        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
+        // pump and Reply stay retained for good. This is the wall's owner.
+        wall @ ResumePumpPause::Wall => {
+            return ServiceWaitPumpCompletion::PauseRetained(wall, pump, channel);
+        }
         unowned => {
-            trace_unowned_pump_pause(b"service-wait", unowned, pending.snapshot.dispatch,
+            trace_unowned_pump_pause(b"service-wait", unowned.into(), pending.snapshot.dispatch,
                 pending.snapshot.client, pump.status);
             ProviderWaitPumpCompletion::Failed(pump.status)
         }

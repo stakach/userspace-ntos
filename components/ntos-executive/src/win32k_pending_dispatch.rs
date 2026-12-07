@@ -1189,7 +1189,7 @@ pub(crate) enum ProviderWaitPumpCompletion {
 /// #628) is not a provider completion: the caller retains it raw with its prior owner.
 pub(crate) enum ProviderWaitResume {
     Pump(ProviderWaitPumpCompletion),
-    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+    PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel),
 }
 
@@ -1208,7 +1208,7 @@ pub(crate) enum LpcWaitPumpCompletion {
     UserCallbackSuspended,
     CaptureRefused(PendingLpcWaitDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     /// A pause whose owner is not implemented yet; the caller retains it with its prior owner.
-    PauseRetained(nt_user_host::pump_pause::PumpPause, crate::spawn_hosts::PumpResult,
+    PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel),
     RetainedFailure(PendingLpcWaitDispatch, i32),
     Failed(i32),

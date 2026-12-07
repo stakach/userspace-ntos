@@ -694,9 +694,9 @@ unsafe fn finish_hosted_resume(
             return Some(ComponentSuspensionRuntimeOutcome::Terminal);
         }
         ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) => {
-            // #671: a legitimate pause whose owner is not implemented yet (#676, #628). Its
+            // #671: a Wall, or a pause whose owner is not implemented yet (#676, #628). Its
             // raw pump and Reply stay in the terminal quarantine; it is never a status.
-            component_terminal::retain_unowned_pause(
+            component_terminal::retain_paused_pump(
                 lane, reply_object, resume.key, frame.owner, previous, pump, channel, pause,
             );
             return Some(ComponentSuspensionRuntimeOutcome::Terminal);

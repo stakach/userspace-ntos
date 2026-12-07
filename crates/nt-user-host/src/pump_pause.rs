@@ -175,6 +175,104 @@ impl PumpPause {
     }
 }
 
+/// A pause a resumed Win32k pump can return: every [`PumpPause`] except two the resume
+/// paths make impossible.
+///
+/// - `Scheduler`: every scheduler-yield producer requires an IRP channel or
+///   `kernel_irq_yield`, and a Win32k channel is a `Syscall` channel without IRQ yield.
+/// - `GuiCopyoutReply`: a GUI copyout Reply is retained only for a nested parent (nested
+///   restore and claimed GUI Reply entries). The provider-wait, LPC-wait, service-wait and
+///   receive resumes never ask for that.
+///
+/// Matching on this type lets the compiler prove neither one needs a resume owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResumePumpPause {
+    Completed,
+    CaptureRefused,
+    Receive,
+    RootIngress,
+    ServiceWait,
+    RootMaintenance,
+    NestedRestore,
+    NestedChildReady,
+    NestedChildQuarantined,
+    NestedRestoreQuarantined,
+    Callback,
+    ProviderWait,
+    ServiceDeferred,
+    LpcWait,
+    GuiCopyoutPending,
+    Wall,
+}
+
+impl ResumePumpPause {
+    /// The same stop, as the full pause.
+    pub const fn pause(self) -> PumpPause {
+        match self {
+            Self::Completed => PumpPause::Completed,
+            Self::CaptureRefused => PumpPause::CaptureRefused,
+            Self::Receive => PumpPause::Receive,
+            Self::RootIngress => PumpPause::RootIngress,
+            Self::ServiceWait => PumpPause::ServiceWait,
+            Self::RootMaintenance => PumpPause::RootMaintenance,
+            Self::NestedRestore => PumpPause::NestedRestore,
+            Self::NestedChildReady => PumpPause::NestedChildReady,
+            Self::NestedChildQuarantined => PumpPause::NestedChildQuarantined,
+            Self::NestedRestoreQuarantined => PumpPause::NestedRestoreQuarantined,
+            Self::Callback => PumpPause::Callback,
+            Self::ProviderWait => PumpPause::ProviderWait,
+            Self::ServiceDeferred => PumpPause::ServiceDeferred,
+            Self::LpcWait => PumpPause::LpcWait,
+            Self::GuiCopyoutPending => PumpPause::GuiCopyoutPending,
+            Self::Wall => PumpPause::Wall,
+        }
+    }
+}
+
+impl From<ResumePumpPause> for PumpPause {
+    fn from(pause: ResumePumpPause) -> Self {
+        pause.pause()
+    }
+}
+
+impl TryFrom<PumpPause> for ResumePumpPause {
+    /// The impossible pause, unchanged.
+    type Error = PumpPause;
+
+    fn try_from(pause: PumpPause) -> Result<Self, PumpPause> {
+        Ok(match pause {
+            PumpPause::Completed => Self::Completed,
+            PumpPause::CaptureRefused => Self::CaptureRefused,
+            PumpPause::Receive => Self::Receive,
+            PumpPause::RootIngress => Self::RootIngress,
+            PumpPause::ServiceWait => Self::ServiceWait,
+            PumpPause::RootMaintenance => Self::RootMaintenance,
+            PumpPause::NestedRestore => Self::NestedRestore,
+            PumpPause::NestedChildReady => Self::NestedChildReady,
+            PumpPause::NestedChildQuarantined => Self::NestedChildQuarantined,
+            PumpPause::NestedRestoreQuarantined => Self::NestedRestoreQuarantined,
+            PumpPause::Callback => Self::Callback,
+            PumpPause::ProviderWait => Self::ProviderWait,
+            PumpPause::ServiceDeferred => Self::ServiceDeferred,
+            PumpPause::LpcWait => Self::LpcWait,
+            PumpPause::GuiCopyoutPending => Self::GuiCopyoutPending,
+            PumpPause::Wall => Self::Wall,
+            PumpPause::Scheduler | PumpPause::GuiCopyoutReply => return Err(pause),
+        })
+    }
+}
+
+impl PumpPause {
+    /// Narrow a resumed Win32k pump's pause. An impossible pause means the channel
+    /// invariant above broke, so it fails fast rather than being given a status.
+    pub fn resumed(self) -> ResumePumpPause {
+        match ResumePumpPause::try_from(self) {
+            Ok(pause) => pause,
+            Err(pause) => panic!("resumed Win32k pump returned impossible pause {}", pause.name()),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "pump_pause_tests.rs"]
 mod tests;

@@ -211,10 +211,11 @@ pub(super) unsafe fn retain_capture_refused(
         status, b"provider-capture-refused");
 }
 
-/// #671: a legitimate pause whose owner is not implemented yet (root ingress #676, nested
-/// restore and child work #628). The returned pump keeps its pending status and its Reply in
-/// the same indeterminate terminal row as a refused capture: no delivery, replay or reuse.
-pub(super) unsafe fn retain_unowned_pause(
+/// #671: a resumed pump whose raw pump and Reply stay in the same indeterminate terminal row
+/// as a refused capture: no delivery, replay or reuse. A Wall is retained for good, because
+/// whether its Reply was delivered is unknown. The other pauses here wait for their owners:
+/// root ingress (#676), and nested restore and child work (#628).
+pub(super) unsafe fn retain_paused_pump(
     lane: nt_component_suspension::LaneHandle,
     reply_object: u64,
     key: nt_component_suspension::SuspensionKey,
@@ -222,12 +223,17 @@ pub(super) unsafe fn retain_unowned_pause(
     previous: PendingComponentDispatch,
     pump: spawn_hosts::PumpResult,
     channel: spawn_hosts::PumpChannel,
-    pause: nt_user_host::pump_pause::PumpPause,
+    pause: nt_user_host::pump_pause::ResumePumpPause,
 ) {
-    assert!(pump.pause() == pause, "a retained pause keeps its exact returned pump");
+    use nt_user_host::pump_pause::ResumePumpPause;
+    assert!(pump.pause() == pause.pause(), "a retained pause keeps its exact returned pump");
+    let reason: &[u8] = match pause {
+        ResumePumpPause::Wall => b"pump-wall",
+        _ => b"pump-pause-retained",
+    };
     let status = pump.status as u32;
-    retain_pump(lane, reply_object, key, owner, RetainedPump { previous, pump, channel, pause },
-        status, b"pump-pause-retained");
+    retain_pump(lane, reply_object, key, owner,
+        RetainedPump { previous, pump, channel, pause: pause.pause() }, status, reason);
 }
 
 unsafe fn retain_pump(
