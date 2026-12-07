@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
 static DELAY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -14,7 +15,7 @@ mod exec_handler {
 
 struct ExecNtHandler {
     interval: i64,
-    readable: bool,
+    fault: Option<u32>,
     reads: Cell<u32>,
     apc_result: Result<bool, u32>,
     apc_calls: u32,
@@ -22,14 +23,17 @@ struct ExecNtHandler {
 
 impl ExecNtHandler {
     fn new(interval: i64) -> Self {
-        Self { interval, readable: true, reads: Cell::new(0), apc_result: Ok(false), apc_calls: 0 }
+        Self { interval, fault: None, reads: Cell::new(0), apc_result: Ok(false), apc_calls: 0 }
     }
 
-    unsafe fn xas_read(&self, address: u64, bytes: &mut [u8]) -> bool {
+    /// The prepared reader: a refused page reports its exact status.
+    unsafe fn capture_user_u64(&mut self, address: u64) -> Result<u64, u32> {
         self.reads.set(self.reads.get() + 1);
-        if address != 0x1000 || !self.readable { return false; }
-        bytes.copy_from_slice(&self.interval.to_le_bytes());
-        true
+        if address != 0x1000 { return Err(STATUS_ACCESS_VIOLATION); }
+        match self.fault {
+            Some(status) => Err(status),
+            None => Ok(self.interval as u64),
+        }
     }
 
     unsafe fn try_deliver_current_user_apc(&mut self, status: u32) -> Result<bool, u32> {
@@ -44,7 +48,7 @@ mod delay_execution_capture;
 use delay_execution_capture::DelayExecutionCapture;
 
 #[test]
-fn invalid_interval_pointer_precedes_apc_and_preserves_access_violation() {
+fn invalid_interval_pointer_precedes_apc_and_reports_the_reader_status() {
     let _lock = TEST_LOCK.lock().unwrap();
     DELAY_TRACE_COUNT.store(0, Ordering::Relaxed);
     let mut handler = ExecNtHandler::new(-10_000);
@@ -52,9 +56,11 @@ fn invalid_interval_pointer_precedes_apc_and_preserves_access_violation() {
         DelayExecutionCapture::Immediate(STATUS_ACCESS_VIOLATION));
     assert_eq!((handler.reads.get(), handler.apc_calls), (0, 0));
 
-    handler.readable = false;
+    // A refused page reports the reader's own status (here a page-in failure), not a
+    // collapsed ACCESS_VIOLATION, so the syscall tail can park and reissue the call.
+    handler.fault = Some(STATUS_IN_PAGE_ERROR);
     assert_eq!(unsafe { handler.capture_delay_execution(&[1, 0x1000]) },
-        DelayExecutionCapture::Immediate(STATUS_ACCESS_VIOLATION));
+        DelayExecutionCapture::Immediate(STATUS_IN_PAGE_ERROR));
     assert_eq!((handler.reads.get(), handler.apc_calls), (1, 0));
     assert_eq!(DELAY_TRACE_COUNT.load(Ordering::Relaxed), 2);
 }

@@ -18,12 +18,18 @@ impl ExecNtHandler {
     pub(crate) unsafe fn capture_delay_execution(&mut self, args: &[u64]) -> DelayExecutionCapture {
         let alertable = nt_boolean_arg(args[0]);
         let interval_ptr = args[1];
-        let mut bytes = [0u8; 8];
-        if interval_ptr == 0 || !unsafe { self.xas_read(interval_ptr, &mut bytes) } {
-            DELAY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
-            return DelayExecutionCapture::Immediate(0xC000_0005);
-        }
-        let interval_100ns = i64::from_le_bytes(bytes);
+        let captured = if interval_ptr == 0 {
+            Err(0xC000_0005)
+        } else {
+            unsafe { self.capture_user_u64(interval_ptr) }
+        };
+        let interval_100ns = match captured {
+            Ok(interval) => interval as i64,
+            Err(status) => {
+                DELAY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+                return DelayExecutionCapture::Immediate(status);
+            }
+        };
         if alertable {
             match unsafe { self.try_deliver_current_user_apc(0x0000_00C0) } {
                 Ok(true) => return DelayExecutionCapture::Immediate(0x0000_00C0),

@@ -249,11 +249,8 @@ impl ExecNtHandler {
                 self.file_completion.set_signaled(route.file_id, false)?;
             }
             let payload = nt_io_manager::capture_set_information_payload(length, |buffer| {
-                if self.xas_read(input, buffer) {
-                    Ok(())
-                } else {
-                    Err(nt_status::NtStatus::ACCESS_VIOLATION)
-                }
+                self.capture_user_into(input, buffer)
+                    .map_err(|status| nt_status::NtStatus(status as i32))
             })
             .map_err(|status| status.raw() as u32)?;
             if position_capture {
