@@ -809,7 +809,7 @@ pub(crate) unsafe fn take_hosted_with(
     }
     let pending_receive = receive_child_pending();
     // A parked AddDevice serialises only its own devnode (#420); its turn admits these Calls.
-    if (crate::service_sec_image::root_queued_callback_exclusive_pending()
+    if (crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
             || crate::driver_launch::unsettled_queued_callback()) && !pending_receive {
         return Ok(None);
     }

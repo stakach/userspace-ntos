@@ -56,7 +56,12 @@ enum Turn { Next, Exit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QueuedCallbackPark { Retry, Turn(Turn) }
 struct Message { badge: u64, mi: u64, m0: u64, m1: u64, m2: u64, m3: u64 }
-struct Ingress { root_add_device_turn: Option<()>, root_queued_callback_turn: Vec<()>, fault_ep: u64 }
+struct ParkedTurns { add_device: Option<()> }
+impl ParkedTurns {
+    fn add_device(&self) -> Option<&()> { self.add_device.as_ref() }
+    fn queued_callbacks(&self) -> &[()] { &[] }
+}
+struct Ingress { parked_turns: ParkedTurns, fault_ep: u64 }
 struct ExecNtHandler;
 struct ParkedRootAddDevicePermit;
 impl ParkedRootAddDevicePermit {
@@ -101,12 +106,12 @@ static LOCAL: Local = Local { reply_main_slot: AtomicU64::new(QUERY_REPLY) };
 fn local() -> &'static Local { &LOCAL }
 
 fn trace_retained_settlement_wait(_: bool, _: bool) {}
-fn queued_callback_turn_can_park(_: &[()]) -> bool { false }
+fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { false }
 unsafe fn park_queued_callback_root_receive(
     _: &mut Message, _: &mut Ingress, _: &mut ExecNtHandler,
     _: &mut LoopExit, _: &mut bool, _: bool,
 ) -> QueuedCallbackPark { panic!("AddDevice owns this wait") }
-fn prepare_parked_add_device_receive(_: &mut Option<()>) -> bool { true }
+fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { true }
 
 pub(crate) mod runtime {
     pub(crate) unsafe fn defer_hosted_delivery(reply: u64, badge: u64) -> Result<(), ()> {
@@ -166,7 +171,7 @@ const CASES: &str = r#"
 fn row() -> (Message, Ingress, ExecNtHandler, LoopExit, bool) {
     (Message { badge: QUERY_BADGE, mi: (7 << 12) | 8, m0: QUERY_SSN,
         m1: 0, m2: 0, m3: 0 },
-     Ingress { root_add_device_turn: Some(()), root_queued_callback_turn: Vec::new(), fault_ep: 10 },
+     Ingress { parked_turns: ParkedTurns { add_device: Some(()) }, fault_ep: 10 },
      ExecNtHandler, LoopExit { stop: 0, stop_ssn: 0, reason: None }, false)
 }
 

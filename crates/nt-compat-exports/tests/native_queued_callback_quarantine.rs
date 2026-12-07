@@ -11,6 +11,9 @@ use std::process::Command;
 const QUEUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
+const PARKED: &str =
+    include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const MODEL: [&str; 4] = [
     include_str!("../../nt-component-suspension/src/hosted_work_queue_claim.rs"),
     include_str!("../../nt-component-suspension/src/root_child_turn.rs"),
@@ -109,14 +112,26 @@ const QUEUE_ITEMS: &[&str] = &[
 ];
 
 const SERVICE_ITEMS: &[&str] = &[
-    "type RootQueuedCallbackTurn",
-    "static ROOT_QUEUED_CALLBACK_EXCLUSIVE",
-    "static ROOT_QUEUED_CALLBACK_RETRY_DEADLINE",
     "enum ConnectPumpSettlement",
     "enum FilePumpTurn",
-    "unsafe fn settle_parked_queued_callback_turn(",
     "unsafe fn settle_queued_callback_turn(",
     "unsafe fn settle_queued_callbacks(",
+];
+
+/// The words the parked-turn owner publishes in the executor-local block.
+const LOCAL_ITEMS: &[&str] = &["pub(crate) struct ParkedTurnSignals", "impl ParkedTurnSignals"];
+
+/// The parked-turn owner's queued-callback state and settlement.
+const PARKED_ITEMS: &[&str] = &[
+    "pub(super) type RootAddDeviceTurn",
+    "pub(super) type RootQueuedCallbackTurn",
+    "pub(crate) struct ParkedTurnSnapshot",
+    "pub(crate) fn parked_turn_snapshot(",
+    "pub(super) struct ParkedTurns",
+    "impl ParkedTurns",
+    "fn publish_queued_callback_retry(",
+    "fn lower_queued_callback_fence(",
+    "pub(super) unsafe fn settle_parked_queued_callback_turn(",
 ];
 
 #[test]
@@ -134,6 +149,14 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     }
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
+        fixture.push('\n');
+    }
+    for declaration in LOCAL_ITEMS {
+        fixture.push_str(&item(LOCAL, declaration));
+        fixture.push('\n');
+    }
+    for declaration in PARKED_ITEMS {
+        fixture.push_str(&item(PARKED, declaration));
         fixture.push('\n');
     }
     fixture.push_str(CASES);
@@ -294,6 +317,16 @@ unsafe fn trace_queued_callback_root_failure(
 ) {
     log(format!("root-failure:{stage}"));
 }
+
+/// The parked-turn owner also holds an AddDevice turn, unused by these cases.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RootAddDeviceOwner {}
+pub mod nt_driver_start {
+    pub use crate::nt_component_suspension::RootChildTurn as AddDeviceRootTurn;
+}
+struct ExecutorLocal { parked_turns: ParkedTurnSignals }
+static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: ParkedTurnSignals::new() };
+fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
 "#;
 
 const MODEL_STUBS: &str = r#"
@@ -349,8 +382,8 @@ fn reset() {
     }
     LOG.lock().unwrap().clear();
     OUT.lock().unwrap().clear();
-    ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(false, Ordering::Release);
-    ROOT_QUEUED_CALLBACK_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
+    local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
+    local().parked_turns.queued_callback_retry_deadline.store(u64::MAX, Ordering::Release);
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
 }
@@ -372,14 +405,14 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
     unsafe {
         let selector = park(Q, 11, 79);
         // The root took this callback's turn and deferred an unrelated Call behind it.
-        let mut turns: Vec<RootQueuedCallbackTurn> = Vec::new();
+        let mut parked = ParkedTurns::new();
         let mut turn = RootQueuedCallbackTurn::new(selector);
         turn.retain_ingress(selector, vec![
             spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress { reply: 5 },
         ]).unwrap();
         assert!(watch_queued_callback_root_retirement(selector));
-        turns.push(turn);
-        ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(true, Ordering::Release);
+        parked.push_queued_callback(turn);
+        assert!(parked_turn_snapshot().queued_callback_exclusive);
 
         NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
         let settlement = settle_queued_callbacks();
@@ -415,9 +448,9 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
         assert!(out.contains(&expected), "{out}");
 
         // Its root turn ends; deferred Calls stay with ingress; exclusivity clears.
-        assert!(settle_parked_queued_callback_turn(&mut turns));
-        assert!(turns.is_empty(), "a quarantined claim no longer owns a root turn");
-        assert!(!ROOT_QUEUED_CALLBACK_EXCLUSIVE.load(Ordering::Acquire));
+        assert!(settle_parked_queued_callback_turn(&mut parked));
+        assert!(parked.queued_callbacks().is_empty(), "a quarantined claim no longer owns a root turn");
+        assert!(!parked_turn_snapshot().queued_callback_exclusive);
         assert!(queued_callback_root_watch_present_for(selector),
             "the claim stays watched, so no terminal ACK can retire it");
 

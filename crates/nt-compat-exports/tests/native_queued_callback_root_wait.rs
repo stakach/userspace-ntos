@@ -120,12 +120,6 @@ fn queued_wait_acks_the_current_notification_and_arms_a_retry_before_receive() {
         notify.contains("ack_parked_queued_callback_retry_timer()"),
         "the current timer badge must be ACKed before another blocking Receive"
     );
-    let prepare = function_body(SERVICE, "unsafe fn prepare_parked_queued_callback_receive(");
-    assert!(
-        prepare.contains("delay_timer_program(")
-            && prepare.contains("DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY"),
-        "an empty child observation needs its own bounded wake source"
-    );
 }
 
 #[test]
@@ -193,44 +187,16 @@ fn productive_queue_budget_yields_without_disabling_its_provider() {
 }
 
 #[test]
-fn nested_callback_wait_uses_a_lifo_stack_of_exact_root_turns() {
-    let root = SERVICE.split_once("fn ready_flat_root_add_device(")
-        .expect("root callback ownership").0;
-    assert!(
-        root.contains("root_queued_callback_turn: Vec<RootQueuedCallbackTurn>"),
-        "callback B may await a child while callback A retains its own Reply and ingress"
-    );
-    let park = function_body(SERVICE, "unsafe fn ensure_queued_callback_root_turn(");
-    assert!(
-        park.contains("current.push(turn)")
-            && park.contains("current.last()")
-            && park.contains("queued_callback_newer_root_child"),
-        "only the newest exact callback may own the active root wait"
-    );
-    let settle = function_body(SERVICE, "unsafe fn settle_parked_queued_callback_turn(");
-    assert!(
-        settle.contains(".pop()") && settle.contains(".last()"),
-        "settling B must reveal A without dropping A's retained ingress"
-    );
-}
-
-#[test]
 fn selected_child_transfer_requires_the_same_admission_key_as_import() {
     let transfer = function_body(INGRESS, "pub(crate) unsafe fn deferred_queued_ingress_selected(");
     assert!(transfer.contains("receive.barrier.admission_key() == call.admission_key()"),
         "a stale Receive barrier cannot release the callback's exact deferred Call ticket");
 }
 
-#[test]
-fn deferred_call_ticket_is_attached_only_to_its_selected_callback() {
-    let retain = function_body(SERVICE, "unsafe fn retain_parked_queued_callback_ingress(");
-    assert!(retain.contains("turn.owner() != permit.0"),
-        "a newly selected callback cannot put its Call ticket on an older stack turn");
-}
-
 // Behaviour of the owner advance and claim-keyed retirement is proven on the host by
-// nt-component-suspension's queued_callback_selector_advance tests. This fixes only the
-// native wiring: where the witness is refreshed and what the watch storage can be keyed on.
+// nt-component-suspension's queued_callback_selector_advance tests, and the root turn's
+// refresh by native_parked_turn_owner. This fixes only the queue's native wiring: what the
+// watch storage can be keyed on and which identity may replace a witness.
 #[test]
 fn refreshed_reply_continues_the_claims_root_turn_and_retirement_watch() {
     assert!(
@@ -254,27 +220,5 @@ fn refreshed_reply_continues_the_claims_root_turn_and_retirement_watch() {
             && refreshed.contains("physical != owner.physical")
             && refreshed.contains("claim: owner.claim"),
         "only the same row generation's authenticated current identity may replace a witness"
-    );
-    let refresh = function_body(SERVICE, "unsafe fn refresh_queued_callback_turn_witness(");
-    assert!(
-        refresh.contains("queued_callback_refreshed_selector(retired)")
-            && refresh.contains("turn.advance_owner(retired, current)"),
-        "the retained turn follows its own claim through the typed owner advance"
-    );
-    let park = function_body(SERVICE, "unsafe fn ensure_queued_callback_root_turn(");
-    let settle = park.find("settle_parked_queued_callback_turn(current)").expect("settle");
-    let refresh = park.find("refresh_queued_callback_turn_witness(turn)").expect("refresh");
-    let same = park.find("turn.owner() == permit.0").expect("same owner");
-    let newer = park.find("queued_callback_newer_root_child").expect("newer child proof");
-    let watch = park.find("watch_queued_callback_root_retirement").expect("new watch");
-    assert!(
-        settle < refresh && refresh < same && same < newer && newer < watch,
-        "a refreshed Reply must be recognised as the same owner before a second turn or watch"
-    );
-    let prepare = function_body(SERVICE, "unsafe fn prepare_parked_queued_callback_receive(");
-    assert!(
-        prepare.find("refresh_queued_callback_turn_witness(turn)").expect("refresh")
-            < prepare.find("if selector == owner").expect("exact action"),
-        "the blocking receive must compare the selected action with the refreshed witness"
     );
 }

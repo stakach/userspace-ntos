@@ -58,7 +58,6 @@ fn retained_settlement_wait_has_no_exit_and_add_device_owns_it() {
     // The add-device turn owns the root while it is present: never the queued-callback park.
     let add_device = wait.find("prepare_parked_add_device_receive(").unwrap();
     let queued = wait.find("queued_callback_turn_can_park(").unwrap();
-    assert!(wait[..queued].contains("ingress.root_add_device_turn.is_none()"));
     assert!(queued < add_device);
     assert!(wait.contains("receive("), "the root waits for its next event");
 }

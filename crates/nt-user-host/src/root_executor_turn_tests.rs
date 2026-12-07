@@ -3,7 +3,8 @@
 
 use crate::process_identity::{ProcessGeneration, ProcessIdentity};
 use crate::root_executor_turn::{
-    RootArrivalOwner, RootCallResult, RootCallSettlement, RootExecutorTurn, RootTurnCompletion,
+    DriverTurnKey, DriverTurnOwner, RootArrivalOwner, RootCallResult, RootCallSettlement,
+    RootExecutorTurn, RootTurnCompletion, RootTurnError,
 };
 use crate::root_handoff_readmission::HandoffKey;
 use crate::thread_binding::ThreadBinding;
@@ -469,6 +470,93 @@ fn parked_yield_requires_exact_durable_park_for_the_same_wait() {
         panic!("matching park must keep the arrival owned")
     };
     assert_eq!(owner.held_payload().key(), key);
+    assert_eq!(owner.reply_identity(), reply);
+    assert_eq!(table.running(), None);
+    assert_eq!(
+        table.state(executor),
+        Ok(nt_component_suspension::ExecutorState::Parked(wait))
+    );
+    let _ = token;
+}
+
+/// A queued-callback turn: a queue claim (slot, generation) and the provider's Reply.
+struct QueueClaimTurn {
+    claim: (u32, u64),
+    reply: RootReplyIdentity,
+}
+
+impl DriverTurnOwner for QueueClaimTurn {
+    type Claim = (u32, u64);
+    fn claim(&self) -> (u32, u64) {
+        self.claim
+    }
+    fn provider_reply(&self) -> RootReplyIdentity {
+        self.reply
+    }
+    fn resume_cause(&self) -> ExecutorResume {
+        ExecutorResume::Unrouted
+    }
+}
+
+#[test]
+fn driver_turn_parks_its_provider_reply_without_a_hosted_caller() {
+    let mut replies = RootReplySlotTable::new(2).unwrap();
+    let reply = replies.insert_used(83).unwrap();
+    let other_reply = replies.insert_used(93).unwrap();
+    let key = DriverTurnKey((4, 9));
+    let (wait, other_dispatch) = two_waits_same_route();
+    let (mut table, run) = one_idle_executor();
+    let executor = run.executor();
+    let owner = QueueClaimTurn { claim: (4, 9), reply };
+    // A later generation of the same slot is another claim.
+    let run = match RootExecutorTurn::new(run, DriverTurnKey((4, 10)), reply, owner) {
+        Err((RootTurnError::WrongArrival, run, _)) => run,
+        _ => panic!("another claim generation cannot take this turn"),
+    };
+    let owner = QueueClaimTurn { claim: (4, 9), reply };
+    let mut turn = match RootExecutorTurn::new(run, key, reply, owner) {
+        Ok(turn) => turn,
+        Err(_) => panic!("valid driver turn"),
+    };
+    assert_eq!(
+        turn.try_call(key, other_reply, ExecutorResume::Unrouted, |_, _, _| {
+            panic!("a foreign provider Reply cannot enter the executor")
+        }),
+        Err(RootTurnError::WrongObservation)
+    );
+    turn.try_call(key, reply, ExecutorResume::Unrouted, |_, _, _| {
+        RootCallResult::Returned {
+            executor,
+            yielded: ExecutorYield::Parked(wait),
+        }
+    })
+    .unwrap();
+    // An acknowledgement is not a durable park, and another dispatch is not this wait.
+    let ack = unsafe { RootCallSettlement::reply_acknowledged_from_native(key, reply) };
+    let (_, turn) = match turn.finish(&mut table, Some(ack)) {
+        Err(refused) => refused,
+        Ok(_) => panic!("a parked yield needs a durable park"),
+    };
+    let stale = unsafe { RootCallSettlement::durably_parked_from_native(key, reply, other_dispatch) };
+    let (_, turn) = match turn.finish(&mut table, Some(stale)) {
+        Err(refused) => refused,
+        Ok(_) => panic!("another dispatch cannot park this turn"),
+    };
+    let foreign = unsafe { RootCallSettlement::durably_parked_from_native(key, other_reply, wait) };
+    let (_, turn) = match turn.finish(&mut table, Some(foreign)) {
+        Err(refused) => refused,
+        Ok(_) => panic!("another Reply cannot park this turn"),
+    };
+    assert_eq!(table.running(), Some(executor));
+    let park = unsafe { RootCallSettlement::durably_parked_from_native(key, reply, wait) };
+    let RootTurnCompletion::Parked { token, owner } = (match turn.finish(&mut table, Some(park)) {
+        Ok(completion) => completion,
+        Err(_) => panic!("the exact durable park releases the run"),
+    }) else {
+        panic!("a parked driver turn keeps its owner")
+    };
+    assert_eq!(owner.key(), key);
+    assert_eq!(owner.held_payload().claim, (4, 9));
     assert_eq!(owner.reply_identity(), reply);
     assert_eq!(table.running(), None);
     assert_eq!(

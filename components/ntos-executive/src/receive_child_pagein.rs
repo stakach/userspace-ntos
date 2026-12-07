@@ -12,8 +12,8 @@ use crate::*;
 /// Deferral needs the ordinary root receive. An exclusive AddDevice, queued-callback or
 /// registry-journal root owns its own timer and notification protocol instead.
 pub(crate) unsafe fn deferral_admitted() -> bool {
-    !service_sec_image::root_add_device_exclusive_pending()
-        && !service_sec_image::root_queued_callback_exclusive_pending()
+    !service_sec_image::parked_turn_snapshot().add_device_exclusive
+        && !service_sec_image::parked_turn_snapshot().queued_callback_exclusive
         && !driver_launch::unsettled_queued_callback()
         && !writable_fs::volume_owner::owns_volume()
 }

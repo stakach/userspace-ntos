@@ -110,8 +110,8 @@ pub(crate) unsafe fn trace_source_selected_resume_snapshot(
     let deadline = (&*core::ptr::addr_of!(WAKE)).next_deadline();
     let gates = u64::from(handler.is_null() || !runtime_ready(handler))
         | (u64::from(is_running()) << 1)
-        | (u64::from(super::root_add_device_exclusive_pending()) << 2)
-        | (u64::from(super::root_queued_callback_exclusive_pending()) << 3)
+        | (u64::from(super::parked_turn_snapshot().add_device_exclusive) << 2)
+        | (u64::from(super::parked_turn_snapshot().queued_callback_exclusive) << 3)
         | (u64::from(crate::driver_launch::unsettled_queued_callback()) << 4)
         | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5)
         | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()) << 6);
@@ -876,8 +876,8 @@ fn report_retained(status: u32) {
 pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
     if !runtime_ready(handler)
         || is_running()
-        || super::root_add_device_exclusive_pending()
-        || super::root_queued_callback_exclusive_pending()
+        || super::parked_turn_snapshot().add_device_exclusive
+        || super::parked_turn_snapshot().queued_callback_exclusive
         || crate::driver_launch::unsettled_queued_callback()
         || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
         || crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
@@ -885,8 +885,8 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         trace_selected_resume_gate(b"outer-entry-gated",
             u64::from(!runtime_ready(handler))
                 | (u64::from(is_running()) << 1)
-                | (u64::from(super::root_add_device_exclusive_pending()) << 2)
-                | (u64::from(super::root_queued_callback_exclusive_pending()) << 3)
+                | (u64::from(super::parked_turn_snapshot().add_device_exclusive) << 2)
+                | (u64::from(super::parked_turn_snapshot().queued_callback_exclusive) << 3)
                 | (u64::from(crate::driver_launch::unsettled_queued_callback()) << 4)
                 | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5)
                 | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()) << 6));

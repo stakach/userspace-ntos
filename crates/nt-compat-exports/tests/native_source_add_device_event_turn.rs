@@ -1,20 +1,9 @@
 //! A parked AddDevice parent owns the root ingress boundary until exact settlement.
 
-const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
-const RESUME: &str = include_str!("../../../components/ntos-executive/src/component_resume.rs");
 const TIMER: &str = include_str!("../../../components/ntos-executive/src/timer_deadline.rs");
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
 const PNP: &str = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
-
-#[test]
-fn central_receive_defers_unrelated_calls_but_allows_exact_selected_child() {
-    let receive = INGRESS.split_once("pub(crate) unsafe fn receive(").unwrap().1;
-    assert!(receive.contains("!crate::service_sec_image::root_add_device_exclusive_pending()"),
-        "autonomous ingress must not bypass the parked parent");
-    let outer = RESUME.split_once("pub(super) unsafe fn run_outer(").unwrap().1;
-    assert!(outer.contains("root_add_device_exclusive_pending()"));
-}
 
 #[test]
 fn parked_timer_ack_preserves_other_due_owners_until_bank_release() {
