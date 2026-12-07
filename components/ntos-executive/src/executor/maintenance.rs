@@ -1000,6 +1000,14 @@ pub(super) unsafe fn maintain(
         (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
         return ControlFlow::Break(Turn::Next);
     }
+    // A START the AddDevice turn deferred is due once the turn is released (#658). Redrive it
+    // now: the event that ended the turn may be the last one before an idle receive.
+    if take_deferred_start_wake() {
+        let _ = pump_hosted_io_and_redrive_driver_starts(
+            driver_launch::drain_hosted_driver_dpcs(),
+            &mut nt_handler,
+        );
+    }
     if root_event_consumed {
         // The parked ACK-only timer deliberately retained unrelated due owners. The
         // AddDevice bank has now settled, so restore their ordinary shared one-shot before

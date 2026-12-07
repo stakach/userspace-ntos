@@ -994,6 +994,9 @@ impl OwnedHostedPnpStartBatch {
     unsafe fn drive_inner(&mut self, pump_before_observe: bool,
         flat_root_add_device_permit: bool) -> OwnedHostedPnpStartProgress {
         let _active_drive = ActiveHostedStartBatchDrive::enter();
+        // Only the flat-root AddDevice phase drives the parked turn owner's batch (#658).
+        let _admission_drive =
+            crate::service_sec_image::StartAdmissionDrive::enter(flat_root_add_device_permit);
         let mut flat_root_add_device_permit = flat_root_add_device_permit;
         if self.fenced_add_device.is_some() {
             return OwnedHostedPnpStartProgress::OwnershipLost(HostedPnpStartBatchFailure {
@@ -1155,9 +1158,12 @@ impl OwnedHostedPnpStartBatch {
             }
             if let Some(pending) = self.pending_grant_admission.take() {
                 let mut pending = pending;
-                if defer_unrelated_start_during_native_drain(
-                    pending.resource_plan.is_boot_storage_controller(),
-                ) {
+                // Decided before the boot controller's irreversible handoff below.
+                if start_waits_for_add_device_turn()
+                    || defer_unrelated_start_during_native_drain(
+                        pending.resource_plan.is_boot_storage_controller(),
+                    )
+                {
                     self.pending_grant_admission = Some(pending);
                     return OwnedHostedPnpStartProgress::AwaitingCompletion;
                 }
@@ -1421,6 +1427,13 @@ impl OwnedHostedPnpStartBatch {
             }
         }
     }
+}
+
+/// A parked AddDevice turn keeps every other devnode's START unentered (#658). The parked-turn
+/// owner decides; a deferred START waits in `pending_grant_admission` for the turn's release.
+fn start_waits_for_add_device_turn() -> bool {
+    crate::service_sec_image::start_device_admission()
+        == nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn
 }
 
 fn defer_unrelated_start_during_native_drain(exact_boot_controller: bool) -> bool {
@@ -3182,6 +3195,13 @@ unsafe fn start_filtered_devnode(
     options: HostedPnpStartOptions,
     report: &mut HostedPnpStartReport,
 ) -> HostedPnpDevnodeProgress {
+    if start_waits_for_add_device_turn() {
+        return HostedPnpDevnodeProgress::GrantAdmissionPending {
+            device_id,
+            resource_plan,
+            filtered_requirements: filtered_resource_requirements,
+        };
+    }
     if let PreparedHostedResourcePlan::AcceptedBusNoResources { provider, child } = &resource_plan {
         if let Err(status) = driver_launch::validate_hosted_accepted_unidentified_bus_no_resources(
             instance_id, device_id, *provider, *child,

@@ -24,12 +24,14 @@ mod loop_state;
 pub(crate) mod parked_turns;
 pub(crate) use parked_turns::{
     parked_turn_snapshot, root_add_device_retry_wake_due, root_queued_callback_retry_wake_due,
+    start_device_admission, StartAdmissionDrive,
 };
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
     prepare_parked_queued_callback_receive, queued_callback_turn_can_park,
     note_queued_callback_turn_admission, release_root_add_device_turn,
-    settle_parked_queued_callback_turn, ParkedTurns, RootAddDeviceTurn, RootQueuedCallbackTurn,
+    settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns, RootAddDeviceTurn,
+    RootQueuedCallbackTurn,
 };
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
 #[path = "executor/receive.rs"]

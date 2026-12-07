@@ -361,7 +361,76 @@ pub(super) struct ChildWorkPhysicalIdentity {
     pub(super) shared_va: u64,
 }
 
+/// What holds a retained continuation whose retry was refused with no effect (#658). A
+/// read-only receipt: it names the blocker, and grants nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetryRefusalOwner {
+    /// A parent's nested restore ticket has not been restored yet.
+    NestedTicket,
+    /// Another dispatch owns execution: a lane is running, or the route has no receive owner.
+    Execution,
+    /// The exact physical projection holds the route.
+    Projection,
+    /// Another running lane deferred this receive.
+    Lane,
+    /// A parked service wait is not yet acknowledged.
+    ServiceWait,
+    /// The win32k page is busy.
+    Page,
+    /// The continuation is fenced; no retry can succeed.
+    Unretryable,
+    /// None of the above.
+    Unclassified,
+}
+
+impl RetryRefusalOwner {
+    pub(crate) const fn label(self) -> &'static [u8] {
+        match self {
+            Self::NestedTicket => b"nested-ticket",
+            Self::Execution => b"execution",
+            Self::Projection => b"projection",
+            Self::Lane => b"lane",
+            Self::ServiceWait => b"service-wait",
+            Self::Page => b"page",
+            Self::Unretryable => b"unretryable",
+            Self::Unclassified => b"unclassified",
+        }
+    }
+}
+
 impl HostedPumpRestore {
+    /// Classify why a retry of this retained continuation was refused. Read-only.
+    pub(crate) unsafe fn retry_refusal_owner(&self) -> RetryRefusalOwner {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        use RetryRefusalOwner as Owner;
+        let lane_running = || runtime::running_lane().is_some();
+        match self {
+            Self::ChildWorkPending(pending) if !pending.retryable => Owner::Unretryable,
+            Self::ChildWorkPending(pending)
+                if !pending.inner_restored || !pending.outer_restored => Owner::NestedTicket,
+            Self::ChildWorkPending(pending) if pending.waiting_on_execution() => Owner::Execution,
+            Self::ChildWorkPending(pending) if pending.waiting_on_projection() => Owner::Projection,
+            Self::ChildWorkPending(pending) if pending.deferred_running.is_some() => Owner::Lane,
+            Self::SchedulerYieldRetained(pending) if !pending.retryable() => Owner::Unretryable,
+            Self::SchedulerYieldRetained(pending) if pending.waiting_for_projection =>
+                Owner::Projection,
+            Self::SchedulerYieldRetained(pending) if pending.waiting_for_page => Owner::Page,
+            Self::SchedulerYieldRetained(pending) if pending.lane_running() => Owner::Execution,
+            Self::SchedulerYieldRetained(pending)
+                if matches!(pending.entered.step, SchedulerYieldStep::Restore(_)) =>
+                Owner::NestedTicket,
+            Self::ParkedDispatchWait(pending) if !pending.ready() =>
+                if lane_running() { Owner::Execution } else { Owner::ServiceWait },
+            Self::NestedAcknowledgedWait(pending) if !pending.retryable => Owner::Unretryable,
+            Self::NestedAcknowledgedWait(pending) if !pending.ready() =>
+                if lane_running() { Owner::Execution } else { Owner::ServiceWait },
+            Self::Retained { retryable: true, .. } => Owner::NestedTicket,
+            Self::Retained { retryable: false, .. } | Self::ChildWorkQuarantined { .. } =>
+                Owner::Unretryable,
+            _ => Owner::Unclassified,
+        }
+    }
+
     pub(crate) fn deferred_running_lane(&self) -> Option<DeferredRunningLane> {
         match self {
             Self::ChildWorkPending(pending) if pending.retryable => pending.deferred_running,
