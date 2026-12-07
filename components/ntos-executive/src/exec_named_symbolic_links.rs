@@ -22,16 +22,10 @@ impl ExecNtHandler {
             Ok(captured) => captured,
             Err(status) => return status,
         };
-        let Some(path) = captured.path() else {
-            return 0xC000_0033;
-        };
-        let permanent = captured.attributes & OBJ_PERMANENT != 0;
-        let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
-            Ok(resolved) => resolved,
-            Err(status) => return status,
-        };
+        // Capture each caller buffer once, through the prepared reader, before any other work
+        // (#656): a stale read of SMSS's target failed its DosDevices links.
         let transient_scope = allocator::enter_transient();
-        let target16 = match self.read_unicode_string16(tgt) {
+        let target16 = match self.capture_user_unicode_string16(self.pi, tgt) {
             Ok(target) => target,
             Err(status) => return status,
         };
@@ -45,6 +39,14 @@ impl ExecNtHandler {
         }
         drop(target16);
         drop(transient_scope);
+        let Some(path) = captured.path() else {
+            return 0xC000_0033;
+        };
+        let permanent = captured.attributes & OBJ_PERMANENT != 0;
+        let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
+            Ok(resolved) => resolved,
+            Err(status) => return status,
+        };
         let mut absolute_link = [0u8; NAMED_OBJECT_PATH_CAP];
         let Some(absolute_link_len) =
             self.object_namespace_absolute_name_into(root_idx, path, &mut absolute_link)
@@ -204,7 +206,7 @@ impl ExecNtHandler {
             }
         }
         print_str(b" target=");
-        match self.read_unicode_string16(args[3]) {
+        match self.capture_user_unicode_string16(self.pi, args[3]) {
             Ok(target) => {
                 for unit in target.iter() {
                     let byte = if *unit < 0x80 { *unit as u8 } else { b'?' };
