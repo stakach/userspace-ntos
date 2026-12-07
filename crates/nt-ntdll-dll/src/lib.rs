@@ -75,6 +75,9 @@ pub mod source_declared_stubs;
 /// Bounds-checked CRT string helpers exported by the released DLL.
 pub mod safe_strings;
 
+/// Bounded CRT path composition and case conversions.
+pub mod crt_path_case;
+
 /// Bounded CRT integer conversions and UTF-16 64-bit integer parsers.
 pub mod crt_integer;
 
@@ -83,6 +86,9 @@ pub mod crt_math;
 pub mod crt_printf_safe;
 pub mod crt_scan;
 pub mod crt_state;
+
+/// Raw-array CRT sorting and binary search, plain and secure.
+pub mod crt_sort;
 
 /// Intrusive dynamic hash-table ABI with process-heap-owned buckets.
 pub mod hash_table;
