@@ -13,12 +13,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.ci_kvm_interaction import (DEFAULT_SCRIPT, SHELL_READY_SECONDS,
-                                        InteractionRunner, load_script, parse_script)
+from scripts.ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
+                                        parse_script)
+from scripts.ci_kvm_ppm import read_ppm
+from scripts.ci_kvm_shell_ready import (SHELL_CONSOLE_BODY_CROP, SHELL_CONSOLE_TITLE_CROP,
+                                       SHELL_ICON_CROP, SHELL_READY_SECONDS,
+                                       prove_shell_ready, shell_frames_stable)
 from scripts.ci_kvm_verdict import InteractionOutcome, boot_verdict
-from scripts.ci_kvm_visual_proof import (SHELL_CONSOLE_BODY_CROP, SHELL_CONSOLE_TITLE_CROP,
-                                         SHELL_ICON_CROP, prove_shell_ready, read_ppm,
-                                         shell_frames_stable)
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "shell_ready_47830493355"

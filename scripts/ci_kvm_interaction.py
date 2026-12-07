@@ -22,12 +22,14 @@ try:
                                 SEARCH_RADIUS, busy_cursor_near_target,
                                 cursor_is_at_target, prove_moved_hover_arrow,
                                 prove_stable_hover_arrow)
+    from .ci_kvm_shell_ready import SHELL_READY_POLL_SECONDS, SHELL_READY_SECONDS
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
                                SEARCH_RADIUS, busy_cursor_near_target,
                                cursor_is_at_target, prove_moved_hover_arrow,
                                prove_stable_hover_arrow)
+    from ci_kvm_shell_ready import SHELL_READY_POLL_SECONDS, SHELL_READY_SECONDS
 
 
 DEFAULT_SCRIPT = Path(__file__).with_name("kvm_interaction_steps.json")
@@ -109,11 +111,13 @@ class Script:
     settle_seconds: float
     steps: tuple
     # "seal" starts on the desktop seal; "idle" waits until the sealed guest first goes idle,
-    # which is after Explorer's RunOnce work and its desktop window exist.
+    # which is after Explorer's RunOnce work and its desktop window exist; "shell" starts on
+    # the seal but holds the first step until the shell visibly finished starting (#666).
     arm: str = "seal"
 
 
-ARM_MODES = ("seal", "idle")
+ARM_MODES = ("seal", "idle", "shell")
+SHELL_READY_PREFIX = "native-kvm-interact-00-shell-ready"
 
 
 def _seconds(value, field):
@@ -390,7 +394,7 @@ class InteractionRunner:
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
                  search_surface=None, search_hover=None, search_pointer_masked=None,
-                 focus_observer_ready=None):
+                 focus_observer_ready=None, shell_ready=None, shell_stable=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -412,6 +416,13 @@ class InteractionRunner:
         self.search_hover = search_hover
         self.search_pointer_masked = search_pointer_masked
         self.focus_observer_ready = focus_observer_ready
+        # shell_ready(name) proves one frame; shell_stable(before, after) compares two.
+        self.shell_ready = shell_ready
+        self.shell_stable = shell_stable
+        self.shell_ready_seconds = None
+        self._shell_waiting = False
+        self._shell_probe = 0
+        self._shell_ready_frame = None
         self.focus_observer_wait_since = None
         self.focus_observer_admitted = False
         self.search_result_reference = None
@@ -451,12 +462,66 @@ class InteractionRunner:
     def arm(self, now):
         if not self.armed:
             self.armed_at = now
-            self.next_at = now + self.script.settle_seconds
+            self._shell_waiting = self.script.arm == "shell"
+            # The settle follows visible shell readiness when the script waits for it.
+            self.next_at = now if self._shell_waiting else now + self.script.settle_seconds
             self._record({"event": "armed", "settle_seconds": self.script.settle_seconds})
+
+    def _await_shell(self, now, shots):
+        """Probe until two stable frames show a ready shell, or fail at the bound."""
+        if self.shell_ready is None or self.shell_stable is None:
+            self._fail_shell("shell readiness has no visual check")
+            return
+        self._shell_probe += 1
+        name = f"{SHELL_READY_PREFIX}-{self._shell_probe:02d}.ppm"
+        shots.append(name)
+        try:
+            self.capture(name)
+            frame_at = self.clock()
+            self._record({"event": "screenshot", "name": "shell-ready", "file": name})
+            proof = self.shell_ready(name)
+            stable = (proof.passed and not proof.fatal and self._shell_ready_frame is not None
+                      and self.shell_stable(self._shell_ready_frame, name))
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            self._fail_shell(f"shell readiness probe failed: {error}")
+            return
+        seconds = round(frame_at - self.armed_at, 2)
+        self._record({"event": "shell-probe", "attempt": self._shell_probe, "file": name,
+                      "passed": proof.passed, "stable": stable, "error": proof.error,
+                      "ocr_text": proof.ocr_text, "image_sha256": proof.image_sha256,
+                      "seconds_after_seal": seconds})
+        if proof.fatal:
+            self._fail_shell(proof.error, proof)
+            return
+        if stable and seconds <= SHELL_READY_SECONDS:
+            self._shell_waiting = False
+            self.shell_ready_seconds = seconds
+            self.checkpoints["shell-ready"] = proof
+            self._record({"event": "shell-ready", "file": name, "shell_ready_seconds": seconds})
+            self.next_at = now + self.script.settle_seconds
+            return
+        self._shell_ready_frame = name if proof.passed else None
+        if seconds >= SHELL_READY_SECONDS:
+            self._fail_shell(f"Explorer shell not ready {SHELL_READY_SECONDS}s after seal "
+                             f"(guest latency): {proof.error or 'shell frames still changing'}",
+                             proof)
+            return
+        self.next_at = now + SHELL_READY_POLL_SECONDS
+
+    def _fail_shell(self, error, proof=None):
+        self.failures += 1
+        self.halted = True
+        self.last_failure = {"step": 0, "name": "shell-ready", "what": "shell readiness",
+                             "error": error}
+        self._record({"event": "error", **self.last_failure})
+        if proof is not None:
+            self.checkpoints["shell-ready"] = replace(proof, passed=False, error=error)
 
     def advance(self, now):
         """Run every phase that is due; return the names of screenshots attempted."""
         shots = []
+        if self._shell_waiting and self.in_progress and now >= self.next_at:
+            self._await_shell(now, shots)
         while self.in_progress and now >= self.next_at:
             step = self.script.steps[self.index]
             if not self.acted:
