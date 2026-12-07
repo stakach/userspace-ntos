@@ -2284,53 +2284,6 @@ unsafe fn client_copyout_mapped_impl(
     }
     true
 }
-/// Read a UTF-16LE UNICODE_STRING (given its byte Length + Buffer VA) from smss into a UTF-16
-/// code-unit Vec. Caps at 1024 code units. Empty on any copyin failure.
-pub(crate) unsafe fn smss_read_unicode(buffer_va: u64, byte_len: u16) -> alloc::vec::Vec<u16> {
-    let n = ((byte_len as usize) / 2).min(1024);
-    let mut out = alloc::vec::Vec::with_capacity(n);
-    for i in 0..n {
-        let mut w = [0u8; 2];
-        if !smss_copyin(buffer_va + (i as u64) * 2, &mut w) {
-            break;
-        }
-        out.push(u16::from_le_bytes(w));
-    }
-    out
-}
-/// Copy in a UNICODE_STRING at `ustr_va` (x64 {u16 Length, u16 MaximumLength, u32 pad, u64 Buffer})
-/// and return its UTF-16 code units. (For NtQueryValueKey's ValueName — used once IMAGE copyin
-/// lets us reach the .rdata name buffers.)
-#[allow(dead_code)]
-pub(crate) unsafe fn smss_read_ustr(ustr_va: u64) -> alloc::vec::Vec<u16> {
-    if ustr_va == 0 {
-        return alloc::vec::Vec::new();
-    }
-    let mut lm = [0u8; 2];
-    let mut bp = [0u8; 8];
-    if !smss_copyin(ustr_va, &mut lm) || !smss_copyin(ustr_va + 8, &mut bp) {
-        return alloc::vec::Vec::new();
-    }
-    smss_read_unicode(u64::from_le_bytes(bp), u16::from_le_bytes(lm))
-}
-/// Copy in an OBJECT_ATTRIBUTES.ObjectName (x64: ObjectName PUNICODE_STRING @ +0x10; UNICODE_STRING
-/// = {u16 Length, u16 MaximumLength, u32 pad, u64 Buffer}) and return the name as UTF-16 units.
-pub(crate) unsafe fn smss_read_objattr_name(oa_va: u64) -> alloc::vec::Vec<u16> {
-    let mut p = [0u8; 8];
-    if !smss_copyin(oa_va + 0x10, &mut p) {
-        return alloc::vec::Vec::new();
-    }
-    let objname = u64::from_le_bytes(p);
-    if objname == 0 {
-        return alloc::vec::Vec::new();
-    }
-    let mut lm = [0u8; 2];
-    let mut bp = [0u8; 8];
-    if !smss_copyin(objname, &mut lm) || !smss_copyin(objname + 8, &mut bp) {
-        return alloc::vec::Vec::new();
-    }
-    smss_read_unicode(u64::from_le_bytes(bp), u16::from_le_bytes(lm))
-}
 /// Write a u64 to a SEC_IMAGE process VA through the active copyout path.
 pub(crate) unsafe fn smss_stack_write(stack_va: u64, v: u64) {
     let _ = smss_copyout(stack_va, &v.to_le_bytes());

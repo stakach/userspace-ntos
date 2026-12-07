@@ -401,17 +401,16 @@ impl ExecNtHandler {
             None
         };
         let oa = target_oa;
-        let mut rd = [0u8; 8];
-        if oa == 0 || !self.xas_read(oa + 8, &mut rd) {
+        if oa == 0 {
             return Err(0xC000_0005); // STATUS_ACCESS_VIOLATION
         }
-        let root_dir = u64::from_le_bytes(rd);
+        let root_dir = self.capture_user_u64(oa + 8)?;
         let root_target = if root_dir == 0 {
             None
         } else {
             Some(self.resolve_registry_key(root_dir, 0)?)
         };
-        let name = self.effective_objattr_name("", oa);
+        let name = utf16_units_to_string(&self.capture_user_objattr_name(oa)?);
         let Some(full) = self.user_namespace_target(root_target, &name) else {
             NT_UNLOAD_KEY_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err(STATUS_INVALID_PARAMETER);

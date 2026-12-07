@@ -115,3 +115,53 @@ fn an_inspection_never_consumes_a_guard_page_or_names_a_page_in() {
     assert!(!PrepareMode::Inspect.defers_routed_page_in(),
         "a read after dispatch named a page-in the tail would treat as this call's");
 }
+
+/// Lay a UNICODE_STRING header at page 0 whose buffer starts in page 1.
+fn unicode_string(space: &mut Space, units: &[u16], maximum: u16) {
+    let header = &mut space.current[..16];
+    header[..2].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+    header[2..4].copy_from_slice(&maximum.to_le_bytes());
+    header[8..16].copy_from_slice(&(BASE + PAGE_SIZE).to_le_bytes());
+    let start = PAGE_SIZE as usize;
+    for (index, unit) in units.iter().enumerate() {
+        space.current[start + index * 2..start + index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+}
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+#[test]
+fn a_unicode_string_reads_the_buffer_frame_the_process_now_sees() {
+    // KVM 47858691047: SMSS rewrote its target buffer to \Device\Null; the alias still held a
+    // \Device\MailSlot remnant, and the unprepared buffer read returned the remnant.
+    let mut space = Space::new(2, 0);
+    unicode_string(&mut space, &units("\\Device\\MailSlot"), 64);
+    space.alias.copy_from_slice(&space.current);
+    unicode_string(&mut space, &units("\\Device\\Null"), 64);
+    let captured = capture_unicode_string16(BASE, u64::MAX, &mut space, |_| Ok(())).unwrap();
+    assert_eq!(captured, units("\\Device\\Null"), "the buffer was read from a superseded frame");
+    assert_eq!(space.prepared, [BASE, BASE + PAGE_SIZE]);
+}
+
+#[test]
+fn a_refused_header_reads_no_buffer() {
+    let mut space = Space::new(2, 0);
+    unicode_string(&mut space, &units("abc"), 64);
+    let refused = capture_unicode_string16(BASE, u64::MAX, &mut space, |string| {
+        assert_eq!(string, UnicodeString16 { length: 6, maximum: 64, buffer: BASE + PAGE_SIZE });
+        Err(0xC000_0033)
+    });
+    assert_eq!(refused, Err(0xC000_0033));
+    assert_eq!(space.prepared, [BASE], "only the header page");
+}
+
+#[test]
+fn a_well_formed_string_is_even_and_within_both_bounds() {
+    let string = |length, maximum| UnicodeString16 { length, maximum, buffer: 1 };
+    assert!(string(6, 6).well_formed(6));
+    assert!(!string(5, 6).well_formed(6), "odd");
+    assert!(!string(8, 6).well_formed(8), "beyond MaximumLength");
+    assert!(!string(8, 8).well_formed(6), "beyond the caller's bound");
+}

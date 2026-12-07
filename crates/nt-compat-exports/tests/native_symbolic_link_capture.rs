@@ -13,6 +13,8 @@ const SYMLINK: &str =
     include_str!("../../../components/ntos-executive/src/exec_named_symbolic_links.rs");
 const COPY: &str =
     include_str!("../../../components/ntos-executive/src/exec_virtual_memory_copy.rs");
+const CAPTURE: &str =
+    include_str!("../../../components/ntos-executive/src/exec_user_capture.rs");
 
 /// One function's text, from its declaration to its closing brace at four-space indent.
 fn function(source: &str, declaration: &str) -> String {
@@ -33,8 +35,12 @@ fn the_link_target_is_captured_through_the_prepared_reader() {
 
 #[test]
 fn the_unicode_capture_prepares_every_page_it_reads() {
-    let capture = function(COPY, "pub(crate) unsafe fn capture_user_unicode_string16(");
-    assert_eq!(capture.matches("self.process_memory_read_status(pi,").count(), 2,
-        "both the UNICODE_STRING header and its buffer");
-    assert!(!capture.contains("xas_read("));
+    // The header and buffer reads, and their page preparation, are host-tested in
+    // nt-address-space (`capture_unicode_string16`); the executive only supplies the pages.
+    let capture = function(CAPTURE, "pub(crate) unsafe fn capture_user_unicode_string16(");
+    assert!(capture.contains("self.nt_name(pi, string, PrepareMode::Capture)"));
+    let process = function(COPY, "pub(crate) unsafe fn process_unicode_string16(");
+    assert!(process.contains("capture_unicode_string16("));
+    assert!(process.contains("&mut ProcessPageReader { handler: self, pi, mode }"));
+    assert!(!capture.contains("xas_read(") && !process.contains("xas_read("));
 }

@@ -3,8 +3,9 @@
 use super::*;
 use nt_address_space::copy::{
     copy_page_plan_checked, copy_virtual_memory, probe_write_scalar, probe_write_user_range,
-    read_prepared, read_prepared_page, CopyPageStep, MemoryCopyFailure, PrepareMode,
-    PreparedPageSource, VirtualMemoryCopy, WriteProbeMemory, STATUS_GUARD_PAGE_VIOLATION,
+    capture_unicode_string16, read_prepared, read_prepared_page, CopyPageStep, MemoryCopyFailure,
+    PrepareMode, PreparedPageSource, UnicodeString16, VirtualMemoryCopy, WriteProbeMemory,
+    STATUS_GUARD_PAGE_VIOLATION,
 };
 use nt_address_space::{FaultAccess, PAGE_SIZE};
 
@@ -261,6 +262,32 @@ impl ExecNtHandler {
         self.process_memory_read_mode(pi, address, output, PrepareMode::Inspect)
     }
 
+    /// Capture a UNICODE_STRING of process `pi`: its header once, `admit` judges it, then its
+    /// buffer, every page prepared before it is copied.
+    pub(crate) unsafe fn capture_process_unicode_string16(
+        &mut self,
+        pi: usize,
+        address: u64,
+        admit: impl FnOnce(UnicodeString16) -> Result<(), u32>,
+    ) -> Result<Vec<u16>, u32> {
+        self.process_unicode_string16(pi, address, PrepareMode::Capture, admit)
+    }
+
+    pub(crate) unsafe fn process_unicode_string16(
+        &mut self,
+        pi: usize,
+        address: u64,
+        mode: PrepareMode,
+        admit: impl FnOnce(UnicodeString16) -> Result<(), u32>,
+    ) -> Result<Vec<u16>, u32> {
+        capture_unicode_string16(
+            address,
+            USER_ADDRESS_LIMIT,
+            &mut ProcessPageReader { handler: self, pi, mode },
+            admit,
+        )
+    }
+
     unsafe fn process_memory_read_mode(
         &mut self,
         pi: usize,
@@ -275,34 +302,6 @@ impl ExecNtHandler {
             USER_ADDRESS_LIMIT,
             &mut ProcessPageReader { handler: self, pi, mode },
         )
-    }
-
-    /// Capture a caller's UNICODE_STRING once, header and buffer, through the prepared
-    /// process-memory reader (#656). `xas_read` copies through a page's persistent alias with
-    /// no residency step, so it can read a frame the page no longer maps.
-    pub(crate) unsafe fn capture_user_unicode_string16(
-        &mut self,
-        pi: usize,
-        string: u64,
-    ) -> Result<alloc::vec::Vec<u16>, u32> {
-        const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
-        if string == 0 {
-            return Err(STATUS_ACCESS_VIOLATION);
-        }
-        let mut header = [0u8; 16];
-        self.process_memory_read_status(pi, string, &mut header)?;
-        let length = u16::from_le_bytes([header[0], header[1]]) as usize;
-        let maximum = u16::from_le_bytes([header[2], header[3]]) as usize;
-        let buffer = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        if length & 1 != 0 || length > maximum || length > 2048 || (length != 0 && buffer == 0) {
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
-        let mut bytes = alloc::vec![0u8; length];
-        if length != 0 {
-            self.process_memory_read_status(pi, buffer, &mut bytes)?;
-        }
-        Ok(bytes.chunks_exact(2).map(|word| u16::from_le_bytes([word[0], word[1]])).collect())
     }
 
     pub(crate) unsafe fn prepare_mapped_section_alias(
