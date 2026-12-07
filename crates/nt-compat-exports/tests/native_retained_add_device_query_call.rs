@@ -116,7 +116,7 @@ unsafe fn park_queued_callback_root_receive(
     _: &mut Message, _: &mut Ingress, _: &mut ExecNtHandler,
     _: &mut LoopExit, _: &mut bool, _: bool,
 ) -> QueuedCallbackPark { panic!("AddDevice owns this wait") }
-fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { true }
+fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool { true }
 mod driver_launch {
     pub(crate) unsafe fn unsettled_queued_callback() -> bool { panic!("AddDevice owns this wait") }
 }

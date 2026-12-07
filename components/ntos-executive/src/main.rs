@@ -17723,7 +17723,16 @@ unsafe fn delay_timer_next_deadline(
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
 ) -> Option<(u64, u64)> {
-    timer_deadline::next(now, timer_deadline::OwnerDeadlines {
+    nt_time::earliest_deadline(root_polled_owners(handler, now))
+}
+
+/// The root's registry of polled owners (`timer_deadline::owners`) at `now`, with the owners
+/// this handler holds. Every receive arms from it (#656).
+unsafe fn root_polled_owners(
+    handler: &ExecNtHandler,
+    now: nt_time::TimeSnapshot,
+) -> [(Option<u64>, u64); timer_deadline::OWNER_COUNT] {
+    timer_deadline::owners(now, timer_deadline::OwnerDeadlines {
         dispatcher: nt_user_host::dispatcher_deadlines::DispatcherDeadlines::collect(
             spawn_hosts::shared_ingress::owner::runtime::timer_call_next_deadline(now),
             handler.provider_timers.as_ref(),
@@ -17826,16 +17835,6 @@ unsafe fn delay_timer_rearm(
     handler: &ExecNtHandler,
 ) -> nt_kernel_exec::TimerRearmOutcome {
     delay_timer_rearm_with_snapshot(handler, nt_time_snapshot)
-}
-
-/// Keep an independent physical wake armed while the root may block in Receive. A work-item
-/// producer can publish just after the last queue scan without sending an endpoint message.
-/// The poll deadline is stable across unrelated timer rearms and is consumed only when due.
-unsafe fn delay_timer_arm_queued_work_receive_poll(
-    handler: &ExecNtHandler,
-) -> bool {
-    timer_deadline::arm_queued_work_receive_poll(monotonic_time_100ns());
-    delay_timer_rearm(handler).deadline_programmed()
 }
 
 /// Select deadlines from one caller-owned causal snapshot. The physical PIT

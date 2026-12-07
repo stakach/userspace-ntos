@@ -285,11 +285,11 @@ unsafe fn prepare_receive(
         }
     };
     if add_device {
-        if !prepare_parked_add_device_receive(&mut ingress.parked_turns) {
+        if !prepare_parked_add_device_receive(&mut ingress.parked_turns, nt_handler) {
             return fail(exit, receipt(b"add-device-receive", b"add-device-reply-receive"));
         }
     } else if queued_fence == QueuedFenceReceive::Parked {
-        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
+        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns, nt_handler) {
             return fail(exit, receipt(b"queued-callback-receive", b"queued-callback-reply-receive"));
         }
     } else if queued_fence == QueuedFenceReceive::Retained {

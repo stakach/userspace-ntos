@@ -34,6 +34,9 @@ use parked_turns::{
     RootAddDeviceTurn, RootQueuedCallbackTurn,
 };
 use loop_state::{Diag, Images, Ingress, LoopExit, LoopState, Message, Parks, Procs, Turn};
+#[path = "executor/receive_arm.rs"]
+mod receive_arm;
+use receive_arm::{arm_root_receive, ReceiveArm};
 #[path = "executor/receive.rs"]
 mod loop_receive;
 #[path = "executor/flow.rs"]
@@ -8649,7 +8652,7 @@ unsafe fn prepare_service_receive(
     loop {
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready =>
-                return delay_timer_arm_queued_work_receive_poll(handler),
+                return arm_root_receive(handler, ReceiveArm::Idle),
             component_resume::ReceivePreparation::PendingDelivery => {
                 let ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
                 if ticks == 0 { continue; }
@@ -8688,7 +8691,7 @@ unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] {
         create, read_query, async_read,
         crate::provider_section_broker::nested_next_deadline(),
         crate::provider_section_map_broker::next_deadline(),
-        provider_file_objects::device_name_next_deadline(),
+        win32k_file_object_device_name_next_deadline(),
         crate::provider_directory_broker::next_deadline(),
     ]
 }

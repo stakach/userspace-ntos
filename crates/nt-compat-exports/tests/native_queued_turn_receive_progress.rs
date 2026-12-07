@@ -129,7 +129,9 @@ unsafe fn drive_running_lane(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut Loo
     effect("gate");
     ControlFlow::Continue(())
 }
-unsafe fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { panic!("no AddDevice") }
+unsafe fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
+    panic!("no AddDevice")
+}
 /// Production refuses any turn not parked on its own parkable action.
 unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool {
     let state = state();
@@ -148,7 +150,7 @@ unsafe fn queued_callback_turn_wait(_: &ParkedTurns) -> Option<nt_driver_start::
         _ => None,
     }
 }
-unsafe fn prepare_parked_queued_callback_receive(turns: &mut ParkedTurns) -> bool {
+unsafe fn prepare_parked_queued_callback_receive(turns: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
     effect("prepare-queued");
     queued_callback_turn_can_park(turns)
 }

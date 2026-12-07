@@ -490,7 +490,7 @@ pub(super) unsafe fn park_queued_callback_root_receive(
             }
         }
     }
-    if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
+    if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns, nt_handler) {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;
         exit.record(b"queued-callback-receive-prepare");
@@ -612,7 +612,7 @@ pub(super) unsafe fn wait_retained_settlement(
         }
     }
     if ingress.parked_turns.add_device().is_some()
-        && !prepare_parked_add_device_receive(&mut ingress.parked_turns)
+        && !prepare_parked_add_device_receive(&mut ingress.parked_turns, nt_handler)
     {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;

@@ -244,11 +244,11 @@ pub(super) unsafe fn maintain(
                 }
             };
             if add_device {
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler) {
                     return restored_fail(&mut lp.exit, b"restored-add-device-receive");
                 }
             } else if queued_fence == super::loop_receive::QueuedFenceReceive::Parked {
-                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns) {
+                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns, nt_handler) {
                     return restored_fail(&mut lp.exit, b"restored-queued-callback-receive");
                 }
             } else if queued_fence == super::loop_receive::QueuedFenceReceive::Ordinary {
@@ -466,7 +466,7 @@ pub(super) unsafe fn maintain(
                     };
                 }
                 lp.ingress.parked_turns.observe_park();
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"add-device-child-receive");
@@ -929,7 +929,7 @@ pub(super) unsafe fn maintain(
                     ).expect("unexecuted Call retains its exact ingress owner"),
             }
         }
-        let prepared = prepare_parked_add_device_receive(&mut lp.ingress.parked_turns);
+        let prepared = prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler);
         trace_connect_add_device_boundary(4, u64::from(prepared));
         if !prepared {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;

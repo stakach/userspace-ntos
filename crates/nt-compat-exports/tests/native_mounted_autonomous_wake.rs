@@ -78,7 +78,7 @@ fn claimable_mounted_work_has_a_timer_source_without_incidental_irq() {
             "mounted native service must retain {claim} as an exact claim owner");
     }
 
-    let timer = calls_in_function(TIMER, "next");
+    let timer = calls_in_function(TIMER, "owners");
     assert!(timer.iter().any(|call| call.ends_with("driver_launch::mounted_native_block_next_deadline")),
         "a claimable mounted CREATE/READ/overlay/directory needs a finite autonomous wake; \
          otherwise an idle root Receive can wait forever for an unrelated IRQ");

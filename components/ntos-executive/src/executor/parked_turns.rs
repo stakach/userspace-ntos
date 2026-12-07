@@ -294,7 +294,10 @@ pub(super) unsafe fn release_root_add_device_turn(
 /// is the only one programmed until the parent has settled, because general timer
 /// reconciliation may select an unrelated overdue source whose callback writes this retained
 /// bank. Nested pump ticks are already ACKed there.
-pub(super) unsafe fn prepare_parked_add_device_receive(current: &mut ParkedTurns) -> bool {
+pub(super) unsafe fn prepare_parked_add_device_receive(
+    current: &mut ParkedTurns,
+    handler: &ExecNtHandler,
+) -> bool {
     let awaiting_connect_child = current.add_device_awaiting_connect_child;
     let Some(turn) = current.add_device.as_mut() else { return false };
     let owner = turn.owner();
@@ -311,7 +314,7 @@ pub(super) unsafe fn prepare_parked_add_device_receive(current: &mut ParkedTurns
         // Every other parked state wakes on a message, the turn's wake record or a nested
         // runner's deadline. A shot already programmed wakes the root once, harmlessly.
         publish_connect_child_retry(u64::MAX);
-        return arm_nested_retry_shot();
+        return arm_root_receive(handler, ReceiveArm::Parked);
     }
     let now = monotonic_time_100ns();
     let deadline = match turn.retry_deadline(owner) {
@@ -324,20 +327,7 @@ pub(super) unsafe fn prepare_parked_add_device_receive(current: &mut ParkedTurns
     };
     publish_connect_child_retry(deadline);
     delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY)
-        && arm_nested_retry_shot()
-}
-
-/// A parked turn's child step drives the nested runners, and a time-gated runner polls work
-/// whose completion raises no root event: the directory broker's Object Manager ring request,
-/// a capture retry (#656). Arm one shot at that runner's own next deadline, so the root wakes
-/// and its pass runs the runner. This is a documented gap, like the CONNECT child shot, not a
-/// general timer: a due deadline is the current pass's work and arms nothing, and the timer's
-/// arrival is ACKed without entering any other source.
-unsafe fn arm_nested_retry_shot() -> bool {
-    match nested_hosted_file_work_next_deadline(monotonic_time_100ns()) {
-        Some(deadline) => delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY),
-        None => true,
-    }
+        && arm_root_receive(handler, ReceiveArm::Parked)
 }
 
 /// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow
@@ -378,7 +368,10 @@ pub(super) unsafe fn queued_callback_turn_can_park(current: &ParkedTurns) -> boo
 /// root, a lane going idle or a callback settling advances the epochs its wake record compares,
 /// and a refused restore is retried after every root event (`settle_queued_fence_before_receive`).
 /// Only a time-gated nested runner its child step drives arms that runner's own deadline (#656).
-pub(super) unsafe fn prepare_parked_queued_callback_receive(current: &mut ParkedTurns) -> bool {
+pub(super) unsafe fn prepare_parked_queued_callback_receive(
+    current: &mut ParkedTurns,
+    handler: &ExecNtHandler,
+) -> bool {
     let Some(turn) = current.queued_callbacks.last_mut() else { return false };
     if !refresh_queued_callback_turn_witness(turn) { return false; }
     let owner = turn.owner();
@@ -395,7 +388,7 @@ pub(super) unsafe fn prepare_parked_queued_callback_receive(current: &mut Parked
             return false;
         }
     }
-    arm_nested_retry_shot()
+    arm_root_receive(handler, ReceiveArm::Parked)
 }
 
 /// Synchronize the retained parent stack to the newest exact queue action before the current

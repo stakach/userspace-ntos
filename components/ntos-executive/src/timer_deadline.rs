@@ -40,16 +40,30 @@ pub(super) struct OwnerDeadlines {
     pub hosted_spawn_abort: Option<u64>,
 }
 
+/// The earliest root-polled owner deadline at this snapshot, with its timer source.
+pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> Option<(u64, u64)> {
+    nt_time::earliest_deadline(owners(now, owner))
+}
+
+/// How many owners the registry holds.
+pub(super) const OWNER_COUNT: usize = 67;
+
+/// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
+/// and the timer source it arms. The idle receive and every parked receive arm from it, so an
+/// owner registered here is never stranded by a receive that does not know it.
 /// Retry owners may reconcile retained demand at this snapshot. No notification acknowledgment,
 /// wait selection, hardware rearm or provider execution occurs here.
 /// Candidate order preserves the established equal-deadline source precedence.
-pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> Option<(u64, u64)> {
+pub(super) unsafe fn owners(
+    now: nt_time::TimeSnapshot,
+    owner: OwnerDeadlines,
+) -> [(Option<u64>, u64); OWNER_COUNT] {
     // Only the validation profile compiles the retained source-probe owner.
     #[cfg(feature = "source-irp-integration")]
     let source_irp_probe = win32k_glue::source_irp_integration::next_deadline();
     #[cfg(not(feature = "source-irp-integration"))]
     let source_irp_probe = None;
-    nt_time::earliest_deadline([
+    [
         (owner.dispatcher.delay, DELAY_TIMER_SOURCE_DELAY_QUEUE),
         (
             object_waiter_next_deadline(now),
@@ -144,7 +158,8 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
             DELAY_TIMER_SOURCE_NATIVE_FILE_TARGET_OPEN),
         (native_directory_effect_work::next_deadline(),
             DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_EFFECT),
-        (provider_section_broker::next_deadline(), DELAY_TIMER_SOURCE_PROVIDER_SECTION),
+        (provider_section_broker::metadata_next_deadline(), DELAY_TIMER_SOURCE_PROVIDER_SECTION),
+        (provider_section_broker::nested_next_deadline(), DELAY_TIMER_SOURCE_PROVIDER_SECTION),
         (gdi_routed_image_work::next_deadline(), DELAY_TIMER_SOURCE_GDI_ROUTED_IMAGE),
         (hosted_kernel_win32k_source_armed::next_deadline(), DELAY_TIMER_SOURCE_SOURCE_ARMED),
         (provider_win32k_subject::next_assign_deadline(), DELAY_TIMER_SOURCE_SUBJECT_ASSIGN),
@@ -201,5 +216,5 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
             driver_launch::hosted_irq_retry_next_deadline(),
             DELAY_TIMER_SOURCE_HOSTED_IRQ_RETRY,
         ),
-    ])
+    ]
 }

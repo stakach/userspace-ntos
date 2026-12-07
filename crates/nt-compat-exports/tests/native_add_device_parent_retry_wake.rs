@@ -8,6 +8,8 @@ const MAINTENANCE: &str =
     include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
+const RECEIVE_ARM: &str =
+    include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
 
 fn body_of<'a>(source: &'a str, declaration: &str) -> &'a str {
     let start = source.find(declaration).unwrap_or_else(|| panic!("`{declaration}`"));
@@ -33,7 +35,7 @@ fn the_add_device_pass_redrives_its_parent_before_the_parked_receive() {
         .expect("decision");
     let park = pass[decision..].find("lp.ingress.parked_turns.observe_park();")
         .map(|at| at + decision).expect("park");
-    let receive = pass[park..].find("prepare_parked_add_device_receive(&mut lp.ingress.parked_turns)")
+    let receive = pass[park..].find("prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler)")
         .map(|at| at + park).expect("parked receive");
     assert!(redrive < decision && decision < park && park < receive,
         "one parent retry per pass, then park, then the receive the next event ends");
@@ -47,8 +49,9 @@ fn a_parked_add_device_arms_only_the_connect_child_and_nested_runner_shots() {
     assert!(prepare.contains("arm_connect_child_retry_shot(awaiting_connect_child)"));
     assert_eq!(prepare.matches("delay_timer_program(").count(), 1);
     assert!(prepare.contains("DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY"));
-    assert_eq!(prepare.matches("arm_nested_retry_shot()").count(), 2, "on both exits");
-    let nested = body_of(PARKED, "unsafe fn arm_nested_retry_shot(");
+    assert_eq!(prepare.matches("arm_root_receive(handler, ReceiveArm::Parked)").count(), 2,
+        "on both exits");
+    let nested = RECEIVE_ARM.split_once("ReceiveArm::Parked => {").expect("parked arm").1;
     assert!(nested.contains("nested_hosted_file_work_next_deadline(monotonic_time_100ns())"));
     assert!(nested.contains("DELAY_TIMER_SOURCE_ROOT_NESTED_RETRY"));
 }
@@ -68,7 +71,7 @@ fn the_nested_runner_shot_covers_every_time_gated_runner() {
         "crate::driver_launch::nested_hosted_capture_deadlines()",
         "crate::provider_section_broker::nested_next_deadline()",
         "crate::provider_section_map_broker::next_deadline()",
-        "provider_file_objects::device_name_next_deadline()",
+        "win32k_file_object_device_name_next_deadline()",
         "crate::provider_directory_broker::next_deadline()",
     ] {
         assert!(runners.contains(runner), "missing {runner}");

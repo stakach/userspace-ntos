@@ -60,7 +60,7 @@ fn an_unsettled_row_is_revisited_without_new_ingress() {
     // Due or Claimed row even when no Call or notification arrives for it.
     let prepare = between(SERVICE, "unsafe fn prepare_service_receive(",
         "unsafe fn redrive_nested_hosted_input_work(");
-    assert!(prepare.contains("return delay_timer_arm_queued_work_receive_poll(handler)"));
+    assert!(prepare.contains("return arm_root_receive(handler, ReceiveArm::Idle)"));
     let block = between(MAINTENANCE, "// Top level only: at most one due CALLS timer",
         "// A selected child is serviced");
     assert!(block.find("reconcile_active_timer_call(").unwrap()

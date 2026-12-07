@@ -463,18 +463,16 @@ fn missing_handler_suppresses_live_deadlines_but_keeps_bootstrap_capture_due() {
     }
 
     let next_deadline = function(ROOT, "next_deadline");
-    let metadata_init = next_deadline.block.stmts.iter().find_map(|statement| match statement {
-        syn::Stmt::Local(local) if matches!(&local.pat, syn::Pat::Ident(ident)
-            if ident.ident == "metadata") => local.init.as_ref().map(|init| init.expr.as_ref()),
-        _ => None,
-    }).expect("Section metadata deadline selection");
     let mut metadata_paths = Paths::default();
-    metadata_paths.visit_expr(metadata_init);
+    metadata_paths.visit_item_fn(&function(ROOT, "metadata_next_deadline"));
     assert!(metadata_paths.0.iter().any(|path| path == "handler_available"),
         "metadata rows remain owned but cannot advertise a due timer without ExecNtHandler");
     let mut next_calls = Calls::default();
     next_calls.visit_item_fn(&next_deadline);
-    assert!(next_calls.0.iter().any(|call| call == "capture_next_deadline"),
+    let mut capture_calls = Calls::default();
+    capture_calls.visit_item_fn(&function(ROOT, "nested_next_deadline"));
+    assert!(next_calls.0.iter().any(|call| call == "nested_next_deadline")
+        && capture_calls.0.iter().any(|call| call == "capture_next_deadline"),
         "bootstrap capture remains eligible for the deadline even without a handler");
     let bootstrap_ready = ROOT.split("pub(crate) unsafe fn bootstrap_capture_ready()")
         .nth(1).expect("bootstrap capture readiness")
