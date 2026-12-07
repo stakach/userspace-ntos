@@ -23,7 +23,7 @@ mod loop_state;
 #[path = "executor/parked_turns.rs"]
 pub(crate) mod parked_turns;
 pub(crate) use parked_turns::{
-    parked_turn_snapshot, root_connect_child_retry_wake_due, root_queued_restore_retry_wake_due,
+    parked_turn_snapshot, root_connect_child_retry_wake_due,
 };
 use parked_turns::{
     ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
