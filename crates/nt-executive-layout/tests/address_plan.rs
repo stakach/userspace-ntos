@@ -141,6 +141,11 @@ fn every_root_band_is_where_the_plan_says() {
         (&root::SHELL_MIRRORS, 0x0105_1c00_0000, 0x0105_1c40_0000),
         (&root::DMA_GRAPH_SLOTS, 0x0106_0000_0000, 0x0106_1000_0000),
         (&root::EXECUTOR_WORKERS, 0x0106_1000_0000, 0x0106_1020_0000),
+        (
+            &root::DRIVER_TURN_EXECUTORS,
+            0x0106_1020_0000,
+            0x0106_1060_0000,
+        ),
         (&root::DYNAMIC_RUNTIME, 0x0107_0000_0000, 0x0107_c800_0000),
         (&root::DISPLAY_WINDOW, 0x0200_0000_0000, 0x0280_0000_0000),
         (&root::DEVICE_MAPPINGS, 0x4000_0000_0000, 0x4001_0000_0000),
@@ -276,4 +281,47 @@ fn the_private_memory_limit_separates_the_two_groups() {
     const _: () = assert!(root::STATIC_SCRATCH.base >= PRIVATE_VM_LIMIT);
     assert_eq!(root::PROVIDER_LARGE_POOL.base, PRIVATE_VM_LIMIT);
     assert!(component::SECTION_VIEWS.end() <= PRIVATE_VM_LIMIT);
+}
+
+#[test]
+fn every_driver_turn_executor_cell_keeps_guarded_private_parts() {
+    let first = root::driver_turn_executor_slot(0).unwrap();
+    assert_eq!(first.guard.base, root::DRIVER_TURN_EXECUTORS.base);
+    assert_eq!(first.stack.base, 0x0106_1020_1000);
+    assert_eq!(
+        first.stack.len,
+        256 * 1024,
+        "a pump needs more than the 47 KB to reach its entry"
+    );
+    assert_eq!(first.ipc.base, 0x0106_1024_2000);
+    assert_eq!(first.transient.base, 0x0106_1024_4000);
+    assert_eq!(first.transient.end(), 0x0106_1028_0000);
+    assert!(root::driver_turn_executor_slot(root::DRIVER_TURN_EXECUTOR_SLOTS).is_none());
+    let mut parts = Vec::new();
+    for index in 0..root::DRIVER_TURN_EXECUTOR_SLOTS {
+        let slot = root::driver_turn_executor_slot(index).unwrap();
+        // An unmapped page separates the stack from the IPC page and the IPC page from the lane.
+        assert_eq!(slot.guard.end(), slot.stack.base);
+        assert!(slot.ipc.base > slot.stack.end());
+        assert!(slot.transient.base > slot.ipc.end());
+        assert!(slot.transient.end() <= root::DRIVER_TURN_EXECUTORS.end());
+        for part in [slot.stack, slot.ipc, slot.transient] {
+            assert_eq!(part.base % PAGE, 0);
+            assert_eq!(part.len % PAGE, 0);
+        }
+        assert!(root::in_driver_turn_transient_lane(slot.transient.base));
+        assert!(root::in_driver_turn_transient_lane(
+            slot.transient.end() - 1
+        ));
+        assert!(!root::in_driver_turn_transient_lane(slot.ipc.base));
+        assert!(!root::in_driver_turn_transient_lane(slot.stack.end() - 8));
+        parts.extend([slot.guard, slot.stack, slot.ipc, slot.transient]);
+    }
+    assert_disjoint("driver-turn executor cells", &parts);
+    assert!(!root::in_driver_turn_transient_lane(
+        root::DRIVER_TURN_EXECUTORS.end()
+    ));
+    assert!(!root::in_driver_turn_transient_lane(
+        root::EXECUTOR_WORKERS.end() - 1
+    ));
 }
