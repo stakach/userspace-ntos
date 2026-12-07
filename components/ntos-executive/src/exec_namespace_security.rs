@@ -8,35 +8,7 @@ impl ExecNtHandler {
         address: u64,
     ) -> Result<Vec<u8>, u32> {
         let _durable = allocator::enter_durable();
-        struct Memory<'a> {
-            handler: core::cell::RefCell<&'a mut ExecNtHandler>,
-            fault: core::cell::Cell<Option<u32>>,
-        }
-        impl nt_security::ClientMemory for Memory<'_> {
-            fn read(&self, address: u64, bytes: &mut [u8]) -> bool {
-                if self.fault.get().is_some() {
-                    return false;
-                }
-                let mut handler = self.handler.borrow_mut();
-                let pi = handler.pi;
-                match unsafe { handler.process_memory_read_status(pi, address, bytes) } {
-                    Ok(()) => true,
-                    Err(status) => {
-                        self.fault.set(Some(status));
-                        false
-                    }
-                }
-            }
-        }
-        let memory = Memory {
-            handler: core::cell::RefCell::new(self),
-            fault: core::cell::Cell::new(None),
-        };
-        let result = nt_security::capture_security_descriptor_bytes(&memory, address);
-        match memory.fault.get() {
-            Some(status) => Err(status),
-            None => result,
-        }
+        self.capture_user_security_descriptor(address)
     }
 
     pub(super) fn directory_security_descriptor(&self, index: usize) -> Result<&[u8], u32> {

@@ -1,0 +1,120 @@
+//! #677: `xas_read` copied caller memory through a page's persistent alias without preparing
+//! the page, so a read after re-backing or a COW promotion returned the superseded frame (KVM
+//! 47858691047: SMSS's `\Device\Null` symbolic-link target read as a `\Device\MailSlot`
+//! remnant, stop c000021a). Every caller moves to `process_memory_read_status`, which prepares
+//! each page before copying it. This ratchet only ever goes down; it reaches zero when
+//! `xas_read` is deleted.
+
+use std::{fs, path::Path};
+
+/// Unprepared reads left in the executive. Lower it first in each migration slice.
+const REMAINING_UNPREPARED_READS: usize = 126;
+
+fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push((path.display().to_string(), fs::read_to_string(&path).unwrap()));
+        }
+    }
+}
+
+fn executive() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/ntos-executive/src"),
+        &mut out,
+    );
+    out
+}
+
+fn unprepared_reads(source: &str) -> usize {
+    source
+        .lines()
+        .filter(|line| !line.contains("fn xas_read(") && !line.contains("fn read_unicode_string16("))
+        .map(|line| line.matches(".xas_read(").count() + line.matches("read_unicode_string16(").count())
+        .sum()
+}
+
+/// One function's text, from its declaration to its closing brace at four-space indent.
+fn function<'a>(source: &'a str, declaration: &str) -> &'a str {
+    let start = source.find(declaration).unwrap_or_else(|| panic!("`{declaration}`"));
+    let end = source[start..].find("\n    }\n").expect("end of function") + start + 7;
+    &source[start..end]
+}
+
+#[test]
+fn unprepared_reads_only_decrease() {
+    let remaining: usize = executive().iter().map(|(_, source)| unprepared_reads(source)).sum();
+    assert!(remaining <= REMAINING_UNPREPARED_READS,
+        "{remaining} unprepared user-memory reads; new code captures through the prepared reader");
+    assert_eq!(remaining, REMAINING_UNPREPARED_READS,
+        "a slice migrated more sites: lower REMAINING_UNPREPARED_READS to {remaining}");
+}
+
+#[test]
+fn shared_capture_helpers_read_through_the_prepared_reader() {
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    for (declaration, prepared) in [
+        ("unsafe fn user_memory_read(", "self.capture_user_into("),
+        ("unsafe fn lpc_user_memory_read(", "self.process_memory_read_status(pi,"),
+        ("unsafe fn probe_user_input(", "self.prepare_copy_page(self.pi,"),
+        ("unsafe fn pnp_read_u32(", "self.capture_user_u32("),
+        ("unsafe fn pnp_read_u64(", "self.capture_user_u64("),
+        ("fn read_user_i64(", "self.capture_user("),
+    ] {
+        let body = function(handler, declaration);
+        assert!(body.contains(prepared), "{declaration} must capture via {prepared}");
+        assert!(!body.contains("xas_read(") && !body.contains("client_copyin_process_mapped_for("),
+            "{declaration} copies through an unprepared alias");
+    }
+    for (path, source) in executive() {
+        assert!(!source.contains("ExecClientMemory"),
+            "{path}: nt_security captures go through capture_client");
+    }
+}
+
+#[test]
+fn client_memory_captures_prepare_every_read_and_keep_its_status() {
+    let capture = include_str!("../../../components/ntos-executive/src/exec_user_capture.rs");
+    let read = function(capture, "    fn read(&self, address: u64, bytes: &mut [u8]) -> bool {");
+    assert!(read.contains("handler.process_memory_read_status(pi, address, bytes)"));
+    assert!(read.contains("self.fault.set(Some(status))"), "the exact refusal is retained");
+    let run = function(capture, "pub(crate) fn capture_client<T>(");
+    assert!(run.contains("Some(status) => Err(status)"),
+        "a failed read's status wins over the capture's own result");
+}
+
+#[test]
+fn the_copy_path_prepares_before_it_copies() {
+    let copy = include_str!("../../../components/ntos-executive/src/exec_virtual_memory_copy.rs");
+    let status = function(copy, "pub(crate) unsafe fn process_memory_read_status(");
+    assert!(status.contains("PrepareMode::Capture"));
+    let inspect = function(copy, "pub(crate) unsafe fn process_memory_inspect_status(");
+    assert!(inspect.contains("PrepareMode::Inspect"));
+    let mode = function(copy, "unsafe fn process_memory_read_mode(");
+    assert!(mode.contains("read_prepared("));
+    assert!(mode.contains("ProcessPageReader { handler: self, pi, mode }"));
+    let page = function(copy, "pub(crate) unsafe fn copy_read_page(");
+    assert!(page.contains("read_prepared_page("));
+    assert!(!page.contains("client_copyin_process_mapped_for("),
+        "the page reader copies only through the source's prepared copy");
+}
+
+#[test]
+fn a_read_after_dispatch_inspects_and_never_captures() {
+    // A capture after dispatch could name a page-in; for a failed call the syscall tail would
+    // then reissue a call that already ran.
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let trace = handler
+        .split_once("print_str(b\"[pnp-device-status-result] caller-pid/gen=\");")
+        .expect("PnP device-status receipt")
+        .1
+        .split_once("print_str(b\" status=0x\");")
+        .expect("end of receipt operands")
+        .0;
+    assert!(trace.contains("self.inspect_user(buffer.saturating_add(16))"));
+    assert!(!trace.contains("pnp_read_u32("), "the receipt captures after dispatch");
+}
