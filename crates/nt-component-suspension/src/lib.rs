@@ -197,6 +197,11 @@ pub use executor_table::{
     ExecutorYield, FaultReplyRetirementObservation, FaultRetirementObservation,
     HostedIngressClaim, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId, LiveJobNoEffect, LiveJobSettlement, LiveNormalTerminal, RunToken,
 };
+mod executor_pool;
+pub use executor_pool::{
+    stack_high_water, ExecutorPool, PoolMemberError, PoolReceipt, TurnNesting, STACK_PAINT,
+    TOP_LEVEL_FREE_RESERVE,
+};
 pub mod executor_local;
 pub use executor_local::PhysicalWorkerEndpointClaim;
 #[cfg(test)]
