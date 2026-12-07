@@ -84,6 +84,11 @@ impl ExecNtHandler {
         Ok(bytes)
     }
 
+    /// Inspect into a caller-owned buffer of the calling process after dispatch.
+    pub(crate) unsafe fn inspect_user_into(&mut self, address: u64, output: &mut [u8]) -> Result<(), u32> {
+        self.process_memory_inspect_status(self.pi, address, output)
+    }
+
     /// Capture into a caller-owned buffer of the calling process.
     pub(crate) unsafe fn capture_user_into(&mut self, address: u64, output: &mut [u8]) -> Result<(), u32> {
         self.process_memory_read_status(self.pi, address, output)

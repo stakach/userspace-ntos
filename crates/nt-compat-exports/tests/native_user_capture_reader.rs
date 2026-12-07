@@ -8,7 +8,7 @@
 use std::{fs, path::Path};
 
 /// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 17;
+const REMAINING_UNPREPARED_READS: usize = 4;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -265,4 +265,41 @@ fn file_thread_process_and_wait_captures_are_prepared() {
     let last_capture = zero.rfind("self.capture_user_u64(").expect("expansion capture");
     let first_write = zero.find("self.xas_write_u64(").expect("cell write");
     assert!(last_capture < first_write, "a capture after a write could reissue the call");
+}
+
+/// S6: reads after dispatch inspect: they never page in or consume a guard. A reissue rewinds
+/// by the entry instruction's architectural length and reads no user memory at all, so a
+/// trimmed code page can never fail a valid syscall.
+#[test]
+fn after_dispatch_reads_inspect() {
+    let exec = |name: &str| {
+        fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/ntos-executive/src").join(name),
+        )
+        .unwrap()
+    };
+    let nt = exec("executor/syscall_nt.rs");
+    let tail = exec("executor/syscall_tail.rs");
+    let acquisition = exec("exec_file_acquisition.rs");
+    for (name, source, call) in [
+        ("syscall_nt", &nt, "nt_syscall_abi::unknown_syscall_retry_ip(resume_ip)"),
+        ("syscall_tail", &tail, "nt_syscall_abi::unknown_syscall_retry_ip(resume_ip)"),
+        ("file acquisition", &acquisition, "nt_syscall_abi::unknown_syscall_retry_ip(waiter.resume_ip)"),
+    ] {
+        assert!(source.contains(call), "{name} rewinds by the entry instruction's length");
+        assert!(!source.contains("let mut instruction"), "{name} reads the caller's code page");
+    }
+    assert!(!exec("exec_user_capture.rs").contains("fn syscall_retry_ip("));
+
+    // The ALPC send-ingress trace is deleted; the cited diagnostics inspect.
+    assert!(!nt.contains("native-alpc-send-ingress"));
+    let trace = exec("native_device_path_trace.rs");
+    let attribution = exec("exec_native_io_attribution.rs");
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let sampler = function(handler, "fn sample_zero_timeout_wait(");
+    for (name, source) in [("device-path", trace.as_str()), ("io attribution", attribution.as_str()),
+        ("zero-timeout sampler", sampler)] {
+        assert!(!source.contains("xas_read("), "{name} reads through an unprepared alias");
+        assert!(source.contains("inspect_user"), "{name} inspects after dispatch");
+    }
 }

@@ -12151,19 +12151,16 @@ impl ExecNtHandler {
         // server view of the same desktop-heap page, to tell a stale alias from bits win32k
         // never clears.
         if let Some(teb) = self.pm.thread_teb(self.current_tid as nt_process::ThreadId) {
-            let mut word = [0u8; 8];
             let client_pcti = teb.checked_add(0x800 + 0x60)
-                .filter(|address| unsafe { self.xas_read(*address, &mut word) })
-                .map(|_| u64::from_le_bytes(word))
-                .unwrap_or(0);
+                .and_then(|address| unsafe { self.inspect_user::<8>(address) }.ok())
+                .map_or(0, u64::from_le_bytes);
             let client_delta = teb.checked_add(0x800 + 0x28)
-                .filter(|address| unsafe { self.xas_read(*address, &mut word) })
-                .map(|_| u64::from_le_bytes(word))
-                .unwrap_or(0);
-            let mut bits = [0u8; 4];
-            let client_bits = (client_pcti != 0
-                && unsafe { self.xas_read(client_pcti + 4, &mut bits) })
-                .then(|| u32::from_le_bytes(bits));
+                .and_then(|address| unsafe { self.inspect_user::<8>(address) }.ok())
+                .map_or(0, u64::from_le_bytes);
+            let client_bits = (client_pcti != 0)
+                .then(|| unsafe { self.inspect_user::<4>(client_pcti + 4) }.ok())
+                .flatten()
+                .map(u32::from_le_bytes);
             let server_bits = client_pcti.checked_add(crate::win32k_session_views::CLIENT_DELTA)
                 .and_then(|server| crate::win32k_session_views::root_read_u32(server + 4));
             print_str(b" pcti=0x");
@@ -12185,11 +12182,8 @@ impl ExecNtHandler {
         // 64 qwords: kernel32 WaitForMultipleObjectsEx keeps its return address at sp+0x100
         // (0xc0 locals plus seven saved registers above the stub's return), past the first 24.
         for index in 0..64u64 {
-            let mut bytes = [0u8; 8];
             let Some(address) = self.current_sp.checked_add(index * 8) else { break };
-            if !unsafe { self.xas_read(address, &mut bytes) } {
-                break;
-            }
+            let Ok(bytes) = (unsafe { self.inspect_user::<8>(address) }) else { break };
             print_str(b" ");
             print_hex_u64(u64::from_le_bytes(bytes));
         }

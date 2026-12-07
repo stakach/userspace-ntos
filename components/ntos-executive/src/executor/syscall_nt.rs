@@ -227,15 +227,11 @@ pub(super) unsafe fn syscall_nt_route(
         let retry = if native_call_transport {
             Some(nt_syscall_abi::SyscallRetryReply::native_call([0; 5]))
         } else {
-            let mut instruction = [0u8; 2];
-            resume_ip.checked_sub(2)
-                .filter(|ip| nt_handler.xas_read(*ip, &mut instruction))
-                .and_then(|_| nt_syscall_abi::unknown_syscall_retry_ip(resume_ip, instruction))
-                .map(|retry_ip| {
-                    let registers = syscall_reply_context.regs;
-                    nt_syscall_abi::SyscallRetryReply::unknown_syscall(
-                        registers[0], registers, retry_ip, sp, flags)
-                })
+            nt_syscall_abi::unknown_syscall_retry_ip(resume_ip).map(|retry_ip| {
+                let registers = syscall_reply_context.regs;
+                nt_syscall_abi::SyscallRetryReply::unknown_syscall(
+                    registers[0], registers, retry_ip, sp, flags)
+            })
         };
         crate::service_sec_image::section_writeback_work::submit_cache_flush(
             &mut nt_handler, &argv[..2], retry, resume_ip, sp, flags, native_call_transport)
@@ -521,36 +517,6 @@ pub(super) unsafe fn syscall_nt_route(
         sc.handled = true;
         let ingress = crate::native_alpc_send_receive_work::begin(&mut nt_handler,
             [argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]]);
-        let trace = lp.diag.alpc_send_ingress_trace.fetch_add(1, Ordering::Relaxed);
-        if trace < 16 {
-            let mut return_bytes = [0u8; 8];
-            let return_readable = nt_handler.xas_read(sp, &mut return_bytes);
-            print_str(b"[native-alpc-send-ingress] #");
-            print_u64(trace);
-            print_str(b" badge=");
-            print_u64(lp.msg.badge);
-            print_str(b" port=0x");
-            print_hex_u64(argv[0]);
-            print_str(b" raw-mr2=0x");
-            print_hex_u64(native_ingress_request
-                .and_then(|request| request.word(2)).unwrap_or(0));
-            print_str(b" caller=0x");
-            print_hex_u64(if return_readable { u64::from_le_bytes(return_bytes) }
-                else { 0 });
-            print_str(b" flags=0x");
-            print_hex_u64(argv[1]);
-            print_str(b" send=0x");
-            print_hex_u64(argv[2]);
-            print_str(b" receive=0x");
-            print_hex_u64(argv[4]);
-            print_str(b" size=0x");
-            print_hex_u64(argv[5]);
-            print_str(b" timeout=0x");
-            print_hex_u64(argv[7]);
-            print_str(b" status=0x");
-            print_hex_u64(ingress.as_ref().err().copied().unwrap_or(0x103) as u64);
-            print_str(b"\n");
-        }
         match ingress {
             Err(status) => sc.result = status as u64,
             Ok(()) => {
@@ -660,10 +626,10 @@ pub(super) unsafe fn syscall_nt_route(
         crate::hot_service_cost_census::record_wait_status(
             table_entry.map(|entry| entry.service), res.status);
         crate::native_device_path_trace::record(
-            &nt_handler, table_entry.map(|entry| entry.service), &argv[..n], pi,
+            &mut nt_handler, table_entry.map(|entry| entry.service), &argv[..n], pi,
             dispatch_generation, res.status);
         sc.pended_create = crate::native_device_path_trace::staged_create(
-            &nt_handler, table_entry.map(|entry| entry.service), &argv[..n], dispatch_generation);
+            &mut nt_handler, table_entry.map(|entry| entry.service), &argv[..n], dispatch_generation);
         let service = table_entry.map(|entry| entry.service);
         let dispatch_serial_bytes =
             crate::serial_records::root_serial_bytes().wrapping_sub(dispatch_serial);

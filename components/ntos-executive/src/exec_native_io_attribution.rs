@@ -78,7 +78,7 @@ fn label(kind: NativeIoKind) -> &'static [u8] {
 /// IOSB read is diagnostic only and runs for a sampled or active-gap successful call with the
 /// same live process generation. A failed read remains unknown rather than reported as zero bytes.
 pub(super) fn record(
-    handler: &ExecNtHandler,
+    handler: &mut ExecNtHandler,
     call: NativeIoCall,
     pi: usize,
     generation: Option<u64>,
@@ -112,9 +112,7 @@ pub(super) fn record(
         && generation.is_some_and(|owned| handler.hosted_process_generation(pi) == Some(owned))
     {
         call.iosb_address.checked_add(8).and_then(|address| {
-            let mut bytes = [0u8; 8];
-            unsafe { handler.xas_read(address, &mut bytes) }
-                .then_some(u64::from_le_bytes(bytes))
+            unsafe { handler.inspect_user::<8>(address) }.ok().map(u64::from_le_bytes)
         })
     } else {
         None

@@ -1377,10 +1377,7 @@ pub(super) unsafe fn syscall_tail(
         let retry = if native_call_transport {
             Some(nt_syscall_abi::SyscallRetryReply::native_call([0; 5]))
         } else {
-            let mut instruction = [0u8; 2];
-            resume_ip.checked_sub(2)
-                .filter(|ip| nt_handler.xas_read(*ip, &mut instruction))
-                .and_then(|_| nt_syscall_abi::unknown_syscall_retry_ip(resume_ip, instruction))
+            nt_syscall_abi::unknown_syscall_retry_ip(resume_ip)
                 .map(|retry_ip| {
                     let registers = call.syscall_reply_context.regs;
                     // RAX as the caller issued it, before external-number normalisation.
