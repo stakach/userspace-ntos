@@ -280,12 +280,14 @@ pub struct AlpcCreatePortCheckedRequest {
     pub owner_thread: u64,
     /// Kernel-authenticated process incarnation, not a reusable PID.
     pub owner_generation: u64,
+    /// Kernel-authenticated activation of the owner thread, not a reusable TID.
+    pub owner_thread_generation: u64,
     pub invocation_hi: u64,
     pub invocation_lo: u64,
 }
 
 /// Native checked create with the caller's complete copied `ALPC_PORT_ATTRIBUTES`.
-/// The 64-byte checked prefix remains supported for older in-tree callers.
+/// The 72-byte checked prefix remains supported for older in-tree callers.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct AlpcCreatePortOwnedRequest {
@@ -395,6 +397,9 @@ pub struct AlpcCheckedInvocation {
     pub owner_process: u64,
     pub owner_thread: u64,
     pub owner_generation: u64,
+    /// Kernel-authenticated activation of `owner_thread`; with the process generation it makes
+    /// the owner an exact sender identity rather than a reusable PID/TID pair.
+    pub owner_thread_generation: u64,
     pub invocation_hi: u64,
     pub invocation_lo: u64,
 }
@@ -536,19 +541,19 @@ const _: () = {
     assert!(size_of::<AlpcTokenAttr>() == 24);
     // Service wire structs.
     assert!(size_of::<AlpcCreatePortRequest>() == 24);
-    assert!(size_of::<AlpcCreatePortCheckedRequest>() == 64);
-    assert!(size_of::<AlpcCreatePortOwnedRequest>() == 136);
-    assert!(size_of::<AlpcCreatePortSecuredRequest>() == 144);
+    assert!(size_of::<AlpcCreatePortCheckedRequest>() == 72);
+    assert!(size_of::<AlpcCreatePortOwnedRequest>() == 144);
+    assert!(size_of::<AlpcCreatePortSecuredRequest>() == 152);
     assert!(size_of::<AlpcLookupCreatePortRequest>() == 48);
     assert!(size_of::<AlpcCloseCreatedPortRequest>() == 56);
     assert!(size_of::<AlpcConnectPortRequest>() == 40);
     assert!(size_of::<AlpcAcceptConnectRequest>() == 24);
     assert!(size_of::<AlpcSendReceiveRequest>() == 40);
-    assert!(size_of::<AlpcCheckedInvocation>() == 40);
-    assert!(size_of::<AlpcConnectPortCheckedRequest>() == 160);
-    assert!(size_of::<AlpcConnectPortAuthorizedRequest>() == 176);
-    assert!(size_of::<AlpcAcceptConnectCheckedRequest>() == 80);
-    assert!(size_of::<AlpcSendReceiveCheckedRequest>() == 80);
+    assert!(size_of::<AlpcCheckedInvocation>() == 48);
+    assert!(size_of::<AlpcConnectPortCheckedRequest>() == 168);
+    assert!(size_of::<AlpcConnectPortAuthorizedRequest>() == 184);
+    assert!(size_of::<AlpcAcceptConnectCheckedRequest>() == 88);
+    assert!(size_of::<AlpcSendReceiveCheckedRequest>() == 88);
     assert!(size_of::<AlpcCreatePortSectionRequest>() == 32);
     assert!(size_of::<AlpcCreateSectionViewRequest>() == 32);
     assert!(size_of::<AlpcViewIoRequest>() == 32);

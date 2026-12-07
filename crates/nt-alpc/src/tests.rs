@@ -74,7 +74,7 @@ fn enc_checked_create_port(
         },
         owner_process: owner.process,
         owner_thread: owner.thread,
-        owner_generation: 1,
+        owner_generation: 1, owner_thread_generation: 1,
         invocation_hi: token.0,
         invocation_lo: token.1,
     };
@@ -106,7 +106,7 @@ fn checked_connect_cannot_queue_to_a_protected_port_without_an_access_decision()
                 },
                 owner_process: owner.process,
                 owner_thread: owner.thread,
-                owner_generation: 1,
+                owner_generation: 1, owner_thread_generation: 1,
                 invocation_hi: 3,
                 invocation_lo: 90,
             },
@@ -174,7 +174,7 @@ fn enc_checked_receive(
         invocation: nt_alpc_abi::AlpcCheckedInvocation {
             owner_process: owner.process,
             owner_thread: owner.thread,
-            owner_generation: 1,
+            owner_generation: 1, owner_thread_generation: 1,
             invocation_hi: token.0,
             invocation_lo: token.1,
         },
@@ -187,7 +187,7 @@ fn enc_ack_receive(owner: nt_port_core::ClientId, token: (u64, u64)) -> Vec<u8> 
         invocation: nt_alpc_abi::AlpcCheckedInvocation {
             owner_process: owner.process,
             owner_thread: owner.thread,
-            owner_generation: 1,
+            owner_generation: 1, owner_thread_generation: 1,
             invocation_hi: token.0,
             invocation_lo: token.1,
         },
@@ -208,7 +208,7 @@ fn enc_checked_connect(name: &[u16], owner: nt_port_core::ClientId,
             ..Default::default()
         },
         invocation: nt_alpc_abi::AlpcCheckedInvocation {
-            owner_process: owner.process, owner_thread: owner.thread, owner_generation: 1,
+            owner_process: owner.process, owner_thread: owner.thread, owner_generation: 1, owner_thread_generation: 1,
             invocation_hi: token.0, invocation_lo: token.1,
         },
         ..Default::default()
@@ -227,13 +227,66 @@ fn enc_checked_accept(listen: u64, connection_id: u64,
             accept: 1, connection_id, ..Default::default()
         },
         invocation: nt_alpc_abi::AlpcCheckedInvocation {
-            owner_process: owner.process, owner_thread: owner.thread, owner_generation: 1,
+            owner_process: owner.process, owner_thread: owner.thread, owner_generation: 1, owner_thread_generation: 1,
             invocation_hi: token.0, invocation_lo: token.1,
         },
         listen_port: listen,
         message_offset: 0,
         message_len_bytes: 0,
     })
+}
+
+/// Every checked operation names an exact owner: a process and a thread activation. A request
+/// without the thread generation is refused before any effect.
+#[test]
+fn checked_operations_require_the_owner_thread_generation() {
+    let mut core = PortCore::new();
+    core.set_accept_policy(AcceptPolicy::Manual);
+    let mut alpc = AlpcServer::new();
+    let server = nt_port_core::ClientId { process: 7, thread: 11 };
+    let client = nt_port_core::ClientId { process: 8, thread: 12 };
+    let name = utf16("\\GenerationPort");
+    let invalid = nt_status::NtStatus::INVALID_PARAMETER.0;
+
+    let mut create = enc_checked_create_port(&name, server, (3, 1));
+    let mut header: nt_alpc_abi::AlpcCreatePortCheckedRequest =
+        bytemuck::pod_read_unaligned(&create[..size_of::<nt_alpc_abi::AlpcCreatePortCheckedRequest>()]);
+    header.owner_thread_generation = 0;
+    create[..size_of::<nt_alpc_abi::AlpcCreatePortCheckedRequest>()]
+        .copy_from_slice(bytemuck::bytes_of(&header));
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_CREATE_PORT, &create, &mut []).status,
+        invalid);
+    assert_eq!(core.port_count(), 0);
+
+    let created = alpc.dispatch(&mut core, aop::ALPC_OP_CREATE_PORT,
+        &enc_checked_create_port(&name, server, (3, 2)), &mut []);
+    assert_eq!(created.status, SUCCESS);
+
+    let without_thread_generation = |wire: &mut Vec<u8>, offset: usize| {
+        let field = offset + 3 * size_of::<u64>();
+        wire[field..field + 8].copy_from_slice(&0u64.to_le_bytes());
+    };
+    let mut connect = enc_checked_connect(&name, client, (3, 3),
+        &port_message(msg_type::CONNECTION_REQUEST, b"hello"));
+    without_thread_generation(&mut connect, size_of::<AlpcConnectPortRequest>());
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_CONNECT_PORT, &connect, &mut []).status,
+        invalid);
+    assert!(matches!(core.receive(created.detail0).unwrap(), ReceiveOutcome::WouldBlock));
+
+    let mut receive = enc_checked_receive(created.detail0, server, (3, 4));
+    without_thread_generation(&mut receive, size_of::<AlpcSendReceiveRequest>());
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_SEND_RECEIVE, &receive, &mut [0u8; 128])
+        .status, invalid);
+
+    let mut accept = enc_checked_accept(created.detail0, 1, server, (3, 5));
+    without_thread_generation(&mut accept, size_of::<AlpcAcceptConnectRequest>());
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_ACCEPT_CONNECT, &accept, &mut []).status,
+        invalid);
+
+    let mut ack = enc_ack_receive(server, (3, 4));
+    without_thread_generation(&mut ack, 8);
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_ACK_SEND_RECEIVE, &ack, &mut []).status,
+        invalid);
 }
 
 #[test]

@@ -295,7 +295,7 @@ fn checked_identity(invocation: AlpcCheckedInvocation)
         thread: invocation.owner_thread };
     let token = (invocation.invocation_hi, invocation.invocation_lo);
     if owner.process == 0 || owner.thread == 0 || invocation.owner_generation == 0
-        || token == (0, 0)
+        || invocation.owner_thread_generation == 0 || token == (0, 0)
     { return Err(NtStatus::INVALID_PARAMETER); }
     Ok((owner, invocation.owner_generation, token))
 }
@@ -510,6 +510,7 @@ impl AlpcServer {
         if owner.process == 0
             || owner.thread == 0
             || req.owner_generation == 0
+            || req.owner_thread_generation == 0
             || token == (0, 0)
             || req.create.name_offset < req.create.abi_size as u32
             || req.create._reserved != 0
@@ -1037,6 +1038,7 @@ impl AlpcServer {
         };
         let token = (invocation.invocation_hi, invocation.invocation_lo);
         if owner.process == 0 || owner.thread == 0 || invocation.owner_generation == 0
+            || invocation.owner_thread_generation == 0
             || token == (0, 0) || checked.send_receive._reserved != 0
             || checked.send_receive._reserved2 != 0
             || checked.send_receive.flags
@@ -1209,7 +1211,8 @@ impl AlpcServer {
         if ack.abi_size as usize != size_of::<AlpcAcknowledgeSendReceiveRequest>()
             || ack._reserved != 0 || ack._reserved2 != 0
             || invocation.owner_process == 0 || invocation.owner_thread == 0
-            || invocation.owner_generation == 0 || token == (0, 0)
+            || invocation.owner_generation == 0 || invocation.owner_thread_generation == 0
+            || token == (0, 0)
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }

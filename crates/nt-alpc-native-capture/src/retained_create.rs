@@ -7,6 +7,8 @@ pub struct CreateOwner {
     pub process_id: u64,
     pub thread_id: u64,
     pub process_generation: u64,
+    /// Activation of `thread_id`; zero is never a live thread.
+    pub thread_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -302,6 +304,7 @@ mod tests {
                 process_id: 4,
                 thread_id: 8,
                 process_generation: 12,
+                thread_generation: 14,
             },
             (12, 99),
             300,

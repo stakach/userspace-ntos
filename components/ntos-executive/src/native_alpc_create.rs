@@ -247,6 +247,19 @@ impl crate::ExecNtHandler {
         })
     }
 
+    /// The exact activation of one live thread of `process`. ALPC sender identities carry it so
+    /// a recycled TID is never mistaken for the thread that sent a message.
+    pub(crate) fn native_alpc_thread_generation(&self, process: u64, thread: u64)
+        -> Result<u64, u32> {
+        let lifetime = u32::try_from(thread).ok()
+            .and_then(|tid| self.pm.thread_lifetime(tid))
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        if u64::from(lifetime.process_id()) != process || lifetime.generation() == 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        Ok(lifetime.generation())
+    }
+
     /// Complete all pre-effect ownership work. The returned object must be
     /// installed into a retained service-loop owner before any ring SQE.
     pub(crate) fn reserve_native_alpc_create_port(
@@ -265,8 +278,11 @@ impl crate::ExecNtHandler {
             Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         let token = (prepared.process_generation, sequence);
+        let thread_generation = self.native_alpc_thread_generation(
+            prepared.process_id, prepared.thread_id)?;
         let owner = CreateOwner { process_id: prepared.process_id,
-            thread_id: prepared.thread_id, process_generation: prepared.process_generation };
+            thread_id: prepared.thread_id, process_generation: prepared.process_generation,
+            thread_generation };
         let request = prepared.captured.checked_wire(owner, token)?;
         if request.len() > crate::REP_DATA_LEN {
             return Err(STATUS_NOT_SUPPORTED);
