@@ -75,7 +75,7 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-07): 347 of the 372 baseline names are exported and 25 remain absent. The
-ledger records 110 implemented, 13 alias, 61 exported-untested, 163 exported-unsupported, 19 planned,
+ledger records 124 implemented, 13 alias, 61 exported-untested, 149 exported-unsupported, 19 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
@@ -157,9 +157,9 @@ exports would create unsafe cleanup and refcount behavior.
 | `T1-pool` | 6 | Implemented in `rtl::threadpool`, after Wine's `threadpool.c`: three priority queues, min/max workers (default max 500), busy accounting, stack reserve/commit from the image, environment versions 1/3 (others and bad priorities fail with invalid-parameter; an activation context is refused as unsupported). Each pool starts its own workers with `RtlCreateUserThread`; an idle worker leaves after 5 s above the minimum, or when its pool has no objects. One process-wide critical section guards the bookkeeping; callbacks run outside it. |
 | `T2-cleanup` | 3 | Implemented: members are detached and referenced, optionally cancelled, waited for until no callback runs, given one cancel callback on the releasing thread unless they were released or finished as simple callbacks, then released. |
 | `T3-work` | 5 | Implemented on the Wine-design pool (replacing the `RtlQueueWorkItem` adapter): each post is a pending unit, objects with several posts take turns, waits optionally cancel pending posts and wait for associated callbacks, and simple posts run once then release. |
-| `T4-timer` | 5 | Absolute/relative/immediate due times, period/window, disarm, armed query, generation-safe rearm, and cancel-pending/wait-running behavior. |
-| `T5-wait` | 4 | Duplicate the waited handle, support signal and absolute/relative timeout, one callback per registration generation, disable, cancellation, and wait-running. |
-| `T6-io` | 5 | Associate the file with a pool IOCP; Start/Cancel/completion balance outstanding counts exactly and dispatch ordered completion data. |
+| `T4-timer` | 5 | Implemented after Wine's `timerqueue`: one thread waits on an absolute and a relative `NtCreateTimer` notification timer, each armed with `NtSetTimer` for its list's next due time (absolute due times run on the system clock, relative ones and periodic rearms on the performance counter). Due order is exact (ties keep arrival order); a periodic timer rearms one period after its due time, never at or before now; a zero due time submits at once; a null due time disarms; overlapping windows coalesce into one wake; the thread leaves when the last timer is released. |
+| `T5-wait` | 4 | Implemented after Wine's `waitqueue`: buckets of `MAXIMUM_WAIT_OBJECTS - 1` waits, each with a thread in `NtWaitForMultipleObjects` over duplicated handles plus a synchronization update event. A wait fires once per `TpSetWait`, as `WAIT_OBJECT_0` on a signal or `WAIT_TIMEOUT` once its system-clock due time passed; a signal from a round begun before the handle changed is ignored; cancellation drops queued signals with their count. Empty buckets exit after 5 s. |
+| `T6-io` | 5 | Implemented after Wine's `ioqueue`: one process port (`NtCreateIoCompletion`); each object binds its file with `NtSetInformationFile(FileCompletionInformation)` keyed by the object, which the executive supports for hosted Files (`exec_hosted_file_set.rs`, delivered by `post_file_completion_packet`). One thread removes packets; a packet for a started operation queues one callback, cancelled operations become skipped packets, and a released object goes once nothing more is owed. |
 | `T7-callback` | 7 | Implemented: completion actions run after the callback and its finalization callback in Wine's order (critical section, mutex, semaphore, event, DLL), first registration wins, and a failed release skips the rest. MayRunLong grows a busy pool or reports `STATUS_TOO_MANY_THREADS`; it and Disassociate ignore a call from another thread. Disassociate releases object waits but not cleanup-group waits. |
 
 ## Loader, CSR, and compatibility slices

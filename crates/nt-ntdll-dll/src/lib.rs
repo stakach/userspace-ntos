@@ -147,6 +147,7 @@ pub mod wait_address;
 pub mod threadpool;
 
 /// Fail-closed Tp ABI entries awaiting native timer, wait, IO and ALPC ownership.
+pub mod threadpool_queues;
 pub mod threadpool_unavailable;
 
 /// Windows x64 extended-context ABI over the currently supported legacy context.

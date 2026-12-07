@@ -1,28 +1,41 @@
 //! User-mode thread pool after Wine's `dlls/ntdll/threadpool.c`: pools of worker threads,
-//! work and simple-callback objects, cleanup groups and callback instances.
+//! work, simple-callback, timer, wait and I/O objects, cleanup groups and callback instances.
 //!
 //! This is the bookkeeping only. The caller holds one process-wide lock around every call and
 //! supplies the native effects through [`Host`]: starting a worker with `RtlCreateUserThread`,
-//! waking condition variables, DLL references, and freeing the caller-visible headers whose
-//! addresses are the keys here. Callbacks always run outside the lock; a worker takes one with
+//! waking condition variables, DLL references, the clocks, the timer-queue, wait-bucket and
+//! I/O-queue threads, and freeing the caller-visible headers whose addresses are the keys here.
+//! Callbacks always run outside the lock; a worker takes one with
 //! [`Threadpool::next_callback`] and returns it with [`Threadpool::finish_callback`].
 
 mod environment;
 mod group;
 mod instance;
+mod io;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_queues;
+mod timer;
+mod wait;
 
 use alloc::collections::{BTreeMap, VecDeque};
 
 pub use environment::{CallbackEnvironV1, CallbackEnvironV3, Environment};
 pub use instance::{CompletionActions, CompletionOps, Instance};
+pub use io::IoCompletion;
+pub use wait::{WaitPlan, MAXIMUM_WAITQUEUE_OBJECTS, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+use io::{IoQueue, IoState};
+use timer::{TimerQueue, TimerState};
+use wait::{WaitQueue, WaitState};
 
 pub const STATUS_SUCCESS: u32 = 0;
 pub const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
 pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 pub const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 pub const STATUS_TOO_MANY_THREADS: u32 = 0xC000_0129;
+pub const STATUS_TIMEOUT: u32 = 0x0000_0102;
 
 /// Wine's default `max_workers` for a new pool.
 pub const DEFAULT_MAX_WORKERS: u32 = 500;
@@ -64,6 +77,12 @@ pub enum Kind {
     Simple,
     /// `TP_WORK_CALLBACK(instance, context, work)`.
     Work,
+    /// `TP_TIMER_CALLBACK(instance, context, timer)`.
+    Timer,
+    /// `TP_WAIT_CALLBACK(instance, context, wait, result)`.
+    Wait,
+    /// `TP_IO_CALLBACK(instance, context, overlapped, iosb, io)`.
+    Io,
 }
 
 /// A caller-visible header the host allocated and must now free.
@@ -75,6 +94,10 @@ pub enum Freed {
 }
 
 /// The native effects of the thread pool, called with the pool lock held.
+///
+/// The clocks are 100 ns counts: [`system_time`](Self::system_time) is `NtQuerySystemTime`,
+/// against which absolute due times run, and [`monotonic_time`](Self::monotonic_time) is the
+/// performance counter relative due times run against.
 pub trait Host {
     /// Start one worker for `pool` with `stack` (`RtlCreateUserThread`).
     fn start_worker(&mut self, pool: usize, stack: StackInformation) -> u32;
@@ -87,6 +110,32 @@ pub trait Host {
     fn add_ref_dll(&mut self, module: usize);
     fn unload_dll(&mut self, module: usize);
     fn free(&mut self, freed: Freed);
+
+    fn system_time(&mut self) -> u64;
+    fn monotonic_time(&mut self) -> u64;
+    /// Create the timer queue's absolute and relative notification timers and start the
+    /// timer-queue thread.
+    fn start_timer_queue(&mut self) -> u32;
+    /// Arm the timer queue: `absolute` is a system time; `relative` is an NT relative interval
+    /// (negative, or 0 for now).
+    fn arm_timer_queue(&mut self, absolute: u64, relative: i64);
+    /// Create a wait bucket's synchronization update event and start its thread with `bucket`
+    /// as the parameter; returns the event handle.
+    fn start_wait_bucket(&mut self, bucket: usize) -> Result<usize, u32>;
+    fn set_event(&mut self, event: usize);
+    /// `NtDuplicateObject` with the same access, so the caller may close its own handle.
+    fn duplicate_handle(&mut self, handle: usize) -> Option<usize>;
+    fn close_handle(&mut self, handle: usize);
+    /// `NtCreateIoCompletion` for the process I/O queue.
+    fn create_io_port(&mut self) -> Result<usize, u32>;
+    /// Start the I/O-queue thread that removes the port's packets.
+    fn start_io_queue(&mut self) -> u32;
+    /// `NtSetInformationFile(FileCompletionInformation)` binding `file` to `port` with `key`.
+    fn bind_io_completion(&mut self, file: usize, port: usize, key: usize) -> u32;
+    /// Wake the idle I/O-queue thread (its condition variable).
+    fn wake_io_queue(&mut self);
+    /// Post an empty packet so the I/O-queue thread notices the queue emptied.
+    fn post_io_wakeup(&mut self, port: usize);
 }
 
 /// One callback a worker runs outside the lock.
@@ -98,6 +147,10 @@ pub struct Callback {
     pub userdata: usize,
     pub finalization_callback: usize,
     pub may_run_long: bool,
+    /// A wait callback's `WAIT_OBJECT_0` or `WAIT_TIMEOUT`.
+    pub wait_result: u32,
+    /// An I/O callback's completion.
+    pub io: IoCompletion,
 }
 
 #[derive(Debug)]
@@ -131,6 +184,17 @@ struct Object {
     pending: u32,
     running: u32,
     associated: u32,
+    detail: Detail,
+}
+
+/// The per-type state of timer, wait and I/O objects.
+#[derive(Debug, Default)]
+enum Detail {
+    #[default]
+    None,
+    Timer(TimerState),
+    Wait(WaitState),
+    Io(IoState),
 }
 
 #[derive(Debug)]
@@ -147,6 +211,9 @@ pub struct Threadpool {
     objects: BTreeMap<usize, Object>,
     groups: BTreeMap<usize, Group>,
     default_pool: usize,
+    timers: TimerQueue,
+    waits: WaitQueue,
+    io: IoQueue,
 }
 
 impl Threadpool {
@@ -156,6 +223,9 @@ impl Threadpool {
             objects: BTreeMap::new(),
             groups: BTreeMap::new(),
             default_pool: 0,
+            timers: TimerQueue::new(),
+            waits: WaitQueue::new(),
+            io: IoQueue::new(),
         }
     }
 }
@@ -194,6 +264,7 @@ impl Object {
     /// `object_is_finished`: a group wait ignores disassociation, an object wait does not.
     fn is_finished(&self, group_wait: bool) -> bool {
         self.pending == 0
+            && !matches!(&self.detail, Detail::Io(io) if io.pending != 0)
             && if group_wait {
                 self.running == 0
             } else {
@@ -270,17 +341,41 @@ impl Threadpool {
             .ok_or(STATUS_INVALID_PARAMETER)
     }
 
-    /// `TpAllocWork` / `TpSimpleTryPost`: bind a new object to its pool (`tp_threadpool_lock`)
-    /// and group (`tp_object_initialize`). A simple callback is submitted at once and keeps
-    /// only that submission's reference. On failure nothing refers to `object`.
-    pub fn create(
+    /// `TpAllocWork` / `TpSimpleTryPost` / `TpAllocTimer` / `TpAllocWait`: bind a new object
+    /// to its pool (`tp_threadpool_lock`), its timer or wait queue, and its group
+    /// (`tp_object_initialize`). A simple callback is submitted at once and keeps only that
+    /// submission's reference. On failure nothing refers to `object`. I/O objects need their
+    /// file: [`create_io`](Self::create_io).
+    pub fn create<H: Host>(
         &mut self,
         object: usize,
         kind: Kind,
         callback: usize,
         userdata: usize,
         environment: &Environment,
-        host: &mut impl Host,
+        host: &mut H,
+    ) -> Result<(), u32> {
+        let attach = |tp: &mut Self, host: &mut H| match kind {
+            Kind::Simple | Kind::Work => Ok(Detail::None),
+            Kind::Timer => tp.timer_queue_lock(host).map(Detail::Timer),
+            Kind::Wait => tp.wait_queue_lock(object, host).map(Detail::Wait),
+            Kind::Io => Err(STATUS_INVALID_PARAMETER),
+        };
+        self.create_object(object, kind, callback, userdata, environment, host, attach)
+    }
+
+    /// The shared body of every `TpAlloc*`: `attach` joins the object's queue after its pool
+    /// is locked, as in Wine, and its failure unlocks the pool again.
+    #[allow(clippy::too_many_arguments)]
+    fn create_object<H: Host>(
+        &mut self,
+        object: usize,
+        kind: Kind,
+        callback: usize,
+        userdata: usize,
+        environment: &Environment,
+        host: &mut H,
+        attach: impl FnOnce(&mut Self, &mut H) -> Result<Detail, u32>,
     ) -> Result<(), u32> {
         if self.objects.contains_key(&object) {
             return Err(STATUS_INVALID_PARAMETER);
@@ -294,6 +389,13 @@ impl Threadpool {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let pool = self.lock_pool(environment.pool, host)?;
+        let detail = match attach(self, host) {
+            Ok(detail) => detail,
+            Err(status) => {
+                self.unlock_pool(pool, host);
+                return Err(status);
+            }
+        };
         if environment.race_dll != 0 {
             host.add_ref_dll(environment.race_dll);
         }
@@ -316,10 +418,11 @@ impl Threadpool {
                 pending: 0,
                 running: 0,
                 associated: 0,
+                detail,
             },
         );
         if kind == Kind::Simple {
-            self.submit(object, host);
+            self.submit(object, false, host);
         }
         if environment.group != 0 {
             let group = self.groups.get_mut(&environment.group).unwrap();
@@ -339,7 +442,7 @@ impl Threadpool {
         if state.shutdown || self.pools[&state.pool].shutdown {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        self.submit(object, host);
+        self.submit(object, false, host);
         Ok(())
     }
 
@@ -350,6 +453,11 @@ impl Threadpool {
             .get_mut(&object)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         let pending = core::mem::take(&mut state.pending);
+        match &mut state.detail {
+            Detail::Wait(wait) if pending != 0 => wait.signaled = 0,
+            Detail::Io(io) => io.skipped += core::mem::take(&mut io.pending),
+            _ => {}
+        }
         if pending != 0 {
             let (pool, priority) = (state.pool, state.priority);
             let pool = self.pools.get_mut(&pool).unwrap();
@@ -369,18 +477,31 @@ impl Threadpool {
             .is_none_or(|state| state.is_finished(group_wait))
     }
 
-    /// `TpReleaseWork`: shut the object down and drop the caller's reference.
+    /// `TpReleaseWork` / `TpReleaseTimer` / `TpReleaseWait`: leave the object's queue, shut
+    /// it down and drop the caller's reference.
     pub fn release(&mut self, object: usize, host: &mut impl Host) -> Result<(), u32> {
         let state = self
             .objects
             .get_mut(&object)
             .ok_or(STATUS_INVALID_PARAMETER)?;
-        if state.shutdown {
+        if state.shutdown || state.kind == Kind::Io {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        self.prepare_shutdown(object, host);
+        let state = self.objects.get_mut(&object).unwrap();
         state.shutdown = true;
         self.release_ref(object, host);
         Ok(())
+    }
+
+    /// `tp_object_prepare_shutdown`: leave the timer, wait or I/O queue. Safe to repeat.
+    fn prepare_shutdown(&mut self, object: usize, host: &mut impl Host) {
+        match self.objects[&object].kind {
+            Kind::Timer => self.timer_queue_unlock(object, host),
+            Kind::Wait => self.wait_queue_unlock(object, host),
+            Kind::Io => self.io_queue_unlock(object, host),
+            Kind::Simple | Kind::Work => {}
+        }
     }
 
     /// Take the next callback of `pool` (`threadpool_worker_proc` + `tp_object_execute` up to
@@ -397,6 +518,13 @@ impl Threadpool {
         entry.pending -= 1;
         entry.associated += 1;
         entry.running += 1;
+        let mut wait_result = 0;
+        let mut io = IoCompletion::default();
+        match &mut entry.detail {
+            Detail::Wait(wait) => wait_result = wait.take_result(),
+            Detail::Io(state) => io = state.completions.pop().unwrap_or_default(),
+            _ => {}
+        }
         Some(Callback {
             object,
             kind: entry.kind,
@@ -404,6 +532,8 @@ impl Threadpool {
             userdata: entry.userdata,
             finalization_callback: entry.finalization_callback,
             may_run_long: entry.may_run_long,
+            wait_result,
+            io,
         })
     }
 
@@ -521,8 +651,15 @@ impl Threadpool {
         Ok(pool)
     }
 
-    /// `tp_object_submit`: grow the pool if every worker is busy, else wake one.
-    fn submit(&mut self, object: usize, host: &mut impl Host) {
+    /// `tp_threadpool_unlock`.
+    fn unlock_pool(&mut self, pool: usize, host: &mut impl Host) {
+        self.pools.get_mut(&pool).unwrap().objcount -= 1;
+        self.release_pool_ref(pool, host);
+    }
+
+    /// `tp_object_submit`: grow the pool if every worker is busy, else wake one. A wait counts
+    /// each `signaled` submission so its callback reports `WAIT_OBJECT_0`.
+    fn submit(&mut self, object: usize, signaled: bool, host: &mut impl Host) {
         let entry = self.objects.get_mut(&object).unwrap();
         let pool = entry.pool;
         let state = self.pools.get_mut(&pool).unwrap();
@@ -532,6 +669,9 @@ impl Threadpool {
         }
         entry.refcount += 1;
         entry.pending += 1;
+        if let (Detail::Wait(wait), true) = (&mut entry.detail, signaled) {
+            wait.signaled += 1;
+        }
         if entry.pending == 1 {
             state.num_busy_workers += 1;
             state.queues[entry.priority as usize].push_back(object);
@@ -558,8 +698,12 @@ impl Threadpool {
             }
             self.release_group_ref(state.group, host);
         }
-        self.pools.get_mut(&state.pool).unwrap().objcount -= 1;
-        self.release_pool_ref(state.pool, host);
+        if let Detail::Wait(wait) = &state.detail {
+            if wait.duplicate != 0 {
+                host.close_handle(wait.duplicate);
+            }
+        }
+        self.unlock_pool(state.pool, host);
         if state.race_dll != 0 {
             host.unload_dll(state.race_dll);
         }

@@ -1,6 +1,7 @@
 //! Thread-pool exports over [`nt_ntdll::rtl::threadpool`], in Wine's user-mode design: each pool
 //! starts its own workers with `RtlCreateUserThread`, callbacks run outside the pool lock, and
-//! waits sleep on condition variables until the bookkeeping reports the object finished.
+//! waits sleep on condition variables until the bookkeeping reports the object finished. The
+//! timer, wait and I/O queue threads and their exports are in [`crate::threadpool_queues`].
 //!
 //! One process-wide critical section guards the bookkeeping. Pools, objects and cleanup groups
 //! are heap headers whose addresses are the opaque `TP_*` pointers; an object's first slot stays
@@ -11,8 +12,11 @@ use core::ptr::addr_of_mut;
 
 use nt_ntdll::rtl::threadpool::{
     Callback, CallbackEnvironV1, CompletionOps, Environment, Freed, Host, Instance, Kind,
-    StackInformation, Threadpool, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, WORKER_TIMEOUT_MS,
+    StackInformation, Threadpool, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_TIMEOUT,
+    WORKER_TIMEOUT_MS,
 };
+
+use crate::threadpool_queues as queues;
 
 use crate::exports::{
     rtl_enter_critical_section, rtl_leave_critical_section, rtl_sleep_condition_variable_cs,
@@ -20,11 +24,19 @@ use crate::exports::{
 };
 
 const STATUS_NO_MEMORY: u32 = 0xC000_0017;
-const STATUS_TIMEOUT: u32 = 0x0000_0102;
-const NT_CURRENT_PROCESS: usize = usize::MAX;
+pub(crate) const NT_CURRENT_PROCESS: usize = usize::MAX;
 
 type SimpleCallback = unsafe extern "system" fn(*mut c_void, *mut c_void);
+/// `TP_WORK_CALLBACK` and `TP_TIMER_CALLBACK`.
 type WorkCallback = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
+type WaitCallback = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32);
+type IoCallback = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut IoStatusBlock,
+    *mut c_void,
+);
 type GroupCancelCallback = unsafe extern "system" fn(*mut c_void, *mut c_void);
 
 static mut LOCK: LoaderCriticalSection = LoaderCriticalSection::new();
@@ -36,7 +48,14 @@ struct PoolHeader {
     update: usize,
 }
 
-/// `TP_WORK` and simple-callback objects.
+/// `IO_STATUS_BLOCK` as an I/O callback receives it.
+#[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+
+/// Every `TP_*` object.
 #[repr(C)]
 struct ObjectHeader {
     win32_callback: usize,
@@ -49,28 +68,28 @@ struct GroupHeader {
     reserved: usize,
 }
 
-fn enter() {
+pub(crate) fn enter() {
     unsafe { rtl_enter_critical_section(addr_of_mut!(LOCK).cast()) };
 }
 
-fn leave() {
+pub(crate) fn leave() {
     unsafe { rtl_leave_critical_section(addr_of_mut!(LOCK).cast()) };
 }
 
 /// The bookkeeping; only called between [`enter`] and [`leave`].
-fn state() -> &'static mut Threadpool {
+pub(crate) fn state() -> &'static mut Threadpool {
     unsafe { &mut *addr_of_mut!(STATE) }
 }
 
 /// Run `operation` on the bookkeeping under the lock.
-fn locked<T>(operation: impl FnOnce(&mut Threadpool, &mut NativeHost) -> T) -> T {
+pub(crate) fn locked<T>(operation: impl FnOnce(&mut Threadpool, &mut NativeHost) -> T) -> T {
     enter();
     let result = operation(state(), &mut NativeHost);
     leave();
     result
 }
 
-fn raise(status: u32) -> ! {
+pub(crate) fn raise(status: u32) -> ! {
     unsafe { crate::exports::rtl_raise_status(status) };
     loop {
         core::hint::spin_loop();
@@ -78,7 +97,7 @@ fn raise(status: u32) -> ! {
 }
 
 /// Sleep on `condition` with the pool lock held; returns the wait status.
-fn sleep(condition: *mut usize, timeout: Option<i64>) -> u32 {
+pub(crate) fn sleep(condition: *mut usize, timeout: Option<i64>) -> u32 {
     let timeout = timeout
         .as_ref()
         .map_or(core::ptr::null(), |value| value as *const i64);
@@ -115,29 +134,38 @@ fn image_stack() -> StackInformation {
     }
 }
 
-struct NativeHost;
+/// Start a pool-internal thread running `procedure(parameter)` (`RtlCreateUserThread`).
+pub(crate) fn start_thread(
+    procedure: unsafe extern "system" fn(*mut c_void) -> u32,
+    parameter: usize,
+    stack: StackInformation,
+) -> u32 {
+    let mut thread: *mut c_void = core::ptr::null_mut();
+    let status = unsafe {
+        crate::exports::rtl_create_user_thread(
+            NT_CURRENT_PROCESS as *mut c_void,
+            core::ptr::null_mut(),
+            0,
+            0,
+            stack.reserve,
+            stack.commit,
+            procedure as *mut c_void,
+            parameter as *mut c_void,
+            &mut thread,
+            core::ptr::null_mut(),
+        )
+    };
+    if status == STATUS_SUCCESS {
+        let _ = unsafe { nt_ntdll::trap_stubs::nt_close(thread as u64) };
+    }
+    status
+}
+
+pub(crate) struct NativeHost;
 
 impl Host for NativeHost {
     fn start_worker(&mut self, pool: usize, stack: StackInformation) -> u32 {
-        let mut thread: *mut c_void = core::ptr::null_mut();
-        let status = unsafe {
-            crate::exports::rtl_create_user_thread(
-                NT_CURRENT_PROCESS as *mut c_void,
-                core::ptr::null_mut(),
-                0,
-                0,
-                stack.reserve,
-                stack.commit,
-                worker_proc as *mut c_void,
-                pool as *mut c_void,
-                &mut thread,
-                core::ptr::null_mut(),
-            )
-        };
-        if status == STATUS_SUCCESS {
-            let _ = unsafe { nt_ntdll::trap_stubs::nt_close(thread as u64) };
-        }
-        status
+        start_thread(worker_proc, pool, stack)
     }
 
     fn allocate_default_pool(&mut self) -> Result<(usize, StackInformation), u32> {
@@ -169,6 +197,58 @@ impl Host for NativeHost {
     fn free(&mut self, freed: Freed) {
         let (Freed::Pool(header) | Freed::Object(header) | Freed::Group(header)) = freed;
         let _ = unsafe { crate::process_heap_free(header as *mut u8) };
+    }
+
+    fn system_time(&mut self) -> u64 {
+        queues::system_time()
+    }
+
+    fn monotonic_time(&mut self) -> u64 {
+        queues::monotonic_time()
+    }
+
+    fn start_timer_queue(&mut self) -> u32 {
+        queues::start_timer_queue()
+    }
+
+    fn arm_timer_queue(&mut self, absolute: u64, relative: i64) {
+        queues::arm_timer_queue(absolute, relative);
+    }
+
+    fn start_wait_bucket(&mut self, bucket: usize) -> Result<usize, u32> {
+        queues::start_wait_bucket(bucket)
+    }
+
+    fn set_event(&mut self, event: usize) {
+        let _ = unsafe { nt_ntdll::trap_stubs::nt_set_event(event as u64, 0) };
+    }
+
+    fn duplicate_handle(&mut self, handle: usize) -> Option<usize> {
+        queues::duplicate_handle(handle)
+    }
+
+    fn close_handle(&mut self, handle: usize) {
+        let _ = unsafe { nt_ntdll::trap_stubs::nt_close(handle as u64) };
+    }
+
+    fn create_io_port(&mut self) -> Result<usize, u32> {
+        queues::create_io_port()
+    }
+
+    fn start_io_queue(&mut self) -> u32 {
+        queues::start_io_queue()
+    }
+
+    fn bind_io_completion(&mut self, file: usize, port: usize, key: usize) -> u32 {
+        queues::bind_io_completion(file, port, key)
+    }
+
+    fn wake_io_queue(&mut self) {
+        queues::wake_io_queue();
+    }
+
+    fn post_io_wakeup(&mut self, port: usize) {
+        let _ = unsafe { nt_ntdll::trap_stubs::nt_set_io_completion(port as u64, 0, 0, 0, 0) };
     }
 }
 
@@ -207,11 +287,30 @@ unsafe fn run_callback(callback: &Callback, instance: &mut Instance) {
             Kind::Simple => {
                 core::mem::transmute::<usize, SimpleCallback>(callback.callback)(instance, userdata)
             }
-            Kind::Work => core::mem::transmute::<usize, WorkCallback>(callback.callback)(
+            Kind::Work | Kind::Timer => core::mem::transmute::<usize, WorkCallback>(
+                callback.callback,
+            )(
+                instance, userdata, callback.object as *mut c_void
+            ),
+            Kind::Wait => core::mem::transmute::<usize, WaitCallback>(callback.callback)(
                 instance,
                 userdata,
                 callback.object as *mut c_void,
+                callback.wait_result,
             ),
+            Kind::Io => {
+                let mut iosb = IoStatusBlock {
+                    status: callback.io.status as usize,
+                    information: callback.io.information,
+                };
+                core::mem::transmute::<usize, IoCallback>(callback.callback)(
+                    instance,
+                    userdata,
+                    callback.io.overlapped as *mut c_void,
+                    &mut iosb,
+                    callback.object as *mut c_void,
+                )
+            }
         }
         if callback.finalization_callback != 0 {
             core::mem::transmute::<usize, SimpleCallback>(callback.finalization_callback)(
@@ -257,7 +356,7 @@ unsafe extern "system" fn worker_proc(parameter: *mut c_void) -> u32 {
 }
 
 /// Sleep until `object`'s callbacks finish (`tp_object_wait`).
-fn wait_finished(object: usize, group_wait: bool) {
+pub(crate) fn wait_finished(object: usize, group_wait: bool) {
     while crate::exports::rtl_dll_shutdown_in_progress() == 0
         && !state().is_finished(object, group_wait)
     {
@@ -265,12 +364,12 @@ fn wait_finished(object: usize, group_wait: bool) {
     }
 }
 
-/// Validate the environment, allocate a header and create the object in its pool.
-unsafe fn create_object(
-    kind: Kind,
+/// Validate the environment, allocate a header and create the object in its pool with
+/// `create(bookkeeping, header, environment, host)`.
+pub(crate) unsafe fn create_object(
     callback: *mut c_void,
-    userdata: *mut c_void,
     environment: *const c_void,
+    create: impl FnOnce(&mut Threadpool, usize, &Environment, &mut NativeHost) -> Result<(), u32>,
 ) -> Result<usize, u32> {
     if callback.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
@@ -285,21 +384,54 @@ unsafe fn create_object(
     if header == 0 {
         return Err(STATUS_NO_MEMORY);
     }
-    let created = locked(|tp, host| {
-        tp.create(
-            header,
-            kind,
-            callback as usize,
-            userdata as usize,
-            &environment,
-            host,
-        )
-    });
+    let created = locked(|tp, host| create(tp, header, &environment, host));
     if let Err(status) = created {
         let _ = unsafe { crate::process_heap_free(header as *mut u8) };
         return Err(status);
     }
     Ok(header)
+}
+
+/// A `TpAllocWork`/`TpAlloc*` body: clear `*out`, create the object, publish it.
+pub(crate) unsafe fn alloc_object(
+    out: *mut *mut c_void,
+    callback: *mut c_void,
+    environment: *const c_void,
+    create: impl FnOnce(&mut Threadpool, usize, &Environment, &mut NativeHost) -> Result<(), u32>,
+) -> u32 {
+    if out.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe { *out = core::ptr::null_mut() };
+    match unsafe { create_object(callback, environment, create) } {
+        Ok(object) => {
+            unsafe { *out = object as *mut c_void };
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
+/// A `TpWaitFor*` body: optionally cancel pending callbacks, then wait for the rest.
+pub(crate) fn wait_for_object(object: usize, cancel_pending: u32) {
+    enter();
+    if cancel_pending != 0 {
+        if let Err(status) = state().cancel(object, &mut NativeHost) {
+            leave();
+            raise(status);
+        }
+    }
+    wait_finished(object, false);
+    leave();
+}
+
+/// Run a void bookkeeping operation under the lock, raising its failure.
+pub(crate) fn locked_or_raise(
+    operation: impl FnOnce(&mut Threadpool, &mut NativeHost) -> Result<(), u32>,
+) {
+    if let Err(status) = locked(operation) {
+        raise(status);
+    }
 }
 
 fn status_of(result: Result<(), u32>) -> u32 {
@@ -453,16 +585,17 @@ pub unsafe extern "system" fn tp_alloc_work(
     context: *mut c_void,
     environment: *const c_void,
 ) -> u32 {
-    if out.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe { *out = core::ptr::null_mut() };
-    match unsafe { create_object(Kind::Work, callback, context, environment) } {
-        Ok(work) => {
-            unsafe { *out = work as *mut c_void };
-            STATUS_SUCCESS
-        }
-        Err(status) => status,
+    unsafe {
+        alloc_object(out, callback, environment, |tp, work, environment, host| {
+            tp.create(
+                work,
+                Kind::Work,
+                callback as usize,
+                context as usize,
+                environment,
+                host,
+            )
+        })
     }
 }
 
@@ -474,40 +607,40 @@ pub unsafe extern "system" fn tp_simple_try_post(
     context: *mut c_void,
     environment: *const c_void,
 ) -> u32 {
-    status_of(unsafe { create_object(Kind::Simple, callback, context, environment) }.map(|_| ()))
+    let created = unsafe {
+        create_object(callback, environment, |tp, simple, environment, host| {
+            tp.create(
+                simple,
+                Kind::Simple,
+                callback as usize,
+                context as usize,
+                environment,
+                host,
+            )
+        })
+    };
+    status_of(created.map(|_| ()))
 }
 
 /// # Safety
 /// `work` is a live TP_WORK.
 #[export_name = "TpPostWork"]
 pub unsafe extern "system" fn tp_post_work(work: *mut c_void) {
-    if let Err(status) = locked(|tp, host| tp.post(work as usize, host)) {
-        raise(status);
-    }
+    locked_or_raise(|tp, host| tp.post(work as usize, host));
 }
 
 /// # Safety
 /// `work` is a live TP_WORK, not used again.
 #[export_name = "TpReleaseWork"]
 pub unsafe extern "system" fn tp_release_work(work: *mut c_void) {
-    if let Err(status) = locked(|tp, host| tp.release(work as usize, host)) {
-        raise(status);
-    }
+    locked_or_raise(|tp, host| tp.release(work as usize, host));
 }
 
 /// # Safety
 /// `work` is a live TP_WORK the caller keeps until this returns.
 #[export_name = "TpWaitForWork"]
 pub unsafe extern "system" fn tp_wait_for_work(work: *mut c_void, cancel_pending: u32) {
-    enter();
-    if cancel_pending != 0 {
-        if let Err(status) = state().cancel(work as usize, &mut NativeHost) {
-            leave();
-            raise(status);
-        }
-    }
-    wait_finished(work as usize, false);
-    leave();
+    wait_for_object(work as usize, cancel_pending);
 }
 
 /// The running callback behind a `TP_CALLBACK_INSTANCE`.

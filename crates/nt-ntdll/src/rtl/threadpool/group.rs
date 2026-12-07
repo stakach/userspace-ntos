@@ -30,8 +30,9 @@ impl Threadpool {
     }
 
     /// First step of `TpReleaseCleanupGroupMembers`: detach every member, take a reference to
-    /// each and, when asked, cancel their pending callbacks. The caller then waits until each
-    /// member [`is_finished`](Self::is_finished) as a group wait, runs any
+    /// each, take it out of its timer, wait or I/O queue and, when asked, cancel their pending
+    /// callbacks. The caller then waits until each member [`is_finished`](Self::is_finished)
+    /// as a group wait, runs any
     /// [`member_cancel_callback`](Self::member_cancel_callback) outside the lock, and ends with
     /// [`finish_member_release`](Self::finish_member_release).
     pub fn begin_release_members(
@@ -49,6 +50,7 @@ impl Threadpool {
             let object = self.objects.get_mut(&member).unwrap();
             object.refcount += 1;
             object.is_group_member = false;
+            self.prepare_shutdown(member, host);
         }
         if cancel_pending {
             for &member in &members {

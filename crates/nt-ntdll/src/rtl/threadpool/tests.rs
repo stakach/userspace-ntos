@@ -6,26 +6,45 @@ use alloc::vec::Vec;
 
 use super::*;
 
-const POOL: usize = 0x100;
+pub(super) const POOL: usize = 0x100;
 const DEFAULT_POOL: usize = 0x900;
-const GROUP: usize = 0x200;
+pub(super) const GROUP: usize = 0x200;
 const WORK: usize = 0x300;
 const WORK2: usize = 0x310;
 const SIMPLE: usize = 0x320;
-const CALLBACK: usize = 0xc0de;
+pub(super) const CALLBACK: usize = 0xc0de;
+/// Update events of wait buckets are `EVENT_BASE + bucket`.
+pub(super) const EVENT_BASE: usize = 0xe000;
+/// Duplicated wait handles are `handle | DUPLICATE`.
+pub(super) const DUPLICATE: usize = 0x1_0000;
+pub(super) const PORT: usize = 0xf00;
 const STACK: StackInformation = StackInformation {
     reserve: 0x10_0000,
     commit: 0x1000,
 };
 
 #[derive(Default)]
-struct Recorder {
-    started: Vec<usize>,
+pub(super) struct Recorder {
+    pub(super) started: Vec<usize>,
     refuse_start: bool,
     woken_workers: Vec<usize>,
-    woken_waiters: Vec<usize>,
+    pub(super) woken_waiters: Vec<usize>,
     dll_refs: Vec<isize>,
-    freed: Vec<Freed>,
+    pub(super) freed: Vec<Freed>,
+    pub(super) system: u64,
+    pub(super) monotonic: u64,
+    pub(super) timer_queue_starts: u32,
+    /// Every `arm_timer_queue(absolute, relative)`.
+    pub(super) armed: Vec<(u64, i64)>,
+    pub(super) buckets: Vec<usize>,
+    pub(super) events_set: Vec<usize>,
+    pub(super) closed: Vec<usize>,
+    pub(super) io_ports: u32,
+    pub(super) io_starts: u32,
+    pub(super) refuse_bind: bool,
+    pub(super) bound: Vec<(usize, usize, usize)>,
+    pub(super) io_wakes: u32,
+    pub(super) io_wakeups: Vec<usize>,
 }
 
 impl Host for Recorder {
@@ -55,16 +74,63 @@ impl Host for Recorder {
     fn free(&mut self, freed: Freed) {
         self.freed.push(freed);
     }
+    fn system_time(&mut self) -> u64 {
+        self.system
+    }
+    fn monotonic_time(&mut self) -> u64 {
+        self.monotonic
+    }
+    fn start_timer_queue(&mut self) -> u32 {
+        self.timer_queue_starts += 1;
+        STATUS_SUCCESS
+    }
+    fn arm_timer_queue(&mut self, absolute: u64, relative: i64) {
+        self.armed.push((absolute, relative));
+    }
+    fn start_wait_bucket(&mut self, bucket: usize) -> Result<usize, u32> {
+        self.buckets.push(bucket);
+        Ok(EVENT_BASE + bucket)
+    }
+    fn set_event(&mut self, event: usize) {
+        self.events_set.push(event);
+    }
+    fn duplicate_handle(&mut self, handle: usize) -> Option<usize> {
+        Some(handle | DUPLICATE)
+    }
+    fn close_handle(&mut self, handle: usize) {
+        self.closed.push(handle);
+    }
+    fn create_io_port(&mut self) -> Result<usize, u32> {
+        self.io_ports += 1;
+        Ok(PORT)
+    }
+    fn start_io_queue(&mut self) -> u32 {
+        self.io_starts += 1;
+        STATUS_SUCCESS
+    }
+    fn bind_io_completion(&mut self, file: usize, port: usize, key: usize) -> u32 {
+        if self.refuse_bind {
+            return STATUS_INVALID_PARAMETER;
+        }
+        self.bound.push((file, port, key));
+        STATUS_SUCCESS
+    }
+    fn wake_io_queue(&mut self) {
+        self.io_wakes += 1;
+    }
+    fn post_io_wakeup(&mut self, port: usize) {
+        self.io_wakeups.push(port);
+    }
 }
 
-fn pool_environment(pool: usize) -> Environment {
+pub(super) fn pool_environment(pool: usize) -> Environment {
     Environment {
         pool,
         ..Environment::default()
     }
 }
 
-fn group_environment(pool: usize, group: usize, cancel: usize) -> Environment {
+pub(super) fn group_environment(pool: usize, group: usize, cancel: usize) -> Environment {
     Environment {
         pool,
         group,
@@ -73,7 +139,7 @@ fn group_environment(pool: usize, group: usize, cancel: usize) -> Environment {
     }
 }
 
-fn new_pool(host: &mut Recorder, max: u32) -> Threadpool {
+pub(super) fn new_pool(host: &mut Recorder, max: u32) -> Threadpool {
     let mut tp = Threadpool::new();
     tp.alloc_pool(POOL, STACK);
     tp.set_max_threads(POOL, max).unwrap();
@@ -82,11 +148,23 @@ fn new_pool(host: &mut Recorder, max: u32) -> Threadpool {
 }
 
 /// Run every queued callback of `pool` the way one worker would, returning the objects run.
-fn drain(tp: &mut Threadpool, host: &mut Recorder, pool: usize) -> Vec<usize> {
+pub(super) fn drain(tp: &mut Threadpool, host: &mut Recorder, pool: usize) -> Vec<usize> {
+    drain_callbacks(tp, host, pool)
+        .into_iter()
+        .map(|callback| callback.object)
+        .collect()
+}
+
+/// [`drain`], returning each callback as the worker received it.
+pub(super) fn drain_callbacks(
+    tp: &mut Threadpool,
+    host: &mut Recorder,
+    pool: usize,
+) -> Vec<Callback> {
     let mut ran = Vec::new();
     while let Some(callback) = tp.next_callback(pool) {
         let instance = Instance::new(callback.object, 1, callback.may_run_long);
-        ran.push(callback.object);
+        ran.push(callback);
         tp.finish_callback(pool, &instance, host);
     }
     ran
