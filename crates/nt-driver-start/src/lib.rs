@@ -10,6 +10,7 @@ mod add_device_selection;
 mod add_device_start_prerequisite;
 mod parked_turn_call;
 pub mod preload_catalog;
+mod start_device_admission;
 pub use add_device_child_wait::{
     arm_add_device_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
 };
@@ -33,6 +34,7 @@ pub use nt_component_suspension::{
     RootChildTurnAction as RootTurnAction, RootChildTurnError as RootTurnError,
 };
 pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
+pub use start_device_admission::{start_device_admission, StartDeviceAdmission};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DispatchToken {
