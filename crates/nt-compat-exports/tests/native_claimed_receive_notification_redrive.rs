@@ -84,7 +84,7 @@ fn held_parent_waits_on_notification_cap_and_never_admits_endpoint_calls() {
     let restored = section(held, "Ok(None) => {", "super::loop_receive::drive_running_lane");
     assert!(restored.contains("drain_pending_hosted_irqs()"));
     assert!(restored.contains("DELAY_TIMER_TICKS_PENDING.swap(0"));
-    assert!(restored.contains("delay_timer_interrupt(&mut *delay_queue"));
+    assert!(restored.contains("delay_timer_interrupt(&mut nt_handler"));
 }
 
 #[test]

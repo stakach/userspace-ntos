@@ -1,5 +1,6 @@
 use super::*;
-use nt_delay_execution::{Deadline, WaitActivation, WaitOwner, Waiter};
+use nt_delay_execution::Queue;
+use nt_delay_execution::{Deadline, WaitActivation, Waiter};
 use nt_provider_wait::{ProviderDomainIdentity, ProviderTimerKind};
 
 fn now(monotonic_100ns: u64, system_time_100ns: u64) -> TimeSnapshot {
@@ -10,13 +11,13 @@ fn now(monotonic_100ns: u64, system_time_100ns: u64) -> TimeSnapshot {
     }
 }
 
-fn queue(deadline: Deadline) -> Queue {
+fn queue(deadline: Deadline) -> Queue<u64> {
     let mut queue = Queue::new();
     queue
         .insert(Waiter {
             deadline,
             sequence: 0,
-            owner: WaitOwner::RootReply(core::num::NonZeroU64::new(17).unwrap()),
+            owner: 17,
             thread_id: 23,
             badge: 29,
             activation: WaitActivation {
@@ -29,27 +30,6 @@ fn queue(deadline: Deadline) -> Queue {
             observation: None,
         })
         .unwrap();
-    queue
-}
-
-fn executor_queue(deadline: Deadline) -> Queue<u64> {
-    let mut queue = Queue::new();
-    queue.insert(Waiter {
-        deadline,
-        sequence: 0,
-        owner: WaitOwner::Executor(83),
-        thread_id: 24,
-        badge: 30,
-        activation: WaitActivation {
-            process: nt_types::ProcessIdentity {
-                pid: 20,
-                generation: nt_types::ProcessGeneration::Hosted(2),
-            },
-            thread_generation: 3,
-        },
-        observation: None,
-    })
-    .unwrap();
     queue
 }
 
@@ -77,23 +57,19 @@ fn collection_preserves_due_records_across_dispatcher_handoff() {
     };
     for _ in 0..2 {
         assert_eq!(
-            DispatcherDeadlines::collect(
-                &queue,
-                dispatcher.provider_timers.as_ref(),
-                now(10, 1_000)
-            ),
+            DispatcherDeadlines::collect(queue.next_deadline(now(10, 1_000)), dispatcher.provider_timers.as_ref(), now(10, 1_000)),
             expected
         );
     }
     let moved = dispatcher;
     let mut timers = moved.provider_timers.unwrap();
     assert_eq!(
-        DispatcherDeadlines::collect(&queue, Some(&timers), now(110, 1_100)),
+        DispatcherDeadlines::collect(queue.next_deadline(now(110, 1_100)), Some(&timers), now(110, 1_100)),
         expected
     );
     assert_eq!(queue.len(), 1);
     let due = queue.begin_due(now(110, 1_100)).unwrap();
-    assert_eq!(due.waiter().owner, WaitOwner::RootReply(core::num::NonZeroU64::new(17).unwrap()));
+    assert_eq!(due.waiter().owner, 17);
     assert!(queue.begin_due(now(110, 1_100)).is_none());
     assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
     assert!(timers.expire_next_due(now(110, 1_100)).is_some());
@@ -105,21 +81,21 @@ fn absolute_targets_share_the_supplied_clock_snapshot() {
     let queue = queue(Deadline::from_nt_timeout(Some(2_000), now(10, 1_000)));
     let timers = timers(3_000);
     assert_eq!(
-        DispatcherDeadlines::collect(&queue, Some(&timers), now(10, 1_000)),
+        DispatcherDeadlines::collect(queue.next_deadline(now(10, 1_000)), Some(&timers), now(10, 1_000)),
         DispatcherDeadlines {
             delay: Some(1_010),
             provider_timer: Some(2_010)
         }
     );
     assert_eq!(
-        DispatcherDeadlines::collect(&queue, Some(&timers), now(20, 4_000)),
+        DispatcherDeadlines::collect(queue.next_deadline(now(20, 4_000)), Some(&timers), now(20, 4_000)),
         DispatcherDeadlines {
             delay: Some(20),
             provider_timer: Some(20)
         }
     );
     assert_eq!(
-        DispatcherDeadlines::collect(&queue, Some(&timers), now(30, 500)),
+        DispatcherDeadlines::collect(queue.next_deadline(now(30, 500)), Some(&timers), now(30, 500)),
         DispatcherDeadlines {
             delay: Some(1_530),
             provider_timer: Some(2_530)
@@ -135,7 +111,7 @@ fn a_timer_pass_keeps_its_snapshot_when_the_system_clock_changes_between_sources
         let sampled = clock.snapshot(10);
         let mut queue = queue(Deadline::from_nt_timeout(Some(2_000), sampled));
         let mut timers = timers(2_000);
-        let collected = DispatcherDeadlines::collect(&queue, Some(&timers), sampled);
+        let collected = DispatcherDeadlines::collect(queue.next_deadline(sampled), Some(&timers), sampled);
         let delay = queue.begin_due(sampled);
 
         // A nested service adjusts system time after one source has already been scanned.
@@ -172,48 +148,14 @@ fn infinite_wait_and_absent_or_cancelled_timer_have_no_target() {
         provider_timer: None,
     };
     assert_eq!(
-        DispatcherDeadlines::collect(&queue, None, now(10, 1_000)),
+        DispatcherDeadlines::collect(queue.next_deadline(now(10, 1_000)), None, now(10, 1_000)),
         expected
     );
     let mut timers = timers(-100);
     timers.cancel_local(51).unwrap();
     assert_eq!(
-        DispatcherDeadlines::collect(&queue, Some(&timers), now(10, 1_000)),
+        DispatcherDeadlines::collect(queue.next_deadline(now(10, 1_000)), Some(&timers), now(10, 1_000)),
         expected
     );
     assert_eq!(queue.len(), 1);
-}
-
-#[test]
-fn executor_delay_wins_only_when_earlier_than_root_delay() {
-    let root = queue(Deadline::from_nt_timeout(Some(-200), now(10, 1_000)));
-    let executor = executor_queue(Deadline::from_nt_timeout(Some(-50), now(10, 1_000)));
-    let baseline = DispatcherDeadlines::collect(&root, None, now(10, 1_000));
-    assert_eq!(baseline.delay, Some(210));
-    assert_eq!(
-        baseline
-            .with_executor_delay(executor.next_deadline(now(10, 1_000)))
-            .delay,
-        Some(60)
-    );
-    assert_eq!(baseline.with_executor_delay(Some(250)).delay, Some(210));
-    assert_eq!(baseline.with_executor_delay(None).delay, Some(210));
-    assert_eq!(root.len(), 1, "deadline selection must not claim the root waiter");
-    assert_eq!(executor.len(), 1, "deadline selection must not claim the CALLS waiter");
-}
-
-#[test]
-fn executor_delay_is_visible_without_a_root_waiter() {
-    let root: Queue<()> = Queue::new();
-    let executor = executor_queue(Deadline::from_nt_timeout(Some(-50), now(10, 1_000)));
-    let baseline = DispatcherDeadlines::collect(&root, None, now(10, 1_000));
-    assert_eq!(baseline.delay, None);
-    assert_eq!(
-        baseline
-            .with_executor_delay(executor.next_deadline(now(10, 1_000)))
-            .delay,
-        Some(60)
-    );
-    assert_eq!(root.len(), 0);
-    assert_eq!(executor.len(), 1);
 }

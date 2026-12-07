@@ -21,7 +21,6 @@ pub(super) unsafe fn terminate_process_turn(
     drop_reply: bool,
     apc_owned_reply: bool,
 ) -> ControlFlow<Turn, bool> {
-    let delay_queue = ingress.delay_queue;
     if drop_reply {
         assert_eq!(tcb_suspend_r(tcb), 0,
             "process self termination must stop before Reply cancellation");
@@ -40,13 +39,11 @@ pub(super) unsafe fn terminate_process_turn(
     let reclaimed = terminate_hosted_process_mechanisms(
         process_index,
         preserve_tid,
-        &mut *delay_queue,
         nt_handler,
     );
     let current_deleted = if drop_reply && current_tid != 0 {
         terminate_hosted_thread_mechanism(
             current_tid,
-            &mut *delay_queue,
             nt_handler,
         )
     } else {
@@ -153,11 +150,10 @@ fn observe_process_terminal(nt_handler: &mut ExecNtHandler, process_index: u8) {
 /// no Reply to drop), for a termination decided outside a syscall turn.
 pub(crate) unsafe fn teardown_remote_process(
     nt_handler: &mut ExecNtHandler,
-    delay_queue: &mut crate::ServiceDelayQueue,
     process_index: u8,
 ) {
     observe_process_terminal(nt_handler, process_index);
-    let reclaimed = terminate_hosted_process_mechanisms(process_index, None, delay_queue, nt_handler);
+    let reclaimed = terminate_hosted_process_mechanisms(process_index, None, nt_handler);
     if let Some(pid) = nt_handler.pm_pid_for_pi(process_index as usize) {
         let _ = nt_handler.try_delete_hosted_process_object(pid);
     }

@@ -113,7 +113,7 @@ fn native_publication_requests_outer_rearm_before_parking() {
     }
     let rearm = function_body(SERVICE, "unsafe fn rearm_requested_mounted_native_timer(");
     assert!(rearm.contains("MOUNTED_NATIVE_TIMER_REARM_DEMAND")
-        && rearm.contains("delay_timer_rearm(&*queue, handler)")
+        && rearm.contains("delay_timer_rearm(handler)")
         && rearm.contains("attempt.finish(outcome)"),
         "outer rearm must use the live handler and settle only the captured demand");
 }

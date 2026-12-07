@@ -22,7 +22,7 @@ fn deferred_level_irq_owns_a_stable_autonomous_retry_deadline() {
     let after_demand = reconcile.split_once("reconcile_demand(&handler.pm, now);")
         .map(|(_, body)| body).expect("receive demand reconciliation");
     let before_selector = after_demand
-        .split_once("Some(delay_timer_rearm_at(&*queue, handler, nt_time_snapshot_at(now)))")
+        .split_once("Some(delay_timer_rearm_at(handler, nt_time_snapshot_at(now)))")
         .map(|(body, _)| body).expect("canonical timer selector");
     assert!(!before_selector.contains("return None"),
         "the root receive gate must not skip rearm for an IRQ-only dispatch");

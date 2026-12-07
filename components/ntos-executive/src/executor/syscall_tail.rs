@@ -26,7 +26,6 @@ pub(super) unsafe fn syscall_tail(
     }
     let mut nt_handler = &mut *lp.handler;
     let fault_ep = lp.ingress.fault_ep;
-    let delay_queue = lp.ingress.delay_queue;
     let procs = &mut *lp.procs.procs;
     let pfilled = &mut *lp.procs.pfilled;
     let filled_pages = &mut *lp.procs.filled_pages;
@@ -329,7 +328,7 @@ pub(super) unsafe fn syscall_tail(
             let worker_attempted = {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 crate::process_image_snapshot_work::redrive(
-                    &mut nt_handler, &mut *delay_queue, ntdll, fault_ep, procs,
+                    &mut nt_handler, ntdll, fault_ep, procs,
                     exe_images, &*exe_image_catalog, hosted_loaded_images_ptr,
                 )
             };
@@ -628,7 +627,7 @@ pub(super) unsafe fn syscall_tail(
             sc.park_io_completion_iosb_out,
             sc.park_io_completion_deadline,
         ) {
-            delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
+            delay_timer_rearm_after_park(&mut nt_handler, timed);
             crate::io_lifecycle_trace::io_completion_park(pi, sc.park_io_completion_port as u64);
             if !timed {
                 trace_indefinite_wait_park(
@@ -675,7 +674,7 @@ pub(super) unsafe fn syscall_tail(
                     thread_wait_state_mark_badge_waiting(&mut nt_handler, lp.msg.badge);
                 }
                 // The timer source selects the CALLS deadline with every other deadline.
-                delay_timer_rearm(&*delay_queue, &nt_handler);
+                delay_timer_rearm(&nt_handler);
                 let _ = finalize_service_loop_state(&mut nt_handler);
                 let received = receive(
                     &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || 0,
@@ -714,7 +713,7 @@ pub(super) unsafe fn syscall_tail(
         if timed && !delay_timer_init() {
             sc.result = nt_fs::STATUS_INSUFFICIENT_RESOURCES as u64;
         } else if thread_alert::park(&mut nt_handler, deadline, reply_main) {
-            delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
+            delay_timer_rearm_after_park(&mut nt_handler, timed);
             thread_alert::redrive(&mut nt_handler);
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
@@ -744,7 +743,7 @@ pub(super) unsafe fn syscall_tail(
             nt_handler.current_tid,
             sc.park_keyed_release_wait_deadline,
         ) {
-            delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
+            delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtReleaseKeyedEvent key=0x");
             print_hex_u64(sc.park_keyed_release_wait_key);
             print_str(b" -> PARK releaser\n");
@@ -790,7 +789,7 @@ pub(super) unsafe fn syscall_tail(
             nt_handler.current_tid,
             sc.park_keyed_wait_deadline,
         ) {
-            delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
+            delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtWaitForKeyedEvent key=0x");
             print_hex_u64(sc.park_keyed_wait_key);
             print_str(b" -> PARK caller\n");
@@ -875,7 +874,7 @@ pub(super) unsafe fn syscall_tail(
             }
             let current_tid = nt_handler.current_tid;
             let wait_still_parked = wait_recheck_after_park(&mut nt_handler, current_tid);
-            delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
+            delay_timer_rearm_after_park(&mut nt_handler, timed);
             if winlogon_worker_can_signal && wait_still_parked {
                 WINLOGON_MAIN_EVENT_WAIT_PARKED.store(1, Ordering::Relaxed);
                 print_str(b"[wl-main] parked on worker-ready event; runnable worker remains a signaler\n");
@@ -931,7 +930,7 @@ pub(super) unsafe fn syscall_tail(
             }
             let current_tid = nt_handler.current_tid;
             let wait_still_parked = wait_recheck_after_park(&mut nt_handler, current_tid);
-            delay_timer_rearm_after_park(&mut *delay_queue, &mut nt_handler, timed);
+            delay_timer_rearm_after_park(&mut nt_handler, timed);
             if DEBUG_TRACE {
                 print_str(b"[wait] pi=");
                 print_u64(pi as u64);

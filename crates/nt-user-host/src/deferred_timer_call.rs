@@ -9,7 +9,7 @@ use nt_component_suspension::{
 };
 use nt_delay_execution::{
     CancelClaim, Deadline, DueClaim, ExecutorWaitReservation, Queue, WaitActivation,
-    WaitDiagnostic, WaitOwner, Waiter,
+    WaitDiagnostic, Waiter,
 };
 use core::num::NonZeroU64;
 
@@ -134,7 +134,7 @@ impl<R: Copy + Eq> TimerUnstartedNoEffect<R> {
     ) -> Result<Self, (TimerCallError, LiveJobNoEffect)> {
         if no_effect.job() != job
             || job.nonce() == 0
-            || claim.waiter().owner != WaitOwner::Executor(id)
+            || claim.waiter().owner != id
             || claim.waiter().activation != id.activation
             || !job.origin().matches(
                 id.caller.pi, id.caller.process, id.caller.tid, id.caller.badge,
@@ -237,7 +237,7 @@ impl<R: Copy + Eq> PreparedTimerCall<R> {
         let waiter = Waiter {
             deadline,
             sequence: 0,
-            owner: WaitOwner::Executor(id),
+            owner: id,
             thread_id: caller.tid,
             badge: caller.badge,
             activation,
@@ -369,7 +369,7 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
             && queue.identity() == Some(self.queue_identity)
             && queue.due_claim_is_current(claim)
             && claim.waiter() == self.waiter
-            && claim.waiter().owner == WaitOwner::Executor(self.id))
+            && claim.waiter().owner == self.id)
         .then_some(claim)
     }
 
@@ -387,7 +387,7 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
             && queue.identity() == Some(self.queue_identity)
             && queue.cancel_claim_is_current(claim)
             && claim.waiter() == self.waiter
-            && claim.waiter().owner == WaitOwner::Executor(self.id))
+            && claim.waiter().owner == self.id)
         .then_some(claim)
     }
 
@@ -854,7 +854,7 @@ mod tests {
         let first = park(first, &mut queue, &replies);
         let second = park(second, &mut queue, &replies);
         assert_eq!(queue.next_deadline(now()), Some(200));
-        let due_first = queue.begin_executor_due(now()).unwrap();
+        let due_first = queue.begin_due(now()).unwrap();
         assert_eq!(
             first.checked_due(&queue, due_first, &replies, observed(first.id())),
             Some(due_first)
@@ -891,7 +891,7 @@ mod tests {
             first.checked_due(&queue, due_first, &replies, reused_cap),
             None
         );
-        let due_second = queue.begin_executor_due(now()).unwrap();
+        let due_second = queue.begin_due(now()).unwrap();
         assert_eq!(
             second.checked_due(&queue, due_second, &replies, observed(second.id())),
             Some(due_second)
@@ -1026,18 +1026,18 @@ mod tests {
         }
         .ok()
         .unwrap();
-        assert_eq!(removed.owner, WaitOwner::Executor(first_id));
+        assert_eq!(removed.owner, first_id);
         assert_eq!(queue.len(), 0);
         let next = prepare(&mut queue, &replies, reply, caller(10), 2, 11);
         assert_ne!(first_id, next.id());
         let next = park(next, &mut queue, &replies);
         assert_ne!(removed.sequence, next.waiter().sequence);
-        let due = queue.begin_executor_due(now()).unwrap();
+        let due = queue.begin_due(now()).unwrap();
         assert_eq!(
             next.checked_due(&queue, due, &replies, observed(next.id())),
             Some(due)
         );
-        assert_ne!(due.waiter().owner, WaitOwner::Executor(first_id));
+        assert_ne!(due.waiter().owner, first_id);
     }
 
     #[test]
@@ -1047,7 +1047,7 @@ mod tests {
         let mut queue = Queue::new();
         let pending = prepare(&mut queue, &replies, reply, caller(10), 1, 11);
         let parked = park(pending, &mut queue, &replies);
-        let due = queue.begin_executor_due(now()).unwrap();
+        let due = queue.begin_due(now()).unwrap();
         assert_eq!(
             parked.checked_due(&queue, due, &replies, observed(parked.id())),
             Some(due)
@@ -1074,7 +1074,7 @@ mod tests {
         );
         let pending = prepare(&mut queue, &replies, reply, caller(10), 2, 12);
         let replacement = park(pending, &mut queue, &replies);
-        let new_due = queue.begin_executor_due(now()).unwrap();
+        let new_due = queue.begin_due(now()).unwrap();
         assert_eq!(
             replacement.checked_due(&queue, new_due, &replies, observed(replacement.id())),
             Some(new_due)
@@ -1101,8 +1101,8 @@ mod tests {
             &mut queue,
             &replies,
         );
-        let first_claim = queue.begin_executor_due(now()).unwrap();
-        let second_claim = queue.begin_executor_due(now()).unwrap();
+        let first_claim = queue.begin_due(now()).unwrap();
+        let second_claim = queue.begin_due(now()).unwrap();
         let first_job = timer_job(caller(10), &replies, first_reply, true);
         let second_job = timer_job(caller(20), &replies, second_reply, true);
         let first_observed = observed(first.id());
@@ -1156,7 +1156,7 @@ mod tests {
             &mut queue,
             &replies,
         );
-        let first_claim = queue.begin_executor_due(now()).unwrap();
+        let first_claim = queue.begin_due(now()).unwrap();
         let job = timer_job(caller(10), &replies, reply, false);
         let parked_observed = observed(parked.id());
         let due =
@@ -1169,7 +1169,7 @@ mod tests {
             .reoffer_after_no_effect(&mut queue, &replies, due_observed, no_effect)
             .ok()
             .unwrap();
-        let next_claim = queue.begin_executor_due(now()).unwrap();
+        let next_claim = queue.begin_due(now()).unwrap();
         assert_ne!(first_claim, next_claim);
         assert_eq!(next_claim.waiter(), parked.waiter());
         assert!(!queue.due_claim_is_current(first_claim));
@@ -1187,7 +1187,7 @@ mod tests {
             &mut queue,
             &replies,
         );
-        let claim = queue.begin_executor_due(now()).unwrap();
+        let claim = queue.begin_due(now()).unwrap();
         let job = timer_job(caller(10), &replies, reply, true);
         let parked_observed = observed(parked.id());
         let due = unsafe { parked.bind_due_job(&queue, claim, &replies, parked_observed, job.job) }
@@ -1225,7 +1225,7 @@ mod tests {
         let first = first.begin_cancel_waiting_exact(
             &mut queue, &replies, first_observed,
         ).ok().unwrap();
-        let second_due = queue.begin_executor_due(now()).expect("unrelated row can become due");
+        let second_due = queue.begin_due(now()).expect("unrelated row can become due");
         assert_eq!(second_due.waiter(), second_waiter,
             "entered cancellation stays unavailable even when native Stop has no effect");
         assert!(unsafe { TimerCancelReceipt::after_checked_native_stop_and_cancel(
@@ -1260,7 +1260,7 @@ mod tests {
             prepare(&mut queue, &replies, reply, caller(10), 1, 11),
             &mut queue, &replies,
         );
-        let due = queue.begin_executor_due(now()).unwrap();
+        let due = queue.begin_due(now()).unwrap();
         let parked_observed = observed(parked.id());
         let (error, parked) = parked.begin_cancel_waiting_exact(
             &mut queue, &replies, parked_observed,

@@ -291,7 +291,6 @@ enum Step { Progress, Wait, Done }
 
 pub(crate) unsafe fn redrive(
     handler: &mut ExecNtHandler,
-    delay_queue: &mut crate::ServiceDelayQueue,
     ntdll: (u64, &nt_pe_loader::PeFile),
     fault_ep: u64,
     procs: &mut [ProcExec],
@@ -334,7 +333,7 @@ pub(crate) unsafe fn redrive(
             let step = service_sec_image::with_section_metadata_context(handler,
                 work.pi, work.tid, work.badge, work.resume_ip, work.sp, work.flags,
                 work.native_call_transport, work.service_number,
-                |handler| advance(handler, delay_queue, &mut work, ntdll, fault_ep,
+                |handler| advance(handler, &mut work, ntdll, fault_ep,
                     procs, exe_images, catalog, loaded_images));
             if step.is_some() { attempted = true; }
             match step {
@@ -359,7 +358,6 @@ pub(crate) unsafe fn redrive(
 
 unsafe fn advance(
     handler: &mut ExecNtHandler,
-    delay_queue: &mut crate::ServiceDelayQueue,
     work: &mut Work,
     ntdll: (u64, &nt_pe_loader::PeFile),
     fault_ep: u64,
@@ -507,7 +505,7 @@ unsafe fn advance(
             let abort = work.abort.as_mut().expect("definite child abort owner");
             let child = abort.child();
             match hosted_spawn_uncertainty::redrive_child_abort(
-                child, abort.phase(), work.status, delay_queue, handler)
+                child, abort.phase(), work.status, handler)
             {
                 hosted_spawn_uncertainty::ChildAbortObservation::Pending => Step::Wait,
                 hosted_spawn_uncertainty::ChildAbortObservation::ChildTerminated => {
@@ -617,7 +615,7 @@ unsafe fn advance(
             Step::Progress
         }
         Phase::ReconcileRuntime => {
-            if !hosted_termination::reconcile(handler, delay_queue, work.logical) {
+            if !hosted_termination::reconcile(handler, work.logical) {
                 return Step::Wait;
             }
             if let Some(abort) = work.abort.as_mut() {

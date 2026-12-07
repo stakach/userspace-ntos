@@ -190,7 +190,7 @@ pub use resume_wake::{ResumeDemand, ResumeWake, ResumeWakeError, ResumeWakePass}
 mod executor_table;
 pub use executor_table::{
     ExactPassiveReceiveProof, ExecutorError, ExecutorFaultBinding, ExecutorFaultReport,
-    ExecutorHandle, ExecutorResume, ExecutorRun, ExecutorState, ExecutorTable, ExecutorTimerWait,
+    ExecutorHandle, ExecutorResume, ExecutorRun, ExecutorState, ExecutorTable,
     ExecutorWait,
     ExecutorYield, FaultReplyRetirementObservation, FaultRetirementObservation,
     HostedIngressClaim, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId, LiveJobNoEffect, LiveJobSettlement, LiveNormalTerminal, RunToken,

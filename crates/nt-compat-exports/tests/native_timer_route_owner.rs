@@ -99,6 +99,9 @@ impl Deadline {
     fn monotonic_target(self, _: TimeSnapshot) -> Option<u64> { Some(self.0) }
 }
 struct Waiter { deadline: Deadline }
+fn trace_subsystem_delay_settlement(_: Waiter, admission: u64, _: u64) {
+    log(format!("csrss-sample:{admission}"));
+}
 mod delay_route_census {
     pub fn observe_settled(deadline: u64, now: u64) -> u64 {
         crate::log(format!("latency:{}", now - deadline));
@@ -343,7 +346,7 @@ fn success_runs_bind_call_terminal_next_receive_reply_settle_in_order() {
         "resume:UnroutedTo(ExecutorHandle(2))", "bind-fault", "bind-job:ExecutorHandle(2)",
         "bind-due", "publish", "mark-entered", "call:published=true", "accept-terminal",
         "clear-after-due", "hosted-reply", "settlement", "finish-timer", "badge-ready",
-        "latency:40",
+        "latency:40", "csrss-sample:23",
     ]);
     assert_eq!(probe.timer_settled, Some(CALLER),
         "a settled row hands its caller to the termination retry");

@@ -129,7 +129,7 @@ unsafe fn collect_owned_deadline(now: nt_time::TimeSnapshot) -> Result<Option<(u
                 dispatcher: service_sec_image::bootstrap_dispatcher_deadlines(
                     seed.dispatcher.provider_timers.as_ref(),
                     now,
-                )?,
+                ),
                 // These stores are created only after take() transfers the dispatcher to runtime.
                 user_timer: None,
                 job_time: None,
@@ -178,7 +178,6 @@ pub(crate) unsafe fn initialize() -> Result<(), u32> {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
     let _durable = allocator::enter_durable();
-    service_sec_image::initialize_service_delay_queue_work()?;
     let seed = DispatcherBootstrapSeed {
         obj_ns: exec_handler::build_initial_object_namespace(),
         anon_event_seq: 0,

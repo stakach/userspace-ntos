@@ -369,6 +369,7 @@ impl NativeWorkerProbe {
             waiter.deadline.monotonic_target(now).unwrap_or(now.monotonic_100ns),
             now.monotonic_100ns,
         );
+        crate::trace_subsystem_delay_settlement(waiter, id.admission_sequence(), now.monotonic_100ns);
         // A termination that refused on this row retries once maintenance sees it settled.
         self.timer_settled = Some(caller);
         if self.timer_route_receipts < TIMER_ROUTE_RECEIPT_LIMIT {

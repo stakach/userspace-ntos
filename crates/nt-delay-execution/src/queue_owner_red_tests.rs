@@ -8,11 +8,11 @@ fn now(monotonic_100ns: u64) -> TimeSnapshot {
     }
 }
 
-fn waiter(thread_generation: u64) -> Waiter {
+fn waiter(thread_generation: u64) -> Waiter<ExecutorJob> {
     Waiter {
         deadline: due_time(-10, 100, 1_000),
         sequence: 0,
-        owner: WaitOwner::RootReply(NonZeroU64::new(300).unwrap()),
+        owner: ExecutorJob(300),
         thread_id: 7,
         badge: 200,
         activation: WaitActivation {
@@ -219,7 +219,7 @@ fn unrelated_thread_teardown_needs_no_delay_activation() {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ExecutorJob(u64);
 
-fn typed_waiter(owner: WaitOwner<ExecutorJob>, thread_generation: u64) -> Waiter<ExecutorJob> {
+fn typed_waiter(owner: ExecutorJob, thread_generation: u64) -> Waiter<ExecutorJob> {
     Waiter {
         deadline: due_time(-10, 100, 1_000),
         sequence: 0,
@@ -238,142 +238,27 @@ fn typed_waiter(owner: WaitOwner<ExecutorJob>, thread_generation: u64) -> Waiter
 }
 
 #[test]
-fn root_due_skips_earlier_executor_without_entering_or_releasing_it() {
+fn due_and_cancel_preserve_executor_owner_across_slot_reuse() {
     let mut queue = Queue::<ExecutorJob>::new();
-    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 1);
-    let root_reply = NonZeroU64::new(300).unwrap();
-    let root = typed_waiter(WaitOwner::RootReply(root_reply), 1);
+    let executor = typed_waiter(ExecutorJob(41), 2);
     let executor_sequence = queue.insert(executor).unwrap();
-    let root_sequence = queue.insert(root).unwrap();
-
-    let due = queue
-        .begin_root_due(now(110))
-        .expect("later root Reply is due");
-    assert_eq!(due.waiter().sequence, root_sequence);
-    assert_eq!(queue.checked_root_reply_due(due), Some(root_reply));
-    assert_eq!(
-        queue.waiting_by_sequence(executor_sequence).unwrap().owner,
-        executor.owner
-    );
-    assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
-    assert_eq!(queue.begin_root_due(now(110)), None);
-
-    let executor_due = queue
-        .begin_due(now(110))
-        .expect("executor row remains waiting");
-    assert_eq!(executor_due.waiter().sequence, executor_sequence);
-    assert_eq!(queue.checked_root_reply_due(executor_due), None);
-    assert_eq!(queue.finish_due_exact(executor_due, false), None);
-    assert!(queue.has_thread_exact(executor_due.waiter()));
-}
-
-#[test]
-fn root_cancel_skips_earlier_executor_and_keeps_thread_retirement_pending() {
-    let mut queue = Queue::<ExecutorJob>::new();
-    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 1);
-    let root_reply = NonZeroU64::new(300).unwrap();
-    let root = typed_waiter(WaitOwner::RootReply(root_reply), 1);
-    let executor_sequence = queue.insert(executor).unwrap();
-    let root_sequence = queue.insert(root).unwrap();
-
-    let selected = queue
-        .oldest_root_thread_exact(root.thread_id, root.activation)
-        .expect("later root Reply can be cancelled");
-    assert_eq!(selected.sequence, root_sequence);
-    let cancel = queue.begin_cancel_exact(selected).unwrap();
-    assert_eq!(queue.checked_root_reply_cancel(cancel), Some(root_reply));
-    assert_eq!(queue.finish_cancel_exact(cancel, true), Some(selected));
-    assert_eq!(
-        queue.oldest_root_thread_exact(root.thread_id, root.activation),
-        None
-    );
-    assert!(queue.has_thread_activation(executor.thread_id, executor.activation));
-    assert_eq!(
-        queue
-            .oldest_thread_exact(executor.thread_id, executor.activation)
-            .unwrap()
-            .sequence,
-        executor_sequence,
-    );
-}
-
-#[test]
-fn mixed_owner_root_reply_preflight_requires_its_current_physical_claim() {
-    let reply = NonZeroU64::new(300).unwrap();
-    let root = typed_waiter(WaitOwner::RootReply(reply), 1);
-    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 2);
-    let mut queue = Queue::<ExecutorJob>::new();
-    queue.insert(root).unwrap();
-    queue.insert(executor).unwrap();
-
-    let root_due = queue.begin_due(now(110)).unwrap();
-    let executor_due = queue.begin_due(now(110)).unwrap();
-    assert_eq!(queue.checked_root_reply_due(root_due), Some(reply));
-    assert_eq!(queue.checked_root_reply_due(executor_due), None);
-    assert!(queue.has_thread_exact(root_due.waiter()));
-    assert!(queue.has_thread_exact(executor_due.waiter()));
-
-    // Equal waiter fields and queue-local sequence are not physical claim authority.
-    let mut foreign = Queue::<ExecutorJob>::new();
-    foreign.insert(root).unwrap();
-    let foreign_due = foreign.begin_due(now(110)).unwrap();
-    assert_eq!(foreign_due.waiter(), root_due.waiter());
-    assert_eq!(queue.checked_root_reply_due(foreign_due), None);
-    let foreign_cancel = foreign.begin_cancel_exact(foreign_due.waiter()).unwrap();
-
-    let executor_cancel = queue.begin_cancel_exact(executor_due.waiter()).unwrap();
-    assert_eq!(queue.checked_root_reply_due(executor_due), None);
-    assert_eq!(queue.checked_root_reply_cancel(executor_cancel), None);
-    assert_eq!(queue.finish_cancel_exact(executor_cancel, false), None);
-    assert!(queue.has_thread_exact(executor_cancel.waiter()));
-
-    let root_cancel = queue.begin_cancel_exact(root_due.waiter()).unwrap();
-    assert_eq!(queue.checked_root_reply_due(root_due), None);
-    assert_eq!(queue.checked_root_reply_cancel(foreign_cancel), None);
-    assert_eq!(queue.checked_root_reply_cancel(root_cancel), Some(reply));
-    assert_eq!(queue.finish_cancel_exact(root_cancel, false), None);
-    assert!(queue.has_thread_exact(root_cancel.waiter()));
-    assert_eq!(
-        queue.len(),
-        2,
-        "preflight and uncertain effects retain both owners"
-    );
-}
-
-#[test]
-fn due_and_cancel_preserve_executor_owner_without_exposing_a_root_reply() {
-    use core::num::NonZeroU64;
-
-    let mut queue = Queue::<ExecutorJob>::new();
-    let root = typed_waiter(WaitOwner::RootReply(NonZeroU64::new(300).unwrap()), 1);
-    let executor = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 2);
-    let root_sequence = queue.insert(root).unwrap();
-    let executor_sequence = queue.insert(executor).unwrap();
-    assert_ne!(root_sequence, executor_sequence);
     assert_eq!(queue.waiting_by_sequence(0), None);
     assert_eq!(
         queue.waiting_by_sequence(executor_sequence).unwrap().owner,
-        WaitOwner::Executor(ExecutorJob(41))
-    );
-
-    let root_due = queue.begin_due(now(110)).unwrap();
-    assert!(matches!(root_due.waiter().owner, WaitOwner::RootReply(cap) if cap.get() == 300));
-    assert_eq!(
-        queue.finish_due_exact(root_due, true),
-        Some(root_due.waiter())
+        ExecutorJob(41)
     );
 
     let executor_due = queue.begin_due(now(110)).unwrap();
     let held = executor_due.waiter();
     assert_eq!(held.sequence, executor_sequence);
-    assert_eq!(held.owner, WaitOwner::Executor(ExecutorJob(41)));
+    assert_eq!(held.owner, ExecutorJob(41));
     assert_eq!(queue.waiting_by_sequence(executor_sequence), None);
     assert_eq!(queue.finish_due_exact(executor_due, false), None);
     assert!(queue.has_thread_exact(held));
     assert!(queue.begin_due(now(110)).is_none());
 
     let cancel = queue.begin_cancel_exact(held).unwrap();
-    assert_eq!(cancel.waiter().owner, WaitOwner::Executor(ExecutorJob(41)));
+    assert_eq!(cancel.waiter().owner, ExecutorJob(41));
     assert_eq!(queue.finish_cancel_exact(cancel, false), None);
     assert_eq!(queue.finish_due_exact(executor_due, true), None);
     assert_eq!(queue.begin_cancel_exact(held), None);
@@ -382,7 +267,7 @@ fn due_and_cancel_preserve_executor_owner_without_exposing_a_root_reply() {
 
     // The slot and thread identity may be reused, but neither old entered claim
     // can retire the new generation of the executor job.
-    let replacement = typed_waiter(WaitOwner::Executor(ExecutorJob(42)), 3);
+    let replacement = typed_waiter(ExecutorJob(42), 3);
     let replacement_sequence = queue.insert(replacement).unwrap();
     assert_ne!(replacement_sequence, executor_sequence);
     assert_eq!(queue.waiting_by_sequence(executor_sequence), None);
@@ -391,7 +276,7 @@ fn due_and_cancel_preserve_executor_owner_without_exposing_a_root_reply() {
             .waiting_by_sequence(replacement_sequence)
             .unwrap()
             .owner,
-        WaitOwner::Executor(ExecutorJob(42))
+        ExecutorJob(42)
     );
     assert_eq!(queue.finish_due_exact(executor_due, true), None);
     assert_eq!(queue.finish_cancel_exact(cancel, true), None);
@@ -404,7 +289,7 @@ fn due_and_cancel_preserve_executor_owner_without_exposing_a_root_reply() {
 #[test]
 fn executor_cancel_rejects_a_stale_ticket_activation_or_job() {
     let mut queue = Queue::<ExecutorJob>::new();
-    let original = typed_waiter(WaitOwner::Executor(ExecutorJob(41)), 2);
+    let original = typed_waiter(ExecutorJob(41), 2);
     let sequence = queue.insert(original).unwrap();
     let exact = Waiter {
         sequence,
@@ -426,7 +311,7 @@ fn executor_cancel_rejects_a_stale_ticket_activation_or_job() {
     assert_eq!(queue.begin_cancel_exact(wrong_thread), None);
     assert_eq!(
         queue.begin_cancel_exact(Waiter {
-            owner: WaitOwner::Executor(ExecutorJob(42)),
+            owner: ExecutorJob(42),
             ..exact
         }),
         None

@@ -138,7 +138,6 @@ pub mod thread_priority_transition;
 pub mod thread_physical_placement;
 pub mod processor_route;
 pub mod processor_deferred_query;
-pub mod delay_timer_ticket;
 pub mod timer_worker_protocol;
 pub mod deferred_timer_call;
 #[cfg(test)]

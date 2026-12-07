@@ -349,12 +349,11 @@ pub(crate) fn next_deadline() -> Option<u64> {
 }
 
 pub(crate) unsafe fn wake_due(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
     now_100ns: u64,
 ) -> u64 {
     if next_deadline().is_some_and(|deadline| deadline <= now_100ns) {
-        redrive(queue, handler)
+        redrive(handler)
     } else {
         0
     }
@@ -372,7 +371,6 @@ pub(crate) unsafe fn redrive_child_abort(
     child: nt_user_host::ProcessMechanism,
     phase: AbortPhase,
     status: u32,
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> ChildAbortObservation {
     if child.pi >= MAX_PI || child.pi > u8::MAX as usize || status == 0 {
@@ -388,7 +386,7 @@ pub(crate) unsafe fn redrive_child_abort(
             ChildAbortObservation::ChildTerminated
         }
         AbortPhase::RetireExecution => {
-            let _ = terminate_hosted_process_mechanisms(child.pi as u8, None, queue, handler);
+            let _ = terminate_hosted_process_mechanisms(child.pi as u8, None, handler);
             let _ = handler.try_delete_hosted_process_object(child.pid);
             match handler
                 .process_deletion_candidates
@@ -407,7 +405,6 @@ pub(crate) unsafe fn redrive_child_abort(
 /// Redrive only recorded definitive failures. Native teardown and Reply effects are
 /// separated by exact, monotonic ownership transitions; a failed Reply is never sent twice.
 pub(crate) unsafe fn redrive(
-    queue: &mut crate::ServiceDelayQueue,
     handler: &mut ExecNtHandler,
 ) -> u64 {
     RETRY_AT_100NS.store(0, Ordering::Release);
@@ -489,7 +486,7 @@ pub(crate) unsafe fn redrive(
             let before = phase;
             match phase {
             AbortPhase::TerminateChild | AbortPhase::RetireExecution => {
-                let observation = redrive_child_abort(child, phase, status, queue, handler);
+                let observation = redrive_child_abort(child, phase, status, handler);
                 let abort = (*row).abort.as_mut().expect("retained abort owner");
                 match observation {
                     ChildAbortObservation::Pending => {}
@@ -555,7 +552,7 @@ pub(crate) unsafe fn redrive(
             }
             AbortPhase::RevokeAcknowledged => {
                 let creator = (*row).creator_logical;
-                if !hosted_termination::reconcile(handler, queue, creator) {
+                if !hosted_termination::reconcile(handler, creator) {
                     pending = true;
                     break;
                 }

@@ -3,8 +3,6 @@
 //! These copied words select a queue-issued job; they do not authorize a timer wake or hosted
 //! Reply by themselves. Root must retain the exact queue claim, physical worker, and Reply.
 
-use nt_component_suspension::ExecutorTimerWait;
-
 pub const TIMER_DUE_REQUEST_INFO: u64 = (0x385 << 12) | 1;
 pub const TIMER_DONE_REPLY_INFO: u64 = 2;
 
@@ -30,15 +28,6 @@ impl PublishedTimerTicket {
             queue_sequence,
             thread_generation,
         }
-    }
-
-    pub fn from_executor_wait(wait: ExecutorTimerWait) -> Self {
-        Self::from_words(
-            wait.job().nonce(),
-            wait.queue_identity(),
-            wait.queue_sequence(),
-            wait.thread_generation(),
-        )
     }
 
     pub const fn nonce(self) -> u64 {

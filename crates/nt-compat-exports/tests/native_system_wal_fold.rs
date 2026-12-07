@@ -107,7 +107,7 @@ fn wal_fold_only_deadline_cannot_be_skipped_before_blocking_receive() {
         .map(|(_, body)| body)
         .expect("component demand reconciliation");
     let before_selection = after_reconciliation
-        .split_once("Some(delay_timer_rearm_at(&*queue, handler, nt_time_snapshot_at(now)))")
+        .split_once("Some(delay_timer_rearm_at(handler, nt_time_snapshot_at(now)))")
         .map(|(body, _)| body)
         .expect("canonical timer selection before receive");
     assert!(!before_selection.contains("return None"),

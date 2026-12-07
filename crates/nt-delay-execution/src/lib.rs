@@ -4,7 +4,6 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::{
-    convert::Infallible,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -114,18 +113,12 @@ pub struct WaitActivation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WaitOwner<E = Infallible> {
-    RootReply(NonZeroU64),
-    /// A route-owned wait selected by an executor on due delivery. The `E` value can identify
-    /// a deferred CALLS row; it does not imply a physical worker remains occupied while waiting.
-    Executor(E),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Waiter<E = Infallible> {
+pub struct Waiter<E> {
     pub deadline: Deadline,
     pub sequence: u64,
-    pub owner: WaitOwner<E>,
+    /// The route-owned wait an executor selects on due delivery, such as a deferred CALLS row.
+    /// It does not imply a physical worker remains occupied while waiting.
+    pub owner: E,
     pub thread_id: u64,
     pub badge: u64,
     /// Required lifetime authority. The diagnostic below is optional timing only.
@@ -151,7 +144,7 @@ struct WaitSlot<E> {
 
 /// A due effect entered for this exact queue record. Only the queue can mint it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DueClaim<E = Infallible> {
+pub struct DueClaim<E> {
     queue_identity: u64,
     waiter: Waiter<E>,
     due_attempt: u64,
@@ -165,7 +158,7 @@ impl<E: Copy> DueClaim<E> {
 
 /// A cancellation effect entered for this exact queue record. Only the queue can mint it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CancelClaim<E = Infallible> {
+pub struct CancelClaim<E> {
     queue_identity: u64,
     waiter: Waiter<E>,
 }
@@ -192,7 +185,6 @@ impl<E> ExecutorWaitReservation<E> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutorReserveError {
-    WrongOwner,
     InvalidActivation,
     Insert(InsertError),
 }
@@ -203,7 +195,7 @@ impl<E: Copy> CancelClaim<E> {
     }
 }
 
-pub struct Queue<E = Infallible> {
+pub struct Queue<E> {
     slots: Vec<Option<WaitSlot<E>>>,
     identity: u64,
     next_sequence: u64,
@@ -318,9 +310,6 @@ impl<E: Copy + Eq> Queue<E> {
         &mut self,
         waiter: Waiter<E>,
     ) -> Result<ExecutorWaitReservation<E>, ExecutorReserveError> {
-        if !matches!(waiter.owner, WaitOwner::Executor(_)) {
-            return Err(ExecutorReserveError::WrongOwner);
-        }
         if waiter.thread_id == 0 || waiter.activation.thread_generation == 0 {
             return Err(ExecutorReserveError::InvalidActivation);
         }
@@ -334,27 +323,6 @@ impl<E: Copy + Eq> Queue<E> {
         })
     }
 
-    /// Read only the current reserved row; a copied sequence is not enough to enter a worker.
-    pub fn reserved_executor_waiter(
-        &self,
-        reservation: &ExecutorWaitReservation<E>,
-    ) -> Option<Waiter<E>> {
-        if self.identity == 0 || self.identity != reservation.queue_identity {
-            return None;
-        }
-        self.slots
-            .iter()
-            .flatten()
-            .find(|slot| {
-                slot.phase == WaitPhase::ReservedExecutor
-                    && slot.waiter.sequence == reservation.sequence
-            })
-            .map(|slot| slot.waiter)
-    }
-
-    /// Publish a reserved timer only after its native owner checked that the hosted Reply was
-    /// parked. An uncertain park keeps the reservation instead.
-    ///
     /// # Safety
     /// The caller must have retained the exact hosted Reply and positively checked its native
     /// park. No private worker Call may be inferred from the hosted Reply park.
@@ -370,7 +338,7 @@ impl<E: Copy + Eq> Queue<E> {
         let Some(slot) = self.slots.iter_mut().flatten().find(|slot| {
             slot.phase == WaitPhase::ReservedExecutor
                 && slot.waiter.sequence == reservation.sequence
-                && slot.waiter.owner == WaitOwner::Executor(expected_owner)
+                && slot.waiter.owner == expected_owner
                 && slot.waiter.activation == expected_activation
         }) else {
             return Err(reservation);
@@ -399,7 +367,7 @@ impl<E: Copy + Eq> Queue<E> {
             slot.as_ref().is_some_and(|slot| {
                 slot.phase == WaitPhase::ReservedExecutor
                     && slot.waiter.sequence == reservation.sequence
-                    && slot.waiter.owner == WaitOwner::Executor(expected_owner)
+                    && slot.waiter.owner == expected_owner
                     && slot.waiter.activation == expected_activation
             })
         }) else {
@@ -436,20 +404,6 @@ impl<E: Copy + Eq> Queue<E> {
         self.begin_due_matching(now, |_| true)
     }
 
-    /// Root may enter only a due row that owns a hosted Reply. An earlier executor
-    /// row remains waiting for its own timer route and cannot hide a later root row.
-    pub fn begin_root_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
-        self.begin_due_matching(now, |waiter| {
-            matches!(waiter.owner, WaitOwner::RootReply(_))
-        })
-    }
-
-    /// A timer worker may claim only an executor-owned wait. An earlier root Reply remains
-    /// available to the root path and cannot become a worker terminal by accident.
-    pub fn begin_executor_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
-        self.begin_due_matching(now, |waiter| matches!(waiter.owner, WaitOwner::Executor(_)))
-    }
-
     /// Claim only this queue's exact waiting executor row. A copied waiter from another
     /// queue or an earlier activation cannot enter a different due row on mismatch.
     pub fn begin_executor_due_exact(
@@ -458,9 +412,7 @@ impl<E: Copy + Eq> Queue<E> {
         now: TimeSnapshot,
         expected: Waiter<E>,
     ) -> Option<DueClaim<E>> {
-        if self.identity != queue_identity.get()
-            || !matches!(expected.owner, WaitOwner::Executor(_))
-        {
+        if self.identity != queue_identity.get() {
             return None;
         }
         self.begin_due_matching(now, |waiter| waiter == expected)
@@ -520,10 +472,7 @@ impl<E: Copy + Eq> Queue<E> {
     /// The exact native worker job must have returned a no-effect receipt; no timer result or
     /// hosted Reply send may have entered for this claim.
     pub unsafe fn reoffer_executor_due_no_effect(&mut self, claim: DueClaim<E>) -> bool {
-        if !matches!(claim.waiter.owner, WaitOwner::Executor(_))
-            || self.next_due_attempt.checked_add(1).is_none()
-            || !self.due_claim_is_current(claim)
-        {
+        if self.next_due_attempt.checked_add(1).is_none() || !self.due_claim_is_current(claim) {
             return false;
         }
         let Some(slot) = self.slots.iter_mut().flatten().find(|slot| {
@@ -537,44 +486,11 @@ impl<E: Copy + Eq> Queue<E> {
         true
     }
 
-    /// A native root wake may use only the Reply owned by this exact entered claim.
-    /// Executor rows stay in the same queue without becoming root Reply authority.
-    pub fn checked_root_reply_due(&self, claim: DueClaim<E>) -> Option<NonZeroU64> {
-        if !self.due_claim_is_current(claim) {
-            return None;
-        }
-        match claim.waiter.owner {
-            WaitOwner::RootReply(reply) => Some(reply),
-            WaitOwner::Executor(_) => None,
-        }
-    }
-
     /// Select only the lifetime currently being torn down, even if its TID was recycled.
     pub fn oldest_thread_exact(
         &self,
         thread_id: u64,
         activation: WaitActivation,
-    ) -> Option<Waiter<E>> {
-        self.oldest_thread_exact_matching(thread_id, activation, |_| true)
-    }
-
-    /// Root teardown may cancel its own Reply rows without entering an earlier
-    /// executor row. The executor row still prevents the thread from retiring.
-    pub fn oldest_root_thread_exact(
-        &self,
-        thread_id: u64,
-        activation: WaitActivation,
-    ) -> Option<Waiter<E>> {
-        self.oldest_thread_exact_matching(thread_id, activation, |owner| {
-            matches!(owner, WaitOwner::RootReply(_))
-        })
-    }
-
-    fn oldest_thread_exact_matching(
-        &self,
-        thread_id: u64,
-        activation: WaitActivation,
-        matches_owner: impl Fn(WaitOwner<E>) -> bool,
     ) -> Option<Waiter<E>> {
         self.slots
             .iter()
@@ -583,7 +499,6 @@ impl<E: Copy + Eq> Queue<E> {
                 slot.waiter.thread_id == thread_id
                     && slot.waiter.activation == activation
                     && slot.phase != WaitPhase::CancelEntered
-                    && matches_owner(slot.waiter.owner)
             })
             .min_by_key(|slot| slot.waiter.sequence)
             .map(|slot| slot.waiter)
@@ -621,8 +536,7 @@ impl<E: Copy + Eq> Queue<E> {
         queue_identity: NonZeroU64,
         waiter: Waiter<E>,
     ) -> Option<CancelClaim<E>> {
-        if self.identity != queue_identity.get() || !matches!(waiter.owner, WaitOwner::Executor(_))
-        {
+        if self.identity != queue_identity.get() {
             return None;
         }
         let slot = self
@@ -647,17 +561,6 @@ impl<E: Copy + Eq> Queue<E> {
             .iter()
             .flatten()
             .any(|slot| slot.phase == WaitPhase::CancelEntered && slot.waiter == claim.waiter)
-    }
-
-    /// A native root cancellation may use only its current RootReply owner.
-    pub fn checked_root_reply_cancel(&self, claim: CancelClaim<E>) -> Option<NonZeroU64> {
-        if !self.cancel_claim_is_current(claim) {
-            return None;
-        }
-        match claim.waiter.owner {
-            WaitOwner::RootReply(reply) => Some(reply),
-            WaitOwner::Executor(_) => None,
-        }
     }
 
     /// A positive due receipt may retire only the same due-entered activation.
@@ -798,11 +701,11 @@ mod tests {
         }
     }
 
-    fn waiter(deadline: Deadline, thread_id: u64) -> Waiter {
+    fn waiter(deadline: Deadline, thread_id: u64) -> Waiter<u64> {
         Waiter {
             deadline,
             sequence: 99,
-            owner: WaitOwner::RootReply(NonZeroU64::new(thread_id + 100).unwrap()),
+            owner: thread_id + 100,
             thread_id,
             badge: thread_id + 10,
             activation: WaitActivation {

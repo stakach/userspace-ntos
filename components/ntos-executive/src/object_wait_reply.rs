@@ -392,7 +392,6 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> u64 {
 
 pub(crate) unsafe fn redrive_terminated_runtimes(
     handler: &mut ExecNtHandler,
-    queue: &mut crate::ServiceDelayQueue,
 ) {
     if TERMINATION_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
@@ -419,7 +418,7 @@ pub(crate) unsafe fn redrive_terminated_runtimes(
         if !ready {
             continue;
         }
-        if hosted_termination::reconcile(handler, queue, record.caller) {
+        if hosted_termination::reconcile(handler, record.caller) {
             finish(handler, id);
         } else {
             TERMINATION_PENDING.store(true, Ordering::Release);

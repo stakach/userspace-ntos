@@ -434,7 +434,6 @@ pub(crate) unsafe fn is_running() -> bool {
 
 fn runtime_ready(handler: *const ExecNtHandler) -> bool {
     SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == handler as u64
-        && SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) != 0
         && DELAY_TIMER_HANDLER.load(Ordering::Relaxed) != 0
         && DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire) == DELAY_TIMER_IRQ_ACTIVE
 }
@@ -523,8 +522,7 @@ pub(super) unsafe fn reconcile(handler: &mut ExecNtHandler) {
 pub(super) unsafe fn prepare_receive(handler: &mut ExecNtHandler) -> ReceivePreparation {
     let state = nt_kernel_exec::TimerReceiveState {
         registered: SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire)
-            == core::ptr::from_ref(handler) as u64
-            && SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) != 0,
+            == core::ptr::from_ref(handler) as u64,
         active: DELAY_TIMER_HANDLER.load(Ordering::Relaxed) != 0
             && DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire) == DELAY_TIMER_IRQ_ACTIVE,
         delivery_running: TIMER_DELIVERY_GATE.is_active(),
@@ -849,10 +847,8 @@ unsafe fn reconcile_runtime(handler: &mut ExecNtHandler) -> Option<nt_kernel_exe
     }
     let now = monotonic_time_100ns();
     reconcile_demand(&handler.pm, now);
-    let queue =
-        SERVICE_DELAY_DRAIN_QUEUE.load(Ordering::Acquire) as *const crate::ServiceDelayQueue;
     let _message = crate::ipc_message::SavedMessageBuffer::capture();
-    Some(delay_timer_rearm_at(&*queue, handler, nt_time_snapshot_at(now)))
+    Some(delay_timer_rearm_at(handler, nt_time_snapshot_at(now)))
 }
 
 unsafe fn drain_terminals(handler: *mut ExecNtHandler) -> bool {

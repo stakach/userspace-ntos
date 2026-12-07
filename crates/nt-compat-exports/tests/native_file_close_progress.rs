@@ -216,7 +216,7 @@ fn retained_file_lifecycle_refusal_has_a_root_timer_and_outer_pump_demand() {
     let after_demand = reconcile.split_once("reconcile_demand(&handler.pm, now);")
         .map(|(_, body)| body).expect("receive demand reconciliation");
     let before_selector = after_demand
-        .split_once("Some(delay_timer_rearm_at(&*queue, handler, nt_time_snapshot_at(now)))")
+        .split_once("Some(delay_timer_rearm_at(handler, nt_time_snapshot_at(now)))")
         .map(|(body, _)| body).expect("canonical timer selector");
     assert!(timer.contains("driver_launch::hosted_file_retry_deadline(now.monotonic_100ns)")
         && !before_selector.contains("return None"),

@@ -24,8 +24,8 @@ use nt_user_host::thread_physical_placement::PlacementIdentity;
 type TimerId = TimerCallId<crate::HostedThreadRole>;
 type TimerQueue = nt_delay_execution::Queue<TimerId>;
 
-/// The queue is separate from root-only delay waits so its due claims cannot be mistaken for
-/// authority to send a hosted Reply. CALLS owns every reserved or activated queue row.
+/// Every NtDelayExecution wait lives here. A due claim is not authority to send a hosted
+/// Reply; CALLS owns every reserved or activated queue row.
 static mut TIMER_CALL_QUEUE: TimerQueue = TimerQueue::new();
 
 /// The root timer samples this queue at the same clock generation as its root-owned waits.

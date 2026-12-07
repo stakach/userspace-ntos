@@ -101,7 +101,7 @@ unsafe fn report_committed(handler: &mut ExecNtHandler, path: &str, change: Comm
 unsafe fn note_committed(context: &mut HostedContext<'_>, change: Option<(String, CommittedChange)>) {
     let Some((path, change)) = change else { return; };
     match context.as_mut() {
-        Some((handler, _)) => report_committed(handler, &path, change),
+        Some(handler) => report_committed(handler, &path, change),
         None => {
             let queue = &mut *core::ptr::addr_of_mut!(COMMITTED_CHANGES);
             if queue.try_reserve(1).is_ok() {
@@ -243,7 +243,7 @@ impl Caller {
     }
 }
 
-type HostedContext<'a> = Option<(&'a mut ExecNtHandler, &'a mut crate::ServiceDelayQueue)>;
+type HostedContext<'a> = Option<&'a mut ExecNtHandler>;
 
 fn system_mutation_storage(prepared: &PreparedSystemHiveMutation) -> Result<Vec<u8>, u32> {
     let journal = prepared.durable_journal();
@@ -1787,9 +1787,9 @@ pub(crate) fn wake_due(now: u64) -> u64 {
 }
 
 /// Top-level only. The selected owner is moved, never borrowed, across component IPC.
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::ServiceDelayQueue) {
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     report_queued_committed(handler);
-    redrive_inner(Some((handler, queue)), None);
+    redrive_inner(Some(handler), None);
 }
 
 /// Bootstrap and provider pumps may progress provider work without inventing a hosted handler.
@@ -1895,7 +1895,7 @@ unsafe fn advance(
     admit_retry_substage: &mut AdmitRetrySubstage,
 ) -> Result<bool, i32> {
     work.cancelled |= match &work.caller {
-        Caller::Hosted(caller) => caller_cancelled(&*context.as_ref().unwrap().0, caller),
+        Caller::Hosted(caller) => caller_cancelled(&**context.as_ref().unwrap(), caller),
         Caller::Provider(caller) => caller.cancelled(),
     };
     if work.cancelled && work.status == 0 { work.status = 0xC000_0120; }
@@ -2282,7 +2282,7 @@ unsafe fn advance(
         Phase::Complete => {
             match &mut work.caller {
                 Caller::Hosted(caller) => {
-                    let handler = &mut *context.as_mut().unwrap().0;
+                    let handler = &mut **context.as_mut().unwrap();
                     match &mut caller.completion {
                         HostedCompletion::Create { publication, parent_owner, .. } => {
                             crate::exec_handler::registry_admission::trace_computer_name_registry(
@@ -2346,7 +2346,7 @@ unsafe fn advance(
         Phase::ReadyReply => {
             let work_id = work.id;
             let Caller::Hosted(caller) = &mut work.caller else { unreachable!() };
-            let handler = &mut *context.as_mut().unwrap().0;
+            let handler = &mut **context.as_mut().unwrap();
             if work.cancelled {
                 work.phase = Phase::RevokeReply;
                 return Ok(false);
@@ -2363,7 +2363,7 @@ unsafe fn advance(
         }
         Phase::ReplySent => {
             let Caller::Hosted(caller) = &mut work.caller else { unreachable!() };
-            let handler = &mut *context.as_mut().unwrap().0;
+            let handler = &mut **context.as_mut().unwrap();
             parked_reply::retire_sent(caller.reply).map_err(|status| status as i32)?;
             if work.cancelled {
                 work.phase = Phase::ReconcileRuntime;
@@ -2397,8 +2397,8 @@ unsafe fn advance(
         }
         Phase::ReconcileRuntime => {
             let Caller::Hosted(caller) = &mut work.caller else { unreachable!() };
-            let (handler, queue) = context.as_mut().unwrap();
-            if !hosted_termination::reconcile(handler, queue, caller.logical) {
+            let handler = &mut **context.as_mut().unwrap();
+            if !hosted_termination::reconcile(handler, caller.logical) {
                 return Err(0xC000_00A3u32 as i32);
             }
             caller.reference.release(&mut handler.pm).expect("retired registry caller reference");
@@ -2415,7 +2415,7 @@ unsafe fn advance(
 unsafe fn publish_target(context: &mut HostedContext<'_>, caller: &mut Caller, target: KeyRef) -> Result<(), u32> {
     match caller {
         Caller::Hosted(caller) => {
-            let handler = &mut *context.as_mut().unwrap().0;
+            let handler = &mut **context.as_mut().unwrap();
             if caller_cancelled(handler, caller) || !handler.validate_provider_logical_caller(caller.logical) {
                 handler.release_registry_key_target(target);
                 return Err(0xC000_004B);

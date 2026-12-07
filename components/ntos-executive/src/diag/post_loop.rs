@@ -43,7 +43,6 @@ pub(super) unsafe fn report(
     let ssn_ri = lp.diag.ssn_ri;
     let Message { badge, mi, m0, m1, m3, .. } = lp.msg;
     let root_add_device_turn = &lp.ingress.root_add_device_turn;
-    let delay_queue = lp.ingress.delay_queue;
     let procs = &mut *lp.procs.procs;
     let pfilled = &mut *lp.procs.pfilled;
     let csrss_process_handle = lp.procs.csrss_process_handle;
@@ -2056,7 +2055,7 @@ pub(super) unsafe fn report(
 
         // The hosted receive loop is finished and has no delay waiter outstanding. Disable timer 0
         // and unbind its notification so a stale HPET signal cannot intercept later self-test recvs.
-        delay_timer_shutdown(&mut *delay_queue, &nt_handler);
+        delay_timer_shutdown(&nt_handler);
         clear_service_delay_drain_context();
 
         // === Dbgk TARGET-SIDE BLOCKING SELF-TEST (POST-LOOP) — the keystone deferred item ==========
@@ -3222,10 +3221,7 @@ pub(super) unsafe fn report(
                         wait_cancel_thread(&mut nt_handler, u64::from(tid));
                         let _ = nt_handler.pm.terminate_thread(tid, 0);
                         crate::object_wait_reply::redrive(&mut nt_handler);
-                        crate::object_wait_reply::redrive_terminated_runtimes(
-                            &mut nt_handler,
-                            &mut *delay_queue,
-                        );
+                        crate::object_wait_reply::redrive_terminated_runtimes(&mut nt_handler);
                         debugger_resources_settled = !object_waiter_contains_tid(u64::from(tid));
                         if debugger_runtime_registered
                             && nt_handler.thread_runtime.get_by_tid(u64::from(tid)).is_none()

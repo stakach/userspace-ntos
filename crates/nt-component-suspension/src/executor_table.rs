@@ -62,62 +62,6 @@ impl ExecutorWait {
     }
 }
 
-/// An exact delay-queue entry for one live job and hosted thread activation. The queue owner
-/// supplies its nonwrapping sequence and checked activation before the executor can park.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ExecutorTimerWait {
-    job: LiveJobId,
-    queue_identity: u64,
-    queue_sequence: u64,
-    thread_generation: u64,
-}
-
-impl ExecutorTimerWait {
-    /// # Safety
-    /// The caller must hold the exact delay-queue entry issued for this job and verify its
-    /// nonwrapping instance identity and sequence, process/thread activation, TID and badge
-    /// against the retained native queue owner. These copied values are selectors, not
-    /// authority to wake a worker.
-    pub unsafe fn after_checked_queue_entry(
-        job: LiveJobId,
-        queue_identity: u64,
-        queue_sequence: u64,
-        process: ProcessIdentity,
-        tid: u64,
-        badge: u64,
-        thread_generation: u64,
-    ) -> Option<Self> {
-        (queue_identity != 0
-            && queue_sequence != 0
-            && thread_generation != 0
-            && job.origin.process == process
-            && job.origin.tid == tid
-            && job.origin.badge == badge)
-            .then_some(Self {
-                job,
-                queue_identity,
-                queue_sequence,
-                thread_generation,
-            })
-    }
-
-    pub const fn job(self) -> LiveJobId {
-        self.job
-    }
-
-    pub const fn queue_identity(self) -> u64 {
-        self.queue_identity
-    }
-
-    pub const fn queue_sequence(self) -> u64 {
-        self.queue_sequence
-    }
-
-    pub const fn thread_generation(self) -> u64 {
-        self.thread_generation
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutorState {
     /// Created but lacking both an acknowledged FS base and checked passive receive.
@@ -133,8 +77,6 @@ pub enum ExecutorState {
     Quarantined,
     /// Blocked mid-job; only its exact wait or that route's retirement may resume it.
     Parked(ExecutorWait),
-    /// A live job is waiting for its exact delay-queue entry and activation.
-    TimerParked(ExecutorTimerWait),
     /// Its loop exited. The slot may be registered again under a new generation.
     Retired,
 }
@@ -149,8 +91,6 @@ pub enum ExecutorResume {
     UnroutedTo(ExecutorHandle),
     /// An arrival for the job in progress on this exact route: only its parked waiter.
     Routed(ExecutorWait),
-    /// The delay queue has selected this exact entry and activation for a due wake.
-    TimerDue(ExecutorTimerWait),
     /// The route retired, so nothing more can arrive for the wait parked on it. The native
     /// owner sends this only after the peer registry stopped resolving the route.
     RouteRetired(PeerRoute),
@@ -160,7 +100,6 @@ pub enum ExecutorResume {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutorYield {
     Parked(ExecutorWait),
-    TimerParked(ExecutorTimerWait),
     Idle,
     Done,
 }
@@ -181,7 +120,6 @@ pub enum ExecutorError {
     NotParked,
     /// The route's waiter is parked on a different dispatch generation.
     WrongDispatch,
-    WrongTimerTicket,
     /// Another executor is already parked on this route.
     RouteOccupied,
     /// Only an unready executor may be activated by both physical worker proofs.
@@ -938,16 +876,6 @@ impl ExecutorTable {
             })
     }
 
-    fn timer_waiter(&self, job: LiveJobId) -> Option<(usize, ExecutorTimerWait)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .find_map(|(index, slot)| match slot.state {
-                ExecutorState::TimerParked(wait) if wait.job == job => Some((index, wait)),
-                _ => None,
-            })
-    }
-
     fn select(&self, cause: ExecutorResume) -> Result<usize, ExecutorError> {
         match cause {
             ExecutorResume::Unrouted => self
@@ -968,11 +896,6 @@ impl ExecutorTable {
                 .waiter(route)
                 .map(|(index, _)| index)
                 .ok_or(ExecutorError::NotParked),
-            ExecutorResume::TimerDue(arrival) => match self.timer_waiter(arrival.job) {
-                Some((index, wait)) if wait == arrival => Ok(index),
-                Some(_) => Err(ExecutorError::WrongTimerTicket),
-                None => Err(ExecutorError::NotParked),
-            },
         }
     }
 
@@ -1013,15 +936,6 @@ impl ExecutorTable {
             return Err((ExecutorError::FaultBindingState, run));
         }
         let slot = &self.slots[run.executor.index as usize];
-        if let ExecutorYield::TimerParked(wait) = yielded {
-            if !slot.live.as_ref().is_some_and(|live| live.id == wait.job && live.call_entered)
-                || slot.fault.is_none()
-            {
-                return Err((ExecutorError::LiveJobIdentityMismatch, run));
-            }
-            self.slots[run.executor.index as usize].state = ExecutorState::TimerParked(wait);
-            return Ok(run.token);
-        }
         if slot.live.is_some() {
             return Err((ExecutorError::LiveJobOutstanding, run));
         }
@@ -1032,9 +946,6 @@ impl ExecutorTable {
                 return Err((ExecutorError::RouteOccupied, run));
             }
             ExecutorYield::Parked(wait) => ExecutorState::Parked(wait),
-            ExecutorYield::TimerParked(_) => {
-                return Err((ExecutorError::LiveJobIdentityMismatch, run));
-            }
         };
         self.slots[run.executor.index as usize].state = state;
         self.slots[run.executor.index as usize].fault = None;

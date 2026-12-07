@@ -319,9 +319,7 @@ unsafe fn drive_kernel_job(
                 // The nested pump may have ACKed the only physical wake. This
                 // boundary holds no handler or queue loan, so its registered
                 // delivery owner can settle the tick before we retry.
-                if drain_nested_pump_timer_delivery(
-                    crate::delay_route_census::NestedDelivery::ProviderActivation,
-                )
+                if drain_nested_pump_timer_delivery()
                     || DELAY_TIMER_TICKS_PENDING.load(Ordering::Acquire) == 0
                 {
                     continue;

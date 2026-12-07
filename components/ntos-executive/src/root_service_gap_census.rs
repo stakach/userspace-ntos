@@ -12,7 +12,7 @@ use nt_hosted_runtime::{CounterDelta, HotProcessCost, HotProcessRank,
 const ROWS: usize = super::installer_child_span_census::ROWS;
 const STEPS: usize = crate::reply_tail_step_census::STEPS;
 const HOT: usize = crate::hot_service_cost_census::HOT_SERVICES;
-const TOTALS: usize = 9;
+const TOTALS: usize = 8;
 const BASELINE_LIMIT: u64 = 2048;
 const FILE_ROUTES: usize = 12;
 
@@ -108,7 +108,6 @@ fn total_counter(index: usize) -> u64 {
         5 => &crate::DRAIN_SCAN_TICKS,
         6 => &crate::DRAIN_WORK_TICKS,
         7 => &crate::DRAIN_REARM_TICKS,
-        8 => &crate::DELAY_WAKE_REPLY_TICKS,
         _ => return 0,
     };
     cell.load(Ordering::Relaxed)
@@ -344,7 +343,7 @@ fn print_observation(phase: &[u8], observation: RootGapObservation,
     print_str(b" root-wide-counter-window-100ns/from/to=");
     print_u64(counters.started_at_100ns); print_str(b"/");
     print_u64(counters.observed_at_100ns);
-    print_str(b" root-wide-inclusive-tsc/elapsed/dispatch/recv-blocked/loop-kuser/loop-drain/loop-quiesce/drain-scan/drain-work/drain-rearm/delay-wake-reply=");
+    print_str(b" root-wide-inclusive-tsc/elapsed/dispatch/recv-blocked/loop-kuser/loop-drain/loop-quiesce/drain-scan/drain-work/drain-rearm=");
     print_u64(counters.elapsed_tsc);
     for value in counters.totals { print_str(b"/"); print_u64(value); }
     print_str(b" root-wide-inclusive-reply-step=ticks/calls:");

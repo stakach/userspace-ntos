@@ -24,7 +24,6 @@ pub(super) unsafe fn syscall_nt_route(
     let mut nt_handler = &mut *lp.handler;
     let nt_dispatcher = lp.dispatcher;
     let fault_ep = lp.ingress.fault_ep;
-    let delay_queue = lp.ingress.delay_queue;
     let procs = &mut *lp.procs.procs;
     let pfilled = &mut *lp.procs.pfilled;
     let filled_pages = &mut *lp.procs.filled_pages;
@@ -654,7 +653,7 @@ pub(super) unsafe fn syscall_nt_route(
         if installer_gap_timer_rearm {
             // The exact Close return is published before selecting the shared one-shot.
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            delay_timer_rearm(&*delay_queue, &nt_handler);
+            delay_timer_rearm(&nt_handler);
         }
         sc.result = res.status as u64;
         if lp.msg.m0 == SSN_NT_CREATE_THREAD {
@@ -764,7 +763,7 @@ pub(super) unsafe fn syscall_nt_route(
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
             )?;
-            crate::registry_mutation_work::redrive(&mut nt_handler, &mut *delay_queue);
+            crate::registry_mutation_work::redrive(&mut nt_handler);
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
             let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
@@ -782,7 +781,7 @@ pub(super) unsafe fn syscall_nt_route(
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
             )?;
-            crate::mutable_hive_mutation_work::redrive(&mut nt_handler, &mut *delay_queue);
+            crate::mutable_hive_mutation_work::redrive(&mut nt_handler);
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
             let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
@@ -800,7 +799,7 @@ pub(super) unsafe fn syscall_nt_route(
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
             )?;
-            crate::section_metadata_work::redrive(&mut nt_handler, &mut *delay_queue);
+            crate::section_metadata_work::redrive(&mut nt_handler);
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
             let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
@@ -819,7 +818,7 @@ pub(super) unsafe fn syscall_nt_route(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
             )?;
             crate::process_image_snapshot_work::redrive(&mut nt_handler,
-                &mut *delay_queue, ntdll, fault_ep, procs, exe_images,
+                ntdll, fault_ep, procs, exe_images,
                 &*exe_image_catalog, hosted_loaded_images_ptr);
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
@@ -990,7 +989,6 @@ pub(super) unsafe fn syscall_nt_route(
         job_terminations,
         pi as u8,
         post_action_process,
-        &mut *delay_queue,
         &mut nt_handler,
     );
     match post_action {
@@ -1057,7 +1055,7 @@ pub(super) unsafe fn syscall_nt_route(
             let reply_dropped = !apc_owned_terminating_reply
                 && drop_current_hosted_reply();
             let mechanism_deleted =
-                terminate_hosted_thread_mechanism(tid, &mut *delay_queue, &mut nt_handler);
+                terminate_hosted_thread_mechanism(tid, &mut nt_handler);
             if reply_dropped && mechanism_deleted {
                 PM_TERMINATE_THREAD_NO_REPLY.fetch_add(1, Ordering::Relaxed);
             }
@@ -1096,7 +1094,7 @@ pub(super) unsafe fn syscall_nt_route(
         }
         ExecPostAction::TerminateRemoteThread { tid } => {
             let _ =
-                terminate_hosted_thread_mechanism(tid, &mut *delay_queue, &mut nt_handler);
+                terminate_hosted_thread_mechanism(tid, &mut nt_handler);
         }
         ExecPostAction::TerminateProcess {
             process_index,
@@ -1284,11 +1282,11 @@ pub(super) unsafe fn syscall_nt_route(
             &nt_handler.time_zone_information,
             nt_system_time_100ns(),
         );
-        let _ = delay_timer_rearm_and_drain_overdue(&mut *delay_queue, &mut nt_handler);
+        let _ = delay_timer_rearm_and_drain_overdue(&mut nt_handler);
     } else if nt_handler.user_timer_rearm_requested
         || nt_handler.job_time_rearm_requested
     {
-        delay_timer_rearm(&*delay_queue, &nt_handler);
+        delay_timer_rearm(&nt_handler);
     }
     // Only this route's handlers return NTSTATUS; a win32k result is never reinterpreted.
     sc.input_pagein = nt_handler.routed_input_pagein.take();

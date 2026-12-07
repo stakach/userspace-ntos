@@ -143,7 +143,7 @@ pub(crate) unsafe fn settle(command: u64, logical: ProviderLogicalCaller) -> PsC
 
 /// Service-loop pass. Bring each returned callout back to its retirement, which takes the
 /// result through `settle`, and report callouts that are still waiting.
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::ServiceDelayQueue) {
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     if (&*core::ptr::addr_of!(PENDING)).is_empty()
         || REDRIVE_ACTIVE.swap(true, Ordering::AcqRel)
     {
@@ -167,7 +167,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler, queue: &mut crate::Ser
             break;
         };
         let before = (&*core::ptr::addr_of!(PENDING)).len();
-        let retired = crate::hosted_termination::reconcile(handler, queue, key.logical);
+        let retired = crate::hosted_termination::reconcile(handler, key.logical);
         if retired {
             // The initiating syscall has already left without a Reply; finish the process
             // tail it would have run once its last mechanism was reclaimed.

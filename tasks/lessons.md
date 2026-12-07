@@ -1087,3 +1087,10 @@ diagnosis-free failure.
   branches cut from main. Pick the source with
   `git merge-base --is-ancestor <run headSha> HEAD` over successful native-kvm-smoke runs
   before dispatching, instead of reusing the last green run.
+
+## Run The Scoped Lint Gate Before Every Push
+- `python3 scripts/ci_scoped_lints.py` (fmt + clippy over `scripts/ci_lint_scope.txt`) runs
+  before the crate tests in CI and fails the job in under a minute. Crate tests passing locally
+  says nothing about formatting. Run the gate on the exact tree being pushed, including
+  delegated work: a subagent's "not in scope" judgement for one crate does not cover crates a
+  later step edits.
