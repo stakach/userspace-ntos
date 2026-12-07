@@ -556,6 +556,25 @@ pub(crate) enum HostedAddDeviceProgress {
 /// Capped location probe for the retained AddDevice child restore. Stage 1 records
 /// child-ready/retry bits; 2 entered the native pump; 3/4/5/6 are completed,
 /// projection, yielded, and refused. Stages 10..18 identify pre-pump refusals.
+/// Why a parked AddDevice's parent restore was refused (#658). Printed whenever the owner
+/// changes, with no cap, so a parent stuck on one owner shows that owner once and the refusals
+/// before each change are counted. A receipt only.
+fn note_add_device_retry_refusal(owner: &'static [u8]) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static REPEATS: AtomicU64 = AtomicU64::new(0);
+    let code = owner.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte|
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3));
+    if LAST.swap(code, Ordering::Relaxed) == code {
+        REPEATS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    print_str(b"[add-device-retry-refusal] owner=");
+    print_str(owner);
+    print_str(b" previous-repeats=");
+    print_u64(REPEATS.swap(0, Ordering::Relaxed));
+    print_str(b"\n");
+}
+
 pub(super) unsafe fn trace_add_device_resume_gate(stage: u64, detail: u64) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if !hosted_connect_live::pending_reply_published()
@@ -862,6 +881,7 @@ impl HostedAddDeviceContinuation {
             };
             if begun.is_err() {
                 trace_add_device_resume_gate(16, 0);
+                note_add_device_retry_refusal(b"restore-phase");
                 return HostedAddDeviceProgress::RetainedRefusal(self);
             }
         }
@@ -912,6 +932,8 @@ impl HostedAddDeviceContinuation {
             AddDevicePumpProgress::RetainedRefusal(pump) => {
                 let retryable = pump.retry_without_new_child();
                 trace_add_device_resume_gate(6, u64::from(retryable));
+                note_add_device_retry_refusal(pump.pump.as_ref().map_or(b"no-pump".as_slice(),
+                    |pump| pump.retry_refusal_owner().label()));
                 if let Ok(owners) = self.retained.owners_mut(key) { owners.pump = Some(pump); }
                 if retryable {
                     let _ = self.retained.refuse_restore_no_effects(key);
