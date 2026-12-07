@@ -8648,7 +8648,9 @@ unsafe fn delay_timer_rearm_after_park(
     }
 }
 
-pub(crate) unsafe fn drain_nested_pump_timer_delivery() -> bool {
+pub(crate) unsafe fn drain_nested_pump_timer_delivery(
+    context: crate::delay_route_census::NestedDelivery,
+) -> bool {
     if DELAY_TIMER_HANDLER.load(Ordering::Acquire) == 0 {
         return false;
     }
@@ -8667,7 +8669,10 @@ pub(crate) unsafe fn drain_nested_pump_timer_delivery() -> bool {
         return false;
     }
     PUMP_TIMER_TICKS_DRAINED.fetch_add(ticks, Ordering::Relaxed);
-    delay_timer_interrupt_claimed(&mut *queue_ptr, &mut *handler_ptr, &delivery);
+    {
+        let _census = crate::delay_route_census::NestedScope::enter(context);
+        delay_timer_interrupt_claimed(&mut *queue_ptr, &mut *handler_ptr, &delivery);
+    }
     let n = SERVICE_DELAY_NESTED_DRAINS.fetch_add(1, Ordering::Relaxed);
     if n < 8 {
         print_str(b"[delay] nested pump drained timer ticks=");
@@ -15517,7 +15522,9 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
         // No delivery is running above this frame, so this owner can drain the tick itself;
         // the next pass receives.
         component_resume::ReceivePreparation::PendingDelivery => {
-            let _ = drain_nested_pump_timer_delivery();
+            let _ = drain_nested_pump_timer_delivery(
+                crate::delay_route_census::NestedDelivery::RootPass,
+            );
             return Ok(());
         }
     }

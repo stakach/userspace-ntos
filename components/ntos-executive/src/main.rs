@@ -76,6 +76,7 @@ mod registry_query_audit;
 mod hot_service_cost_census;
 mod hot_service_latency_census;
 mod reply_tail_step_census;
+mod delay_route_census;
 mod component_pump_label_census;
 mod steady_trace;
 mod hosted_resume_census;
@@ -7366,6 +7367,7 @@ fn print_timer_deadline_census() {
     print_str(b"[census] timer-shots-retained=");
     print_u64(TIMER_SHOTS_RETAINED.load(Ordering::Relaxed));
     print_str(b"\n");
+    delay_route_census::print_summary();
     let census = unsafe { *core::ptr::addr_of!(TIMER_DEADLINE_CENSUS) };
     for bucket in 0..TimerDeadlineCensus::BUCKETS {
         let source = if bucket == 0 { None } else { Some(bucket as u64) };
@@ -18056,6 +18058,11 @@ unsafe fn delay_wake_due(
             thread_wait_state_clear_badge_ready(handler, waiter.badge);
             DELAY_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
             woken += 1;
+            delay_route_census::observe_woken(
+                waiter.activation.process.pid as u64,
+                waiter.thread_id,
+                waiter.badge,
+            );
         }
         DELAY_WAKE_OTHER_TICKS.fetch_add(
             disk_census_ticks()

@@ -1720,7 +1720,9 @@ pub(crate) unsafe fn pump_handle_executive_event_badge(badge: u64) -> (bool, boo
     }
     if timer {
         crate::DELAY_TIMER_TICKS_PENDING.fetch_add(1, Ordering::Relaxed);
-        if !crate::drain_nested_pump_timer_delivery() {
+        if !crate::drain_nested_pump_timer_delivery(
+            crate::delay_route_census::NestedDelivery::PumpScheduler,
+        ) {
             crate::delay_timer_nested_ack();
         }
     }
