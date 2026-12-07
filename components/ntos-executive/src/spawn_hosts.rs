@@ -2672,6 +2672,32 @@ pub(crate) struct PumpResult {
 }
 
 impl PumpResult {
+    /// The single stop this pump result represents (#671). Every Win32k pump path matches on
+    /// this one classification instead of testing the stop flags in its own order.
+    pub(crate) fn pause(&self) -> nt_user_host::pump_pause::PumpPause {
+        nt_user_host::pump_pause::PumpPause::classify(nt_user_host::pump_pause::PumpStops {
+            completed: self.completed,
+            capture_refused: self.provider_wait_capture_refusal.is_some(),
+            receive: self.receive_yield().is_some(),
+            root_ingress: self.root_ingress_yield().is_some(),
+            service_wait: self.service_wait_yield.is_some(),
+            root_maintenance: self.maintenance_yield.is_some(),
+            nested_restore: self.nested_restore_yield.is_some(),
+            nested_child_ready: matches!(self.nested_child_work,
+                Some(NestedChildWorkState::Ready(_))),
+            nested_child_quarantined: matches!(self.nested_child_work,
+                Some(NestedChildWorkState::Quarantined(_))),
+            nested_restore_quarantined: self.nested_restore_quarantined.is_some(),
+            scheduler: self.scheduler_yielded,
+            callback: self.callback_suspended,
+            provider_wait_request: self.provider_wait_request.is_some(),
+            service_deferred: self.service_deferred && self.provider_wait_request.is_none(),
+            lpc_wait: self.lpc_wait_suspended,
+            gui_copyout_reply: self.gui_copyout_reply.is_some(),
+            gui_copyout_pending: self.gui_copyout_pending.is_some(),
+        })
+    }
+
     pub(crate) fn provider_wait_suspended(&self) -> bool {
         self.provider_wait_request.is_some() || self.service_deferred
     }

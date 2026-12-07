@@ -48,7 +48,7 @@ fn maintenance_yield_survives_each_pump_result_layer_without_becoming_completion
 
 #[test]
 fn initial_win32k_dispatch_owns_maintenance_snapshot_until_root_transfer() {
-    assert!(WIN32K.contains("if let Some(yielded) = pr.maintenance_yield"));
+    assert!(WIN32K.contains("let yielded = pr.maintenance_yield.expect("));
     assert!(WIN32K.contains("ROOT_MAINTENANCE_PENDING_DISPATCH"));
     assert!(WIN32K.contains("Some(PendingRootMaintenanceDispatch {"));
     assert!(WIN32K.contains("snapshot: SuspendedPumpSnapshot {"));

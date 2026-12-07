@@ -11,72 +11,72 @@ impl<'ast> Visit<'ast> for Calls {
     }
 }
 
+struct Capture {
+    calls: usize,
+    constructor: Option<String>,
+    fields: Vec<(String, bool)>,
+    gui_retained: bool,
+}
+impl<'ast> Visit<'ast> for Capture {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if matches!(call.func.as_ref(), syn::Expr::Path(path)
+            if path.path.is_ident("capture_initial_arg_snapshot"))
+        {
+            assert_eq!(call.args.len(), 2);
+            for (argument, expected) in call.args.iter().zip(["ssn", "completion_args"]) {
+                assert!(matches!(argument, syn::Expr::Path(path) if path.path.is_ident(expected)),
+                    "initial capture must use the original syscall and completion arguments");
+            }
+            self.calls += 1;
+        }
+        if matches!(call.func.as_ref(), syn::Expr::Path(path)
+            if path.path.segments.last().is_some_and(|part|
+                part.ident == "retain_ordinary_gui_copyout"))
+        {
+            self.gui_retained = call.args.len() >= 2
+                && ["arg_snapshot_len", "arg_snapshot"].iter()
+                    .zip(call.args.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev())
+                    .all(|(expected, argument)| matches!(argument,
+                        syn::Expr::Path(path) if path.path.is_ident(expected)));
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+    fn visit_expr_struct(&mut self, expression: &'ast syn::ExprStruct) {
+        let name = expression.path.segments.last().unwrap().ident.to_string();
+        if matches!(name.as_str(), "PendingProviderWaitDispatch" | "PendingLpcWaitDispatch" | "PendingReceiveDispatch" | "PendingRootIngressDispatch" | "PendingServiceWaitDispatch" | "PendingRootMaintenanceDispatch" | "PendingNestedRestoreDispatch") {
+            self.constructor = Some(name);
+            let fields = expression.fields.iter().find_map(|field| {
+                if matches!(&field.member, syn::Member::Named(name) if name == "snapshot") {
+                    if let syn::Expr::Struct(snapshot) = &field.expr {
+                        return Some(&snapshot.fields);
+                    }
+                }
+                None
+            }).unwrap_or(&expression.fields);
+            for field in fields {
+                if let syn::Member::Named(name) = &field.member {
+                    if matches!(name.to_string().as_str(), "arg_snapshot_len" | "arg_snapshot") {
+                        let name = name.to_string();
+                        let canonical = matches!(&field.expr, syn::Expr::Path(path)
+                            if path.path.is_ident(name.as_str()));
+                        self.fields.push((name, canonical));
+                    }
+                }
+            }
+        }
+        syn::visit::visit_expr_struct(self, expression);
+    }
+}
+
 #[test]
 fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
     let bridge = syn::parse_file(include_str!(
         "../../../components/ntos-executive/src/win32k_glue.rs"
     )).unwrap();
     struct InitialBranches(Vec<String>);
-    impl<'ast> Visit<'ast> for InitialBranches {
-        fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
-            struct Capture {
-                calls: usize,
-                constructor: Option<String>,
-                fields: Vec<(String, bool)>,
-                gui_retained: bool,
-            }
-            impl<'ast> Visit<'ast> for Capture {
-                fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-                    if matches!(call.func.as_ref(), syn::Expr::Path(path)
-                        if path.path.is_ident("capture_initial_arg_snapshot"))
-                    {
-                        assert_eq!(call.args.len(), 2);
-                        for (argument, expected) in call.args.iter().zip(["ssn", "completion_args"]) {
-                            assert!(matches!(argument, syn::Expr::Path(path) if path.path.is_ident(expected)),
-                                "initial capture must use the original syscall and completion arguments");
-                        }
-                        self.calls += 1;
-                    }
-                    if matches!(call.func.as_ref(), syn::Expr::Path(path)
-                        if path.path.segments.last().is_some_and(|part|
-                            part.ident == "retain_ordinary_gui_copyout"))
-                    {
-                        self.gui_retained = call.args.len() >= 2
-                            && ["arg_snapshot_len", "arg_snapshot"].iter()
-                                .zip(call.args.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev())
-                                .all(|(expected, argument)| matches!(argument,
-                                    syn::Expr::Path(path) if path.path.is_ident(expected)));
-                    }
-                    syn::visit::visit_expr_call(self, call);
-                }
-                fn visit_expr_struct(&mut self, expression: &'ast syn::ExprStruct) {
-                    let name = expression.path.segments.last().unwrap().ident.to_string();
-                    if matches!(name.as_str(), "PendingProviderWaitDispatch" | "PendingLpcWaitDispatch" | "PendingReceiveDispatch" | "PendingRootIngressDispatch" | "PendingServiceWaitDispatch" | "PendingRootMaintenanceDispatch" | "PendingNestedRestoreDispatch") {
-                        self.constructor = Some(name);
-                        let fields = expression.fields.iter().find_map(|field| {
-                            if matches!(&field.member, syn::Member::Named(name) if name == "snapshot") {
-                                if let syn::Expr::Struct(snapshot) = &field.expr {
-                                    return Some(&snapshot.fields);
-                                }
-                            }
-                            None
-                        }).unwrap_or(&expression.fields);
-                        for field in fields {
-                            if let syn::Member::Named(name) = &field.member {
-                                if matches!(name.to_string().as_str(), "arg_snapshot_len" | "arg_snapshot") {
-                                    let name = name.to_string();
-                                    let canonical = matches!(&field.expr, syn::Expr::Path(path)
-                                        if path.path.is_ident(name.as_str()));
-                                    self.fields.push((name, canonical));
-                                }
-                            }
-                        }
-                    }
-                    syn::visit::visit_expr_struct(self, expression);
-                }
-            }
-            let mut capture = Capture { calls: 0, constructor: None, fields: Vec::new(), gui_retained: false };
-            capture.visit_block(&branch.then_branch);
+    impl InitialBranches {
+        /// One initial suspension arm of the shared pump-pause classification (#671).
+        fn check(&mut self, capture: Capture, condition: Vec<String>) {
             if capture.calls != 0 {
                 assert_eq!(capture.calls, 1, "one canonical capture per initial suspension branch");
                 if capture.gui_retained {
@@ -88,36 +88,50 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
                 assert!(capture.fields.iter().all(|(_, canonical)| *canonical),
                     "initial pending dispatch must store its canonical capture");
                 let constructor = capture.constructor.expect("initial suspension stores a typed pending dispatch");
-                struct Condition(Vec<String>);
-                impl<'ast> Visit<'ast> for Condition {
-                    fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
-                        if let syn::Member::Named(name) = &field.member { self.0.push(name.to_string()); }
-                        syn::visit::visit_expr_field(self, field);
-                    }
-                    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-                        if matches!(call.receiver.as_ref(), syn::Expr::Path(path) if path.path.is_ident("pr")) {
-                            self.0.push(call.method.to_string());
-                        }
-                        syn::visit::visit_expr_method_call(self, call);
-                    }
-                }
                 let expected: &[&str] = match constructor.as_str() {
-                    "PendingProviderWaitDispatch" => &["provider_wait_request"],
-                    "PendingLpcWaitDispatch" => &["lpc_wait_suspended"],
-                    "PendingReceiveDispatch" => &["receive_yield"],
-                    "PendingRootIngressDispatch" => &["root_ingress_yield"],
-                    "PendingServiceWaitDispatch" => &["service_wait_yield"],
-                    "PendingRootMaintenanceDispatch" => &["maintenance_yield"],
-                    "PendingNestedRestoreDispatch" => &["nested_restore_yield", "nested_restore_quarantined"],
+                    "PendingProviderWaitDispatch" => &["ProviderWait"],
+                    "PendingLpcWaitDispatch" => &["LpcWait"],
+                    "PendingReceiveDispatch" => &["Receive"],
+                    "PendingRootIngressDispatch" => &["RootIngress"],
+                    "PendingServiceWaitDispatch" => &["ServiceWait"],
+                    "PendingRootMaintenanceDispatch" => &["RootMaintenance"],
+                    "PendingNestedRestoreDispatch" => &["NestedRestore", "NestedRestoreQuarantined"],
                     _ => unreachable!(),
                 };
-                let mut condition = Condition(Vec::new());
-                condition.visit_expr(&branch.cond);
-                assert!(expected.iter().all(|expected| condition.0.iter().any(|field| field == expected)),
+                assert!(expected.iter().all(|expected| condition.iter().any(|field| field == expected)),
                     "{constructor} capture must belong to its actual initial suspension branch");
                 self.0.push(constructor);
             }
+        }
+    }
+    impl<'ast> Visit<'ast> for InitialBranches {
+        /// Only the ordinary GUI copyout owner captures in an `if`; a typed pending dispatch
+        /// captured there has no classified pause and fails `check`.
+        fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
+            let mut capture = Capture { calls: 0, constructor: None, fields: Vec::new(), gui_retained: false };
+            capture.visit_block(&branch.then_branch);
+            self.check(capture, Vec::new());
             syn::visit::visit_expr_if(self, branch);
+        }
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            struct Pauses(Vec<String>);
+            impl<'ast> Visit<'ast> for Pauses {
+                fn visit_path(&mut self, path: &'ast syn::Path) {
+                    let mut segments = path.segments.iter();
+                    if segments.next().is_some_and(|part| part.ident == "PumpPause") {
+                        self.0.extend(segments.map(|part| part.ident.to_string()));
+                    }
+                    syn::visit::visit_path(self, path);
+                }
+            }
+            let mut pauses = Pauses(Vec::new());
+            pauses.visit_pat(&arm.pat);
+            if !pauses.0.is_empty() {
+                let mut capture = Capture { calls: 0, constructor: None, fields: Vec::new(), gui_retained: false };
+                capture.visit_expr(&arm.body);
+                self.check(capture, pauses.0);
+            }
+            syn::visit::visit_arm(self, arm);
         }
     }
     let mut initial = InitialBranches(Vec::new());

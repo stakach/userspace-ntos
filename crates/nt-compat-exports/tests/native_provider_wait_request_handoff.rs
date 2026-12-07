@@ -43,8 +43,8 @@ fn service_wait_to_provider_uses_its_retained_request_without_reading_the_bank()
         .map(|offset| start + offset)
         .expect("service wait resume has a bounded body");
     let resumed = &receive[start..end];
-    let provider = resumed.split_once("if let Some(request) = pump.provider_wait_request {")
-        .and_then(|(_, rest)| rest.split_once("} else if pump.lpc_wait_suspended {")
+    let provider = resumed.split_once("PumpPause::ProviderWait => {")
+        .and_then(|(_, rest)| rest.split_once("PumpPause::LpcWait =>")
             .map(|(body, _)| body))
         .expect("service wait can yield a provider wait");
     assert!(provider.contains("request,")
