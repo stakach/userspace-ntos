@@ -138,12 +138,18 @@ pub(crate) unsafe fn complete_dispatch(context: nt_user_callback::DispatchContex
     };
     let owner = lease.owner();
     if !owner.matches_requester(requester_index, requester_generation) { return false; }
-    if returned.and_then(|receipt| receipt.handler_value()) != Some(result) {
-        return true;
-    }
-    let receipt = nt_user_callback::DispatchReturnReceipt::handler_returned(
-        context.dispatch_id, context.ssn, result,
-    );
+    let receipt = match returned {
+        Some(nt_user_callback::DispatchReturn::HandlerReturned(value)) if value == result =>
+            nt_user_callback::DispatchReturnReceipt::handler_returned(
+                context.dispatch_id, context.ssn, result,
+            ),
+        Some(nt_user_callback::DispatchReturn::NotEntered(status))
+            if u64::from(status) == result =>
+            nt_user_callback::DispatchReturnReceipt::not_entered(
+                context.dispatch_id, context.ssn, status,
+            ),
+        _ => return true,
+    };
     stages.complete_retained_dispatch(lease, owner, identity, receipt, result, true).is_ok()
 }
 

@@ -26,9 +26,7 @@ pub fn decide_completed_callback(
     effect: CompletedEffect,
 ) -> CompletedCallbackAction {
     match effect {
-        CompletedEffect::Settled
-            if returned.and_then(DispatchReturn::handler_value) == Some(result) =>
-        {
+        CompletedEffect::Settled if returned.is_some_and(|returned| returned.completes(result)) => {
             CompletedCallbackAction::RestartUnchanged
         }
         CompletedEffect::ClassOutputRejectedBeforeWrite

@@ -263,8 +263,8 @@ impl<const N: usize> Win32kBulkStages<N> {
         let row = self.row_mut(lease, owner)?;
         if row.state != Win32kBulkLeaseState::Uncertain
             || row.retained_dispatch != Some(dispatch)
-            || receipt.authenticate(dispatch.dispatch_id, dispatch.ssn, result, completed)
-                .ok().and_then(|returned| returned.handler_value()) != Some(result)
+            || !receipt.authenticate(dispatch.dispatch_id, dispatch.ssn, result, completed)
+                .is_ok_and(|returned| returned.completes(result))
         {
             return Err(Win32kBulkStageError::InvalidTransition);
         }
@@ -467,6 +467,26 @@ mod tests {
         assert!(stages.complete_retained_dispatch(
             lease_a, owner_a, dispatch_a, exact_a, 7, true,
         ).is_err());
+    }
+
+    /// #670: a dispatch the provider refused before its handler never read the bulk stage.
+    #[test]
+    fn a_never_entered_dispatch_retires_its_retained_stage() {
+        use nt_user_callback::DispatchReturnReceipt;
+
+        let mut stages = Win32kBulkStages::<1>::new(TEST_BASE, PAGE_BYTES, 11, 7).unwrap();
+        let lease_owner = owner(0, 1);
+        let lease = stages.reserve(lease_owner, Win32kBulkLayout::flat(32).unwrap()).unwrap();
+        stages.enter(lease, lease_owner).unwrap();
+        let dispatch = Win32kBulkDispatchIdentity::new(3, 41, 101, 0x11d9).unwrap();
+        stages.retain_for_dispatch(lease, lease_owner, dispatch).unwrap();
+        let refusal = DispatchReturnReceipt::not_entered(101, 0x11d9, 0xC000_000D);
+        assert!(stages.complete_retained_dispatch(
+            lease, lease_owner, dispatch, refusal, 0xC000_000C, true,
+        ).is_err());
+        stages.complete_retained_dispatch(lease, lease_owner, dispatch, refusal, 0xC000_000D, true)
+            .unwrap();
+        assert_eq!(stages.state(lease), None);
     }
 
     #[test]
