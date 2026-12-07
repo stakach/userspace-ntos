@@ -274,6 +274,21 @@ impl ProviderWaitContext {
         }
     }
 
+    /// The thread id `restore` installs; zero for the initial System context.
+    pub(super) fn expected_tid(&self) -> u64 {
+        match self {
+            Self::Hosted(context) => context.tid,
+            Self::Kernel {
+                target: KernelWaitTarget::Ps(target),
+                ..
+            } => target.thread_id,
+            Self::Kernel {
+                target: KernelWaitTarget::InitialSystem,
+                ..
+            } => 0,
+        }
+    }
+
     pub(super) unsafe fn restore(self) -> bool {
         match self {
             Self::Hosted(context) => restore_user_callback_request_context(context),
