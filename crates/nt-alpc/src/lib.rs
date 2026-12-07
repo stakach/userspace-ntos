@@ -65,7 +65,8 @@ use nt_alpc_abi::{
 };
 use nt_port_core::{
     ClientId, ConnState, ConnectOutcome, ConnectionSecurity, DataView, MessageAttrs, PortApi, PortCore, PortHandleEndpoint,
-    MessageIdentity, PortAdmission, PortLimits, QueuedMessage, ReceiveOutcome, MAX_CONNINFO,
+    MessageIdentity, PortAdmission, PortLimits, QueuedMessage, ReceiveOutcome, SenderLifetime,
+    MAX_CONNINFO,
 };
 use nt_status::NtStatus;
 
@@ -388,6 +389,8 @@ impl AlpcServer {
             opcode::ALPC_OP_EXPIRE_SEND_RECEIVE => self.op_expire_send_receive(in_buf, out_buf),
             opcode::ALPC_OP_CLOSE_LATER_PORT => self.op_close_later_port(core, in_buf),
             opcode::ALPC_OP_DISCONNECT_LATER_PORT => self.op_disconnect_later_port(core, in_buf),
+            opcode::ALPC_OP_QUERY_DELIVERED_SENDER =>
+                Self::op_query_delivered_sender(core, in_buf, out_buf),
             opcode::ALPC_OP_ACK_CONNECT_PORT => self.op_ack_later(in_buf, false),
             opcode::ALPC_OP_ACK_ACCEPT_CONNECT => self.op_ack_later(in_buf, true),
             opcode::ALPC_OP_CONNECT_PORT => self.op_connect_port(core, in_buf, out_buf),
@@ -675,6 +678,48 @@ impl AlpcServer {
         }
         core.disconnect_port(req.handle)?;
         Ok(ok())
+    }
+
+    /// Report the broker's record of one request held by a connection or server communication
+    /// port that `owner_process` owns. Read-only: impersonation policy is the caller's.
+    fn op_query_delivered_sender(core: &PortCore, buf: &[u8], out_buf: &mut [u8])
+        -> Result<AlpcReply, NtStatus> {
+        let req: nt_alpc_abi::AlpcQueryDeliveredSenderRequest = read_req(buf)?;
+        if req.abi_size as usize != size_of::<nt_alpc_abi::AlpcQueryDeliveredSenderRequest>()
+            || req._reserved != 0 || req.port_handle == 0 || req.owner_process == 0
+        { return Err(NtStatus::INVALID_PARAMETER); }
+        let info = core.handle_info(req.port_handle).ok_or(NtStatus::INVALID_PORT_HANDLE)?;
+        if info.api != PortApi::Alpc || info.server_id.process != req.owner_process
+            || !matches!(info.endpoint,
+                PortHandleEndpoint::ListenPort | PortHandleEndpoint::ServerCommPort)
+        { return Err(NtStatus::INVALID_PORT_HANDLE); }
+        let identity = MessageIdentity {
+            client: ClientId { process: req.client_process, thread: req.client_thread },
+            message_id: req.message_id,
+        };
+        let delivered = core.delivered_request(req.port_handle, identity)?;
+        let sender = delivered.sender.unwrap_or(SenderLifetime {
+            process_generation: 0,
+            thread_generation: 0,
+        });
+        let out = nt_alpc_abi::AlpcDeliveredSenderInfo {
+            abi_size: size_of::<nt_alpc_abi::AlpcDeliveredSenderInfo>() as u16,
+            impersonation_level: delivered.security.impersonation_level,
+            dynamic_tracking: u8::from(delivered.security.dynamic_tracking),
+            effective_only: u8::from(delivered.security.effective_only),
+            allow_impersonation: u32::from(delivered.allow_impersonation),
+            message_id: identity.message_id,
+            connection_id: delivered.connection_id,
+            client_process: delivered.client.process,
+            client_thread: delivered.client.thread,
+            process_generation: sender.process_generation,
+            thread_generation: sender.thread_generation,
+            ..Default::default()
+        };
+        let bytes = bytemuck::bytes_of(&out);
+        out_buf.get_mut(..bytes.len()).ok_or(NtStatus::BUFFER_TOO_SMALL)?
+            .copy_from_slice(bytes);
+        Ok(reply(NtStatus::SUCCESS, bytes.len() as u32, 0, 0))
     }
 
     fn op_ack_later(&mut self, buf: &[u8], accept: bool) -> Result<AlpcReply, NtStatus> {
@@ -1061,10 +1106,14 @@ impl AlpcServer {
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let sync_identity = if checked.send_receive.flags & send_flag::SYNC_REQUEST != 0 {
-            Some(MessageIdentity { client: owner,
+        let sync_request = if checked.send_receive.flags & send_flag::SYNC_REQUEST != 0 {
+            let identity = MessageIdentity { client: owner,
                 message_id: u32::try_from(token.1).ok().filter(|id| *id != 0)
-                    .ok_or(NtStatus::INVALID_PARAMETER)? })
+                    .ok_or(NtStatus::INVALID_PARAMETER)? };
+            Some((identity, SenderLifetime {
+                process_generation: invocation.owner_generation,
+                thread_generation: invocation.owner_thread_generation,
+            }))
         } else { None };
         let receipt_listen_port = if checked.send_receive.flags & send_flag::REPLY_MESSAGE != 0 {
             core.connection_listen_handle_for_server_reply(checked.send_receive.port_handle)
@@ -1095,7 +1144,7 @@ impl AlpcServer {
             // the receive half, including when the first send is uncertain.
             let result = Self::perform_send_receive(
                 core, op, checked.send_receive, buf, &mut saved.output, false, true,
-                sync_identity,
+                sync_request,
             );
             let result = match result {
                 Ok(reply) => reply,
@@ -1158,7 +1207,7 @@ impl AlpcServer {
         let saved = self.send_receive_results.last_mut().ok_or(NtStatus::INSUFFICIENT_RESOURCES)?;
         let result = Self::perform_send_receive(
             core, op, checked.send_receive, buf, &mut saved.output, true, true,
-            sync_identity,
+            sync_request,
         );
         let result = match result {
             Ok(reply) => reply,
@@ -1241,8 +1290,9 @@ impl AlpcServer {
         out_buf: &mut [u8],
         send_allowed: bool,
         native_checked: bool,
-        sync_identity: Option<MessageIdentity>,
+        sync_request: Option<(MessageIdentity, SenderLifetime)>,
     ) -> Result<AlpcReply, NtStatus> {
+        let sync_identity = sync_request.map(|(identity, _)| identity);
 
         // Send half (skipped for a pure receive op or a zero-length send).
         if send_allowed && op == opcode::ALPC_OP_SEND_RECEIVE && req.message_len_bytes != 0 {
@@ -1267,7 +1317,7 @@ impl AlpcServer {
                         },
                         message_id: header.message_id,
                     })?;
-            } else if let Some(identity) = sync_identity {
+            } else if let Some((identity, sender)) = sync_request {
                 let header: PortMessage = read_at(msg, 0).ok_or(NtStatus::INVALID_PARAMETER)?;
                 if usize::from(header.total_length) != msg.len()
                     || usize::from(header.data_length) + size_of::<PortMessage>() != msg.len()
@@ -1282,7 +1332,7 @@ impl AlpcServer {
                 request[8..16].copy_from_slice(&identity.client.process.to_le_bytes());
                 request[16..24].copy_from_slice(&identity.client.thread.to_le_bytes());
                 request[24..28].copy_from_slice(&identity.message_id.to_le_bytes());
-                core.send_request_message(req.port_handle, &request, attrs, identity)?;
+                core.send_request_message_as(req.port_handle, &request, attrs, identity, sender)?;
             } else {
                 core.send_message(req.port_handle, msg, attrs)?;
             }

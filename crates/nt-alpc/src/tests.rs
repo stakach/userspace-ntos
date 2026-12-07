@@ -961,6 +961,104 @@ fn checked_alpc_connect_observes_lpc_server_completion_without_reconnect() {
     assert_eq!(core.connection_state(connection_id), Some(ConnState::Connected));
 }
 
+/// A connected native pair on a port created with `port_flags`, and the identity of one checked
+/// synchronous request the server has received and holds.
+fn held_sync_request(port_flags: u32)
+    -> (PortCore, AlpcServer, u64, u64, nt_port_core::MessageIdentity)
+{
+    use nt_port_core::{ClientId, ConnectOutcome, MessageIdentity};
+    let mut core = PortCore::new();
+    core.set_accept_policy(AcceptPolicy::Manual);
+    let mut alpc = AlpcServer::new();
+    let server = ClientId { process: 7, thread: 11 };
+    let client = ClientId { process: 8, thread: 12 };
+    let name = utf16("\\SmSender");
+    let mut create = enc_checked_create_port(&name, server, (3, 190));
+    let mut header: nt_alpc_abi::AlpcCreatePortCheckedRequest = bytemuck::pod_read_unaligned(
+        &create[..size_of::<nt_alpc_abi::AlpcCreatePortCheckedRequest>()]);
+    header.create.port_flags = port_flags;
+    create[..size_of::<nt_alpc_abi::AlpcCreatePortCheckedRequest>()]
+        .copy_from_slice(bytemuck::bytes_of(&header));
+    let listen = alpc.dispatch(&mut core, aop::ALPC_OP_CREATE_PORT, &create, &mut []).detail0;
+    let ConnectOutcome::Pending { connection_id } = core.connect_with_client_id(
+        &name, PortApi::Alpc, 0, b"", client).unwrap() else { panic!("pending connect"); };
+    core.receive(listen).unwrap();
+    core.accept(connection_id, true, 0).unwrap();
+    let client_port = core.complete(connection_id).unwrap().0;
+
+    let request = port_message(0, b"exec");
+    let mut wire = enc_checked_receive(client_port, client, (3, 191));
+    let mut checked: nt_alpc_abi::AlpcSendReceiveCheckedRequest =
+        bytemuck::pod_read_unaligned(&wire);
+    checked.send_receive.flags = nt_alpc_abi::send_flag::SYNC_REQUEST;
+    checked.send_receive.message_offset = wire.len() as u32;
+    checked.send_receive.message_len_bytes = request.len() as u32;
+    checked.invocation.owner_generation = 21;
+    checked.invocation.owner_thread_generation = 23;
+    wire.copy_from_slice(bytemuck::bytes_of(&checked));
+    wire.extend_from_slice(&request);
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_SEND_RECEIVE, &wire, &mut [0u8; 128])
+        .status, nt_status::NtStatus::PENDING.0);
+    let mut delivered = [0u8; 128];
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_SEND_RECEIVE,
+        &enc_checked_receive(listen, server, (3, 192)), &mut delivered).status, SUCCESS);
+    let header: PortMessage = bytemuck::pod_read_unaligned(&delivered[..40]);
+    (core, alpc, listen, server.process,
+        MessageIdentity { client, message_id: header.message_id })
+}
+
+fn enc_query_sender(port: u64, owner_process: u64, identity: nt_port_core::MessageIdentity)
+    -> Vec<u8>
+{
+    bytes(&nt_alpc_abi::AlpcQueryDeliveredSenderRequest {
+        abi_size: size_of::<nt_alpc_abi::AlpcQueryDeliveredSenderRequest>() as u16,
+        message_id: identity.message_id,
+        port_handle: port,
+        owner_process,
+        client_process: identity.client.process,
+        client_thread: identity.client.thread,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_held_request_reports_its_exact_checked_sender_to_the_port_owner() {
+    let (mut core, mut alpc, listen, owner, identity) =
+        held_sync_request(nt_alpc_abi::port_flag::ALLOW_IMPERSONATION);
+    let mut out = [0u8; size_of::<nt_alpc_abi::AlpcDeliveredSenderInfo>()];
+    let reply = alpc.dispatch(&mut core, aop::ALPC_OP_QUERY_DELIVERED_SENDER,
+        &enc_query_sender(listen, owner, identity), &mut out);
+    assert_eq!(reply.status, SUCCESS);
+    assert_eq!(reply.information as usize, out.len());
+    let info: nt_alpc_abi::AlpcDeliveredSenderInfo = bytemuck::pod_read_unaligned(&out);
+    assert_eq!(info.abi_size as usize, out.len());
+    assert_eq!((info.client_process, info.client_thread), (8, 12));
+    assert_eq!((info.process_generation, info.thread_generation), (21, 23));
+    assert_eq!(info.message_id, identity.message_id);
+    assert_eq!(info.allow_impersonation, 1);
+    assert_eq!(core.delivered_request(listen, identity).unwrap().sender,
+        Some(nt_port_core::SenderLifetime { process_generation: 21, thread_generation: 23 }));
+
+    // Another process cannot ask, and only a request the port holds has a sender.
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_QUERY_DELIVERED_SENDER,
+        &enc_query_sender(listen, owner + 1, identity), &mut out).status,
+        nt_status::NtStatus::INVALID_PORT_HANDLE.0);
+    let other = nt_port_core::MessageIdentity { message_id: identity.message_id + 1, ..identity };
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_QUERY_DELIVERED_SENDER,
+        &enc_query_sender(listen, owner, other), &mut out).status,
+        nt_status::NtStatus::REPLY_MESSAGE_MISMATCH.0);
+}
+
+#[test]
+fn a_port_without_impersonation_reports_the_missing_flag() {
+    let (mut core, mut alpc, listen, owner, identity) = held_sync_request(0);
+    let mut out = [0u8; size_of::<nt_alpc_abi::AlpcDeliveredSenderInfo>()];
+    assert_eq!(alpc.dispatch(&mut core, aop::ALPC_OP_QUERY_DELIVERED_SENDER,
+        &enc_query_sender(listen, owner, identity), &mut out).status, SUCCESS);
+    let info: nt_alpc_abi::AlpcDeliveredSenderInfo = bytemuck::pod_read_unaligned(&out);
+    assert_eq!(info.allow_impersonation, 0);
+}
+
 #[test]
 fn checked_sync_request_waits_for_its_exact_reply_without_replaying_send() {
     use nt_port_core::{ClientId, ConnectOutcome, MessageAttrs, MessageIdentity};
