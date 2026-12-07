@@ -88,21 +88,20 @@ unsafe fn prepare_receive_with_holder_deadline(holder_deadline: Option<u64>) -> 
     let pagein = native_image_pagein_work::next_deadline();
     let block = driver_launch::mounted_native_block_next_deadline(now);
     let dpc = driver_launch::hosted_dpc_next_deadline(now);
-    if holder_deadline.is_some_and(|deadline| deadline <= now) {
-        trace_wake(now, pending, [pagein, block, dpc], b"holder-expired");
-        return false;
-    }
-    let Some(deadline) = [pagein, block, dpc, holder_deadline]
-        .into_iter().flatten().min() else {
-        trace_wake(now, pending, [pagein, block, dpc], b"none");
-        return false;
+    use nt_user_host::receive_page_progress::{receive_child_wake, ReceiveChildWake};
+    // A holder-call receive arms only the holder's deadline: it cannot service the child's
+    // page-in, a native block or a DPC, so their deadlines would only wake it early (#675).
+    let (deadline, source) = match receive_child_wake(now, [pagein, block, dpc], holder_deadline) {
+        Some(ReceiveChildWake::Holder(deadline)) =>
+            (deadline, DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL),
+        Some(ReceiveChildWake::Child(deadline)) => (deadline, DELAY_TIMER_SOURCE_NATIVE_IMAGE_PAGEIN),
+        None => {
+            let shot: &[u8] = if holder_deadline.is_some() { b"holder-expired" } else { b"none" };
+            trace_wake(now, pending, [pagein, block, dpc], shot);
+            return false;
+        }
     };
     let programmed = TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed);
-    let source = if holder_deadline == Some(deadline) {
-        DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL
-    } else {
-        DELAY_TIMER_SOURCE_NATIVE_IMAGE_PAGEIN
-    };
     let armed = delay_timer_program(deadline, source);
     trace_wake(now, pending, [pagein, block, dpc], if !armed { b"refused" }
         else if TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed) != programmed { b"programmed" }
