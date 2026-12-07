@@ -202,6 +202,8 @@ mod exec_file_transfer;
 mod exec_file_mode;
 #[path = "exec_local_file_io.rs"]
 mod local_file_io;
+#[path = "exec_file_completion_port.rs"]
+mod file_completion_port;
 #[path = "exec_disk_file.rs"]
 mod disk_file;
 
@@ -12929,7 +12931,7 @@ impl ExecNtHandler {
 
     pub(crate) fn post_file_completion_packet(
         &mut self,
-        file_id: u64,
+        file_id: impl Into<nt_io_completion::FileCompletionId> + Copy,
         apc_context: u64,
         status: u32,
         information: u64,
@@ -13811,10 +13813,11 @@ impl ExecNtHandler {
                 Err(status) => return status,
             }
         } else {
-            local_route
-                .as_ref()
-                .expect("local notify lost its route")
-                .synchronous
+            let route = local_route.as_ref().expect("local notify lost its route");
+            if self.local_apc_conflicts_with_port(route.file_object(), apc_routine) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            route.synchronous
         };
         let event_obj_idx = match self.prepare_io_event_for_request(handle, event) {
             Ok(index) => index.map_or(u64::MAX, |index| index as u64),
@@ -13892,7 +13895,7 @@ impl ExecNtHandler {
                 apc_context,
                 completion_port_suppressed,
                 signal_file: synchronous || event_obj_idx == u64::MAX,
-                publish_iocp: false,
+                publish_iocp: self.local_operation_publishes_iocp(file_object, apc_routine),
                 event_obj_idx,
                 transfer_event: None,
                 reply_cap: 0,
@@ -14061,6 +14064,8 @@ impl ExecNtHandler {
         };
         if hosted_capture.as_ref().is_some_and(|capture| {
             apc_routine != 0 && self.file_completion.binding(capture.route.file_id).is_some()
+        }) || local_route.as_ref().is_some_and(|route| {
+            self.local_apc_conflicts_with_port(route.file_object, apc_routine)
         }) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -14165,7 +14170,8 @@ impl ExecNtHandler {
                         apc_context,
                         completion_port_suppressed,
                         signal_file: synchronous || event_obj_idx == u64::MAX,
-                        publish_iocp: false,
+                        publish_iocp: self
+                            .local_operation_publishes_iocp(route.file_object, apc_routine),
                         event_obj_idx,
                         transfer_event: None,
                         reply_cap: 0,
@@ -32344,6 +32350,8 @@ impl NativeSyscallHandler for ExecNtHandler {
                 crate::disk_census_ticks().wrapping_sub(started),
             );
         }
+        // A close or I/O release may have destroyed bound local FILE_OBJECTs.
+        unsafe { self.release_retired_local_completion_bindings() };
         self.sync_debug_object_signals();
         status
     }
@@ -39569,6 +39577,9 @@ impl ExecNtHandler {
                                 | nt_fs::FILE_SYNCHRONOUS_IO_NONALERT)
                             != 0;
                         let file_object = LocalFileObject::Overlay(file_id);
+                        if self.local_apc_conflicts_with_port(file_object, args[2]) {
+                            return STATUS_INVALID_PARAMETER;
+                        }
                         let request_id = match self.begin_retained_local_buffered_io(file_object, length) {
                             Ok(request_id) => request_id,
                             Err(status) => return status,
@@ -40864,6 +40875,9 @@ impl ExecNtHandler {
                     .is_some_and(|(capture, _)| {
                         apc_routine != 0
                             && self.file_completion.binding(capture.route.file_id).is_some()
+                    })
+                    || local_write_route.as_ref().is_some_and(|route| {
+                        self.local_apc_conflicts_with_port(route.file_object, apc_routine)
                     });
                 // The writable overlay keeps its existing per-operation bound. Hosted drivers
                 // stream arbitrary ULONG-sized requests through their per-instance transfer bank.
@@ -41422,6 +41436,9 @@ impl ExecNtHandler {
                     .is_some_and(|(capture, _)| {
                         apc_routine != 0
                             && self.file_completion.binding(capture.route.file_id).is_some()
+                    })
+                    || local_read_route.as_ref().is_some_and(|route| {
+                        self.local_apc_conflicts_with_port(route.file_object, apc_routine)
                     });
                 // Local reads reserve retained output before transfer; hosted drivers fill their
                 // destination through the banked transport.

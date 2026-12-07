@@ -332,38 +332,13 @@ impl ExecNtHandler {
         let status = match information_class {
             23 if length < 8 => nt_fs::STATUS_INFO_LENGTH_MISMATCH,
             30 => {
-                const IO_COMPLETION_MODIFY_STATE: u32 = 0x2;
                 if length < 16 {
                     0xC000_0004 // STATUS_INFO_LENGTH_MISMATCH
+                } else if capture.route.file_id == 0 {
+                    0xC000_0008 // STATUS_INVALID_HANDLE
                 } else {
-                    let file_id = capture.route.file_id;
-                    if file_id == 0 {
-                        0xC000_0008 // STATUS_INVALID_HANDLE
-                    } else if let Err(status) = self.file_completion.can_associate(file_id) {
-                        status
-                    } else {
-                        let port_handle = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                        let key_context = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-                        match self.io_completion_id_for(port_handle, IO_COMPLETION_MODIFY_STATE) {
-                            Err(status) => status,
-                            Ok(port_id) => match self.io_completion_ports.retain(port_id) {
-                                Err(status) => status,
-                                Ok(()) => {
-                                    let binding = nt_io_completion::FileCompletionBinding {
-                                        port_id,
-                                        key_context,
-                                    };
-                                    match self.file_completion.associate(file_id, binding) {
-                                        Ok(()) => nt_io_completion::STATUS_SUCCESS,
-                                        Err(status) => {
-                                            self.release_io_completion_reference(port_id);
-                                            status
-                                        }
-                                    }
-                                }
-                            },
-                        }
-                    }
+                    let file = nt_io_completion::FileCompletionId::hosted(capture.route.file_id);
+                    self.bind_file_completion_port(file, &payload)
                 }
             }
             41 => {

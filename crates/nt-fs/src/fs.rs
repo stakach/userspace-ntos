@@ -71,6 +71,8 @@ pub use file_object_information::FileObjectInformation;
 #[path = "file_io_lifetime.rs"]
 mod file_io_lifetime;
 
+#[path = "completion_owner.rs"]
+mod completion_owner;
 #[path = "file_io_serialization.rs"]
 mod file_io_serialization;
 pub use file_io_serialization::{FileCleanupEffects, FileIoState};
@@ -3837,6 +3839,8 @@ struct FileObject {
     delete_pending: bool,
     /// `FILE_DELETE_ON_CLOSE`: this File marks its entry DeletePending when its last handle closes.
     delete_on_close: bool,
+    /// The executive's completion table holds a binding for this object: report its destruction.
+    completion_bound: bool,
     /// Per-`FILE_OBJECT` directory-enumeration cursor (spec §17): `NtQueryDirectoryFile` resumes
     /// from it, `RestartScan` rewinds it. Shared by handles duplicated from this file object.
     query: DirectoryQueryState,
@@ -4193,6 +4197,8 @@ pub struct FileSystem {
     wal_protected_logs: Vec<u64>,
     notifications: crate::DirectoryNotifyTable<u64>,
     pending_file_cleanup_count: usize,
+    /// Destroyed completion-bound objects whose numbers wait for the executive's release.
+    retired_completion_bindings: Vec<u64>,
     file_cleanup_effects: FileCleanupEffects,
     #[cfg(test)]
     create_fail_at: Option<usize>,
@@ -4219,6 +4225,7 @@ impl FileSystem {
             wal_protected_logs: Vec::new(),
             notifications: crate::DirectoryNotifyTable::new(),
             pending_file_cleanup_count: 0,
+            retired_completion_bindings: Vec::new(),
             file_cleanup_effects: FileCleanupEffects::default(),
             #[cfg(test)]
             create_fail_at: None,
