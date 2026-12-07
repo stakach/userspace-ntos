@@ -87,10 +87,6 @@ pub use peer_installation::{PeerAdmissionFence, PeerCapabilityDestination, PeerS
 mod retained_ingress;
 mod retained_dispatch;
 mod retained_child_dispatch;
-mod root_child_turn;
-pub use root_child_turn::{
-    RootChildArrival, RootChildOwner, RootChildTurn, RootChildTurnError,
-};
 mod root_child_retirement;
 pub use root_child_retirement::{RootChildRetirementError, RootChildRetirementWatches};
 mod hosted_work_queue_claim;
@@ -200,6 +196,11 @@ pub use executor_table::{
     ExecutorWait,
     ExecutorYield, FaultReplyRetirementObservation, FaultRetirementObservation,
     HostedIngressClaim, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId, LiveJobNoEffect, LiveJobSettlement, LiveNormalTerminal, RunToken,
+};
+mod executor_pool;
+pub use executor_pool::{
+    stack_high_water, ExecutorPool, PoolMemberError, PoolReceipt, TurnNesting, STACK_PAINT,
+    TOP_LEVEL_FREE_RESERVE,
 };
 pub mod executor_local;
 pub use executor_local::PhysicalWorkerEndpointClaim;

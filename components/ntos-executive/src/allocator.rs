@@ -699,8 +699,12 @@ fn ensure_durable_end(end: usize) -> bool {
 }
 
 #[inline]
+/// Whether `ptr` lies in the root heap's transient reservation or a worker's transient lane.
+/// Only root has either; a spawned component's heap holds durable storage only.
 fn is_transient_pointer(ptr: usize) -> bool {
-    transient_heap_size() != 0 && ptr >= transient_heap_start() && ptr < heap_limit_end()
+    transient_heap_size() != 0
+        && (ptr >= transient_heap_start() && ptr < heap_limit_end()
+            || nt_executive_layout::root::in_driver_turn_transient_lane(ptr as u64))
 }
 
 unsafe fn free_node_size(node: usize) -> usize {
@@ -943,30 +947,15 @@ impl Bump {
         let Some(size) = block_size(layout.size()) else {
             return null_mut();
         };
-        let lane = root_transient_lane();
-        let used = lane.used.load(Ordering::Relaxed);
-        let top = heap_limit_end().saturating_sub(used);
-        let Some(unrounded) = top.checked_sub(size) else {
-            report_oom(layout.size(), layout.align(), used, 0, usize::MAX);
-            return null_mut();
-        };
-        let start = unrounded & !(layout.align().max(ALLOC_GRANULE) - 1);
-        if start < transient_heap_start() {
-            report_oom(
-                layout.size(),
-                layout.align(),
-                used,
-                start.saturating_sub(transient_heap_start()),
-                transient_heap_size(),
-            );
-            return null_mut();
+        let align = layout.align().max(ALLOC_GRANULE);
+        match root_transient_lane().carve(heap_limit_end(), transient_heap_size(), size, align) {
+            Ok(block) => block as *mut u8,
+            Err(shortfall) => {
+                let requested_end = if shortfall.overflow { usize::MAX } else { shortfall.capacity };
+                report_oom(layout.size(), layout.align(), shortfall.used, 0, requested_end);
+                null_mut()
+            }
         }
-        let consumed = heap_limit_end() - start;
-        lane.used.store(consumed, Ordering::Relaxed);
-        if consumed > lane.high_water.load(Ordering::Relaxed) {
-            lane.high_water.store(consumed, Ordering::Relaxed);
-        }
-        start as *mut u8
     }
 }
 

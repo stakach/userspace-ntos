@@ -640,7 +640,9 @@ impl NativeWorkerProbe {
         trace_processor_probe(b"table-resume-entry", self,
             [executor.index() as u64, executor.generation(), 0]);
         let token = self.root.take().expect("checked root token");
-        let run = match self.table.resume(token, ExecutorResume::Unrouted) {
+        // Only the processor worker serves this route; another idle executor, such as a
+        // driver-turn pool member, must never be lent its token.
+        let run = match self.table.resume(token, ExecutorResume::UnroutedTo(executor)) {
             Ok(run) => run,
             Err((_, token)) => {
                 trace_processor_probe(b"table-resume-refused", self, [0; 3]);

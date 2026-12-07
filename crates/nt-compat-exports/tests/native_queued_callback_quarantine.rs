@@ -15,9 +15,8 @@ const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executo
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
-const MODEL: [&str; 4] = [
+const MODEL: [&str; 3] = [
     include_str!("../../nt-component-suspension/src/hosted_work_queue_claim.rs"),
-    include_str!("../../nt-component-suspension/src/root_child_turn.rs"),
     include_str!("../../nt-component-suspension/src/root_child_retirement.rs"),
     include_str!("../../nt-component-suspension/src/queued_callback_continuation.rs"),
 ];
@@ -89,7 +88,6 @@ const QUEUE_ITEMS: &[&str] = &[
     "pub(crate) struct QueuedCallbackClaim",
     "impl QueuedCallbackClaim",
     "pub(crate) struct QueuedCallbackSelector",
-    "impl RootChildOwner for QueuedCallbackSelector",
     "impl QueuedCallbackSelector",
     "pub(crate) enum QueuedCallbackRootAction",
     "pub(crate) enum QueuedCallbackProgress",
@@ -127,8 +125,7 @@ const LOCAL_ITEMS: &[&str] = &["pub(crate) struct ParkedTurnSignals", "impl Park
 
 /// The parked-turn owner's queued-callback state and settlement.
 const PARKED_ITEMS: &[&str] = &[
-    "pub(super) type RootAddDeviceTurn",
-    "pub(super) type RootQueuedCallbackTurn",
+    // The alias `QueuedCallbackSelector` is the queue owner's own type, compiled above.
     "pub(crate) struct ParkedTurnSnapshot",
     "pub(crate) fn parked_turn_snapshot(",
     "pub(super) struct ParkedTurns",
@@ -142,13 +139,12 @@ const PARKED_ITEMS: &[&str] = &[
 fn indeterminate_queued_callback_child_quarantines_locally() {
     let mut fixture = String::from(STUBS);
     fixture.push_str("pub mod nt_component_suspension {\n");
-    for (name, source) in ["claim", "turn", "retirement", "continuation"].into_iter().zip(MODEL) {
+    for (name, source) in ["claim", "retirement", "continuation"].into_iter().zip(MODEL) {
         fixture.push_str(&model_module(name, source));
     }
     fixture.push_str(MODEL_STUBS);
     fixture.push_str("}\n");
     fixture.push_str("pub mod nt_driver_start {\n");
-    fixture.push_str("pub use crate::nt_component_suspension::RootChildTurn as AddDeviceRootTurn;\n");
     fixture.push_str(&model_module("wake", WAKE));
     fixture.push_str("}\n");
     for declaration in QUEUE_ITEMS {
@@ -192,7 +188,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 2 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 3 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -327,7 +323,7 @@ pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub fn lane_idle_epoch() -> u64 { 0 }
 }}}}
 unsafe fn trace_queued_callback_root_failure(
-    stage: &str, _: &[RootQueuedCallbackTurn], _: Option<&()>,
+    stage: &str, _: &[QueuedCallbackSelector], _: Option<&()>,
 ) {
     log(format!("root-failure:{stage}"));
 }
@@ -416,7 +412,7 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
         let selector = park(Q, 11, 79);
         // The root took this callback's turn.
         let mut parked = ParkedTurns::new();
-        let turn = RootQueuedCallbackTurn::new(selector);
+        let turn = selector;
         assert!(watch_queued_callback_root_retirement(selector));
         parked.push_queued_callback(turn);
         assert!(parked_turn_snapshot().queued_callback_exclusive);
@@ -484,6 +480,22 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
     }
 }
 
+/// The parked turn follows only a changed witness of its own claim (#598 class).
+#[test]
+fn a_refreshed_witness_names_only_the_same_claim() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let turn = park(Q, 11, 79);
+        let refreshed = QueuedCallbackSelector { physical: identity(Q, 80), ..turn };
+        assert!(refreshed.refreshes(turn), "a new Reply witnesses the same claim");
+        assert!(!turn.refreshes(turn), "an unchanged witness is not a refresh");
+        let other = park(N, 3, 91);
+        let foreign = QueuedCallbackSelector { physical: identity(Q, 80), ..other };
+        assert!(!foreign.refreshes(turn), "another claim is never a refresh");
+    }
+}
+
 #[test]
 fn unrelated_lane_callback_still_runs_behind_a_quarantined_row() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -513,6 +525,6 @@ fn unrelated_lane_callback_still_runs_behind_a_quarantined_row() {
 }
 
 unsafe fn queued_callback_root_watch_present_for(selector: QueuedCallbackSelector) -> bool {
-    (&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim())
+    (&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim)
 }
 "#;

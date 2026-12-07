@@ -29882,6 +29882,18 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                                 print_str(b"\n");
                             }
                         }
+                        // Idle-only driver-turn executors; turns reach them in #382 step 2.
+                        #[cfg(feature = "executor-processor-number-route")]
+                        match unsafe { owner.start_driver_turn_pool() } {
+                            Ok(()) => print_str(b"[executor-driver-turn-pool] PASS executors=4\n"),
+                            Err(error) => {
+                                print_str(b"[executor-driver-turn-pool] FAIL stage=");
+                                print_str(error.stage);
+                                print_str(b" status=");
+                                print_hex_u64(error.status);
+                                print_str(b"\n");
+                            }
+                        }
                         #[cfg(all(feature = "executor-fault-supervisor-probe", not(feature = "executor-processor-number-route")))]
                         let production_allowed = match unsafe { owner.prove_supervised_fault_once() } {
                             Ok(()) => {

@@ -14,7 +14,6 @@ const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const RECEIVE_ARM: &str =
     include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
-const MODEL: [&str; 1] = [include_str!("../../nt-component-suspension/src/root_child_turn.rs")];
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
 const ADMISSION: &str = include_str!("../../nt-driver-start/src/start_device_admission.rs");
 
@@ -98,7 +97,7 @@ fn reset_signals() {
     signals.start_deferred.store(false, Ordering::Release);
 }
 fn install_add(p: &mut Parked, owner: RootAddDeviceOwner) { p.install_add_device(owner) }
-fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device().map(|turn| turn.owner()) }
+fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device() }
 fn set_awaiting(p: &mut Parked, awaiting: bool) { p.set_add_device_awaiting_connect_child(awaiting) }
 unsafe fn park(p: &mut Parked) { p.observe_park() }
 fn budget_left(p: &mut Parked) { p.note_budget_remaining() }
@@ -109,7 +108,7 @@ unsafe fn release_add(p: &mut Parked, owner: RootAddDeviceOwner) -> Result<(), &
     release_root_add_device_turn(p, owner)
 }
 fn queued_owners(p: &Parked) -> Vec<driver_launch::QueuedCallbackSelector> {
-    p.queued_callbacks().iter().map(|turn| turn.owner()).collect()
+    p.queued_callbacks().to_vec()
 }
 unsafe fn can_park_queued(p: &Parked) -> bool { queued_callback_turn_can_park(p) }
 unsafe fn prepare_queued(p: &mut Parked) -> bool {
@@ -138,9 +137,6 @@ fn deferred_start_wake() -> bool { take_deferred_start_wake() }
 #[test]
 fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let mut fixture = String::from(STUBS);
-    fixture.push_str("pub mod nt_component_suspension {\n");
-    fixture.push_str(&model_module("turn", MODEL[0]));
-    fixture.push_str("}\n");
     fixture.push_str(&model_module("start_device_admission_model", ADMISSION));
     fixture.push_str(&STUBS_DRIVER_START.replace("WAKE_MODEL", &model_module("wake", WAKE)));
     for declaration in SERVICE_ITEMS {
@@ -184,9 +180,6 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
 
 const STUBS_DRIVER_START: &str = r#"
 pub mod nt_driver_start {
-    pub use crate::nt_component_suspension::{
-        RootChildArrival as RootArrival, RootChildTurn as AddDeviceRootTurn,
-    };
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct PendingOperationReservation(pub u64);
     pub use crate::start_device_admission_model::{start_device_admission, StartDeviceAdmission};
@@ -211,7 +204,6 @@ pub mod nt_driver_start {
 const STUBS: &str = r#"
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use nt_component_suspension::*;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -263,11 +255,10 @@ pub mod driver_launch {
     /// A queue claim plus the physical Reply witness last authenticated for it.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct QueuedCallbackSelector { pub claim: u64, pub reply: u64 }
-    impl RootChildOwner for QueuedCallbackSelector {
-        type Claim = u64;
-        fn claim(&self) -> u64 { self.claim }
-    }
     impl QueuedCallbackSelector {
+        pub fn refreshes(self, retired: Self) -> bool {
+            self.claim == retired.claim && self.reply != retired.reply
+        }
         pub fn diagnostic_identity(self) -> (u64, u64) { (self.claim, self.reply) }
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -335,7 +326,7 @@ fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).
 fn print_u64(value: u64) { log(format!("print:{value}")); }
 
 unsafe fn trace_queued_callback_root_failure(
-    stage: &str, _: &[RootQueuedCallbackTurn], _: Option<&ParkedRootQueuedCallbackPermit>,
+    stage: &str, _: &[QueuedCallbackSelector], _: Option<&ParkedRootQueuedCallbackPermit>,
 ) {
     log(format!("root-failure:{stage}"));
 }
@@ -399,6 +390,14 @@ fn add_device_turn_raises_its_fence_and_arms_only_the_connect_child_shot() {
         assert_eq!(add_wake_due(1_000 + RETRY), 1);
         assert_eq!(add_wake_due(1_000 + RETRY), 0);
         assert_eq!(observed(), (true, false, None));
+
+        // A tick drained before the deadline keeps the turn's exact deadline.
+        DELAY_TIMER_TICKS_PENDING.store(1, Ordering::Relaxed);
+        NOW.store(1_000 + RETRY - 1, Ordering::Relaxed);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec![format!("program:34:{}", 1_000 + RETRY)],
+            "an early tick cannot consume the turn's later deadline");
+        PUMP_TIMER_TICKS_DRAINED.store(0, Ordering::Relaxed);
 
         // Nested pump ticks are drained into the turn, which then arms a fresh shot.
         DELAY_TIMER_TICKS_PENDING.store(2, Ordering::Relaxed);

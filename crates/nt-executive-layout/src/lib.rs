@@ -179,6 +179,64 @@ pub mod root {
         })
     }
 
+    /// Cells of the driver-turn executor pool (#382), one stride each. A driver turn runs a
+    /// provider pump, which needs a far deeper stack than the typed workers' 32 KiB.
+    pub const DRIVER_TURN_EXECUTORS: Region = Region::new(
+        "driver-turn executors",
+        EXECUTOR_WORKERS.end(),
+        DRIVER_TURN_EXECUTOR_SLOTS as u64 * DRIVER_TURN_EXECUTOR_STRIDE,
+    );
+    /// Cells reserved for the driver-turn pool. Boot registers fewer; the rest let the pool
+    /// grow by registration without moving a band.
+    pub const DRIVER_TURN_EXECUTOR_SLOTS: usize = 8;
+    const DRIVER_TURN_EXECUTOR_STRIDE: u64 = 0x8_0000;
+    const DRIVER_TURN_STACK: u64 = 0x4_0000;
+
+    /// One driver-turn executor's private pages. Every gap between them is an unmapped page,
+    /// so each part faults instead of reaching its neighbour.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DriverTurnExecutorSlot {
+        /// Unmapped; a stack overflow faults here.
+        pub guard: Region,
+        pub stack: Region,
+        pub ipc: Region,
+        /// The executor's rewindable transient allocation lane, carved downward from its end.
+        pub transient: Region,
+    }
+
+    /// Cell layout: guard page, 256 KiB stack, unmapped page, IPC page, unmapped page, then
+    /// the transient lane to the end of the cell.
+    pub const fn driver_turn_executor_slot(index: usize) -> Option<DriverTurnExecutorSlot> {
+        if index >= DRIVER_TURN_EXECUTOR_SLOTS {
+            return None;
+        }
+        let base = DRIVER_TURN_EXECUTORS.base + index as u64 * DRIVER_TURN_EXECUTOR_STRIDE;
+        let stack = Region::new("driver-turn executor stack", base + PAGE, DRIVER_TURN_STACK);
+        let ipc = Region::new("driver-turn executor IPC", stack.end() + PAGE, PAGE);
+        Some(DriverTurnExecutorSlot {
+            guard: Region::new("driver-turn executor guard", base, PAGE),
+            stack,
+            ipc,
+            transient: Region::spanning(
+                "driver-turn executor transient lane",
+                ipc.end() + PAGE,
+                base + DRIVER_TURN_EXECUTOR_STRIDE,
+            ),
+        })
+    }
+
+    /// Whether `address` lies in some driver-turn executor's transient lane.
+    pub const fn in_driver_turn_transient_lane(address: u64) -> bool {
+        if address < DRIVER_TURN_EXECUTORS.base || address >= DRIVER_TURN_EXECUTORS.end() {
+            return false;
+        }
+        let index = ((address - DRIVER_TURN_EXECUTORS.base) / DRIVER_TURN_EXECUTOR_STRIDE) as usize;
+        match driver_turn_executor_slot(index) {
+            Some(slot) => address >= slot.transient.base,
+            None => false,
+        }
+    }
+
     /// One [`DYNAMIC_RUNTIME_STRIDE`] per dynamically admitted process. Nothing follows it
     /// below [`DISPLAY_WINDOW`], so the process limit can rise to the badge limit in place.
     pub const DYNAMIC_RUNTIME: Region = Region::new(
@@ -219,6 +277,7 @@ pub mod root {
         SHELL_MIRRORS,
         DMA_GRAPH_SLOTS,
         EXECUTOR_WORKERS,
+        DRIVER_TURN_EXECUTORS,
         DYNAMIC_RUNTIME,
         DISPLAY_WINDOW,
         DEVICE_MAPPINGS,

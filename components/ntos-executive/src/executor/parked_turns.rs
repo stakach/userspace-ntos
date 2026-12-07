@@ -31,13 +31,10 @@
 use super::*;
 use crate::executor::local;
 
-/// A Call received while the turn is parked runs or is deferred to its own ingress row like
-/// any other (#420).
-pub(super) type RootAddDeviceTurn = nt_driver_start::AddDeviceRootTurn<RootAddDeviceOwner>;
-/// Like the AddDevice turn, an unrelated Call runs or returns to its own row (#382), and the
-/// parked provider's lane admission refuses one aimed at that provider.
-pub(super) type RootQueuedCallbackTurn =
-    nt_component_suspension::RootChildTurn<crate::driver_launch::QueuedCallbackSelector>;
+/// A queued-callback turn is its queue claim's exact selector. Like the AddDevice turn, an
+/// unrelated Call runs or returns to its own row (#382), and the parked provider's lane
+/// admission refuses one aimed at that provider.
+pub(super) type QueuedCallbackSelector = crate::driver_launch::QueuedCallbackSelector;
 
 /// A copy of the published parked-turn state. It grants no authority over either turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,12 +138,16 @@ pub(super) fn take_deferred_start_wake() -> bool {
 /// The root's parked turns. Every change to a turn, its wake record or a fence goes through
 /// here.
 pub(super) struct ParkedTurns {
-    add_device: Option<RootAddDeviceTurn>,
+    /// The AddDevice turn: its exact batch reservation. A Call received while it is parked runs
+    /// or is deferred to its own ingress row like any other (#420).
+    add_device: Option<RootAddDeviceOwner>,
+    /// The AddDevice turn's CONNECT-child retry deadline, armed only in that state.
+    connect_child_retry_deadline: Option<u64>,
     /// The parked AddDevice's CONNECT pump yielded with no child to run: the one state that
     /// keeps a retry shot.
     add_device_awaiting_connect_child: bool,
     /// Newest last. Each turn is one queue claim's exact physical parent.
-    queued_callbacks: Vec<RootQueuedCallbackTurn>,
+    queued_callbacks: Vec<QueuedCallbackSelector>,
     wake: nt_driver_start::ParkedTurnWake,
     /// The last parked receive polled and found nothing: the next turn is a selection pass
     /// with no message.
@@ -161,6 +162,7 @@ impl ParkedTurns {
     pub(super) const fn new() -> Self {
         Self {
             add_device: None,
+            connect_child_retry_deadline: None,
             add_device_awaiting_connect_child: false,
             queued_callbacks: Vec::new(),
             wake: nt_driver_start::ParkedTurnWake::new(),
@@ -212,26 +214,33 @@ impl ParkedTurns {
         core::mem::take(&mut self.rescan)
     }
 
-    pub(super) fn add_device(&self) -> Option<&RootAddDeviceTurn> {
-        self.add_device.as_ref()
+    /// The parked AddDevice's owner.
+    pub(super) fn add_device(&self) -> Option<RootAddDeviceOwner> {
+        self.add_device
     }
 
-    pub(super) fn add_device_mut(&mut self) -> Option<&mut RootAddDeviceTurn> {
-        self.add_device.as_mut()
-    }
-
-    pub(super) fn queued_callbacks(&self) -> &[RootQueuedCallbackTurn] {
+    pub(super) fn queued_callbacks(&self) -> &[QueuedCallbackSelector] {
         &self.queued_callbacks
     }
 
-    pub(super) fn queued_callback_top_mut(&mut self) -> Option<&mut RootQueuedCallbackTurn> {
-        self.queued_callbacks.last_mut()
+    /// The newest queued-callback turn's owner.
+    pub(super) fn queued_callback_top(&self) -> Option<QueuedCallbackSelector> {
+        self.queued_callbacks.last().copied()
     }
 
     /// Park the root on `owner`'s AddDevice. The caller has checked that no turn is held.
     pub(super) fn install_add_device(&mut self, owner: RootAddDeviceOwner) {
-        self.add_device = Some(nt_driver_start::AddDeviceRootTurn::new(owner));
+        self.add_device = Some(owner);
+        self.connect_child_retry_deadline = None;
         self.publish_add_device();
+    }
+
+    /// A timer tick reached the parked AddDevice: a due CONNECT-child deadline is consumed,
+    /// and an earlier tick cannot consume a later deadline.
+    pub(super) fn observe_add_device_timer(&mut self, now: u64) {
+        if self.connect_child_retry_deadline.is_some_and(|deadline| now >= deadline) {
+            self.connect_child_retry_deadline = None;
+        }
     }
 
     /// Whether the parked AddDevice's CONNECT pump yielded with no child to run.
@@ -244,7 +253,7 @@ impl ParkedTurns {
             .store(self.add_device.is_some(), Ordering::Release);
     }
 
-    fn push_queued_callback(&mut self, turn: RootQueuedCallbackTurn) {
+    fn push_queued_callback(&mut self, turn: QueuedCallbackSelector) {
         self.queued_callbacks.push(turn);
         local().parked_turns.queued_callback_exclusive.store(true, Ordering::Release);
     }
@@ -277,15 +286,13 @@ pub(super) unsafe fn release_root_add_device_turn(
     owner: RootAddDeviceOwner,
 ) -> Result<(), &'static [u8]> {
     use nt_driver_start::{root_add_device_stop_action as action, RootAddDeviceStop as Stop};
-    let Some(turn) = current.add_device.take() else { return Err(b"add-device-settle") };
-    match turn.settle(owner) {
-        Ok(()) => {}
-        Err(turn) => {
-            current.add_device = Some(turn);
-            debug_assert_eq!(action(Stop::Settle), nt_driver_start::RootAddDeviceStopAction::Terminal);
-            return Err(b"add-device-settle");
-        }
+    // Only the same reservation ends the turn; another one leaves it in place.
+    if current.add_device != Some(owner) {
+        debug_assert_eq!(action(Stop::Settle), nt_driver_start::RootAddDeviceStopAction::Terminal);
+        return Err(b"add-device-settle");
     }
+    current.add_device = None;
+    current.connect_child_retry_deadline = None;
     publish_connect_child_retry(u64::MAX);
     current.add_device_awaiting_connect_child = false;
     current.publish_add_device();
@@ -301,32 +308,28 @@ pub(super) unsafe fn prepare_parked_add_device_receive(
     current: &mut ParkedTurns,
     handler: &ExecNtHandler,
 ) -> bool {
-    let awaiting_connect_child = current.add_device_awaiting_connect_child;
-    let Some(turn) = current.add_device.as_mut() else { return false };
-    let owner = turn.owner();
+    if current.add_device.is_none() { return false; }
     let pending = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
     if pending != 0 {
         PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
         let now = monotonic_time_100ns();
         let _ = root_connect_child_retry_wake_due(now);
-        if turn.observe_arrival(owner, nt_driver_start::RootArrival::Timer { now }).is_err() {
-            return false;
-        }
+        current.observe_add_device_timer(now);
     }
-    if !nt_driver_start::arm_connect_child_retry_shot(awaiting_connect_child) {
+    if !nt_driver_start::arm_connect_child_retry_shot(current.add_device_awaiting_connect_child) {
         // Every other parked state wakes on a message, the turn's wake record or a polled
         // owner's deadline. A shot already programmed wakes the root once, harmlessly.
         publish_connect_child_retry(u64::MAX);
         return arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners));
     }
     let now = monotonic_time_100ns();
-    let deadline = match turn.retry_deadline(owner) {
-        Ok(Some(deadline)) if deadline > now => deadline,
-        Ok(_) => match turn.arm_retry(turn.owner(), now, 1_000_000) {
-            Ok(deadline) => deadline,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
+    let deadline = match current.connect_child_retry_deadline {
+        Some(deadline) if deadline > now => deadline,
+        _ => {
+            let Some(deadline) = now.checked_add(1_000_000) else { return false };
+            current.connect_child_retry_deadline = Some(deadline);
+            deadline
+        }
     };
     publish_connect_child_retry(deadline);
     arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
@@ -344,12 +347,15 @@ pub(super) unsafe fn prepare_parked_retained_receive(
 /// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow
 /// only the exact selector that claim's own row yields now; the turn keeps its single
 /// retirement watch.
-unsafe fn refresh_queued_callback_turn_witness(turn: &mut RootQueuedCallbackTurn) -> bool {
-    let retired = turn.owner();
+unsafe fn refresh_queued_callback_turn_witness(turn: &mut QueuedCallbackSelector) -> bool {
+    let retired = *turn;
     let Some(current) = crate::driver_launch::queued_callback_refreshed_selector(retired) else {
         return true;
     };
-    turn.advance_owner(retired, current).is_ok()
+    // Only a changed witness of the same claim continues the turn.
+    if !current.refreshes(retired) { return false; }
+    *turn = current;
+    true
 }
 
 /// What the newest queued-callback turn parks on, if it owns a parkable root action: a child
@@ -361,9 +367,9 @@ pub(super) unsafe fn queued_callback_turn_wait(
     let turn = current.queued_callbacks.last()?;
     use crate::driver_launch::QueuedCallbackRootAction as Action;
     match crate::driver_launch::queued_callback_root_action()? {
-        Action::NeedsChild(selector) if selector == turn.owner() =>
+        Action::NeedsChild(selector) if selector == *turn =>
             Some(nt_driver_start::ParkedWait::ChildCall),
-        Action::RetryRestore(selector) if selector == turn.owner() =>
+        Action::RetryRestore(selector) if selector == *turn =>
             Some(nt_driver_start::ParkedWait::RestoreRetry),
         _ => None,
     }
@@ -385,20 +391,15 @@ pub(super) unsafe fn prepare_parked_queued_callback_receive(
 ) -> bool {
     let Some(turn) = current.queued_callbacks.last_mut() else { return false };
     if !refresh_queued_callback_turn_witness(turn) { return false; }
-    let owner = turn.owner();
+    let owner = *turn;
     use crate::driver_launch::QueuedCallbackRootAction as Action;
     if !matches!(crate::driver_launch::queued_callback_root_action(),
         Some(Action::NeedsChild(selector) | Action::RetryRestore(selector))
             if selector == owner)
     { return false; }
+    // Nested pump ticks are already ACKed; the turn has no deadline for them to consume.
     let pending = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
-    if pending != 0 {
-        PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
-        let now = monotonic_time_100ns();
-        if turn.observe_arrival(owner, nt_driver_start::RootArrival::Timer { now }).is_err() {
-            return false;
-        }
-    }
+    PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
     arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
 }
 
@@ -422,9 +423,9 @@ pub(super) unsafe fn ensure_queued_callback_root_turn(
         trace_queued_callback_root_failure("witness-refresh", &current.queued_callbacks, Some(permit));
         return false;
     }
-    if current.queued_callbacks.last().is_some_and(|turn| turn.owner() == permit.0) { return true; }
+    if current.queued_callbacks.last().is_some_and(|turn| *turn == permit.0) { return true; }
     if current.queued_callbacks.last().is_some_and(|turn|
-        !crate::driver_launch::queued_callback_newer_root_child(turn.owner(), permit.0))
+        !crate::driver_launch::queued_callback_newer_root_child(*turn, permit.0))
     {
         trace_queued_callback_root_failure("not-newer-child", &current.queued_callbacks, Some(permit));
         return false;
@@ -433,19 +434,17 @@ pub(super) unsafe fn ensure_queued_callback_root_turn(
         trace_queued_callback_root_failure("reserve", &current.queued_callbacks, Some(permit));
         return false;
     }
-    let turn = RootQueuedCallbackTurn::new(permit.0);
     if !crate::driver_launch::watch_queued_callback_root_retirement(permit.0) {
         trace_queued_callback_root_failure("watch-retirement", &current.queued_callbacks, Some(permit));
         return false;
     }
-    current.push_queued_callback(turn);
+    current.push_queued_callback(permit.0);
     true
 }
 
 pub(super) unsafe fn settle_parked_queued_callback_turn(current: &mut ParkedTurns) -> bool {
     let turns = &mut current.queued_callbacks;
-    while let Some(turn) = turns.last() {
-        let owner = turn.owner();
+    while let Some(&owner) = turns.last() {
         // A quarantined claim keeps its row, pump, Reply and retirement watch, but can no
         // longer own the root: end its turn.
         let retired = crate::driver_launch::queued_callback_root_retired(owner);
@@ -454,11 +453,6 @@ pub(super) unsafe fn settle_parked_queued_callback_turn(current: &mut ParkedTurn
         if retired && !crate::driver_launch::consume_queued_callback_root_retirement(owner) {
             turns.push(turn);
             trace_queued_callback_root_failure("consume-retirement", turns, None);
-            return false;
-        }
-        if let Err(turn) = turn.settle(owner) {
-            turns.push(turn);
-            trace_queued_callback_root_failure("settle-turn", turns, None);
             return false;
         }
     }

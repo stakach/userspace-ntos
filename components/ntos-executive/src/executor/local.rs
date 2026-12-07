@@ -127,10 +127,15 @@ impl ParkedTurnSignals {
 ///
 /// Scopes rewind the mark in LIFO order, which holds only for the guards of one stack, so the
 /// mark and the scope depth belong to the executor and not to the heap. Only the root executive
-/// has a lane; the allocator checks that before it reads this state. There is one executor
-/// today, so its lane spans the whole transient reservation at the top of the root heap. Each
-/// further executor needs its own range of that reservation, recorded here beside the mark.
+/// has lanes; the allocator checks that before it reads this state. The root TCB's lane is the
+/// transient reservation at the top of the root heap. A worker's lane is its own range, fixed
+/// when its block is built, so two executors' scopes never carve the same bytes.
 pub(crate) struct TransientLane {
+    /// End of this lane's range. Zero selects the root heap's transient reservation, whose
+    /// bounds only the allocator knows.
+    top: usize,
+    /// Bytes in this lane's range; unused while [`Self::top`] is zero.
+    capacity: usize,
     /// Bytes consumed downward from the top of the lane: the rewind mark.
     pub(crate) used: AtomicUsize,
     /// Live transient scopes on this executor's stack. Zero routes allocations to the durable
@@ -138,6 +143,75 @@ pub(crate) struct TransientLane {
     pub(crate) depth: AtomicUsize,
     /// Peak of [`Self::used`], reported by the heap census.
     pub(crate) high_water: AtomicUsize,
+}
+
+/// A transient block that does not fit below the lane's rewind mark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TransientShortfall {
+    pub(crate) used: usize,
+    /// The block's start would be below address zero, not merely below the lane.
+    pub(crate) overflow: bool,
+    pub(crate) capacity: usize,
+}
+
+impl TransientLane {
+    /// The root TCB's lane: the root heap's transient reservation.
+    pub(crate) const fn root() -> Self {
+        Self::with_range(0, 0)
+    }
+
+    /// A worker's lane over `[top - capacity, top)`.
+    pub(crate) const fn private(top: usize, capacity: usize) -> Self {
+        assert!(top != 0 && capacity <= top);
+        Self::with_range(top, capacity)
+    }
+
+    const fn with_range(top: usize, capacity: usize) -> Self {
+        Self {
+            top,
+            capacity,
+            used: AtomicUsize::new(0),
+            depth: AtomicUsize::new(0),
+            high_water: AtomicUsize::new(0),
+        }
+    }
+
+    /// `[start, top)` of this lane, given the root reservation's end and size.
+    pub(crate) fn bounds(&self, root_top: usize, root_capacity: usize) -> (usize, usize) {
+        if self.top == 0 {
+            (root_top - root_capacity, root_top)
+        } else {
+            (self.top - self.capacity, self.top)
+        }
+    }
+
+    /// Carve `size` bytes below the rewind mark, aligned down to `align`, and move the mark
+    /// and peak. A block that would cross the lane's start changes nothing.
+    pub(crate) fn carve(
+        &self,
+        root_top: usize,
+        root_capacity: usize,
+        size: usize,
+        align: usize,
+    ) -> Result<usize, TransientShortfall> {
+        let (start, top) = self.bounds(root_top, root_capacity);
+        let used = self.used.load(Ordering::Relaxed);
+        let capacity = top - start;
+        let shortfall = |overflow| TransientShortfall { used, overflow, capacity };
+        let Some(unrounded) = top.saturating_sub(used).checked_sub(size) else {
+            return Err(shortfall(true));
+        };
+        let block = unrounded & !(align - 1);
+        if block < start {
+            return Err(shortfall(false));
+        }
+        let consumed = top - block;
+        self.used.store(consumed, Ordering::Relaxed);
+        if consumed > self.high_water.load(Ordering::Relaxed) {
+            self.high_water.store(consumed, Ordering::Relaxed);
+        }
+        Ok(block)
+    }
 }
 
 impl ExecutorLocal {
@@ -158,13 +232,14 @@ impl ExecutorLocal {
             // Before the first event is admitted, boot work addresses the first hosted process.
             client_pi: AtomicU64::new(0),
             scratch_base: AtomicU64::new(crate::SMSS_SCRATCH_BASE),
-            transient: TransientLane {
-                used: AtomicUsize::new(0),
-                depth: AtomicUsize::new(0),
-                high_water: AtomicUsize::new(0),
-            },
+            transient: TransientLane::root(),
             parked_turns: ParkedTurnSignals::new(),
         }
+    }
+
+    /// A worker's block whose transient scopes carve only `[top - capacity, top)`.
+    pub(crate) const fn with_private_transient(top: usize, capacity: usize) -> Self {
+        Self { transient: TransientLane::private(top, capacity), ..Self::new() }
     }
 
     /// Prepare the first word before a native SetTLSBase invocation can select this block.
@@ -327,6 +402,38 @@ mod tests {
         assert_eq!(ROOT_EXECUTOR_LOCAL.self_anchor.load(Ordering::Acquire), root);
         assert_eq!(probe.self_anchor.load(Ordering::Acquire), probe_address);
         assert_ne!(root, probe_address);
+    }
+
+    /// Two worker blocks over adjacent ranges, as two driver-turn executor cells are.
+    #[test]
+    fn two_worker_blocks_keep_disjoint_transient_lanes() {
+        const LANE: usize = 0x1000;
+        const ROOT_TOP: usize = 0x10_0000;
+        let first = Box::new(ExecutorLocal::with_private_transient(0x8000, LANE));
+        let second = Box::new(ExecutorLocal::with_private_transient(0x8000 + LANE, LANE));
+        let (first_lane, second_lane) = (&first.transient, &second.transient);
+        assert_eq!(first_lane.bounds(ROOT_TOP, LANE), (0x7000, 0x8000));
+        assert_eq!(second_lane.bounds(ROOT_TOP, LANE), (0x8000, 0x9000));
+        let a = first_lane.carve(ROOT_TOP, LANE, 0x100, 16).unwrap();
+        let b = second_lane.carve(ROOT_TOP, LANE, 0x100, 16).unwrap();
+        assert_eq!((a, b), (0x7f00, 0x8f00), "each lane carves from its own top");
+        // Filling one lane neither spills into nor moves the other's mark.
+        assert_eq!(first_lane.carve(ROOT_TOP, LANE, 0xf00, 16), Ok(0x7000));
+        let refused = first_lane.carve(ROOT_TOP, LANE, 16, 16).unwrap_err();
+        assert_eq!(refused, TransientShortfall { used: LANE, overflow: false, capacity: LANE });
+        assert_eq!(second_lane.used.load(Ordering::Relaxed), 0x100);
+        assert_eq!(second_lane.carve(ROOT_TOP, LANE, 0x100, 16), Ok(0x8e00));
+        assert_eq!(first_lane.high_water.load(Ordering::Relaxed), LANE);
+        assert_eq!(second_lane.high_water.load(Ordering::Relaxed), 0x200);
+    }
+
+    #[test]
+    fn the_root_block_carves_the_root_reservation() {
+        let root = ExecutorLocal::new();
+        assert_eq!(root.transient.bounds(0x10_0000, 0x1000), (0xf_f000, 0x10_0000));
+        assert_eq!(root.transient.carve(0x10_0000, 0x1000, 0x30, 64), Ok(0xf_ffc0));
+        let overflow = TransientLane::private(0x40, 0x40).carve(0, 0, 0x80, 16).unwrap_err();
+        assert!(overflow.overflow, "a block below address zero is not a lane shortfall");
     }
 
     #[test]

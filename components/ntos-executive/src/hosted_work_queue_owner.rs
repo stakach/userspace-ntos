@@ -8,7 +8,7 @@ use nt_component_suspension::{
     queued_callback_lane_admission, queued_callback_row_fenced, queued_callback_rows_unsettled,
     select_queued_callback_row, HostedWorkQueueClaim, HostedWorkQueueReady,
     QueuedCallbackContinuation, QueuedCallbackLaneAdmission, QueuedCallbackOccupancy,
-    RootChildOwner, RootChildRetirementWatches,
+    RootChildRetirementWatches,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -114,13 +114,13 @@ pub(crate) struct QueuedCallbackSelector {
     physical: component_scheduler::ChildWorkPhysicalIdentity,
 }
 
-impl RootChildOwner for QueuedCallbackSelector {
-    type Claim = QueuedCallbackClaim;
-
-    fn claim(&self) -> QueuedCallbackClaim { self.claim }
-}
-
 impl QueuedCallbackSelector {
+    /// Whether `self` is a refreshed witness of `retired`'s own claim: the same queue row
+    /// generation under a changed physical identity. A reused slot or another key is not.
+    pub(crate) fn refreshes(self, retired: Self) -> bool {
+        self.claim == retired.claim && self.physical != retired.physical
+    }
+
     pub(crate) fn dispatch_reply(self) -> (nt_component_suspension::LaneDispatchIdentity, u64) {
         (self.physical.dispatch, self.physical.reply_cap)
     }
@@ -423,15 +423,15 @@ pub(crate) unsafe fn watch_queued_callback_root_retirement(
     };
     if selected != selector || queued_callback_file_floor(selector).is_none()
     { return false; }
-    (&mut *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES)).watch(selector.claim()).is_ok()
+    (&mut *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES)).watch(selector.claim).is_ok()
 }
 
 pub(crate) unsafe fn queued_callback_root_retired(selector: QueuedCallbackSelector) -> bool {
-    (&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).retired(selector.claim())
+    (&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).retired(selector.claim)
 }
 
 pub(crate) unsafe fn queued_callback_root_watch_present(selector: QueuedCallbackSelector) -> bool {
-    (&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim())
+    (&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim)
 }
 
 /// The exact selector `owner`'s own queue claim yields now, when its witness has moved on.
@@ -474,7 +474,7 @@ pub(crate) unsafe fn queued_callback_newer_root_child(
 pub(crate) unsafe fn consume_queued_callback_root_retirement(
     selector: QueuedCallbackSelector,
 ) -> bool {
-    (&mut *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES)).consume(selector.claim())
+    (&mut *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES)).consume(selector.claim)
 }
 
 pub(crate) unsafe fn queued_callback_file_floor(
