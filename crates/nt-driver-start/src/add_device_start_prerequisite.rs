@@ -72,8 +72,8 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
     /// Keep one certain, exact refusal's selected START after its child observation
     /// was transferred or its own ready parent Call was redriven. A stale or
     /// uncertain witness cannot seed a continuation.
-    pub fn after_progress<I>(
-        turn: &RootChildTurn<O, I>,
+    pub fn after_progress(
+        turn: &RootChildTurn<O>,
         observed_owner: O,
         exact_parked: bool,
         epoch: u64,
@@ -109,8 +109,8 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
     }
 
     /// Retain a START after a no-entry child receipt was deposited into it.
-    pub fn after_transfer<I>(
-        turn: &RootChildTurn<O, I>,
+    pub fn after_transfer(
+        turn: &RootChildTurn<O>,
         observed_owner: O,
         exact_parked: bool,
         epoch: u64,
@@ -126,9 +126,9 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
     /// Select at most the exact kept START after it yielded another child. A changed
     /// AddDevice reservation, physical route, duplicate ticket, or same-epoch refusal
     /// leaves both owners parked. Admission epoch may advance while this owner waits.
-    pub fn select_next_child<I>(
+    pub fn select_next_child(
         &self,
-        turn: &RootChildTurn<O, I>,
+        turn: &RootChildTurn<O>,
         observed_owner: O,
         exact_parked: bool,
         epoch: u64,
@@ -171,8 +171,8 @@ impl<O: Copy + Eq> RetainedStartPrerequisite<O> {
 /// `exact_parked` is the native adapter's current validation of the retained AddDevice
 /// reservation, generation, wait stage and exclusive turn. A stale or ambiguous snapshot
 /// cannot authorize any child work. The adapter must revalidate after claiming the ticket.
-pub fn select_add_device_start_prerequisite<O: Copy + Eq, I>(
-    turn: &RootChildTurn<O, I>,
+pub fn select_add_device_start_prerequisite<O: Copy + Eq>(
+    turn: &RootChildTurn<O>,
     observed_owner: O,
     exact_parked: bool,
     epoch: u64,
@@ -225,8 +225,8 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq, I>(
 /// turn is parked. Select only one parent that can continue its own already-entered
 /// receive. This does not create a no-entry child observation or grant Reply authority;
 /// the native adapter rechecks the current physical dispatch and kept ticket.
-pub fn select_running_lane_start_parent<O: Copy + Eq, I>(
-    turn: &RootChildTurn<O, I>,
+pub fn select_running_lane_start_parent<O: Copy + Eq>(
+    turn: &RootChildTurn<O>,
     observed_owner: O,
     exact_parked: bool,
     running_route: PeerRoute,

@@ -41,9 +41,12 @@ unsafe fn admit_parked_turn_call(
     ControlFlow::Continue((ingress, request))
 }
 
+/// `rescan` is a no-message selection pass for a parked turn whose poll found nothing (#382):
+/// `lp.msg` still holds the previous turn's event, which is treated as consumed throughout.
 #[inline(never)]
 pub(super) unsafe fn maintain(
     lp: &mut LoopState<'_>,
+    rescan: bool,
 ) -> ControlFlow<Turn, Maintained> {
     let mut nt_handler = &mut *lp.handler;
     let nt_dispatcher = lp.dispatcher;
@@ -241,21 +244,26 @@ pub(super) unsafe fn maintain(
                 }
             };
             if add_device {
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler) {
                     return restored_fail(&mut lp.exit, b"restored-add-device-receive");
                 }
             } else if queued_fence == super::loop_receive::QueuedFenceReceive::Parked {
-                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns) {
+                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns, nt_handler) {
                     return restored_fail(&mut lp.exit, b"restored-queued-callback-receive");
                 }
             } else if queued_fence == super::loop_receive::QueuedFenceReceive::Ordinary {
                 if !prepare_service_receive(&mut nt_handler) {
                     return restored_fail(&mut lp.exit, b"restored-queued-work-poll");
                 }
+            } else if !prepare_parked_retained_receive(&mut lp.ingress.parked_turns, nt_handler) {
+                return restored_fail(&mut lp.exit, b"restored-retained-receive");
             }
         }
-        let received = crate::executive_ingress::receive(local().reply_main_slot.load(Ordering::Relaxed));
+        let blocking = super::loop_receive::parked_receive_blocks(&mut lp.ingress, nt_handler);
+        let received = crate::executive_ingress::receive_waiting(
+            local().reply_main_slot.load(Ordering::Relaxed), blocking);
         let received = match received {
+            crate::executive_ingress::ReceiveOutcome::Empty => return ControlFlow::Break(Turn::Rescan),
             crate::executive_ingress::ReceiveOutcome::Message(received) => {
                 lp.ingress.receive_page_progress.clear();
                 lp.ingress.receive_page_holder_ingress.clear();
@@ -361,8 +369,8 @@ pub(super) unsafe fn maintain(
     // The batch cursor owns an entered AddDevice Reply. Run only its selected child,
     // settle any inner CONNECT, then resume that same batch before general redrives.
     // The sealed child step is deposited before any subsequent batch borrow.
-    let mut root_event_consumed = false;
-    if parked_turn_snapshot().queued_callback_exclusive
+    let mut root_event_consumed = rescan;
+    if !root_event_consumed && parked_turn_snapshot().queued_callback_exclusive
         && (badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0)
     {
         let Some(turn) = lp.ingress.parked_turns.queued_callback_top_mut() else {
@@ -388,7 +396,7 @@ pub(super) unsafe fn maintain(
         }
         root_event_consumed = true;
     }
-    if let Some(turn) = lp.ingress.parked_turns.add_device_mut() {
+    if let Some(turn) = lp.ingress.parked_turns.add_device_mut().filter(|_| !root_event_consumed) {
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
             if let Err(status) = service_parked_add_device_notification(lp.msg.badge) {
                 lp.exit.stop = status.raw() as u32 as u64;
@@ -410,9 +418,9 @@ pub(super) unsafe fn maintain(
         if lp.ingress.parked_turns.add_device().is_none() {
             lp.ingress.root_start_prerequisite = None;
         }
-        // Every receive below arms the turn's retry shot unless this pass finds its child
-        // awaiting a lane going idle (#420).
-        lp.ingress.parked_turns.set_add_device_awaiting_lane(false);
+        // No parked receive below arms a retry shot unless this pass finds a CONNECT child
+        // observation (#382).
+        lp.ingress.parked_turns.set_add_device_awaiting_connect_child(false);
         // A callback reached by the preceding AddDevice child owns a nested physical
         // Reply. Settle it before running another AddDevice child or resuming the batch.
         // Passive work may enter a provider and retain a physical callback Reply. Only
@@ -459,7 +467,8 @@ pub(super) unsafe fn maintain(
                             lp, native_ingress_request, turn),
                     };
                 }
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
+                lp.ingress.parked_turns.observe_park();
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"add-device-child-receive");
@@ -649,18 +658,11 @@ pub(super) unsafe fn maintain(
             }
         }
         // A finite root pass cannot admit another AddDevice while ready START children
-        // may remain. Continue ordinary maintenance and take a fresh root retry shot.
+        // may remain. Continue ordinary maintenance; the parked turn's next receive polls, so a
+        // pending Call runs before the next slice and an empty poll runs that slice (#382).
         if start_child_steps == 64 {
             if lp.ingress.parked_turns.add_device().is_some() {
-                // Ready local work still exists, so a lane-idle-only wait would
-                // never wake this turn. Arm one finite retry shot for the next pass.
-                lp.ingress.parked_turns.set_add_device_awaiting_lane(false);
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"start-prerequisite-budget-retry");
-                    return ControlFlow::Break(Turn::Exit);
-                }
+                lp.ingress.parked_turns.note_budget_remaining();
             }
             break 'queued_callback_settlement;
         }
@@ -690,7 +692,7 @@ pub(super) unsafe fn maintain(
             run_one_pending_add_device_child_step(nt_handler as *mut _)
         };
         let Some(ParkedAddDeviceStep {
-            owner: reservation, ran_child, awaiting_lane_idle, refused_prerequisite,
+            owner: reservation, ran_child, refused_prerequisite,
         }) =
             selected else {
             if let Some(owner) = lp.ingress.parked_turns.add_device().map(|turn| turn.owner()) {
@@ -804,7 +806,7 @@ pub(super) unsafe fn maintain(
                 }
                 ConnectPumpSettlement::AwaitingLocalChild => {
                     // The exact CONNECT pump has its sealed empty child observation.
-                    // Keep both parents and their Replies parked until the root retry shot.
+                    // Keep both parents and their Replies parked until its retry shot.
                     awaiting_connect_child = true;
                     true
                 }
@@ -889,9 +891,11 @@ pub(super) unsafe fn maintain(
             }
         }
         if ran_child && !awaiting_connect_child { continue }
-        // A child no lane admitted reruns once a lane goes idle, which only a root event can
-        // cause: wait for it with no retry shot. A CONNECT child keeps its retry shot.
-        lp.ingress.parked_turns.set_add_device_awaiting_lane(awaiting_lane_idle && !awaiting_connect_child);
+        // A child no lane admitted reruns once a lane goes idle: the turn's wake record sees
+        // that epoch advance. Only a CONNECT child observation keeps a retry shot (#382).
+        lp.ingress.parked_turns.set_add_device_awaiting_connect_child(awaiting_connect_child);
+        // The pass parks the AddDevice turn here; only later progress wakes it (#382).
+        lp.ingress.parked_turns.observe_park();
         let turn = lp.ingress.parked_turns.add_device_mut().expect("parked AddDevice turn");
         if !root_event_consumed && badge_has_delay_timer(lp.msg.badge)
             || !root_event_consumed && hosted_irq_lines_from_badge(lp.msg.badge) != 0
@@ -927,7 +931,7 @@ pub(super) unsafe fn maintain(
                     ).expect("unexecuted Call retains its exact ingress owner"),
             }
         }
-        let prepared = prepare_parked_add_device_receive(&mut lp.ingress.parked_turns);
+        let prepared = prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler);
         trace_connect_add_device_boundary(4, u64::from(prepared));
         if !prepared {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;

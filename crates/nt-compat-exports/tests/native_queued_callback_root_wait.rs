@@ -11,6 +11,8 @@ const INGRESS: &str =
 const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const TIMER: &str = include_str!("../../../components/ntos-executive/src/timer_deadline.rs");
+const RECEIVE_ARM: &str =
+    include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     source
@@ -112,15 +114,19 @@ fn queued_wait_returns_its_selected_child_with_its_original_reply() {
 }
 
 #[test]
-fn queued_wait_acks_the_current_notification_and_arms_a_retry_before_receive() {
+fn queued_wait_acks_the_current_notification_and_arms_no_timer_before_receive() {
     let notify = function_body(
         SERVICE,
         "unsafe fn service_parked_queued_callback_notification(",
     );
     assert!(
-        notify.contains("ack_parked_queued_callback_retry_timer()"),
+        notify.contains("ack_parked_queued_callback_timer()"),
         "the current timer badge must be ACKed before another blocking Receive"
     );
+    // The turn wakes on its child's Call or an exact epoch, never a retry shot (#382).
+    let ack = function_body(MAIN, "unsafe fn ack_parked_queued_callback_timer(");
+    assert!(ack.contains("delay_timer_ack_irq()") && !ack.contains("wake_due"));
+    assert!(!MAIN.contains("DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY"));
 }
 
 #[test]
@@ -152,10 +158,11 @@ fn post_syscall_redrive_cannot_hide_a_suspended_callback_from_its_caller() {
 fn root_receive_has_a_physical_queue_wake_after_an_empty_scan() {
     let receive = function_body(SERVICE, "unsafe fn prepare_service_receive(");
     assert!(
-        receive.contains("delay_timer_arm_queued_work_receive_poll("),
+        receive.contains("arm_root_receive(handler, ReceiveArm::Idle)"),
         "an enqueue after the root's empty queue scan must still wake a blocking Receive"
     );
-    let poll = function_body(MAIN, "unsafe fn delay_timer_arm_queued_work_receive_poll(");
+    let poll = RECEIVE_ARM.split_once("ReceiveArm::Idle => {").expect("idle arm").1
+        .split_once("ReceiveArm::Parked").expect("parked arm").0;
     assert!(
         poll.contains("delay_timer_rearm(") && !poll.contains("peek_ready()"),
         "the physical receive poll must be armed regardless of observed queue readiness"

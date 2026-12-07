@@ -89,7 +89,7 @@ mod retained_dispatch;
 mod retained_child_dispatch;
 mod root_child_turn;
 pub use root_child_turn::{
-    RootChildArrival, RootChildOwner, RootChildTurn, RootChildTurnAction, RootChildTurnError,
+    RootChildArrival, RootChildOwner, RootChildTurn, RootChildTurnError,
 };
 mod root_child_retirement;
 pub use root_child_retirement::{RootChildRetirementError, RootChildRetirementWatches};

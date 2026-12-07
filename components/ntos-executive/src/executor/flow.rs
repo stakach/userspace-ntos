@@ -420,6 +420,9 @@ pub(super) unsafe fn park_queued_callback_root_receive(
         exit.record(b"queued-callback-owner-changed");
         return QueuedCallbackPark::Turn(Turn::Exit);
     }
+    // The turn parks here: a notification serviced or a Call admitted below is later progress
+    // its next receive compares against (#382).
+    ingress.parked_turns.observe_park();
     if !*root_event_consumed {
         if badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0 {
             let turn = ingress.parked_turns.queued_callback_top_mut()
@@ -487,7 +490,7 @@ pub(super) unsafe fn park_queued_callback_root_receive(
             }
         }
     }
-    if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns) {
+    if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns, nt_handler) {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;
         exit.record(b"queued-callback-receive-prepare");
@@ -520,6 +523,8 @@ pub(super) unsafe fn wait_retained_settlement(
         ingress.parked_turns.add_device().is_some(),
         !ingress.parked_turns.queued_callbacks().is_empty(),
     );
+    // The retained owner's own progress so far is not a wake; only what follows is (#382).
+    ingress.parked_turns.observe_park();
     if ingress.parked_turns.add_device().is_none()
         && queued_callback_turn_can_park(&ingress.parked_turns)
     {
@@ -536,7 +541,10 @@ pub(super) unsafe fn wait_retained_settlement(
             CurrentUnexecutedHostedDelivery as Delivery,
         };
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
-        match current_unexecuted_hosted_delivery(reply, msg.badge) {
+        // A rescan's or a consumed event's message is not a current delivery.
+        let delivery = if *root_event_consumed { Delivery::None }
+            else { current_unexecuted_hosted_delivery(reply, msg.badge) };
+        match delivery {
             Delivery::Exact => {
                 if ParkedRootAddDevicePermit::retained(turn, nt_handler).is_none() {
                     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -575,7 +583,10 @@ pub(super) unsafe fn wait_retained_settlement(
             CurrentUnexecutedHostedDelivery as Delivery,
         };
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
-        match current_unexecuted_hosted_delivery(reply, msg.badge) {
+        // A rescan's or a consumed event's message is not a current delivery.
+        let delivery = if *root_event_consumed { Delivery::None }
+            else { current_unexecuted_hosted_delivery(reply, msg.badge) };
+        match delivery {
             Delivery::Exact => {
                 match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
                     nt_driver_start::ParkedTurnCall::Admit =>
@@ -601,7 +612,7 @@ pub(super) unsafe fn wait_retained_settlement(
         }
     }
     if ingress.parked_turns.add_device().is_some()
-        && !prepare_parked_add_device_receive(&mut ingress.parked_turns)
+        && !prepare_parked_add_device_receive(&mut ingress.parked_turns, nt_handler)
     {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;

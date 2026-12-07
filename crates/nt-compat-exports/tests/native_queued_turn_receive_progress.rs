@@ -58,7 +58,7 @@ fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued turn receive regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 6 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
 }
 
 const SUPPORT: &str = r#"
@@ -81,6 +81,8 @@ enum Action {
     Newer,
     /// The turn's claim waits on its terminal ACK.
     RetryAck,
+    /// The turn's child yielded and the root owes it a restore retry: parkable.
+    RetryRestore,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +104,11 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 fn effect(name: &'static str) { state().effects.push(name); }
 
 struct ParkedTurns;
+impl ParkedTurns {
+    /// The wake record (#382 step D) is not under test: a parked receive may block.
+    unsafe fn receive_blocks(&mut self) -> bool { true }
+    unsafe fn observe_park(&mut self) { effect("observe-park"); }
+}
 struct Ingress { parked_turns: ParkedTurns }
 struct ExecNtHandler;
 #[derive(Default)]
@@ -122,19 +129,43 @@ unsafe fn drive_running_lane(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut Loo
     effect("gate");
     ControlFlow::Continue(())
 }
-unsafe fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { panic!("no AddDevice") }
+unsafe fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
+    panic!("no AddDevice")
+}
 /// Production refuses any turn not parked on its own parkable action.
 unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool {
     let state = state();
-    state.turns != 0 && state.action == Action::NeedsChild
+    state.turns != 0 && matches!(state.action, Action::NeedsChild | Action::RetryRestore)
 }
-unsafe fn prepare_parked_queued_callback_receive(turns: &mut ParkedTurns) -> bool {
+mod nt_driver_start {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ParkedWait { ChildCall, RestoreRetry }
+}
+unsafe fn queued_callback_turn_wait(_: &ParkedTurns) -> Option<nt_driver_start::ParkedWait> {
+    let state = state();
+    if state.turns == 0 { return None; }
+    match state.action {
+        Action::NeedsChild => Some(nt_driver_start::ParkedWait::ChildCall),
+        Action::RetryRestore => Some(nt_driver_start::ParkedWait::RestoreRetry),
+        _ => None,
+    }
+}
+unsafe fn prepare_parked_queued_callback_receive(turns: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
     effect("prepare-queued");
     queued_callback_turn_can_park(turns)
+}
+/// A retained owner's receive still arms the root's polled owners (#656).
+unsafe fn prepare_parked_retained_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
+    effect("prepare-retained");
+    true
 }
 unsafe fn prepare_service_receive(_: &mut ExecNtHandler) -> bool {
     effect("service-receive");
     true
+}
+/// The ready-now decision (#656) is tested by `native_parked_turn_owner`.
+unsafe fn parked_receive_blocks(ingress: &mut Ingress, _: &ExecNtHandler) -> bool {
+    ingress.parked_turns.receive_blocks()
 }
 unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
     effect("settle");
@@ -146,7 +177,8 @@ unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
 struct ParkedRootQueuedCallbackPermit;
 impl ParkedRootQueuedCallbackPermit {
     fn retained() -> Option<Self> {
-        matches!(state().action, Action::NeedsChild | Action::Newer).then_some(Self)
+        matches!(state().action, Action::NeedsChild | Action::Newer | Action::RetryRestore)
+            .then_some(Self)
     }
 }
 unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, _: &ParkedRootQueuedCallbackPermit) -> bool {
@@ -187,7 +219,7 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 fn prepare(
     action: Action,
     script: &[(Action, ConnectPumpSettlement)],
-) -> [(ControlFlow<Turn, ()>, Option<&'static [u8]>, Vec<&'static str>); 2] {
+) -> [(ControlFlow<Turn, bool>, Option<&'static [u8]>, Vec<&'static str>); 2] {
     [false, true].map(|reply| {
         {
             let mut state = state();
@@ -205,7 +237,7 @@ fn prepare(
     })
 }
 
-fn proceeds(flow: &ControlFlow<Turn, ()>) -> bool { matches!(flow, ControlFlow::Continue(())) }
+fn proceeds(flow: &ControlFlow<Turn, bool>) -> bool { matches!(flow, ControlFlow::Continue(_)) }
 
 #[test]
 fn a_parkable_turn_parks_without_settling() {
@@ -224,7 +256,7 @@ fn a_recorded_step_the_gate_left_is_resumed_before_the_receive_and_the_turn_park
         assert!(proceeds(&flow) && reason.is_none(),
             "progress the gate made is not a receive failure: {:?}",
             reason.map(|reason| String::from_utf8_lossy(reason).into_owned()));
-        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "prepare-queued"]);
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
     }
 }
 
@@ -234,7 +266,7 @@ fn a_retired_claim_ends_its_turn_and_takes_the_ordinary_receive() {
     let script = [(Action::Retired, ConnectPumpSettlement::Settled)];
     for (flow, reason, effects) in prepare(Action::Retired, &script) {
         assert!(proceeds(&flow) && reason.is_none());
-        assert_eq!(effects, ["gate", "capture", "settle", "settle-turn", "service-receive"]);
+        assert_eq!(effects, ["gate", "capture", "settle", "settle-turn", "observe-park", "service-receive"]);
     }
 }
 
@@ -244,7 +276,7 @@ fn a_newer_claim_gets_its_own_turn_before_the_receive() {
     let script = [(Action::Newer, ConnectPumpSettlement::AwaitingLocalChild)];
     for (flow, reason, effects) in prepare(Action::Newer, &script) {
         assert!(proceeds(&flow) && reason.is_none());
-        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "prepare-queued"]);
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
     }
 }
 
@@ -254,8 +286,31 @@ fn a_retained_owner_receives_for_its_own_completion_once() {
     let script = [(Action::RetryAck, ConnectPumpSettlement::Retained)];
     for (flow, reason, effects) in prepare(Action::RetryAck, &script) {
         assert!(proceeds(&flow) && reason.is_none());
-        assert_eq!(effects, ["gate", "capture", "settle", "settle-turn"],
+        assert_eq!(effects,
+            ["gate", "capture", "settle", "settle-turn", "observe-park", "prepare-retained"],
             "one settlement, then the receive its native completion wakes; no spin");
+    }
+}
+
+/// KVM 47788636284: a queued callback's child yielded for scheduler work and the turn parked
+/// on its restore retry. What refuses that retry (another lane's execution, a projection hold,
+/// a newer nested ticket, a service wait not yet ready) is root state, released only while the
+/// root handles an event; no epoch covers all of it. The parked turn must retry once after
+/// every root event, before it blocks again, or every thread stays parked.
+#[test]
+fn a_turn_parked_on_a_restore_retry_retries_it_after_each_root_event() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    // The hold remains: the retry is refused once and the turn parks again, no spin.
+    let script = [(Action::RetryRestore, ConnectPumpSettlement::RetryableRestore)];
+    for (flow, reason, effects) in prepare(Action::RetryRestore, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
+    }
+    // The hold was released: the retry restores and the turn parks on the child it now needs.
+    let script = [(Action::NeedsChild, ConnectPumpSettlement::AwaitingLocalChild)];
+    for (flow, reason, effects) in prepare(Action::RetryRestore, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
     }
 }
 
@@ -278,7 +333,7 @@ fn the_restored_receive_settles_queued_progress_after_its_gate() {
     let restored = maintenance.split_once("let restored_outer =").expect("restored receive").1;
     let gate = restored.find("drive_running_lane(").expect("gate");
     let settle = restored.find("settle_queued_fence_before_receive(").expect("fence settlement");
-    let receive = restored.find("crate::executive_ingress::receive(").expect("receive");
+    let receive = restored.find("crate::executive_ingress::receive").expect("receive");
     assert!(gate < settle && settle < receive,
         "the restored receive must settle the gate's queued progress before it receives");
 }

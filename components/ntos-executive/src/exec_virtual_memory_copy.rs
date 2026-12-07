@@ -277,6 +277,34 @@ impl ExecNtHandler {
         )
     }
 
+    /// Capture a caller's UNICODE_STRING once, header and buffer, through the prepared
+    /// process-memory reader (#656). `xas_read` copies through a page's persistent alias with
+    /// no residency step, so it can read a frame the page no longer maps.
+    pub(crate) unsafe fn capture_user_unicode_string16(
+        &mut self,
+        pi: usize,
+        string: u64,
+    ) -> Result<alloc::vec::Vec<u16>, u32> {
+        const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+        if string == 0 {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        let mut header = [0u8; 16];
+        self.process_memory_read_status(pi, string, &mut header)?;
+        let length = u16::from_le_bytes([header[0], header[1]]) as usize;
+        let maximum = u16::from_le_bytes([header[2], header[3]]) as usize;
+        let buffer = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        if length & 1 != 0 || length > maximum || length > 2048 || (length != 0 && buffer == 0) {
+            return Err(STATUS_OBJECT_NAME_INVALID);
+        }
+        let mut bytes = alloc::vec![0u8; length];
+        if length != 0 {
+            self.process_memory_read_status(pi, buffer, &mut bytes)?;
+        }
+        Ok(bytes.chunks_exact(2).map(|word| u16::from_le_bytes([word[0], word[1]])).collect())
+    }
+
     pub(crate) unsafe fn prepare_mapped_section_alias(
         &mut self,
         pi: usize,

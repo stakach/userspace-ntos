@@ -58,7 +58,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 11 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
 }
 
 const ARRIVAL: &str = "pub enum RootArrival { Timer { now: u64 }, Irq }";
@@ -93,6 +93,8 @@ impl ParkedTurns {
     fn queued_callback_top_mut(&mut self) -> Option<&mut QueuedTurn> { Some(&mut self.queued) }
     fn add_device(&self) -> Option<&()> { state().add_device.then_some(&()) }
     fn queued_callbacks(&self) -> &[()] { &[] }
+    /// The wake record's park snapshot (#382 step D), counted apart from the effects.
+    fn observe_park(&mut self) { state().parks += 1; }
 }
 struct Ingress { parked_turns: ParkedTurns, fault_ep: u64 }
 struct ExecNtHandler;
@@ -117,10 +119,11 @@ struct State {
     unsettled: bool,
     delivery: u8,
     add_device: bool,
+    parks: u32,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     effects: Vec::new(), win32k_busy: false, owns_volume: false, child_selected: false,
-    can_park: true, unsettled: true, delivery: 1, add_device: false,
+    can_park: true, unsettled: true, delivery: 1, add_device: false, parks: 0,
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -142,10 +145,10 @@ fn hosted_ingress_binding(badge: u64) -> Option<u64> { Some(badge) }
 unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, permit: &ParkedRootQueuedCallbackPermit) -> bool {
     permit.0 == CALLBACK
 }
-unsafe fn prepare_parked_queued_callback_receive(_: &mut ParkedTurns) -> bool { true }
+unsafe fn prepare_parked_queued_callback_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool { true }
 fn trace_retained_settlement_wait(_: bool, _: bool) {}
 unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { state().can_park }
-fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool {
+fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
     assert!(state().add_device); effect("prepare-add-device"); true
 }
 struct ParkedRootAddDevicePermit;
@@ -238,9 +241,16 @@ fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
 }
 /// A `Retained` settlement: the callback is unsettled but has no parkable root action.
 fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>) {
+    wait_after(delivery, unsettled, false)
+}
+/// `consumed`: the pass already consumed its event, or is a rescan with no event (#382).
+fn wait_after(delivery: u8, unsettled: bool, consumed: bool)
+    -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>)
+{
     {
         let mut state = state();
         state.effects.clear();
+        state.parks = 0;
         state.can_park = false;
         state.unsettled = unsettled;
         state.delivery = delivery;
@@ -248,7 +258,7 @@ fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'st
     let mut msg = Message { badge: CALL_BADGE, mi: NATIVE, m0: 4, m1: 0, m2: 0, m3: 0 };
     let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
     let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
-    let mut consumed = false;
+    let mut consumed = consumed;
     let result = unsafe { wait_retained_settlement(
         &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, true,
     ) };
@@ -354,6 +364,21 @@ fn a_retained_wait_under_add_device_keeps_the_root_deferrals() {
     let (result, consumed, reason, effects) = wait(1, false);
     assert_eq!(effects, ["defer", "prepare-add-device", "receive"]);
     assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
+}
+
+#[test]
+fn a_rescan_settlement_wait_parks_once_and_receives_without_redelivery() {
+    // The step C spin path under step D: a rescan pass has no event, so the stale message is
+    // not a delivery to admit or defer. The wait snapshots its park and receives once.
+    for add_device in [true, false] {
+        reset(false, false, false);
+        state().add_device = add_device;
+        let (result, consumed, reason, effects) = wait_after(1, true, true);
+        assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
+        let expected: &[&str] = if add_device { &["prepare-add-device", "receive"] } else { &["receive"] };
+        assert_eq!(effects, expected);
+        assert_eq!(state().parks, 1, "the wait parks its turn exactly once before the receive");
+    }
 }
 
 #[test]

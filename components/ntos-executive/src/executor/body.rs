@@ -12,6 +12,10 @@ use super::*;
 pub(super) unsafe fn turn(lp: &mut LoopState<'_>) -> ControlFlow<()> {
     match serve(lp) {
         ControlFlow::Break(Turn::Next) => ControlFlow::Continue(()),
+        ControlFlow::Break(Turn::Rescan) => {
+            lp.ingress.parked_turns.begin_rescan();
+            ControlFlow::Continue(())
+        }
         ControlFlow::Break(Turn::Exit) => ControlFlow::Break(()),
     }
 }
@@ -39,6 +43,8 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
                 }
                 Outcome::RetainedFailure => (b"retained-failure", None),
                 Outcome::Message(_) => (b"message", None),
+                // The retry never polls; an Empty here is unexpected and stops like the rest.
+                Outcome::Empty => (b"empty", None),
             };
         print_str(b"[receive-page-boundary-retained] outcome=");
         print_str(outcome);
@@ -58,7 +64,15 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
         lp.exit.record(b"receive-page-boundary-retained");
         return ControlFlow::Break(Turn::Exit);
     }
-    let (ingress, native_ingress_request) = loop_maintenance::maintain(lp)?;
+    // A rescan turn has no event: maintenance ends it with the turn's own receive.
+    let rescan = lp.ingress.parked_turns.take_rescan();
+    let (ingress, native_ingress_request) = loop_maintenance::maintain(lp, rescan)?;
+    if rescan {
+        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        lp.exit.stop_ssn = 0;
+        lp.exit.record(b"rescan-admission");
+        return ControlFlow::Break(Turn::Exit);
+    }
     let ev = loop_admission::admit(lp, ingress, native_ingress_request)?;
     // A CPU exception (label 3). The DEBUG ntdll emits `int 0x2d` (DebugService/DPRINT),
     // which #GPs with no kernel debugger; emulate it as a no-op by skipping past the

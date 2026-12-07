@@ -70,6 +70,21 @@ static mut ORPHANED_STEPS: Vec<crate::service_sec_image::NestedChildStep> = Vec:
 static mut ROOT_RETIREMENT_WATCHES: RootChildRetirementWatches<QueuedCallbackClaim> =
     RootChildRetirementWatches::new();
 static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+/// Queue rows removed and rows quarantined, ever: exact epochs a parked root turn compares
+/// with what its selection pass saw (#382).
+static ROWS_RETIRED: AtomicU64 = AtomicU64::new(0);
+static ROWS_QUARANTINED: AtomicU64 = AtomicU64::new(0);
+
+/// Remove one settled claim row and advance the retirement epoch.
+fn retire_row(rows: &mut [Option<Row>], index: usize) {
+    rows[index] = None;
+    ROWS_RETIRED.fetch_add(1, Ordering::Release);
+}
+
+/// `(retired, quarantined)` queue-row epochs.
+pub(crate) fn queued_callback_settlement_epochs() -> (u64, u64) {
+    (ROWS_RETIRED.load(Ordering::Acquire), ROWS_QUARANTINED.load(Ordering::Acquire))
+}
 
 /// One queue row generation, stable from its claim to its one-use return ACK. A reused
 /// slot or ring head gets a new sequence, so this never names a later claim.
@@ -205,7 +220,7 @@ pub(super) unsafe fn discard_unclaimed(index: usize, key: QueueEntryKey) -> bool
     if row.claim.invocation() != key || row.admission.is_some()
         || row.ndis.is_some() || row.claim.abort_before_enter(key).is_err()
     { return false; }
-    rows[index] = None;
+    retire_row(rows, index);
     true
 }
 
@@ -285,7 +300,7 @@ pub(super) unsafe fn acknowledge_return(index: usize, key: QueueEntryKey) -> boo
     { return false; }
     if row.claim.acknowledge_return(key).is_err() { return false; }
     trace_queued_callback(5, index, row.sequence);
-    rows[index] = None;
+    retire_row(rows, index);
     true
 }
 
@@ -306,7 +321,7 @@ unsafe fn acknowledge_resumed_return(selector: QueuedCallbackSelector) -> bool {
         || !row.claim.entered() || !acknowledge_admission(claim.index, row)
         || row.claim.acknowledge_return(claim.key).is_err()
     { return false; }
-    rows[claim.index] = None;
+    retire_row(rows, claim.index);
     // A callback that never parked at the root has no watch and retires without a receipt.
     let _ = (&mut *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES)).acknowledge(claim);
     true
@@ -332,7 +347,7 @@ pub(super) unsafe fn abort_before_enter(index: usize, key: QueueEntryKey) -> boo
         || !acknowledge_admission(index, row)
         || row.claim.abort_before_enter(key).is_err()
     { return false; }
-    rows[index] = None;
+    retire_row(rows, index);
     true
 }
 
@@ -561,6 +576,7 @@ unsafe fn retain_result(
         {
             match row.continuation.quarantine_resume(pump, selector.physical) {
                 Ok(()) => {
+                    ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
                     trace_queued_callback_quarantine(selector);
                     return QueuedCallbackProgress::Quarantined;
                 }

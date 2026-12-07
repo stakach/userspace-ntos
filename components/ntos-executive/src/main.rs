@@ -3200,7 +3200,8 @@ const DELAY_TIMER_SOURCE_HOSTED_DYNAMIC_DELETE: u64 = 29;
 const DELAY_TIMER_SOURCE_HOSTED_PROVIDER_STARTUP_RESTORE: u64 = 30;
 const DELAY_TIMER_SOURCE_NESTED_ACQUIRE_ABORT: u64 = 31;
 const DELAY_TIMER_SOURCE_HOSTED_IRQ_RETRY: u64 = 33;
-const DELAY_TIMER_SOURCE_ROOT_ADD_DEVICE_RETRY: u64 = 34;
+/// A parked AddDevice whose CONNECT pump yielded with no child (#382: no root event is known).
+const DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY: u64 = 34;
 const DELAY_TIMER_SOURCE_PRIMARY_ALIAS_RETRY: u64 = 35;
 const DELAY_TIMER_SOURCE_HOSTED_SPAWN_ABORT: u64 = 36;
 const DELAY_TIMER_SOURCE_WIN32K_STARTUP_RESTORE: u64 = 32;
@@ -3212,7 +3213,6 @@ const DELAY_TIMER_SOURCE_VM_COPY: u64 = 41;
 const DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN: u64 = 42;
 const DELAY_TIMER_SOURCE_NATIVE_FILE_TARGET_OPEN: u64 = 43;
 const DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_EFFECT: u64 = 44;
-const DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY: u64 = 45;
 const DELAY_TIMER_SOURCE_QUEUED_WORK_RECEIVE_POLL: u64 = 46;
 /// Parked hive edits and durability requests are attempted again at their poll deadline even
 /// when the completion that satisfies them was consumed by another owner's service turn.
@@ -17721,7 +17721,16 @@ unsafe fn delay_timer_next_deadline(
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
 ) -> Option<(u64, u64)> {
-    timer_deadline::next(now, timer_deadline::OwnerDeadlines {
+    nt_time::earliest_deadline(root_polled_owners(handler, now))
+}
+
+/// The root's registry of polled owners (`timer_deadline::owners`) at `now`, with the owners
+/// this handler holds. Every receive arms from it (#656).
+unsafe fn root_polled_owners(
+    handler: &ExecNtHandler,
+    now: nt_time::TimeSnapshot,
+) -> [(Option<u64>, u64); timer_deadline::OWNER_COUNT] {
+    timer_deadline::owners(now, timer_deadline::OwnerDeadlines {
         dispatcher: nt_user_host::dispatcher_deadlines::DispatcherDeadlines::collect(
             spawn_hosts::shared_ingress::owner::runtime::timer_call_next_deadline(now),
             handler.provider_timers.as_ref(),
@@ -17730,8 +17739,7 @@ unsafe fn delay_timer_next_deadline(
         user_timer: handler.user_timer_next_deadline(now),
         job_time: handler.job_time_sample_next_deadline(),
         component_resume: service_sec_image::component_resume::next_deadline(&handler.pm),
-        root_add_device: service_sec_image::parked_turn_snapshot().add_device_retry_deadline,
-        root_queued_callback: service_sec_image::parked_turn_snapshot().queued_callback_retry_deadline,
+        root_connect_child: service_sec_image::parked_turn_snapshot().connect_child_retry_deadline,
         root_receive_restore: service_sec_image::root_receive_restore_retry_deadline(),
         primary_alias: service_sec_image::primary_alias_retry_deadline(),
         hosted_spawn_abort: hosted_spawn_uncertainty::next_deadline(),
@@ -17825,16 +17833,6 @@ unsafe fn delay_timer_rearm(
     handler: &ExecNtHandler,
 ) -> nt_kernel_exec::TimerRearmOutcome {
     delay_timer_rearm_with_snapshot(handler, nt_time_snapshot)
-}
-
-/// Keep an independent physical wake armed while the root may block in Receive. A work-item
-/// producer can publish just after the last queue scan without sending an endpoint message.
-/// The poll deadline is stable across unrelated timer rearms and is consumed only when due.
-unsafe fn delay_timer_arm_queued_work_receive_poll(
-    handler: &ExecNtHandler,
-) -> bool {
-    timer_deadline::arm_queued_work_receive_poll(monotonic_time_100ns());
-    delay_timer_rearm(handler).deadline_programmed()
 }
 
 /// Select deadlines from one caller-owned causal snapshot. The physical PIT
@@ -18157,7 +18155,7 @@ unsafe fn delay_timer_drain_due_work(
             now,
         ))
         + timer_retry_wake_due(now_100ns)
-        + service_sec_image::root_add_device_retry_wake_due(now_100ns)
+        + service_sec_image::root_connect_child_retry_wake_due(now_100ns)
         + timer_deadline::queued_work_receive_poll_wake_due(now_100ns)
         + installer_child_span_census::consume_due_gap_deadlines(now_100ns)
         + service_sec_image::primary_alias_retry_wake_due(now_100ns)
@@ -18427,7 +18425,7 @@ unsafe fn ack_parked_add_device_retry_timer() -> Result<(), nt_status::NtStatus>
     let _delivery = TIMER_DELIVERY_GATE.try_enter()
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     LAST_REARM_AUTHORITY.invalidate();
-    let _ = service_sec_image::root_add_device_retry_wake_due(monotonic_time_100ns());
+    let _ = service_sec_image::root_connect_child_retry_wake_due(monotonic_time_100ns());
     TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
     delay_timer_ack_irq()
 }
@@ -18442,13 +18440,13 @@ unsafe fn ack_held_receive_timer() -> Result<(), nt_status::NtStatus> {
     delay_timer_ack_irq()
 }
 
-/// ACK only the callback root's retry shot while its physical provider bank is retained.
-/// General timer delivery can enter unrelated providers and must wait for this parent.
-unsafe fn ack_parked_queued_callback_retry_timer() -> Result<(), nt_status::NtStatus> {
+/// ACK a one-shot delivered while the callback root's physical provider bank is retained. The
+/// turn arms no shot of its own (#382); general timer delivery can enter unrelated providers
+/// and must wait for this parent.
+unsafe fn ack_parked_queued_callback_timer() -> Result<(), nt_status::NtStatus> {
     let _delivery = TIMER_DELIVERY_GATE.try_enter()
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     LAST_REARM_AUTHORITY.invalidate();
-    let _ = service_sec_image::root_queued_callback_retry_wake_due(monotonic_time_100ns());
     TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
     delay_timer_ack_irq()
 }
