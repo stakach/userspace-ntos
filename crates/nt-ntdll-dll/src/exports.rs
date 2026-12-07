@@ -5494,14 +5494,11 @@ unsafe fn dbg_emit_stack_bytes(bytes: &[u8]) {
 unsafe fn dbg_emit_variadic(format: *const u8, args: VaList<'_>) -> NtStatus {
     let mut out = [0u8; DBG_PRINT_BUFFER_SIZE];
     let mut values = VaArguments { list: args };
-    let mut output = NarrowOutput {
-        buffer: out.as_mut_ptr(),
-        capacity: out.len(),
-        position: 0,
-    };
+    let mut output =
+        unsafe { nt_ntdll::crt_printf::BoundedOutput::new(out.as_mut_ptr(), out.len()) };
     let overflowed =
         unsafe { nt_ntdll::printf::format_narrow(format, &mut values, &mut output) }.is_err();
-    let emitted = nt_ntdll::dbg::finalize_print_buffer(&mut out, output.position, overflowed);
+    let emitted = nt_ntdll::dbg::finalize_print_buffer(&mut out, output.written(), overflowed);
     unsafe { dbg_emit_stack_bytes(&out[..emitted]) };
     STATUS_SUCCESS
 }
@@ -6029,8 +6026,8 @@ fn ordering_to_int(o: core::cmp::Ordering) -> i32 {
     }
 }
 
-struct VaArguments<'a> {
-    list: VaList<'a>,
+pub(crate) struct VaArguments<'a> {
+    pub(crate) list: VaList<'a>,
 }
 
 impl nt_ntdll::printf::Arguments for VaArguments<'_> {
@@ -6049,82 +6046,13 @@ impl nt_ntdll::printf::Arguments for VaArguments<'_> {
     }
 }
 
-struct NarrowOutput {
-    buffer: *mut u8,
-    capacity: usize,
-    position: usize,
-}
-
-impl nt_ntdll::printf::Output for NarrowOutput {
-    fn write(&mut self, unit: u16) -> bool {
-        if self.position == self.capacity {
-            return false;
-        }
-        // SAFETY: the caller supplied `capacity` writable bytes.
-        unsafe { core::ptr::write(self.buffer.add(self.position), unit as u8) };
-        self.position += 1;
-        true
-    }
-}
-
-struct WideOutput {
-    buffer: *mut u16,
-    capacity: usize,
-    position: usize,
-}
-
-impl nt_ntdll::printf::Output for WideOutput {
-    fn write(&mut self, unit: u16) -> bool {
-        if self.position == self.capacity {
-            return false;
-        }
-        // SAFETY: the caller supplied `capacity` writable UTF-16 units.
-        unsafe { core::ptr::write_unaligned(self.buffer.add(self.position), unit) };
-        self.position += 1;
-        true
-    }
-}
-
-struct CountingOutput;
-
-impl nt_ntdll::printf::Output for CountingOutput {
-    fn write(&mut self, _unit: u16) -> bool {
-        true
-    }
-}
-
-fn printf_result(result: Result<usize, ()>) -> i32 {
-    match result {
-        Ok(length) if length <= i32::MAX as usize => length as i32,
-        _ => -1,
-    }
-}
-
 pub(crate) unsafe fn format_narrow_va(
     buffer: *mut u8,
     capacity: usize,
     format: *const u8,
     list: VaList<'_>,
 ) -> i32 {
-    let mut args = VaArguments { list };
-    if buffer.is_null() {
-        let mut output = CountingOutput;
-        return printf_result(unsafe {
-            nt_ntdll::printf::format_narrow(format, &mut args, &mut output)
-        });
-    }
-    let mut output = NarrowOutput {
-        buffer,
-        capacity,
-        position: 0,
-    };
-    let result = unsafe { nt_ntdll::printf::format_narrow(format, &mut args, &mut output) };
-    if let Ok(length) = result {
-        if length < capacity {
-            unsafe { core::ptr::write(buffer.add(length), 0) };
-        }
-    }
-    printf_result(result)
+    unsafe { nt_ntdll::crt_printf::vsnprintf(buffer, capacity, format, &mut VaArguments { list }) }
 }
 
 pub(crate) unsafe fn format_wide_va(
@@ -6133,25 +6061,7 @@ pub(crate) unsafe fn format_wide_va(
     format: *const u16,
     list: VaList<'_>,
 ) -> i32 {
-    let mut args = VaArguments { list };
-    if buffer.is_null() {
-        let mut output = CountingOutput;
-        return printf_result(unsafe {
-            nt_ntdll::printf::format_wide(format, &mut args, &mut output)
-        });
-    }
-    let mut output = WideOutput {
-        buffer,
-        capacity,
-        position: 0,
-    };
-    let result = unsafe { nt_ntdll::printf::format_wide(format, &mut args, &mut output) };
-    if let Ok(length) = result {
-        if length < capacity {
-            unsafe { core::ptr::write_unaligned(buffer.add(length), 0) };
-        }
-    }
-    printf_result(result)
+    unsafe { nt_ntdll::crt_printf::vsnprintf(buffer, capacity, format, &mut VaArguments { list }) }
 }
 
 /// `sprintf(char*, const char*, ...)` with the NT5 CRT formatting contract.
@@ -6206,12 +6116,6 @@ pub unsafe extern "C" fn vsnwprintf(
     args: VaList<'_>,
 ) -> i32 {
     unsafe { format_wide_va(buf, count, format, args) }
-}
-
-/// `_vscwprintf`: count the UTF-16 units required, excluding the terminator.
-#[export_name = "_vscwprintf"]
-pub unsafe extern "C" fn vscwprintf(format: *const u16, args: VaList<'_>) -> i32 {
-    unsafe { format_wide_va(core::ptr::null_mut(), 0, format, args) }
 }
 
 /// `__C_specific_handler(ExceptionRecord*, EstablisherFrame, ContextRecord*, DispatcherContext*)`
@@ -9166,6 +9070,30 @@ pub extern "C" fn iswxdigit(c: i32) -> i32 {
     i32::from(nt_ntdll::crt::wide_is_xdigit(c as u32))
 }
 
+/// `iswalnum(wint_t) -> int`: the matching alpha/digit table bits.
+#[export_name = "iswalnum"]
+pub extern "C" fn iswalnum(c: u16) -> i32 {
+    i32::from(nt_ntdll::crt::wide_is_alnum(c.into()))
+}
+
+/// `iswgraph(wint_t) -> int`: the matching alpha/digit/punct table bits.
+#[export_name = "iswgraph"]
+pub extern "C" fn iswgraph(c: u16) -> i32 {
+    i32::from(nt_ntdll::crt::wide_is_graph(c.into()))
+}
+
+/// `iswprint(wint_t) -> int`: the matching alpha/digit/punct/blank table bits.
+#[export_name = "iswprint"]
+pub extern "C" fn iswprint(c: u16) -> i32 {
+    i32::from(nt_ntdll::crt::wide_is_print(c.into()))
+}
+
+/// `iswascii(wint_t) -> int`.
+#[export_name = "iswascii"]
+pub extern "C" fn iswascii(c: u16) -> i32 {
+    i32::from(nt_ntdll::crt::wide_is_ascii(c.into()))
+}
+
 /// `iswctype(wint_t c, wctype_t type) -> int`.
 #[export_name = "iswctype"]
 pub extern "C" fn iswctype(c: u32, mask: u16) -> i32 {
@@ -9244,81 +9172,6 @@ pub unsafe extern "C" fn lfind(
         }
     }
     core::ptr::null_mut()
-}
-
-/// `bsearch(const void* key, const void* base, size_t num, size_t size, cmp) -> void*`. Generic
-/// C `bsearch` over an opaque array with a C comparator.
-///
-/// # Safety
-/// `base` valid for `num*size` bytes; `compar` a valid C comparator; `key` valid for `size` bytes.
-#[export_name = "bsearch"]
-pub unsafe extern "C" fn bsearch(
-    key: *const c_void,
-    base: *const c_void,
-    num: usize,
-    size: usize,
-    compar: extern "C" fn(*const c_void, *const c_void) -> i32,
-) -> *const c_void {
-    if base.is_null() || size == 0 {
-        return core::ptr::null();
-    }
-    let mut lo = 0isize;
-    let mut hi = num as isize - 1;
-    while lo <= hi {
-        let mid = (lo + hi) / 2;
-        // SAFETY: mid in [0,num); element at base + mid*size.
-        let elem = unsafe { (base as *const u8).add(mid as usize * size) } as *const c_void;
-        let r = compar(key, elem);
-        match r.cmp(&0) {
-            core::cmp::Ordering::Equal => return elem,
-            core::cmp::Ordering::Less => hi = mid - 1,
-            core::cmp::Ordering::Greater => lo = mid + 1,
-        }
-    }
-    core::ptr::null()
-}
-
-/// `qsort(void* base, size_t num, size_t size, cmp)`. In-place, over an opaque byte array with a C
-/// comparator. Insertion sort (stable, correct, no allocation) — the Win32 boot arrays are tiny.
-///
-/// # Safety
-/// `base` valid + writable for `num*size` bytes; `compar` a valid C comparator.
-#[export_name = "qsort"]
-pub unsafe extern "C" fn qsort(
-    base: *mut c_void,
-    num: usize,
-    size: usize,
-    compar: extern "C" fn(*const c_void, *const c_void) -> i32,
-) {
-    if base.is_null() || size == 0 || num < 2 {
-        return;
-    }
-    let b = base as *mut u8;
-    let mut scratch = alloc::vec![0u8; size];
-    for i in 1..num {
-        // element i -> scratch
-        // SAFETY: i < num; regions within base.
-        unsafe {
-            core::ptr::copy_nonoverlapping(b.add(i * size), scratch.as_mut_ptr(), size);
-        }
-        let mut j = i;
-        while j > 0 {
-            // SAFETY: (j-1) < num.
-            let prev = unsafe { b.add((j - 1) * size) } as *const c_void;
-            if compar(prev, scratch.as_ptr() as *const c_void) <= 0 {
-                break;
-            }
-            // SAFETY: shift element (j-1) up to j.
-            unsafe {
-                core::ptr::copy_nonoverlapping(b.add((j - 1) * size), b.add(j * size), size);
-            }
-            j -= 1;
-        }
-        // SAFETY: place scratch at j.
-        unsafe {
-            core::ptr::copy_nonoverlapping(scratch.as_ptr(), b.add(j * size), size);
-        }
-    }
 }
 
 /// `__chkstk` — the MSVC stack-probe intrinsic. On our committed-stack model there is nothing to
@@ -30194,7 +30047,7 @@ pub unsafe extern "C" fn export_anchor() {
         vsprintf as *const () as usize,
         vsnprintf as *const () as usize,
         vsnwprintf as *const () as usize,
-        vscwprintf as *const () as usize,
+        crate::crt_printf_safe::vscwprintf as *const () as usize,
         c_specific_handler as *const () as usize,
         // BATCH 2 — csrsrv's 12 ntdll imports.
         rtl_free_sid as *const () as usize,
@@ -30336,8 +30189,8 @@ pub unsafe extern "C" fn export_anchor() {
         floor as *const () as usize,
         ceil as *const () as usize,
         lfind as *const () as usize,
-        bsearch as *const () as usize,
-        qsort as *const () as usize,
+        crate::crt_sort::bsearch as *const () as usize,
+        crate::crt_sort::qsort as *const () as usize,
         local_unwind as *const () as usize,
         ver_set_condition_mask as *const () as usize,
         // BATCH 4 — Dbg* / Csr* surface.

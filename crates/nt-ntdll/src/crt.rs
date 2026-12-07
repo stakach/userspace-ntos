@@ -192,6 +192,26 @@ pub const fn wide_is_xdigit(c: u32) -> u16 {
     wide_ctype(c, WCTYPE_HEX)
 }
 
+pub const fn wide_is_alnum(c: u32) -> u16 {
+    wide_ctype(c, WCTYPE_ALPHA_MASK | WCTYPE_DIGIT)
+}
+
+pub const fn wide_is_graph(c: u32) -> u16 {
+    wide_ctype(c, WCTYPE_ALPHA_MASK | WCTYPE_DIGIT | WCTYPE_PUNCT)
+}
+
+pub const fn wide_is_print(c: u32) -> u16 {
+    wide_ctype(
+        c,
+        WCTYPE_ALPHA_MASK | WCTYPE_DIGIT | WCTYPE_PUNCT | WCTYPE_BLANK,
+    )
+}
+
+/// `iswascii`: a Boolean over the whole `wint_t`, unlike ReactOS' byte-truncating `__isascii`.
+pub const fn wide_is_ascii(c: u32) -> bool {
+    c < 0x80
+}
+
 // Preserve nt-ntdll's public CRT API while sharing the bounded three-level case-table decoder with
 // kernel-side consumers through the neutral no_std crate.
 pub use nt_nls::{nls_case_map, wide_downcase_with_table, wide_upcase_with_table};
@@ -789,6 +809,35 @@ mod tests {
         assert_eq!(wide_ctype_bits(0xd7), WCTYPE_PUNCT);
         assert_eq!(wide_ctype_bits(0x100), 0);
         assert_eq!(wide_ctype_bits(u32::MAX), 0);
+    }
+
+    /// Wine ntdll `iswalnum`/`iswgraph`/`iswprint` and ReactOS' CRT: the matching table bits over
+    /// alpha/digit (+punct, +blank), zero above Latin-1.
+    #[test]
+    fn wide_composite_classes_return_matching_masks() {
+        assert_eq!(wide_is_alnum(b'7' as u32), WCTYPE_DIGIT);
+        assert_eq!(wide_is_alnum(b'a' as u32), WCTYPE_ALPHA | WCTYPE_LOWER);
+        assert_eq!(wide_is_alnum(0xb2), WCTYPE_DIGIT);
+        assert_eq!(wide_is_alnum(b'!' as u32), 0);
+        assert_eq!(wide_is_graph(b'!' as u32), WCTYPE_PUNCT);
+        assert_eq!(wide_is_graph(0xb2), WCTYPE_PUNCT | WCTYPE_DIGIT);
+        assert_eq!(wide_is_graph(b' ' as u32), 0);
+        assert_eq!(wide_is_print(b' ' as u32), WCTYPE_BLANK);
+        assert_eq!(wide_is_print(0xa0), WCTYPE_BLANK);
+        assert_eq!(wide_is_print(b'\t' as u32), WCTYPE_BLANK);
+        assert_eq!(wide_is_print(b'\n' as u32), 0);
+        assert_eq!(wide_is_print(0x7f), 0);
+        assert_eq!(wide_is_print(0xc9), WCTYPE_ALPHA | WCTYPE_UPPER);
+        assert_eq!(wide_is_graph(0x100), 0);
+    }
+
+    /// Wine ntdll `iswascii`: `wc < 0x80` over the whole value.
+    #[test]
+    fn wide_is_ascii_checks_the_whole_value() {
+        assert!(wide_is_ascii(0));
+        assert!(wide_is_ascii(0x7f));
+        assert!(!wide_is_ascii(0x80));
+        assert!(!wide_is_ascii(0x141));
     }
 
     #[test]

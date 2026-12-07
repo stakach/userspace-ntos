@@ -87,6 +87,9 @@ pub mod crt_printf_safe;
 pub mod crt_scan;
 pub mod crt_state;
 
+/// Raw-array CRT sorting and binary search, plain and secure.
+pub mod crt_sort;
+
 /// Intrusive dynamic hash-table ABI with process-heap-owned buckets.
 pub mod hash_table;
 
