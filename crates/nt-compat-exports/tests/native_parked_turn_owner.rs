@@ -400,6 +400,14 @@ fn add_device_turn_raises_its_fence_and_arms_only_the_connect_child_shot() {
         assert_eq!(add_wake_due(1_000 + RETRY), 0);
         assert_eq!(observed(), (true, false, None));
 
+        // A tick drained before the deadline keeps the turn's exact deadline.
+        DELAY_TIMER_TICKS_PENDING.store(1, Ordering::Relaxed);
+        NOW.store(1_000 + RETRY - 1, Ordering::Relaxed);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec![format!("program:34:{}", 1_000 + RETRY)],
+            "an early tick cannot consume the turn's later deadline");
+        PUMP_TIMER_TICKS_DRAINED.store(0, Ordering::Relaxed);
+
         // Nested pump ticks are drained into the turn, which then arms a fresh shot.
         DELAY_TIMER_TICKS_PENDING.store(2, Ordering::Relaxed);
         NOW.store(1_500 + RETRY, Ordering::Relaxed);
