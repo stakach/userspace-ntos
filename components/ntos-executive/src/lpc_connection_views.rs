@@ -583,9 +583,8 @@ impl ExecNtHandler {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
         let mut native = [0u8; nt_lpc_abi::PORT_VIEW_LEN];
-        if !self.lpc_user_memory_read(owner_pi, memory, pointer, &mut native)
-            || !self.lpc_user_memory_write(owner_pi, memory, pointer, &native)
-        {
+        self.lpc_user_memory_read(owner_pi, memory, pointer, &mut native)?;
+        if !self.lpc_user_memory_write(owner_pi, memory, pointer, &native) {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         let raw_handle = u64::from_le_bytes(native[8..16].try_into().unwrap());
@@ -637,9 +636,8 @@ impl ExecNtHandler {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
         let mut native = [0u8; nt_lpc_abi::REMOTE_PORT_VIEW_LEN];
-        if !self.lpc_user_memory_read(owner_pi, memory, pointer, &mut native)
-            || !self.lpc_user_memory_write(owner_pi, memory, pointer, &native)
-        {
+        self.lpc_user_memory_read(owner_pi, memory, pointer, &mut native)?;
+        if !self.lpc_user_memory_write(owner_pi, memory, pointer, &native) {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         if !nt_lpc_abi::validate_remote_port_view(&native) {

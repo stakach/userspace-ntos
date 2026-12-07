@@ -12,8 +12,10 @@ impl ExecNtHandler {
         let input_length = nt_ulong_arg(args[2]) as usize;
         let output = args[3];
         let output_length = nt_ulong_arg(args[4]) as usize;
-        if input_length != 0 && !self.probe_user_input(input, input_length) {
-            return STATUS_ACCESS_VIOLATION;
+        if input_length != 0 {
+            if let Err(status) = self.probe_user_input(input, input_length) {
+                return status;
+            }
         }
         if output_length != 0 {
             if output & 3 != 0 {

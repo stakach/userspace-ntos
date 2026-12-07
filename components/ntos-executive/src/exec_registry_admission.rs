@@ -823,10 +823,7 @@ impl ExecNtHandler {
             let creator = if creator_pointer == 0 {
                 None
             } else {
-                Some(nt_security::capture_security_descriptor_bytes(
-                    &ExecClientMemory { handler: self },
-                    creator_pointer,
-                )?)
+                Some(self.capture_user_security_descriptor(creator_pointer)?)
             };
             let class = if args[4] == 0 {
                 None
