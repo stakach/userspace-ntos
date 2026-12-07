@@ -9,8 +9,9 @@
 //!
 //! A parked turn wakes on events (#382 step D). Endpoint messages and IRQs wake the root
 //! directly. Progress the root makes itself while a turn is parked (a lane going idle, a queued
-//! callback retiring or being quarantined, a provider completing an IRP) advances an exact epoch
-//! that the turn's wake record compares before every parked receive; a spent START budget does
+//! callback retiring or being quarantined, a provider completing an IRP) advances an exact epoch.
+//! The wake record snapshots the epochs where a pass parks its turn, after the pass's own work,
+//! and compares them before every parked receive; a spent START budget does
 //! the same. Either makes that receive poll, and an empty poll ends the turn with
 //! `Turn::Rescan`: a selection pass with no message. The one state no root event is known to
 //! end, a CONNECT pump's empty child observation under AddDevice, keeps a single-purpose shot.
@@ -112,9 +113,10 @@ impl ParkedTurns {
         }
     }
 
-    /// A selection pass begins: what it decides is current as of the epochs now.
-    pub(super) unsafe fn observe_pass(&mut self) {
-        self.wake.observe_pass(wake_epochs());
+    /// The pass parks its turn here: what it decided is current as of the epochs now. Its own
+    /// earlier work is not a wake, so a pass that drives a pump and parks again blocks.
+    pub(super) unsafe fn observe_park(&mut self) {
+        self.wake.observe_park(wake_epochs());
     }
 
     /// The pass spent its START budget with ready work left.

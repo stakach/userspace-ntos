@@ -1,7 +1,7 @@
 //! #382 item B: pin the root's parked AddDevice and queued-callback turn behaviour.
 //!
-//! Compile the production turn bodies (receive preparation, release, settlement, the retry
-//! deadlines and the exclusive fences) against stubs for the timer and the queue owner, and
+//! Compile the production turn bodies (receive preparation, release, settlement, the CONNECT
+//! child retry deadline, the wake record and the exclusive fences) against stubs for the timer and the queue owner, and
 //! drive them through a thin harness. The cases describe what other code observes: which
 //! fence is up, which retry shot is armed, and when each is cleared. The consolidation of
 //! this state into one owner must leave every case passing unchanged.
@@ -13,6 +13,7 @@ const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executo
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const MODEL: [&str; 1] = [include_str!("../../nt-component-suspension/src/root_child_turn.rs")];
+const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
 
 /// One item with its attributes and doc comments, by brace matching from its declaration.
 fn item(source: &str, declaration: &str) -> String {
@@ -89,12 +90,14 @@ fn reset_signals() {
     let signals = &local().parked_turns;
     signals.add_device_exclusive.store(false, Ordering::Release);
     signals.queued_callback_exclusive.store(false, Ordering::Release);
-    signals.add_device_retry_deadline.store(u64::MAX, Ordering::Release);
-    signals.queued_callback_retry_deadline.store(u64::MAX, Ordering::Release);
+    signals.connect_child_retry_deadline.store(u64::MAX, Ordering::Release);
 }
 fn install_add(p: &mut Parked, owner: RootAddDeviceOwner) { p.install_add_device(owner) }
 fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device().map(|turn| turn.owner()) }
-fn set_awaiting(p: &mut Parked, awaiting: bool) { p.set_add_device_awaiting_lane(awaiting) }
+fn set_awaiting(p: &mut Parked, awaiting: bool) { p.set_add_device_awaiting_connect_child(awaiting) }
+unsafe fn park(p: &mut Parked) { p.observe_park() }
+fn budget_left(p: &mut Parked) { p.note_budget_remaining() }
+unsafe fn blocks(p: &mut Parked) -> bool { p.receive_blocks() }
 unsafe fn prepare_add(p: &mut Parked) -> bool { prepare_parked_add_device_receive(p) }
 unsafe fn release_add(p: &mut Parked, owner: RootAddDeviceOwner) -> Result<(), &'static [u8]> {
     release_root_add_device_turn(p, owner)
@@ -108,14 +111,13 @@ unsafe fn ensure_queued(p: &mut Parked, permit: &ParkedRootQueuedCallbackPermit)
     ensure_queued_callback_root_turn(p, permit)
 }
 unsafe fn settle_queued(p: &mut Parked) -> bool { settle_parked_queued_callback_turn(p) }
-/// What code outside the root loop reads: (AddDevice fence, queued fence, the two deadlines).
-fn observed() -> (bool, bool, Option<u64>, Option<u64>) {
+/// What code outside the root loop reads: (AddDevice fence, queued fence, CONNECT deadline).
+fn observed() -> (bool, bool, Option<u64>) {
     let snapshot = parked_turn_snapshot();
     (snapshot.add_device_exclusive, snapshot.queued_callback_exclusive,
-        snapshot.add_device_retry_deadline, snapshot.queued_callback_retry_deadline)
+        snapshot.connect_child_retry_deadline)
 }
-fn add_wake_due(now: u64) -> u64 { root_add_device_retry_wake_due(now) }
-fn queued_wake_due(now: u64) -> u64 { root_queued_callback_retry_wake_due(now) }
+fn add_wake_due(now: u64) -> u64 { root_connect_child_retry_wake_due(now) }
 "#;
 
 #[test]
@@ -124,6 +126,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     fixture.push_str("pub mod nt_component_suspension {\n");
     fixture.push_str(&model_module("turn", MODEL[0]));
     fixture.push_str("}\n");
+    fixture.push_str(&STUBS_DRIVER_START.replace("WAKE_MODEL", &model_module("wake", WAKE)));
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
         fixture.push('\n');
@@ -159,8 +162,33 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 6 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
 }
+
+const STUBS_DRIVER_START: &str = r#"
+pub mod nt_driver_start {
+    pub use crate::nt_component_suspension::{
+        RootChildArrival as RootArrival, RootChildTurn as AddDeviceRootTurn,
+    };
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct PendingOperationReservation(pub u64);
+    pub const fn arm_connect_child_retry_shot(awaiting_connect_child: bool) -> bool {
+        awaiting_connect_child
+    }
+    WAKE_MODEL
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum RootAddDeviceStop { ParentRetained, Settle, Notification }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum RootAddDeviceStopAction { FailDevnode, Terminal }
+    pub const fn root_add_device_stop_action(stop: RootAddDeviceStop) -> RootAddDeviceStopAction {
+        match stop {
+            RootAddDeviceStop::ParentRetained => RootAddDeviceStopAction::FailDevnode,
+            _ => RootAddDeviceStopAction::Terminal,
+        }
+    }
+}
+
+"#;
 
 const STUBS: &str = r#"
 use std::sync::Mutex;
@@ -176,31 +204,11 @@ static NOW: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
-const DELAY_TIMER_SOURCE_ROOT_ADD_DEVICE_RETRY: u64 = 34;
-const DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY: u64 = 45;
+const DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY: u64 = 34;
 static PROGRAM_OK: AtomicBool = AtomicBool::new(true);
 unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
     log(format!("program:{source}:{deadline}"));
     PROGRAM_OK.load(Ordering::Relaxed)
-}
-
-pub mod nt_driver_start {
-    pub use crate::nt_component_suspension::{
-        RootChildArrival as RootArrival, RootChildTurn as AddDeviceRootTurn,
-    };
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct PendingOperationReservation(pub u64);
-    pub const fn arm_add_device_retry_shot(awaiting_lane_idle: bool) -> bool { !awaiting_lane_idle }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum RootAddDeviceStop { ParentRetained, Settle, Notification }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum RootAddDeviceStopAction { FailDevnode, Terminal }
-    pub const fn root_add_device_stop_action(stop: RootAddDeviceStop) -> RootAddDeviceStopAction {
-        match stop {
-            RootAddDeviceStop::ParentRetained => RootAddDeviceStopAction::FailDevnode,
-            _ => RootAddDeviceStopAction::Terminal,
-        }
-    }
 }
 
 pub mod driver_launch {
@@ -253,7 +261,28 @@ pub mod driver_launch {
         true
     }
     pub unsafe fn unsettled_queued_callback() -> bool { UNSETTLED.load(Ordering::Relaxed) }
+    pub static RETIRE_EPOCH: AtomicU64 = AtomicU64::new(0);
+    pub static QUARANTINE_EPOCH: AtomicU64 = AtomicU64::new(0);
+    pub static COMPLETION_EPOCH: AtomicU64 = AtomicU64::new(0);
+    pub unsafe fn queued_callback_settlement_epochs() -> (u64, u64) {
+        (RETIRE_EPOCH.load(Ordering::Relaxed), QUARANTINE_EPOCH.load(Ordering::Relaxed))
+    }
+    pub struct IoManager;
+    impl IoManager {
+        pub fn completion_sequence(&self) -> u64 { COMPLETION_EPOCH.load(Ordering::Relaxed) }
+    }
+    pub unsafe fn io_manager_mut() -> &'static mut IoManager {
+        static mut IO: IoManager = IoManager;
+        &mut *core::ptr::addr_of_mut!(IO)
+    }
 }
+
+pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub static LANE_IDLE: AtomicU64 = AtomicU64::new(0);
+    pub fn lane_idle_epoch() -> u64 { LANE_IDLE.load(Ordering::Relaxed) }
+}}}}
+use spawn_hosts::shared_ingress::owner::runtime::LANE_IDLE;
 
 fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).unwrap())); }
 fn print_u64(value: u64) { log(format!("print:{value}")); }
@@ -290,19 +319,25 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
-fn add_device_turn_raises_its_fence_and_arms_one_retry_shot() {
+fn add_device_turn_raises_its_fence_and_arms_only_the_connect_child_shot() {
     let _guard = begin();
     let mut p = parked();
     unsafe {
-        assert_eq!(observed(), (false, false, None, None));
+        assert_eq!(observed(), (false, false, None));
         assert!(!prepare_add(&mut p), "no turn, nothing to park on");
         assert!(take_log().is_empty(), "no shot without a turn");
 
+        // Every state but the CONNECT child observation wakes on an event: no shot.
         install_add(&mut p, DRIVER_START);
         assert!(add_owner(&p) == Some(DRIVER_START));
-        assert_eq!(observed(), (true, false, None, None));
+        assert_eq!(observed(), (true, false, None));
         assert!(prepare_add(&mut p));
-        assert_eq!(observed(), (true, false, Some(1_000 + RETRY), None));
+        assert!(take_log().is_empty(), "an event-woken AddDevice programs no timer");
+        assert_eq!(observed(), (true, false, None));
+
+        set_awaiting(&mut p, true);
+        assert!(prepare_add(&mut p));
+        assert_eq!(observed(), (true, false, Some(1_000 + RETRY)));
         assert_eq!(take_log(), vec![format!("program:34:{}", 1_000 + RETRY)]);
 
         // A later receive before the deadline reprograms the same shot.
@@ -314,7 +349,7 @@ fn add_device_turn_raises_its_fence_and_arms_one_retry_shot() {
         assert_eq!(add_wake_due(1_000 + RETRY - 1), 0);
         assert_eq!(add_wake_due(1_000 + RETRY), 1);
         assert_eq!(add_wake_due(1_000 + RETRY), 0);
-        assert_eq!(observed(), (true, false, None, None));
+        assert_eq!(observed(), (true, false, None));
 
         // Nested pump ticks are drained into the turn, which then arms a fresh shot.
         DELAY_TIMER_TICKS_PENDING.store(2, Ordering::Relaxed);
@@ -325,46 +360,51 @@ fn add_device_turn_raises_its_fence_and_arms_one_retry_shot() {
         assert_eq!(PUMP_TIMER_TICKS_DRAINED.load(Ordering::Relaxed), 2);
         let fresh = 1_500 + 2 * RETRY;
         assert_eq!(take_log(), vec![format!("program:34:{fresh}")]);
-        assert_eq!(observed(), (true, false, Some(fresh), None),
+        assert_eq!(observed(), (true, false, Some(fresh)),
             "the deadline stays published when its program fails");
         assert!(add_owner(&p) == Some(DRIVER_START), "the turn is retained");
     }
 }
 
 #[test]
-fn add_device_lane_wait_and_release_clear_every_signal() {
+fn add_device_connect_child_wait_and_release_clear_every_signal() {
     let _guard = begin();
     let mut p = parked();
     unsafe {
         install_add(&mut p, DRIVER_START);
+        set_awaiting(&mut p, true);
         assert!(prepare_add(&mut p));
         take_log();
 
-        // A child awaiting an idle lane takes no retry shot and withdraws the deadline.
-        set_awaiting(&mut p, true);
+        // The child observation ends: the deadline is withdrawn and no shot is taken.
+        set_awaiting(&mut p, false);
         assert!(prepare_add(&mut p));
         assert!(take_log().is_empty());
-        assert_eq!(observed(), (true, false, None, None));
+        assert_eq!(observed(), (true, false, None));
 
         // Another reservation's release keeps the turn and its fence.
+        set_awaiting(&mut p, true);
+        assert!(prepare_add(&mut p));
+        take_log();
         assert_eq!(release_add(&mut p, REBALANCE), Err(&b"add-device-settle"[..]));
         assert!(add_owner(&p) == Some(DRIVER_START));
         assert_eq!(observed().0, true);
         assert_eq!(release_add(&mut p, DRIVER_START), Ok(()));
         assert!(add_owner(&p) == None);
-        assert_eq!(observed(), (false, false, None, None));
+        assert_eq!(observed(), (false, false, None));
         assert_eq!(release_add(&mut p, DRIVER_START), Err(&b"add-device-settle"[..]),
             "nothing left to release");
 
-        // The release also ended the lane wait: the next turn arms its shot again.
+        // The release also ended the child wait: the next turn takes no shot until it
+        // observes its own empty CONNECT child.
         install_add(&mut p, REBALANCE);
         assert!(prepare_add(&mut p));
-        assert_eq!(take_log(), vec![format!("program:34:{}", 1_000 + RETRY)]);
+        assert!(take_log().is_empty());
     }
 }
 
 #[test]
-fn queued_callback_turn_follows_its_claim_and_arms_its_own_shot() {
+fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
     let _guard = begin();
     let mut p = parked();
     let first = Selector { claim: 1, reply: 70 };
@@ -375,7 +415,7 @@ fn queued_callback_turn_follows_its_claim_and_arms_its_own_shot() {
         let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
         assert!(ensure_queued(&mut p, &permit));
         assert_eq!(queued_owners(&p), vec![first]);
-        assert_eq!(observed(), (false, true, None, None));
+        assert_eq!(observed(), (false, true, None));
         assert_eq!(take_log(), vec!["watch:1".to_owned()]);
         // The same claim's turn is reused rather than pushed again.
         assert!(ensure_queued(&mut p, &permit));
@@ -383,11 +423,8 @@ fn queued_callback_turn_follows_its_claim_and_arms_its_own_shot() {
 
         assert!(can_park_queued(&p));
         assert!(prepare_queued(&mut p));
-        assert_eq!(observed(), (false, true, None, Some(1_000 + RETRY)));
-        assert_eq!(take_log(), vec![format!("program:45:{}", 1_000 + RETRY)]);
-        assert_eq!(queued_wake_due(1_000 + RETRY - 1), 0);
-        assert_eq!(queued_wake_due(1_000 + RETRY), 1);
-        assert_eq!(queued_wake_due(1_000 + RETRY), 0);
+        assert_eq!(observed(), (false, true, None));
+        assert!(take_log().is_empty(), "its child's Call or the wake epochs end the wait");
 
         // A recorded step is not a parkable action.
         *driver_launch::ACTION.lock().unwrap() = Some(Action::ResumeRecordedStep(first));
@@ -434,19 +471,19 @@ fn queued_callback_fence_outlives_its_turns_until_no_callback_is_unsettled() {
         assert_eq!(queued_owners(&p), vec![first]);
 
         // Its claim retires while another callback is still unsettled: the turn ends, but
-        // the fence and its armed deadline stay up.
+        // the fence stays up.
         driver_launch::RETIRED.lock().unwrap().push(1);
         assert!(settle_queued(&mut p));
         assert!(queued_owners(&p).is_empty());
         assert_eq!(take_log(), vec!["consume:1".to_owned()]);
-        assert_eq!(observed(), (false, true, None, Some(1_000 + RETRY)));
+        assert_eq!(observed(), (false, true, None));
         *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(first));
         assert!(!prepare_queued(&mut p), "a fence without a turn cannot park");
 
         // Only when no callback is unsettled does the fence fall.
         driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
         assert!(settle_queued(&mut p));
-        assert_eq!(observed(), (false, false, None, None));
+        assert_eq!(observed(), (false, false, None));
     }
 }
 
@@ -481,6 +518,49 @@ fn a_refreshed_claim_keeps_its_turn_and_settling_a_newer_turn_reveals_it() {
         assert!(settle_queued(&mut p));
         assert_eq!(queued_owners(&p), vec![refreshed]);
         assert!(observed().1, "the older callback still owns the root");
+    }
+}
+
+#[test]
+fn a_parked_receive_polls_once_per_advance_after_its_park_and_blocks_otherwise() {
+    let _guard = begin();
+    let mut p = parked();
+    let polls = |log: &[String], source: &str| log.iter()
+        .filter(|event| **event == format!("print:{source}")).count();
+    unsafe {
+        assert!(blocks(&mut p), "with no parked turn the root's receive blocks");
+        install_add(&mut p, DRIVER_START);
+        park(&mut p);
+        assert!(blocks(&mut p), "unchanged epochs block");
+
+        // Progress the pass made before parking is not a wake: the settlement wait drives
+        // its owner, then parks again, and must block (the step C spin).
+        for _ in 0..16 {
+            LANE_IDLE.fetch_add(1, Ordering::Relaxed);
+            driver_launch::COMPLETION_EPOCH.fetch_add(1, Ordering::Relaxed);
+            park(&mut p);
+            assert!(blocks(&mut p), "self-made progress before the park must not poll");
+        }
+        take_log();
+
+        for (epoch, source) in [
+            (&LANE_IDLE, "lane-idle"),
+            (&driver_launch::RETIRE_EPOCH, "callback-retire"),
+            (&driver_launch::QUARANTINE_EPOCH, "quarantine"),
+            (&driver_launch::COMPLETION_EPOCH, "completion"),
+        ] {
+            park(&mut p);
+            epoch.fetch_add(1, Ordering::Relaxed);
+            assert!(!blocks(&mut p), "{source}: an advance after the park polls");
+            assert!(blocks(&mut p), "{source}: the poll consumed its advance");
+            assert_eq!(polls(&take_log(), source), 1);
+        }
+
+        park(&mut p);
+        budget_left(&mut p);
+        assert!(!blocks(&mut p), "a spent START budget polls");
+        assert!(blocks(&mut p));
+        assert_eq!(polls(&take_log(), "budget"), 1);
     }
 }
 

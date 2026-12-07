@@ -91,7 +91,7 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
             completion: 40,
         };
         let mut wake = ParkedTurnWake::new();
-        wake.observe_pass(epochs);
+        wake.observe_park(epochs);
         assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
         // An admitted Call or a serviced IRQ made progress after the pass's last check.
         advance(&mut epochs, source);
@@ -107,7 +107,7 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
 fn n_rescans_each_need_a_distinct_advance() {
     let mut epochs = WakeEpochs::default();
     let mut wake = ParkedTurnWake::new();
-    wake.observe_pass(epochs);
+    wake.observe_park(epochs);
     let sources = [
         WakeSource::LaneIdle,
         WakeSource::Completion,
@@ -123,7 +123,7 @@ fn n_rescans_each_need_a_distinct_advance() {
         // The poll consumed the advance: without another, the next receive blocks, whether
         // or not a rescan pass ran in between.
         assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
-        wake.observe_pass(epochs);
+        wake.observe_park(epochs);
         assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
     }
     assert_eq!(polls, sources.len());
@@ -133,8 +133,35 @@ fn n_rescans_each_need_a_distinct_advance() {
 fn a_spent_budget_polls_once_per_pass() {
     let epochs = WakeEpochs::default();
     let mut wake = ParkedTurnWake::new();
-    wake.observe_pass(epochs);
+    wake.observe_park(epochs);
     wake.note_budget_remaining();
+    assert_eq!(
+        wake.before_receive(epochs),
+        ParkedReceive::Poll(WakeSource::Budget)
+    );
+    assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+}
+
+#[test]
+fn a_pass_that_parks_again_without_an_advance_blocks() {
+    // The settlement-wait path: each pass drives its retained owner, which may complete a
+    // dispatch, then parks the turn again. Only progress after the park wakes it.
+    let mut epochs = WakeEpochs::default();
+    let mut wake = ParkedTurnWake::new();
+    for _ in 0..1_000 {
+        epochs.lane_idle += 1;
+        epochs.completion += 1;
+        wake.observe_park(epochs);
+        assert_eq!(wake.before_receive(epochs), ParkedReceive::Block);
+    }
+}
+
+#[test]
+fn a_spent_budget_survives_the_park_snapshot() {
+    let epochs = WakeEpochs::default();
+    let mut wake = ParkedTurnWake::new();
+    wake.note_budget_remaining();
+    wake.observe_park(epochs);
     assert_eq!(
         wake.before_receive(epochs),
         ParkedReceive::Poll(WakeSource::Budget)
@@ -159,8 +186,7 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
     let mut trace = Vec::new();
     let mut slice = 0;
     while ready_steps != 0 {
-        // A selection pass: one finite START slice.
-        wake.observe_pass(epochs);
+        // A selection pass: one finite START slice, then the turn parks.
         let ran = ready_steps.min(BUDGET);
         ready_steps -= ran;
         slice += 1;
@@ -168,6 +194,7 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
         if ready_steps != 0 {
             wake.note_budget_remaining();
         }
+        wake.observe_park(epochs);
         // The turn's receive.
         match wake.before_receive(epochs) {
             ParkedReceive::Poll(_) => {

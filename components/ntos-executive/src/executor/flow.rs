@@ -420,6 +420,9 @@ pub(super) unsafe fn park_queued_callback_root_receive(
         exit.record(b"queued-callback-owner-changed");
         return QueuedCallbackPark::Turn(Turn::Exit);
     }
+    // The turn parks here: a notification serviced or a Call admitted below is later progress
+    // its next receive compares against (#382).
+    ingress.parked_turns.observe_park();
     if !*root_event_consumed {
         if badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0 {
             let turn = ingress.parked_turns.queued_callback_top_mut()
@@ -520,6 +523,8 @@ pub(super) unsafe fn wait_retained_settlement(
         ingress.parked_turns.add_device().is_some(),
         !ingress.parked_turns.queued_callbacks().is_empty(),
     );
+    // The retained owner's own progress so far is not a wake; only what follows is (#382).
+    ingress.parked_turns.observe_park();
     if ingress.parked_turns.add_device().is_none()
         && queued_callback_turn_can_park(&ingress.parked_turns)
     {

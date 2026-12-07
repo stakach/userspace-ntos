@@ -9,7 +9,7 @@ const PNP: &str = include_str!("../../../components/ntos-executive/src/hosted_pn
 fn parked_timer_ack_preserves_other_due_owners_until_bank_release() {
     let ack = MAIN.split_once("unsafe fn ack_parked_add_device_retry_timer()").unwrap().1
         .split_once("unsafe fn delay_timer_interrupt_claimed(").unwrap().0;
-    assert!(ack.contains("root_add_device_retry_wake_due")
+    assert!(ack.contains("root_connect_child_retry_wake_due")
         && ack.contains("delay_timer_ack_irq()"));
     assert!(!ack.contains("delay_timer_drain_due_work"),
         "other timer owners must remain queued for a post-parent root turn");

@@ -15624,9 +15624,6 @@ unsafe fn redrive_flat_root_add_device_selected(
 struct ParkedAddDeviceStep {
     owner: RootAddDeviceOwner,
     ran_child: bool,
-    /// Its child was refused admission at the current lane-idle epoch (#420): nothing ran,
-    /// and nothing reruns it before a lane goes idle.
-    awaiting_lane_idle: bool,
     /// A certain, no-effect File refusal can certify one distinct START parent on
     /// that exact route. The AddDevice batch still owns its turn and receives no step.
     refused_prerequisite: Option<(NestedChildStep, nt_driver_start::RefusedFileChild)>,
@@ -15822,12 +15819,10 @@ unsafe fn run_one_pending_add_device_child_step(
     if let Some((slot, reservation, needs_child, action)) = selected {
         let owner = RootAddDeviceOwner::DriverStart(reservation);
         if !needs_child {
-            return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: false,
-                refused_prerequisite: None });
+            return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
         }
         if action == AddDeviceChildAction::AwaitLaneIdle {
-            return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
-                refused_prerequisite: None });
+            return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
         }
         let run = run_add_device_child(epoch);
         let pending = (*handler).pending_driver_starts.get_mut(slot)
@@ -15837,14 +15832,14 @@ unsafe fn run_one_pending_add_device_child_step(
             AddDeviceChildRun::Deposit(step) => step,
             AddDeviceChildRun::Refused { step, witness } => {
                 pending.batch.observe_add_device_child_refused(epoch);
-                return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
+                return Some(ParkedAddDeviceStep { owner, ran_child: false,
                     refused_prerequisite: witness.map(|witness| (step, witness)) });
             }
         };
         let ran_child = step.ran_child();
         // A quarantined receipt stays in the batch, whose parent the turn then fails (#420).
         return match pending.batch.record_add_device_child_step(step) {
-            Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child, awaiting_lane_idle: false,
+            Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child,
                 refused_prerequisite: None }),
             Err(_) => unreachable!("exact AddDevice batch refused its selected child receipt"),
         };
@@ -15863,12 +15858,10 @@ unsafe fn run_one_pending_add_device_child_step(
     let (slot, reservation, needs_child, action) = selected?;
     let owner = RootAddDeviceOwner::PnpRebalance(reservation);
     if !needs_child {
-        return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: false,
-            refused_prerequisite: None });
+        return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
     }
     if action == AddDeviceChildAction::AwaitLaneIdle {
-        return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
-            refused_prerequisite: None });
+        return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
     }
     let run = run_add_device_child(epoch);
     let pending = (*handler).pending_pnp_operations.get_mut(slot)
@@ -15881,13 +15874,13 @@ unsafe fn run_one_pending_add_device_child_step(
         AddDeviceChildRun::Deposit(step) => step,
         AddDeviceChildRun::Refused { step, witness } => {
             batch.observe_add_device_child_refused(epoch);
-            return Some(ParkedAddDeviceStep { owner, ran_child: false, awaiting_lane_idle: true,
+            return Some(ParkedAddDeviceStep { owner, ran_child: false,
                 refused_prerequisite: witness.map(|witness| (step, witness)) });
         }
     };
     let ran_child = step.ran_child();
     match batch.record_add_device_child_step(step) {
-        Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child, awaiting_lane_idle: false,
+        Ok(_) => Some(ParkedAddDeviceStep { owner, ran_child,
             refused_prerequisite: None }),
         Err(_) => unreachable!("exact rebalance AddDevice refused its selected child receipt"),
     }

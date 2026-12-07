@@ -405,9 +405,8 @@ pub(super) unsafe fn maintain(
         if lp.ingress.parked_turns.add_device().is_none() {
             lp.ingress.root_start_prerequisite = None;
         }
-        // Every parked receive below compares the epochs this pass begins with (#382), and
-        // arms no retry shot unless this pass finds a CONNECT child observation.
-        lp.ingress.parked_turns.observe_pass();
+        // No parked receive below arms a retry shot unless this pass finds a CONNECT child
+        // observation (#382).
         lp.ingress.parked_turns.set_add_device_awaiting_connect_child(false);
         // A callback reached by the preceding AddDevice child owns a nested physical
         // Reply. Settle it before running another AddDevice child or resuming the batch.
@@ -455,6 +454,7 @@ pub(super) unsafe fn maintain(
                             lp, native_ingress_request, turn),
                     };
                 }
+                lp.ingress.parked_turns.observe_park();
                 if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
@@ -679,7 +679,7 @@ pub(super) unsafe fn maintain(
             run_one_pending_add_device_child_step(nt_handler as *mut _)
         };
         let Some(ParkedAddDeviceStep {
-            owner: reservation, ran_child, awaiting_lane_idle: _, refused_prerequisite,
+            owner: reservation, ran_child, refused_prerequisite,
         }) =
             selected else {
             if let Some(owner) = lp.ingress.parked_turns.add_device().map(|turn| turn.owner()) {
@@ -881,6 +881,8 @@ pub(super) unsafe fn maintain(
         // A child no lane admitted reruns once a lane goes idle: the turn's wake record sees
         // that epoch advance. Only a CONNECT child observation keeps a retry shot (#382).
         lp.ingress.parked_turns.set_add_device_awaiting_connect_child(awaiting_connect_child);
+        // The pass parks the AddDevice turn here; only later progress wakes it (#382).
+        lp.ingress.parked_turns.observe_park();
         let turn = lp.ingress.parked_turns.add_device_mut().expect("parked AddDevice turn");
         if !root_event_consumed && badge_has_delay_timer(lp.msg.badge)
             || !root_event_consumed && hosted_irq_lines_from_badge(lp.msg.badge) != 0

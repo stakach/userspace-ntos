@@ -4,8 +4,8 @@
 //! Reply or fault) or its bound notification (timer, IRQ). Progress the root itself makes
 //! while serving a turn's admitted Calls raises no such message: a lane going idle, a queued
 //! callback retiring or being quarantined, a provider completing an IRP. Each of those
-//! advances an exact epoch. A turn snapshots the epochs when its selection pass begins, and
-//! compares them before it blocks: if one advanced, or its finite START budget left work, the
+//! advances an exact epoch. A turn snapshots the epochs at the point its pass parks it, after
+//! the pass's own work, and compares them before it blocks: if one advanced, or its finite START budget left work, the
 //! receive does not block, and an empty receive runs another selection pass with no message.
 
 /// Exact progress counters the root's parked turns wait on.
@@ -69,10 +69,11 @@ impl ParkedTurnWake {
         }
     }
 
-    /// A selection pass begins: everything it decides is current as of `epochs`.
-    pub fn observe_pass(&mut self, epochs: WakeEpochs) {
+    /// The pass parks its turn: everything it decided is current as of `epochs`. Progress
+    /// the pass itself made before this point is not a wake, so a pass that drives work and
+    /// parks again cannot poll itself into a loop. A spent budget survives the snapshot.
+    pub fn observe_park(&mut self, epochs: WakeEpochs) {
         self.observed = Some(epochs);
-        self.budget_remaining = false;
     }
 
     /// The pass spent its START budget with ready work left.
