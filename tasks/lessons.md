@@ -1080,3 +1080,10 @@ diagnosis-free failure.
 ## Keep Missing Service-Wait Evidence Distinct From A Mismatch
 - Acknowledgement of a retained ServiceWait is not proof that its holder can resume: the exact external token must be resumable and its route must retain a next Call. Check the full route, generation-bearing dispatch, Reply, and token before describing readiness.
 - A failed identity read, missing exact row, or duplicate row is uncertain evidence. Report `WrongIdentity` only when a successfully read identity explicitly differs. A bounded native probe must also record a typed holder whose wait key or route fails authentication instead of silently omitting it.
+
+## KVM Migration Sources Must Be Ancestors
+- `migrate_run_id` only accepts a source run whose head is an ancestor of the new head.
+  After a stacked PR is squash-merged, runs from the old stack heads no longer qualify for
+  branches cut from main. Pick the source with
+  `git merge-base --is-ancestor <run headSha> HEAD` over successful native-kvm-smoke runs
+  before dispatching, instead of reusing the last green run.
