@@ -89,24 +89,50 @@ impl ReceivePageHolderIngressPermit {
     }
 }
 
-/// Bounds physical ingress acquisition attempts for one selected Receive child independently
-/// of the holder's frame-progress budget.
+/// Bounds physical ingress acquisition for one selected Receive child by time
+/// ([`HOLDER_INGRESS_WINDOW_100NS`]), independently of the holder's frame-progress budget.
 #[derive(Default)]
 pub struct ReceivePageHolderIngressGate {
-    child: Option<ReceivePageProgressKey>,
-    attempts: u8,
+    /// The selected child and the instant its holder's window opened.
+    window: Option<(ReceivePageProgressKey, u64)>,
 }
 
-pub const MAX_HOLDER_INGRESS_ACQUISITIONS: u8 = 16;
+/// How long one selected Receive child may wait for its page holder's next Call: 16 s.
+pub const HOLDER_INGRESS_WINDOW_100NS: u64 = 160_000_000;
+
+/// The timer shot the root arms before it blocks while a Receive child is parked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiveChildWake {
+    /// The holder's own acquisition deadline: only the holder's next Call is serviced.
+    Holder(u64),
+    /// The child's page-in, native block or DPC deadline.
+    Child(u64),
+}
+
+/// Choose the shot for a parked Receive child's receive. `child` holds the page-in, native
+/// block and DPC deadlines; `holder` is set for a holder-call receive.
+///
+/// A holder-call receive services only the holder's next Call: it cannot run the child's
+/// page-in, a native block or a DPC (#675). Their deadlines, including a finished page-in
+/// row's stale one, must not set its shot, or every wake would be already due.
+pub fn receive_child_wake(
+    now: u64,
+    child: [Option<u64>; 3],
+    holder: Option<u64>,
+) -> Option<ReceiveChildWake> {
+    match holder {
+        Some(deadline) => (deadline > now).then_some(ReceiveChildWake::Holder(deadline)),
+        None => child.into_iter().flatten().min().map(ReceiveChildWake::Child),
+    }
+}
 
 impl ReceivePageHolderIngressGate {
     pub const fn new() -> Self {
-        Self { child: None, attempts: 0 }
+        Self { window: None }
     }
 
     pub fn clear(&mut self) {
-        self.child = None;
-        self.attempts = 0;
+        self.window = None;
     }
 
     pub fn permit(
@@ -117,6 +143,7 @@ impl ReceivePageHolderIngressGate {
         // than the holder frame's logical provider owner.
         yielded: ServiceWaitReadinessIdentity<PeerRoute, LaneDispatchIdentity>,
         wait: ServiceWaitReadinessEvidence<PeerRoute, LaneDispatchIdentity>,
+        now: u64,
     ) -> Option<ReceivePageHolderIngressPermit> {
         let SharedPageCurrentHolder::Active(page) = holder.holder else { return None };
         let frame = holder.frame?;
@@ -136,14 +163,17 @@ impl ReceivePageHolderIngressGate {
         {
             return None;
         }
-        if self.child != Some(child) {
-            self.child = Some(child);
-            self.attempts = 0;
-        }
-        if self.attempts == MAX_HOLDER_INGRESS_ACQUISITIONS {
+        // The window is time, not wakes: notifications cannot exhaust it early (#675).
+        let opened = match self.window {
+            Some((selected, opened)) if selected == child => opened,
+            _ => {
+                self.window = Some((child, now));
+                now
+            }
+        };
+        if now.saturating_sub(opened) >= HOLDER_INGRESS_WINDOW_100NS {
             return None;
         }
-        self.attempts += 1;
         Some(ReceivePageHolderIngressPermit { child, wait: identity })
     }
 }

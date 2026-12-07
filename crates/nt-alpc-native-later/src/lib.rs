@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod disconnect;
+pub mod impersonate;
 pub mod redrive_selection;
 pub mod reply_commit;
 
@@ -112,12 +113,13 @@ pub struct CapturedAcceptConnect {
 
 fn invocation(caller: NativeCaller, token: (u64, u64)) -> Result<AlpcCheckedInvocation, u32> {
     if caller.process == 0 || caller.thread == 0 || caller.generation == 0
-        || caller.tcb == 0 || token == (0, 0)
+        || caller.thread_generation == 0 || caller.tcb == 0 || token == (0, 0)
     { return Err(STATUS_INVALID_PARAMETER); }
     Ok(AlpcCheckedInvocation {
         owner_process: caller.process,
         owner_thread: caller.thread,
         owner_generation: caller.generation,
+        owner_thread_generation: caller.thread_generation,
         invocation_hi: token.0,
         invocation_lo: token.1,
     })
@@ -437,6 +439,8 @@ pub struct NativeCaller {
     pub process: u64,
     pub thread: u64,
     pub generation: u64,
+    /// Activation of `thread`, so the caller is an exact sender, not a reusable TID.
+    pub thread_generation: u64,
     pub badge: u64,
     pub tcb: u64,
 }

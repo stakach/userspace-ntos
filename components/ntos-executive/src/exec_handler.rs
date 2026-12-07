@@ -23052,25 +23052,11 @@ impl ExecNtHandler {
     }
 
     unsafe fn nt_impersonate_client_of_port(&mut self, args: &[u64]) -> u32 {
-        const PORT_MESSAGE_HEADER_LEN: usize = nt_lpc_abi::PORT_MESSAGE_HEADER_LEN;
-
-        let message = args[1];
-        if message & 7 != 0 {
-            return STATUS_DATATYPE_MISALIGNMENT;
-        }
-        if message == 0 {
-            return STATUS_ACCESS_VIOLATION;
-        }
-        if let Err(status) = self.probe_user_input(message, PORT_MESSAGE_HEADER_LEN) {
-            return status;
-        }
-        let mut header = [0u8; PORT_MESSAGE_HEADER_LEN];
-        if !self.xas_read(message, &mut header) {
-            return STATUS_ACCESS_VIOLATION;
-        }
-        let client_process = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        let client_thread = u64::from_le_bytes(header[16..24].try_into().unwrap());
-        let message_id = u32::from_le_bytes(header[24..28].try_into().unwrap());
+        let (client_process, client_thread, message_id) =
+            match self.read_port_message_identity(args[1]) {
+                Ok(identity) => identity,
+                Err(status) => return status,
+            };
 
         let request = match lpc_client()
             .map(|client| client.query_request(args[0], client_process, client_thread, message_id))
@@ -23093,30 +23079,11 @@ impl ExecNtHandler {
             return nt_status::NtStatus::REPLY_MESSAGE_MISMATCH.raw() as u32;
         };
 
-        let (mut owned_token, effective_only, mut level) = if request.dynamic_tracking {
-            let qos = match Self::lpc_security_qos(security) {
-                Ok(qos) => qos,
+        let (owned_token, effective_only, level) = if request.dynamic_tracking {
+            match self.dynamic_port_client_token(client_process, client_thread, security) {
+                Ok(source) => source,
                 Err(status) => return status,
-            };
-            let (source_token, source_type, source_effective_only, source_level) =
-                match self.lpc_effective_token_source(client_process, client_thread) {
-                    Ok(source) => source,
-                    Err(status) => return status,
-                };
-            let plan = match nt_security::plan_client_impersonation(
-                source_type,
-                source_level,
-                source_effective_only,
-                qos,
-            ) {
-                Ok(plan) if !plan.static_tracking => plan,
-                Ok(_) => return STATUS_UNSUCCESSFUL,
-                Err(status) => return status,
-            };
-            if let Err(status) = self.token_store.retain(source_token) {
-                return status;
             }
-            (source_token, plan.effective_only, plan.level)
         } else {
             let Some(context) = connection.static_security else {
                 return nt_status::NtStatus::REPLY_MESSAGE_MISMATCH.raw() as u32;
@@ -23126,7 +23093,75 @@ impl ExecNtHandler {
             }
             (context.token, context.effective_only, context.level)
         };
+        self.install_port_client_impersonation(owned_token, effective_only, level)
+    }
 
+    /// The client identity a server copied from one delivered `PORT_MESSAGE` header.
+    pub(crate) unsafe fn read_port_message_identity(
+        &mut self,
+        message: u64,
+    ) -> Result<(u64, u64, u32), u32> {
+        const PORT_MESSAGE_HEADER_LEN: usize = nt_lpc_abi::PORT_MESSAGE_HEADER_LEN;
+
+        if message & 7 != 0 {
+            return Err(STATUS_DATATYPE_MISALIGNMENT);
+        }
+        if message == 0 {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        self.probe_user_input(message, PORT_MESSAGE_HEADER_LEN)?;
+        let mut header = [0u8; PORT_MESSAGE_HEADER_LEN];
+        if !self.xas_read(message, &mut header) {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        Ok((
+            u64::from_le_bytes(header[8..16].try_into().unwrap()),
+            u64::from_le_bytes(header[16..24].try_into().unwrap()),
+            u32::from_le_bytes(header[24..28].try_into().unwrap()),
+        ))
+    }
+
+    /// A retained reference to the port client's current effective token under dynamic
+    /// tracking, with the effective-only flag and level its connect QoS grants.
+    pub(crate) fn dynamic_port_client_token(
+        &mut self,
+        client_process: u64,
+        client_thread: u64,
+        security: nt_port_core::ConnectionSecurity,
+    ) -> Result<
+        (
+            nt_security::TokenId,
+            bool,
+            nt_security::SecurityImpersonationLevel,
+        ),
+        u32,
+    > {
+        let qos = Self::lpc_security_qos(security)?;
+        let (source_token, source_type, source_effective_only, source_level) =
+            self.lpc_effective_token_source(client_process, client_thread)?;
+        let plan = match nt_security::plan_client_impersonation(
+            source_type,
+            source_level,
+            source_effective_only,
+            qos,
+        ) {
+            Ok(plan) if !plan.static_tracking => plan,
+            Ok(_) => return Err(STATUS_UNSUCCESSFUL),
+            Err(status) => return Err(status),
+        };
+        self.token_store.retain(source_token)?;
+        Ok((source_token, plan.effective_only, plan.level))
+    }
+
+    /// Install a retained port-client token as the current thread's impersonation, lowered to
+    /// Identification when the server's primary token may not impersonate it. Consumes the
+    /// reference on every path.
+    pub(crate) unsafe fn install_port_client_impersonation(
+        &mut self,
+        mut owned_token: nt_security::TokenId,
+        effective_only: bool,
+        mut level: nt_security::SecurityImpersonationLevel,
+    ) -> u32 {
         let server_pid = match self
             .pm
             .thread(self.current_tid as nt_process::ThreadId)

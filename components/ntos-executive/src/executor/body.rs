@@ -18,22 +18,41 @@ pub(super) unsafe fn turn(lp: &mut LoopState<'_>) -> ControlFlow<()> {
 
 unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infallible> {
     if let Some(blocker) = lp.ingress.pending_page_busy.take() {
-        match crate::executive_ingress::retry_page_busy_boundary(blocker) {
-            crate::executive_ingress::ReceiveOutcome::PageBusy(current) if current == blocker => {
-                return ControlFlow::Break(super::loop_receive::page_busy_turn(
-                    &mut lp.ingress, &mut *lp.handler, &mut lp.exit, current));
-            }
-            crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
-                let exact = boundary.key == blocker;
-                lp.ingress.receive_boundary = Some(boundary);
-                if exact {
-                    lp.ingress.receive_page_progress.clear();
-                    lp.ingress.receive_page_holder_ingress.clear();
-                    return ControlFlow::Break(Turn::Next);
+        use crate::executive_ingress::ReceiveOutcome as Outcome;
+        // What the retry returned, for the exit receipt (#675): kind and the other key.
+        let (outcome, other): (&[u8], Option<_>) =
+            match crate::executive_ingress::retry_page_busy_boundary(blocker) {
+                Outcome::PageBusy(current) if current == blocker => {
+                    return ControlFlow::Break(super::loop_receive::page_busy_turn(
+                        &mut lp.ingress, &mut *lp.handler, &mut lp.exit, current));
                 }
-            }
-            _ => {}
+                Outcome::PageBusy(current) => (b"page-busy-other", Some(current)),
+                Outcome::OuterBoundary(boundary) => {
+                    let key = boundary.key;
+                    lp.ingress.receive_boundary = Some(boundary);
+                    if key == blocker {
+                        lp.ingress.receive_page_progress.clear();
+                        lp.ingress.receive_page_holder_ingress.clear();
+                        return ControlFlow::Break(Turn::Next);
+                    }
+                    (b"boundary-other", Some(key))
+                }
+                Outcome::RetainedFailure => (b"retained-failure", None),
+                Outcome::Message(_) => (b"message", None),
+            };
+        print_str(b"[receive-page-boundary-retained] outcome=");
+        print_str(outcome);
+        print_str(b" child/parent=");
+        print_u64(blocker.child.admission_sequence());
+        print_str(b"/");
+        print_u64(blocker.parent.sequence());
+        if let Some(other) = other {
+            print_str(b" other-child/parent=");
+            print_u64(other.child.admission_sequence());
+            print_str(b"/");
+            print_u64(other.parent.sequence());
         }
+        print_str(b"\n");
         lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         lp.exit.stop_ssn = 0;
         lp.exit.record(b"receive-page-boundary-retained");
