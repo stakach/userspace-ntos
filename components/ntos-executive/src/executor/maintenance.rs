@@ -217,32 +217,43 @@ pub(super) unsafe fn maintain(
                 delay_timer_interrupt(&mut nt_handler);
             }
         }
-        if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
+        let restored_outer = !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending();
+        if restored_outer {
             component_resume::run_outer(core::ptr::from_mut(&mut *nt_handler));
-            if parked_turn_snapshot().add_device_exclusive {
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"restored-add-device-receive");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-            } else if parked_turn_snapshot().queued_callback_exclusive {
-                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"restored-queued-callback-receive");
-                    return ControlFlow::Break(Turn::Exit);
-                }
+        }
+        // The gate runs before the receive preparation, as on every other receive, so the
+        // preparation sees what the gate settled (#382).
+        super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
+        if restored_outer {
+            let restored_fail = |exit: &mut LoopExit, receipt: &'static [u8]| {
+                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                exit.stop_ssn = 0;
+                exit.record(receipt);
+                ControlFlow::Break(Turn::Exit)
+            };
+            let add_device = parked_turn_snapshot().add_device_exclusive;
+            let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
+                super::loop_receive::QueuedFenceReceive::Ordinary
             } else {
+                match super::loop_receive::settle_queued_fence_before_receive(&mut lp.ingress) {
+                    Ok(queued_fence) => queued_fence,
+                    Err(reason) => return restored_fail(&mut lp.exit, reason),
+                }
+            };
+            if add_device {
+                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns) {
+                    return restored_fail(&mut lp.exit, b"restored-add-device-receive");
+                }
+            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Parked {
+                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns) {
+                    return restored_fail(&mut lp.exit, b"restored-queued-callback-receive");
+                }
+            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Ordinary {
                 if !prepare_service_receive(&mut nt_handler) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"restored-queued-work-poll");
-                    return ControlFlow::Break(Turn::Exit);
+                    return restored_fail(&mut lp.exit, b"restored-queued-work-poll");
                 }
             }
         }
-        super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
         let received = crate::executive_ingress::receive(local().reply_main_slot.load(Ordering::Relaxed));
         let received = match received {
             crate::executive_ingress::ReceiveOutcome::Message(received) => {

@@ -17,6 +17,8 @@ const RECEIVE: &str = include_str!("../../../components/ntos-executive/src/execu
 
 /// The production items the fixture compiles, from their declaration to their closing brace.
 const ITEMS: &[&str] = &[
+    "enum QueuedFenceReceive",
+    "unsafe fn settle_queued_fence_before_receive(",
     "unsafe fn prepare_receive(",
 ];
 
@@ -25,7 +27,7 @@ fn item(declaration: &str) -> String {
         .unwrap_or_else(|| panic!("`{declaration}` in receive.rs"));
     let start = RECEIVE[..start].rfind("\n\n").map_or(0, |at| at + 2);
     let end = RECEIVE[start..].find("\n}\n").expect("end of item") + start + 3;
-    RECEIVE[start..end].to_owned()
+    RECEIVE[start..end].replace("pub(super) ", "pub(crate) ")
 }
 
 #[test]
@@ -267,3 +269,16 @@ fn only_a_blocked_settlement_exits() {
     }
 }
 "#;
+
+/// The restored-outer receive in maintenance shares the same fence preparation, after its gate.
+#[test]
+fn the_restored_receive_settles_queued_progress_after_its_gate() {
+    let maintenance =
+        include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
+    let restored = maintenance.split_once("let restored_outer =").expect("restored receive").1;
+    let gate = restored.find("drive_running_lane(").expect("gate");
+    let settle = restored.find("settle_queued_fence_before_receive(").expect("fence settlement");
+    let receive = restored.find("crate::executive_ingress::receive(").expect("receive");
+    assert!(gate < settle && settle < receive,
+        "the restored receive must settle the gate's queued progress before it receives");
+}
