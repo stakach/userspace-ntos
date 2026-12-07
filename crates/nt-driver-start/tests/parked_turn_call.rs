@@ -15,6 +15,17 @@ fn a_call_to_the_target_driver_is_admitted_during_another_drivers_add_device() {
     );
 }
 
+/// A queued work-item callback parked on its own lane holds nothing an unrelated Call needs
+/// (#382). Returning every Call to ingress stalled each caller behind that one callback.
+#[test]
+fn a_parked_queued_callback_admits_an_unrelated_call_like_add_device() {
+    assert_eq!(
+        parked_turn_call(ParkedTurn::QueuedCallback, false, false),
+        ParkedTurnCall::Admit,
+        "an unrelated Call waited for another provider's queued callback to settle"
+    );
+}
+
 #[test]
 fn the_turn_defers_only_what_the_root_defers_for_every_call() {
     for turn in [ParkedTurn::AddDevice, ParkedTurn::QueuedCallback] {
