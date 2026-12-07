@@ -73,10 +73,10 @@ fn unknown_post_receive_shape_keeps_the_raw_pump_before_classification() {
         .expect("full raw pump, channel and shared snapshot retained");
     let classify = resume.find("classify_returned_win32k_pump(pending.snapshot, pump)").unwrap();
     assert!(raw < classify, "unsupported nested return must not collapse to status");
-    for field in ["pump.nested_restore_yield.is_some()",
-                  "pump.nested_restore_quarantined.is_some()",
-                  "pump.nested_child_work.is_some()", "unclassified_unfinished",
-                  "Err((_status, raw)) => unclassified_root_maintenance_return(pending, raw, channel)"] {
+    for field in ["PumpPause::NestedRestoreQuarantined",
+                  "PumpPause::NestedChildReady", "PumpPause::NestedChildQuarantined",
+                  "PumpPause::Wall",
+                  "return unclassified_root_maintenance_return(pending, raw, channel);"] {
         assert!(resume.contains(field), "raw return loses {field}");
     }
     let store = OWNER.split("pub(crate) unsafe fn store_result(").nth(1)

@@ -41,7 +41,7 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
     NestedRestorePumpCompletion,
     settle_nested_restore_result};
 pub(crate) use pending_dispatch::{
-    shared_page_client_identity, try_capture_exact_shared_resume_snapshot,
+    shared_page_client_identity, trace_unowned_pump_pause, try_capture_exact_shared_resume_snapshot,
     select_and_restore_shared_resume_snapshot,
     select_and_restore_claimed_page_snapshot,
     select_and_restore_shared_resume_snapshot_outcome, SharedResumeSelection,
@@ -5211,7 +5211,9 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     );
     let mut pump = crate::spawn_hosts::component_pump_resume_provider_wait(&channel);
     settle_pump_page(pending.dispatch, pending.client, &pump, b"provider-wait-resume");
-    if pump.provider_wait_capture_refusal.is_some() {
+    use nt_user_host::pump_pause::PumpPause;
+    let pause = pump.pause();
+    if pause == PumpPause::CaptureRefused {
         core::ptr::write(
             core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous_dispatch,
         );
@@ -5262,51 +5264,53 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         print_str(b"/"); print_u64(pump.wall_label); print_str(b"\n");
     }
 
-    if let Some(yielded) = pump.receive_yield() {
-        return ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, channel, dispatch: pending.dispatch, client: pending.client,
-                shared_resume: yielded.shared_resume, callback_token: None,
-                arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
-            },
-        });
-    }
-    if let Some(yielded) = pump.service_wait_yield {
-        return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
-            direct_page_restore: DirectSourcePageRestore::None,
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, channel, dispatch: pending.dispatch, client: pending.client,
-                shared_resume: capture_shared_resume_snapshot(pending.dispatch, pending.client),
-                callback_token: None,
-                arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
-            },
-        });
-    }
-    if pump.provider_wait_suspended() {
-        let Some(request) = pump.provider_wait_request else {
-            return ProviderWaitPumpCompletion::RetainedFailure(
-                pending, 0xC000_000Du32 as i32,
-            );
-        };
-        if trace_handoff {
-            print_str(b"[nested-provider-snapshot] stage=begin old-wait/new-wait/dispatch=");
-            print_u64(wait_id); print_str(b"/"); print_u64(request.header.wait_id);
-            print_str(b"/"); print_u64(pending.dispatch.dispatch_id); print_str(b"\n");
+    match pause {
+        PumpPause::Receive => {
+            let yielded = pump.receive_yield().expect("classified Receive");
+            ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, channel, dispatch: pending.dispatch, client: pending.client,
+                    shared_resume: yielded.shared_resume, callback_token: None,
+                    arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
+                },
+            })
         }
-        let next = capture_provider_wait_repark(pending, request);
-        if trace_handoff {
-            print_str(b"[nested-provider-snapshot] stage=end old-wait/new-wait/dispatch/exact-page=");
-            print_u64(wait_id); print_str(b"/"); print_u64(next.request.header.wait_id);
-            print_str(b"/"); print_u64(next.dispatch.dispatch_id);
-            print_str(b"/"); print_u64(next.shared_resume.is_some() as u64);
-            print_str(b"\n");
+        PumpPause::ServiceWait => {
+            let yielded = pump.service_wait_yield.expect("classified service wait");
+            ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, channel, dispatch: pending.dispatch, client: pending.client,
+                    shared_resume: capture_shared_resume_snapshot(pending.dispatch, pending.client),
+                    callback_token: None,
+                    arg_snapshot_len: pending.arg_snapshot_len, arg_snapshot: pending.arg_snapshot,
+                },
+            })
         }
-        return ProviderWaitPumpCompletion::Reparked(next);
-    }
-    if pump.lpc_wait_suspended {
-        return capture_lpc_wait_repark(
+        // A deferred service without its labelled request has no exact owner to repark.
+        PumpPause::ServiceDeferred => {
+            ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32)
+        }
+        PumpPause::ProviderWait => {
+            let request = pump.provider_wait_request.expect("classified provider wait");
+            if trace_handoff {
+                print_str(b"[nested-provider-snapshot] stage=begin old-wait/new-wait/dispatch=");
+                print_u64(wait_id); print_str(b"/"); print_u64(request.header.wait_id);
+                print_str(b"/"); print_u64(pending.dispatch.dispatch_id); print_str(b"\n");
+            }
+            let next = capture_provider_wait_repark(pending, request);
+            if trace_handoff {
+                print_str(b"[nested-provider-snapshot] stage=end old-wait/new-wait/dispatch/exact-page=");
+                print_u64(wait_id); print_str(b"/"); print_u64(next.request.header.wait_id);
+                print_str(b"/"); print_u64(next.dispatch.dispatch_id);
+                print_str(b"/"); print_u64(next.shared_resume.is_some() as u64);
+                print_str(b"\n");
+            }
+            ProviderWaitPumpCompletion::Reparked(next)
+        }
+        PumpPause::LpcWait => capture_lpc_wait_repark(
             pending.dispatch,
             pending.client,
             pending.nested_user_callback,
@@ -5314,16 +5318,16 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
             pending.arg_snapshot,
         )
         .map(ProviderWaitPumpCompletion::LpcReparked)
-        .unwrap_or(ProviderWaitPumpCompletion::Failed(0xC000_0001u32 as i32));
+        .unwrap_or(ProviderWaitPumpCompletion::Failed(0xC000_0001u32 as i32)),
+        PumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
+        PumpPause::Completed => complete_resumed_dispatch(pending.dispatch, client,
+            pending.nested_user_callback, pending.arg_snapshot_len, pending.arg_snapshot, pump),
+        unowned => {
+            trace_unowned_pump_pause(b"provider-wait", unowned, pending.dispatch, client,
+                pump.status);
+            ProviderWaitPumpCompletion::Failed(pump.status)
+        }
     }
-    if pump.callback_suspended {
-        return ProviderWaitPumpCompletion::UserCallbackSuspended;
-    }
-    if !pump.completed {
-        return ProviderWaitPumpCompletion::Failed(pump.status);
-    }
-    complete_resumed_dispatch(pending.dispatch, client, pending.nested_user_callback,
-        pending.arg_snapshot_len, pending.arg_snapshot, pump)
 }
 
 unsafe fn complete_resumed_dispatch(
@@ -8742,26 +8746,32 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         previous_dispatch,
     );
     retire_win32k_on_wall(&pr);
-    let lane_transition_ok = if pr.callback_suspended {
-        pending_callback_token_on_lane(client, lane).is_some_and(|token| {
+    use nt_user_host::pump_pause::PumpPause;
+    let pause = pr.pause();
+    // The pending owners below retain the pump of these pauses. Callback, provider-wait and
+    // LPC-wait records retain a lane and request instead.
+    let pause_publishes_pump = matches!(pause,
+        PumpPause::Receive | PumpPause::RootIngress | PumpPause::ServiceWait
+            | PumpPause::RootMaintenance | PumpPause::NestedRestore
+            | PumpPause::NestedRestoreQuarantined
+            | PumpPause::GuiCopyoutPending | PumpPause::GuiCopyoutReply);
+    let lane_transition_ok = match pause {
+        PumpPause::Callback => pending_callback_token_on_lane(client, lane).is_some_and(|token| {
             crate::service_sec_image::suspend_component_execution_lane_for_callback(lane, token)
-        })
-    } else if pr.provider_wait_suspended() || pr.lpc_wait_suspended
-        || pr.receive_yield().is_some() || pr.root_ingress_yield().is_some()
-        || pr.service_wait_yield.is_some()
-        || pr.gui_copyout_pending.is_some() || pr.gui_copyout_reply.is_some()
-        || pr.maintenance_yield.is_some() || pr.nested_restore_yield.is_some()
-        || pr.nested_restore_quarantined.is_some() {
-        true
-    } else if pr.completed {
-        if let Some((outer_lane, token)) = outer_callback {
+        }),
+        PumpPause::ProviderWait | PumpPause::ServiceDeferred | PumpPause::LpcWait
+            | PumpPause::Receive | PumpPause::RootIngress | PumpPause::ServiceWait
+            | PumpPause::RootMaintenance | PumpPause::NestedRestore
+            | PumpPause::NestedRestoreQuarantined
+            | PumpPause::GuiCopyoutPending | PumpPause::GuiCopyoutReply => true,
+        PumpPause::Completed => if let Some((outer_lane, token)) = outer_callback {
             outer_lane == lane
                 && finish_win32k_lane_return(lane, pr.reply_cap, Some(token))
         } else {
             finish_win32k_lane_return(lane, pr.reply_cap, None)
-        }
-    } else {
-        false
+        },
+        PumpPause::CaptureRefused | PumpPause::NestedChildReady
+            | PumpPause::NestedChildQuarantined | PumpPause::Scheduler | PumpPause::Wall => false,
     };
     if !lane_transition_ok {
         if let Some(claim) = source_claim.as_mut() {
@@ -8776,161 +8786,173 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         panic!("win32k dispatch violated execution-lane ownership");
     }
     USER_CALLBACK_LAST_PUMP_SUSPENDED.store(pr.callback_suspended as u64, Ordering::Release);
-    if let Some(yielded) = pr.receive_yield() {
-        assert!(!nested_user_callback && outer_callback.is_none(), "Receive owns only an initial hosted dispatch");
-        assert!((*core::ptr::addr_of!(RECEIVE_PENDING_DISPATCH)).is_none());
-        let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-        core::ptr::write(core::ptr::addr_of_mut!(RECEIVE_PENDING_DISPATCH), Some(PendingReceiveDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump: pr, channel: ch,
-                dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
-                    args: completion_args, caller_sp, output_stage, paint_output },
-                shared_resume: yielded.shared_resume,
-                client, callback_token: None, arg_snapshot_len, arg_snapshot,
-            },
-        }));
-    }
-    if let Some(yielded) = pr.root_ingress_yield() {
-        assert!(!nested_user_callback && outer_callback.is_none(),
-            "root ingress owns only an initial hosted dispatch");
-        assert!((*core::ptr::addr_of!(ROOT_INGRESS_PENDING_DISPATCH)).is_none());
-        let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-        let dispatch = UserCallbackDispatchContext { lane, dispatch_id, ssn,
-            args: completion_args, caller_sp, output_stage, paint_output };
-        let shared_resume = match yielded {
-            RootIngressYield::ParkedUnbound { shared_resume, .. } => shared_resume,
-            RootIngressYield::Retained { .. } => capture_shared_resume_snapshot(dispatch, client),
-        };
-        core::ptr::write(core::ptr::addr_of_mut!(ROOT_INGRESS_PENDING_DISPATCH),
-            Some(PendingRootIngressDispatch {
+    match pause {
+        PumpPause::Receive => {
+            let yielded = pr.receive_yield().expect("classified Receive");
+            assert!(!nested_user_callback && outer_callback.is_none(), "Receive owns only an initial hosted dispatch");
+            assert!((*core::ptr::addr_of!(RECEIVE_PENDING_DISPATCH)).is_none());
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            core::ptr::write(core::ptr::addr_of_mut!(RECEIVE_PENDING_DISPATCH), Some(PendingReceiveDispatch {
                 yielded,
                 snapshot: SuspendedPumpSnapshot {
-                    pump: pr, channel: ch, dispatch, shared_resume,
+                    pump: pr, channel: ch,
+                    dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                        args: completion_args, caller_sp, output_stage, paint_output },
+                    shared_resume: yielded.shared_resume,
                     client, callback_token: None, arg_snapshot_len, arg_snapshot,
                 },
             }));
-    }
-    if let Some(yielded) = pr.service_wait_yield {
-        assert!(!nested_user_callback || outer_callback.is_some(),
-            "nested service-wait yield retains its exact callback token");
-        assert!((*core::ptr::addr_of!(SERVICE_WAIT_PENDING_DISPATCH)).is_none());
-        let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-        core::ptr::write(core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH),
-            Some(PendingServiceWaitDispatch {
-                direct_page_restore: DirectSourcePageRestore::None,
-                yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    pump: pr, channel: ch,
-                    dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
-                        args: completion_args, caller_sp, output_stage, paint_output },
-                    shared_resume: capture_shared_resume_snapshot(
-                        UserCallbackDispatchContext { lane, dispatch_id, ssn,
-                            args: completion_args, caller_sp, output_stage, paint_output }, client),
-                    client, callback_token: outer_callback.map(|(_, token)| token),
-                    arg_snapshot_len, arg_snapshot,
-                },
-            }));
-    }
-    if let Some(yielded) = pr.maintenance_yield {
-        assert!(!nested_user_callback && outer_callback.is_none(),
-            "root maintenance owns only an initial hosted dispatch");
-        assert!((*core::ptr::addr_of!(ROOT_MAINTENANCE_PENDING_DISPATCH)).is_none());
-        let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-        core::ptr::write(core::ptr::addr_of_mut!(ROOT_MAINTENANCE_PENDING_DISPATCH),
-            Some(PendingRootMaintenanceDispatch {
-                yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    pump: pr, channel: ch,
-                    dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
-                        args: completion_args, caller_sp, output_stage, paint_output },
-                    shared_resume: capture_shared_resume_snapshot(
-                        UserCallbackDispatchContext { lane, dispatch_id, ssn,
-                            args: completion_args, caller_sp, output_stage, paint_output }, client),
-                    client, callback_token: None, arg_snapshot_len, arg_snapshot,
-                },
-            }));
-    }
-    if pr.nested_restore_yield.is_some() || pr.nested_restore_quarantined.is_some() {
-        assert!((*core::ptr::addr_of!(NESTED_RESTORE_PENDING_DISPATCH)).is_none(),
-            "one root dispatch may publish only one retained nested restore");
-        let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-        core::ptr::write(core::ptr::addr_of_mut!(NESTED_RESTORE_PENDING_DISPATCH),
-            Some(PendingNestedRestoreDispatch {
-                snapshot: SuspendedPumpSnapshot {
-                    pump: pr, channel: ch,
-                    dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
-                        args: completion_args, caller_sp, output_stage, paint_output },
-                    shared_resume: capture_shared_resume_snapshot(
-                        UserCallbackDispatchContext { lane, dispatch_id, ssn,
-                            args: completion_args, caller_sp, output_stage, paint_output }, client),
-                    client, callback_token: outer_callback.map(|(_, token)| token),
-                    arg_snapshot_len, arg_snapshot,
-                },
-                origin: NestedRestoreOrigin {
-                    nested_user_callback, outer_callback, registered_client,
-                    owner: nested_restore_owner,
-                },
-            }));
-    }
-    if pr.callback_suspended {
-        capture_suspended_published_win32k_context(callback_client);
-    }
-    if let Some(request) = pr.provider_wait_request {
-        let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-        core::ptr::write(
-            core::ptr::addr_of_mut!(PROVIDER_WAIT_PENDING_DISPATCH),
-            Some(PendingProviderWaitDispatch {
-                request,
-                dispatch: UserCallbackDispatchContext {
-                    lane,
-                    dispatch_id,
-                    ssn,
-                    args: completion_args,
-                    caller_sp,
-                    output_stage,
-                    paint_output,
-                },
-                client,
-                shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
-                nested_user_callback,
-                arg_snapshot_len,
-                arg_snapshot,
-            }),
-        );
-        PROVIDER_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
-    }
-    if pr.lpc_wait_suspended {
-        let Some(request) = win32k_subsystem::capture_lpc_wait_request() else {
-            if let Some(ticket) = displaced_parent {
-                let _ = crate::nested_restore_owner::finish_displacing_child(
-                    ticket, dispatch, client, false, None,
-                );
-            }
-            return (0xC000_000Du32 as u64, false).into();
-        };
-        let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-        core::ptr::write(
-            core::ptr::addr_of_mut!(LPC_WAIT_PENDING_DISPATCH),
-            Some(PendingLpcWaitDispatch {
-                request,
-                dispatch: UserCallbackDispatchContext {
-                    lane,
-                    dispatch_id,
-                    ssn,
-                    args: completion_args,
-                    caller_sp,
-                    output_stage,
-                    paint_output,
-                },
-                client,
-                shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
-                nested_user_callback,
-                arg_snapshot_len,
-                arg_snapshot,
-            }),
-        );
-        LPC_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+        }
+        PumpPause::RootIngress => {
+            let yielded = pr.root_ingress_yield().expect("classified root ingress");
+            assert!(!nested_user_callback && outer_callback.is_none(),
+                "root ingress owns only an initial hosted dispatch");
+            assert!((*core::ptr::addr_of!(ROOT_INGRESS_PENDING_DISPATCH)).is_none());
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            let dispatch = UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                args: completion_args, caller_sp, output_stage, paint_output };
+            let shared_resume = match yielded {
+                RootIngressYield::ParkedUnbound { shared_resume, .. } => shared_resume,
+                RootIngressYield::Retained { .. } => capture_shared_resume_snapshot(dispatch, client),
+            };
+            core::ptr::write(core::ptr::addr_of_mut!(ROOT_INGRESS_PENDING_DISPATCH),
+                Some(PendingRootIngressDispatch {
+                    yielded,
+                    snapshot: SuspendedPumpSnapshot {
+                        pump: pr, channel: ch, dispatch, shared_resume,
+                        client, callback_token: None, arg_snapshot_len, arg_snapshot,
+                    },
+                }));
+        }
+        PumpPause::ServiceWait => {
+            let yielded = pr.service_wait_yield.expect("classified service wait");
+            assert!(!nested_user_callback || outer_callback.is_some(),
+                "nested service-wait yield retains its exact callback token");
+            assert!((*core::ptr::addr_of!(SERVICE_WAIT_PENDING_DISPATCH)).is_none());
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            core::ptr::write(core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH),
+                Some(PendingServiceWaitDispatch {
+                    direct_page_restore: DirectSourcePageRestore::None,
+                    yielded,
+                    snapshot: SuspendedPumpSnapshot {
+                        pump: pr, channel: ch,
+                        dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                            args: completion_args, caller_sp, output_stage, paint_output },
+                        shared_resume: capture_shared_resume_snapshot(
+                            UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                                args: completion_args, caller_sp, output_stage, paint_output }, client),
+                        client, callback_token: outer_callback.map(|(_, token)| token),
+                        arg_snapshot_len, arg_snapshot,
+                    },
+                }));
+        }
+        PumpPause::RootMaintenance => {
+            let yielded = pr.maintenance_yield.expect("classified root maintenance");
+            assert!(!nested_user_callback && outer_callback.is_none(),
+                "root maintenance owns only an initial hosted dispatch");
+            assert!((*core::ptr::addr_of!(ROOT_MAINTENANCE_PENDING_DISPATCH)).is_none());
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            core::ptr::write(core::ptr::addr_of_mut!(ROOT_MAINTENANCE_PENDING_DISPATCH),
+                Some(PendingRootMaintenanceDispatch {
+                    yielded,
+                    snapshot: SuspendedPumpSnapshot {
+                        pump: pr, channel: ch,
+                        dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                            args: completion_args, caller_sp, output_stage, paint_output },
+                        shared_resume: capture_shared_resume_snapshot(
+                            UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                                args: completion_args, caller_sp, output_stage, paint_output }, client),
+                        client, callback_token: None, arg_snapshot_len, arg_snapshot,
+                    },
+                }));
+        }
+        PumpPause::NestedRestore | PumpPause::NestedRestoreQuarantined => {
+            assert!((*core::ptr::addr_of!(NESTED_RESTORE_PENDING_DISPATCH)).is_none(),
+                "one root dispatch may publish only one retained nested restore");
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            core::ptr::write(core::ptr::addr_of_mut!(NESTED_RESTORE_PENDING_DISPATCH),
+                Some(PendingNestedRestoreDispatch {
+                    snapshot: SuspendedPumpSnapshot {
+                        pump: pr, channel: ch,
+                        dispatch: UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                            args: completion_args, caller_sp, output_stage, paint_output },
+                        shared_resume: capture_shared_resume_snapshot(
+                            UserCallbackDispatchContext { lane, dispatch_id, ssn,
+                                args: completion_args, caller_sp, output_stage, paint_output }, client),
+                        client, callback_token: outer_callback.map(|(_, token)| token),
+                        arg_snapshot_len, arg_snapshot,
+                    },
+                    origin: NestedRestoreOrigin {
+                        nested_user_callback, outer_callback, registered_client,
+                        owner: nested_restore_owner,
+                    },
+                }));
+        }
+        PumpPause::Callback => {
+            capture_suspended_published_win32k_context(callback_client);
+        }
+        PumpPause::ProviderWait => {
+            let request = pr.provider_wait_request.expect("classified provider wait");
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            core::ptr::write(
+                core::ptr::addr_of_mut!(PROVIDER_WAIT_PENDING_DISPATCH),
+                Some(PendingProviderWaitDispatch {
+                    request,
+                    dispatch: UserCallbackDispatchContext {
+                        lane,
+                        dispatch_id,
+                        ssn,
+                        args: completion_args,
+                        caller_sp,
+                        output_stage,
+                        paint_output,
+                    },
+                    client,
+                    shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+                    nested_user_callback,
+                    arg_snapshot_len,
+                    arg_snapshot,
+                }),
+            );
+            PROVIDER_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+        }
+        PumpPause::LpcWait => {
+            let Some(request) = win32k_subsystem::capture_lpc_wait_request() else {
+                if let Some(ticket) = displaced_parent {
+                    let _ = crate::nested_restore_owner::finish_displacing_child(
+                        ticket, dispatch, client, false, None,
+                    );
+                }
+                return (0xC000_000Du32 as u64, false).into();
+            };
+            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
+            core::ptr::write(
+                core::ptr::addr_of_mut!(LPC_WAIT_PENDING_DISPATCH),
+                Some(PendingLpcWaitDispatch {
+                    request,
+                    dispatch: UserCallbackDispatchContext {
+                        lane,
+                        dispatch_id,
+                        ssn,
+                        args: completion_args,
+                        caller_sp,
+                        output_stage,
+                        paint_output,
+                    },
+                    client,
+                    shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+                    nested_user_callback,
+                    arg_snapshot_len,
+                    arg_snapshot,
+                }),
+            );
+            LPC_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+        }
+        // GUI copyout owners are published by the copyout path itself; the rest publish nothing.
+        PumpPause::Completed | PumpPause::CaptureRefused | PumpPause::ServiceDeferred
+            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
+            | PumpPause::Scheduler | PumpPause::GuiCopyoutReply | PumpPause::GuiCopyoutPending
+            | PumpPause::Wall => {}
     }
     if let Some(suspended) = suspended_out.as_deref_mut() {
         // Report only this invocation's authenticated pump outcome. Pending dispatch slots and
@@ -8948,11 +8970,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         let child_suspended = pr.page_yielded();
         // These paths published a full PumpResult into a pending owner above. Callback,
         // provider-wait and LPC-wait records retain a lane/request but no returned pump.
-        let child_has_durable_pump = pr.receive_yield().is_some()
-            || pr.root_ingress_yield().is_some() || pr.service_wait_yield.is_some()
-            || pr.gui_copyout_pending.is_some() || pr.gui_copyout_reply.is_some()
-            || pr.maintenance_yield.is_some() || pr.nested_restore_yield.is_some()
-            || pr.nested_restore_quarantined.is_some() || source_claim.is_some();
+        let child_has_durable_pump = pause_publishes_pump || source_claim.is_some();
         let terminal = pr.completed && lane_transition_ok && !child_suspended;
         let yielded = child_suspended.then(||
             try_capture_exact_shared_resume_snapshot(dispatch, client)

@@ -1,0 +1,224 @@
+//! #671: every Win32k path that runs a provider pump classifies the returned pump once,
+//! through `PumpResult::pause`, and names the pauses it owns. A pause a resume path does
+//! not own is traced before it becomes that path's catch-all result.
+
+const GLUE: &str = include_str!("../../../components/ntos-executive/src/win32k_glue.rs");
+const RECEIVE: &str = include_str!("../../../components/ntos-executive/src/win32k_receive.rs");
+const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
+
+const ALL: [&str; 18] = [
+    "Completed",
+    "CaptureRefused",
+    "Receive",
+    "RootIngress",
+    "ServiceWait",
+    "RootMaintenance",
+    "NestedRestore",
+    "NestedChildReady",
+    "NestedChildQuarantined",
+    "NestedRestoreQuarantined",
+    "Scheduler",
+    "Callback",
+    "ProviderWait",
+    "ServiceDeferred",
+    "LpcWait",
+    "GuiCopyoutReply",
+    "GuiCopyoutPending",
+    "Wall",
+];
+
+fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature}"));
+    let end = source[start..]
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{signature} end"));
+    &source[start..start + end]
+}
+
+/// The pauses a function names in its match arms.
+fn named(body: &str) -> Vec<&'static str> {
+    ALL.iter()
+        .copied()
+        .filter(|pause| {
+            let needle = format!("PumpPause::{pause}");
+            body.match_indices(&needle).any(|(at, _)| {
+                !body[at + needle.len()..].starts_with(|c: char| c.is_alphanumeric())
+            })
+        })
+        .collect()
+}
+
+/// Flag tests a path used to classify with in its own order.
+const FLAG_TESTS: [&str; 8] = [
+    "if let Some(yielded) = pump.receive_yield()",
+    "if let Some(yielded) = pump.service_wait_yield",
+    "if let Some(yielded) = pump.maintenance_yield",
+    "if let Some(request) = pump.provider_wait_request",
+    "if let Some(yielded) = pr.receive_yield()",
+    "if let Some(yielded) = pr.service_wait_yield",
+    "if let Some(request) = pr.provider_wait_request",
+    "} else if !pump.completed",
+];
+
+struct Path {
+    source: &'static str,
+    signature: &'static str,
+    owned: &'static [&'static str],
+    /// The trace path name, for a resume path with a catch-all.
+    unowned_trace: Option<&'static str>,
+}
+
+const PATHS: [Path; 7] = [
+    Path {
+        source: GLUE,
+        signature: "unsafe fn win32k_dispatch_wide_observed_inner(",
+        owned: &ALL,
+        unowned_trace: None,
+    },
+    Path {
+        source: GLUE,
+        signature: "pub(crate) unsafe fn resume_suspended_provider_wait_component(",
+        owned: &[
+            "Completed",
+            "CaptureRefused",
+            "Receive",
+            "ServiceWait",
+            "Callback",
+            "ProviderWait",
+            "ServiceDeferred",
+            "LpcWait",
+        ],
+        unowned_trace: Some("provider-wait"),
+    },
+    Path {
+        source: RECEIVE,
+        signature: "pub(crate) unsafe fn resume_suspended_service_wait_component(",
+        owned: &[
+            "Completed",
+            "CaptureRefused",
+            "Receive",
+            "ServiceWait",
+            "Callback",
+            "ProviderWait",
+            "LpcWait",
+        ],
+        unowned_trace: Some("service-wait"),
+    },
+    Path {
+        source: RECEIVE,
+        signature: "pub(crate) unsafe fn resume_suspended_receive_component(",
+        owned: &[
+            "Completed",
+            "CaptureRefused",
+            "Receive",
+            "ServiceWait",
+            "Callback",
+            "ProviderWait",
+            "LpcWait",
+        ],
+        unowned_trace: Some("receive"),
+    },
+    Path {
+        source: RECEIVE,
+        signature: "pub(crate) unsafe fn classify_root_maintenance_returned_pump(",
+        owned: &ALL,
+        unowned_trace: None,
+    },
+    Path {
+        source: RECEIVE,
+        signature: "pub(crate) unsafe fn classify_root_ingress_unwind_result(",
+        owned: &ALL,
+        unowned_trace: None,
+    },
+    Path {
+        source: RECEIVE,
+        signature: "unsafe fn classify_returned_win32k_pump(",
+        owned: &[
+            "Completed",
+            "CaptureRefused",
+            "Callback",
+            "ProviderWait",
+            "LpcWait",
+        ],
+        unowned_trace: None,
+    },
+];
+
+#[test]
+fn every_pump_path_classifies_once_through_the_shared_pause() {
+    for path in PATHS {
+        let body = body(path.source, path.signature);
+        assert_eq!(body.matches(".pause()").count(), 1, "{}", path.signature);
+        for flag_test in FLAG_TESTS {
+            assert!(
+                !body.contains(flag_test),
+                "{} still classifies with `{flag_test}`",
+                path.signature
+            );
+        }
+        assert_eq!(named(body), path.owned.to_vec(), "{}", path.signature);
+    }
+}
+
+#[test]
+fn unowned_resume_pauses_are_traced_at_the_catch_all() {
+    for path in PATHS {
+        let body = body(path.source, path.signature);
+        match path.unowned_trace {
+            Some(name) => {
+                let at = body
+                    .find("unowned => {")
+                    .unwrap_or_else(|| panic!("{name} catch-all"));
+                let arm = &body[at..];
+                let trace = arm
+                    .find(&format!("trace_unowned_pump_pause(b\"{name}\""))
+                    .unwrap_or_else(|| panic!("{name} trace"));
+                let failed = arm
+                    .find("ProviderWaitPumpCompletion::Failed(pump.status)")
+                    .unwrap_or_else(|| panic!("{name} catch-all result"));
+                assert!(trace < failed, "{name} traces before its catch-all result");
+            }
+            None => assert!(!body.contains("unowned => {"), "{}", path.signature),
+        }
+    }
+    let maintenance = body(
+        RECEIVE,
+        "pub(crate) unsafe fn classify_root_maintenance_returned_pump(",
+    );
+    let retained = maintenance
+        .find("trace_unowned_pump_pause(b\"root-maintenance\"")
+        .expect("root-maintenance trace");
+    assert!(maintenance[retained..]
+        .contains("return unclassified_root_maintenance_return(pending, pump, channel);"));
+}
+
+#[test]
+fn the_pump_result_maps_every_stop_into_the_shared_pause() {
+    let pause = body(
+        SPAWN,
+        "    pub(crate) fn pause(&self) -> nt_user_host::pump_pause::PumpPause {",
+    );
+    for stop in [
+        "completed: self.completed",
+        "capture_refused: self.provider_wait_capture_refusal.is_some()",
+        "receive: self.receive_yield().is_some()",
+        "root_ingress: self.root_ingress_yield().is_some()",
+        "service_wait: self.service_wait_yield.is_some()",
+        "root_maintenance: self.maintenance_yield.is_some()",
+        "nested_restore: self.nested_restore_yield.is_some()",
+        "Some(NestedChildWorkState::Ready(_))",
+        "Some(NestedChildWorkState::Quarantined(_))",
+        "nested_restore_quarantined: self.nested_restore_quarantined.is_some()",
+        "scheduler: self.scheduler_yielded",
+        "callback: self.callback_suspended",
+        "provider_wait_request: self.provider_wait_request.is_some()",
+        "service_deferred: self.service_deferred && self.provider_wait_request.is_none()",
+        "lpc_wait: self.lpc_wait_suspended",
+        "gui_copyout_reply: self.gui_copyout_reply.is_some()",
+        "gui_copyout_pending: self.gui_copyout_pending.is_some()",
+    ] {
+        assert!(pause.contains(stop), "{stop}");
+    }
+}
