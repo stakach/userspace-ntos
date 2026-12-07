@@ -145,6 +145,11 @@ impl<R: Copy + Eq> TimerUnstartedNoEffect<R> {
         }
         Ok(Self { id, claim, no_effect })
     }
+
+    /// Return the table's receipt after a refused reoffer, so the caller keeps retaining it.
+    pub fn into_table_no_effect(self) -> LiveJobNoEffect {
+        self.no_effect
+    }
 }
 
 /// A due claim bound to one table-issued private job. CALLS must retain this move-only owner
@@ -335,6 +340,8 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
         Ok(ClaimedTimerCall { parked: self, claim })
     }
 
+    /// Root keeps receiving after the park, so another hosted Call's Reply may be selected.
+    /// Only this owner's own Reply being selected again refuses, as for processor queries.
     fn matches_retained_fields(
         &self,
         replies: &RootReplySlotTable,
@@ -344,7 +351,7 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
             && observed.placement == self.id.placement
             && observed.reply == self.id.reply
             && observed.admission_sequence == self.id.admission_sequence
-            && observed.selected_reply == 0
+            && observed.selected_reply != self.id.reply.cap()
             && replies.state(self.id.reply) == Ok(RootReplySlotState::Used)
     }
 
@@ -530,6 +537,18 @@ impl<R: Copy + Eq> TimerDueJob<R> {
     }
     pub const fn job(&self) -> LiveJobId {
         self.job
+    }
+
+    /// Words the private timer worker checks against its due request. They select this job's
+    /// entered queue row; this owner still holds the claim and the hosted Reply.
+    pub fn published_ticket(&self) -> crate::timer_worker_protocol::PublishedTimerTicket {
+        let waiter = self.claim.waiter();
+        crate::timer_worker_protocol::PublishedTimerTicket::from_words(
+            self.job.nonce(),
+            self.parked.queue_identity.get(),
+            waiter.sequence,
+            waiter.activation.thread_generation,
+        )
     }
 
     /// The table's move-only no-effect receipt permits the exact due claim to become waiting
@@ -1376,5 +1395,101 @@ mod tests {
         assert_eq!(due.id(), id);
         assert!(queue.due_claim_is_current(exact));
         assert_eq!(replies.state(reply), Ok(RootReplySlotState::Used));
+    }
+
+    #[test]
+    fn deferred_timer_sequence_binds_table_job_before_claim_and_reoffers_refusal() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let waiter = parked.waiter();
+        let job = timer_job(caller(10), &replies, reply, false);
+        assert_eq!(queue.waiting_by_sequence(waiter.sequence), Some(waiter),
+            "binding the table job has no queue effect");
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        let original = claimed.claim();
+        let mut selected = observed(id);
+        selected.selected_reply = reply.cap();
+        let (error, claimed) = unsafe { claimed.bind_due_job(&queue, &replies, selected, job.job) }
+            .err().expect("pre-native refusal keeps the claimed owner");
+        assert_eq!(error, TimerCallError::Queue);
+        assert!(queue.due_claim_is_current(original));
+        let job_id = job.job;
+        let table_no_effect = job.abort(&replies, reply);
+        let receipt = TimerUnstartedNoEffect::after_table_abort(
+            id, original, job_id, table_no_effect,
+        ).expect("table proved the private Call never entered");
+        let parked = claimed.reoffer_unstarted_no_effect(&mut queue, &replies, observed(id), receipt)
+            .ok().unwrap();
+        assert_eq!(queue.waiting_by_sequence(waiter.sequence), Some(waiter));
+        assert!(!queue.due_claim_is_current(original));
+        assert_eq!(replies.state(reply), Ok(RootReplySlotState::Used));
+
+        let retry = timer_job(caller(10), &replies, reply, false);
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        assert_ne!(claimed.claim(), original);
+        let due = unsafe { claimed.bind_due_job(&queue, &replies, observed(id), retry.job) }
+            .ok().unwrap();
+        assert_eq!(due.job(), retry.job);
+    }
+
+    /// Root keeps receiving after a park, so another hosted Call's Reply is normally
+    /// selected at maintenance. Only this owner's own Reply being selected refuses.
+    #[test]
+    fn deferred_timer_transitions_admit_another_selected_reply_but_not_their_own() {
+        let mut replies = RootReplySlotTable::new(2).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let other = replies.insert_used(0x151).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let mut own = observed(id);
+        own.selected_reply = reply.cap();
+        let (error, parked) = parked.begin_due_exact(&mut queue, now(), &replies, own)
+            .err().expect("this owner's own selected Reply is not parked");
+        assert_eq!(error, TimerCallError::Queue);
+        let mut newer = observed(id);
+        newer.selected_reply = other.cap();
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, newer)
+            .ok().expect("a newer Call's selected Reply does not block this timer");
+        let job = timer_job(caller(10), &replies, reply, true);
+        let due = unsafe { claimed.bind_due_job(&queue, &replies, newer, job.job) }
+            .ok().expect("bind under a newer selected Reply");
+        let settlement = job.settle(&replies, reply);
+        due.finish_after_ack(&mut queue, &replies, newer, settlement)
+            .ok().expect("settle under a newer selected Reply");
+    }
+
+    #[test]
+    fn deferred_timer_published_ticket_names_bound_job_and_entered_queue_row() {
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        let sequence = parked.waiter().sequence;
+        let job = timer_job(caller(10), &replies, reply, false);
+        let claimed = parked.begin_due_exact(&mut queue, now(), &replies, observed(id))
+            .ok().unwrap();
+        let due = unsafe { claimed.bind_due_job(&queue, &replies, observed(id), job.job) }
+            .ok().unwrap();
+        let ticket = due.published_ticket();
+        assert!(ticket.valid());
+        assert_eq!(ticket, crate::timer_worker_protocol::PublishedTimerTicket::from_words(
+            job.job.nonce(), queue.identity().unwrap().get(), sequence, 11,
+        ));
     }
 }

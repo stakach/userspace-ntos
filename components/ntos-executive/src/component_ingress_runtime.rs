@@ -97,7 +97,13 @@ pub(crate) use hosted::{
 pub(crate) use hosted::PendingSnapshot;
 pub(crate) use hosted::delivery_gate_snapshot;
 pub(crate) use hosted::trace_query_value_call;
-pub(crate) use hosted::timer_call_next_deadline;
+pub(crate) use hosted::{
+    timer_call_next_deadline, park_timer_call, TimerParkFailure,
+    next_parked_timer_due_after, bind_timer_due, reoffer_timer_due_no_effect,
+    reply_deferred_timer, finish_acknowledged_deferred_timer_reply, finish_deferred_timer,
+    cancel_parked_timer_for_thread, has_deferred_timer_thread, has_deferred_timer_process,
+    deferred_timer_ticket,
+};
 pub(crate) use hosted::{
     ProcessorDeferredTicket, park_processor_query, next_deferred_processor_query,
     next_deferred_processor_query_after,

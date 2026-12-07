@@ -13,8 +13,11 @@ use nt_component_suspension::{LiveJobId, LiveJobNoEffect, RootReplyIdentity, Roo
 use nt_user_host::processor_deferred_query::{
     CancellingProcessorQuery, DeferredProcessorQuery, PreparedProcessorQuery,
 };
+use nt_component_suspension::LiveJobSettlement;
 use nt_user_host::deferred_timer_call::{
-    ParkedTimerCall, PreparedTimerCall, TimerCallId, TimerReplyParkReceipt,
+    ClaimedTimerCall, ParkedTimerCall, PreparedTimerCall, TimerCallId, TimerCallObservation,
+    TimerCancelJob, TimerCancelReceipt, TimerDueJob, TimerReplyParkReceipt,
+    TimerUnstartedNoEffect,
 };
 use nt_user_host::thread_physical_placement::PlacementIdentity;
 
@@ -34,6 +37,15 @@ pub(crate) unsafe fn timer_call_next_deadline(now: nt_delay_execution::TimeSnaps
 enum DeferredTimerPhase {
     Prepared { owner: PreparedTimerCall<crate::HostedThreadRole>, park_committed: bool },
     Parked(ParkedTimerCall<crate::HostedThreadRole>),
+    /// Due entered, but the caller's table job did not bind. Only the table's no-effect
+    /// receipt for this exact job may restore the row to Waiting.
+    Claimed { owner: ClaimedTimerCall<crate::HostedThreadRole>, job: LiveJobId },
+    /// Bound to one table job. `reply_attempted` is set immediately before the single hosted
+    /// Reply effect and is never cleared, so no later path can send on this row again.
+    Due { owner: TimerDueJob<crate::HostedThreadRole>, reply_attempted: bool },
+    /// Exact cancellation of the Waiting row. Retained through refused or uncertain Stop and
+    /// cancellation; it is never reoffered to Waiting.
+    Cancelling(TimerCancelJob<crate::HostedThreadRole>),
 }
 
 impl DeferredTimerPhase {
@@ -41,6 +53,9 @@ impl DeferredTimerPhase {
         match self {
             Self::Prepared { owner, .. } => owner.id(),
             Self::Parked(owner) => owner.id(),
+            Self::Claimed { owner, .. } => owner.id(),
+            Self::Due { owner, .. } => owner.id(),
+            Self::Cancelling(owner) => owner.id(),
         }
     }
 }
@@ -1588,7 +1603,7 @@ fn timer_id_matches_call(row: &HostedCall, id: TimerId) -> bool {
 
 /// Only `NoEffect` permits the future live ingress adapter to send a failure status on the
 /// original selected Reply. `Retained` keeps CALLS and any reserved queue row unavailable.
-enum TimerParkFailure {
+pub(crate) enum TimerParkFailure {
     NoEffect(Error),
     Retained(Error),
 }
@@ -1598,7 +1613,7 @@ enum TimerParkFailure {
 /// removes only that reserved row. Any uncertain physical observation leaves both owners held.
 /// The live NtDelayExecution path does not call this until its due and cancellation terminals
 /// are wired to the same CALLS owner.
-unsafe fn park_timer_call(
+pub(crate) unsafe fn park_timer_call(
     caller: Binding,
     placement: PlacementIdentity,
     reply: RootReplyIdentity,
@@ -1732,6 +1747,385 @@ unsafe fn park_timer_call(
             Err(TimerParkFailure::Retained(Error::Retain))
         }
     }
+}
+
+/// The one CALLS row whose timer owner has this exact id. Absent or duplicate rows refuse.
+unsafe fn timer_row_index(id: TimerId) -> Result<usize, Error> {
+    let records = &*core::ptr::addr_of!(CALLS);
+    let mut matches = records.iter().enumerate().filter(|(_, row)| row.as_ref().is_some_and(|row| {
+        row.binding == id.caller()
+            && row.deferred_timer.as_ref().is_some_and(|phase| phase.id() == id)
+    }));
+    let index = matches.next().map(|(index, _)| index).ok_or(Error::Admission)?;
+    if matches.next().is_some() {
+        return Err(Error::Admission);
+    }
+    Ok(index)
+}
+
+/// Fresh observation of the exact timer row. Caller and admission come from CALLS, the Reply
+/// binding from a native query, and the selector from root; the model compares each with the
+/// retained owner. Placement is the owner's copy, as there is no worker route to re-observe.
+unsafe fn observe_timer_call(
+    index: usize,
+    id: TimerId,
+) -> Result<TimerCallObservation<crate::HostedThreadRole>, Error> {
+    let (caller, admission_sequence) = {
+        let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref().ok_or(Error::Admission)?;
+        let sequence = row.call.as_ref()
+            .map_or(row.admission.admission_sequence(), |call| call.admission_sequence());
+        (row.binding, sequence)
+    };
+    let binding = {
+        let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+        crate::spawn_hosts::query_component_reply_binding(caller.tcb, id.reply().cap())
+            .unwrap_or(ReplyBindingObservation::BoundElsewhere)
+    };
+    Ok(TimerCallObservation {
+        caller,
+        placement: id.placement(),
+        reply: id.reply(),
+        admission_sequence,
+        selected_reply: crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed),
+        binding,
+    })
+}
+
+/// Read-only forward scan for a Parked row whose deadline is due. A stale cursor refuses
+/// instead of wrapping to another owner; the later bind re-observes the row.
+pub(crate) unsafe fn next_parked_timer_due_after(
+    after: Option<TimerId>,
+    now: nt_delay_execution::TimeSnapshot,
+) -> Option<TimerId> {
+    let records = &*core::ptr::addr_of!(CALLS);
+    let start = match after {
+        Some(id) => records.iter().position(|row| row.as_ref().is_some_and(|row|
+            row.deferred_timer.as_ref().is_some_and(|phase| phase.id() == id)))? + 1,
+        None => 0,
+    };
+    records[start..].iter().flatten().find_map(|row| {
+        let Some(DeferredTimerPhase::Parked(owner)) = row.deferred_timer.as_ref() else {
+            return None;
+        };
+        (timer_id_matches_call(row, owner.id()) && owner.waiter().deadline.is_due(now))
+            .then_some(owner.id())
+    })
+}
+
+/// Enter the exact due claim of a Parked row and bind it to the caller's table job.
+/// `Err(Admission)` entered no claim: the row stays Parked and its queue row Waiting.
+/// `Err(Retain)` entered the claim but refused the job: the row is retained as Claimed until
+/// `reoffer_timer_due_no_effect` presents the table's no-effect receipt for that job.
+///
+/// # Safety
+/// The executor table must already have bound `job` to this exact hosted Reply and the timer
+/// worker endpoint, and must retain it through a checked no-effect abort or entered terminal.
+pub(crate) unsafe fn bind_timer_due(
+    id: TimerId,
+    job: LiveJobId,
+    now: nt_delay_execution::TimeSnapshot,
+) -> Result<(), Error> {
+    let index = timer_row_index(id)?;
+    let observed = observe_timer_call(index, id)?;
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Admission)?;
+    if !timer_id_matches_call(row, id)
+        || !matches!(row.deferred_timer.as_ref(),
+            Some(DeferredTimerPhase::Parked(owner)) if owner.id() == id)
+    { return Err(Error::Admission); }
+    let Some(DeferredTimerPhase::Parked(owner)) = row.deferred_timer.take() else {
+        return Err(Error::Admission);
+    };
+    let queue = &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE);
+    let replies = crate::wait_reply_pool_ref();
+    let claimed = match owner.begin_due_exact(queue, now, replies, observed) {
+        Ok(claimed) => claimed,
+        Err((_, owner)) => {
+            row.deferred_timer = Some(DeferredTimerPhase::Parked(owner));
+            return Err(Error::Admission);
+        }
+    };
+    match claimed.bind_due_job(queue, replies, observed, job) {
+        Ok(owner) => {
+            row.deferred_timer = Some(DeferredTimerPhase::Due { owner, reply_attempted: false });
+            Ok(())
+        }
+        Err((_, owner)) => {
+            row.deferred_timer = Some(DeferredTimerPhase::Claimed { owner, job });
+            Err(Error::Retain)
+        }
+    }
+}
+
+/// Restore Waiting only with the table's no-effect receipt for the row's exact job, from
+/// Claimed or from a Due row that has not attempted its Reply. A refusal returns the receipt.
+pub(crate) unsafe fn reoffer_timer_due_no_effect(
+    id: TimerId,
+    no_effect: LiveJobNoEffect,
+) -> Result<(), (Error, LiveJobNoEffect)> {
+    let index = match timer_row_index(id) {
+        Ok(index) => index,
+        Err(error) => return Err((error, no_effect)),
+    };
+    let observed = match observe_timer_call(index, id) {
+        Ok(observed) => observed,
+        Err(error) => return Err((error, no_effect)),
+    };
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut() else {
+        return Err((Error::Admission, no_effect));
+    };
+    if !timer_id_matches_call(row, id) {
+        return Err((Error::Admission, no_effect));
+    }
+    let queue = &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE);
+    let replies = crate::wait_reply_pool_ref();
+    match row.deferred_timer.take() {
+        Some(DeferredTimerPhase::Claimed { owner, job }) if owner.id() == id => {
+            let receipt = match TimerUnstartedNoEffect::after_table_abort(
+                id, owner.claim(), job, no_effect,
+            ) {
+                Ok(receipt) => receipt,
+                Err((_, no_effect)) => {
+                    row.deferred_timer = Some(DeferredTimerPhase::Claimed { owner, job });
+                    return Err((Error::Admission, no_effect));
+                }
+            };
+            match owner.reoffer_unstarted_no_effect(queue, replies, observed, receipt) {
+                Ok(parked) => {
+                    row.deferred_timer = Some(DeferredTimerPhase::Parked(parked));
+                    Ok(())
+                }
+                Err((_, owner, receipt)) => {
+                    row.deferred_timer = Some(DeferredTimerPhase::Claimed { owner, job });
+                    Err((Error::Retain, receipt.into_table_no_effect()))
+                }
+            }
+        }
+        Some(DeferredTimerPhase::Due { owner, reply_attempted: false }) if owner.id() == id => {
+            match owner.reoffer_after_no_effect(queue, replies, observed, no_effect) {
+                Ok(parked) => {
+                    row.deferred_timer = Some(DeferredTimerPhase::Parked(parked));
+                    Ok(())
+                }
+                Err((_, owner, no_effect)) => {
+                    row.deferred_timer =
+                        Some(DeferredTimerPhase::Due { owner, reply_attempted: false });
+                    Err((Error::Retain, no_effect))
+                }
+            }
+        }
+        other => {
+            row.deferred_timer = other;
+            Err((Error::Retain, no_effect))
+        }
+    }
+}
+
+/// Send STATUS_SUCCESS on the hosted Reply at most once. The attempt is recorded before the
+/// effect, so a failed or uncertain send is never resent; settlement retries go through
+/// `finish_acknowledged_deferred_timer_reply`.
+pub(crate) unsafe fn reply_deferred_timer(id: TimerId, job: LiveJobId) -> Result<(), Error> {
+    let index = timer_row_index(id)?;
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Admission)?;
+    if !timer_id_matches_call(row, id)
+        || row.root_ingress.is_some()
+        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
+        || crate::wait_reply_pool_ref().state(id.reply()) != Ok(RootReplySlotState::Used)
+    { return Err(Error::Admission); }
+    let Some(DeferredTimerPhase::Due { owner, reply_attempted }) = row.deferred_timer.as_mut()
+    else { return Err(Error::Retain); };
+    if owner.id() != id || owner.job() != job {
+        return Err(Error::Admission);
+    }
+    if *reply_attempted {
+        return Err(Error::Reply);
+    }
+    let call = row.call.as_mut().ok_or(Error::Reply)?;
+    let saved = crate::ipc_message::SavedMessageBuffer::capture();
+    let observation = call
+        .reply_owned(
+            |tcb, reply| crate::spawn_hosts::query_component_reply_binding(tcb, reply),
+            |reply| {
+                *reply_attempted = true;
+                drop(saved);
+                if crate::reply_on(reply, 1, 0, 0, 0, 0) == 0 {
+                    IngressReplyObservation::Acknowledged
+                } else {
+                    IngressReplyObservation::Indeterminate
+                }
+            },
+        )
+        .map_err(|_| Error::Reply)?;
+    if observation != IngressReplyObservation::Acknowledged {
+        return Err(Error::Reply);
+    }
+    finish_acknowledged(row)
+}
+
+/// Settle only a Reply whose single send was positively acknowledged. Never sends.
+pub(crate) unsafe fn finish_acknowledged_deferred_timer_reply(
+    id: TimerId,
+    job: LiveJobId,
+) -> Result<bool, Error> {
+    let index = timer_row_index(id)?;
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Admission)?;
+    let Some(DeferredTimerPhase::Due { owner, reply_attempted: true }) = row.deferred_timer.as_ref()
+    else { return Err(Error::Retain); };
+    if owner.id() != id || owner.job() != job {
+        return Err(Error::Admission);
+    }
+    if row.completion == Some(Completion::Acknowledged) {
+        return Ok(row.recycled.as_ref().is_some_and(|ready| ready.reply() == id.reply().cap()));
+    }
+    if row.completion.is_some()
+        || !row.call.as_ref().is_some_and(|call| {
+            call.reply() == id.reply().cap() && call.is_acknowledged()
+        })
+    { return Ok(false); }
+    finish_acknowledged(row)?;
+    Ok(true)
+}
+
+/// Retire the due queue attempt only with the table's settlement for the exact job, after the
+/// hosted Reply ACK settled. Clears the timer owner and releases the hosted Reply.
+pub(crate) unsafe fn finish_deferred_timer(
+    id: TimerId,
+    settlement: LiveJobSettlement,
+) -> Result<nt_delay_execution::Waiter<TimerId>, (Error, LiveJobSettlement)> {
+    let index = match timer_row_index(id) {
+        Ok(index) => index,
+        Err(error) => return Err((error, settlement)),
+    };
+    let observed = match observe_timer_call(index, id) {
+        Ok(observed) => observed,
+        Err(error) => return Err((error, settlement)),
+    };
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut() else {
+        return Err((Error::Admission, settlement));
+    };
+    if row.completion != Some(Completion::Acknowledged)
+        || row.call.is_some()
+        || !row.recycled.as_ref().is_some_and(|ready| ready.reply() == id.reply().cap())
+        || !matches!(row.deferred_timer.as_ref(),
+            Some(DeferredTimerPhase::Due { owner, reply_attempted: true }) if owner.id() == id)
+    { return Err((Error::Retain, settlement)); }
+    let Some(DeferredTimerPhase::Due { owner, .. }) = row.deferred_timer.take() else {
+        return Err((Error::Retain, settlement));
+    };
+    match owner.finish_after_ack(
+        &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE), crate::wait_reply_pool_ref(),
+        observed, settlement,
+    ) {
+        Ok((_, waiter)) => {
+            row.released = true;
+            Ok(waiter)
+        }
+        Err((_, owner, settlement)) => {
+            row.deferred_timer = Some(DeferredTimerPhase::Due { owner, reply_attempted: true });
+            Err((Error::Retain, settlement))
+        }
+    }
+}
+
+/// Termination cancels only a Waiting timer. A Prepared, Claimed or Due row keeps its owner
+/// (`Err(Retain)`) until its park or worker path settles. Cancelling stays in CALLS through a
+/// refused or uncertain Stop; an entered Stop is never invoked again.
+pub(crate) unsafe fn cancel_parked_timer_for_thread(tcb: u64) -> Result<(), Error> {
+    loop {
+        let candidate = (&*core::ptr::addr_of!(CALLS)).iter().flatten().find_map(|row| {
+            (row.binding.tcb == tcb).then(|| row.deferred_timer.as_ref().map(|phase| phase.id()))
+                .flatten()
+        });
+        let Some(id) = candidate else { return Ok(()); };
+        let index = timer_row_index(id)?;
+        let parked = matches!((&*core::ptr::addr_of!(CALLS))[index].as_ref()
+            .and_then(|row| row.deferred_timer.as_ref()), Some(DeferredTimerPhase::Parked(_)));
+        if parked {
+            let observed = observe_timer_call(index, id)?;
+            let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Retain)?;
+            if !timer_id_matches_call(row, id) { return Err(Error::Retain); }
+            let Some(DeferredTimerPhase::Parked(owner)) = row.deferred_timer.take() else {
+                return Err(Error::Retain);
+            };
+            match owner.begin_cancel_waiting_exact(
+                &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE), crate::wait_reply_pool_ref(),
+                observed,
+            ) {
+                Ok(owner) => row.deferred_timer = Some(DeferredTimerPhase::Cancelling(owner)),
+                Err((_, owner)) => {
+                    row.deferred_timer = Some(DeferredTimerPhase::Parked(owner));
+                    return Err(Error::Retain);
+                }
+            }
+        }
+        let (completion, stop) = {
+            let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref().ok_or(Error::Retain)?;
+            if !matches!(row.deferred_timer.as_ref(),
+                Some(DeferredTimerPhase::Cancelling(owner)) if owner.id() == id)
+            { return Err(Error::Retain); }
+            (row.completion, row.call.as_ref().map(|call| (call.stop_started(), call.is_stopped())))
+        };
+        if completion.is_none() {
+            match stop {
+                Some((_, true)) => {}
+                // An entered Stop without a positive ACK is uncertain and is never replayed.
+                Some((true, false)) | None => return Err(Error::Retain),
+                Some((false, false)) => stop_retained_hosted_call(
+                    id.reply().cap(), tcb, PermittedDeferred::Timer(id),
+                    || crate::tcb_suspend_raw_r(tcb),
+                )?,
+            }
+            cancel_hosted_inner(id.reply().cap(), PermittedDeferred::Timer(id))?;
+        }
+        let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Retain)?;
+        if row.completion != Some(Completion::Cancelled)
+            || !row.recycled.as_ref().is_some_and(|ready| ready.reply() == id.reply().cap())
+        { return Err(Error::Retain); }
+        let Some(DeferredTimerPhase::Cancelling(owner)) = row.deferred_timer.take() else {
+            return Err(Error::Retain);
+        };
+        // Only a Timer-permitted cancel can complete this row, and it requires the Stop ACK.
+        let Some(receipt) = TimerCancelReceipt::after_checked_native_stop_and_cancel(id, true, true)
+        else {
+            row.deferred_timer = Some(DeferredTimerPhase::Cancelling(owner));
+            return Err(Error::Retain);
+        };
+        match owner.finish_after_cancel_ack(&mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE), receipt) {
+            Ok(_) => row.released = true,
+            Err((_, owner, _)) => {
+                row.deferred_timer = Some(DeferredTimerPhase::Cancelling(owner));
+                return Err(Error::Retain);
+            }
+        }
+    }
+}
+
+/// Ticket words for the exact Due row's bound job, before its single Reply attempt. They only
+/// select the row for the private worker; the CALLS owner keeps every authority.
+pub(crate) unsafe fn deferred_timer_ticket(
+    id: TimerId,
+    job: LiveJobId,
+) -> Option<nt_user_host::timer_worker_protocol::PublishedTimerTicket> {
+    let index = timer_row_index(id).ok()?;
+    let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref()?;
+    match row.deferred_timer.as_ref() {
+        Some(DeferredTimerPhase::Due { owner, reply_attempted: false })
+            if owner.id() == id && owner.job() == job && timer_id_matches_call(row, id) =>
+            Some(owner.published_ticket()),
+        _ => None,
+    }
+}
+
+pub(crate) unsafe fn has_deferred_timer_thread(tid: u64) -> bool {
+    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
+        row.deferred_timer.is_some() && row.binding.tid == tid
+    })
+}
+
+pub(crate) unsafe fn has_deferred_timer_process(pi: usize, preserve_tid: Option<u64>) -> bool {
+    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
+        row.deferred_timer.is_some() && row.binding.pi == pi
+            && preserve_tid != Some(row.binding.tid)
+    })
 }
 
 /// Retain the exact delivered Call before changing the root selector. The row itself is the
@@ -3324,6 +3718,34 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
     Ok(None)
 }
 
+/// The deferred owner, if any, that authorizes Stop/cancel of a retained Call. A row held by a
+/// deferred processor or timer phase refuses every other caller, so only the exact owner of
+/// its cancellation phase may stop or cancel it.
+#[derive(Clone, Copy)]
+enum PermittedDeferred {
+    None,
+    Processor(ProcessorDeferredTicket),
+    Timer(TimerId),
+}
+
+impl PermittedDeferred {
+    fn admit(self, row: &HostedCall) -> Result<(), Error> {
+        match self {
+            Self::Processor(ticket) if matches!(row.deferred_processor.as_ref(),
+                Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
+                && processor_ticket_matches_call(row, ticket) => Ok(()),
+            Self::Processor(_) => Err(Error::Admission),
+            Self::Timer(id) if matches!(row.deferred_timer.as_ref(),
+                Some(DeferredTimerPhase::Cancelling(owner)) if owner.id() == id)
+                && timer_id_matches_call(row, id) => Ok(()),
+            Self::Timer(_) => Err(Error::Admission),
+            Self::None if row.deferred_processor.is_some() || row.deferred_timer.is_some() =>
+                Err(Error::Retain),
+            Self::None => Ok(()),
+        }
+    }
+}
+
 /// Stop one retained physical Call. The semantic process layout may already be retired, so
 /// Authenticate its immutable admission key. A new Stop also requires the Reply still bound
 /// to the exact TCB; a prior acknowledged Stop carries its own proof after Suspend unlinks it.
@@ -3331,7 +3753,7 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
 unsafe fn stop_retained_hosted_call(
     reply: u64,
     tcb: u64,
-    permitted_processor: Option<ProcessorDeferredTicket>,
+    permitted: PermittedDeferred,
     invoke: impl FnOnce() -> u64,
 ) -> Result<(), Error> {
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))
@@ -3339,14 +3761,7 @@ unsafe fn stop_retained_hosted_call(
         .filter_map(Option::as_mut)
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .ok_or(Error::Reply)?;
-    match permitted_processor {
-        Some(ticket) if matches!(row.deferred_processor.as_ref(),
-            Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
-            && processor_ticket_matches_call(row, ticket) => {}
-        Some(_) => return Err(Error::Admission),
-        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
-        None => {}
-    }
+    permitted.admit(row)?;
     let call = row.call.as_ref().ok_or(Error::Reply)?;
     let admission = call.admission_key();
     if row.binding.tcb != tcb
@@ -3401,7 +3816,7 @@ pub(crate) unsafe fn stop_hosted_caller(
             })
             .then_some(Ok(()));
     };
-    Some(stop_retained_hosted_call(reply, tcb, None, invoke))
+    Some(stop_retained_hosted_call(reply, tcb, PermittedDeferred::None, invoke))
 }
 
 /// Containment stops the exact retained sender before cancelling its Call, without destroying
@@ -3416,7 +3831,8 @@ pub(crate) unsafe fn stop_and_cancel_hosted(reply: u64) -> Result<(), Error> {
         .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
         .map(|row| row.binding)
         .ok_or(Error::Reply)?;
-    stop_retained_hosted_call(reply, binding.tcb, None, || crate::tcb_suspend_raw_r(binding.tcb))?;
+    stop_retained_hosted_call(reply, binding.tcb, PermittedDeferred::None,
+        || crate::tcb_suspend_raw_r(binding.tcb))?;
     cancel_hosted(reply)
 }
 
@@ -3459,19 +3875,19 @@ pub(crate) unsafe fn cancel_parked_processor_for_thread(tcb: u64) -> Result<(), 
                 return Err(Error::Retain);
             }
         }
-        stop_retained_hosted_call(ticket.reply.cap(), tcb, Some(ticket),
+        stop_retained_hosted_call(ticket.reply.cap(), tcb, PermittedDeferred::Processor(ticket),
             || crate::tcb_suspend_raw_r(tcb))?;
-        cancel_hosted_inner(ticket.reply.cap(), Some(ticket))?;
+        cancel_hosted_inner(ticket.reply.cap(), PermittedDeferred::Processor(ticket))?;
     }
 }
 
 pub(crate) unsafe fn cancel_hosted(reply: u64) -> Result<(), Error> {
-    cancel_hosted_inner(reply, None)
+    cancel_hosted_inner(reply, PermittedDeferred::None)
 }
 
 unsafe fn cancel_hosted_inner(
     reply: u64,
-    permitted_processor: Option<ProcessorDeferredTicket>,
+    permitted: PermittedDeferred,
 ) -> Result<(), Error> {
     let records = &mut *core::ptr::addr_of_mut!(CALLS);
     let index = records
@@ -3487,14 +3903,7 @@ unsafe fn cancel_hosted_inner(
         })
         .ok_or(Error::Reply)?;
     let row = records[index].as_mut().expect("retained external Call");
-    match permitted_processor {
-        Some(ticket) if matches!(row.deferred_processor.as_ref(),
-            Some(DeferredProcessorPhase::Cancelling { ticket: held, .. }) if *held == ticket)
-            && processor_ticket_matches_call(row, ticket) => {}
-        Some(_) => return Err(Error::Admission),
-        None if row.deferred_processor.is_some() || row.deferred_timer.is_some() => return Err(Error::Retain),
-        None => {}
-    }
+    permitted.admit(row)?;
     if let Some(completion) = row.completion {
         if completion != Completion::Cancelled {
             return Err(Error::Retirement);
@@ -3504,7 +3913,7 @@ unsafe fn cancel_hosted_inner(
     let owner = owner();
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let stopped = row.call.as_ref().is_some_and(ExternalIngress::is_stopped);
-    if permitted_processor.is_some() && !stopped { return Err(Error::Retain); }
+    if !matches!(permitted, PermittedDeferred::None) && !stopped { return Err(Error::Retain); }
     let cancellations = &mut *core::ptr::addr_of_mut!(CANCELLATIONS);
     {
         let _durable = crate::allocator::enter_durable();
@@ -3525,22 +3934,25 @@ unsafe fn cancel_hosted_inner(
     row.recycled = Some(ready);
     row.completion = Some(Completion::Cancelled);
     // Queued Calls were never handed to a legacy semantic owner.
-    if let Some(ticket) = permitted_processor {
-        // The move-only model owner was retained until the physical Stop and checked
-        // cancellation settled. The caller can no longer enter a private worker Call.
-        let Some(DeferredProcessorPhase::Cancelling { ticket: held, owner }) =
-            row.deferred_processor.take() else { return Err(Error::Retain); };
-        if held != ticket || owner.reply() != ticket.reply {
-            row.deferred_processor = Some(DeferredProcessorPhase::Cancelling { ticket: held, owner });
-            return Err(Error::Retain);
+    match permitted {
+        PermittedDeferred::Processor(ticket) => {
+            // The move-only model owner was retained until the physical Stop and checked
+            // cancellation settled. The caller can no longer enter a private worker Call.
+            let Some(DeferredProcessorPhase::Cancelling { ticket: held, owner }) =
+                row.deferred_processor.take() else { return Err(Error::Retain); };
+            if held != ticket || owner.reply() != ticket.reply {
+                row.deferred_processor = Some(DeferredProcessorPhase::Cancelling { ticket: held, owner });
+                return Err(Error::Retain);
+            }
+            if let Err((_, owner)) = owner.after_checked_native_cancel(stopped, true) {
+                row.deferred_processor = Some(DeferredProcessorPhase::Cancelling { ticket, owner });
+                return Err(Error::Retain);
+            }
+            row.released = true;
         }
-        if let Err((_, owner)) = owner.after_checked_native_cancel(stopped, true) {
-            row.deferred_processor = Some(DeferredProcessorPhase::Cancelling { ticket, owner });
-            return Err(Error::Retain);
-        }
-        row.released = true;
-    } else {
-        row.released = !row.delivered;
+        // The timer owner retires its queue row from this Cancelled completion, then releases.
+        PermittedDeferred::Timer(_) => {}
+        PermittedDeferred::None => row.released = !row.delivered,
     }
     Ok(())
 }

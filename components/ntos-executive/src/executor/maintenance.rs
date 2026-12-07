@@ -300,6 +300,23 @@ pub(super) unsafe fn maintain(
             }
         }
     }
+    // Top level only: at most one due CALLS timer enters the slot-2 worker per turn. The
+    // newer delivered Call keeps its selected Reply and IPC buffer throughout.
+    #[cfg(feature = "executor-processor-number-route")]
+    {
+        let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
+        if !owner.is_null() {
+            crate::ipc_message::preserving_received(|| unsafe {
+                let owner = &mut *owner;
+                owner.reconcile_active_timer_call(&mut nt_handler);
+                if let Some(id) = crate::spawn_hosts::shared_ingress::owner::runtime
+                    ::next_parked_timer_due_after(None, crate::nt_time_snapshot())
+                {
+                    let _ = owner.drive_due_timer_call(&mut nt_handler, id);
+                }
+            });
+        }
+    }
     // A selected child is serviced before unrelated work can enter the held provider or
     // change its attachment. Its ordinary fault handler still performs fresh admission.
     let ingress;
