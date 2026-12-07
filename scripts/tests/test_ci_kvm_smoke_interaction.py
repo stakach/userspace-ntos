@@ -805,7 +805,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 clock=lambda: clock[0], checks={
                     gate: (lambda name, gate=gate: proof(name, gate))
                     for gate in ("start-menu", "search-focus",
-                                 "command-prompt-search", "command-prompt")},
+                                 "command-prompt-search", "command-prompt", "ver")},
                 cursor_probe=lambda _before, after, target:
                     CursorProof(target, after, "fresh-arrow-sha", (11, 21), 110),
                 text_cursor_probe=lambda before, prior, after, target:
@@ -1040,7 +1040,7 @@ class ParseScriptTests(unittest.TestCase):
         # still absent; 45425894277 had a visible menu after a 60 s settle.
         self.assertEqual(script.steps[2].wait_seconds, 60.0)
         self.assertEqual([step.readiness_poll_seconds for step in script.steps],
-                         [None, None, 2.0, 1.5, 2.0, 4.0, None])
+                         [None, None, 2.0, 1.5, 2.0, 4.0, 4.0])
         # A ready console screenshot is required after the measured click.
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",

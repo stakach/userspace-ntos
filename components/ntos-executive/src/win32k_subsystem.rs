@@ -19168,18 +19168,14 @@ unsafe fn dispatch_ssn_with_job_atom_namespace(
         session = WIN32K_SESSION_ATOM_TABLE.load(Ordering::Acquire);
     }
     if session == 0 {
-        return Win32kSsnOutcome::without_handler(
-            nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES as u64,
-        );
+        return Win32kSsnOutcome::not_entered(nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES, owner);
     }
 
     let policy = win32_job_ui_policy();
     let restrictions = policy.restrictions_for_process(process);
     let selected = if restrictions & nt_win32k_job::JOB_OBJECT_UILIMIT_GLOBALATOMS != 0 {
         let Some(table) = policy.private_atom_table_for_process(process) else {
-            return Win32kSsnOutcome::without_handler(
-                nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES as u64,
-            );
+            return Win32kSsnOutcome::not_entered(nt_win32k_job::STATUS_INSUFFICIENT_RESOURCES, owner);
         };
         table
     } else {
@@ -19290,8 +19286,15 @@ struct Win32kSsnOutcome {
 }
 
 impl Win32kSsnOutcome {
-    const fn without_handler(result: u64) -> Self {
-        Self { result, handler_return: None }
+    /// The service was refused before its handler was entered. The refusal is published for
+    /// the exact page like a handler return, so the executive can settle the call with this
+    /// status instead of treating its missing handler value as an uncertain effect.
+    fn not_entered(status: u32, owner: Option<nt_user_callback::ProviderPageIdentity>) -> Self {
+        Self {
+            result: u64::from(status),
+            handler_return: owner.and_then(|owner|
+                nt_user_callback::RetainedHandlerReturn::not_entered(owner, status).ok()),
+        }
     }
 
     fn from_foreign_handler(
@@ -19366,31 +19369,31 @@ unsafe fn dispatch_ssn(
     let base = read_volatile((WIN32K_SHARED_VADDR + SH_SSDT_BASE) as *const u64);
     let count = read_volatile((WIN32K_SHARED_VADDR + SH_SSDT_COUNT) as *const u32) as u64;
     if base == 0 || ssn < WIN32K_SERVICE_BASE {
-        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
+        return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     }
     let idx = ssn - WIN32K_SERVICE_BASE;
     if count != 0 && idx >= count {
-        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
+        return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     }
     let handler = read_volatile((base + idx * 8) as *const u64);
     if handler == 0 {
-        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
+        return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     }
     // Reconstruct a genuine N-arg win64 call using the arity win32k registered through
     // KeAddSystemServiceTable's SSPT/KiArgumentTable. Real client syscalls read stack args from the
     // attached caller stack; executive-originated calls must stage enough explicit args up front.
     let Some(nargs) = registered_win32k_provider_argc(ssn) else {
-        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
+        return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     };
     if nargs > WIN32K_MAX_SERVICE_ARGS {
-        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
+        return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     }
     let sh = WIN32K_SHARED_VADDR;
     let request_client_pi = read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64);
     // Fail the caller exactly as NT's service entry does when its stack tail is not user
     // memory or was not staged, rather than letting this component fault on its behalf.
     if let Err(status) = tail.admit(nargs) {
-        return Win32kSsnOutcome::without_handler(status as u32 as u64);
+        return Win32kSsnOutcome::not_entered(status as u32, owner);
     }
        // ★ BATCH 46 diagnose — winlogon's SwitchDesktop paint short-circuit. Read the two gates BEFORE the
        // handler runs: (1) gpdeskInputDesktop (if it already == the target desktop, win32k's SwitchDesktop
@@ -19425,17 +19428,17 @@ unsafe fn dispatch_ssn(
         WIN32K_EXPLORER_SETWNDPROC_CLIENT_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     if nargs > 16 {
-        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
+        return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     }
     let boundary = read_volatile(WIN32K_SEH_FOREIGN_CALL16_VA as *const u64);
     if boundary == 0 {
-        return Win32kSsnOutcome::without_handler(STATUS_INVALID_SYSTEM_SERVICE);
+        return Win32kSsnOutcome::not_entered(STATUS_INVALID_SYSTEM_SERVICE as u32, owner);
     }
     let mut args = [0u64; 16];
     args[..4].copy_from_slice(&[a0, a1, a2, a3]);
     for index in 4..nargs {
         let Some(value) = request_argument(tail, index) else {
-            return Win32kSsnOutcome::without_handler(STATUS_INVALID_PARAMETER);
+            return Win32kSsnOutcome::not_entered(STATUS_INVALID_PARAMETER as u32, owner);
         };
         args[index as usize] = value;
     }

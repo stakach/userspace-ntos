@@ -39,8 +39,22 @@ impl RetainedHandlerReturn {
                 owner,
                 receipt: Some(receipt),
             }),
-            DispatchReturn::Refused(_) => Err(DispatchReturnError::InvalidDisposition),
+            DispatchReturn::Refused(_) | DispatchReturn::NotEntered(_) => {
+                Err(DispatchReturnError::InvalidDisposition)
+            }
         }
+    }
+
+    /// The provider refused this dispatch before entering its handler. The refusal is
+    /// published under the same exact-page rule as a handler return.
+    pub fn not_entered(owner: ProviderPageIdentity, status: u32) -> Result<Self, DispatchReturnError> {
+        if owner.dispatch_id == 0 || owner.provider_generation == 0 {
+            return Err(DispatchReturnError::Correlation);
+        }
+        Ok(Self {
+            owner,
+            receipt: Some(DispatchReturnReceipt::not_entered(owner.dispatch_id, owner.ssn, status)),
+        })
     }
 
     /// Consume only after the exact parent page is current again. A nested child or a changed
@@ -135,5 +149,30 @@ mod tests {
         };
         let (mut saved, receipt) = returned(owner);
         assert_eq!(saved.take_for_terminal_page(owner), Some(receipt));
+    }
+}
+
+#[cfg(test)]
+mod not_entered_tests {
+    use super::*;
+
+    #[test]
+    fn a_never_entered_dispatch_publishes_its_refusal_once_on_its_own_page() {
+        let owner = ProviderPageIdentity {
+            dispatch_id: 42145, ssn: 0x11d9, client_pi: 24, process_id: 612,
+            process_generation: 3, thread_id: 668, client_badge: 0x51,
+            provider_domain: 9, provider_generation: 4,
+        };
+        let mut saved = RetainedHandlerReturn::not_entered(owner, 0xC000_000D).unwrap();
+        let child = ProviderPageIdentity { dispatch_id: owner.dispatch_id + 1, ..owner };
+        assert_eq!(saved.take_for_terminal_page(child), None);
+        let receipt = saved.take_for_terminal_page(owner).unwrap();
+        assert_eq!(
+            receipt.authenticate(owner.dispatch_id, owner.ssn, 0xC000_000D, true),
+            Ok(DispatchReturn::NotEntered(0xC000_000D)),
+        );
+        assert_eq!(saved.take_for_terminal_page(owner), None, "publication is one-shot");
+        assert!(RetainedHandlerReturn::not_entered(
+            ProviderPageIdentity { dispatch_id: 0, ..owner }, 1).is_err());
     }
 }

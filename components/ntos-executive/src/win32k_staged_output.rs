@@ -416,6 +416,15 @@ pub(crate) unsafe fn copy_back_completed(
         trace_refusal(b"quarantined");
         return CompletedEffect::Uncertain;
     }
+    // The provider refused this service before its handler: it never wrote a stage, so the
+    // caller receives the refusal status and the captured plan is discarded unwritten.
+    if returned.is_some_and(|returned| {
+        matches!(returned, nt_user_callback::DispatchReturn::NotEntered(_))
+            && returned.completes(result)
+    }) {
+        parked().discard(dispatch_id);
+        return CompletedEffect::Settled;
+    }
     // A scalar status alone is not proof that this provider lane returned. Do not enter a
     // caller write until its physical completion receipt matches the value being copied.
     if returned.and_then(nt_user_callback::DispatchReturn::handler_value) != Some(result) {

@@ -1,0 +1,27 @@
+{
+  "run_id": 47830493355,
+  "artifact_url": "https://github.com/stakach/userspace-ntos/actions/runs/47830493355",
+  "boot": 1,
+  "source_size": [
+    1024,
+    768
+  ],
+  "crop": [
+    0,
+    40,
+    1024,
+    260
+  ],
+  "frames": {
+    "early": {
+      "source_file": "native-kvm-interact-boot1/native-kvm-interact-07-ver-rearm-1.ppm",
+      "source_sha256": "0b5f115b9b7db25f07e1661e6f1506712b38f2f88048dd302d1d2f7d86df950f",
+      "crop_sha256": "de3a2eca9d3e8255d1103a068a2ed943f0eaaa4623efed44de0753e0e6b30ca9"
+    },
+    "late": {
+      "source_file": "native-kvm-smoke-boot1.ppm",
+      "source_sha256": "29c47471611d9c4f87bcb2dc10c54ffa582d9c172f998b8ac456f797480c1ac4",
+      "crop_sha256": "b9e5ef195a0a6b12aa3a865d4cd4b7e17526b9e1692b6306c0947bd63ef3e2ee"
+    }
+  }
+}

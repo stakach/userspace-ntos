@@ -701,8 +701,8 @@ unsafe fn process_output(
                 || terminal.callback.is_some()
                 || exact.is_none_or(|identity| identity.client !=
                 win32k_glue::shared_page_client_identity(client))
-                || dispatch.dispatch_return.and_then(nt_user_callback::DispatchReturn::handler_value)
-                    != Some(dispatch.status)
+                || !dispatch.dispatch_return
+                    .is_some_and(|returned| returned.completes(dispatch.status))
                 || !win32k_staged_output::can_discard_abandoned(context.dispatch_id)
                 || win32k_arg_capture::can_complete_dispatch(
                     context.dispatch_id, exact, dispatch.dispatch_return, dispatch.status,
