@@ -58,3 +58,28 @@ fn settled_output_cannot_restart_without_authenticated_handler_return() {
         );
     }
 }
+
+/// #670: explorer's NtGdiGetTextExtentExW was refused by the provider before its handler ran
+/// (STATUS_INVALID_PARAMETER). Nothing was written, so the caller receives that status.
+#[test]
+fn a_dispatch_the_provider_never_entered_completes_with_its_status() {
+    const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+    assert_eq!(
+        decide_completed_callback(
+            0x11d9,
+            u64::from(STATUS_INVALID_PARAMETER),
+            Some(DispatchReturn::NotEntered(STATUS_INVALID_PARAMETER)),
+            CompletedEffect::Settled,
+        ),
+        CompletedCallbackAction::RestartUnchanged,
+    );
+    // The receipt must name the delivered status, and an uncertain output still retains.
+    assert_eq!(
+        decide_completed_callback(0x11d9, 1, Some(DispatchReturn::NotEntered(2)), CompletedEffect::Settled),
+        CompletedCallbackAction::Quarantine,
+    );
+    assert_eq!(
+        decide_completed_callback(0x11d9, 2, Some(DispatchReturn::NotEntered(2)), CompletedEffect::Uncertain),
+        CompletedCallbackAction::Quarantine,
+    );
+}

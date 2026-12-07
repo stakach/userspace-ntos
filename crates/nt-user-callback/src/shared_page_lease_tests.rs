@@ -994,3 +994,31 @@ fn a_root_reservation_is_visible_until_promoted_or_cancelled() {
     assert_eq!(page.promote(reserved, owner), Ok(()));
     assert_eq!(page.reservation(), None);
 }
+
+/// #670: an SSDT dispatch the provider refused before its handler leaves nothing on the page.
+/// Its exact not-entered receipt frees the page; holding it would stop every later win32k call.
+#[test]
+fn a_never_entered_service_dispatch_releases_the_shared_page() {
+    let owner = identity(0xb0a, 1);
+    let stranger = identity(0xb0b, 1);
+    let status = 0xC000_000Du32;
+    let settlement = completed_pump_page_settlement(
+        SharedPageTerminalContract::HandlerReturn,
+        Some(DispatchReturnReceipt::not_entered(owner.dispatch.dispatch_id, owner.dispatch.ssn, status)),
+        owner.dispatch.dispatch_id, owner.dispatch.ssn, u64::from(status), true,
+    );
+    assert_eq!(settlement, SharedPagePumpSettlement::Completed);
+    let mut page = SharedPageAuthority::<1>::new();
+    page.enter(owner, ()).unwrap_or_else(|_| panic!("entry"));
+    page.settle(owner, settlement).unwrap();
+    page.enter(stranger, ()).unwrap_or_else(|_| panic!("the next dispatch may use the page"));
+    // A receipt for another dispatch still proves nothing.
+    assert_eq!(
+        completed_pump_page_settlement(
+            SharedPageTerminalContract::HandlerReturn,
+            Some(DispatchReturnReceipt::not_entered(stranger.dispatch.dispatch_id, owner.dispatch.ssn, status)),
+            owner.dispatch.dispatch_id, owner.dispatch.ssn, u64::from(status), true,
+        ),
+        SharedPagePumpSettlement::Retained,
+    );
+}
