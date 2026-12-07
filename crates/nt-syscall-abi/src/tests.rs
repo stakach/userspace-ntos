@@ -631,3 +631,39 @@ fn ntdll_create_user_process_composition_has_a_private_handle_list_service() {
     assert_eq!(exact_argc_of("NtCreateProcessExWithHandleList"), Some(11));
     assert_eq!(ssn_of("ZwCreateProcessExWithHandleList"), Some(0x30c));
 }
+
+#[test]
+fn unimplemented_alpc_services_report_not_supported() {
+    let disconnect = ssn_of("NtAlpcDisconnectPort").unwrap();
+    assert_eq!(unregistered_service_status(disconnect as u64), STATUS_NOT_SUPPORTED);
+    assert_eq!(
+        unregistered_service_status(ssn_of("ZwAlpcCancelMessage").unwrap() as u64),
+        STATUS_NOT_SUPPORTED
+    );
+    // The four routed ALPC services and numbers with no service are not affected.
+    for name in ["NtAlpcCreatePort", "NtAlpcSendWaitReceivePort"] {
+        assert_eq!(
+            unregistered_service_status(ssn_of(name).unwrap() as u64),
+            STATUS_INVALID_SYSTEM_SERVICE
+        );
+    }
+    assert_eq!(unregistered_service_status(0xfff), STATUS_INVALID_SYSTEM_SERVICE);
+    assert_eq!(unregistered_service_status(u64::MAX), STATUS_INVALID_SYSTEM_SERVICE);
+}
+
+#[test]
+fn every_unsupported_alpc_service_is_an_unrouted_alpc_export() {
+    assert_eq!(UNSUPPORTED_ALPC_SERVICES.len(), 19);
+    for (index, name) in UNSUPPORTED_ALPC_SERVICES.iter().enumerate() {
+        assert!(name.starts_with("NtAlpc"), "{name}");
+        let ssn = ssn_of(name).unwrap_or_else(|| panic!("{name} has no service number"));
+        assert!(
+            UNSUPPORTED_ALPC_SERVICES[..index].iter().all(|other| ssn_of(other) != Some(ssn)),
+            "{name} repeats a number"
+        );
+        assert_eq!(NativeAlpcService::from_call(ssn as u64, true), None, "{name} is routed");
+    }
+    // Every native ALPC export is either routed or explicitly unsupported.
+    let exported = NT_SYSCALLS.iter().filter(|entry| entry.name.starts_with("NtAlpc")).count();
+    assert_eq!(exported, UNSUPPORTED_ALPC_SERVICES.len() + 4);
+}

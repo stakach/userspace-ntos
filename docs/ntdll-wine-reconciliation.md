@@ -16,10 +16,10 @@ source on every parse:
 |---|---|---|
 | `planned` | ABI and contract known; the name is absent. | none (`-`) |
 | `blocked-abi` | No NT5, ReactOS, or Wine reference establishes a safe signature; the name stays absent. | none (`-`) |
-| `implemented` | Real behaviour pinned by host tests. | `test:<path>::<fn>` naming a `#[test]` in a root-workspace member (never the DLL crate or a bare-metal component); the export must not be a stub body or stub macro. A kernel `Nt*` row also cites `service:<Name>` (an executive `NativeService::<Name>` arm that is not the `STATUS_NOT_IMPLEMENTED` arm) or `trap-override:<fn>` (a user-mode `define_stub_arity!` body). |
+| `implemented` | Real behaviour pinned by host tests. | `test:<path>::<fn>` naming a `#[test]` in a root-workspace member (never the DLL crate or a bare-metal component); the export must not be a stub body or stub macro. A kernel `Nt*` row also cites `service:<Name>` (an executive `NativeService::<Name>` arm that is not the `STATUS_NOT_IMPLEMENTED` arm) `trap-override:<fn>` (a user-mode `define_stub_arity!` body), or `native-route:<Variant>` (a `NativeAlpcService` that `nt-syscall-abi` routes before the service table). |
 | `alias` | A `Zw*` export of an `implemented` `Nt*` row. | none; the built PE must share the target RVA or tail-jump to it. |
 | `exported-untested` | Real behaviour with no qualifying host test yet. | `source:<file>` that defines the export. |
-| `exported-unsupported` | Exported, but only reports an unsupported operation. | `<mechanism>:<reason>`: `stub-body` (the body reduces to `STATUS_NOT_IMPLEMENTED`/`STATUS_NOT_SUPPORTED`, returned or raised, NULL, EOF, or a void no-op, after argument discards and null-guarded output clears), `stub-macro` (the generating macro's body reduces the same way), `no-executive-service` (an unmodified trap stub with no `NativeService`, so `STATUS_INVALID_SYSTEM_SERVICE`), `executive-not-implemented` (the executive arm returns `STATUS_NOT_IMPLEMENTED`), or `alias-of-unsupported` (the `Zw*` of such an `Nt*` row). |
+| `exported-unsupported` | Exported, but only reports an unsupported operation. | `<mechanism>:<reason>`: `stub-body` (the body reduces to `STATUS_NOT_IMPLEMENTED`/`STATUS_NOT_SUPPORTED`, returned or raised, NULL, EOF, or a void no-op, after argument discards and null-guarded output clears), `stub-macro` (the generating macro's body reduces the same way), `no-executive-service` (an unmodified trap stub with no `NativeService`, so `STATUS_INVALID_SYSTEM_SERVICE`), `executive-not-implemented` (the executive arm returns `STATUS_NOT_IMPLEMENTED`), `unsupported-service` (listed in `nt-syscall-abi`'s `UNSUPPORTED_ALPC_SERVICES`, which the dispatcher answers with `STATUS_NOT_SUPPORTED`), or `alias-of-unsupported` (the `Zw*` of such an `Nt*` row). |
 
 Every exported state requires the built PE to contain executable code or writable non-executable
 data of the cataloged shape, rejects forwarders, and preserves every exported alias by a shared RVA
@@ -75,7 +75,7 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-07): 347 of the 372 baseline names are exported and 25 remain absent. The
-ledger records 124 implemented, 13 alias, 61 exported-untested, 149 exported-unsupported, 19 planned,
+ledger records 128 implemented, 17 alias, 61 exported-untested, 141 exported-unsupported, 19 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
@@ -89,7 +89,7 @@ Group notes below describe behaviour; the catalog state is authoritative for tes
 | `K-io` | 6 | Cancellation selects real live IRPs by file/thread/IOSB and drains the selection before return. DeleteFile uses open-for-delete and filesystem share/disposition rules. FlushBuffersFileEx validates flag-specific input. IOCP Ex calls preserve packet order, counts, timeout/APC behavior, and reserve-object consumption. |
 | `K-config` | 9 | Multi-key notification and multi-value query use one coherent registry snapshot. QueryMultipleValueKey owns buffer length in/out, offsets, types, and required length. Rename is atomic under one parent. The first SetInformationKey slice supports exact-size `KeyWriteTimeInformation` and `KeyUserFlagsInformation`; other classes return `STATUS_INVALID_INFO_CLASS`. Transacted calls wait for a real config/KTM transaction view. |
 | `K-lpc` | 3 | Read/WriteRequestData validate port, message/client provenance, data-info index, bounds, and cross-process copy. ReplyWaitReceivePortEx combines reply and receive in order and honors timeout without consuming an unrelated message. |
-| `K-alpc` | 6 | Typed ALPC ports retain immutable sender/message provenance, connection attributes, security QoS, timeout/cancel state, and disconnect wakeups. Connect/accept/send/receive never fall back to classic LPC. |
+| `K-alpc` | 6 | Create, connect, accept and send/wait/receive are implemented: our ntdll calls them on `ALPC_SSN_BASE` (0x700), native ingress routes them to the port service before the service table, and they share the classic-LPC port core without ever falling back to LPC. The 19 other ALPC services (DisconnectPort and ImpersonateClientOfPort among the cataloged six) are reserved services the dispatcher answers with `STATUS_NOT_SUPPORTED` until each lands (#657). |
 | `K-nls` | 2 | Initialize maps authoritative system NLS data and returns base/default LCID/size. Section lookup caches the requested real type/id mapping and reports unknown types or IDs exactly. |
 | `K-time` | 6 | UUID allocation persists monotonic time/sequence/node state. Timer query supports only exact-size `TimerBasicInformation`. Resolution calls expose actual scheduler increments, maintain per-process requests, and recompute global resolution; a clearing process with no request gets `STATUS_TIMER_RESOLUTION_NOT_SET`. Profiling and auxiliary-counter conversion must affect real clock domains or return a defined unsupported status. |
 | `K-system` | 6 | CurrentProcessorNumber reports the current logical CPU. Initial SystemInformationEx classes are logical-processor relationships, CPU sets, idle cycles, and supported architectures with class-specific length failures. Firmware query uses the real platform store. Debug requires privilege and per-command sizes. ETW/trace needs real session/event state and never drops work with success. |
@@ -117,8 +117,9 @@ Twenty-seven names retain their ReactOS `sysfuncs.lst` SSNs:
 
 `NtCreateThreadEx` already has argc 11 and an executive mechanism, but the self-test-private SSN
 `0xA5` collides with the fixed ReactOS table and must be retired. Allocate public post-ReactOS
-services from a named project extension range. The six ALPC services use the separately reserved
-`0x1000` range only when direct marshalling is complete. Never reuse Wine ordinals.
+services from a named project extension range. The routed ALPC services use the separately
+reserved `ALPC_SSN_BASE` range (0x700), below the 0x1000 win32k shadow table. Never reuse Wine
+ordinals.
 
 Strongest local sources are NT5 timer/mutant/config/LPC implementations, ReactOS
 `ntoskrnl/sysfuncs.lst` and typed prototypes, and Wine's newer API tests. ReactOS registry, x64 LDT,

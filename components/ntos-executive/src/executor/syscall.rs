@@ -1079,8 +1079,9 @@ pub(super) unsafe fn syscall(
         loop_syscall_win32k::syscall_win32k_route(lp, ev, &call, &mut sc)?;
     } else {
         // SSNs absent from the registered native table are complete dispatcher decisions:
-        // the NT syscall layer rejects them instead of treating them as missing kernel code.
-        sc.result = nt_syscall::STATUS_INVALID_SYSTEM_SERVICE as u64;
+        // a reserved service whose semantics are not implemented reports NOT_SUPPORTED, any
+        // other number INVALID_SYSTEM_SERVICE. Neither is treated as missing kernel code.
+        sc.result = nt_syscall_abi::unregistered_service_status(lp.msg.m0) as u64;
         nt_handler.trace_process_creation_failure(lp.msg.m0, sc.result, pi, current_tid, &[]);
     }
     return loop_syscall_tail::syscall_tail(lp, ev, &call, &mut sc);

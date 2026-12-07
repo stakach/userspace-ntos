@@ -1891,5 +1891,48 @@ pub fn name_of(ssn: u32) -> Option<&'static str> {
     NT_SYSCALLS.iter().find(|e| e.ssn == ssn).map(|e| e.name)
 }
 
+/// `STATUS_INVALID_SYSTEM_SERVICE`: no service exists at this number.
+pub const STATUS_INVALID_SYSTEM_SERVICE: u32 = 0xC000_001C;
+/// `STATUS_NOT_SUPPORTED`: the service exists, but its NT semantics are not implemented.
+pub const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
+
+/// Native ALPC exports whose NT semantics are not implemented yet (#657). They are real
+/// services with reserved numbers, so a call reports `STATUS_NOT_SUPPORTED`, not a missing
+/// service.
+pub const UNSUPPORTED_ALPC_SERVICES: &[&str] = &[
+    "NtAlpcCancelMessage",
+    "NtAlpcConnectPortEx",
+    "NtAlpcCreatePortSection",
+    "NtAlpcCreateResourceReserve",
+    "NtAlpcCreateSectionView",
+    "NtAlpcCreateSecurityContext",
+    "NtAlpcDeletePortSection",
+    "NtAlpcDeleteResourceReserve",
+    "NtAlpcDeleteSectionView",
+    "NtAlpcDeleteSecurityContext",
+    "NtAlpcDisconnectPort",
+    "NtAlpcImpersonateClientContainerOfPort",
+    "NtAlpcImpersonateClientOfPort",
+    "NtAlpcOpenSenderProcess",
+    "NtAlpcOpenSenderThread",
+    "NtAlpcQueryInformation",
+    "NtAlpcQueryInformationMessage",
+    "NtAlpcRevokeSecurityContext",
+    "NtAlpcSetInformation",
+];
+
+/// The status of a call whose number reached no registered or routed service.
+pub fn unregistered_service_status(ssn: u64) -> u32 {
+    let unsupported = u32::try_from(ssn)
+        .ok()
+        .and_then(name_of)
+        .is_some_and(|name| UNSUPPORTED_ALPC_SERVICES.contains(&name));
+    if unsupported {
+        STATUS_NOT_SUPPORTED
+    } else {
+        STATUS_INVALID_SYSTEM_SERVICE
+    }
+}
+
 #[cfg(test)]
 mod tests;
