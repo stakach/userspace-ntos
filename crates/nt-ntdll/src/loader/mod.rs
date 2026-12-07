@@ -40,6 +40,7 @@ pub mod module;
 pub mod notification;
 pub mod order;
 pub mod peb;
+pub mod process_tls;
 pub mod reference_graph;
 pub mod resolve;
 pub mod shim_engine;
