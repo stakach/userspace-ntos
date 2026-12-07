@@ -36,9 +36,33 @@ fn type_is(ty: &syn::Type, name: &str) -> bool {
 
 #[derive(Default)]
 struct ConstructionCalls {
-    executor_capacity: Vec<u64>,
-    private_reply_capacity: Vec<u64>,
+    executor_capacity: Vec<String>,
+    private_reply_capacity: Vec<String>,
     role_slots: Vec<String>,
+}
+
+/// A capacity argument as written: an integer, a constant, or their sum.
+fn capacity_text(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(value), .. }) =>
+            Some(value.base10_digits().to_string()),
+        syn::Expr::Path(path) => path.path.get_ident().map(|ident| ident.to_string()),
+        syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Add(_)) => Some(format!(
+            "{} + {}", capacity_text(&binary.left)?, capacity_text(&binary.right)?)),
+        _ => None,
+    }
+}
+
+/// The value of `const NAME: usize = <integer>;` in the native source.
+fn const_value(file: &syn::File, name: &str) -> Option<u64> {
+    file.items.iter().find_map(|item| match item {
+        syn::Item::Const(constant) if constant.ident == name => match constant.expr.as_ref() {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(value), .. }) =>
+                value.base10_parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 #[derive(Default)]
@@ -55,21 +79,43 @@ impl<'ast> syn::visit::Visit<'ast> for ProcessorOwnerUses {
     }
 }
 
+/// Whether `start_one` builds a supervisor from the slot of the same `role` it started.
 #[derive(Default)]
-struct SupervisorSelection(bool);
+struct SupervisorSelection {
+    role_slot: bool,
+    built_from_slot: bool,
+}
 
 impl<'ast> syn::visit::Visit<'ast> for SupervisorSelection {
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        let binds_slot = matches!(&local.pat, syn::Pat::Ident(name) if name.ident == "supervisor_slot");
+        let mut selects = RoleSupervisorSlot(false);
+        if let Some(init) = &local.init {
+            syn::visit::Visit::visit_expr(&mut selects, &init.expr);
+        }
+        self.role_slot |= binds_slot && selects.0;
+        syn::visit::visit_local(self, local);
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if matches!(call.func.as_ref(), syn::Expr::Path(path)
             if path.path.segments.last().is_some_and(|part| part.ident == "try_new_boxed_for_worker"))
-            && matches!(call.args.first(), Some(syn::Expr::MethodCall(selector))
-                if selector.method == "supervisor_slot"
-                    && matches!(selector.receiver.as_ref(), syn::Expr::Path(role)
-                        if role.path.is_ident("role")))
+            && matches!(call.args.first(), Some(syn::Expr::Path(slot))
+                if slot.path.is_ident("supervisor_slot"))
         {
-            self.0 = true;
+            self.built_from_slot = true;
         }
         syn::visit::visit_expr_call(self, call);
+    }
+}
+
+struct RoleSupervisorSlot(bool);
+
+impl<'ast> syn::visit::Visit<'ast> for RoleSupervisorSlot {
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.0 |= call.method == "supervisor_slot"
+            && matches!(call.receiver.as_ref(), syn::Expr::Path(role) if role.path.is_ident("role"));
+        syn::visit::visit_expr_method_call(self, call);
     }
 }
 
@@ -78,13 +124,7 @@ impl<'ast> syn::visit::Visit<'ast> for ConstructionCalls {
         if let syn::Expr::Path(callee) = call.func.as_ref() {
             let parts: Vec<_> = callee.path.segments.iter()
                 .map(|segment| segment.ident.to_string()).collect();
-            let literal = call.args.first().and_then(|arg| match arg {
-                syn::Expr::Lit(expr) => match &expr.lit {
-                    syn::Lit::Int(value) => value.base10_parse::<u64>().ok(),
-                    _ => None,
-                },
-                _ => None,
-            });
+            let literal = call.args.first().and_then(capacity_text);
             match (parts.as_slice(), literal) {
                 ([.., owner, method], Some(capacity))
                     if owner == "ExecutorTable" && method == "try_new" =>
@@ -127,9 +167,13 @@ fn native_owner_has_a_third_worker_and_private_reply_without_reusing_processor_s
 
     let mut calls = ConstructionCalls::default();
     calls.visit_block(&native_method(&file, "try_new_boxed").block);
-    assert_eq!(calls.executor_capacity, [3], "three physical executors need three table entries");
-    assert_eq!(calls.private_reply_capacity, [3],
-        "a timer worker needs a private Reply independent of the processor worker");
+    let capacity = "TYPED_WORKERS + DRIVER_TURN_EXECUTORS".to_string();
+    assert_eq!(const_value(&file, "TYPED_WORKERS"), Some(3),
+        "the diagnostic, processor and timer workers are the typed executors");
+    assert_eq!(calls.executor_capacity, [capacity.clone()],
+        "every typed worker and driver-turn pool member needs its own table entry");
+    assert_eq!(calls.private_reply_capacity, [capacity],
+        "each worker needs a private Reply independent of every other worker");
     assert!(calls.role_slots.contains(&"Processor".to_string())
         && calls.role_slots.contains(&"Timer".to_string()),
         "constructor must allocate distinct processor and timer address slots");
@@ -145,7 +189,7 @@ fn native_owner_has_a_third_worker_and_private_reply_without_reusing_processor_s
     }), "worker start must select the exact physical role");
     let mut supervisor = SupervisorSelection::default();
     supervisor.visit_block(&start.block);
-    assert!(supervisor.0,
+    assert!(supervisor.role_slot && supervisor.built_from_slot,
         "native fault installation must select the supervisor for the same physical role");
 
     let mut processor_uses = ProcessorOwnerUses::default();
@@ -182,12 +226,15 @@ fn actual_native_role_selector_keeps_processor_and_timer_physical_owners_distinc
         {implementation}
         #[test]
         fn role_slots() {{
-            assert_eq!(NativeWorkerRole::Diagnostic.worker_slot(), 0);
-            assert_eq!(NativeWorkerRole::Processor.worker_slot(), 1);
-            assert_eq!(NativeWorkerRole::Timer.worker_slot(), 2);
-            assert_eq!(NativeWorkerRole::Diagnostic.supervisor_slot(), 0);
-            assert_eq!(NativeWorkerRole::Processor.supervisor_slot(), 1);
-            assert_eq!(NativeWorkerRole::Timer.supervisor_slot(), 2);
+            assert_eq!(NativeWorkerRole::Diagnostic.worker_slot(), Some(0));
+            assert_eq!(NativeWorkerRole::Processor.worker_slot(), Some(1));
+            assert_eq!(NativeWorkerRole::Timer.worker_slot(), Some(2));
+            assert_eq!(NativeWorkerRole::Diagnostic.supervisor_slot(), Some(0));
+            assert_eq!(NativeWorkerRole::Processor.supervisor_slot(), Some(1));
+            assert_eq!(NativeWorkerRole::Timer.supervisor_slot(), Some(2));
+            // A pool member lives in its own band and takes no typed cell or supervisor.
+            assert_eq!(NativeWorkerRole::DriverTurn(0).worker_slot(), None);
+            assert_eq!(NativeWorkerRole::DriverTurn(3).supervisor_slot(), None);
         }}
     "#);
     let directory = std::env::temp_dir().join(format!(

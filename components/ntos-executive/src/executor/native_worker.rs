@@ -44,14 +44,26 @@ mod timer_worker;
 #[path = "native_timer_route.rs"]
 mod timer_route;
 #[cfg(feature = "executor-processor-number-route")]
+#[path = "native_driver_turn_pool.rs"]
+mod driver_turn_pool;
+#[cfg(feature = "executor-processor-number-route")]
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
+/// Diagnostic, processor and timer: the typed workers of [`NativeWorkerRole::worker_slot`].
+const TYPED_WORKERS: usize = 3;
+#[cfg(feature = "executor-processor-number-route")]
+const DRIVER_TURN_EXECUTORS: usize = driver_turn_pool::EXECUTORS;
+#[cfg(not(feature = "executor-processor-number-route"))]
+const DRIVER_TURN_EXECUTORS: usize = 0;
+
 const WORKER_SLOT: nt_executive_layout::root::ExecutorWorkerSlot =
-    match nt_executive_layout::root::executor_worker_slot(NativeWorkerRole::Diagnostic.worker_slot()) {
-        Some(slot) => slot,
-        None => panic!("diagnostic executor slot must fit the root address plan"),
+    match NativeWorkerRole::Diagnostic.worker_slot() {
+        Some(index) => match nt_executive_layout::root::executor_worker_slot(index) {
+            Some(slot) => slot,
+            None => panic!("diagnostic executor slot must fit the root address plan"),
+        },
+        None => panic!("the diagnostic worker is typed"),
     };
-const STACK_PAGES: usize = (WORKER_SLOT.stack.len / nt_executive_layout::PAGE) as usize;
 const STACK_FIRST: u64 = WORKER_SLOT.stack.base;
 const STACK_TOP: u64 = WORKER_SLOT.stack.end();
 const IPC_VA: u64 = WORKER_SLOT.ipc.base;
@@ -66,19 +78,42 @@ enum NativeWorkerRole {
     Diagnostic,
     Processor,
     Timer,
+    /// A member of the driver-turn pool, by its cell in `DRIVER_TURN_EXECUTORS` (#382).
+    DriverTurn(u8),
 }
 
 impl NativeWorkerRole {
-    const fn worker_slot(self) -> usize {
+    /// The typed worker's cell in `EXECUTOR_WORKERS`; a driver turn has a band of its own.
+    const fn worker_slot(self) -> Option<usize> {
         match self {
-            Self::Diagnostic => 0,
-            Self::Processor => 1,
-            Self::Timer => 2,
+            Self::Diagnostic => Some(0),
+            Self::Processor => Some(1),
+            Self::Timer => Some(2),
+            Self::DriverTurn(_) => None,
         }
     }
 
-    const fn supervisor_slot(self) -> usize {
+    const fn supervisor_slot(self) -> Option<usize> {
         self.worker_slot()
+    }
+}
+
+/// One worker's private pages: a guarded stack, its IPC page and, for a driver turn, its
+/// transient lane. Each part is mapped from frames the worker owns.
+#[derive(Clone, Copy)]
+struct WorkerCell {
+    stack: nt_executive_layout::Region,
+    ipc: nt_executive_layout::Region,
+    transient: Option<nt_executive_layout::Region>,
+}
+
+impl WorkerCell {
+    const fn typed(slot: nt_executive_layout::root::ExecutorWorkerSlot) -> Self {
+        Self { stack: slot.stack, ipc: slot.ipc, transient: None }
+    }
+
+    fn pages(region: nt_executive_layout::Region) -> usize {
+        (region.len / nt_executive_layout::PAGE) as usize
     }
 }
 
@@ -121,7 +156,7 @@ struct FaultCallOwner {
 /// entry arguments and executor-local block, never a field of root's stack frame.
 #[must_use = "retain worker caps and FS payload until exact physical TCB retirement"]
 struct NativePassiveWorker {
-    slot: nt_executive_layout::root::ExecutorWorkerSlot,
+    slot: WorkerCell,
     start_attempted: bool,
     executor: Option<ExecutorHandle>,
     identity: Option<TcbIdentity>,
@@ -130,7 +165,8 @@ struct NativePassiveWorker {
     endpoint: Option<OwnedCap>,
     reply: Option<OwnedCap>,
     ipc_frame: Option<OwnedCap>,
-    stack_frames: [Option<OwnedCap>; STACK_PAGES],
+    stack_frames: alloc::vec::Vec<Option<OwnedCap>>,
+    transient_frames: alloc::vec::Vec<Option<OwnedCap>>,
     bootstrap_sc: Option<u64>,
     unbound_local: Option<Box<ExecutorLocal>>,
     unbound_claim: Option<PhysicalTcbClaim>,
@@ -144,8 +180,17 @@ struct NativePassiveWorker {
 }
 
 impl NativePassiveWorker {
-    fn new(slot: nt_executive_layout::root::ExecutorWorkerSlot) -> Self {
-        Self {
+    /// Reserve an empty owner row per page before any native effect can need one.
+    fn try_new(slot: WorkerCell) -> Result<Self, ProbeFailure> {
+        let rows = |pages: usize| {
+            let mut rows = alloc::vec::Vec::new();
+            rows.try_reserve_exact(pages).map_err(|_| ProbeFailure::at(b"frame-rows", pages as u64))?;
+            rows.resize_with(pages, || None);
+            Ok::<_, ProbeFailure>(rows)
+        };
+        let stack_frames = rows(WorkerCell::pages(slot.stack))?;
+        let transient_frames = rows(slot.transient.map_or(0, WorkerCell::pages))?;
+        Ok(Self {
             slot,
             start_attempted: false,
             executor: None,
@@ -155,7 +200,8 @@ impl NativePassiveWorker {
             endpoint: None,
             reply: None,
             ipc_frame: None,
-            stack_frames: [const { None }; STACK_PAGES],
+            stack_frames,
+            transient_frames,
             bootstrap_sc: None,
             unbound_local: None,
             unbound_claim: None,
@@ -166,7 +212,7 @@ impl NativePassiveWorker {
             passive: None,
             ingress_claim: None,
             private_reply: None,
-        }
+        })
     }
 }
 
@@ -178,6 +224,13 @@ pub(crate) struct NativeWorkerProbe {
     diagnostic: NativePassiveWorker,
     production: NativePassiveWorker,
     timer: NativePassiveWorker,
+    /// Driver-turn pool members, each started at most once, and the pool that admits turns
+    /// onto them. Reserved before the first one starts, so no member's owner moves.
+    driver_turns: alloc::vec::Vec<NativePassiveWorker>,
+    driver_turn_pool: nt_component_suspension::ExecutorPool,
+    /// A member's run whose idle answer was uncertain. It holds the run token, so no other
+    /// executor runs until root reconciles it; it is never yielded or retried blindly.
+    retained_driver_turn_run: Option<nt_component_suspension::ExecutorRun>,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_probe_attempted: bool,
     #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -202,25 +255,31 @@ pub(crate) struct NativeWorkerProbe {
 impl NativeWorkerProbe {
     pub(crate) fn try_new_boxed() -> Result<Box<Self>, ProbeFailure> {
         let _durable = allocator::enter_durable();
-        let (table, root) =
-            ExecutorTable::try_new(3).map_err(|_| ProbeFailure::at(b"executor-table", u64::MAX))?;
-        let private_replies = RootReplySlotTable::new(3)
+        let (table, root) = ExecutorTable::try_new(TYPED_WORKERS + DRIVER_TURN_EXECUTORS)
+            .map_err(|_| ProbeFailure::at(b"executor-table", u64::MAX))?;
+        let private_replies = RootReplySlotTable::new(TYPED_WORKERS + DRIVER_TURN_EXECUTORS)
             .map_err(|_| ProbeFailure::at(b"private-reply-table", u64::MAX))?;
-        let production_slot = nt_executive_layout::root::executor_worker_slot(
-            NativeWorkerRole::Processor.worker_slot())
+        let production_slot = NativeWorkerRole::Processor.worker_slot()
+            .and_then(nt_executive_layout::root::executor_worker_slot)
             .ok_or(ProbeFailure::at(b"production-address-slot", 1))?;
-        let timer_slot = nt_executive_layout::root::executor_worker_slot(
-            NativeWorkerRole::Timer.worker_slot())
+        let timer_slot = NativeWorkerRole::Timer.worker_slot()
+            .and_then(nt_executive_layout::root::executor_worker_slot)
             .ok_or(ProbeFailure::at(b"timer-address-slot", 2))?;
+        let mut driver_turns = alloc::vec::Vec::new();
+        driver_turns.try_reserve_exact(DRIVER_TURN_EXECUTORS)
+            .map_err(|_| ProbeFailure::at(b"driver-turn-owners", DRIVER_TURN_EXECUTORS as u64))?;
         try_box(
             Self {
                 table,
                 root: Some(root),
                 locals: ExecutorLocalRegistry::new(),
                 private_replies,
-                diagnostic: NativePassiveWorker::new(WORKER_SLOT),
-                production: NativePassiveWorker::new(production_slot),
-                timer: NativePassiveWorker::new(timer_slot),
+                diagnostic: NativePassiveWorker::try_new(WorkerCell::typed(WORKER_SLOT))?,
+                production: NativePassiveWorker::try_new(WorkerCell::typed(production_slot))?,
+                timer: NativePassiveWorker::try_new(WorkerCell::typed(timer_slot))?,
+                driver_turns,
+                driver_turn_pool: nt_component_suspension::ExecutorPool::new(),
+                retained_driver_turn_run: None,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_probe_attempted: false,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -301,6 +360,8 @@ impl NativeWorkerProbe {
             NativeWorkerRole::Diagnostic => &mut self.diagnostic,
             NativeWorkerRole::Processor => &mut self.production,
             NativeWorkerRole::Timer => &mut self.timer,
+            NativeWorkerRole::DriverTurn(index) => self.driver_turns.get_mut(index as usize)
+                .ok_or(ProbeFailure::at(b"driver-turn-owner", index as u64))?,
         };
         // A checked error can still leave a partially constructed native owner, and an
         // indeterminate effect must never be replayed. Reject every later attempt before it can
@@ -345,6 +406,24 @@ impl NativeWorkerProbe {
                 page_map_r(frame, va, RW_NX, CAP_INIT_THREAD_VSPACE)
             })?;
         }
+        if let Some(transient) = worker.slot.transient {
+            for (index, slot) in worker.transient_frames.iter_mut().enumerate() {
+                let frame = unsafe {
+                    retype_owned(slot, OBJ_X86_4K_PAGE, PAGING_BITS, false, b"transient-retype")?
+                };
+                let va = transient.base + index as u64 * 0x1000;
+                if !unsafe { ensure_executive_paging(va) } {
+                    return Err(ProbeFailure::at(b"transient-paging", va));
+                }
+                checked(b"transient-map", unsafe {
+                    page_map_r(frame, va, RW_NX, CAP_INIT_THREAD_VSPACE)
+                })?;
+            }
+            // A pool stack is painted before its executor first runs; its yields report how
+            // much of it a turn has used.
+            #[cfg(feature = "executor-processor-number-route")]
+            unsafe { driver_turn_pool::paint_stack(worker.slot.stack) };
+        }
         // The pages immediately below and above the mapped stack remain unmapped guards.
         if !unsafe { ensure_executive_paging(worker.slot.ipc.base) } {
             return Err(ProbeFailure::at(b"ipc-paging", worker.slot.ipc.base));
@@ -374,7 +453,12 @@ impl NativeWorkerProbe {
             )
             .map_err(|_| ProbeFailure::at(b"register-unready", u64::MAX))?;
         worker.executor = Some(executor);
-        let payload = try_box(ExecutorLocal::new(), b"local-alloc")?;
+        // A pool member's transient scopes carve only its own cell's lane.
+        let payload = match worker.slot.transient {
+            Some(lane) => ExecutorLocal::with_private_transient(lane.end() as usize, lane.len as usize),
+            None => ExecutorLocal::new(),
+        };
+        let payload = try_box(payload, b"local-alloc")?;
         unsafe { payload.initialize_self_anchor() };
         worker.unbound_local = Some(payload);
         worker.unbound_claim = Some(
@@ -496,6 +580,7 @@ impl NativeWorkerProbe {
             NativeWorkerRole::Diagnostic => b"[executor-passive-worker-probe] yield-status=",
             NativeWorkerRole::Processor => b"[executor-production-worker] yield-status=",
             NativeWorkerRole::Timer => b"[executor-timer-worker] yield-status=",
+            NativeWorkerRole::DriverTurn(_) => b"[executor-driver-turn] yield-status=",
         };
         crate::print_str(yield_prefix);
         crate::print_hex_u64(yield_status);
@@ -526,27 +611,28 @@ impl NativeWorkerProbe {
             .map_err(|_| ProbeFailure::at(b"ready-proof", u64::MAX))?,
         );
         #[cfg(feature = "executor-fault-supervisor-probe")]
-        if role != NativeWorkerRole::Diagnostic {
+        if matches!(role, NativeWorkerRole::Processor | NativeWorkerRole::Timer) {
             // Keep the worker Unready until its separate fault receiver is installed. A
             // refusal retains both owners, with no path to the run token or a second attempt.
             let owner = match role {
                 NativeWorkerRole::Processor => &mut self.production_supervisor,
                 NativeWorkerRole::Timer => &mut self.timer_supervisor,
-                NativeWorkerRole::Diagnostic =>
+                NativeWorkerRole::Diagnostic | NativeWorkerRole::DriverTurn(_) =>
                     return Err(ProbeFailure::at(b"supervisor-role", 0)),
             };
-            *owner = Some(NativeSupervisorProbe::try_new_boxed_for_worker(
-                role.supervisor_slot())?);
+            let supervisor_slot = role.supervisor_slot()
+                .ok_or(ProbeFailure::at(b"supervisor-slot", 0))?;
+            *owner = Some(NativeSupervisorProbe::try_new_boxed_for_worker(supervisor_slot)?);
             let (owner_stage, handler_stage): (&'static [u8], &'static [u8]) = match role {
                 NativeWorkerRole::Processor =>
                     (b"production-supervisor-owner", b"production-fault-handler"),
                 NativeWorkerRole::Timer =>
                     (b"timer-supervisor-owner", b"timer-fault-handler"),
-                NativeWorkerRole::Diagnostic =>
+                NativeWorkerRole::Diagnostic | NativeWorkerRole::DriverTurn(_) =>
                     return Err(ProbeFailure::at(b"supervisor-role", 0)),
             };
             let supervisor = owner.as_mut()
-                .ok_or(ProbeFailure::at(owner_stage, role.supervisor_slot() as u64))?;
+                .ok_or(ProbeFailure::at(owner_stage, supervisor_slot as u64))?;
             let fault_endpoint = unsafe { supervisor.prepare(tcb, reply)? };
             checked(handler_stage, unsafe {
                 tcb_set_space_r(tcb, fault_endpoint, 0, 0)
@@ -848,6 +934,10 @@ extern "C" fn worker_entry(args: *const WorkerEntryArgs) -> ! {
     #[cfg(feature = "executor-processor-number-route")]
     if args.role == NativeWorkerRole::Timer {
         timer_worker::worker_loop(args)
+    }
+    #[cfg(feature = "executor-processor-number-route")]
+    if matches!(args.role, NativeWorkerRole::DriverTurn(_)) {
+        driver_turn_pool::worker_loop(args)
     }
     unsafe {
         core::arch::asm!(
