@@ -2,11 +2,19 @@
 //!
 //! Each member is a passive worker on a 256 KiB painted stack in its own
 //! `DRIVER_TURN_EXECUTORS` cell, with a boxed executor-local block whose transient lane is that
-//! cell's. Members only ever yield `Idle` in this step: root proves each one with a single
-//! private round trip and reports its stack high-water and the pool's occupancy. Turns are
-//! admitted through `ExecutorPool`'s reserve rule once pumps yield `Parked` (step 2).
+//! cell's, and its own fault supervisor. Root proves each one with a private idle round trip,
+//! then runs one real root-owned turn on it (#382 step 2a): the state census, a `TurnJobId`
+//! bound to the member's supervisor binding, which reports the executor-local state the
+//! member runs executive code with. Root accepts only the exact terminal and compares every
+//! reported word with its own view. Turns are admitted through `ExecutorPool`'s reserve rule
+//! once pumps yield `Parked` (step 2c).
 
-use nt_component_suspension::{stack_high_water, ExecutorResume, ExecutorYield, STACK_PAINT};
+use nt_component_suspension::{
+    stack_high_water, ExactPassiveReceiveProof, ExecutorFaultBinding, ExecutorResume,
+    ExecutorYield, RootReplySlotTable, RootTurn, TurnTerminal, STACK_PAINT,
+};
+
+use crate::executor::{local, ClientContext};
 
 use super::{
     private_transport, NativeWorkerProbe, NativeWorkerRole, ProbeFailure, WorkerCell,
@@ -22,6 +30,29 @@ const _: () = assert!(EXECUTORS >= nt_component_suspension::TOP_LEVEL_FREE_RESER
 /// Root's private idle request and the member's matching yield.
 const IDLE_REQUEST_INFO: u64 = (0x384 << 12) | 1;
 const IDLE_YIELD_INFO: u64 = 2;
+/// Root's state-census turn request and the member's matching terminal.
+const CENSUS_REQUEST_INFO: u64 = (0x384 << 12) | 3;
+const CENSUS_YIELD_INFO: u64 = 4;
+
+/// The census result word: what the member saw while running executive code.
+mod census {
+    /// Its block's IPC buffer is seeded (nonzero).
+    pub(super) const IPC_SEEDED: u32 = 1 << 0;
+    /// A message saved through that buffer was restored intact after a scribble.
+    pub(super) const MESSAGE_RESTORED: u32 = 1 << 1;
+    /// Root's AddDevice fence, as `parked_turn_snapshot` reported it on the member.
+    pub(super) const ADD_DEVICE_FENCE: u32 = 1 << 2;
+    /// Root's queued-callback fence, likewise.
+    pub(super) const QUEUED_CALLBACK_FENCE: u32 = 1 << 3;
+    /// The turn's client scratch window was installed and read back.
+    pub(super) const SCRATCH_INSTALLED: u32 = 1 << 4;
+    /// The turn's client process index, read back, occupies the bits from here.
+    pub(super) const CLIENT_SHIFT: u32 = 8;
+    /// A process index that does not fit is not echoed.
+    pub(super) const CLIENT_LIMIT: u64 = 1 << (32 - CLIENT_SHIFT);
+    /// The IPC buffer word the census saves and scribbles: a message register above four.
+    pub(super) const PROBE_WORD: usize = 6;
+}
 
 /// Fill a freshly mapped pool stack with [`STACK_PAINT`] before its executor first runs.
 ///
@@ -74,8 +105,124 @@ impl NativeWorkerProbe {
                 .try_add(&self.table, executor)
                 .map_err(|_| ProbeFailure::at(b"driver-turn-pool-add", index as u64))?;
             unsafe { self.prove_idle_round_trip(index)? };
+            unsafe { self.run_state_census(index)? };
         }
         Ok(())
+    }
+
+    /// Run the state-census turn on exactly this member. The turn is bound to the member's
+    /// supervisor before the Call, so a fault ends it with the supervisor's terminal rather
+    /// than leaving root blocked. Only the exact terminal, with every reported word equal to
+    /// root's own view, returns the run token; anything else quarantines and keeps the run.
+    unsafe fn run_state_census(&mut self, index: usize) -> Result<(), ProbeFailure> {
+        let at = |stage| ProbeFailure::at(stage, index as u64);
+        let worker = &self.driver_turns[index];
+        let executor = worker.executor.ok_or(at(b"census-executor"))?;
+        let identity = worker.identity.ok_or(at(b"census-identity"))?;
+        let anchor = worker.anchor.ok_or(at(b"census-anchor"))?;
+        let tcb = worker.tcb.as_ref().ok_or(at(b"census-tcb"))?.value();
+        let endpoint = worker.endpoint.as_ref().ok_or(at(b"census-endpoint"))?.value();
+        let reply = worker.reply.as_ref().ok_or(at(b"census-reply"))?.value();
+        let private_reply = worker.private_reply.ok_or(at(b"census-private-reply"))?;
+        let supervisor_cap = worker.supervisor.as_ref()
+            .and_then(|supervisor| supervisor.fault_reply())
+            .ok_or(at(b"census-supervisor"))?;
+        // The binding names the supervisor's Reply in a table the member's owner retains for
+        // as long as the binding can be reported.
+        let mut fault_replies = RootReplySlotTable::new(1).map_err(|_| at(b"census-fault-table"))?;
+        let supervisor_reply = fault_replies.insert_used(supervisor_cap)
+            .map_err(|_| at(b"census-supervisor-reply"))?;
+        self.driver_turns[index].turn_fault_replies = Some(fault_replies);
+        let claim = self.locals.physical_claim_for(anchor, identity, executor)
+            .map_err(|_| at(b"census-physical-claim"))?;
+        let binding = unsafe {
+            ExecutorFaultBinding::from_native(executor, &claim, private_reply, supervisor_reply)
+        }
+        .ok_or(at(b"census-fault-binding"))?;
+        // The turn's client: root's own, as the member must install for any turn it runs.
+        let client = ClientContext {
+            pi: local().client_pi.load(core::sync::atomic::Ordering::Relaxed),
+            scratch_base: local().scratch_base.load(core::sync::atomic::Ordering::Relaxed),
+        };
+        let fences = crate::service_sec_image::parked_turn_snapshot();
+
+        let token = self.root.take().ok_or(at(b"census-root-token"))?;
+        let run = match self.table.resume(token, ExecutorResume::UnroutedTo(executor)) {
+            Ok(run) => run,
+            Err((_, token)) => {
+                self.root = Some(token);
+                return Err(at(b"census-resume"));
+            }
+        };
+        if self.table.bind_fault(&run, binding).is_err() {
+            return self.retain_census_run(run, at(b"census-bind-fault"));
+        }
+        let endpoint_claim = self.driver_turns[index].ingress_claim.as_ref()
+            .ok_or(at(b"census-endpoint-claim"))?;
+        let job = match self.table.bind_turn_job(&run, endpoint_claim, RootTurn::StateCensus) {
+            Ok(job) => job,
+            Err(_) => return self.retain_census_run(run, at(b"census-bind-turn")),
+        };
+        if self.table.mark_turn_call_entered(&run, job, endpoint_claim).is_err() {
+            return self.retain_census_run(run, at(b"census-call-entry"));
+        }
+        let returned = private_transport::call_turn(
+            endpoint, reply, CENSUS_REQUEST_INFO, job.nonce(), [client.pi, client.scratch_base],
+        );
+        let (info, result, echoed) = returned;
+        let exact = private_transport::checked_reoffer(
+            info, result, echoed, CENSUS_YIELD_INFO, job.nonce(), tcb, reply, endpoint,
+        );
+        let endpoint_claim = self.driver_turns[index].ingress_claim.as_ref()
+            .ok_or(at(b"census-endpoint-claim"))?;
+        let terminal = if exact {
+            unsafe { ExactPassiveReceiveProof::after_checked_query(executor, endpoint_claim, private_reply) }
+                .and_then(|rearm| unsafe {
+                    TurnTerminal::acknowledged(job, result, private_reply, rearm)
+                })
+        } else {
+            unsafe { TurnTerminal::uncertain(job, private_reply) }
+        };
+        let Some(terminal) = terminal else {
+            return self.retain_census_run(run, ProbeFailure::at(b"census-terminal", info));
+        };
+        let result = match self.table.accept_turn_terminal(run, terminal) {
+            Ok((token, result)) => {
+                self.root = Some(token);
+                result
+            }
+            Err((_, run, _terminal)) => {
+                return self.retain_census_run(run, ProbeFailure::at(b"census-terminal", info));
+            }
+        };
+        let mut expected = census::IPC_SEEDED | census::MESSAGE_RESTORED | census::SCRATCH_INSTALLED;
+        if fences.add_device_exclusive { expected |= census::ADD_DEVICE_FENCE; }
+        if fences.queued_callback_exclusive { expected |= census::QUEUED_CALLBACK_FENCE; }
+        if client.pi < census::CLIENT_LIMIT {
+            expected |= (client.pi as u32) << census::CLIENT_SHIFT;
+        }
+        crate::print_str(b"[executor-turn] slot/turn/result/expected=");
+        crate::print_u64(index as u64);
+        crate::print_str(b"/census/");
+        crate::print_hex_u64(result);
+        crate::print_str(b"/");
+        crate::print_hex_u64(u64::from(expected));
+        crate::print_str(b"\n");
+        if result != u64::from(expected) {
+            return Err(ProbeFailure::at(b"census-mismatch", result));
+        }
+        Ok(())
+    }
+
+    /// A census turn that could not end exactly keeps its run: it holds the run token, so no
+    /// other executor runs until root reconciles it, and it is never yielded or retried.
+    fn retain_census_run(
+        &mut self,
+        run: nt_component_suspension::ExecutorRun,
+        failure: ProbeFailure,
+    ) -> Result<(), ProbeFailure> {
+        self.retained_driver_turn_run = Some(run);
+        Err(failure)
     }
 
     /// Lend the run token to exactly this member for one private request it answers with an
@@ -137,15 +284,54 @@ impl NativeWorkerProbe {
     }
 }
 
-/// A member answers each exact idle request with an idle yield and rearms its receive. Any
-/// other request is a protocol violation.
+/// A member answers each exact idle request with an idle yield and each census turn with its
+/// census, then rearms its receive. Any other request is a protocol violation.
 pub(super) fn worker_loop(args: &WorkerEntryArgs) -> ! {
-    let mut request = private_transport::receive(args.endpoint, args.reply);
+    let (mut info, mut nonce, mut words) = private_transport::receive_turn(args.endpoint, args.reply);
     loop {
-        if request.0 != IDLE_REQUEST_INFO {
-            unsafe { core::arch::asm!("ud2", options(noreturn)) }
-        }
-        request =
-            private_transport::reply_receive(args.endpoint, args.reply, IDLE_YIELD_INFO, 0, request.1);
+        let (label, result) = match info {
+            IDLE_REQUEST_INFO => (IDLE_YIELD_INFO, 0),
+            CENSUS_REQUEST_INFO => (CENSUS_YIELD_INFO, unsafe {
+                state_census(ClientContext { pi: words[0], scratch_base: words[1] })
+            }),
+            _ => unsafe { core::arch::asm!("ud2", options(noreturn)) },
+        };
+        (info, nonce, words) = private_transport::reply_receive_turn(
+            args.endpoint, args.reply, label, result, nonce,
+        );
     }
+}
+
+/// The census, run on the member with root blocked in its Call: install the turn's client,
+/// save and scribble a message through the block's IPC buffer, and read root's fences.
+unsafe fn state_census(client: ClientContext) -> u32 {
+    use core::sync::atomic::Ordering;
+    let local = local();
+    local.client_pi.store(client.pi, Ordering::Relaxed);
+    local.scratch_base.store(client.scratch_base, Ordering::Relaxed);
+    let mut result = 0;
+    let base = local.ipc_buffer.load(Ordering::Relaxed) as *mut u64;
+    if !base.is_null() {
+        result |= census::IPC_SEEDED;
+        let word = unsafe { base.add(census::PROBE_WORD) };
+        let before = unsafe { word.read_volatile() };
+        {
+            let _saved = unsafe { crate::ipc_message::SavedMessageBuffer::capture() };
+            unsafe { word.write_volatile(!before) };
+        }
+        if unsafe { word.read_volatile() } == before {
+            result |= census::MESSAGE_RESTORED;
+        }
+    }
+    let fences = crate::service_sec_image::parked_turn_snapshot();
+    if fences.add_device_exclusive { result |= census::ADD_DEVICE_FENCE; }
+    if fences.queued_callback_exclusive { result |= census::QUEUED_CALLBACK_FENCE; }
+    if local.scratch_base.load(Ordering::Relaxed) == client.scratch_base {
+        result |= census::SCRATCH_INSTALLED;
+    }
+    let pi = local.client_pi.load(Ordering::Relaxed);
+    if pi < census::CLIENT_LIMIT {
+        result |= (pi as u32) << census::CLIENT_SHIFT;
+    }
+    result
 }

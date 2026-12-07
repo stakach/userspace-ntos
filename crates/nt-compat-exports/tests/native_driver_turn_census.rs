@@ -1,0 +1,85 @@
+//! #382 step 2a: the first real root-owned turn on a driver-turn pool member.
+//!
+//! The state census runs executive code on the member: it installs the turn's client, saves
+//! and scribbles a message through its seeded IPC buffer, and reads root's parked-turn
+//! fences. Root binds the member's supervisor and the exact turn job before the native Call,
+//! records the Call's entry first, and returns its run token only through the exact terminal.
+
+const POOL: &str =
+    include_str!("../../../components/ntos-executive/src/executor/native_driver_turn_pool.rs");
+
+fn body_of<'a>(source: &'a str, declaration: &str) -> &'a str {
+    let start = source
+        .find(declaration)
+        .unwrap_or_else(|| panic!("`{declaration}`"));
+    let end = source[start..].find("\n}\n").map_or_else(
+        || source[start..].find("\n    }\n").expect("end of item"),
+        |end| end,
+    ) + start;
+    &source[start..end]
+}
+
+fn ordered(body: &str, steps: &[&str]) {
+    let mut last = 0;
+    for step in steps {
+        let at = body[last..]
+            .find(step)
+            .unwrap_or_else(|| panic!("`{step}` after its predecessor"));
+        last += at + step.len();
+    }
+}
+
+#[test]
+fn root_binds_the_supervisor_and_exact_turn_before_the_call_and_settles_only_exactly() {
+    let census = body_of(POOL, "    unsafe fn run_state_census(");
+    ordered(
+        census,
+        &[
+            "self.table.resume(token, ExecutorResume::UnroutedTo(executor))",
+            "self.table.bind_fault(&run, binding)",
+            "self.table.bind_turn_job(&run, endpoint_claim, RootTurn::StateCensus)",
+            "self.table.mark_turn_call_entered(&run, job, endpoint_claim)",
+            "private_transport::call_turn(",
+            "private_transport::checked_reoffer(",
+            "self.table.accept_turn_terminal(run, terminal)",
+            "if result != u64::from(expected)",
+        ],
+    );
+    assert!(
+        !census.contains("accept_yield"),
+        "a turn's run returns only through its terminal"
+    );
+    assert!(census.contains("TurnTerminal::uncertain(job, private_reply)"));
+    // Every refusal after the token moved keeps the run; nothing retries.
+    assert_eq!(
+        census.matches("return self.retain_census_run(run,").count(),
+        5
+    );
+    let start = body_of(POOL, "    pub(crate) unsafe fn start_driver_turn_pool(");
+    ordered(
+        start,
+        &[
+            "self.prove_idle_round_trip(index)",
+            "self.run_state_census(index)",
+        ],
+    );
+}
+
+#[test]
+fn the_member_runs_the_census_with_the_turns_own_client_and_refuses_other_requests() {
+    let member = body_of(POOL, "pub(super) fn worker_loop(");
+    assert!(member.contains("IDLE_REQUEST_INFO => (IDLE_YIELD_INFO, 0),"));
+    assert!(member.contains("CENSUS_REQUEST_INFO => (CENSUS_YIELD_INFO,"));
+    assert!(member.contains("_ => unsafe { core::arch::asm!(\"ud2\", options(noreturn)) },"));
+    let census = body_of(POOL, "unsafe fn state_census(");
+    ordered(
+        census,
+        &[
+            "local.client_pi.store(client.pi, Ordering::Relaxed);",
+            "local.scratch_base.store(client.scratch_base, Ordering::Relaxed);",
+            "crate::ipc_message::SavedMessageBuffer::capture()",
+            "word.write_volatile(!before)",
+            "crate::service_sec_image::parked_turn_snapshot()",
+        ],
+    );
+}

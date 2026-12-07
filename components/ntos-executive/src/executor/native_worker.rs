@@ -196,7 +196,9 @@ struct NativePassiveWorker {
     private_reply: Option<RootReplyIdentity>,
     /// A driver-turn member's fault supervisor; the typed workers' are held by the probe.
     #[cfg(feature = "executor-fault-supervisor-probe")]
-    supervisor: Option<Box<NativeSupervisorProbe>>,
+    supervisor: Option<Box<NativeSupervisorProbe>>,    /// The supervisor Reply table a driver turn's fault binding names. Retained once a turn is
+    /// bound: a faulted or uncertain turn may still report against it.
+    turn_fault_replies: Option<RootReplySlotTable>,
 }
 
 impl NativePassiveWorker {
@@ -234,6 +236,7 @@ impl NativePassiveWorker {
             private_reply: None,
             #[cfg(feature = "executor-fault-supervisor-probe")]
             supervisor: None,
+            turn_fault_replies: None,
         })
     }
 }
