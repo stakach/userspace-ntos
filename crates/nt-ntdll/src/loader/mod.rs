@@ -28,6 +28,7 @@ pub mod entry;
 pub mod export_name_search;
 pub mod failure_trace;
 pub mod dll_open_name;
+pub mod dll_search;
 pub mod file_map_failure;
 pub mod file_name_redirection;
 pub mod host;

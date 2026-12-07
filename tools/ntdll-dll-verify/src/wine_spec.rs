@@ -5,6 +5,8 @@ use std::path::Path;
 use nt_pe_loader::PeFile;
 use sha2::{Digest, Sha256};
 
+use crate::reconciliation_evidence::{self, Claim, SourceTree};
+
 pub const WINE_COMMIT: &str = "2ecc2f84b45ec42afbf1725d756181180a8204b1";
 pub const WINE_SPEC_BLOB: &str = "10d42eeb1387204518711814923e19b6bbed25cf";
 pub const WINE_SPEC_SHA256: &str =
@@ -622,9 +624,55 @@ fn parse_manifest(manifest: &str) -> Result<Vec<ManifestRow>, String> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReconciliationState {
+    /// Missing from the DLL; implementation is planned.
     Planned,
+    /// Missing from the DLL; the ABI itself is unresolved.
     BlockedAbi,
+    /// Exported with real behaviour that named host tests pin.
     Implemented,
+    /// Exported, but the body only reports an unsupported operation.
+    ExportedUnsupported,
+    /// Exported with real behaviour that no host test pins yet.
+    ExportedUntested,
+    /// A `Zw*` export sharing (or tail-jumping to) its implemented `Nt*` target.
+    Alias,
+}
+
+impl ReconciliationState {
+    const ALL: [Self; 6] = [
+        Self::Implemented,
+        Self::Alias,
+        Self::ExportedUntested,
+        Self::ExportedUnsupported,
+        Self::Planned,
+        Self::BlockedAbi,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::BlockedAbi => "blocked-abi",
+            Self::Implemented => "implemented",
+            Self::ExportedUnsupported => "exported-unsupported",
+            Self::ExportedUntested => "exported-untested",
+            Self::Alias => "alias",
+        }
+    }
+
+    /// Whether the DLL must export the name.
+    fn exported(self) -> bool {
+        !matches!(self, Self::Planned | Self::BlockedAbi)
+    }
+
+    fn claim(self) -> Claim {
+        match self {
+            Self::Implemented => Claim::Implemented,
+            Self::ExportedUnsupported => Claim::ExportedUnsupported,
+            Self::ExportedUntested => Claim::ExportedUntested,
+            Self::Alias => Claim::Alias,
+            Self::Planned | Self::BlockedAbi => Claim::Open,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -637,6 +685,7 @@ struct ReconciliationRow {
     effective_args: String,
     return_class: String,
     state: ReconciliationState,
+    evidence: String,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -687,7 +736,7 @@ fn parse_reconciliation(
             continue;
         }
         let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 11 {
+        if fields.len() != 12 {
             return Err(format!(
                 "reconciliation line {} has {} fields",
                 index + 1,
@@ -783,16 +832,15 @@ fn parse_reconciliation(
                 fields[9]
             ));
         }
-        let state = match fields[10] {
-            "planned" => ReconciliationState::Planned,
-            "blocked-abi" => ReconciliationState::BlockedAbi,
-            "implemented" => ReconciliationState::Implemented,
-            value => {
-                return Err(format!(
-                    "reconciliation export {name:?} has invalid state {value:?}"
-                ))
-            }
-        };
+        let state = ReconciliationState::ALL
+            .into_iter()
+            .find(|state| state.label() == fields[10])
+            .ok_or_else(|| {
+                format!(
+                    "reconciliation export {name:?} has invalid state {:?}",
+                    fields[10]
+                )
+            })?;
         let unresolved =
             fields[7] == "unknown" || fields[8] == "unresolved" || fields[9] == "unresolved";
         if unresolved != (state == ReconciliationState::BlockedAbi)
@@ -836,6 +884,7 @@ fn parse_reconciliation(
             effective_args: fields[8].to_string(),
             return_class: fields[9].to_string(),
             state,
+            evidence: fields[11].to_string(),
         });
     }
     if rows.len() != 372 || sha256_hex(names.as_bytes()) != EXPECTED_BASELINE_GAP_SHA256 {
@@ -859,7 +908,11 @@ fn parse_reconciliation(
                     row.name
                 )
             })?;
-        if row.state != nt_row.state
+        let paired_state = match nt_row.state {
+            ReconciliationState::Implemented => ReconciliationState::Alias,
+            state => state,
+        };
+        if row.state != paired_state
             || row.effective_args != nt_row.effective_args
             || row.return_class != nt_row.return_class
         {
@@ -868,6 +921,21 @@ fn parse_reconciliation(
                 row.name
             ));
         }
+    }
+    let mut tree = SourceTree::repository();
+    for row in &rows {
+        let alias_target_claim = row.name.strip_prefix("Zw").map(|rest| {
+            reconciliation_by_name[format!("Nt{rest}").as_str()]
+                .state
+                .claim()
+        });
+        reconciliation_evidence::check(
+            &mut tree,
+            &row.name,
+            row.state.claim(),
+            &row.evidence,
+            alias_target_claim,
+        )?;
     }
     Ok(rows)
 }
@@ -912,19 +980,17 @@ pub fn report(path: &Path) -> Result<String, String> {
         .virtual_address
         .checked_add(export_directory.size)
         .ok_or_else(|| "ntdll export directory overflows its RVA range".to_string())?;
-    for row in reconciliation
-        .iter()
-        .filter(|row| row.state == ReconciliationState::Implemented)
-    {
+    for row in reconciliation.iter().filter(|row| row.state.exported()) {
+        let label = row.state.label();
         let export = exported_by_name.get(row.name.as_str()).ok_or_else(|| {
             format!(
-                "implemented reconciliation export {} is absent from the DLL",
+                "{label} reconciliation export {} is absent from the DLL",
                 row.name
             )
         })?;
         if export.rva >= export_directory.virtual_address && export.rva < export_directory_end {
             return Err(format!(
-                "implemented reconciliation export {} is a forwarder",
+                "{label} reconciliation export {} is a forwarder",
                 row.name
             ));
         }
@@ -932,13 +998,13 @@ pub fn report(path: &Path) -> Result<String, String> {
         let protection = pe.protection_at(export.rva);
         if data_export && (!protection.writable() || protection.executable()) {
             return Err(format!(
-                "implemented reconciliation data export {} is not writable non-executable data",
+                "{label} reconciliation data export {} is not writable non-executable data",
                 row.name
             ));
         }
         if !data_export && !protection.executable() {
             return Err(format!(
-                "implemented reconciliation function export {} is not executable code",
+                "{label} reconciliation function export {} is not executable code",
                 row.name
             ));
         }
@@ -946,13 +1012,13 @@ pub fn report(path: &Path) -> Result<String, String> {
             if let Some(target) = exported_by_name.get(alias) {
                 if !is_exact_export_alias(&pe, export.rva, target.rva) {
                     return Err(format!(
-                        "implemented reconciliation alias {} neither shares nor tail-jumps to {alias}'s RVA",
+                        "{label} reconciliation alias {} neither shares nor tail-jumps to {alias}'s RVA",
                         row.name
                     ));
                 }
             } else if row.name.starts_with("Zw") {
                 return Err(format!(
-                    "implemented native alias {} has no target export {alias}",
+                    "{label} native alias {} has no target export {alias}",
                     row.name
                 ));
             }
@@ -967,7 +1033,7 @@ pub fn report(path: &Path) -> Result<String, String> {
     let current_missing: BTreeSet<_> = missing.iter().map(|row| row.name.as_str()).collect();
     let catalog_open: BTreeSet<_> = reconciliation
         .iter()
-        .filter(|row| row.state != ReconciliationState::Implemented)
+        .filter(|row| !row.state.exported())
         .map(|row| row.name.as_str())
         .collect();
     if current_missing != catalog_open {
@@ -1027,19 +1093,11 @@ pub fn report(path: &Path) -> Result<String, String> {
     )
     .unwrap();
     writeln!(output, "missing wine names: {}", missing.len()).unwrap();
-    for state in [
-        ReconciliationState::Planned,
-        ReconciliationState::BlockedAbi,
-        ReconciliationState::Implemented,
-    ] {
-        let label = match state {
-            ReconciliationState::Planned => "planned",
-            ReconciliationState::BlockedAbi => "blocked-abi",
-            ReconciliationState::Implemented => "implemented",
-        };
+    for state in ReconciliationState::ALL {
         writeln!(
             output,
-            "reconciliation {label}: {}",
+            "reconciliation {}: {}",
+            state.label(),
             reconciliation
                 .iter()
                 .filter(|row| row.state == state)
@@ -1237,6 +1295,12 @@ mod tests {
             ]),
         );
         assert_eq!(rows.iter().filter(|row| row.owner == "kernel").count(), 71);
+        let count = |state| rows.iter().filter(|row| row.state == state).count();
+        assert_eq!(count(ReconciliationState::Implemented), 124);
+        assert_eq!(count(ReconciliationState::Alias), 13);
+        assert_eq!(count(ReconciliationState::ExportedUntested), 61);
+        assert_eq!(count(ReconciliationState::ExportedUnsupported), 149);
+        assert_eq!(count(ReconciliationState::Planned), 19);
         assert_eq!(rows.iter().filter(|row| row.owner == "alias").count(), 71);
         assert_eq!(
             rows.iter()
@@ -1272,12 +1336,46 @@ mod tests {
     #[test]
     fn native_service_and_alias_states_cannot_diverge() {
         let manifest = parse_manifest(TRACKED_MANIFEST).unwrap();
-        let tampered = TRACKED_RECONCILIATION.replacen(
-            "NtAccessCheckByTypeAndAuditAlarm\tstdcall\tptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr\tsyscall=0x0059\t-\tK-security\tkernel\twine-spec\tptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr\tntstatus\tplanned",
-            "NtAccessCheckByTypeAndAuditAlarm\tstdcall\tptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr\tsyscall=0x0059\t-\tK-security\tkernel\twine-spec\tptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr\tntstatus\timplemented",
-            1,
-        );
-        assert_ne!(tampered, TRACKED_RECONCILIATION);
-        assert!(parse_reconciliation(&manifest, &tampered).is_err());
+        let row = |name: &str| {
+            TRACKED_RECONCILIATION
+                .lines()
+                .find(|line| line.starts_with(&format!("{name}\t")))
+                .unwrap()
+                .to_string()
+        };
+        let retag = |line: &str, state: &str, evidence: &str| {
+            let mut fields: Vec<_> = line.split('\t').collect();
+            fields[10] = state;
+            fields[11] = evidence;
+            fields.join("\t")
+        };
+        let tamper = |name: &str, state: &str, evidence: &str| {
+            let original = row(name);
+            let tampered =
+                TRACKED_RECONCILIATION.replacen(&original, &retag(&original, state, evidence), 1);
+            assert_ne!(tampered, TRACKED_RECONCILIATION);
+            parse_reconciliation(&manifest, &tampered)
+        };
+        // An alias must follow an implemented Nt row, and an unsupported Nt row's alias follows it.
+        assert!(tamper("ZwRenameKey", "alias", "-").is_err());
+        assert!(tamper(
+            "ZwQueryTimer",
+            "exported-unsupported",
+            "alias-of-unsupported:x"
+        )
+        .is_err());
+        // An unsupported service cannot be promoted without a test and its executive arm.
+        assert!(tamper("NtRenameKey", "implemented", "-").is_err());
+        let routing = "test:crates/nt-syscall/src/tests.rs::timer_query_uses_native_number_and_argument_contract";
+        assert!(tamper("NtRenameKey", "implemented", routing).is_err());
+        // Real behaviour cannot hide as an unsupported stub, and a stub cannot claim a test.
+        assert!(tamper("RtlRbInsertNodeEx", "exported-unsupported", "stub-body:x").is_err());
+        assert!(tamper("RtlRemoteCall", "implemented", routing).is_err());
+        assert!(tamper(
+            "RtlRemoteCall",
+            "exported-unsupported",
+            "stub-body:remote calls"
+        )
+        .is_ok());
     }
 }

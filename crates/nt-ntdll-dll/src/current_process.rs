@@ -1,33 +1,61 @@
-//! Process-handle identity query used by kernelbase and WOW64 helpers.
+//! Process- and thread-handle identity queries used by kernelbase and WOW64 helpers. The decision
+//! is `nt_ntdll::rtl::current_object`; these exports supply the caller's client id and the basic
+//! information query.
 
 use core::ffi::c_void;
 
-#[repr(C)]
-#[derive(Default)]
-struct ProcessBasicInformation {
-    exit_status: u32,
-    reserved: u32,
-    peb_base: u64,
-    affinity_mask: u64,
-    base_priority: i32,
-    reserved2: u32,
-    unique_process_id: u64,
-    inherited_from_unique_process_id: u64,
+use nt_ntdll::rtl::current_object::{is_current, NT_CURRENT_PROCESS, NT_CURRENT_THREAD};
+
+/// `PROCESS_BASIC_INFORMATION.UniqueProcessId` and `THREAD_BASIC_INFORMATION.ClientId.UniqueThread`
+/// on x64, both 48-byte records.
+const BASIC_INFORMATION_SIZE: usize = 48;
+const UNIQUE_PROCESS_ID_OFFSET: usize = 32;
+const UNIQUE_THREAD_ID_OFFSET: usize = 24;
+const PROCESS_BASIC_INFORMATION: u64 = 0;
+const THREAD_BASIC_INFORMATION: u64 = 0;
+
+/// The caller's `TEB.ClientId` field at `gs:[offset]`.
+#[cfg(target_arch = "x86_64")]
+fn client_id(offset: usize) -> u64 {
+    let id: u64;
+    // SAFETY: the current NT TEB holds ClientId.UniqueProcess at GS:[0x40], UniqueThread at 0x48.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[{}]",
+            out(reg) id,
+            in(reg) offset,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    id
 }
 
-const _: () = assert!(core::mem::size_of::<ProcessBasicInformation>() == 48);
-
-fn current_with(
-    handle: u64,
-    current_pid: u64,
-    query: impl FnOnce(u64, &mut ProcessBasicInformation) -> u32,
-) -> u8 {
-    if handle == u64::MAX {
-        return 1;
-    } // NtCurrentProcess pseudo-handle.
-    let mut information = ProcessBasicInformation::default();
-    let status = query(handle, &mut information);
-    u8::from(status & 0x8000_0000 == 0 && information.unique_process_id == current_pid)
+/// Query a handle's 48-byte basic information and read the id at `id_offset`.
+#[cfg(target_arch = "x86_64")]
+fn queried_id(
+    query: unsafe extern "win64" fn(u64, u64, u64, u64, u64) -> u64,
+    class: u64,
+    id_offset: usize,
+) -> impl FnOnce(u64) -> Result<u64, u32> {
+    move |handle| {
+        let mut information = [0u8; BASIC_INFORMATION_SIZE];
+        // SAFETY: the local output is the 48-byte x64 basic-information record.
+        let status = unsafe {
+            query(
+                handle,
+                class,
+                information.as_mut_ptr() as u64,
+                BASIC_INFORMATION_SIZE as u64,
+                0,
+            )
+        } as u32;
+        if status & 0x8000_0000 != 0 {
+            return Err(status);
+        }
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&information[id_offset..id_offset + 8]);
+        Ok(u64::from_le_bytes(id))
+    }
 }
 
 /// `RtlIsCurrentProcess(HANDLE) -> BOOLEAN`.
@@ -35,31 +63,46 @@ fn current_with(
 pub extern "system" fn rtl_is_current_process(handle: *mut c_void) -> u8 {
     #[cfg(target_arch = "x86_64")]
     {
-        let current_pid: u64;
-        // SAFETY: the current NT TEB holds ClientId.UniqueProcess at GS:[0x40].
-        unsafe {
-            core::arch::asm!(
-                "mov {}, gs:[0x40]",
-                out(reg) current_pid,
-                options(nostack, preserves_flags, readonly)
-            );
-        }
-        current_with(handle as u64, current_pid, |handle, information| {
-            // SAFETY: the local output has the x64 PROCESS_BASIC_INFORMATION layout.
-            unsafe {
-                nt_ntdll::trap_stubs::nt_query_information_process(
-                    handle,
-                    0,
-                    information as *mut ProcessBasicInformation as u64,
-                    core::mem::size_of::<ProcessBasicInformation>() as u64,
-                    0,
-                ) as u32
-            }
-        })
+        u8::from(is_current(
+            handle as u64,
+            NT_CURRENT_PROCESS,
+            client_id(0x40),
+            queried_id(
+                nt_ntdll::trap_stubs::nt_query_information_process,
+                PROCESS_BASIC_INFORMATION,
+                UNIQUE_PROCESS_ID_OFFSET,
+            ),
+        ))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        current_with(handle as u64, 0, |_, _| 0xC000_0002)
+        u8::from(is_current(handle as u64, NT_CURRENT_PROCESS, 0, |_| {
+            Err(0xC000_0002)
+        }))
+    }
+}
+
+/// `RtlIsCurrentThread(HANDLE) -> BOOLEAN`.
+#[export_name = "RtlIsCurrentThread"]
+pub extern "system" fn rtl_is_current_thread(handle: *mut c_void) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        u8::from(is_current(
+            handle as u64,
+            NT_CURRENT_THREAD,
+            client_id(0x48),
+            queried_id(
+                nt_ntdll::trap_stubs::nt_query_information_thread,
+                THREAD_BASIC_INFORMATION,
+                UNIQUE_THREAD_ID_OFFSET,
+            ),
+        ))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        u8::from(is_current(handle as u64, NT_CURRENT_THREAD, 0, |_| {
+            Err(0xC000_0002)
+        }))
     }
 }
 
@@ -71,40 +114,8 @@ pub static CURRENT_PROCESS_EXPORT_ANCHOR_FN: unsafe extern "C" fn() = current_pr
 /// # Safety
 /// Only stored in a `#[used]` static.
 pub unsafe extern "C" fn current_process_export_anchor() {
-    core::hint::black_box(rtl_is_current_process as *const () as usize);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pseudo_and_queried_process_identity_are_distinguished() {
-        assert_eq!(
-            current_with(u64::MAX, 7, |_, _| panic!("queried pseudo-handle")),
-            1
-        );
-        assert_eq!(
-            current_with(44, 7, |handle, output| {
-                assert_eq!(handle, 44);
-                output.unique_process_id = 7;
-                0
-            }),
-            1
-        );
-        assert_eq!(
-            current_with(44, 7, |_, output| {
-                output.unique_process_id = 8;
-                0
-            }),
-            0
-        );
-        assert_eq!(
-            current_with(44, 7, |_, output| {
-                output.unique_process_id = 7;
-                0xC000_0008
-            }),
-            0
-        );
-    }
+    core::hint::black_box([
+        rtl_is_current_process as *const () as usize,
+        rtl_is_current_thread as *const () as usize,
+    ]);
 }

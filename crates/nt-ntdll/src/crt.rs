@@ -192,6 +192,26 @@ pub const fn wide_is_xdigit(c: u32) -> u16 {
     wide_ctype(c, WCTYPE_HEX)
 }
 
+pub const fn wide_is_alnum(c: u32) -> u16 {
+    wide_ctype(c, WCTYPE_ALPHA_MASK | WCTYPE_DIGIT)
+}
+
+pub const fn wide_is_graph(c: u32) -> u16 {
+    wide_ctype(c, WCTYPE_ALPHA_MASK | WCTYPE_DIGIT | WCTYPE_PUNCT)
+}
+
+pub const fn wide_is_print(c: u32) -> u16 {
+    wide_ctype(
+        c,
+        WCTYPE_ALPHA_MASK | WCTYPE_DIGIT | WCTYPE_PUNCT | WCTYPE_BLANK,
+    )
+}
+
+/// `iswascii`: a Boolean over the whole `wint_t`, unlike ReactOS' byte-truncating `__isascii`.
+pub const fn wide_is_ascii(c: u32) -> bool {
+    c < 0x80
+}
+
 // Preserve nt-ntdll's public CRT API while sharing the bounded three-level case-table decoder with
 // kernel-side consumers through the neutral no_std crate.
 pub use nt_nls::{nls_case_map, wide_downcase_with_table, wide_upcase_with_table};
@@ -294,39 +314,59 @@ pub struct SplitPath {
     pub ext: Vec<u8>,
 }
 
-/// `_splitpath`: split a narrow path into drive, directory, filename and extension components.
-pub fn splitpath(path: &[u8]) -> Option<SplitPath> {
-    let mut p = &path[..strlen(path)];
-    if p.starts_with(b"\\\\?\\") {
-        p = &p[4..];
-    }
-    if p.is_empty() {
-        return None;
-    }
+/// Component spans of a split path, as indices into the unterminated input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitPathSpans {
+    pub drive: core::ops::Range<usize>,
+    pub dir: core::ops::Range<usize>,
+    pub fname: core::ops::Range<usize>,
+    pub ext: core::ops::Range<usize>,
+}
 
-    let mut drive = Vec::new();
-    if p.len() >= 2 && p[1] == b':' {
-        drive.extend_from_slice(&p[..2]);
-        p = &p[2..];
-    }
-
-    let mut file_start = 0usize;
+/// Split a narrow or UTF-16 path (without its terminator) into drive, directory, filename and
+/// extension spans. A leading `\\?\` prefix is skipped, a drive is any unit followed by `:`,
+/// the directory ends at the last `\` or `/`, and the extension starts at the last `.` after it.
+pub fn split_path_spans<T: crate::crt_secure_string::CrtUnit>(path: &[T]) -> SplitPathSpans {
+    let unit = |c: u8| T::from(c);
+    let prefix = [unit(b'\\'), unit(b'\\'), unit(b'?'), unit(b'\\')];
+    let mut start = if path.starts_with(&prefix) { 4 } else { 0 };
+    let drive = if path.len() >= start + 2 && path[start + 1] == unit(b':') {
+        start += 2;
+        start - 2..start
+    } else {
+        start..start
+    };
+    let mut file_start = start;
     let mut ext_start = None;
-    for (i, &c) in p.iter().enumerate() {
-        if c == b'\\' || c == b'/' {
+    for (i, &c) in path.iter().enumerate().skip(start) {
+        if c == unit(b'\\') || c == unit(b'/') {
             file_start = i + 1;
         }
-        if c == b'.' {
+        if c == unit(b'.') {
             ext_start = Some(i);
         }
     }
-    let ext_start = ext_start.filter(|&i| i >= file_start).unwrap_or(p.len());
-
-    Some(SplitPath {
+    let ext_start = ext_start.filter(|&i| i >= file_start).unwrap_or(path.len());
+    SplitPathSpans {
         drive,
-        dir: p[..file_start].to_vec(),
-        fname: p[file_start..ext_start].to_vec(),
-        ext: p[ext_start..].to_vec(),
+        dir: start..file_start,
+        fname: file_start..ext_start,
+        ext: ext_start..path.len(),
+    }
+}
+
+/// `_splitpath`: split a narrow path into drive, directory, filename and extension components.
+pub fn splitpath(path: &[u8]) -> Option<SplitPath> {
+    let p = &path[..strlen(path)];
+    let spans = split_path_spans(p);
+    if spans.drive.start == p.len() {
+        return None;
+    }
+    Some(SplitPath {
+        drive: p[spans.drive].to_vec(),
+        dir: p[spans.dir].to_vec(),
+        fname: p[spans.fname].to_vec(),
+        ext: p[spans.ext].to_vec(),
     })
 }
 
@@ -769,6 +809,35 @@ mod tests {
         assert_eq!(wide_ctype_bits(0xd7), WCTYPE_PUNCT);
         assert_eq!(wide_ctype_bits(0x100), 0);
         assert_eq!(wide_ctype_bits(u32::MAX), 0);
+    }
+
+    /// Wine ntdll `iswalnum`/`iswgraph`/`iswprint` and ReactOS' CRT: the matching table bits over
+    /// alpha/digit (+punct, +blank), zero above Latin-1.
+    #[test]
+    fn wide_composite_classes_return_matching_masks() {
+        assert_eq!(wide_is_alnum(b'7' as u32), WCTYPE_DIGIT);
+        assert_eq!(wide_is_alnum(b'a' as u32), WCTYPE_ALPHA | WCTYPE_LOWER);
+        assert_eq!(wide_is_alnum(0xb2), WCTYPE_DIGIT);
+        assert_eq!(wide_is_alnum(b'!' as u32), 0);
+        assert_eq!(wide_is_graph(b'!' as u32), WCTYPE_PUNCT);
+        assert_eq!(wide_is_graph(0xb2), WCTYPE_PUNCT | WCTYPE_DIGIT);
+        assert_eq!(wide_is_graph(b' ' as u32), 0);
+        assert_eq!(wide_is_print(b' ' as u32), WCTYPE_BLANK);
+        assert_eq!(wide_is_print(0xa0), WCTYPE_BLANK);
+        assert_eq!(wide_is_print(b'\t' as u32), WCTYPE_BLANK);
+        assert_eq!(wide_is_print(b'\n' as u32), 0);
+        assert_eq!(wide_is_print(0x7f), 0);
+        assert_eq!(wide_is_print(0xc9), WCTYPE_ALPHA | WCTYPE_UPPER);
+        assert_eq!(wide_is_graph(0x100), 0);
+    }
+
+    /// Wine ntdll `iswascii`: `wc < 0x80` over the whole value.
+    #[test]
+    fn wide_is_ascii_checks_the_whole_value() {
+        assert!(wide_is_ascii(0));
+        assert!(wide_is_ascii(0x7f));
+        assert!(!wide_is_ascii(0x80));
+        assert!(!wide_is_ascii(0x141));
     }
 
     #[test]

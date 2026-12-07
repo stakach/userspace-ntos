@@ -15,7 +15,7 @@ pub const STRUNCATE: i32 = 80;
 pub const TRUNCATE: usize = usize::MAX;
 
 /// A narrow or UTF-16 string code unit.
-pub trait CrtUnit: Copy + Eq {
+pub trait CrtUnit: Copy + Eq + From<u8> {
     /// The terminator.
     const NUL: Self;
 }

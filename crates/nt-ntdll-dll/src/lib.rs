@@ -75,6 +75,9 @@ pub mod source_declared_stubs;
 /// Bounds-checked CRT string helpers exported by the released DLL.
 pub mod safe_strings;
 
+/// Bounded CRT path composition and case conversions.
+pub mod crt_path_case;
+
 /// Bounded CRT integer conversions and UTF-16 64-bit integer parsers.
 pub mod crt_integer;
 
@@ -83,6 +86,17 @@ pub mod crt_math;
 pub mod crt_printf_safe;
 pub mod crt_scan;
 pub mod crt_state;
+
+/// Raw-array CRT sorting and binary search, plain and secure.
+pub mod crt_sort;
+
+/// Full DOS path names, the SearchPath/exe search strings and the search-path mode.
+#[cfg(target_arch = "x86_64")]
+pub mod rtl_search_path;
+
+/// The loader's DLL search plan and the `Ldr*DllDirector*`/`LdrGetDllPath` exports.
+#[cfg(target_arch = "x86_64")]
+pub mod ldr_dll_search;
 
 /// Intrusive dynamic hash-table ABI with process-heap-owned buckets.
 pub mod hash_table;
@@ -105,8 +119,11 @@ pub mod release_tail_exports;
 /// Classic ETW: trace providers, sessions and notifications.
 pub mod etw_classic_exports;
 
-/// Query whether a process handle names the current process.
+/// Query whether a process or thread handle names the caller.
 pub mod current_process;
+
+/// The intrusive red-black tree exports.
+pub mod rtl_rb_tree;
 
 /// Native architecture queries and WOW64 cross-process work-list ABI.
 pub mod wow64;
@@ -126,13 +143,11 @@ pub mod unicode_normalization;
 /// Process-local address waits backed by native thread-alert syscalls.
 pub mod wait_address;
 
-/// Work callback ownership and cancellation state, separately host-testable.
-mod threadpool_state;
-
-/// Object threadpool work exports on the existing native completion-port worker.
+/// Wine-design thread pool: pools, work and simple callbacks, cleanup groups, instances.
 pub mod threadpool;
 
-/// Fail-closed Tp ABI entries awaiting native timer, wait, IO, ALPC, and pool ownership.
+/// Fail-closed Tp ABI entries awaiting native timer, wait, IO and ALPC ownership.
+pub mod threadpool_queues;
 pub mod threadpool_unavailable;
 
 /// Windows x64 extended-context ABI over the currently supported legacy context.
@@ -203,7 +218,7 @@ unsafe fn allocate_heap_peer_slots(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn current_thread_id() -> u64 {
+pub(crate) fn current_thread_id() -> u64 {
     let thread_id: u64;
     unsafe {
         core::arch::asm!(
@@ -1467,6 +1482,9 @@ static KEEP_SAFE_STRINGS: unsafe extern "C" fn() = safe_strings::SAFE_STRINGS_EX
 #[used]
 static KEEP_CURRENT_PROCESS: unsafe extern "C" fn() =
     current_process::CURRENT_PROCESS_EXPORT_ANCHOR_FN;
+
+#[used]
+static KEEP_RB_TREE_EXPORTS: unsafe extern "C" fn() = rtl_rb_tree::RB_TREE_EXPORT_ANCHOR_FN;
 
 #[used]
 static KEEP_USER_THREAD_START_EXPORTS: unsafe extern "C" fn() =
