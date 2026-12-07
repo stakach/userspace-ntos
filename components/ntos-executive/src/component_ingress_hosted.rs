@@ -1601,8 +1601,8 @@ fn timer_id_matches_call(row: &HostedCall, id: TimerId) -> bool {
         })
 }
 
-/// Only `NoEffect` permits the future live ingress adapter to send a failure status on the
-/// original selected Reply. `Retained` keeps CALLS and any reserved queue row unavailable.
+/// Only `NoEffect` permits the NtDelayExecution tail to send a failure status on the original
+/// selected Reply. `Retained` keeps CALLS and any reserved queue row unavailable.
 pub(crate) enum TimerParkFailure {
     NoEffect(Error),
     Retained(Error),
@@ -1611,8 +1611,7 @@ pub(crate) enum TimerParkFailure {
 /// Prepare a timer row in the exact retained CALLS entry before detaching the root Reply.
 /// A positive native park activates the separate timer queue; a proven no-effect refusal
 /// removes only that reserved row. Any uncertain physical observation leaves both owners held.
-/// The live NtDelayExecution path does not call this until its due and cancellation terminals
-/// are wired to the same CALLS owner.
+/// Live NtDelayExecution enters here; due and cancellation terminals use the same CALLS owner.
 pub(crate) unsafe fn park_timer_call(
     caller: Binding,
     placement: PlacementIdentity,
@@ -1627,13 +1626,15 @@ pub(crate) unsafe fn park_timer_call(
             row.binding == caller && row.delivered && !row.released && row.completion.is_none()
                 && row.call.as_ref().is_some_and(|call| call.reply() == reply.cap())
         }));
+        // No effect has entered yet: an absent or ambiguous owner leaves the Reply selected
+        // for the ordinary failure status.
         let index = matches.next().map(|(index, _)| index)
-            .ok_or(TimerParkFailure::Retained(Error::Admission))?;
+            .ok_or(TimerParkFailure::NoEffect(Error::Admission))?;
         if matches.next().is_some() {
-            return Err(TimerParkFailure::Retained(Error::Admission));
+            return Err(TimerParkFailure::NoEffect(Error::Admission));
         }
         let row = records[index].as_ref()
-            .ok_or(TimerParkFailure::Retained(Error::Admission))?;
+            .ok_or(TimerParkFailure::NoEffect(Error::Admission))?;
         let call = row.call.as_ref()
             .ok_or(TimerParkFailure::Retained(Error::Admission))?;
         if row.deferred_timer.is_some() || row.deferred_processor.is_some()
@@ -1712,6 +1713,22 @@ pub(crate) unsafe fn park_timer_call(
         *park_committed = true;
     }
     activate_committed_timer_park(index, id)
+}
+
+/// Finish one park whose selector change committed but whose queue activation was refused.
+/// This never retries the park effect: only the detached selector and a fresh exact binding
+/// activate it. An uncommitted park keeps its owner; its effect may not have happened.
+pub(crate) unsafe fn reconcile_committed_timer_park() -> Result<Option<TimerId>, Error> {
+    if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != 0 { return Ok(None); }
+    let candidate = (&*core::ptr::addr_of!(CALLS)).iter().enumerate().find_map(|(index, row)| {
+        match row.as_ref()?.deferred_timer.as_ref()? {
+            DeferredTimerPhase::Prepared { owner, park_committed: true } => Some((index, owner.id())),
+            _ => None,
+        }
+    });
+    let Some((index, id)) = candidate else { return Ok(None); };
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    activate_committed_timer_park(index, id).map(Some).map_err(|_| Error::Retain)
 }
 
 /// Activate the queue row of a park whose Reply selector change already committed. The fresh
