@@ -30,7 +30,7 @@ pub use add_device_start_prerequisite::{
 };
 pub use nt_component_suspension::{
     RootChildArrival as RootArrival, RootChildTurn as AddDeviceRootTurn,
-    RootChildTurnAction as RootTurnAction, RootChildTurnError as RootTurnError,
+    RootChildTurnError as RootTurnError,
 };
 pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
 

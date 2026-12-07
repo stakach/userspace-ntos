@@ -17,15 +17,13 @@
 use super::*;
 use crate::executor::local;
 
-/// The turn retains no ingress: a Call received while it is parked runs or is deferred to its
-/// own ingress row like any other (#420).
-pub(super) type RootAddDeviceTurn =
-    nt_driver_start::AddDeviceRootTurn<RootAddDeviceOwner, core::convert::Infallible>;
-/// Like the AddDevice turn, it retains no ingress: an unrelated Call runs or returns to its own
-/// row (#382), and the parked provider's lane admission refuses one aimed at that provider.
-pub(super) type RootQueuedCallbackTurn = nt_component_suspension::RootChildTurn<
-    crate::driver_launch::QueuedCallbackSelector, core::convert::Infallible,
->;
+/// A Call received while the turn is parked runs or is deferred to its own ingress row like
+/// any other (#420).
+pub(super) type RootAddDeviceTurn = nt_driver_start::AddDeviceRootTurn<RootAddDeviceOwner>;
+/// Like the AddDevice turn, an unrelated Call runs or returns to its own row (#382), and the
+/// parked provider's lane admission refuses one aimed at that provider.
+pub(super) type RootQueuedCallbackTurn =
+    nt_component_suspension::RootChildTurn<crate::driver_launch::QueuedCallbackSelector>;
 
 /// A copy of the published parked-turn state. It grants no authority over either turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,8 +152,7 @@ pub(super) unsafe fn release_root_add_device_turn(
     use nt_driver_start::{root_add_device_stop_action as action, RootAddDeviceStop as Stop};
     let Some(turn) = current.add_device.take() else { return Err(b"add-device-settle") };
     match turn.settle(owner) {
-        Ok(None) => {}
-        Ok(Some(never)) => match never {},
+        Ok(()) => {}
         Err(turn) => {
             current.add_device = Some(turn);
             debug_assert_eq!(action(Stop::Settle), nt_driver_start::RootAddDeviceStopAction::Terminal);
