@@ -8,7 +8,7 @@
 use std::{fs, path::Path};
 
 /// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 68;
+const REMAINING_UNPREPARED_READS: usize = 45;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -195,4 +195,33 @@ fn handle_service_inline_captures_are_prepared() {
     let last_capture = query.rfind("self.capture_user::<4>(").expect("captures");
     let first_write = query.find("self.xas_write_buf(").expect("writes");
     assert!(last_capture < first_write, "a capture after a write could reissue the query");
+}
+
+/// S4a: the token, access-check, privilege, impersonation, secure LPC and SRM services capture
+/// their inputs through the prepared reader before their first effect.
+#[test]
+fn security_and_lpc_service_captures_are_prepared() {
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    for declaration in [
+        "fn nt_access_check_common(", "fn nt_privilege_check(", "fn nt_duplicate_token(",
+        "fn nt_create_token(", "fn read_port_message_identity(", "fn nt_impersonate_thread(",
+        "fn nt_set_thread_impersonation_token(", "fn capture_token_groups_input(",
+        "fn capture_token_privileges_input(", "fn nt_set_information_token(",
+        "fn service_srm_request_reply(", "fn validate_secure_lpc_connect(",
+        "fn secure_lpc_client_connect(",
+    ] {
+        let body = function(handler, declaration);
+        assert!(!body.contains("xas_read("), "{declaration} copies through an unprepared alias");
+        assert!(body.contains("self.capture_user"), "{declaration} captures through the prepared reader");
+    }
+    // NtCreateToken has written the handle before its receipt reads it back.
+    let create = function(handler, "fn nt_create_token(");
+    let insert = create.find("self.insert_owned_token_handle(").expect("handle insert");
+    let receipt = create.find("self.inspect_user::<8>(out)").expect("handle receipt inspect");
+    assert!(insert < receipt, "a read after the handle write must not name a page-in");
+    // NtSecureConnectPort captures the connection information before its first output.
+    let connect = function(handler, "fn secure_lpc_client_connect(");
+    let capture = connect.find("self.capture_user_into(conninfo_ptr,").expect("conninfo capture");
+    let write = connect.find("self.xas_write_u32(max_message_length_ptr,").expect("output write");
+    assert!(capture < write, "a capture after a write could reissue the connect");
 }
