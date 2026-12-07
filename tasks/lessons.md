@@ -1108,3 +1108,16 @@ diagnosis-free failure.
 - `cargo fmt -p <crate>` rewrites the whole crate. Run it only for crates listed in
   `scripts/ci_lint_scope.txt`; elsewhere keep edits hand-formatted, or the commit carries
   unrelated reformatting.
+
+## A Parked Turn's State Can Move Before Its Receive
+- The running-lane gate, and any Call a parked turn admits, may settle the owner the turn is
+  parked on. A receive preparation that requires the turn still be parkable turns that
+  progress into a fatal exit (#382 step C: `queued-callback-reply-receive`). Settle the owner
+  once at the receive boundary and choose the receive from the result; exit only on a proven
+  `Blocked` or a changed owner. Run the gate before any preparation that reads owner state.
+- Read the exit receipt's site before accepting a diagnosis: this exit came from the receive
+  preparation, before any Call was received, not from a lane admission refusal.
+
+## Compare Branches In A Worktree, Not With Stash
+- `git stash` on a clean tree stashes nothing, and the next `git stash pop` applies an older
+  unrelated stash. To compare branches, use a separate worktree or `git show <rev>:<path>`.
