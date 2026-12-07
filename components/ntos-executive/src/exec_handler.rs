@@ -209,6 +209,8 @@ mod disk_file;
 
 #[path = "exec_virtual_memory_copy.rs"]
 mod virtual_memory_copy;
+#[path = "exec_user_capture.rs"]
+mod user_capture;
 #[path = "exec_virtual_memory_resident.rs"]
 mod virtual_memory_resident;
 pub(crate) use virtual_memory_resident::CopyPageAdmission;
