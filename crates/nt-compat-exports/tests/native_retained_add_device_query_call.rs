@@ -1,6 +1,9 @@
 //! A retained AddDevice hook File wait must not replace an already delivered,
-//! unexecuted NtQueryValueKey Call. Compile the production wait body with only
-//! its physical receive and ingress-owner effects mocked.
+//! unexecuted NtQueryValueKey Call. The AddDevice turn admits it, as it admits any unrelated
+//! Call (#420, #382): returning it to its row would only have it delivered again at the next
+//! receive, and the root would spin. Only the root's own deferrals return it before receiving.
+//! Compile the production wait body with only its physical receive and ingress-owner effects
+//! mocked.
 
 use std::process::Command;
 
@@ -54,7 +57,7 @@ const QUERY_SSN: u64 = 185;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QueuedCallbackPark { Retry, Turn(Turn), Admit }
+enum QueuedCallbackPark { Retry, Turn(Turn), Admit(nt_driver_start::ParkedTurn) }
 struct Message { badge: u64, mi: u64, m0: u64, m1: u64, m2: u64, m3: u64 }
 struct ParkedTurns { add_device: Option<()> }
 impl ParkedTurns {
@@ -89,6 +92,7 @@ struct State {
     deferred_sequence: Option<u64>,
     receives: u64,
     received_before_defer: bool,
+    root_deferral: bool,
 }
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 fn state() -> &'static Mutex<State> { STATE.get_or_init(|| Mutex::new(State::default())) }
@@ -116,11 +120,18 @@ mod driver_launch {
     pub(crate) unsafe fn unsettled_queued_callback() -> bool { panic!("AddDevice owns this wait") }
 }
 mod nt_driver_start {
-    pub enum ParkedTurn { QueuedCallback }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ParkedTurn { AddDevice, QueuedCallback }
     pub enum ParkedTurnCall { Admit, Defer }
 }
-unsafe fn parked_turn_call(_: &Message, _: nt_driver_start::ParkedTurn) -> nt_driver_start::ParkedTurnCall {
-    panic!("AddDevice owns this wait")
+/// The root's own deferrals (win32k publication busy, volume journal) are the policy's.
+unsafe fn parked_turn_call(_: &Message, turn: nt_driver_start::ParkedTurn) -> nt_driver_start::ParkedTurnCall {
+    assert_eq!(turn, nt_driver_start::ParkedTurn::AddDevice);
+    if state().lock().unwrap().root_deferral {
+        nt_driver_start::ParkedTurnCall::Defer
+    } else {
+        nt_driver_start::ParkedTurnCall::Admit
+    }
 }
 
 pub(crate) mod runtime {
@@ -186,8 +197,24 @@ fn row() -> (Message, Ingress, ExecNtHandler, LoopExit, bool) {
 }
 
 #[test]
-fn delivered_query_is_returned_to_exact_owner_before_replacement_receive() {
+fn delivered_query_runs_under_the_add_device_turn() {
     reset(true, false);
+    let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
+    let result = unsafe { wait_retained_settlement(
+        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,
+    ) };
+    let state = state().lock().unwrap();
+    assert_eq!(state.deferred_sequence, None,
+        "a Call returned to its row is delivered again by the next receive: the root spins");
+    assert_eq!(state.receives, 0, "root receive may not replace the unexecuted Call");
+    assert!(state.delivered_unexecuted && !consumed);
+    assert_eq!(result, QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::AddDevice));
+}
+
+#[test]
+fn a_root_deferral_returns_the_query_to_its_owner_before_receive() {
+    reset(true, false);
+    state().lock().unwrap().root_deferral = true;
     let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
     let result = unsafe { wait_retained_settlement(
         &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,

@@ -389,7 +389,7 @@ pub(super) enum QueuedCallbackPark {
     Turn(Turn),
     /// The current Call is unrelated to the parked turn and runs now (#382). The caller admits
     /// it as the ordinary loop would; the parked parent keeps its Reply, banks and lane.
-    Admit,
+    Admit(nt_driver_start::ParkedTurn),
 }
 
     // A retained queued callback is an independent root parent. Its exact queue selector
@@ -454,7 +454,8 @@ pub(super) unsafe fn park_queued_callback_root_receive(
                     defer_hosted_delivery_for_queued_callback(reply, msg.badge, &permit)
             } else {
                 match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
-                    nt_driver_start::ParkedTurnCall::Admit => return QueuedCallbackPark::Admit,
+                    nt_driver_start::ParkedTurnCall::Admit =>
+                        return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::QueuedCallback),
                     // Its ingress row delivers it again once that gate clears.
                     nt_driver_start::ParkedTurnCall::Defer =>
                         crate::spawn_hosts::shared_ingress::owner::runtime::
@@ -567,7 +568,8 @@ pub(super) unsafe fn wait_retained_settlement(
         match current_unexecuted_hosted_delivery(reply, msg.badge) {
             Delivery::Exact => {
                 match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
-                    nt_driver_start::ParkedTurnCall::Admit => return QueuedCallbackPark::Admit,
+                    nt_driver_start::ParkedTurnCall::Admit =>
+                        return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::QueuedCallback),
                     nt_driver_start::ParkedTurnCall::Defer => {
                         if defer_hosted_delivery(reply, msg.badge).is_err() {
                             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
