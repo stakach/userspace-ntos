@@ -459,82 +459,6 @@ pub fn strtoul(s: &[u8], base: u32) -> u32 {
     crate::rtl::integer::char_to_integer(&s[..strlen(s)], base).unwrap_or(0)
 }
 
-/// `_wcstoui64`: parse an unsigned i64-sized integer from UTF-16 ASCII digits.
-///
-/// Returns the value and the consumed UTF-16 code-unit count for `endptr`.
-pub fn wcstoui64(s: &[u16], base: u32) -> (u64, usize) {
-    let n = wcslen(s);
-    let mut i = 0usize;
-    while i < n && ascii_is_space(s[i] as i32) {
-        i += 1;
-    }
-    let original = 0usize;
-    let neg = match s.get(i).copied() {
-        Some(c) if c == b'-' as u16 => {
-            i += 1;
-            true
-        }
-        Some(c) if c == b'+' as u16 => {
-            i += 1;
-            false
-        }
-        _ => false,
-    };
-
-    let mut radix = if (2..=36).contains(&base) { base } else { 0 };
-    if radix == 0 {
-        if i + 1 < n
-            && s[i] == b'0' as u16
-            && matches!(s[i + 1], c if c == b'x' as u16 || c == b'X' as u16)
-        {
-            radix = 16;
-            i += 2;
-        } else if i < n && s[i] == b'0' as u16 {
-            radix = 8;
-        } else {
-            radix = 10;
-        }
-    } else if radix == 16
-        && i + 1 < n
-        && s[i] == b'0' as u16
-        && matches!(s[i + 1], c if c == b'x' as u16 || c == b'X' as u16)
-    {
-        i += 2;
-    }
-
-    let digits_start = i;
-    let mut value = 0u64;
-    while i < n {
-        let Some(digit) = ascii_digit_value(s[i] as i32) else {
-            break;
-        };
-        if digit >= radix {
-            break;
-        }
-        value = value
-            .saturating_mul(radix as u64)
-            .saturating_add(digit as u64);
-        i += 1;
-    }
-    if i == digits_start {
-        return (0, original);
-    }
-    if neg {
-        (0u64.wrapping_sub(value), i)
-    } else {
-        (value, i)
-    }
-}
-
-fn ascii_digit_value(c: i32) -> Option<u32> {
-    match c {
-        c if (b'0' as i32..=b'9' as i32).contains(&c) => Some((c - b'0' as i32) as u32),
-        c if (b'a' as i32..=b'z' as i32).contains(&c) => Some((c - b'a' as i32) as u32 + 10),
-        c if (b'A' as i32..=b'Z' as i32).contains(&c) => Some((c - b'A' as i32) as u32 + 10),
-        _ => None,
-    }
-}
-
 fn normalize_radix(radix: i32) -> u32 {
     if (2..=36).contains(&radix) {
         radix as u32
@@ -908,8 +832,6 @@ mod tests {
         assert_eq!(atoi64(b"9223372036854775808\0"), i64::MAX);
         assert_eq!(strtoul(b"0xFF\0", 0), 255);
         assert_eq!(strtoul(b"777\0", 8), 0o777);
-        let wide_hex = w("  -0x2a tail");
-        assert_eq!(wcstoui64(&wide_hex, 0), (0u64.wrapping_sub(0x2A), 7));
         assert_eq!(wtoi64(&w("-42")), -42);
         assert_eq!(wtol(&w("2147483648")), i32::MAX as i64);
     }

@@ -151,6 +151,12 @@ struct FlsBitmapHeader {
 
 const _: [(); 16] = [(); core::mem::size_of::<FlsBitmapHeader>()];
 
+static mut TLS_BITMAP_HEADER: nt_ntdll::loader::process_tls::RtlBitmapHeader =
+    nt_ntdll::loader::process_tls::RtlBitmapHeader::EMPTY;
+
+static mut TLS_EXPANSION_BITMAP_HEADER: nt_ntdll::loader::process_tls::RtlBitmapHeader =
+    nt_ntdll::loader::process_tls::RtlBitmapHeader::EMPTY;
+
 static mut FLS_BITMAP_HEADER: FlsBitmapHeader = FlsBitmapHeader {
     size_of_bitmap: 128,
     _padding: 0,
@@ -246,7 +252,7 @@ type PCUnicodeString = *const UnicodeString;
 ///
 /// # Safety
 /// `p` must be null or a valid, NUL-terminated UTF-16 string.
-unsafe fn wcslen_raw(p: *const u16) -> usize {
+pub(crate) unsafe fn wcslen_raw(p: *const u16) -> usize {
     if p.is_null() {
         return 0;
     }
@@ -8839,23 +8845,6 @@ pub unsafe extern "C" fn wcstoul(s: *const u16, endptr: *mut *mut u16, base: i32
     v
 }
 
-/// `_wcstoui64(const wchar_t* s, wchar_t** endptr, int base) -> u64`.
-///
-/// # Safety
-/// `s` NUL-terminated; `endptr` null or writable.
-#[export_name = "_wcstoui64"]
-pub unsafe extern "C" fn wcstoui64(s: *const u16, endptr: *mut *mut u16, base: i32) -> u64 {
-    // SAFETY: caller contract.
-    let n = unsafe { wcslen_raw(s) };
-    let ws = unsafe { core::slice::from_raw_parts(s, n) };
-    let (value, consumed) = nt_ntdll::crt::wcstoui64(ws, base as u32);
-    if !endptr.is_null() {
-        // SAFETY: endptr writable per the contract.
-        unsafe { *endptr = s.add(consumed) as *mut u16 };
-    }
-    value
-}
-
 unsafe fn write_narrow_ascii(buf: *mut u8, bytes: &[u8]) -> *mut u8 {
     for (i, b) in bytes.iter().copied().enumerate() {
         // SAFETY: caller supplies a large enough destination buffer.
@@ -9460,6 +9449,13 @@ pub(crate) unsafe fn ldr_publish_process_locks(peb: u64) -> NtStatus {
             core::ptr::write_unaligned((peb + 0x340) as *mut [u32; 4], [1, 0, 0, 0]);
             (*fls_bitmap_header_ptr()).buffer = peb + 0x340;
             core::ptr::write_unaligned((peb + 0x338) as *mut u64, fls_bitmap_header_ptr() as u64);
+            // ReactOS ldrinit.c:1983-2002 and Wine loader.c:4471-4481 own both TLS bitmaps here,
+            // before any DLL can call TlsAlloc; this also reserves ntdll's CRT slots.
+            nt_ntdll::loader::process_tls::publish_process_tls_bitmaps(
+                peb as *mut u8,
+                core::ptr::addr_of_mut!(TLS_BITMAP_HEADER),
+                core::ptr::addr_of_mut!(TLS_EXPANSION_BITMAP_HEADER),
+            );
         }
     }
     STATUS_SUCCESS
@@ -30295,7 +30291,6 @@ pub unsafe extern "C" fn export_anchor() {
         strtoul as *const () as usize,
         wcstol as *const () as usize,
         wcstoul as *const () as usize,
-        wcstoui64 as *const () as usize,
         itoa as *const () as usize,
         ltoa as *const () as usize,
         ultoa as *const () as usize,

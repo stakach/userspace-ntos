@@ -1,114 +1,85 @@
-//! CRT safe-string exports used by optional installed binaries.
+//! CRT bounds-checked memory and string exports. The host-tested contracts live in
+//! `nt_ntdll::crt_secure_string`; narrow `char` arguments are byte units.
 
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
+use nt_ntdll::crt_secure_string as safe;
 
-const EINVAL: i32 = 22;
-const ERANGE: i32 = 34;
-const STRUNCATE: i32 = 80;
-
-/// `strcpy_s(dst, size, src) -> errno_t`.
+/// `memcpy_s(dst, size, src, count) -> errno_t`.
 ///
 /// # Safety
-/// `dst` is writable for `size` bytes and `src` is NUL terminated.
-#[export_name = "strcpy_s"]
-pub unsafe extern "C" fn strcpy_s(dst: *mut c_char, size: usize, src: *const c_char) -> i32 {
-    if dst.is_null() || size == 0 {
-        return EINVAL;
-    }
-    if src.is_null() {
-        unsafe { *dst = 0 };
-        return EINVAL;
-    }
-    for index in 0..size {
-        let value = unsafe { *src.add(index) };
-        unsafe { *dst.add(index) = value };
-        if value == 0 {
-            return 0;
-        }
-    }
-    unsafe { *dst = 0 };
-    ERANGE
-}
-
-/// `strcat_s(dst, size, src) -> errno_t`.
-///
-/// # Safety
-/// `dst` is writable for `size` bytes and `src` is NUL terminated.
-#[export_name = "strcat_s"]
-pub unsafe extern "C" fn strcat_s(dst: *mut c_char, size: usize, src: *const c_char) -> i32 {
-    if dst.is_null() || size == 0 {
-        return EINVAL;
-    }
-    if src.is_null() {
-        unsafe { *dst = 0 };
-        return EINVAL;
-    }
-    let mut used = 0;
-    while used < size && unsafe { *dst.add(used) } != 0 {
-        used += 1;
-    }
-    if used == size {
-        unsafe { *dst = 0 };
-        return ERANGE;
-    }
-    for index in 0..(size - used) {
-        let value = unsafe { *src.add(index) };
-        unsafe { *dst.add(used + index) = value };
-        if value == 0 {
-            return 0;
-        }
-    }
-    unsafe { *dst = 0 };
-    ERANGE
-}
-
-/// `strncpy_s(dst, size, src, count) -> errno_t`.
-///
-/// # Safety
-/// `dst` is writable for `size` bytes and `src` is NUL terminated or readable
-/// for `count` bytes, whichever is shorter.
-#[export_name = "strncpy_s"]
-pub unsafe extern "C" fn strncpy_s(
-    dst: *mut c_char,
+/// `dst` is null or writable for `size` bytes; `src` is null or readable for `count` bytes.
+#[export_name = "memcpy_s"]
+pub unsafe extern "C" fn memcpy_s(
+    dst: *mut c_void,
     size: usize,
-    src: *const c_char,
+    src: *const c_void,
     count: usize,
 ) -> i32 {
-    if count == 0 {
-        if !dst.is_null() && size != 0 {
-            unsafe { *dst = 0 };
+    unsafe { safe::memcpy_s(dst.cast(), size, src.cast(), count) }
+}
+
+/// `memmove_s(dst, size, src, count) -> errno_t`.
+///
+/// # Safety
+/// `dst` is null or writable for `size` bytes; `src` is null or readable for `count` bytes.
+#[export_name = "memmove_s"]
+pub unsafe extern "C" fn memmove_s(
+    dst: *mut c_void,
+    size: usize,
+    src: *const c_void,
+    count: usize,
+) -> i32 {
+    unsafe { safe::memmove_s(dst.cast(), size, src.cast(), count) }
+}
+
+macro_rules! copy_export {
+    ($symbol:ident, $name:literal, $unit:ty, $core:ident, $core_unit:ty) => {
+        #[doc = concat!("`", $name, "(dst, size, src) -> errno_t`.")]
+        ///
+        /// # Safety
+        /// `dst` is null or writable for `size` units; `src` is null or NUL-terminated.
+        #[export_name = $name]
+        pub unsafe extern "C" fn $symbol(dst: *mut $unit, size: usize, src: *const $unit) -> i32 {
+            unsafe { safe::$core::<$core_unit>(dst.cast(), size, src.cast()) }
         }
-        return 0;
-    }
-    if dst.is_null() || size == 0 {
-        return EINVAL;
-    }
-    if src.is_null() {
-        unsafe { *dst = 0 };
-        return EINVAL;
-    }
-    let end = if count != usize::MAX && count < size {
-        count
-    } else {
-        size - 1
     };
-    for index in 0..end {
-        let value = unsafe { *src.add(index) };
-        unsafe { *dst.add(index) = value };
-        if value == 0 {
-            return 0;
+}
+
+macro_rules! bounded_copy_export {
+    ($symbol:ident, $name:literal, $unit:ty, $core:ident, $core_unit:ty) => {
+        #[doc = concat!("`", $name, "(dst, size, src, count) -> errno_t`.")]
+        ///
+        /// # Safety
+        /// `dst` is null or writable for `size` units; `src` is null, NUL-terminated, or
+        /// readable for `count` units.
+        #[export_name = $name]
+        pub unsafe extern "C" fn $symbol(
+            dst: *mut $unit,
+            size: usize,
+            src: *const $unit,
+            count: usize,
+        ) -> i32 {
+            unsafe { safe::$core::<$core_unit>(dst.cast(), size, src.cast(), count) }
         }
-    }
-    if count == usize::MAX {
-        unsafe { *dst.add(end) = 0 };
-        return STRUNCATE;
-    }
-    if end == count {
-        unsafe { *dst.add(end) = 0 };
-        return 0;
-    }
-    unsafe { *dst = 0 };
-    ERANGE
+    };
+}
+
+copy_export!(strcpy_s, "strcpy_s", c_char, strcpy_s, u8);
+copy_export!(strcat_s, "strcat_s", c_char, strcat_s, u8);
+copy_export!(wcscpy_s, "wcscpy_s", u16, strcpy_s, u16);
+copy_export!(wcscat_s, "wcscat_s", u16, strcat_s, u16);
+bounded_copy_export!(strncpy_s, "strncpy_s", c_char, strncpy_s, u8);
+bounded_copy_export!(strncat_s, "strncat_s", c_char, strncat_s, u8);
+bounded_copy_export!(wcsncpy_s, "wcsncpy_s", u16, strncpy_s, u16);
+bounded_copy_export!(wcsncat_s, "wcsncat_s", u16, strncat_s, u16);
+
+/// `strnlen(s, maxlen) -> size_t`.
+///
+/// # Safety
+/// `s` is readable for `maxlen` bytes or until its first NUL.
+#[export_name = "strnlen"]
+pub unsafe extern "C" fn strnlen(s: *const c_char, maxlen: usize) -> usize {
+    unsafe { safe::strnlen(s.cast::<u8>(), maxlen) }
 }
 
 /// `wcsnlen(s, maxlen) -> size_t`.
@@ -117,14 +88,61 @@ pub unsafe extern "C" fn strncpy_s(
 /// `s` is readable for `maxlen` UTF-16 units or until its first NUL.
 #[export_name = "wcsnlen"]
 pub unsafe extern "C" fn wcsnlen(s: *const u16, maxlen: usize) -> usize {
-    if s.is_null() {
-        return 0;
+    unsafe { safe::strnlen(s, maxlen) }
+}
+
+/// `strtok_s(str, delim, context) -> char*`.
+///
+/// # Safety
+/// `str` and `*context` are null or writable NUL-terminated strings; `delim` is null or
+/// NUL-terminated; `context` is null or writable.
+#[export_name = "strtok_s"]
+pub unsafe extern "C" fn strtok_s(
+    str: *mut c_char,
+    delim: *const c_char,
+    context: *mut *mut c_char,
+) -> *mut c_char {
+    unsafe { safe::strtok_s::<u8>(str.cast(), delim.cast(), context.cast()).cast() }
+}
+
+/// `wcstok_s(str, delim, context) -> wchar_t*`.
+///
+/// # Safety
+/// `str` and `*context` are null or writable NUL-terminated strings; `delim` is null or
+/// NUL-terminated; `context` is null or writable.
+#[export_name = "wcstok_s"]
+pub unsafe extern "C" fn wcstok_s(
+    str: *mut u16,
+    delim: *const u16,
+    context: *mut *mut u16,
+) -> *mut u16 {
+    unsafe { safe::strtok_s(str, delim, context) }
+}
+
+/// `wcstok(str, delim) -> wchar_t*`: `wcstok_s` over the calling thread's reserved slot.
+///
+/// # Safety
+/// `str` is null or a writable NUL-terminated string; `delim` is null or NUL-terminated.
+#[export_name = "wcstok"]
+pub unsafe extern "C" fn wcstok(str: *mut u16, delim: *const u16) -> *mut u16 {
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    {
+        let teb: u64;
+        // SAFETY: gs:[0x30] is the calling thread's TEB self pointer.
+        unsafe {
+            core::arch::asm!(
+                "mov {}, gs:[0x30]",
+                out(reg) teb,
+                options(nostack, preserves_flags, readonly)
+            )
+        };
+        unsafe { safe::wcstok(str, delim, teb) }
     }
-    let mut count = 0;
-    while count < maxlen && unsafe { *s.add(count) } != 0 {
-        count += 1;
+    #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
+    {
+        let _ = (str, delim);
+        core::ptr::null_mut()
     }
-    count
 }
 
 #[used]
@@ -136,72 +154,20 @@ pub static SAFE_STRINGS_EXPORT_ANCHOR_FN: unsafe extern "C" fn() = safe_strings_
 /// Only stored in a `#[used]` static.
 pub unsafe extern "C" fn safe_strings_export_anchor() {
     core::hint::black_box([
+        memcpy_s as *const () as usize,
+        memmove_s as *const () as usize,
         strcpy_s as *const () as usize,
         strcat_s as *const () as usize,
+        wcscpy_s as *const () as usize,
+        wcscat_s as *const () as usize,
         strncpy_s as *const () as usize,
+        strncat_s as *const () as usize,
+        wcsncpy_s as *const () as usize,
+        wcsncat_s as *const () as usize,
+        strnlen as *const () as usize,
         wcsnlen as *const () as usize,
+        strtok_s as *const () as usize,
+        wcstok_s as *const () as usize,
+        wcstok as *const () as usize,
     ]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn copy_and_concat_fail_closed_on_capacity() {
-        let mut dst = [0i8; 5];
-        assert_eq!(
-            unsafe { strcpy_s(dst.as_mut_ptr(), dst.len(), b"hi\0".as_ptr().cast()) },
-            0
-        );
-        assert_eq!(
-            unsafe { strcat_s(dst.as_mut_ptr(), dst.len(), b"!\0".as_ptr().cast()) },
-            0
-        );
-        assert_eq!(&dst[..4], &[b'h' as i8, b'i' as i8, b'!' as i8, 0]);
-        assert_eq!(
-            unsafe { strcat_s(dst.as_mut_ptr(), dst.len(), b"toolong\0".as_ptr().cast()) },
-            ERANGE
-        );
-        assert_eq!(dst[0], 0);
-        assert_eq!(
-            unsafe { strcpy_s(dst.as_mut_ptr(), dst.len(), b"toolong\0".as_ptr().cast()) },
-            ERANGE
-        );
-        assert_eq!(dst[0], 0);
-    }
-
-    #[test]
-    fn bounded_copy_reports_truncation_and_zero_count() {
-        let mut dst = [0i8; 4];
-        assert_eq!(
-            unsafe {
-                strncpy_s(
-                    dst.as_mut_ptr(),
-                    dst.len(),
-                    b"longer\0".as_ptr().cast(),
-                    usize::MAX,
-                )
-            },
-            STRUNCATE
-        );
-        assert_eq!(&dst, &[b'l' as i8, b'o' as i8, b'n' as i8, 0]);
-        assert_eq!(
-            unsafe { strncpy_s(dst.as_mut_ptr(), dst.len(), b"longer\0".as_ptr().cast(), 0) },
-            0
-        );
-        assert_eq!(dst[0], 0);
-        assert_eq!(
-            unsafe { strncpy_s(dst.as_mut_ptr(), dst.len(), b"longer\0".as_ptr().cast(), 4) },
-            ERANGE
-        );
-        assert_eq!(dst[0], 0);
-    }
-
-    #[test]
-    fn utf16_length_stops_at_limit_or_terminator() {
-        let units = [1u16, 2, 0, 3];
-        assert_eq!(unsafe { wcsnlen(units.as_ptr(), 2) }, 2);
-        assert_eq!(unsafe { wcsnlen(units.as_ptr(), 4) }, 2);
-    }
 }

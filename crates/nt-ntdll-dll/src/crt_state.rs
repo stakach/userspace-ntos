@@ -6,7 +6,7 @@ use core::ffi::c_void;
 #[no_mangle]
 pub static _fltused: i32 = 0x9875;
 
-/// Wine's ntdll uses the low 32 bits of TEB TLS slot 16 for its CRT errno.
+/// Like Wine's ntdll, CRT errno is the low 32 bits of a TEB TLS slot the loader reserves.
 #[export_name = "_errno"]
 pub extern "C" fn errno() -> *mut i32 {
     #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
@@ -19,7 +19,10 @@ pub extern "C" fn errno() -> *mut i32 {
                 options(nostack, preserves_flags, readonly)
             )
         };
-        (teb + nt_ntdll_layout::TEB_TLS_SLOTS_OFFSET as usize + 16 * 8) as *mut i32
+        nt_ntdll::loader::process_tls::crt_tls_slot(
+            teb as u64,
+            nt_ntdll::loader::process_tls::CRT_ERRNO_TLS_INDEX,
+        ) as *mut i32
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
     {

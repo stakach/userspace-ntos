@@ -75,6 +75,9 @@ pub mod source_declared_stubs;
 /// Bounds-checked CRT string helpers exported by the released DLL.
 pub mod safe_strings;
 
+/// Bounded CRT integer conversions and UTF-16 64-bit integer parsers.
+pub mod crt_integer;
+
 /// No-CRT floating-point, formatting, scanning, and nonlocal state exports.
 pub mod crt_math;
 pub mod crt_printf_safe;
