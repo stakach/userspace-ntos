@@ -1,0 +1,269 @@
+//! #382 step C, KVM 47771957594: the root exited `queued-callback-reply-receive` (DEVICE_BUSY)
+//! after a parked queued-callback turn admitted a Call. Before the Call's reply-receive, the
+//! running-lane gate drove `settle_queued_callbacks`, which advanced the callback past the
+//! parkable action the turn was parked on: a recorded child step, a retired claim, a newer claim.
+//! The receive preparation treated that progress as a failure.
+//!
+//! The rule: a queued-callback turn parks the root only on a parkable action. Anything else is
+//! root work, settled once before the receive exactly as maintenance would, never an exit. Only
+//! a proven `Blocked` settlement or a changed owner exits.
+//!
+//! Compile the production receive preparation with the gate, the queue owner and the turn owner
+//! mocked.
+
+use std::process::Command;
+
+const RECEIVE: &str = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
+
+/// The production items the fixture compiles, from their declaration to their closing brace.
+const ITEMS: &[&str] = &[
+    "unsafe fn prepare_receive(",
+];
+
+fn item(declaration: &str) -> String {
+    let start = RECEIVE.find(declaration)
+        .unwrap_or_else(|| panic!("`{declaration}` in receive.rs"));
+    let start = RECEIVE[..start].rfind("\n\n").map_or(0, |at| at + 2);
+    let end = RECEIVE[start..].find("\n}\n").expect("end of item") + start + 3;
+    RECEIVE[start..end].to_owned()
+}
+
+#[test]
+fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
+    let items: String = ITEMS.iter().map(|declaration| item(declaration) + "\n").collect();
+    let fixture = format!("{SUPPORT}\n{items}\n{CASES}");
+    let directory = std::env::temp_dir().join(format!(
+        "nt-queued-turn-receive-progress-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos(),
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "queued turn receive fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr));
+    let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "queued turn receive regression:\n{}{}",
+        stdout, String::from_utf8_lossy(&run.stderr));
+    assert!(stdout.contains("test result: ok. 6 passed"), "every case ran:\n{stdout}");
+}
+
+const SUPPORT: &str = r#"
+use std::ops::ControlFlow;
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Turn { Next, Exit }
+
+/// What the queue owner selects for the root now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    /// The parked turn's own claim needs its child: parkable.
+    NeedsChild,
+    /// The turn's child step is recorded: the root must resume it.
+    RecordedStep,
+    /// The turn's claim retired: its turn must end.
+    Retired,
+    /// A newer claim needs its child and has no turn yet.
+    Newer,
+    /// The turn's claim waits on its terminal ACK.
+    RetryAck,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectPumpSettlement { Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked }
+
+struct State {
+    fence: bool,
+    turns: usize,
+    action: Action,
+    script: Vec<(Action, ConnectPumpSettlement)>,
+    effects: Vec<&'static str>,
+}
+static STATE: Mutex<State> = Mutex::new(State {
+    fence: false, turns: 0, action: Action::NeedsChild, script: Vec::new(), effects: Vec::new(),
+});
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+fn effect(name: &'static str) { state().effects.push(name); }
+
+struct ParkedTurns;
+struct Ingress { parked_turns: ParkedTurns }
+struct ExecNtHandler;
+#[derive(Default)]
+struct LoopExit { stop: u64, stop_ssn: u64, reason: Option<&'static [u8]> }
+impl LoopExit { fn record(&mut self, reason: &'static [u8]) { self.reason = Some(reason); } }
+mod nt_status {
+    pub struct NtStatus;
+    impl NtStatus { pub const DEVICE_BUSY: Self = Self; pub fn raw(self) -> i32 { 0x80000011u32 as i32 } }
+}
+
+struct Snapshot { add_device_exclusive: bool, queued_callback_exclusive: bool }
+fn parked_turn_snapshot() -> Snapshot {
+    Snapshot { add_device_exclusive: false, queued_callback_exclusive: state().fence }
+}
+unsafe fn drive_running_lane(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit)
+    -> ControlFlow<Turn, ()>
+{
+    effect("gate");
+    ControlFlow::Continue(())
+}
+unsafe fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { panic!("no AddDevice") }
+/// Production refuses any turn not parked on its own parkable action.
+unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool {
+    let state = state();
+    state.turns != 0 && state.action == Action::NeedsChild
+}
+unsafe fn prepare_parked_queued_callback_receive(turns: &mut ParkedTurns) -> bool {
+    effect("prepare-queued");
+    queued_callback_turn_can_park(turns)
+}
+unsafe fn prepare_service_receive(_: &mut ExecNtHandler) -> bool {
+    effect("service-receive");
+    true
+}
+unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
+    effect("settle");
+    let mut state = state();
+    let (action, settlement) = state.script.remove(0);
+    state.action = action;
+    settlement
+}
+struct ParkedRootQueuedCallbackPermit;
+impl ParkedRootQueuedCallbackPermit {
+    fn retained() -> Option<Self> {
+        matches!(state().action, Action::NeedsChild | Action::Newer).then_some(Self)
+    }
+}
+unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, _: &ParkedRootQueuedCallbackPermit) -> bool {
+    effect("ensure");
+    let mut state = state();
+    if state.action == Action::Newer {
+        state.turns += 1;
+        state.action = Action::NeedsChild;
+    }
+    true
+}
+unsafe fn settle_parked_queued_callback_turn(_: &mut ParkedTurns) -> bool {
+    effect("settle-turn");
+    let mut state = state();
+    if state.action == Action::Retired {
+        state.turns -= 1;
+        state.fence = false;
+    }
+    true
+}
+mod ipc_message {
+    pub struct SavedMessageBuffer;
+    impl SavedMessageBuffer {
+        pub fn capture() -> Self { crate::effect("capture"); Self }
+    }
+}
+mod native_image_pagein_work { pub fn owns_receive_child() -> bool { false } }
+mod receive_child_pagein { pub fn prepare_receive() -> bool { true } }
+mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    pub fn receive_child_pending() -> bool { false }
+}}}}
+"#;
+
+const CASES: &str = r#"
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// One receive preparation for a parked queued turn, for both the plain and reply paths.
+fn prepare(
+    action: Action,
+    script: &[(Action, ConnectPumpSettlement)],
+) -> [(ControlFlow<Turn, ()>, Option<&'static [u8]>, Vec<&'static str>); 2] {
+    [false, true].map(|reply| {
+        {
+            let mut state = state();
+            state.fence = true;
+            state.turns = 1;
+            state.action = action;
+            state.script = script.to_vec();
+            state.effects.clear();
+        }
+        let mut ingress = Ingress { parked_turns: ParkedTurns };
+        let mut exit = LoopExit::default();
+        let flow = unsafe { prepare_receive(&mut ingress, &mut ExecNtHandler, &mut exit, reply) };
+        assert!(state().script.is_empty(), "every scripted settlement ran");
+        (flow, exit.reason, std::mem::take(&mut state().effects))
+    })
+}
+
+fn proceeds(flow: &ControlFlow<Turn, ()>) -> bool { matches!(flow, ControlFlow::Continue(())) }
+
+#[test]
+fn a_parkable_turn_parks_without_settling() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for (flow, reason, effects) in prepare(Action::NeedsChild, &[]) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "prepare-queued"]);
+    }
+}
+
+#[test]
+fn a_recorded_step_the_gate_left_is_resumed_before_the_receive_and_the_turn_parks_again() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let script = [(Action::NeedsChild, ConnectPumpSettlement::AwaitingLocalChild)];
+    for (flow, reason, effects) in prepare(Action::RecordedStep, &script) {
+        assert!(proceeds(&flow) && reason.is_none(),
+            "progress the gate made is not a receive failure: {:?}",
+            reason.map(|reason| String::from_utf8_lossy(reason).into_owned()));
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "prepare-queued"]);
+    }
+}
+
+#[test]
+fn a_retired_claim_ends_its_turn_and_takes_the_ordinary_receive() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let script = [(Action::Retired, ConnectPumpSettlement::Settled)];
+    for (flow, reason, effects) in prepare(Action::Retired, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "settle-turn", "service-receive"]);
+    }
+}
+
+#[test]
+fn a_newer_claim_gets_its_own_turn_before_the_receive() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let script = [(Action::Newer, ConnectPumpSettlement::AwaitingLocalChild)];
+    for (flow, reason, effects) in prepare(Action::Newer, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "prepare-queued"]);
+    }
+}
+
+#[test]
+fn a_retained_owner_receives_for_its_own_completion_once() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let script = [(Action::RetryAck, ConnectPumpSettlement::Retained)];
+    for (flow, reason, effects) in prepare(Action::RetryAck, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "settle-turn"],
+            "one settlement, then the receive its native completion wakes; no spin");
+    }
+}
+
+#[test]
+fn only_a_blocked_settlement_exits() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let script = [(Action::RecordedStep, ConnectPumpSettlement::Blocked)];
+    for (flow, reason, _) in prepare(Action::RecordedStep, &script) {
+        assert!(matches!(flow, ControlFlow::Break(Turn::Exit)));
+        assert_eq!(reason, Some(&b"queued-callback-blocked"[..]));
+    }
+}
+"#;
