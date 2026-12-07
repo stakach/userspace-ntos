@@ -52195,15 +52195,15 @@ pub(crate) fn pump_hosted_io_completions() -> usize {
 static QUEUED_CALLBACK_DRAIN_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// #425 input stall: the root's passive work-queue drain (which runs, among others, the win32k
-/// raw-input thread's next read) is skipped while an AddDevice turn, a queued-callback turn or an
-/// exclusive queued callback owns the root. Traces each skip with its reasons. Bounded: the first
-/// 32 skips, then powers of two.
-pub(crate) fn trace_queued_callback_drain_gate(add_device: bool, queued_turn: bool, exclusive: bool) {
-    if !(add_device || queued_turn || exclusive) { return; }
+/// raw-input thread's next read) is skipped while an AddDevice turn owns the root. A queued
+/// callback holds back only its own lane inside the drain (#382). Bounded: the first 32 skips,
+/// then powers of two.
+pub(crate) fn trace_queued_callback_drain_gate(add_device: bool) {
+    if !add_device { return; }
     let sample = QUEUED_CALLBACK_DRAIN_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
     if sample > 32 && !sample.is_power_of_two() { return; }
-    print_str(b"[queued-callback-drain] skipped sample/add-device/queued-turn/exclusive=");
-    for value in [sample, u64::from(add_device), u64::from(queued_turn), u64::from(exclusive)] {
+    print_str(b"[queued-callback-drain] skipped sample/add-device=");
+    for value in [sample, u64::from(add_device)] {
         print_str(b"/");
         print_hex_u64(value);
     }
@@ -52220,8 +52220,10 @@ pub(crate) fn trace_queued_callback_drain_gate(add_device: bool, queued_turn: bo
 pub(crate) unsafe fn drain_hosted_queued_callbacks_at_root(
 ) -> Result<HostedWorkQueueDrainProgress, i32> {
     let _observation = HostedIoPumpObservation::enter();
+    // An already unsettled callback holds every pass of the drain; trace only a new suspension.
+    let held = hosted_work_queue_owner::unsettled_queued_callback();
     let progress = drain_hosted_work_queues_at_passive_level();
-    if matches!(&progress, Ok(HostedWorkQueueDrainProgress::Suspended)) {
+    if !held && matches!(&progress, Ok(HostedWorkQueueDrainProgress::Suspended)) {
         let origin = core::panic::Location::caller();
         print_str(b"[queued-callback-origin] file=");
         print_str(origin.file().as_bytes());

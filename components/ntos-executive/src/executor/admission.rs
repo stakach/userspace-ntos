@@ -168,15 +168,6 @@ pub(super) unsafe fn admit<'a>(
         );
         // No attachment, process scratch, provider, timer or legacy fault policy runs here.
         // The canonical root pager revalidated the captured resident frame or stack guard.
-        if parked_turn_snapshot().queued_callback_exclusive
-            && crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            && !transfer_selected_queued_callback_ingress(&mut lp.ingress.parked_turns)
-        {
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-child-transfer");
-            return ControlFlow::Break(Turn::Exit);
-        }
         super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
         let outcome = crate::executive_ingress::reply_receive(
             local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0,

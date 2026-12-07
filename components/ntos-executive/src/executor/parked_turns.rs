@@ -21,9 +21,10 @@ use crate::executor::local;
 /// own ingress row like any other (#420).
 pub(super) type RootAddDeviceTurn =
     nt_driver_start::AddDeviceRootTurn<RootAddDeviceOwner, core::convert::Infallible>;
+/// Like the AddDevice turn, it retains no ingress: an unrelated Call runs or returns to its own
+/// row (#382), and the parked provider's lane admission refuses one aimed at that provider.
 pub(super) type RootQueuedCallbackTurn = nt_component_suspension::RootChildTurn<
-    crate::driver_launch::QueuedCallbackSelector,
-    Vec<crate::spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress>,
+    crate::driver_launch::QueuedCallbackSelector, core::convert::Infallible,
 >;
 
 /// A copy of the published parked-turn state. It grants no authority over either turn.
@@ -127,6 +128,18 @@ fn publish_queued_callback_retry(deadline: u64) {
     local().parked_turns.queued_callback_retry_deadline.store(deadline, Ordering::Release);
 }
 
+/// Count a Call a parked queued-callback turn admitted (#382). The total saturates; its receipt
+/// is bounded to the first eight admissions, then powers of two.
+pub(super) fn note_queued_callback_turn_admission() {
+    let word = &local().parked_turns.queued_callback_admitted;
+    let admitted = word.load(Ordering::Relaxed).saturating_add(1);
+    word.store(admitted, Ordering::Relaxed);
+    if admitted > 8 && !admitted.is_power_of_two() { return; }
+    print_str(b"[queued-callback-turn] admitted=");
+    print_u64(admitted);
+    print_str(b"\n");
+}
+
 /// No callback is unsettled and no turn is left: the callback no longer owns the root.
 fn lower_queued_callback_fence() {
     publish_queued_callback_retry(u64::MAX);
@@ -191,8 +204,8 @@ pub(super) unsafe fn prepare_parked_add_device_receive(current: &mut ParkedTurns
 }
 
 /// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow
-/// only the exact selector that claim's own row yields now; the turn keeps its deferred
-/// ingress tickets, retry deadline, and single retirement watch.
+/// only the exact selector that claim's own row yields now; the turn keeps its retry deadline
+/// and single retirement watch.
 unsafe fn refresh_queued_callback_turn_witness(turn: &mut RootQueuedCallbackTurn) -> bool {
     let retired = turn.owner();
     let Some(current) = crate::driver_launch::queued_callback_refreshed_selector(retired) else {
@@ -245,8 +258,8 @@ pub(super) unsafe fn prepare_parked_queued_callback_receive(current: &mut Parked
     delay_timer_program(deadline, DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY)
 }
 
-/// Synchronize the retained parent stack to the newest exact queue action before any current
-/// Call is returned to ingress. The same queue claim continues its turn under a refreshed
+/// Synchronize the retained parent stack to the newest exact queue action before the current
+/// Call is admitted or returned to ingress. The same queue claim continues its turn under a refreshed
 /// Reply; a newer callback must get its own root turn and ACK witness.
 pub(super) unsafe fn ensure_queued_callback_root_turn(
     current: &mut ParkedTurns,
@@ -276,11 +289,7 @@ pub(super) unsafe fn ensure_queued_callback_root_turn(
         trace_queued_callback_root_failure("reserve", &current.queued_callbacks, Some(permit));
         return false;
     }
-    let mut turn = RootQueuedCallbackTurn::new(permit.0);
-    if turn.retain_ingress(permit.0, Vec::new()).is_err() {
-        trace_queued_callback_root_failure("retain-ingress", &current.queued_callbacks, Some(permit));
-        return false;
-    }
+    let turn = RootQueuedCallbackTurn::new(permit.0);
     if !crate::driver_launch::watch_queued_callback_root_retirement(permit.0) {
         trace_queued_callback_root_failure("watch-retirement", &current.queued_callbacks, Some(permit));
         return false;
@@ -289,64 +298,14 @@ pub(super) unsafe fn ensure_queued_callback_root_turn(
     true
 }
 
-/// Reserve before touching the physical ingress row. Every deferred Call stays owned by CALLS;
-/// the root turn retains an exact ticket so no later Call can overtake it at release.
-pub(super) unsafe fn retain_parked_queued_callback_ingress(
-    current: &mut ParkedTurns,
-    permit: &ParkedRootQueuedCallbackPermit,
-    reply: u64,
-    badge: u64,
-) -> bool {
-    if !ensure_queued_callback_root_turn(current, permit) { return false; }
-    let Some(turn) = current.queued_callbacks.last_mut() else { return false };
-    if turn.owner() != permit.0 { return false; }
-    let owner = turn.owner();
-    if turn.observe_arrival(owner, nt_driver_start::RootArrival::RetainedCall).is_err() {
-        return false;
-    }
-    let Ok(Some(tickets)) = turn.retained_ingress_mut(owner) else { return false };
-    if tickets.try_reserve(1).is_err() { return false; }
-    let Ok(ticket) = crate::spawn_hosts::shared_ingress::owner::runtime::
-        defer_hosted_delivery_for_queued_callback(reply, badge, permit)
-    else { return false };
-    tickets.push(ticket);
-    true
-}
-
-pub(super) unsafe fn transfer_selected_queued_callback_ingress(current: &mut ParkedTurns) -> bool {
-    for turn in current.queued_callbacks.iter_mut() {
-        let owner = turn.owner();
-        let Ok(Some(tickets)) = turn.retained_ingress_mut(owner) else { return false };
-        tickets.retain(|ticket| unsafe {
-            !crate::spawn_hosts::shared_ingress::owner::runtime::
-                deferred_queued_ingress_selected(ticket)
-        });
-    }
-    true
-}
-
 pub(super) unsafe fn settle_parked_queued_callback_turn(current: &mut ParkedTurns) -> bool {
     let turns = &mut current.queued_callbacks;
     while let Some(turn) = turns.last() {
         let owner = turn.owner();
         // A quarantined claim keeps its row, pump, Reply and retirement watch, but can no
-        // longer own the root: end its turn. Its deferred Calls stay owned by ingress.
+        // longer own the root: end its turn.
         let retired = crate::driver_launch::queued_callback_root_retired(owner);
         if !retired && !crate::driver_launch::queued_callback_claim_quarantined(owner) { break; }
-        let tickets = match turn.retained_ingress(owner) {
-            Ok(Some(tickets)) => tickets,
-            _ => {
-                trace_queued_callback_root_failure("retired-ingress-missing", turns, None);
-                return false;
-            }
-        };
-        if tickets.iter().any(|ticket|
-            !crate::spawn_hosts::shared_ingress::owner::runtime::
-                deferred_parked_ingress_is_exact(ticket))
-        {
-            trace_queued_callback_root_failure("retired-ticket-inexact", turns, None);
-            return false;
-        }
         let turn = turns.pop().expect("watched callback turn");
         if retired && !crate::driver_launch::consume_queued_callback_root_retirement(owner) {
             turns.push(turn);

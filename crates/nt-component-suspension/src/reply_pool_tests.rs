@@ -911,3 +911,71 @@ fn a_worker_claimed_create_that_returned_leaves_the_worker_to_the_next_ordinary_
     assert_eq!(lane, nt_hosted_runtime::OrdinaryIrpLane::Worker,
         "cmd's next console request stayed busy behind a returned CREATE");
 }
+
+/// #382 step C: a parked root turn no longer defers unrelated Calls, so the parked provider's
+/// own lane admission is the only re-entrancy guard. While a queued callback's dispatch stays
+/// parked on its lane, a newly admitted Call aimed at that lane is refused by lane admission
+/// and stays retained, and while it holds the execution token every lane refuses; another
+/// lane's Call still admits once the token is released.
+#[test]
+fn a_parked_dispatch_refuses_a_call_for_its_own_lane_but_not_another_lane() {
+    use crate::{LaneError, RetainedDispatchError};
+    let (mut lanes, mut peers, provider, _, _) = setup_shared();
+    let mut owner = IngressReceiver::new(20, 40, 3).unwrap();
+    let provider_lane = provider.identity().lane;
+    let (other_lane, mut registration) = lanes.allocate_shared_staged(
+        &mut peers, 1, 2, LaneBinding { executor_id: 11, receive_endpoint: 20, reply_object: 31 },
+    ).unwrap();
+    let other = peers.publish_lane(&mut registration, 1, 2, &lanes).unwrap();
+    lanes.begin_startup(other_lane, 31, |_, _| Ok::<_, u8>(ReplyBindingObservation::Free)).unwrap();
+    lanes.complete_startup(other_lane, 31,
+        |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget)).unwrap();
+    let mut pool = IngressReplyPool::new(20, 4).unwrap();
+    for reply in [41, 42, 43] {
+        pool.insert(ComponentIngress::new(20, reply).unwrap(), &owner, &lanes, free).ok().unwrap();
+    }
+    let observe = |old: u64| move |_: u64, reply: u64| Ok::<_, u8>(if reply == old {
+        ReplyBindingObservation::Free
+    } else {
+        ReplyBindingObservation::BoundToTarget
+    });
+
+    // The queued callback's Call enters its provider.
+    call(&mut owner, &lanes);
+    pool.retain(&mut owner, &lanes, &mut peers, provider.badge(), free, bound).unwrap();
+    let callback = pool.admit(&mut owner, provider, &mut lanes, &peers, 1, 2, observe(30))
+        .unwrap();
+    let callback_reply = lanes.binding(provider_lane).unwrap().reply_object;
+
+    // An unrelated Call for another lane arrives while the callback still runs.
+    owner.begin_receive_for_owner(&lanes, IngressExecutionOwner::Dispatch(callback)).unwrap();
+    owner.capture(456).unwrap();
+    owner.resolve(IngressReceiveDisposition::Call).unwrap();
+    pool.retain(&mut owner, &lanes, &mut peers, other.badge(), free, bound).unwrap();
+    let refused = pool.admit(&mut owner, other, &mut lanes, &peers, 1, 2, observe(31))
+        .unwrap_err();
+    assert_eq!(refused, ReplyAdmissionError::Dispatch(RetainedDispatchError::Lane(LaneError::Busy)));
+    assert_eq!(refused.refusal(), AdmissionRefusal::ExecutionBusy);
+
+    // The callback parks on its lane for root child work: the token is released, its
+    // dispatch stays.
+    lanes.suspend_running(provider_lane, callback_reply, 7).unwrap();
+    assert_eq!(lanes.active_dispatch_identity(provider_lane), Ok(Some(callback)));
+
+    // A second Call for the parked provider's own lane is refused by lane admission.
+    call(&mut owner, &lanes);
+    pool.retain(&mut owner, &lanes, &mut peers, provider.badge(), free, bound).unwrap();
+    assert_eq!(pool.admission_readiness(&owner, provider, &lanes),
+        Err(AdmissionRefusal::LaneNotIdle));
+    let refused = pool.admit(&mut owner, provider, &mut lanes, &peers, 1, 2,
+        observe(callback_reply)).unwrap_err();
+    // The lane's canonical Reply is still the parked callback's own Call Reply.
+    assert_eq!(refused.refusal(), AdmissionRefusal::ReplyAliased);
+    assert!(owner.next_unadmitted(provider).is_some(), "the refused Call stays retained");
+    assert_eq!(lanes.active_dispatch_identity(provider_lane), Ok(Some(callback)));
+
+    // The other lane's Call now admits; the parked callback is untouched.
+    let admitted = pool.admit(&mut owner, other, &mut lanes, &peers, 1, 2, observe(31)).unwrap();
+    assert_eq!(admitted.lane, other_lane);
+    assert_eq!(lanes.active_dispatch_identity(provider_lane), Ok(Some(callback)));
+}
