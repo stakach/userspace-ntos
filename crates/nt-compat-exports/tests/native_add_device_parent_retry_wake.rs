@@ -46,7 +46,7 @@ fn the_add_device_pass_redrives_its_parent_before_the_parked_receive() {
 #[test]
 fn a_parked_add_device_arms_only_from_the_registry() {
     let prepare = body_of(PARKED, "pub(super) unsafe fn prepare_parked_add_device_receive(");
-    assert!(prepare.contains("arm_connect_child_retry_shot(awaiting_connect_child)"));
+    assert!(prepare.contains("arm_connect_child_retry_shot(current.add_device_awaiting_connect_child)"));
     assert!(!prepare.contains("delay_timer_program("), "no shot of its own");
     assert_eq!(prepare.matches("publish_connect_child_retry(").count(), 2);
     assert_eq!(
