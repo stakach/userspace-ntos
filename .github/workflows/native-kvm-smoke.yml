@@ -67,6 +67,10 @@ on:
         description: Require a separate supervised slot-2 timer worker before the checked processor route
         type: boolean
         default: false
+      require_delay_route:
+        description: Require NtDelayExecution to park in CALLS and settle through the slot-2 timer worker on each boot
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -378,6 +382,7 @@ jobs:
           REQUIRE_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
           REQUIRE_PROCESSOR_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '' }}
           REQUIRE_TIMER_WORKER: ${{ inputs.executor_timer_worker_probe && '1' || '' }}
+          REQUIRE_DELAY_ROUTE: ${{ inputs.require_delay_route && '1' || '' }}
           REQUIRE_FOCUS_OBSERVER: ${{ inputs.image_profile == 'focus-observer' && '1' || '' }}
         run: |
           set -euo pipefail
@@ -386,6 +391,7 @@ jobs:
           if [ -n "$REQUIRE_FAULT_SUPERVISOR_PROBE" ]; then probe_args+=(--require-supervisor); fi
           if [ -n "$REQUIRE_PROCESSOR_ROUTE" ]; then probe_args+=(--require-processor-route); fi
           if [ -n "$REQUIRE_TIMER_WORKER" ]; then probe_args+=(--require-timer-worker); fi
+          if [ -n "$REQUIRE_DELAY_ROUTE" ]; then probe_args+=(--require-delay-route); fi
           focus_args=()
           if [ -n "$REQUIRE_FOCUS_OBSERVER" ]; then focus_args+=(--require-focus-observer); fi
           interact_args=()

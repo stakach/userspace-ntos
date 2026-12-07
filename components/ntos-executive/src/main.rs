@@ -17980,58 +17980,82 @@ fn delay_wait_activation(
 
 unsafe fn delay_park(
     handler: &mut ExecNtHandler,
-    queue: &mut crate::ServiceDelayQueue,
+    caller: crate::HostedThreadRuntime,
     deadline: nt_delay_execution::Deadline,
     reply_cap: u64,
-    thread_id: u64,
-    badge: u64,
-) -> bool {
+) -> Result<(), spawn_hosts::shared_ingress::owner::runtime::TimerParkFailure> {
+    use spawn_hosts::shared_ingress::owner::runtime::{
+        park_timer_call, Error as CallsError, TimerParkFailure,
+    };
+    // Every refusal before the CALLS boundary leaves the Reply selected and changes nothing.
+    let no_effect = || TimerParkFailure::NoEffect(CallsError::Admission);
     if reply_cap == 0 || !delay_timer_init() {
-        return false;
+        return Err(no_effect());
     }
-    let Some(pi) = handler.hosted_thread_pi_for_badge(badge)
-        .filter(|_| handler.hosted_thread_tid_for_badge(badge) == Some(thread_id))
-    else { return false; };
-    let Some(activation) = delay_wait_activation(handler, pi, thread_id) else {
-        return false;
-    };
-    let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-        return false;
-    };
-    let Some(reply_cap) = core::num::NonZeroU64::new(reply_cap) else {
-        return false;
-    };
-    let waiter = nt_delay_execution::Waiter {
-        deadline,
-        sequence: 0,
-        owner: nt_delay_execution::WaitOwner::RootReply(reply_cap),
-        thread_id,
-        badge,
-        activation,
-        observation: (handler.hosted_process_observation_role(pi)
-            == Some(nt_exe_image::HostedProcessRole::Win32Subsystem)).then_some(
-                nt_delay_execution::WaitDiagnostic {
-                    process_id: u64::from(activation.process.pid),
-                    process_generation: match activation.process.generation {
-                        nt_types::ProcessGeneration::Hosted(generation)
-                        | nt_types::ProcessGeneration::Temporary(generation) => generation,
-                    },
-                    thread_generation: activation.thread_generation, process_index: pi,
-                    parked_at_100ns: monotonic_time_100ns(),
-                }),
-    };
-    if queue.insert(waiter).is_err() {
-        return false;
+    if handler.hosted_thread_pi_for_badge(caller.badge) != Some(caller.pi)
+        || handler.hosted_thread_tid_for_badge(caller.badge) != Some(caller.tid)
+    {
+        return Err(no_effect());
     }
-    reply_park.commit();
+    let Some(activation) = delay_wait_activation(handler, caller.pi, caller.tid) else {
+        return Err(no_effect());
+    };
+    let Some(reply) = wait_reply_pool_ref().find_cap(reply_cap) else {
+        return Err(no_effect());
+    };
+    let placement = nt_user_host::thread_physical_placement::PlacementIdentity {
+        process: caller.process,
+        tid: caller.tid,
+        tcb: caller.tcb,
+        sched_context: caller.mechanism.sched_context,
+    };
+    let diagnostic = (handler.hosted_process_observation_role(caller.pi)
+        == Some(nt_exe_image::HostedProcessRole::Win32Subsystem)).then_some(
+            nt_delay_execution::WaitDiagnostic {
+                process_id: u64::from(activation.process.pid),
+                process_generation: match activation.process.generation {
+                    nt_types::ProcessGeneration::Hosted(generation)
+                    | nt_types::ProcessGeneration::Temporary(generation) => generation,
+                },
+                thread_generation: activation.thread_generation,
+                process_index: caller.pi,
+                parked_at_100ns: monotonic_time_100ns(),
+            });
+    park_timer_call(caller.binding(), placement, reply, activation, deadline, diagnostic)?;
     DELAY_PARKED_COUNT.fetch_add(1, Ordering::Relaxed);
-    thread_wait_state_mark_badge_waiting(handler, badge);
-    let now = nt_time_snapshot();
-    if deadline.is_due(now) {
-        let _ = delay_wake_due(handler, queue, now);
+    thread_wait_state_mark_badge_waiting(handler, caller.badge);
+    delay_route_census::observe_parked(caller.pi as u64, caller.tid);
+    Ok(())
+}
+
+/// What the syscall tail may do after `delay_park`, from the outcome and the selector it
+/// observes afterwards. Only a no-effect refusal on the still-selected Reply answers the Call;
+/// a detached selector receives with zero while CALLS keeps the owner. A Retained park whose
+/// Reply is still selected rejects the ingress. A selector naming any other Reply is never
+/// touched: the loop exits instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DelayParkTail {
+    Receive,
+    Fail(u64),
+    Reject,
+    Exit,
+}
+
+fn delay_park_tail(
+    outcome: &Result<(), spawn_hosts::shared_ingress::owner::runtime::TimerParkFailure>,
+    selector: u64,
+    reply: u64,
+) -> DelayParkTail {
+    use spawn_hosts::shared_ingress::owner::runtime::TimerParkFailure;
+    match outcome {
+        Ok(()) if selector == 0 => DelayParkTail::Receive,
+        Err(TimerParkFailure::NoEffect(_)) if selector == reply =>
+            DelayParkTail::Fail(0xC000_009A),
+        Err(TimerParkFailure::Retained(_)) if selector == 0 => DelayParkTail::Receive,
+        Err(TimerParkFailure::Retained(_)) if selector == reply && reply != 0 =>
+            DelayParkTail::Reject,
+        _ => DelayParkTail::Exit,
     }
-    let _ = delay_timer_rearm_and_drain_overdue(queue, handler);
-    true
 }
 
 unsafe fn delay_wake_due(
@@ -19633,6 +19657,27 @@ unsafe fn release_hosted_thread_win32_context(
     true
 }
 
+/// A termination that met this caller's unsettled CALLS timer refused before suspending the
+/// thread. Its owner calls this after settling or activating that row, so the retained
+/// termination is retried; `hosted_termination::reconcile` acts only on a terminated thread
+/// or process, so a live caller is untouched.
+pub(crate) unsafe fn reconcile_timer_caller_termination(
+    handler: &mut ExecNtHandler,
+    queue: &mut crate::ServiceDelayQueue,
+    caller: nt_user_host::thread_binding::ThreadBinding<crate::HostedThreadRole>,
+) {
+    let Some(runtime) = handler.thread_runtime.get_by_tid(caller.tid)
+        .filter(|runtime| runtime.binding() == caller)
+    else { return; };
+    let Some(lifetime) = u32::try_from(caller.tid).ok()
+        .and_then(|tid| handler.pm.thread_lifetime(tid))
+    else { return; };
+    let Ok(logical) = nt_user_host::provider_logical_caller::ProviderLogicalCaller::capture(
+        runtime.binding(), lifetime,
+    ) else { return; };
+    let _ = hosted_termination::reconcile(handler, queue, logical);
+}
+
 unsafe fn terminate_hosted_thread_mechanism(
     tid: u64,
     delay_queue: &mut crate::ServiceDelayQueue,
@@ -19646,8 +19691,12 @@ unsafe fn terminate_hosted_thread_mechanism(
         None => return false,
         Some(_) => return false,
     };
+    // A Parked CALLS timer is cancelled exactly; a Due, Claimed or Prepared one refuses until
+    // its owner settles it and retries this termination (reconcile_timer_caller_termination).
     if spawn_hosts::shared_ingress::owner::runtime::cancel_parked_processor_for_thread(tcb).is_err()
         || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+        || spawn_hosts::shared_ingress::owner::runtime::cancel_parked_timer_for_thread(tcb).is_err()
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
         || !handler.hosted_thread_placement_may_retire(tid, tcb) {
         return false;
     }
@@ -19675,6 +19724,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || current_apc::has_thread(tid)
         || registry_mutation_work::has_thread(tid)
         || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
         || section_metadata_work::has_thread(tid)
         || process_image_snapshot_work::has_thread(tid)
         || hosted_spawn_uncertainty::has_thread(tid)
@@ -19725,6 +19775,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || current_apc::has_thread(tid)
         || registry_mutation_work::has_thread(tid)
         || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
         || section_metadata_work::has_thread(tid)
         || process_image_snapshot_work::has_thread(tid)
         || hosted_spawn_uncertainty::has_thread(tid)
@@ -19751,6 +19802,7 @@ unsafe fn terminate_hosted_thread_mechanism(
     // immediately before deleting the physical TCB and its SC-bearing mechanism.
     let delete = if suspend == 0
         && !spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+        && !spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
         && handler.hosted_thread_placement_may_retire(tid, tcb) {
         cnode_delete_recycle_r(tcb)
     } else {
@@ -19827,6 +19879,8 @@ unsafe fn terminate_hosted_process_mechanisms(
         };
         if spawn_hosts::shared_ingress::owner::runtime::cancel_parked_processor_for_thread(tcb).is_err()
             || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
+            || spawn_hosts::shared_ingress::owner::runtime::cancel_parked_timer_for_thread(tcb).is_err()
+            || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
             || handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId)
             || tcb_suspend_r(tcb) != 0
             || spawn_hosts::shared_ingress::owner::runtime::cancel_hosted_caller(tcb).is_err()
@@ -19835,6 +19889,8 @@ unsafe fn terminate_hosted_process_mechanisms(
         }
     }
     if spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_process(
+        process_index as usize, preserve_tid,
+    ) || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_process(
         process_index as usize, preserve_tid,
     ) {
         return 0;
@@ -19867,6 +19923,8 @@ unsafe fn terminate_hosted_process_mechanisms(
         || current_apc::has_process(process_index as usize, preserve_tid)
         || registry_mutation_work::has_process(process_index as usize, preserve_tid)
         || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_process(
+            process_index as usize, preserve_tid)
+        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_process(
             process_index as usize, preserve_tid)
         || section_metadata_work::has_process(process_index as usize, preserve_tid)
         || process_image_snapshot_work::has_process(process_index as usize, preserve_tid)

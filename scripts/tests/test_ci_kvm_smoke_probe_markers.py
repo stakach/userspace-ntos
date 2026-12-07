@@ -151,5 +151,68 @@ class ExecutorProbeMarkerTests(unittest.TestCase):
                 self.assertTrue(verify_probe_markers(log, require_supervisor=True))
 
 
+PARKED = b"[delay-route] parked pi=3 tid=512 n=1"
+SETTLED = (b"[delay-route] pi=3 pid=42 tid=512 badge=68 seq=9 "
+           b"status=0x0 latency_100ns=1200")
+
+
+def delay_route_log(*lines):
+    return b"\n".join((b"[ntos-exec] boot", *lines)) + b"\n"
+
+
+class DelayRouteMarkerTests(unittest.TestCase):
+    def test_worker_pass_then_park_then_settlement_is_accepted(self):
+        self.assertEqual(verify_probe_markers(
+            delay_route_log(TIMER, PARKED, SETTLED), require_delay_route=True), [])
+
+    def test_delay_route_is_not_required_by_default(self):
+        self.assertEqual(verify_probe_markers(delay_route_log()), [])
+        self.assertEqual(verify_probe_markers(
+            delay_route_log(PARKED, b"[delay-route] FAIL park-retained-selected tid=9")), [])
+
+    def test_worker_must_pass_once_before_the_first_park(self):
+        for lines in (
+            (PARKED, SETTLED),
+            (PARKED, TIMER, SETTLED),
+            (TIMER, TIMER, PARKED, SETTLED),
+            (b"[executor-timer-worker] PASS slot=1 supervisor=2", PARKED, SETTLED),
+            (b"[executor-timer-worker] FAIL slot=2 stage=supervision", TIMER, PARKED, SETTLED),
+        ):
+            with self.subTest(lines=lines):
+                self.assertTrue(verify_probe_markers(
+                    delay_route_log(*lines), require_delay_route=True))
+
+    def test_requires_a_park_and_a_later_settlement(self):
+        for lines in (
+            (TIMER,),
+            (TIMER, PARKED),
+            (TIMER, SETTLED),
+            (TIMER, SETTLED, PARKED),
+            (TIMER, PARKED, SETTLED.replace(b" latency_100ns=1200", b"")),
+            (TIMER, PARKED, SETTLED.replace(b"status=0x0", b"status=0x1")),
+        ):
+            with self.subTest(lines=lines):
+                self.assertTrue(verify_probe_markers(
+                    delay_route_log(*lines), require_delay_route=True))
+
+    def test_any_route_failure_or_retained_reply_exit_is_fatal(self):
+        for failing in (
+            b"[delay-route] FAIL due-bind-retained pi=3 tid=512",
+            b"[delay-route] FAIL park-activation-retained tid=512",
+            b"[service-loop] exit reason=rejected-reply-retained",
+            b"[service-loop] exit reason=delay-route-retained",
+        ):
+            with self.subTest(failing=failing):
+                errors = verify_probe_markers(
+                    delay_route_log(TIMER, PARKED, failing, SETTLED),
+                    require_delay_route=True)
+                self.assertTrue(errors)
+
+    def test_delay_route_composes_with_other_requirements(self):
+        self.assertTrue(verify_probe_markers(
+            delay_route_log(TIMER, PARKED, SETTLED),
+            require_delay_route=True, require_passive=True))
+
+
 if __name__ == "__main__":
     unittest.main()

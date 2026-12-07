@@ -194,6 +194,9 @@ pub(crate) struct NativeWorkerProbe {
     timer_call: Option<Box<timer_route::TimerCallOwner>>,
     #[cfg(feature = "executor-processor-number-route")]
     timer_route_receipts: u64,
+    /// The caller of the CALLS timer row settled this turn, for a refused termination retry.
+    #[cfg(feature = "executor-processor-number-route")]
+    pub(crate) timer_settled: Option<nt_user_host::thread_binding::ThreadBinding<crate::HostedThreadRole>>,
 }
 
 impl NativeWorkerProbe {
@@ -234,6 +237,8 @@ impl NativeWorkerProbe {
                 timer_call: None,
                 #[cfg(feature = "executor-processor-number-route")]
                 timer_route_receipts: 0,
+                #[cfg(feature = "executor-processor-number-route")]
+                timer_settled: None,
             },
             b"owner-alloc",
         )

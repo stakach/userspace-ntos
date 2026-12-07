@@ -90,7 +90,21 @@ fn thread_wait_state_clear_badge_ready(handler: &mut ExecNtHandler, badge: u64) 
     log("badge-ready");
     handler.ready_badges.push(badge);
 }
-fn nt_time_snapshot() -> u64 { 100 }
+#[derive(Clone, Copy)]
+struct TimeSnapshot { monotonic_100ns: u64 }
+fn nt_time_snapshot() -> TimeSnapshot { TimeSnapshot { monotonic_100ns: 100 } }
+#[derive(Clone, Copy)]
+struct Deadline(u64);
+impl Deadline {
+    fn monotonic_target(self, _: TimeSnapshot) -> Option<u64> { Some(self.0) }
+}
+struct Waiter { deadline: Deadline }
+mod delay_route_census {
+    pub fn observe_settled(deadline: u64, now: u64) -> u64 {
+        crate::log(format!("latency:{}", now - deadline));
+        now - deadline
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ExecutorHandle(u32);
@@ -223,6 +237,7 @@ struct NativeWorkerProbe {
     table: Table, root: Option<RunToken>, locals: Locals, timer: Worker,
     timer_supervisor: Option<Box<Supervisor>>, timer_call: Option<Box<TimerCallOwner>>,
     timer_route_receipts: u64,
+    timer_settled: Option<Binding>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -258,7 +273,7 @@ mod private_transport {
 
 #[derive(Debug)]
 enum CallsError { Admission, Retain }
-unsafe fn bind_timer_due(_: TimerId, job: LiveJobId, _: u64) -> Result<(), CallsError> {
+unsafe fn bind_timer_due(_: TimerId, job: LiveJobId, _: TimeSnapshot) -> Result<(), CallsError> {
     log("bind-due");
     match BIND_DUE.load(Ordering::Relaxed) {
         0 => { ROW.store(2, Ordering::Relaxed); Ok(()) }
@@ -276,8 +291,8 @@ unsafe fn finish_acknowledged_deferred_timer_reply(_: TimerId, _: LiveJobId) -> 
     Ok(true)
 }
 unsafe fn finish_deferred_timer(_: TimerId, settlement: LiveJobSettlement)
-    -> Result<(), (CallsError, LiveJobSettlement)> {
-    log("finish-timer"); ROW.store(3, Ordering::Relaxed); Ok(())
+    -> Result<Waiter, (CallsError, LiveJobSettlement)> {
+    log("finish-timer"); ROW.store(3, Ordering::Relaxed); Ok(Waiter { deadline: Deadline(60) })
 }
 unsafe fn reoffer_timer_due_no_effect(_: TimerId, receipt: LiveJobNoEffect)
     -> Result<(), (CallsError, LiveJobNoEffect)> {
@@ -307,7 +322,7 @@ fn reset() -> (NativeWorkerProbe, ExecNtHandler) {
     (NativeWorkerProbe {
         table: Table { state: ExecutorState::Idle }, root: Some(RunToken), locals: Locals,
         timer: worker, timer_supervisor: Some(Box::new(Supervisor)), timer_call: None,
-        timer_route_receipts: 0,
+        timer_route_receipts: 0, timer_settled: None,
     }, ExecNtHandler { thread_runtime: RuntimeTable, ready_badges: Vec::new() })
 }
 fn events() -> Vec<String> { LOG.lock().unwrap().clone() }
@@ -328,14 +343,17 @@ fn success_runs_bind_call_terminal_next_receive_reply_settle_in_order() {
         "resume:UnroutedTo(ExecutorHandle(2))", "bind-fault", "bind-job:ExecutorHandle(2)",
         "bind-due", "publish", "mark-entered", "call:published=true", "accept-terminal",
         "clear-after-due", "hosted-reply", "settlement", "finish-timer", "badge-ready",
+        "latency:40",
     ]);
+    assert_eq!(probe.timer_settled, Some(CALLER),
+        "a settled row hands its caller to the termination retry");
     assert!(probe.timer_call.is_none());
     assert!(probe.root.is_some());
     assert_eq!(TICKET_NONCE.load(Ordering::Relaxed), 0);
     assert_eq!(DELAY_WOKEN_COUNT.load(Ordering::Relaxed), 1);
     assert_eq!(handler.ready_badges, [7]);
     assert_eq!(OUT.lock().unwrap().as_str(),
-        "[delay-route] pi=3 pid=42 tid=10 badge=7 seq=23 status=0x0\n");
+        "[delay-route] pi=3 pid=42 tid=10 badge=7 seq=23 status=0x0 latency_100ns=40\n");
 }
 
 #[test]

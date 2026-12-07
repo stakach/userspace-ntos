@@ -203,6 +203,8 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
     ));
     source.push_str(&function(NATIVE, "fn timer_id_matches_call("));
     source.push_str(&function(NATIVE, "unsafe fn park_timer_call("));
+    source.push_str(&function(NATIVE, "unsafe fn activate_committed_timer_park("));
+    source.push_str(&function(NATIVE, "pub(crate) unsafe fn reconcile_committed_timer_park("));
     source.push_str(
         r#"
         fn reset() {
@@ -231,7 +233,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
         }
         #[test]
         fn refused_native_park_spends_only_the_reserved_row() {
-            let _lock = TEST_LOCK.lock().unwrap();
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             reset();
             assert_eq!(park(), Err(TimerParkFailure::NoEffect(Error::Retain)));
             unsafe {
@@ -242,7 +244,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
         }
         #[test]
         fn refused_park_with_unreadable_binding_retains_prepared_owner() {
-            let _lock = TEST_LOCK.lock().unwrap();
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             reset();
             POST_BINDING_OK.store(false, Ordering::Relaxed);
             assert_eq!(park(), Err(TimerParkFailure::Retained(Error::Retain)));
@@ -255,7 +257,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
         }
         #[test]
         fn uncertain_post_commit_binding_retains_calls_and_reserved_queue() {
-            let _lock = TEST_LOCK.lock().unwrap();
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             reset();
             PARK_OK.store(true, Ordering::Relaxed);
             POST_BINDING_OK.store(false, Ordering::Relaxed);
@@ -271,7 +273,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
         }
         #[test]
         fn positive_park_activates_exact_timer_row_and_blocks_second_park() {
-            let _lock = TEST_LOCK.lock().unwrap();
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             reset();
             PARK_OK.store(true, Ordering::Relaxed);
             let id = park().unwrap();
@@ -284,6 +286,77 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
             }
             assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed), 0);
             assert_eq!(park(), Err(TimerParkFailure::Retained(Error::Admission)));
+        }
+        #[test]
+        fn missing_or_ambiguous_calls_row_is_no_effect() {
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            reset();
+            unsafe { CALLS.clear(); }
+            assert_eq!(park(), Err(TimerParkFailure::NoEffect(Error::Admission)),
+                "no CALLS row means nothing was parked");
+            reset();
+            unsafe {
+                let twin = HostedCall {
+                    binding: Binding { tcb: 8, badge: 7 },
+                    call: Some(Call { reply: 19, sequence: 24, executor: 8,
+                        message: Message { badge: 7 } }),
+                    delivered: true, released: false, completion: None,
+                    deferred_timer: None, deferred_processor: None,
+                    root_ingress: None, receive_settlement: None, handoff_quarantine: None,
+                };
+                CALLS.push(Some(twin));
+            }
+            assert_eq!(park(), Err(TimerParkFailure::NoEffect(Error::Admission)),
+                "an ambiguous Reply owner is refused before any effect");
+            unsafe {
+                assert!(CALLS.iter().flatten().all(|row| row.deferred_timer.is_none()));
+                assert_eq!((TIMER_CALL_QUEUE.reserved, TIMER_CALL_QUEUE.waiting), (0, 0));
+            }
+            assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed), 19);
+            assert_eq!(BINDING_QUERIES.load(Ordering::Relaxed), 0);
+        }
+        #[test]
+        fn maintenance_activates_only_a_committed_park_on_a_detached_selector() {
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            reset();
+            PARK_OK.store(true, Ordering::Relaxed);
+            POST_BINDING_OK.store(false, Ordering::Relaxed);
+            let _ = park();
+            // A newer selected Reply is not this park's detached selector.
+            REPLY_MAIN_SLOT.store(31, Ordering::Relaxed);
+            let queries = BINDING_QUERIES.load(Ordering::Relaxed);
+            assert_eq!(unsafe { reconcile_committed_timer_park() }, Ok(None));
+            assert_eq!(BINDING_QUERIES.load(Ordering::Relaxed), queries);
+            REPLY_MAIN_SLOT.store(0, Ordering::Relaxed);
+            assert_eq!(unsafe { reconcile_committed_timer_park() }, Err(Error::Retain),
+                "an unproven binding keeps the committed owner");
+            unsafe {
+                assert!(matches!(CALLS[0].as_ref().unwrap().deferred_timer,
+                    Some(DeferredTimerPhase::Prepared { park_committed: true, .. })));
+            }
+            POST_BINDING_OK.store(true, Ordering::Relaxed);
+            let id = unsafe { reconcile_committed_timer_park() }.unwrap().unwrap();
+            assert_eq!(id.admission_sequence(), 23);
+            unsafe {
+                assert!(matches!(CALLS[0].as_ref().unwrap().deferred_timer,
+                    Some(DeferredTimerPhase::Parked(_))));
+                assert_eq!((TIMER_CALL_QUEUE.reserved, TIMER_CALL_QUEUE.waiting), (0, 1));
+            }
+            assert_eq!(unsafe { reconcile_committed_timer_park() }, Ok(None));
+        }
+        #[test]
+        fn maintenance_never_activates_an_uncommitted_park() {
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            reset();
+            POST_BINDING_OK.store(false, Ordering::Relaxed);
+            let _ = park();
+            REPLY_MAIN_SLOT.store(0, Ordering::Relaxed);
+            assert_eq!(unsafe { reconcile_committed_timer_park() }, Ok(None));
+            unsafe {
+                assert!(matches!(CALLS[0].as_ref().unwrap().deferred_timer,
+                    Some(DeferredTimerPhase::Prepared { park_committed: false, .. })));
+                assert_eq!((TIMER_CALL_QUEUE.reserved, TIMER_CALL_QUEUE.waiting), (1, 0));
+            }
         }
     "#,
     );
