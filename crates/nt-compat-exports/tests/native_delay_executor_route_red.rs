@@ -32,7 +32,6 @@ fn native_delay_ingress_uses_timer_call_ownership() {
     // clock, Reply effect, and queue storage; the branch under test is native code.
     let mut source = String::from(
         r#"
-        use std::num::NonZeroU64;
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,7 +46,7 @@ fn native_delay_ingress_uses_timer_call_ownership() {
             pub enum HostedProcessRole { Win32Subsystem, Other }
         }
         mod nt_delay_execution {
-            use super::{nt_types, NonZeroU64};
+            use super::nt_types;
             #[derive(Clone, Copy, Debug, Eq, PartialEq)]
             pub struct TimeSnapshot { pub monotonic_100ns: u64 }
             #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,24 +70,15 @@ fn native_delay_ingress_uses_timer_call_ownership() {
                 pub parked_at_100ns: u64,
             }
             #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-            pub enum WaitOwner<E> { RootReply(NonZeroU64), Executor(E) }
-            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
             pub struct Waiter<E> {
                 pub deadline: Deadline,
                 pub sequence: u64,
-                pub owner: WaitOwner<E>,
+                pub owner: E,
                 pub thread_id: u64,
                 pub badge: u64,
                 pub activation: WaitActivation,
                 pub observation: Option<WaitDiagnostic>,
             }
-            #[derive(Clone, Copy)]
-            pub struct DueClaim<E> { index: usize, waiter: Waiter<E> }
-            impl<E: Copy> DueClaim<E> {
-                pub fn waiter(self) -> Waiter<E> { self.waiter }
-            }
-            #[derive(Clone, Copy)]
-            pub struct CancelClaim<E> { index: usize, waiter: Waiter<E> }
             pub struct Queue<E> { pub rows: Vec<Option<Waiter<E>>> }
             impl<E: Copy + Eq> Queue<E> {
                 pub fn new() -> Self { Self { rows: Vec::new() } }
@@ -96,62 +86,6 @@ fn native_delay_ingress_uses_timer_call_ownership() {
                     waiter.sequence = self.rows.len() as u64 + 1;
                     self.rows.push(Some(waiter));
                     Ok(waiter.sequence)
-                }
-                pub fn begin_root_due(&mut self, now: TimeSnapshot) -> Option<DueClaim<E>> {
-                    self.rows.iter().enumerate().find_map(|(index, row)| {
-                        let waiter = row.as_ref().copied()?;
-                        (matches!(waiter.owner, WaitOwner::RootReply(_))
-                            && waiter.deadline.is_due(now))
-                            .then_some(DueClaim { index, waiter })
-                    })
-                }
-                pub fn checked_root_reply_due(&self, claim: DueClaim<E>) -> Option<NonZeroU64> {
-                    let current = self.rows.get(claim.index)?.as_ref()?;
-                    if *current != claim.waiter { return None; }
-                    match current.owner {
-                        WaitOwner::RootReply(reply) => Some(reply),
-                        WaitOwner::Executor(_) => None,
-                    }
-                }
-                pub fn finish_due_exact(&mut self, claim: DueClaim<E>, completed: bool)
-                    -> Option<Waiter<E>> {
-                    if !completed || self.rows.get(claim.index)?.as_ref()? != &claim.waiter {
-                        return None;
-                    }
-                    self.rows[claim.index].take()
-                }
-                pub fn has_thread_id(&self, tid: u64) -> bool {
-                    self.rows.iter().flatten().any(|waiter| waiter.thread_id == tid)
-                }
-                pub fn has_thread_activation(&self, tid: u64, activation: WaitActivation) -> bool {
-                    self.rows.iter().flatten().any(|waiter| {
-                        waiter.thread_id == tid && waiter.activation == activation
-                    })
-                }
-                pub fn oldest_root_thread_exact(&self, tid: u64, activation: WaitActivation)
-                    -> Option<Waiter<E>> {
-                    self.rows.iter().flatten().copied().filter(|waiter| {
-                        waiter.thread_id == tid && waiter.activation == activation
-                            && matches!(waiter.owner, WaitOwner::RootReply(_))
-                    }).min_by_key(|waiter| waiter.sequence)
-                }
-                pub fn begin_cancel_exact(&mut self, waiter: Waiter<E>) -> Option<CancelClaim<E>> {
-                    self.rows.iter().position(|row| *row == Some(waiter))
-                        .map(|index| CancelClaim { index, waiter })
-                }
-                pub fn checked_root_reply_cancel(&self, claim: CancelClaim<E>) -> Option<NonZeroU64> {
-                    if self.rows.get(claim.index)?.as_ref()? != &claim.waiter { return None; }
-                    match claim.waiter.owner {
-                        WaitOwner::RootReply(reply) => Some(reply),
-                        WaitOwner::Executor(_) => None,
-                    }
-                }
-                pub fn finish_cancel_exact(&mut self, claim: CancelClaim<E>, completed: bool)
-                    -> Option<Waiter<E>> {
-                    if !completed || self.rows.get(claim.index)?.as_ref()? != &claim.waiter {
-                        return None;
-                    }
-                    self.rows[claim.index].take()
                 }
             }
         }
@@ -271,7 +205,7 @@ fn native_delay_ingress_uses_timer_call_ownership() {
             REPLY_MAIN_SLOT.store(0, Ordering::Relaxed);
             let id = nt_user_host::deferred_timer_call::TimerCallId(reply.cap());
             TIMER_CALL_QUEUE.lock().unwrap().insert(nt_delay_execution::Waiter {
-                deadline, sequence: 0, owner: nt_delay_execution::WaitOwner::Executor(id),
+                deadline, sequence: 0, owner: id,
                 thread_id: caller.tid, badge: caller.badge, activation,
                 observation: diagnostic,
             }).unwrap();
@@ -404,7 +338,7 @@ fn native_delay_ingress_uses_timer_call_ownership() {
             let waiter = calls.rows[0].expect("one CALLS timer wait");
             assert_eq!(waiter.sequence, 1, "queue issues the timer ticket");
             assert_eq!(waiter.activation.thread_generation, 11);
-            assert!(matches!(waiter.owner, nt_delay_execution::WaitOwner::Executor(_)),
+            assert_eq!(waiter.owner, nt_user_host::deferred_timer_call::TimerCallId(300),
                 "CALLS must retain the timer owner, not a root Reply");
             assert_eq!(HOSTED_REPLY_SENDS.load(Ordering::Relaxed), 0);
             assert_eq!(MARKED_WAITING.load(Ordering::Relaxed), 1);

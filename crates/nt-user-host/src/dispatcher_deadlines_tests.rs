@@ -1,5 +1,5 @@
 use super::*;
-use nt_delay_execution::{Deadline, WaitActivation, WaitOwner, Waiter};
+use nt_delay_execution::{Deadline, WaitActivation, Waiter};
 use nt_provider_wait::{ProviderDomainIdentity, ProviderTimerKind};
 
 fn now(monotonic_100ns: u64, system_time_100ns: u64) -> TimeSnapshot {
@@ -10,13 +10,13 @@ fn now(monotonic_100ns: u64, system_time_100ns: u64) -> TimeSnapshot {
     }
 }
 
-fn queue(deadline: Deadline) -> Queue {
+fn queue(deadline: Deadline) -> Queue<u64> {
     let mut queue = Queue::new();
     queue
         .insert(Waiter {
             deadline,
             sequence: 0,
-            owner: WaitOwner::RootReply(core::num::NonZeroU64::new(17).unwrap()),
+            owner: 17,
             thread_id: 23,
             badge: 29,
             activation: WaitActivation {
@@ -37,7 +37,7 @@ fn executor_queue(deadline: Deadline) -> Queue<u64> {
     queue.insert(Waiter {
         deadline,
         sequence: 0,
-        owner: WaitOwner::Executor(83),
+        owner: 83,
         thread_id: 24,
         badge: 30,
         activation: WaitActivation {
@@ -93,7 +93,7 @@ fn collection_preserves_due_records_across_dispatcher_handoff() {
     );
     assert_eq!(queue.len(), 1);
     let due = queue.begin_due(now(110, 1_100)).unwrap();
-    assert_eq!(due.waiter().owner, WaitOwner::RootReply(core::num::NonZeroU64::new(17).unwrap()));
+    assert_eq!(due.waiter().owner, 17);
     assert!(queue.begin_due(now(110, 1_100)).is_none());
     assert_eq!(queue.finish_due_exact(due, true), Some(due.waiter()));
     assert!(timers.expire_next_due(now(110, 1_100)).is_some());

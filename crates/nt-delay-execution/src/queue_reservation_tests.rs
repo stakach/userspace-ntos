@@ -8,11 +8,11 @@ fn now(monotonic_100ns: u64, system_time_100ns: u64) -> TimeSnapshot {
     }
 }
 
-fn waiter(deadline: Deadline, thread_id: u64) -> Waiter {
+fn waiter(deadline: Deadline, thread_id: u64) -> Waiter<u64> {
     Waiter {
         deadline,
         sequence: 0,
-        owner: WaitOwner::RootReply(NonZeroU64::new(thread_id + 100).unwrap()),
+        owner: thread_id + 100,
         thread_id,
         badge: thread_id + 200,
         activation: WaitActivation {
