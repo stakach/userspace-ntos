@@ -5,13 +5,26 @@
 pub enum DispatchReturn {
     Refused(u32),
     HandlerReturned(u64),
+    /// The provider refused the service with this status before entering its handler: no
+    /// argument or output stage was read or written, so nothing exists to copy back.
+    NotEntered(u32),
 }
 
 impl DispatchReturn {
     pub const fn handler_value(self) -> Option<u64> {
         match self {
             Self::HandlerReturned(value) => Some(value),
-            Self::Refused(_) => None,
+            Self::Refused(_) | Self::NotEntered(_) => None,
+        }
+    }
+
+    /// The exact terminal of a dispatch delivering `result`: its handler returned that value,
+    /// or the provider refused it with that status before entering the handler.
+    pub const fn completes(self, result: u64) -> bool {
+        match self {
+            Self::HandlerReturned(value) => value == result,
+            Self::NotEntered(status) => status as u64 == result,
+            Self::Refused(_) => false,
         }
     }
 }
@@ -43,6 +56,9 @@ impl DispatchReturnReceipt {
     pub const fn handler_returned(dispatch_id: u64, ssn: u64, value: u64) -> Self {
         Self::from_words([dispatch_id, ssn, 2, value])
     }
+    pub const fn not_entered(dispatch_id: u64, ssn: u64, status: u32) -> Self {
+        Self::from_words([dispatch_id, ssn, 3, status as u64])
+    }
     pub fn authenticate(
         self,
         dispatch_id: u64,
@@ -64,6 +80,9 @@ impl DispatchReturnReceipt {
                 Ok(DispatchReturn::Refused(self.words[3] as u32))
             }
             2 => Ok(DispatchReturn::HandlerReturned(self.words[3])),
+            3 if self.words[3] <= u32::MAX as u64 => {
+                Ok(DispatchReturn::NotEntered(self.words[3] as u32))
+            }
             _ => Err(DispatchReturnError::InvalidDisposition),
         }
     }
@@ -79,6 +98,23 @@ mod tests {
         let returned = receipt.authenticate(7, 0x1077, 0xc000009a, true).unwrap();
         assert_eq!(returned, DispatchReturn::Refused(0xc000009a));
         assert_eq!(returned.handler_value(), None);
+    }
+
+    #[test]
+    fn a_never_entered_dispatch_completes_with_its_refusal_status_only() {
+        let receipt = DispatchReturnReceipt::not_entered(9, 0x11d9, 0xC000_000D);
+        let returned = receipt.authenticate(9, 0x11d9, 0xC000_000D, true).unwrap();
+        assert_eq!(returned, DispatchReturn::NotEntered(0xC000_000D));
+        assert_eq!(
+            returned.handler_value(),
+            None,
+            "no handler value exists to copy back"
+        );
+        assert!(returned.completes(0xC000_000D));
+        assert!(!returned.completes(0));
+        assert!(DispatchReturn::HandlerReturned(4).completes(4));
+        assert!(!DispatchReturn::Refused(4).completes(4));
+        assert!(receipt.authenticate(10, 0x11d9, 0xC000_000D, true).is_err());
     }
 
     #[test]
