@@ -8,7 +8,7 @@
 use std::{fs, path::Path};
 
 /// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 21;
+const REMAINING_UNPREPARED_READS: usize = 17;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {

@@ -119,6 +119,13 @@ pub(crate) struct PreparedClientMemory<'a> {
     fault: core::cell::Cell<Option<u32>>,
 }
 
+impl PreparedClientMemory<'_> {
+    /// Probe an output range of the calling process for a capture that also names outputs.
+    pub(crate) fn probe_output(&self, address: u64, length: usize) -> bool {
+        unsafe { self.handler.borrow_mut().probe_user_output(address, length) }
+    }
+}
+
 impl nt_security::ClientMemory for PreparedClientMemory<'_> {
     fn read(&self, address: u64, bytes: &mut [u8]) -> bool {
         if self.fault.get().is_some() {
