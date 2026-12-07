@@ -1,0 +1,167 @@
+//! The continuation a queued-callback queue claim retains after its callback entered, and the
+//! root's ordering over those rows (#382, #628).
+//!
+//! One provider instance holds at most one queue claim, so a row also names its provider lane.
+//! The root admits a new claim only while no row is unsettled; every unsettled row is therefore
+//! newer than every quarantined row. Newer callbacks are physically nested beneath older work,
+//! so the root drives only the newest occupied row, and any occupied row fences every older one.
+//!
+//! A quarantined row's child had an uncertain effect. It keeps its pump (with the physical Reply
+//! and parked parents) and the last authenticated witness for good: no transition leaves the
+//! phase, so nothing can resume, retry, acknowledge or release it. It no longer owns the root:
+//! it is never selected and does not count as unsettled, so root gates on unrelated work reopen.
+//! It still fences its own lane (no new claim for that provider) and every older row.
+
+/// What a queue claim holds between its callback's entry and its terminal ACK.
+#[must_use = "a retained callback pump owns a physical Reply until its exact terminal ACK"]
+#[derive(Debug, Eq, PartialEq)]
+pub enum QueuedCallbackContinuation<P, W> {
+    /// No pump is retained: the callback is entering, or it returned without parking.
+    Absent,
+    /// A stopped pump the root may drive.
+    Parked(P),
+    /// The root's resume holds the pump; only that resume's own result comes back.
+    Resuming,
+    /// The resumed child's effect is uncertain. Retained permanently; see the module docs.
+    Quarantined { pump: P, witness: W },
+}
+
+/// The ordering-relevant phase of one row, copied for root selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueuedCallbackOccupancy {
+    Absent,
+    Parked,
+    Resuming,
+    Quarantined,
+}
+
+impl QueuedCallbackOccupancy {
+    /// Physically holds its provider lane, so it orders every older row behind it.
+    pub const fn occupies_lane(self) -> bool { !matches!(self, Self::Absent) }
+
+    /// Still owns the root: the root must drive or await it before unrelated provider work.
+    pub const fn owns_root(self) -> bool { matches!(self, Self::Parked | Self::Resuming) }
+}
+
+impl<P, W> QueuedCallbackContinuation<P, W> {
+    pub const fn new() -> Self { Self::Absent }
+
+    pub const fn occupancy(&self) -> QueuedCallbackOccupancy {
+        match self {
+            Self::Absent => QueuedCallbackOccupancy::Absent,
+            Self::Parked(_) => QueuedCallbackOccupancy::Parked,
+            Self::Resuming => QueuedCallbackOccupancy::Resuming,
+            Self::Quarantined { .. } => QueuedCallbackOccupancy::Quarantined,
+        }
+    }
+
+    /// The pump the root may drive. A quarantined pump is never offered.
+    pub fn parked(&self) -> Option<&P> {
+        match self {
+            Self::Parked(pump) => Some(pump),
+            _ => None,
+        }
+    }
+
+    pub fn is_resuming(&self) -> bool { matches!(self, Self::Resuming) }
+
+    /// Read-only evidence of a quarantined row; grants no authority over the pump.
+    pub fn quarantine_witness(&self) -> Option<&W> {
+        match self {
+            Self::Quarantined { witness, .. } => Some(witness),
+            _ => None,
+        }
+    }
+
+    /// Retain the pump a callback stopped with on its first entry. Any other phase returns it.
+    pub fn retain(&mut self, pump: P) -> Result<(), P> {
+        if !matches!(self, Self::Absent) { return Err(pump); }
+        *self = Self::Parked(pump);
+        Ok(())
+    }
+
+    /// Hand the parked pump to one root resume. Every other phase, quarantine included,
+    /// yields nothing.
+    pub fn begin_resume(&mut self) -> Option<P> {
+        match core::mem::replace(self, Self::Resuming) {
+            Self::Parked(pump) => Some(pump),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// The resume's own pump came back still stopped. Only a resuming row takes it.
+    pub fn settle_resume(&mut self, pump: P) -> Result<(), P> {
+        if !self.is_resuming() { return Err(pump); }
+        *self = Self::Parked(pump);
+        Ok(())
+    }
+
+    /// The resume's child had an uncertain effect. Only a resuming row takes the pump, and
+    /// it is never handed out again.
+    pub fn quarantine_resume(&mut self, pump: P, witness: W) -> Result<(), P> {
+        if !self.is_resuming() { return Err(pump); }
+        *self = Self::Quarantined { pump, witness };
+        Ok(())
+    }
+}
+
+impl<P, W> Default for QueuedCallbackContinuation<P, W> {
+    fn default() -> Self { Self::new() }
+}
+
+/// The newest occupied row, when the root may drive it. A resuming or quarantined newest row
+/// selects nothing: filtering by phase before ordering would let an older row overtake it.
+pub fn select_queued_callback_row<I>(rows: I) -> Option<usize>
+where
+    I: IntoIterator<Item = (usize, u64, QueuedCallbackOccupancy)>,
+{
+    let (index, _, occupancy) = rows.into_iter()
+        .filter(|(_, _, occupancy)| occupancy.occupies_lane())
+        .max_by_key(|(_, sequence, _)| *sequence)?;
+    (occupancy == QueuedCallbackOccupancy::Parked).then_some(index)
+}
+
+/// Whether any row still owns the root. A quarantined row does not.
+pub fn queued_callback_rows_unsettled<I>(rows: I) -> bool
+where
+    I: IntoIterator<Item = QueuedCallbackOccupancy>,
+{
+    rows.into_iter().any(QueuedCallbackOccupancy::owns_root)
+}
+
+/// Whether the root may claim a new queue entry for one provider lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueuedCallbackLaneAdmission {
+    /// No row: the lane's next published entry may be claimed.
+    Admit,
+    /// The lane's row is entering or still owns the root; the whole drain yields to it.
+    SettleFirst,
+    /// The lane's row is quarantined: only this lane is skipped, other lanes still drain.
+    Fenced,
+}
+
+/// Admission for one lane from the occupancy of its row, if it has one.
+pub const fn queued_callback_lane_admission(
+    row: Option<QueuedCallbackOccupancy>,
+) -> QueuedCallbackLaneAdmission {
+    match row {
+        None => QueuedCallbackLaneAdmission::Admit,
+        Some(QueuedCallbackOccupancy::Quarantined) => QueuedCallbackLaneAdmission::Fenced,
+        Some(_) => QueuedCallbackLaneAdmission::SettleFirst,
+    }
+}
+
+/// Whether a newer occupied row, quarantined or not, orders the row at `sequence` behind it.
+pub fn queued_callback_row_fenced<I>(rows: I, sequence: u64) -> bool
+where
+    I: IntoIterator<Item = (u64, QueuedCallbackOccupancy)>,
+{
+    rows.into_iter().any(|(other, occupancy)| other > sequence && occupancy.occupies_lane())
+}
+
+#[cfg(test)]
+#[path = "queued_callback_continuation_tests.rs"]
+mod tests;

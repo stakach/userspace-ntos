@@ -1,4 +1,4 @@
-//! A retained settlement waits for the next root event; only a proven Blocked exits the loop.
+//! A retained settlement waits for the next root event instead of exiting the loop.
 //!
 //! Boot 44500015316 exited with `add-device-connect-retained` and boot 44510687412 with
 //! `queued-callback-receive-prepare`: in both, a hook File pump was retained waiting on its own
@@ -43,14 +43,7 @@ fn every_retained_settlement_arm_waits_and_records_no_exit() {
 }
 
 #[test]
-fn exit_reasons_reachable_from_settlement_are_blocked_only() {
-    let maintenance = EXECUTOR[0].1;
-    for arm in arms(maintenance, "ConnectPumpSettlement::Blocked =>") {
-        assert!(arm.contains("add-device-connect-blocked") || arm.contains("queued-callback-unsettled")
-            || arm.contains("start-child-callback-blocked")
-            || arm.contains("start-child-file-blocked"),
-            "unexpected Blocked exit: {arm}");
-    }
+fn retained_settlement_wait_has_no_exit_and_add_device_owns_it() {
     for reason in ["add-device-connect-retained"] {
         assert!(!EXECUTOR.iter().any(|(_, source)| source.contains(reason)), "{reason} remains");
     }

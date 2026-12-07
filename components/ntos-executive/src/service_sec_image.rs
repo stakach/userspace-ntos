@@ -15682,7 +15682,10 @@ unsafe fn settle_parked_queued_callback_turn(
 ) -> bool {
     while let Some(turn) = current.last() {
         let owner = turn.owner();
-        if !crate::driver_launch::queued_callback_root_retired(owner) { break; }
+        // A quarantined claim keeps its row, pump, Reply and retirement watch, but can no
+        // longer own the root: end its turn. Its deferred Calls stay owned by ingress.
+        let retired = crate::driver_launch::queued_callback_root_retired(owner);
+        if !retired && !crate::driver_launch::queued_callback_claim_quarantined(owner) { break; }
         let tickets = match turn.retained_ingress(owner) {
             Ok(Some(tickets)) => tickets,
             _ => {
@@ -15698,7 +15701,7 @@ unsafe fn settle_parked_queued_callback_turn(
             return false;
         }
         let turn = current.pop().expect("watched callback turn");
-        if !crate::driver_launch::consume_queued_callback_root_retirement(owner) {
+        if retired && !crate::driver_launch::consume_queued_callback_root_retirement(owner) {
             current.push(turn);
             trace_queued_callback_root_failure("consume-retirement", current, None);
             return false;
@@ -16470,8 +16473,9 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         return FilePumpTurn::Progressed;
     }
     match crate::driver_launch::resume_queued_callback_after_file_settlement(selector) {
-        Progress::Completed | Progress::TerminalFailure(_) | Progress::NeedsChild =>
-            FilePumpTurn::Progressed,
+        // A quarantined row left selection; reselect without it in the same pass.
+        Progress::Completed | Progress::TerminalFailure(_) | Progress::NeedsChild
+        | Progress::Quarantined => FilePumpTurn::Progressed,
         Progress::RecordedStep | Progress::InnerFilePending => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,

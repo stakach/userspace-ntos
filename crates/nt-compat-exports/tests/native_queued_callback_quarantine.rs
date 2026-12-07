@@ -1,0 +1,469 @@
+//! #628: a queued callback whose resumed child is Indeterminate must quarantine locally.
+//!
+//! Compile the production queue owner, queued-callback settlement and root-turn settlement
+//! bodies, plus the host model they use, against stubs for the provider pump and physical
+//! runtime. The quarantined row keeps its claim, pump, Reply and parent; it leaves selection
+//! and the unsettled predicate; root settlement no longer reports Blocked (which ends the
+//! service loop); and an unrelated callback on another lane is still driven.
+
+use std::process::Command;
+
+const QUEUE: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
+const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const MODEL: [&str; 4] = [
+    include_str!("../../nt-component-suspension/src/hosted_work_queue_claim.rs"),
+    include_str!("../../nt-component-suspension/src/root_child_turn.rs"),
+    include_str!("../../nt-component-suspension/src/root_child_retirement.rs"),
+    include_str!("../../nt-component-suspension/src/queued_callback_continuation.rs"),
+];
+
+/// One item with its attributes and doc comments, by brace matching from its declaration.
+fn item(source: &str, declaration: &str) -> String {
+    let found = source.match_indices(declaration)
+        .filter(|(at, _)| *at == 0 || source.as_bytes()[at - 1] == b'\n')
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "one top-level `{declaration}`");
+    let declared = found[0];
+    let mut start = declared;
+    while let Some(previous) = source[..start.saturating_sub(1)].rfind('\n').map(|at| at + 1)
+        .or((start > 0).then_some(0))
+    {
+        let line = source[previous..start].trim_start();
+        if !(line.starts_with("#[") || line.starts_with("///")) { break; }
+        start = previous;
+    }
+    let body = declared + source[declared..].find(['{', ';']).expect("item body");
+    // The crate root has no parent module; the extracted items keep crate visibility.
+    let visible = |text: &str| text.replace("pub(super) ", "pub(crate) ");
+    if source.as_bytes()[body] == b';' {
+        return visible(&source[start..=body]);
+    }
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 { return visible(&source[start..=body + offset]); }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated `{declaration}`");
+}
+
+/// A model source file as a submodule: inner docs and its host unit tests dropped.
+fn model_module(name: &str, source: &str) -> String {
+    let mut text = String::new();
+    let mut skip = false;
+    for line in source.lines() {
+        if line.starts_with("//!") { continue; }
+        if line == "#[cfg(test)]" { skip = true; continue; }
+        if skip { skip = !line.ends_with(';'); continue; }
+        text.push_str(line);
+        text.push('\n');
+    }
+    format!("pub mod {name} {{\n{text}\n}}\npub use {name}::*;\n")
+}
+
+const QUEUE_ITEMS: &[&str] = &[
+    "pub(super) struct QueueEntryKey",
+    "impl QueueEntryKey",
+    "pub(super) struct QueueEntry ",
+    "struct Row",
+    "struct TerminalAck",
+    "static mut CLAIMS",
+    "static mut ORPHANED_PUMPS",
+    "static mut ORPHANED_STEPS",
+    "static mut ROOT_RETIREMENT_WATCHES",
+    "static NEXT_SEQUENCE",
+    "pub(crate) struct QueuedCallbackClaim",
+    "impl QueuedCallbackClaim",
+    "pub(crate) struct QueuedCallbackSelector",
+    "impl RootChildOwner for QueuedCallbackSelector",
+    "impl QueuedCallbackSelector",
+    "pub(crate) enum QueuedCallbackRootAction",
+    "pub(crate) enum QueuedCallbackProgress",
+    "fn trace_queued_callback(",
+    "pub(super) unsafe fn claim(",
+    "pub(super) unsafe fn pending(",
+    "pub(super) unsafe fn lane_admission(",
+    "pub(super) unsafe fn retain_pump(",
+    "pub(super) unsafe fn enter(",
+    "fn selector_for(",
+    "pub(crate) unsafe fn queued_callback_root_action(",
+    "pub(crate) unsafe fn watch_queued_callback_root_retirement(",
+    "pub(crate) unsafe fn queued_callback_root_retired(",
+    "pub(crate) unsafe fn consume_queued_callback_root_retirement(",
+    "pub(crate) unsafe fn queued_callback_file_floor(",
+    "pub(crate) unsafe fn record_queued_callback_child_step(",
+    "pub(crate) unsafe fn unsettled_queued_callback(",
+    "fn newer_row_fences(",
+    "fn same_selector(",
+    "unsafe fn retain_result(",
+    "fn trace_queued_callback_quarantine(",
+    "pub(crate) unsafe fn queued_callback_claim_quarantined(",
+    "pub(crate) unsafe fn resume_queued_callback_after_file_settlement(",
+];
+
+const SERVICE_ITEMS: &[&str] = &[
+    "type RootQueuedCallbackTurn",
+    "static ROOT_QUEUED_CALLBACK_EXCLUSIVE",
+    "static ROOT_QUEUED_CALLBACK_RETRY_DEADLINE",
+    "enum ConnectPumpSettlement",
+    "enum FilePumpTurn",
+    "unsafe fn settle_parked_queued_callback_turn(",
+    "unsafe fn settle_queued_callback_turn(",
+    "unsafe fn settle_queued_callbacks(",
+];
+
+#[test]
+fn indeterminate_queued_callback_child_quarantines_locally() {
+    let mut fixture = String::from(STUBS);
+    fixture.push_str("pub mod nt_component_suspension {\n");
+    for (name, source) in ["claim", "turn", "retirement", "continuation"].into_iter().zip(MODEL) {
+        fixture.push_str(&model_module(name, source));
+    }
+    fixture.push_str(MODEL_STUBS);
+    fixture.push_str("}\n");
+    for declaration in QUEUE_ITEMS {
+        fixture.push_str(&item(QUEUE, declaration));
+        fixture.push('\n');
+    }
+    for declaration in SERVICE_ITEMS {
+        fixture.push_str(&item(SERVICE, declaration));
+        fixture.push('\n');
+    }
+    fixture.push_str(CASES);
+    let directory = std::env::temp_dir().join(format!(
+        "nt-queued-callback-quarantine-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos(),
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "native queued-callback fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr));
+    let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
+        stdout, String::from_utf8_lossy(&run.stderr));
+    assert!(stdout.contains("test result: ok. 2 passed"), "every case ran:\n{stdout}");
+}
+
+const STUBS: &str = r#"
+extern crate alloc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::ptr::{read_volatile, write_volatile};
+use nt_component_suspension::*;
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static OUT: Mutex<String> = Mutex::new(String::new());
+fn log(event: impl Into<String>) { LOG.lock().unwrap().push(event.into()); }
+fn print_str(bytes: &[u8]) { OUT.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap()); }
+fn print_u64(value: u64) { OUT.lock().unwrap().push_str(&value.to_string()); }
+
+const STATUS_SUCCESS: i32 = 0;
+const SH_WORK_QUEUE_DRAINED: u64 = 0;
+
+#[derive(Clone, Copy)]
+struct DriverInstance { hosted_domain_id: u64, hosted_domain_cookie: u64, exec_shared_va: u64 }
+fn driver(index: usize) -> DriverInstance {
+    DriverInstance { hosted_domain_id: 100 + index as u64, hosted_domain_cookie: 7, exec_shared_va: 0 }
+}
+unsafe fn instance(index: usize) -> Option<DriverInstance> { Some(driver(index)) }
+unsafe fn register_instance_ready(index: usize, ready: bool) { log(format!("ready:{index}:{ready}")); }
+
+#[derive(Clone, Copy)]
+struct HostedProviderNdisWorkItemDispatch;
+
+pub mod component_scheduler {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct PeerRoute(pub u64);
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ChildWorkPhysicalIdentity {
+        pub route: PeerRoute,
+        pub dispatch: crate::nt_component_suspension::LaneDispatchIdentity,
+        pub reply_cap: u64,
+        pub tcb: u64,
+        pub pml4: u64,
+        pub shared_va: u64,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct PumpResult { pub reply_cap: u64, pub completed: bool }
+    /// Move-only stand-ins: a pump owns its Reply and an outer parked parent.
+    #[derive(Debug)]
+    pub enum HostedPumpRestore {
+        Restored(PumpResult),
+        ChildWorkReady { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
+        ChildWorkQuarantined { reply: u64, parent: Box<u64> },
+    }
+    impl HostedPumpRestore {
+        pub fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
+            match self { Self::ChildWorkReady { identity, .. } => Some(*identity), _ => None }
+        }
+        pub fn retryable_continuation(&self) -> bool { false }
+    }
+    pub static RESUMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// The production decision: an Indeterminate step quarantines the CONNECT parent and
+    /// returns the retained pump; any other step restores the parent and returns.
+    pub unsafe fn resume_child_work(
+        pump: HostedPumpRestore, step: crate::service_sec_image::NestedChildStep,
+    ) -> Result<HostedPumpRestore, (HostedPumpRestore, crate::service_sec_image::NestedChildStep)> {
+        RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let HostedPumpRestore::ChildWorkReady { identity, parent } = pump else {
+            return Err((pump, step));
+        };
+        if step.indeterminate {
+            crate::log("connect-parent-quarantined");
+            return Ok(HostedPumpRestore::ChildWorkQuarantined { reply: identity.reply_cap, parent });
+        }
+        Ok(HostedPumpRestore::Restored(PumpResult { reply_cap: identity.reply_cap, completed: true }))
+    }
+    pub unsafe fn retry_child_work(pump: HostedPumpRestore) -> HostedPumpRestore {
+        RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        pump
+    }
+}
+
+pub mod service_sec_image {
+    #[derive(Debug)]
+    pub struct NestedChildStep { pub ran: bool, pub indeterminate: bool }
+    impl NestedChildStep {
+        pub fn ran_child(&self) -> bool { self.ran }
+    }
+}
+
+static NEXT_STEP_INDETERMINATE: AtomicBool = AtomicBool::new(false);
+unsafe fn drive_one_nested_file_child_step() -> service_sec_image::NestedChildStep {
+    log("child-step");
+    service_sec_image::NestedChildStep {
+        ran: true, indeterminate: NEXT_STEP_INDETERMINATE.load(Ordering::Relaxed),
+    }
+}
+unsafe fn settle_one_generic_file_pump_after(_: u64) -> FilePumpTurn { FilePumpTurn::Settled }
+
+unsafe fn terminal_physical_bound(_: QueuedCallbackSelector, _: DriverInstance) -> bool {
+    panic!("no terminal ACK is retried in these cases")
+}
+unsafe fn acknowledge_resumed_return(_: QueuedCallbackSelector) -> bool {
+    panic!("no terminal ACK is retried in these cases")
+}
+/// A returned callback retires its row; the real ACK path is covered elsewhere.
+unsafe fn finish_returned_callback(
+    selector: QueuedCallbackSelector, pr: component_scheduler::PumpResult,
+) -> QueuedCallbackProgress {
+    log(format!("returned:{}", pr.reply_cap));
+    (&mut *core::ptr::addr_of_mut!(CLAIMS))[selector.claim.index] = None;
+    QueuedCallbackProgress::Completed
+}
+/// The scheduler's live route check, reduced to the retained pump's own identity.
+unsafe fn exact_physical_identity(
+    _: usize, row: &Row,
+) -> Option<component_scheduler::ChildWorkPhysicalIdentity> {
+    row.continuation.parked()?.child_work_identity()
+}
+
+pub mod driver_launch {
+    pub(crate) use super::*;
+    pub(crate) unsafe fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
+}
+pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    #[derive(Debug)]
+    pub struct DeferredParkedIngress { pub reply: u64 }
+    pub unsafe fn deferred_parked_ingress_is_exact(_: &DeferredParkedIngress) -> bool { true }
+}}}}
+unsafe fn trace_queued_callback_root_failure(
+    stage: &str, _: &[RootQueuedCallbackTurn], _: Option<&()>,
+) {
+    log(format!("root-failure:{stage}"));
+}
+"#;
+
+const MODEL_STUBS: &str = r#"
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostedWorkQueueReady;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Lane { pub index: u32, pub generation: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LaneDispatchIdentity { pub lane: Lane, pub epoch: u64 }
+impl LaneDispatchIdentity {
+    pub fn lane(self) -> Lane { self.lane }
+    pub fn epoch(self) -> u64 { self.epoch }
+}
+"#;
+
+const CASES: &str = r#"
+const Q: usize = 2;
+const N: usize = 4;
+
+fn identity(index: usize, reply: u64) -> component_scheduler::ChildWorkPhysicalIdentity {
+    component_scheduler::ChildWorkPhysicalIdentity {
+        route: component_scheduler::PeerRoute(index as u64),
+        dispatch: LaneDispatchIdentity {
+            lane: Lane { index: 30 + index as u32, generation: 9 }, epoch: 40 + index as u64,
+        },
+        reply_cap: reply, tcb: 50, pml4: 60, shared_va: 0,
+    }
+}
+
+fn key(index: usize, head: u64) -> QueueEntryKey { QueueEntryKey::new(driver(index), head, 0x77) }
+
+/// Claim, enter and retain a stopped callback exactly as the drain does.
+unsafe fn park(index: usize, head: u64, reply: u64) -> QueuedCallbackSelector {
+    let key = key(index, head);
+    let entry = QueueEntry { kind: 1, work_item: 0x77, routine: 0x1000, arg0: 0, arg1: 0 };
+    assert!(claim(index, key, entry, 0), "claim lane {index}");
+    assert!(enter(index, key).is_some(), "enter lane {index}");
+    assert!(retain_pump(index, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
+        identity: identity(index, reply), parent: Box::new(reply + 1000),
+    }));
+    match queued_callback_root_action() {
+        Some(QueuedCallbackRootAction::NeedsChild(selector)) => selector,
+        _ => panic!("lane {index} is the newest drivable callback"),
+    }
+}
+
+fn reset() {
+    unsafe {
+        (&mut *core::ptr::addr_of_mut!(CLAIMS)).clear();
+        (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).clear();
+        (&mut *core::ptr::addr_of_mut!(ORPHANED_STEPS)).clear();
+        *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES) = RootChildRetirementWatches::new();
+    }
+    LOG.lock().unwrap().clear();
+    OUT.lock().unwrap().clear();
+    ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(false, Ordering::Release);
+    ROOT_QUEUED_CALLBACK_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
+    component_scheduler::RESUMES.store(0, Ordering::Relaxed);
+    component_scheduler::RETRIES.store(0, Ordering::Relaxed);
+}
+
+fn settled(settlement: ConnectPumpSettlement) -> &'static str {
+    match settlement {
+        ConnectPumpSettlement::Settled => "settled",
+        ConnectPumpSettlement::AwaitingLocalChild => "awaiting-local-child",
+        ConnectPumpSettlement::RetryableRestore => "retryable-restore",
+        ConnectPumpSettlement::Retained => "retained",
+        ConnectPumpSettlement::Blocked => "blocked",
+    }
+}
+
+#[test]
+fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 11, 79);
+        // The root took this callback's turn and deferred an unrelated Call behind it.
+        let mut turns: Vec<RootQueuedCallbackTurn> = Vec::new();
+        let mut turn = RootQueuedCallbackTurn::new(selector);
+        turn.retain_ingress(selector, vec![
+            spawn_hosts::shared_ingress::owner::runtime::DeferredParkedIngress { reply: 5 },
+        ]).unwrap();
+        assert!(watch_queued_callback_root_retirement(selector));
+        turns.push(turn);
+        ROOT_QUEUED_CALLBACK_EXCLUSIVE.store(true, Ordering::Release);
+
+        NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
+        let settlement = settle_queued_callbacks();
+        assert_eq!(settled(settlement), "settled",
+            "an Indeterminate child is local to its row; Blocked ends the service loop");
+        assert_eq!(component_scheduler::RESUMES.load(Ordering::Relaxed), 1);
+
+        // The exact claim, pump, Reply and parent stay owned by the row.
+        let rows = &*core::ptr::addr_of!(CLAIMS);
+        let row = rows[Q].as_ref().expect("the quarantined claim is retained");
+        assert!(selector.claim.owns(row) && row.claim.entered(), "claim still entered, never ACKed");
+        match &row.continuation {
+            QueuedCallbackContinuation::Quarantined { pump, witness } => {
+                assert!(matches!(pump,
+                    component_scheduler::HostedPumpRestore::ChildWorkQuarantined { reply: 79, parent }
+                        if **parent == 1079));
+                assert_eq!(*witness, selector.physical, "witness is the authenticated resume");
+            }
+            other => panic!("row not quarantined: {other:?}"),
+        }
+        assert!(row.child_step.is_none(), "the consumed step is not re-recorded");
+
+        // It leaves selection and stops owning the root.
+        assert!(queued_callback_root_action().is_none());
+        assert!(!unsettled_queued_callback(), "a quarantined row must not close root gates");
+
+        // One bounded receipt names the exact claim, lane and Reply.
+        let out = OUT.lock().unwrap().clone();
+        let expected = format!(
+            "[queued-callback-quarantine] claim={Q} seq={} lane={} generation=9 epoch={} reply=79\n",
+            selector.claim.sequence, 30 + Q, 40 + Q);
+        assert_eq!(out.matches("[queued-callback-quarantine]").count(), 1, "{out}");
+        assert!(out.contains(&expected), "{out}");
+
+        // Its root turn ends; deferred Calls stay with ingress; exclusivity clears.
+        assert!(settle_parked_queued_callback_turn(&mut turns));
+        assert!(turns.is_empty(), "a quarantined claim no longer owns a root turn");
+        assert!(!ROOT_QUEUED_CALLBACK_EXCLUSIVE.load(Ordering::Acquire));
+        assert!(queued_callback_root_watch_present_for(selector),
+            "the claim stays watched, so no terminal ACK can retire it");
+
+        // No later pass redispatches, retries, or prints again.
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        assert_eq!(component_scheduler::RESUMES.load(Ordering::Relaxed), 1);
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
+        assert!(matches!(resume_queued_callback_after_file_settlement(selector),
+            QueuedCallbackProgress::Blocked), "a stale selector cannot resume it");
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Quarantined { .. }));
+        assert_eq!(OUT.lock().unwrap().matches("[queued-callback-quarantine]").count(), 1);
+        assert!(!LOG.lock().unwrap().iter().any(|event| event.starts_with("root-failure")),
+            "{:?}", LOG.lock().unwrap());
+    }
+}
+
+#[test]
+fn unrelated_lane_callback_still_runs_behind_a_quarantined_row() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        park(Q, 11, 79);
+        NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        // The quarantined lane cannot be claimed again; another provider lane can.
+        assert!(pending(Q));
+        let entry = QueueEntry { kind: 1, work_item: 0x77, routine: 0x1000, arg0: 0, arg1: 0 };
+        assert!(!claim(Q, key(Q, 12), entry, 0), "the quarantined lane is fenced");
+        assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::Fenced,
+            "the drain skips only this lane instead of suspending every provider");
+        assert_eq!(lane_admission(N), QueuedCallbackLaneAdmission::Admit);
+        let newer = park(N, 3, 91);
+        assert!(newer.claim.sequence > 0);
+        NEXT_STEP_INDETERMINATE.store(false, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        assert!(LOG.lock().unwrap().iter().any(|event| event == "returned:91"),
+            "the unrelated callback resumed and returned: {:?}", LOG.lock().unwrap());
+        assert!((&*core::ptr::addr_of!(CLAIMS))[N].is_none(), "its row retired");
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Quarantined { .. }), "the quarantined row is untouched");
+        assert!(!unsettled_queued_callback());
+    }
+}
+
+unsafe fn queued_callback_root_watch_present_for(selector: QueuedCallbackSelector) -> bool {
+    (&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim())
+}
+"#;

@@ -508,7 +508,7 @@ pub(crate) use hosted_work_queue_owner::{
     queued_callback_root_watch_present, queued_callback_refreshed_selector,
     consume_queued_callback_root_retirement, queued_callback_newer_root_child,
     record_queued_callback_child_step, resume_queued_callback_after_file_settlement,
-    unsettled_queued_callback,
+    unsettled_queued_callback, queued_callback_claim_quarantined,
 };
 #[path = "hosted_file_owners.rs"]
 mod hosted_file_owners;
@@ -36456,8 +36456,13 @@ unsafe fn drain_hosted_work_queue_for_instance(
 ) -> Result<HostedWorkQueueDrainProgress, i32> {
     // A prior callback may own an entered Reply after its ring slot advanced. The global
     // drain guard is stack-scoped, so this per-instance claim fences later queue entries.
-    if hosted_work_queue_owner::pending(instance_index) {
-        return Ok(HostedWorkQueueDrainProgress::Suspended);
+    // A quarantined claim fences only this lane: its entries stay published, unclaimed.
+    match hosted_work_queue_owner::lane_admission(instance_index) {
+        nt_component_suspension::QueuedCallbackLaneAdmission::Admit => {}
+        nt_component_suspension::QueuedCallbackLaneAdmission::SettleFirst =>
+            return Ok(HostedWorkQueueDrainProgress::Suspended),
+        nt_component_suspension::QueuedCallbackLaneAdmission::Fenced =>
+            return Ok(HostedWorkQueueDrainProgress::Drained(0)),
     }
     let shared = inst.exec_shared_va;
     let Some(exec_code_va) = ExecVaWindow::try_for_instance(instance_index).map(|win| win.code_va)

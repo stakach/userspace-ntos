@@ -250,8 +250,7 @@ fn refreshed_reply_continues_the_claims_root_turn_and_retirement_watch() {
         "pub(crate) unsafe fn queued_callback_refreshed_selector(",
     );
     assert!(
-        refreshed.contains("!owner.claim.owns(row) || row.resuming")
-            && refreshed.contains("exact_physical_identity(index, row)?")
+        refreshed.contains("exact_physical_identity(index, row)?")
             && refreshed.contains("physical != owner.physical")
             && refreshed.contains("claim: owner.claim"),
         "only the same row generation's authenticated current identity may replace a witness"

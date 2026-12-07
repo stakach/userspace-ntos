@@ -492,10 +492,12 @@ pub(super) unsafe fn maintain(
                     QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
                 };
             }
+            // An uncertain child quarantines its own queue row and settles (#628). Blocked
+            // remains only for a queue or File owner whose exact identity no longer holds.
             ConnectPumpSettlement::Blocked => {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
-                lp.exit.record(b"add-device-connect-blocked");
+                lp.exit.record(b"queued-callback-blocked");
                 return ControlFlow::Break(Turn::Exit);
             }
         }
