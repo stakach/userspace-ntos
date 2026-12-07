@@ -903,10 +903,11 @@ pub(super) unsafe fn maintain(
             // Reply, banks and lane. Only the root's ordinary Call deferrals apply.
             let win32k_busy = crate::spawn_hosts::shared_ingress::owner::runtime::
                 is_win32k_native_call(lp.msg.mi, lp.msg.m0) && component_shared_publication_is_busy();
-            match nt_driver_start::add_device_turn_call(
+            match nt_driver_start::parked_turn_call(
+                nt_driver_start::ParkedTurn::AddDevice,
                 win32k_busy, crate::writable_fs::volume_owner::owns_volume(),
             ) {
-                nt_driver_start::AddDeviceTurnCall::Admit => {
+                nt_driver_start::ParkedTurnCall::Admit => {
                     let ingress = match nt_handler.admit_hosted_thread_ingress(lp.msg.badge) {
                         Ok(runtime) => Some(runtime),
                         Err(_) => return ControlFlow::Break(lp.reject_hosted_ingress()),
@@ -915,7 +916,7 @@ pub(super) unsafe fn maintain(
                     return ControlFlow::Continue((ingress, native_ingress_request));
                 }
                 // Its ingress row delivers it again once that gate clears.
-                nt_driver_start::AddDeviceTurnCall::Defer =>
+                nt_driver_start::ParkedTurnCall::Defer =>
                     crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
                         local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
                     ).expect("unexecuted Call retains its exact ingress owner"),

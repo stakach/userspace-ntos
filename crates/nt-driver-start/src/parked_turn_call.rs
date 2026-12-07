@@ -1,4 +1,4 @@
-//! Which root Calls the parked AddDevice turn admits (#420).
+//! Which root Calls a parked root turn admits (#420, #382).
 //!
 //! NT serialises only PnP enumeration of the devnode in AddDevice (the PnP worker runs
 //! `PiDevNodeStateMachine` for one devnode at a time). Every other thread and driver keeps
@@ -7,9 +7,18 @@
 //! its own Reply, its leased bank pages and its lane. A Call from another lane touches none of
 //! these, so the turn admits it. It defers only what the root defers for every Call.
 
-/// What the parked AddDevice turn does with an unexecuted Call it received.
+/// The root turn that is parked while the Call arrived.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AddDeviceTurnCall {
+pub enum ParkedTurn {
+    /// A devnode's AddDevice awaits a nested child.
+    AddDevice,
+    /// A queued work-item callback awaits a nested child or a restore.
+    QueuedCallback,
+}
+
+/// What a parked turn does with an unexecuted Call it received.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedTurnCall {
     /// Run it now, as the ordinary loop would.
     Admit,
     /// Return it to its ingress row; the root delivers it once its own gate clears.
@@ -18,13 +27,15 @@ pub enum AddDeviceTurnCall {
 
 /// `win32k_publication_busy`: a win32k Call while the shared publication is being settled.
 /// `journal_owns_volume`: the registry journal owns the mounted volume.
-pub const fn add_device_turn_call(
+pub const fn parked_turn_call(
+    turn: ParkedTurn,
     win32k_publication_busy: bool,
     journal_owns_volume: bool,
-) -> AddDeviceTurnCall {
-    if win32k_publication_busy || journal_owns_volume {
-        AddDeviceTurnCall::Defer
-    } else {
-        AddDeviceTurnCall::Admit
+) -> ParkedTurnCall {
+    match turn {
+        ParkedTurn::AddDevice if !win32k_publication_busy && !journal_owns_volume =>
+            ParkedTurnCall::Admit,
+        // A queued-callback turn still returns every Call to its ingress row.
+        _ => ParkedTurnCall::Defer,
     }
 }
