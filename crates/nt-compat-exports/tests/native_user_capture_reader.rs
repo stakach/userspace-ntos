@@ -8,7 +8,7 @@
 use std::{fs, path::Path};
 
 /// Unprepared reads left in the executive. Lower it first in each migration slice.
-const REMAINING_UNPREPARED_READS: usize = 102;
+const REMAINING_UNPREPARED_READS: usize = 86;
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -155,4 +155,34 @@ fn names_are_captured_once_through_the_prepared_unicode_reader() {
     let unicode = function(copy, "pub(crate) unsafe fn process_unicode_string16(");
     assert!(unicode.contains("capture_unicode_string16("),
         "the header and buffer go through the one host-tested UNICODE_STRING capture");
+}
+
+/// One `handle_service` arm: from its pattern to the next top-level service arm.
+fn service_arm<'a>(handler: &'a str, service: &str) -> &'a str {
+    let pattern = format!("\n            NativeService::{service} =>");
+    let start = handler.find(&pattern).unwrap_or_else(|| panic!("{service} arm"));
+    let rest = &handler[start + pattern.len()..];
+    let end = rest.find("\n            NativeService::").unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// S3a: `handle_service`'s inline captures for the LPC, hard-error, timer, thread, object,
+/// section and debug services read through the prepared reader before their first effect.
+#[test]
+fn handle_service_inline_captures_are_prepared() {
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    for service in [
+        "NtRaiseHardError", "NtConnectPort", "NtSetTimer", "NtSetInformationThread",
+        "NtSetUuidSeed", "NtOpenEventPair", "NtQuerySymbolicLinkObject", "NtMapViewOfSection",
+        "NtDebugContinue", "NtSetInformationDebugObject",
+    ] {
+        let arm = service_arm(handler, service);
+        assert!(!arm.contains("xas_read("), "{service} copies through an unprepared alias");
+        assert!(arm.contains("self.capture_user"), "{service} captures through the prepared reader");
+    }
+    // NtRaiseHardError has written its response before it reads the TEB's hard-error mode.
+    let hard_error = service_arm(handler, "NtRaiseHardError");
+    let response = hard_error.find("self.xas_write_u32(response,").expect("response write");
+    let mode = hard_error.find("self.inspect_user::<4>(teb + 0x16b0)").expect("TEB mode inspect");
+    assert!(response < mode, "a read after the response write must not name a page-in");
 }
