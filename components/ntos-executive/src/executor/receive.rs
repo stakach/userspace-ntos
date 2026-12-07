@@ -212,10 +212,18 @@ pub(super) enum QueuedFenceReceive {
 /// advanced its callback: a recorded child step, a retired or quarantined claim, a newer claim.
 /// That is root work, not a receive failure: settle it once here, as maintenance does, before
 /// the receive (#382). Only a proven `Blocked` settlement or a changed owner exits.
+///
+/// A turn parked on a restore retry is settled here too, once per root event. What refused
+/// the retry (another lane's execution, a projection hold, a newer nested ticket, a service
+/// wait not yet ready) is root state, released only while the root handles an event, so the
+/// event that may have released it is the turn's wake. No timer, and no spin: an unchanged
+/// refusal parks the turn again until the next event.
 pub(super) unsafe fn settle_queued_fence_before_receive(
     ingress: &mut Ingress,
 ) -> Result<QueuedFenceReceive, &'static [u8]> {
-    if !queued_callback_turn_can_park(&ingress.parked_turns) {
+    if queued_callback_turn_wait(&ingress.parked_turns)
+        != Some(nt_driver_start::ParkedWait::ChildCall)
+    {
         let settlement = {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             settle_queued_callbacks()

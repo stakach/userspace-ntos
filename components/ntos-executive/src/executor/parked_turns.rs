@@ -282,20 +282,32 @@ unsafe fn refresh_queued_callback_turn_witness(turn: &mut RootQueuedCallbackTurn
     turn.advance_owner(retired, current).is_ok()
 }
 
-/// Whether the newest queued-callback turn is the owner of a parkable root action (a child it
-/// needs or a restore it may retry). Read-only; `prepare_parked_queued_callback_receive`
+/// What the newest queued-callback turn parks on, if it owns a parkable root action: a child
+/// it needs, or a restore it may retry. Read-only; `prepare_parked_queued_callback_receive`
 /// re-checks under its own witness.
-pub(super) unsafe fn queued_callback_turn_can_park(current: &ParkedTurns) -> bool {
-    let Some(turn) = current.queued_callbacks.last() else { return false };
+pub(super) unsafe fn queued_callback_turn_wait(
+    current: &ParkedTurns,
+) -> Option<nt_driver_start::ParkedWait> {
+    let turn = current.queued_callbacks.last()?;
     use crate::driver_launch::QueuedCallbackRootAction as Action;
-    matches!(crate::driver_launch::queued_callback_root_action(),
-        Some(Action::NeedsChild(selector) | Action::RetryRestore(selector))
-            if selector == turn.owner())
+    match crate::driver_launch::queued_callback_root_action()? {
+        Action::NeedsChild(selector) if selector == turn.owner() =>
+            Some(nt_driver_start::ParkedWait::ChildCall),
+        Action::RetryRestore(selector) if selector == turn.owner() =>
+            Some(nt_driver_start::ParkedWait::RestoreRetry),
+        _ => None,
+    }
+}
+
+/// Whether the newest queued-callback turn owns a parkable root action.
+pub(super) unsafe fn queued_callback_turn_can_park(current: &ParkedTurns) -> bool {
+    queued_callback_turn_wait(current).is_some()
 }
 
 /// The queued callback's physical parent owns the root until its selected child or restore
-/// completes. It programs no timer (#382): its child's next Call wakes the root, and a lane
-/// going idle or a callback settling advances the epochs its wake record compares.
+/// completes. It programs no timer (#382): its child's next Call wakes the root, a lane going
+/// idle or a callback settling advances the epochs its wake record compares, and a refused
+/// restore is retried after every root event (`settle_queued_fence_before_receive`).
 pub(super) unsafe fn prepare_parked_queued_callback_receive(current: &mut ParkedTurns) -> bool {
     let Some(turn) = current.queued_callbacks.last_mut() else { return false };
     if !refresh_queued_callback_turn_witness(turn) { return false; }

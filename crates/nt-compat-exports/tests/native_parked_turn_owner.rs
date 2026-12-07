@@ -436,6 +436,7 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
         *driver_launch::ACTION.lock().unwrap() = Some(Action::RetryRestore(refreshed));
         assert!(prepare_queued(&mut p));
         assert_eq!(queued_owners(&p), vec![refreshed]);
+        assert!(take_log().is_empty(), "a restore retry wakes on the next root event, not a shot");
 
         // A newer claim pushes its own turn above it; an older one is refused.
         let newer = Selector { claim: 2, reply: 80 };

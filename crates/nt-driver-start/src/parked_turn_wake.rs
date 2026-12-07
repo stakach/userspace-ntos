@@ -146,6 +146,11 @@ pub enum ParkedWait {
     /// The queued fence's owner settled to `Retained` at the receive boundary: it waits on its
     /// own native completion, which arrives on the root's endpoint.
     RetainedOwner,
+    /// A queued callback's child yielded and the root's retry of its restore was refused (by
+    /// another lane's execution, a projection hold, a newer nested ticket or a service wait not
+    /// yet ready). Each refusal is root state, released only while the root handles an event:
+    /// the turn's pass retries once after every root event, so that event is its wake.
+    RestoreRetry,
 }
 
 /// The lifecycle states of a parked turn.
@@ -181,7 +186,10 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
     match state {
         ParkedTurnState::Claimed => Some(TurnWake::CurrentPass),
         ParkedTurnState::Parked(
-            ParkedWait::ChildCall | ParkedWait::Irq | ParkedWait::RetainedOwner,
+            ParkedWait::ChildCall
+            | ParkedWait::Irq
+            | ParkedWait::RetainedOwner
+            | ParkedWait::RestoreRetry,
         ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
         ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {

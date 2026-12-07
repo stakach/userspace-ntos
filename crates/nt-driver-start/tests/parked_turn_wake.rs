@@ -6,7 +6,7 @@ use nt_driver_start::{
     WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 10] = [
+const WAITS: [ParkedWait; 11] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
@@ -17,6 +17,7 @@ const WAITS: [ParkedWait; 10] = [
     ParkedWait::ConnectChild,
     ParkedWait::BusyLaneCall,
     ParkedWait::RetainedOwner,
+    ParkedWait::RestoreRetry,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -49,6 +50,16 @@ fn no_parked_turn_state_is_strandable() {
             _ => assert_ne!(wake, Some(TurnWake::ConnectChildRetry), "{state:?}"),
         }
     }
+}
+
+/// KVM 47788636284: a turn parked on a refused restore retry had no wake. Its refusals are
+/// released only by root event handling, so the next root event wakes it, never a shot.
+#[test]
+fn a_restore_retry_wakes_on_the_next_root_event() {
+    assert_eq!(
+        parked_turn_wake(ParkedTurnState::Parked(ParkedWait::RestoreRetry)),
+        Some(TurnWake::Endpoint)
+    );
 }
 
 #[test]

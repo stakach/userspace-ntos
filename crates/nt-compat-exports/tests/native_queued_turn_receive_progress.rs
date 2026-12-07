@@ -58,7 +58,7 @@ fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued turn receive regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 6 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
 }
 
 const SUPPORT: &str = r#"
@@ -81,6 +81,8 @@ enum Action {
     Newer,
     /// The turn's claim waits on its terminal ACK.
     RetryAck,
+    /// The turn's child yielded and the root owes it a restore retry: parkable.
+    RetryRestore,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,7 +133,20 @@ unsafe fn prepare_parked_add_device_receive(_: &mut ParkedTurns) -> bool { panic
 /// Production refuses any turn not parked on its own parkable action.
 unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool {
     let state = state();
-    state.turns != 0 && state.action == Action::NeedsChild
+    state.turns != 0 && matches!(state.action, Action::NeedsChild | Action::RetryRestore)
+}
+mod nt_driver_start {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ParkedWait { ChildCall, RestoreRetry }
+}
+unsafe fn queued_callback_turn_wait(_: &ParkedTurns) -> Option<nt_driver_start::ParkedWait> {
+    let state = state();
+    if state.turns == 0 { return None; }
+    match state.action {
+        Action::NeedsChild => Some(nt_driver_start::ParkedWait::ChildCall),
+        Action::RetryRestore => Some(nt_driver_start::ParkedWait::RestoreRetry),
+        _ => None,
+    }
 }
 unsafe fn prepare_parked_queued_callback_receive(turns: &mut ParkedTurns) -> bool {
     effect("prepare-queued");
@@ -151,7 +166,8 @@ unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
 struct ParkedRootQueuedCallbackPermit;
 impl ParkedRootQueuedCallbackPermit {
     fn retained() -> Option<Self> {
-        matches!(state().action, Action::NeedsChild | Action::Newer).then_some(Self)
+        matches!(state().action, Action::NeedsChild | Action::Newer | Action::RetryRestore)
+            .then_some(Self)
     }
 }
 unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, _: &ParkedRootQueuedCallbackPermit) -> bool {
@@ -261,6 +277,28 @@ fn a_retained_owner_receives_for_its_own_completion_once() {
         assert!(proceeds(&flow) && reason.is_none());
         assert_eq!(effects, ["gate", "capture", "settle", "settle-turn", "observe-park"],
             "one settlement, then the receive its native completion wakes; no spin");
+    }
+}
+
+/// KVM 47788636284: a queued callback's child yielded for scheduler work and the turn parked
+/// on its restore retry. What refuses that retry (another lane's execution, a projection hold,
+/// a newer nested ticket, a service wait not yet ready) is root state, released only while the
+/// root handles an event; no epoch covers all of it. The parked turn must retry once after
+/// every root event, before it blocks again, or every thread stays parked.
+#[test]
+fn a_turn_parked_on_a_restore_retry_retries_it_after_each_root_event() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    // The hold remains: the retry is refused once and the turn parks again, no spin.
+    let script = [(Action::RetryRestore, ConnectPumpSettlement::RetryableRestore)];
+    for (flow, reason, effects) in prepare(Action::RetryRestore, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
+    }
+    // The hold was released: the retry restores and the turn parks on the child it now needs.
+    let script = [(Action::NeedsChild, ConnectPumpSettlement::AwaitingLocalChild)];
+    for (flow, reason, effects) in prepare(Action::RetryRestore, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
     }
 }
 
