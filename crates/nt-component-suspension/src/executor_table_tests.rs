@@ -1456,3 +1456,53 @@ fn duplicate_fault_terminal_cannot_return_a_second_run_token() {
     assert!(root.token.is_none(), "duplicate must not return the second worker's token");
     assert!(root.table.accept_yield(returned_run, Idle).is_err());
 }
+
+#[test]
+fn a_parked_executor_follows_its_routes_refreshed_dispatch() {
+    let mut routes = Routes::new();
+    let route = routes.route();
+    let (parked, refreshed) = (wait(route, 5), wait(route, 7));
+    let mut root = Root::new(2, 2);
+    let executor = root.turn(Unrouted, Parked(parked));
+    assert_eq!(root.table.advance_wait(executor, parked, refreshed), Ok(()));
+    assert_eq!(root.state(executor), ExecutorState::Parked(refreshed));
+    assert_eq!(root.state(root.executors[1]), ExecutorState::Idle);
+    // The retired witness no longer selects it; the refreshed one does.
+    assert_eq!(root.refused(Routed(parked)), ExecutorError::WrongDispatch);
+    assert_eq!(root.turn(Routed(refreshed), Idle), executor);
+}
+
+#[test]
+fn a_wait_advance_refuses_stale_foreign_and_wrong_generation_witnesses() {
+    let mut routes = Routes::new();
+    let (route, other) = (routes.route(), routes.route());
+    let parked = wait(route, 5);
+    let mut root = Root::new(2, 2);
+    let executor = root.turn(Unrouted, Parked(parked));
+    let idle = root.executors[1];
+    let before = root.states();
+    let refusals = [
+        (executor, wait(route, 4), wait(route, 7), ExecutorError::WrongDispatch),
+        (executor, parked, wait(other, 9), ExecutorError::ForeignWait),
+        (executor, parked, parked, ExecutorError::StaleWitness),
+        (executor, parked, wait(route, 3), ExecutorError::StaleWitness),
+        (idle, parked, wait(route, 7), ExecutorError::NotParked),
+        (
+            ExecutorHandle { generation: executor.generation() + 1, ..executor },
+            parked,
+            wait(route, 7),
+            ExecutorError::StaleGeneration,
+        ),
+        (
+            ExecutorHandle { table: executor.table + 1, ..executor },
+            parked,
+            wait(route, 7),
+            ExecutorError::WrongTable,
+        ),
+    ];
+    for (handle, retired, current, error) in refusals {
+        assert_eq!(root.table.advance_wait(handle, retired, current), Err(error));
+        assert_eq!(root.states(), before, "a refused advance changes nothing");
+    }
+    assert_eq!(root.turn(Routed(parked), Idle), executor);
+}
