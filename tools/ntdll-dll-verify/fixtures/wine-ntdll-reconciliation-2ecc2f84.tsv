@@ -1,376 +1,376 @@
 # wine-commit	2ecc2f84b45ec42afbf1725d756181180a8204b1
 # baseline-gap-sha256	a42e5d3ab87a3d9538e1451c109ceb06f3c7bd4dbf131ac48f017ab002e206e6
 # architecture	x86_64
-# name	kind	args	flags	alias	group	owner	abi-authority	effective-args	return-class	state
-ApiSetQueryApiSetPresence	stdcall	ptr,ptr	-	-	A1-apiset	ntdll	wine-spec	ptr,ptr	ntstatus	implemented
-ApiSetQueryApiSetPresenceEx	stdcall	ptr,ptr,ptr	-	-	A1-apiset	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	implemented
-CsrAllocateCapturePointer	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi
-CsrClientMaxMessage	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi
-CsrClientSendMessage	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi
-CsrClientThreadConnect	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi
-CsrpProcessCallbackRequest	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi
-LdrAddDllDirectory	stdcall	ptr,ptr	-	-	L1-search	ntdll	wine-spec	ptr,ptr	ntstatus	implemented
-LdrGetDllDirectory	stdcall	ptr	-	-	L1-search	ntdll	wine-spec	ptr	ntstatus	implemented
-LdrGetDllFullName	stdcall	long,ptr	-	-	L2-resolve	ntdll	source-override	ptr,ptr	ntstatus	planned
-LdrGetDllPath	stdcall	wstr,long,ptr,ptr	-	-	L1-search	ntdll	wine-spec	wstr,long,ptr,ptr	ntstatus	implemented
-LdrRemoveDllDirectory	stdcall	ptr	-	-	L1-search	ntdll	wine-spec	ptr	ntstatus	implemented
-LdrResolveDelayLoadedAPI	stdcall	ptr,ptr,ptr,ptr,ptr,long	-	-	L2-resolve	ntdll	wine-spec	ptr,ptr,ptr,ptr,ptr,long	ptr	planned
-LdrSetDefaultDllDirectories	stdcall	long	-	-	L1-search	ntdll	wine-spec	long	ntstatus	implemented
-LdrSetDllDirectory	stdcall	ptr	-	-	L1-search	ntdll	wine-spec	ptr	ntstatus	implemented
-LdrSystemDllInitBlock	extern	-	-	-	L3-data	ntdll-data	source-override	-	data-block	planned
-NtAccessCheckByTypeAndAuditAlarm	stdcall	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	syscall=0x0059	-	K-security	kernel	wine-spec	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	ntstatus	planned
-NtAlertMultipleThreadByThreadId	stdcall	ptr,long,ptr,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr,ptr	ntstatus	planned
-NtAlertResumeThread	stdcall	long,ptr	syscall	-	K-thread	kernel	wine-spec	long,ptr	ntstatus	planned
-NtAlertThread	stdcall	long	syscall	-	K-thread	kernel	wine-spec	long	ntstatus	planned
-NtAlertThreadByThreadId	stdcall	ptr	syscall	-	K-thread	kernel	wine-spec	ptr	ntstatus	planned
-NtAllocateReserveObject	stdcall	ptr,ptr,long	syscall	-	K-object	kernel	wine-spec	ptr,ptr,long	ntstatus	planned
-NtAllocateUuids	stdcall	ptr,ptr,ptr,ptr	syscall	-	K-time	kernel	wine-spec	ptr,ptr,ptr,ptr	ntstatus	planned
-NtAllocateVirtualMemoryEx	stdcall	long,ptr,ptr,long,long,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,ptr,ptr,long,long,ptr,long	ntstatus	planned
-NtAlpcAcceptConnectPort	stdcall	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	ntstatus	planned
-NtAlpcConnectPort	stdcall	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	planned
-NtAlpcCreatePort	stdcall	ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,ptr	ntstatus	planned
-NtAlpcDisconnectPort	stdcall	ptr,long	syscall	-	K-alpc	kernel	wine-spec	ptr,long	ntstatus	planned
-NtAlpcImpersonateClientOfPort	stdcall	ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,ptr	ntstatus	planned
-NtAlpcSendWaitReceivePort	stdcall	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	planned
-NtAreMappedFilesTheSame	stdcall	ptr,ptr	syscall	-	K-vm	kernel	wine-spec	ptr,ptr	ntstatus	planned
-NtCancelIoFileEx	stdcall	long,ptr,ptr	syscall	-	K-io	kernel	wine-spec	long,ptr,ptr	ntstatus	planned
-NtCancelSynchronousIoFile	stdcall	long,ptr,ptr	syscall	-	K-io	kernel	wine-spec	long,ptr,ptr	ntstatus	planned
-NtCommitTransaction	stdcall	long,long	syscall	-	K-ktm	kernel	wine-spec	long,long	ntstatus	planned
-NtCompareObjects	stdcall	ptr,ptr	syscall	-	K-object	kernel	wine-spec	ptr,ptr	ntstatus	planned
-NtCompareTokens	stdcall	ptr,ptr,ptr	syscall	-	K-security	kernel	wine-spec	ptr,ptr,ptr	ntstatus	planned
-NtContinueEx	stdcall	ptr,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,ptr	ntstatus	planned
-NtConvertBetweenAuxiliaryCounterAndPerformanceCounter	stdcall	long,ptr,ptr,ptr	syscall	-	K-time	kernel	wine-spec	long,ptr,ptr,ptr	ntstatus	planned
-NtCreateKeyTransacted	stdcall	ptr,long,ptr,long,ptr,long,long,ptr	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long,ptr,long,long,ptr	ntstatus	planned
-NtCreateLowBoxToken	stdcall	ptr,long,long,ptr,ptr,long,ptr,long,ptr	syscall	-	K-security	kernel	wine-spec	ptr,long,long,ptr,ptr,long,ptr,long,ptr	ntstatus	planned
-NtCreateSectionEx	stdcall	ptr,long,ptr,ptr,long,long,long,ptr,long	syscall	-	K-vm	kernel	wine-spec	ptr,long,ptr,ptr,long,long,long,ptr,long	ntstatus	planned
-NtCreateThreadEx	stdcall	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	ntstatus	planned
-NtCreateTransaction	stdcall	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	syscall	-	K-ktm	kernel	wine-spec	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	ntstatus	planned
-NtCreateUserProcess	stdcall	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	syscall	-	K-process	kernel	wine-spec	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	ntstatus	planned
-NtDeleteFile	stdcall	ptr	syscall	-	K-io	kernel	wine-spec	ptr	ntstatus	planned
-NtFlushBuffersFileEx	stdcall	long,long,ptr,long,ptr	syscall	-	K-io	kernel	wine-spec	long,long,ptr,long,ptr	ntstatus	planned
-NtFlushProcessWriteBuffers	stdcall	-	syscall	-	K-vm	kernel	wine-spec	-	ntstatus	planned
-NtGetCurrentProcessorNumber	stdcall	-	syscall	-	K-system	kernel	wine-spec	-	u32	planned
-NtGetNextProcess	stdcall	ptr,long,long,long,ptr	syscall	-	K-process	kernel	wine-spec	ptr,long,long,long,ptr	ntstatus	planned
-NtGetNextThread	stdcall	ptr,ptr,long,long,long,ptr	syscall	-	K-process	kernel	wine-spec	ptr,ptr,long,long,long,ptr	ntstatus	planned
-NtGetNlsSectionPtr	stdcall	long,long,long,ptr,ptr	syscall	-	K-nls	kernel	wine-spec	long,long,long,ptr,ptr	ntstatus	planned
-NtInitializeNlsFiles	stdcall	ptr,ptr,ptr	syscall	-	K-nls	kernel	wine-spec	ptr,ptr,ptr	ntstatus	planned
-NtMapViewOfSectionEx	stdcall	long,long,ptr,ptr,ptr,long,long,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,long,ptr,ptr,ptr,long,long,ptr,long	ntstatus	planned
-NtNotifyChangeMultipleKeys	stdcall	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	syscall	-	K-config	kernel	wine-spec	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	ntstatus	planned
-NtOpenKeyEx	stdcall	ptr,long,ptr,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long	ntstatus	planned
-NtOpenKeyTransacted	stdcall	ptr,long,ptr,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long	ntstatus	planned
-NtOpenKeyTransactedEx	stdcall	ptr,long,ptr,long,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long,long	ntstatus	planned
-NtOpenKeyedEvent	stdcall	ptr,long,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr	ntstatus	planned
-NtQueryLicenseValue	stdcall	ptr,ptr,ptr,long,ptr	syscall	-	K-config	kernel	wine-spec	ptr,ptr,ptr,long,ptr	ntstatus	planned
-NtQueryMultipleValueKey	stdcall	long,ptr,long,ptr,long,ptr	syscall	-	K-config	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-NtQueryMutant	stdcall	long,long,ptr,long,ptr	syscall	-	K-thread	kernel	wine-spec	long,long,ptr,long,ptr	ntstatus	implemented
-NtQuerySystemEnvironmentValue	stdcall	ptr,ptr,long,ptr	syscall	-	K-system	kernel	wine-spec	ptr,ptr,long,ptr	ntstatus	planned
-NtQuerySystemInformationEx	stdcall	long,ptr,long,ptr,long,ptr	syscall	-	K-system	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-NtQueryTimer	stdcall	ptr,long,ptr,long,ptr	syscall=0x0038	-	K-time	kernel	wine-spec	ptr,long,ptr,long,ptr	ntstatus	implemented
-NtQueryTimerResolution	stdcall	ptr,ptr,ptr	syscall	-	K-time	kernel	wine-spec	ptr,ptr,ptr	ntstatus	planned
-NtQueueApcThreadEx	stdcall	long,long,ptr,long,long,long	syscall	-	K-thread	kernel	wine-spec	long,long,ptr,long,long,long	ntstatus	planned
-NtQueueApcThreadEx2	stdcall	long,long,long,ptr,long,long,long	syscall	-	K-thread	kernel	wine-spec	long,long,long,ptr,long,long,long	ntstatus	planned
-NtReadRequestData	stdcall	long,ptr,long,ptr,long,ptr	syscall=0x0054	-	K-lpc	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-NtRemoveIoCompletionEx	stdcall	ptr,ptr,long,ptr,ptr,long	syscall	-	K-io	kernel	wine-spec	ptr,ptr,long,ptr,ptr,long	ntstatus	planned
-NtRenameKey	stdcall	long,ptr	syscall	-	K-config	kernel	wine-spec	long,ptr	ntstatus	planned
-NtReplyWaitReceivePortEx	stdcall	long,ptr,ptr,ptr,ptr	syscall=0x002b	-	K-lpc	kernel	wine-spec	long,ptr,ptr,ptr,ptr	ntstatus	planned
-NtRollbackTransaction	stdcall	long,long	syscall	-	K-ktm	kernel	wine-spec	long,long	ntstatus	planned
-NtSetEventBoostPriority	stdcall	long	syscall=0x002d	-	K-thread	kernel	wine-spec	long	ntstatus	planned
-NtSetInformationKey	stdcall	long,long,ptr,long	syscall	-	K-config	kernel	wine-spec	long,long,ptr,long	ntstatus	planned
-NtSetInformationVirtualMemory	stdcall	long,long,ptr,ptr,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,long,ptr,ptr,ptr,long	ntstatus	planned
-NtSetIntervalProfile	stdcall	long,long	syscall	-	K-time	kernel	wine-spec	long,long	ntstatus	planned
-NtSetIoCompletionEx	stdcall	ptr,ptr,long,long,long,long	syscall	-	K-io	kernel	wine-spec	ptr,ptr,long,long,long,long	ntstatus	planned
-NtSetLdtEntries	stdcall	long,long,long,long,long,long	syscall	-	K-arch	kernel	wine-spec	long,long,long,long,long,long	ntstatus	planned
-NtSetTimerResolution	stdcall	long,long,ptr	syscall	-	K-time	kernel	wine-spec	long,long,ptr	ntstatus	planned
-NtSystemDebugControl	stdcall	long,ptr,long,ptr,long,ptr	syscall	-	K-system	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-NtTraceControl	stdcall	long,ptr,long,ptr,long,long	syscall	-	K-system	kernel	wine-spec	long,ptr,long,ptr,long,long	ntstatus	planned
-NtTraceEvent	stub	-	syscall=0x005e	-	K-system	kernel	reactos-sysfuncs	long,long,long,ptr	ntstatus	planned
-NtUnmapViewOfSectionEx	stdcall	long,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,ptr,long	ntstatus	planned
-NtWaitForAlertByThreadId	stdcall	ptr,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,ptr	ntstatus	planned
-NtWaitForMultipleObjects32	stub	-	syscall=0x001a	-	K-thread	kernel	reactos-sysfuncs	long,ptr,long,long,ptr	ntstatus	planned
-NtWorkerFactoryWorkerReady	stdcall	ptr	syscall=0x0001	-	K-thread	kernel	wine-spec	ptr	ntstatus	planned
-NtWriteRequestData	stdcall	long,ptr,long,ptr,long,ptr	syscall=0x0057	-	K-lpc	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-NtdllDefWindowProc_A	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	planned
-NtdllDefWindowProc_W	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	planned
-NtdllDialogWndProc_A	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	planned
-NtdllDialogWndProc_W	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	planned
-RtlAddGrowableFunctionTable	stdcall	ptr,ptr,long,long,long,long	arch=!i386	-	U1-context	ntdll	wine-spec	ptr,ptr,long,long,long,long	ntstatus	planned
-RtlAddProcessTrustLabelAce	stdcall	ptr,long,long,ptr,long,long	-	-	U3-security	ntdll	wine-spec	ptr,long,long,ptr,long,long	ntstatus	planned
-RtlBarrier	stdcall	ptr,long	-	-	U2-sync	ntdll	wine-spec	ptr,long	bool	planned
-RtlClosePropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr	ntstatus	planned
-RtlConvertDeviceFamilyInfoToString	stdcall	ptr,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr,ptr	u32	planned
-RtlConvertUiListToApiList	stub	-	-	-	U5-nls	ntdll	nt5-source	ptr,ptr,long	ntstatus	planned
-RtlCopyContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	planned
-RtlCopyExtendedContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	planned
-RtlCreateAndSetSD	stub	-	-	-	U3-security	ntdll	nt5-source	ptr,long,ptr,ptr,ptr	ntstatus	planned
-RtlCreatePropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,ptr,long,ptr,ptr,ptr	ntstatus	planned
-RtlCreateServiceSid	stdcall	ptr,ptr,ptr	-	-	U3-security	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	planned
-RtlCreateUserSecurityObject	stub	-	-	-	U3-security	ntdll	nt5-source	ptr,long,ptr,ptr,long,ptr,ptr	ntstatus	planned
-RtlDebugPrintTimes	stub	-	-	-	U10-misc	ntdll	nt5-source	-	void	planned
-RtlDeleteBarrier	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	planned
-RtlDeleteGrowableFunctionTable	stdcall	ptr	arch=!i386	-	U1-context	ntdll	wine-spec	ptr	void	planned
-RtlDeleteOwnersRanges	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,ptr	ntstatus	planned
-RtlDeleteRange	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,int64,int64,ptr	ntstatus	planned
-RtlDeriveCapabilitySidsFromName	stdcall	ptr,ptr,ptr	-	-	U3-security	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	planned
-RtlEnumProcessHeaps	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,ptr	ntstatus	planned
-RtlEnumerateProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,ptr,ptr	ntstatus	planned
-RtlExtendHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long,ptr,int64	ntstatus	planned
-RtlFindExportedRoutineByName	stdcall	ptr,str	-	-	U9-pe-rb	ntdll	wine-spec	ptr,str	ptr	planned
-RtlFindLastBackwardRunSet	stdcall	ptr,long,ptr	-	-	U8-bitmap	ntdll	wine-spec	ptr,long,ptr	u32	implemented
-RtlFindLongestRunSet	stdcall	ptr,ptr	-	-	U8-bitmap	ntdll	wine-spec	ptr,ptr	u32	implemented
-RtlFindRange	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,int64,int64,long,long,long,long,ptr,ptr,ptr	ntstatus	planned
-RtlFindSetRuns	stdcall	ptr,ptr,long,long	-	-	U8-bitmap	ntdll	wine-spec	ptr,ptr,long,long	u32	implemented
-RtlFlushPropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr	ntstatus	planned
-RtlGetDeviceFamilyInfoEnum	stdcall	ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr	void	planned
-RtlGetEnabledExtendedFeatures	stdcall	int64	-	-	U1-context	ntdll	wine-spec	int64	u64	planned
-RtlGetExePath	stdcall	wstr,ptr	-	-	U6-path	ntdll	wine-spec	wstr,ptr	ntstatus	implemented
-RtlGetExtendedContextLength	stdcall	long,ptr	-	-	U1-context	ntdll	wine-spec	long,ptr	ntstatus	planned
-RtlGetExtendedContextLength2	stdcall	long,ptr,int64	-	-	U1-context	ntdll	wine-spec	long,ptr,int64	ntstatus	planned
-RtlGetExtendedFeaturesMask	stdcall	ptr	ret64	-	U1-context	ntdll	wine-spec	ptr	u64	planned
-RtlGetFullPathName_UEx	stdcall	wstr,long,ptr,ptr,ptr	-	-	U6-path	ntdll	wine-spec	wstr,long,ptr,ptr,ptr	u32	implemented
-RtlGetLocaleFileMappingAddress	stdcall	ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	planned
-RtlGetProcessPreferredUILanguages	stdcall	long,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr,ptr	ntstatus	planned
-RtlGetSearchPath	stdcall	ptr	-	-	U6-path	ntdll	wine-spec	ptr	ntstatus	implemented
-RtlGetSystemTimePrecise	stdcall	-	ret64	-	U10-misc	ntdll	wine-spec	-	u64	planned
-RtlGrowFunctionTable	stdcall	ptr,long	arch=!i386	-	U1-context	ntdll	wine-spec	ptr,long	void	planned
-RtlGuidToPropertySetName	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	u32	planned
-RtlIdnToAscii	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	planned
-RtlIdnToNameprepUnicode	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	planned
-RtlIdnToUnicode	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	planned
-RtlInitBarrier	stdcall	ptr,long,long	-	-	U2-sync	ntdll	wine-spec	ptr,long,long	ntstatus	planned
-RtlInitializeContext	stub	-	-	-	U1-context	ntdll	reactos-source	long,ptr,ptr,ptr,ptr	void	planned
-RtlInitializeExtendedContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	planned
-RtlInitializeExtendedContext2	stdcall	ptr,long,ptr,int64	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr,int64	ntstatus	planned
-RtlInitializeNtUserPfn	stdcall	ptr,long,ptr,long,ptr,long	-	-	U10-misc	ntdll	wine-spec	ptr,long,ptr,long,ptr,long	ntstatus	planned
-RtlIsCurrentProcess	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	planned
-RtlIsCurrentThread	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	planned
-RtlIsEcCode	stdcall	ptr	arch=x86_64;norelay	-	U1-context	ntdll	wine-spec	ptr	bool	planned
-RtlIsNormalizedString	stdcall	long,wstr,long,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr	ntstatus	planned
-RtlIsValidLocaleName	stdcall	wstr,long	-	-	U5-nls	ntdll	wine-spec	wstr,long	bool	planned
-RtlLocateExtendedFeature	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ptr	planned
-RtlLocateExtendedFeature2	stdcall	ptr,long,ptr,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr,ptr	ptr	planned
-RtlLocateLegacyContext	stdcall	ptr,ptr	-	-	U1-context	ntdll	wine-spec	ptr,ptr	ptr	planned
-RtlNormalizeString	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	planned
-RtlOpenCrossProcessEmulatorWorkConnection	stdcall	long,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	void	planned
-RtlPropertySetNameToGuid	stub	-	-	-	U4-property	ntdll	nt5-source	long,ptr,ptr	ntstatus	planned
-RtlProtectHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long	void	planned
-RtlQueryDynamicTimeZoneInformation	stdcall	ptr	-	-	U5-nls	ntdll	wine-spec	ptr	ntstatus	planned
-RtlQueryPackageIdentity	stdcall	long,ptr,ptr,ptr,ptr,ptr	-	-	U10-misc	ntdll	wine-spec	long,ptr,ptr,ptr,ptr,ptr	ntstatus	planned
-RtlQueryPerformanceCounter	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	planned
-RtlQueryPerformanceFrequency	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	planned
-RtlQueryProcessBackTraceInformation	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr	ntstatus	planned
-RtlQueryProcessLockInformation	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr	ntstatus	planned
-RtlQueryProcessPlaceholderCompatibilityMode	stdcall	-	-	-	U10-misc	ntdll	wine-spec	-	u32	planned
-RtlQueryProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,ptr,ptr,ptr	ntstatus	planned
-RtlQueryPropertyNames	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr	ntstatus	planned
-RtlQueryPropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	ntstatus	planned
-RtlQueryRegistryValuesEx	stdcall	long,ptr,ptr,ptr,ptr	-	RtlQueryRegistryValues	U10-misc	ntdll	wine-spec	long,ptr,ptr,ptr,ptr	ntstatus	planned
-RtlQueryUnbiasedInterruptTime	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	planned
-RtlQueueApcWow64Thread	stub	-	-	-	U11-wow64	ntdll	nt5-source	long,ptr,ptr,ptr,ptr	ntstatus	planned
-RtlRbInsertNodeEx	stdcall	ptr,ptr,long,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr,long,ptr	void	planned
-RtlRbRemoveNode	stdcall	ptr,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr	void	planned
-RtlRegisterSecureMemoryCacheCallback	stub	-	-	-	U3-security	ntdll	nt5-source	ptr	ntstatus	planned
-RtlReleasePath	stdcall	ptr	-	-	U6-path	ntdll	wine-spec	ptr	void	implemented
-RtlRemoteCall	stub	-	-	-	U10-misc	ntdll	nt5-source	long,long,ptr,long,ptr,long,long	ntstatus	planned
-RtlResetNtUserPfn	stdcall	-	-	-	U10-misc	ntdll	wine-spec	-	ntstatus	planned
-RtlRetrieveNtUserPfn	stdcall	ptr,ptr,ptr	-	-	U10-misc	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	planned
-RtlSetExtendedFeaturesMask	stdcall	ptr,int64	-	-	U1-context	ntdll	wine-spec	ptr,int64	void	planned
-RtlSetProcessPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	planned
-RtlSetProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,long,ptr,ptr,ptr,ptr	ntstatus	planned
-RtlSetPropertyClassId	stub	-	-	-	U4-property	ntdll	unknown	unresolved	unresolved	blocked-abi
-RtlSetPropertyNames	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr	ntstatus	planned
-RtlSetPropertySetClassId	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	ntstatus	planned
-RtlSetSearchPathMode	stdcall	long	-	-	U6-path	ntdll	wine-spec	long	ntstatus	implemented
-RtlSetThreadPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	planned
-RtlUsageHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long,ptr	ntstatus	planned
-RtlUserThreadStart	stdcall	ptr,ptr	norelay	-	U1-context	ntdll	wine-spec	ptr,ptr	noreturn	planned
-RtlVirtualUnwind2	stdcall	long,long,long,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,long	arch=!i386	-	U1-context	ntdll	wine-spec	long,long,long,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,long	ntstatus	planned
-RtlWaitOnAddress	stdcall	ptr,ptr,long,ptr	-	-	U2-sync	ntdll	wine-spec	ptr,ptr,long,ptr	ntstatus	planned
-RtlWakeAddressAll	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	planned
-RtlWakeAddressSingle	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	planned
-RtlWow64GetCpuAreaInfo	stdcall	ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,long,ptr	ntstatus	planned
-RtlWow64GetCurrentCpuArea	stdcall	ptr,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	planned
-RtlWow64GetCurrentMachine	stdcall	-	-	-	U11-wow64	ntdll	wine-spec	-	u32	planned
-RtlWow64GetProcessMachines	stdcall	long,ptr,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	ntstatus	planned
-RtlWow64GetSharedInfoProcess	stdcall	long,ptr,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	ntstatus	planned
-RtlWow64GetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	planned
-RtlWow64GetThreadSelectorEntry	stdcall	long,ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr,long,ptr	ntstatus	planned
-RtlWow64IsWowGuestMachineSupported	stdcall	long,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	planned
-RtlWow64PopAllCrossProcessWorkFromWorkList	stdcall	ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr	ptr	planned
-RtlWow64PopCrossProcessWorkFromFreeList	stdcall	ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr	ptr	planned
-RtlWow64PushCrossProcessWorkOntoFreeList	stdcall	ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr	bool	planned
-RtlWow64PushCrossProcessWorkOntoWorkList	stdcall	ptr,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr,ptr	bool	planned
-RtlWow64RequestCrossProcessHeavyFlush	stdcall	ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr	bool	planned
-RtlWow64SetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	planned
-RtlWow64SuspendThread	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	planned
-TpAllocCleanupGroup	stdcall	ptr	-	-	T2-cleanup	ntdll	wine-spec	ptr	ntstatus	planned
-TpAllocIoCompletion	stdcall	ptr,ptr,ptr,ptr,ptr	-	-	T6-io	ntdll	wine-spec	ptr,ptr,ptr,ptr,ptr	ntstatus	planned
-TpAllocPool	stdcall	ptr,ptr	-	-	T1-pool	ntdll	wine-spec	ptr,ptr	ntstatus	planned
-TpAllocTimer	stdcall	ptr,ptr,ptr,ptr	-	-	T4-timer	ntdll	wine-spec	ptr,ptr,ptr,ptr	ntstatus	planned
-TpAllocWait	stdcall	ptr,ptr,ptr,ptr	-	-	T5-wait	ntdll	wine-spec	ptr,ptr,ptr,ptr	ntstatus	planned
-TpAllocWork	stdcall	ptr,ptr,ptr,ptr	-	-	T3-work	ntdll	wine-spec	ptr,ptr,ptr,ptr	ntstatus	planned
-TpCallbackLeaveCriticalSectionOnCompletion	stdcall	ptr,ptr	-	-	T7-callback	ntdll	wine-spec	ptr,ptr	void	planned
-TpCallbackMayRunLong	stdcall	ptr	-	-	T7-callback	ntdll	wine-spec	ptr	ntstatus	planned
-TpCallbackReleaseMutexOnCompletion	stdcall	ptr,long	-	-	T7-callback	ntdll	wine-spec	ptr,long	void	planned
-TpCallbackReleaseSemaphoreOnCompletion	stdcall	ptr,long,long	-	-	T7-callback	ntdll	wine-spec	ptr,long,long	void	planned
-TpCallbackSetEventOnCompletion	stdcall	ptr,long	-	-	T7-callback	ntdll	wine-spec	ptr,long	void	planned
-TpCallbackUnloadDllOnCompletion	stdcall	ptr,ptr	-	-	T7-callback	ntdll	wine-spec	ptr,ptr	void	planned
-TpCancelAsyncIoOperation	stdcall	ptr	-	-	T6-io	ntdll	wine-spec	ptr	void	planned
-TpDisassociateCallback	stdcall	ptr	-	-	T7-callback	ntdll	wine-spec	ptr	void	planned
-TpIsTimerSet	stdcall	ptr	-	-	T4-timer	ntdll	wine-spec	ptr	bool	planned
-TpPostWork	stdcall	ptr	-	-	T3-work	ntdll	wine-spec	ptr	void	planned
-TpQueryPoolStackInformation	stdcall	ptr,ptr	-	-	T1-pool	ntdll	wine-spec	ptr,ptr	ntstatus	planned
-TpReleaseCleanupGroup	stdcall	ptr	-	-	T2-cleanup	ntdll	wine-spec	ptr	void	planned
-TpReleaseCleanupGroupMembers	stdcall	ptr,long,ptr	-	-	T2-cleanup	ntdll	wine-spec	ptr,long,ptr	void	planned
-TpReleaseIoCompletion	stdcall	ptr	-	-	T6-io	ntdll	wine-spec	ptr	void	planned
-TpReleasePool	stdcall	ptr	-	-	T1-pool	ntdll	wine-spec	ptr	void	planned
-TpReleaseTimer	stdcall	ptr	-	-	T4-timer	ntdll	wine-spec	ptr	void	planned
-TpReleaseWait	stdcall	ptr	-	-	T5-wait	ntdll	wine-spec	ptr	void	planned
-TpReleaseWork	stdcall	ptr	-	-	T3-work	ntdll	wine-spec	ptr	void	planned
-TpSetPoolMaxThreads	stdcall	ptr,long	-	-	T1-pool	ntdll	wine-spec	ptr,long	void	planned
-TpSetPoolMinThreads	stdcall	ptr,long	-	-	T1-pool	ntdll	wine-spec	ptr,long	bool	planned
-TpSetPoolStackInformation	stdcall	ptr,ptr	-	-	T1-pool	ntdll	wine-spec	ptr,ptr	ntstatus	planned
-TpSetTimer	stdcall	ptr,ptr,long,long	-	-	T4-timer	ntdll	wine-spec	ptr,ptr,long,long	void	planned
-TpSetWait	stdcall	ptr,long,ptr	-	-	T5-wait	ntdll	wine-spec	ptr,long,ptr	void	planned
-TpSimpleTryPost	stdcall	ptr,ptr,ptr	-	-	T3-work	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	planned
-TpStartAsyncIoOperation	stdcall	ptr	-	-	T6-io	ntdll	wine-spec	ptr	void	planned
-TpWaitForIoCompletion	stdcall	ptr,long	-	-	T6-io	ntdll	wine-spec	ptr,long	void	planned
-TpWaitForTimer	stdcall	ptr,long	-	-	T4-timer	ntdll	wine-spec	ptr,long	void	planned
-TpWaitForWait	stdcall	ptr,long	-	-	T5-wait	ntdll	wine-spec	ptr,long	void	planned
-TpWaitForWork	stdcall	ptr,long	-	-	T3-work	ntdll	wine-spec	ptr,long	void	planned
-WinSqmIncrementDWORD	stdcall	long,long,long	-	-	S1-winsqm	ntdll	source-override	long,long,long	void	planned
-WinSqmSetDWORD	stdcall	ptr,long,long	-	-	S1-winsqm	ntdll	source-override	ptr,long,long	void	planned
-WinSqmSetIfMaxDWORD	stdcall	long,long,long	-	-	S1-winsqm	ntdll	source-override	long,long,long	void	planned
-ZwAccessCheckByTypeAndAuditAlarm	stdcall	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	private	NtAccessCheckByTypeAndAuditAlarm	A-native	alias	wine-spec	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	ntstatus	planned
-ZwAlertMultipleThreadByThreadId	stdcall	ptr,long,ptr,ptr	private	NtAlertMultipleThreadByThreadId	A-native	alias	wine-spec	ptr,long,ptr,ptr	ntstatus	planned
-ZwAlertResumeThread	stdcall	long,ptr	private	NtAlertResumeThread	A-native	alias	wine-spec	long,ptr	ntstatus	planned
-ZwAlertThread	stdcall	long	private	NtAlertThread	A-native	alias	wine-spec	long	ntstatus	planned
-ZwAlertThreadByThreadId	stdcall	ptr	private	NtAlertThreadByThreadId	A-native	alias	wine-spec	ptr	ntstatus	planned
-ZwAllocateReserveObject	stdcall	ptr,ptr,long	private	NtAllocateReserveObject	A-native	alias	wine-spec	ptr,ptr,long	ntstatus	planned
-ZwAllocateUuids	stdcall	ptr,ptr,ptr,ptr	private	NtAllocateUuids	A-native	alias	wine-spec	ptr,ptr,ptr,ptr	ntstatus	planned
-ZwAllocateVirtualMemoryEx	stdcall	long,ptr,ptr,long,long,ptr,long	private	NtAllocateVirtualMemoryEx	A-native	alias	wine-spec	long,ptr,ptr,long,long,ptr,long	ntstatus	planned
-ZwAlpcAcceptConnectPort	stdcall	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	private	NtAlpcAcceptConnectPort	A-native	alias	wine-spec	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	ntstatus	planned
-ZwAlpcConnectPort	stdcall	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	private	NtAlpcConnectPort	A-native	alias	wine-spec	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	planned
-ZwAlpcCreatePort	stdcall	ptr,ptr,ptr	private	NtAlpcCreatePort	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	planned
-ZwAlpcDisconnectPort	stdcall	ptr,long	private	NtAlpcDisconnectPort	A-native	alias	wine-spec	ptr,long	ntstatus	planned
-ZwAlpcImpersonateClientOfPort	stdcall	ptr,ptr,ptr	private	NtAlpcImpersonateClientOfPort	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	planned
-ZwAlpcSendWaitReceivePort	stdcall	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	private	NtAlpcSendWaitReceivePort	A-native	alias	wine-spec	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	planned
-ZwAreMappedFilesTheSame	stdcall	ptr,ptr	private	NtAreMappedFilesTheSame	A-native	alias	wine-spec	ptr,ptr	ntstatus	planned
-ZwCancelIoFileEx	stdcall	long,ptr,ptr	private	NtCancelIoFileEx	A-native	alias	wine-spec	long,ptr,ptr	ntstatus	planned
-ZwCancelSynchronousIoFile	stdcall	long,ptr,ptr	private	NtCancelSynchronousIoFile	A-native	alias	wine-spec	long,ptr,ptr	ntstatus	planned
-ZwCommitTransaction	stdcall	long,long	private	NtCommitTransaction	A-native	alias	wine-spec	long,long	ntstatus	planned
-ZwCompareObjects	stdcall	ptr,ptr	private	NtCompareObjects	A-native	alias	wine-spec	ptr,ptr	ntstatus	planned
-ZwCompareTokens	stdcall	ptr,ptr,ptr	private	NtCompareTokens	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	planned
-ZwContinueEx	stdcall	ptr,ptr	private	NtContinueEx	A-native	alias	wine-spec	ptr,ptr	ntstatus	planned
-ZwConvertBetweenAuxiliaryCounterAndPerformanceCounter	stdcall	long,ptr,ptr,ptr	private	NtConvertBetweenAuxiliaryCounterAndPerformanceCounter	A-native	alias	wine-spec	long,ptr,ptr,ptr	ntstatus	planned
-ZwCreateKeyTransacted	stdcall	ptr,long,ptr,long,ptr,long,long,ptr	private	NtCreateKeyTransacted	A-native	alias	wine-spec	ptr,long,ptr,long,ptr,long,long,ptr	ntstatus	planned
-ZwCreateLowBoxToken	stdcall	ptr,long,long,ptr,ptr,long,ptr,long,ptr	private	NtCreateLowBoxToken	A-native	alias	wine-spec	ptr,long,long,ptr,ptr,long,ptr,long,ptr	ntstatus	planned
-ZwCreateSectionEx	stdcall	ptr,long,ptr,ptr,long,long,long,ptr,long	private	NtCreateSectionEx	A-native	alias	wine-spec	ptr,long,ptr,ptr,long,long,long,ptr,long	ntstatus	planned
-ZwCreateThreadEx	stdcall	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	private	NtCreateThreadEx	A-native	alias	wine-spec	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	ntstatus	planned
-ZwCreateTransaction	stdcall	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	private	NtCreateTransaction	A-native	alias	wine-spec	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	ntstatus	planned
-ZwCreateUserProcess	stdcall	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	private	NtCreateUserProcess	A-native	alias	wine-spec	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	ntstatus	planned
-ZwDeleteFile	stdcall	ptr	private	NtDeleteFile	A-native	alias	wine-spec	ptr	ntstatus	planned
-ZwFlushBuffersFileEx	stdcall	long,long,ptr,long,ptr	private	NtFlushBuffersFileEx	A-native	alias	wine-spec	long,long,ptr,long,ptr	ntstatus	planned
-ZwFlushProcessWriteBuffers	stdcall	-	private	NtFlushProcessWriteBuffers	A-native	alias	wine-spec	-	ntstatus	planned
-ZwGetCurrentProcessorNumber	stdcall	-	private	NtGetCurrentProcessorNumber	A-native	alias	wine-spec	-	u32	planned
-ZwGetNextProcess	stdcall	ptr,long,long,long,ptr	private	NtGetNextProcess	A-native	alias	wine-spec	ptr,long,long,long,ptr	ntstatus	planned
-ZwGetNextThread	stdcall	ptr,ptr,long,long,long,ptr	private	NtGetNextThread	A-native	alias	wine-spec	ptr,ptr,long,long,long,ptr	ntstatus	planned
-ZwGetNlsSectionPtr	stdcall	long,long,long,ptr,ptr	private	NtGetNlsSectionPtr	A-native	alias	wine-spec	long,long,long,ptr,ptr	ntstatus	planned
-ZwInitializeNlsFiles	stdcall	ptr,ptr,ptr	private	NtInitializeNlsFiles	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	planned
-ZwMapViewOfSectionEx	stdcall	long,long,ptr,ptr,ptr,long,long,ptr,long	private	NtMapViewOfSectionEx	A-native	alias	wine-spec	long,long,ptr,ptr,ptr,long,long,ptr,long	ntstatus	planned
-ZwNotifyChangeMultipleKeys	stdcall	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	private	NtNotifyChangeMultipleKeys	A-native	alias	wine-spec	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	ntstatus	planned
-ZwOpenKeyEx	stdcall	ptr,long,ptr,long	private	NtOpenKeyEx	A-native	alias	wine-spec	ptr,long,ptr,long	ntstatus	planned
-ZwOpenKeyTransacted	stdcall	ptr,long,ptr,long	private	NtOpenKeyTransacted	A-native	alias	wine-spec	ptr,long,ptr,long	ntstatus	planned
-ZwOpenKeyTransactedEx	stdcall	ptr,long,ptr,long,long	private	NtOpenKeyTransactedEx	A-native	alias	wine-spec	ptr,long,ptr,long,long	ntstatus	planned
-ZwOpenKeyedEvent	stdcall	ptr,long,ptr	private	NtOpenKeyedEvent	A-native	alias	wine-spec	ptr,long,ptr	ntstatus	planned
-ZwQueryLicenseValue	stdcall	ptr,ptr,ptr,long,ptr	private	NtQueryLicenseValue	A-native	alias	wine-spec	ptr,ptr,ptr,long,ptr	ntstatus	planned
-ZwQueryMultipleValueKey	stdcall	long,ptr,long,ptr,long,ptr	private	NtQueryMultipleValueKey	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-ZwQueryMutant	stdcall	long,long,ptr,long,ptr	private	NtQueryMutant	A-native	alias	wine-spec	long,long,ptr,long,ptr	ntstatus	implemented
-ZwQuerySystemEnvironmentValue	stdcall	ptr,ptr,long,ptr	private	NtQuerySystemEnvironmentValue	A-native	alias	wine-spec	ptr,ptr,long,ptr	ntstatus	planned
-ZwQuerySystemInformationEx	stdcall	long,ptr,long,ptr,long,ptr	private	NtQuerySystemInformationEx	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-ZwQueryTimer	stdcall	ptr,long,ptr,long,ptr	private	NtQueryTimer	A-native	alias	wine-spec	ptr,long,ptr,long,ptr	ntstatus	implemented
-ZwQueryTimerResolution	stdcall	ptr,ptr,ptr	private	NtQueryTimerResolution	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	planned
-ZwQueueApcThreadEx	stdcall	long,long,ptr,long,long,long	private	NtQueueApcThreadEx	A-native	alias	wine-spec	long,long,ptr,long,long,long	ntstatus	planned
-ZwQueueApcThreadEx2	stdcall	long,long,long,ptr,long,long,long	private	NtQueueApcThreadEx2	A-native	alias	wine-spec	long,long,long,ptr,long,long,long	ntstatus	planned
-ZwReadRequestData	stdcall	long,ptr,long,ptr,long,ptr	private	NtReadRequestData	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-ZwRemoveIoCompletionEx	stdcall	ptr,ptr,long,ptr,ptr,long	private	NtRemoveIoCompletionEx	A-native	alias	wine-spec	ptr,ptr,long,ptr,ptr,long	ntstatus	planned
-ZwRenameKey	stdcall	long,ptr	private	NtRenameKey	A-native	alias	wine-spec	long,ptr	ntstatus	planned
-ZwReplyWaitReceivePortEx	stdcall	long,ptr,ptr,ptr,ptr	private	NtReplyWaitReceivePortEx	A-native	alias	wine-spec	long,ptr,ptr,ptr,ptr	ntstatus	planned
-ZwRollbackTransaction	stdcall	long,long	private	NtRollbackTransaction	A-native	alias	wine-spec	long,long	ntstatus	planned
-ZwSetEventBoostPriority	stdcall	long	private	NtSetEventBoostPriority	A-native	alias	wine-spec	long	ntstatus	planned
-ZwSetInformationKey	stdcall	long,long,ptr,long	private	NtSetInformationKey	A-native	alias	wine-spec	long,long,ptr,long	ntstatus	planned
-ZwSetInformationVirtualMemory	stdcall	long,long,ptr,ptr,ptr,long	private	NtSetInformationVirtualMemory	A-native	alias	wine-spec	long,long,ptr,ptr,ptr,long	ntstatus	planned
-ZwSetIntervalProfile	stdcall	long,long	private	NtSetIntervalProfile	A-native	alias	wine-spec	long,long	ntstatus	planned
-ZwSetIoCompletionEx	stdcall	ptr,ptr,long,long,long,long	private	NtSetIoCompletionEx	A-native	alias	wine-spec	ptr,ptr,long,long,long,long	ntstatus	planned
-ZwSetLdtEntries	stdcall	long,long,long,long,long,long	private	NtSetLdtEntries	A-native	alias	wine-spec	long,long,long,long,long,long	ntstatus	planned
-ZwSetTimerResolution	stdcall	long,long,ptr	private	NtSetTimerResolution	A-native	alias	wine-spec	long,long,ptr	ntstatus	planned
-ZwSystemDebugControl	stdcall	long,ptr,long,ptr,long,ptr	private	NtSystemDebugControl	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-ZwTraceControl	stdcall	long,ptr,long,ptr,long,long	private	NtTraceControl	A-native	alias	wine-spec	long,ptr,long,ptr,long,long	ntstatus	planned
-ZwTraceEvent	stdcall	-	private	NtTraceEvent	A-native	alias	wine-spec	long,long,long,ptr	ntstatus	planned
-ZwUnmapViewOfSectionEx	stdcall	long,ptr,long	private	NtUnmapViewOfSectionEx	A-native	alias	wine-spec	long,ptr,long	ntstatus	planned
-ZwWaitForAlertByThreadId	stdcall	ptr,ptr	private	NtWaitForAlertByThreadId	A-native	alias	wine-spec	ptr,ptr	ntstatus	planned
-ZwWaitForMultipleObjects32	stdcall	-	private	NtWaitForMultipleObjects32	A-native	alias	wine-spec	long,ptr,long,long,ptr	ntstatus	planned
-ZwWorkerFactoryWorkerReady	stdcall	ptr	private	NtWorkerFactoryWorkerReady	A-native	alias	wine-spec	ptr	ntstatus	planned
-ZwWriteRequestData	stdcall	long,ptr,long,ptr,long,ptr	private	NtWriteRequestData	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	planned
-_errno	cdecl	-	-	-	D1-data-tls	ntdll-data	source-override	-	ptr	planned
-_fltused	stub	-	-	-	D1-data-tls	ntdll-data	source-override	-	data-i32	planned
-_i64toa_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented
-_i64tow_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented
-_itoa_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented
-_itow_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented
-_ltoa_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented
-_ltow_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented
-_makepath_s	cdecl	ptr,long,str,str,str,str	-	-	C3-path-case	ntdll	wine-spec	ptr,long,str,str,str,str	i32	implemented
-_setjmp	cdecl	ptr,ptr	arch=arm,x86_64;norelay	NTDLL__setjmpex	J1-jump	ntdll	wine-spec	ptr,ptr	i32	planned
-_setjmpex	cdecl	ptr,ptr	arch=!i386;norelay	NTDLL__setjmpex	J1-jump	ntdll	wine-spec	ptr,ptr	i32	planned
-_snprintf_s	varargs	ptr,long,long,str	-	-	C4-printf	ntdll	wine-spec	ptr,long,long,str	i32	implemented
-_snwprintf_s	varargs	ptr,long,long,wstr	-	-	C4-printf	ntdll	wine-spec	ptr,long,long,wstr	i32	implemented
-_splitpath_s	cdecl	str,ptr,long,ptr,long,ptr,long,ptr,long	-	-	C3-path-case	ntdll	wine-spec	str,ptr,long,ptr,long,ptr,long,ptr,long	i32	implemented
-_strlwr_s	cdecl	str,long	-	-	C3-path-case	ntdll	wine-spec	str,long	i32	implemented
-_strupr_s	cdecl	str,long	-	-	C3-path-case	ntdll	wine-spec	str,long	i32	implemented
-_swprintf	varargs	ptr,wstr	-	NTDLL_swprintf	C4-printf	ntdll	wine-spec	ptr,wstr	i32	planned
-_ui64toa_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented
-_ui64tow_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented
-_ultoa_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented
-_ultow_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented
-_vscprintf	cdecl	str,ptr	-	-	C4-printf	ntdll	wine-spec	str,ptr	i32	implemented
-_vsnprintf_s	cdecl	ptr,long,str,ptr	-	-	C4-printf	ntdll	source-override	ptr,usize,usize,str,ptr	i32	implemented
-_vsnwprintf_s	cdecl	ptr,long,long,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,long,long,wstr,ptr	i32	implemented
-_vswprintf	cdecl	ptr,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,wstr,ptr	i32	planned
-_wcslwr_s	cdecl	wstr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,long	i32	implemented
-_wcstoi64	cdecl	wstr,ptr,long	ret64	-	C2-integer	ntdll	wine-spec	wstr,ptr,long	i64	implemented
-_wcsupr_s	cdecl	wstr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,long	i32	implemented
-_wmakepath_s	cdecl	ptr,long,wstr,wstr,wstr,wstr	-	-	C3-path-case	ntdll	wine-spec	ptr,long,wstr,wstr,wstr,wstr	i32	implemented
-_wsplitpath_s	cdecl	wstr,ptr,long,ptr,long,ptr,long,ptr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,ptr,long,ptr,long,ptr,long,ptr,long	i32	implemented
-atan	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	planned
-atan2	cdecl	double,double	-	-	C8-math	ntdll	wine-spec	double,double	f64	planned
-bsearch_s	cdecl	ptr,ptr,long,long,ptr,ptr	-	-	C7-sort	ntdll	wine-spec	ptr,ptr,long,long,ptr,ptr	ptr	implemented
-iswalnum	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented
-iswascii	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented
-iswgraph	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented
-iswprint	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented
-log	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	planned
-longjmp	cdecl	ptr,long	arch=!i386	NTDLL_longjmp	J1-jump	ntdll	wine-spec	ptr,long	noreturn	planned
-memcpy_s	cdecl	ptr,long,ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,ptr,long	i32	implemented
-memmove_s	cdecl	ptr,long,ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,ptr,long	i32	implemented
-pow	cdecl	double,double	-	-	C8-math	ntdll	wine-spec	double,double	f64	planned
-qsort_s	cdecl	ptr,long,long,ptr,ptr	-	-	C7-sort	ntdll	wine-spec	ptr,long,long,ptr,ptr	void	implemented
-sprintf_s	varargs	ptr,long,str	-	-	C4-printf	ntdll	wine-spec	ptr,long,str	i32	implemented
-sqrt	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	planned
-sscanf	varargs	str,str	-	-	C4-printf	ntdll	wine-spec	str,str	i32	planned
-strcat_s	cdecl	str,long,str	-	-	C6-memory-string	ntdll	wine-spec	str,long,str	i32	implemented
-strcpy_s	cdecl	ptr,long,str	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,str	i32	implemented
-strncat_s	cdecl	str,long,str,long	-	-	C6-memory-string	ntdll	wine-spec	str,long,str,long	i32	implemented
-strncpy_s	cdecl	ptr,long,str,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,str,long	i32	implemented
-strnlen	cdecl	ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long	usize	implemented
-strtok_s	cdecl	str,str,ptr	-	-	C6-memory-string	ntdll	wine-spec	str,str,ptr	ptr	implemented
-swprintf_s	varargs	ptr,long,wstr	-	-	C4-printf	ntdll	wine-spec	ptr,long,wstr	i32	implemented
-tan	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	planned
-vsprintf_s	cdecl	ptr,long,str,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,long,str,ptr	i32	implemented
-vswprintf_s	cdecl	ptr,long,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,long,wstr,ptr	i32	implemented
-wcscat_s	cdecl	wstr,long,wstr	-	-	C6-memory-string	ntdll	wine-spec	wstr,long,wstr	i32	implemented
-wcscpy_s	cdecl	ptr,long,wstr	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,wstr	i32	implemented
-wcsncat_s	cdecl	wstr,long,wstr,long	-	-	C6-memory-string	ntdll	wine-spec	wstr,long,wstr,long	i32	implemented
-wcsncpy_s	cdecl	ptr,long,wstr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,wstr,long	i32	implemented
-wcsnlen	cdecl	ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long	usize	implemented
-wcstok	cdecl	wstr,wstr	-	-	C6-memory-string	ntdll	wine-spec	wstr,wstr	ptr	implemented
-wcstok_s	cdecl	wstr,wstr,ptr	-	-	C6-memory-string	ntdll	wine-spec	wstr,wstr,ptr	ptr	implemented
+# name	kind	args	flags	alias	group	owner	abi-authority	effective-args	return-class	state	evidence
+ApiSetQueryApiSetPresence	stdcall	ptr,ptr	-	-	A1-apiset	ntdll	wine-spec	ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/loader/api_set.rs::api_set_presence_distinguishes_schema_membership_from_a_host;test:crates/nt-ntdll/src/loader/api_set.rs::basic_presence_checks_the_active_family_without_matching_nested_names;test:crates/nt-ntdll/src/loader/api_set.rs::api_set_version_follows_the_published_os_version
+ApiSetQueryApiSetPresenceEx	stdcall	ptr,ptr,ptr	-	-	A1-apiset	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/loader/api_set.rs::api_set_presence_distinguishes_schema_membership_from_a_host;test:crates/nt-ntdll/src/loader/api_set.rs::api_set_version_follows_the_published_os_version
+CsrAllocateCapturePointer	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi	-
+CsrClientMaxMessage	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi	-
+CsrClientSendMessage	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi	-
+CsrClientThreadConnect	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi	-
+CsrpProcessCallbackRequest	stub	-	-	-	C1-csr	ntdll	unknown	unresolved	unresolved	blocked-abi	-
+LdrAddDllDirectory	stdcall	ptr,ptr	-	-	L1-search	ntdll	wine-spec	ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/loader/dll_search.rs::add_dll_directory_requires_an_existing_absolute_path;test:crates/nt-ntdll/src/loader/dll_search.rs::cookies_are_opaque_unique_and_validated
+LdrGetDllDirectory	stdcall	ptr	-	-	L1-search	ntdll	wine-spec	ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/ldr_dll_search.rs
+LdrGetDllFullName	stdcall	long,ptr	-	-	L2-resolve	ntdll	source-override	ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/loader_extra.rs
+LdrGetDllPath	stdcall	wstr,long,ptr,ptr	-	-	L1-search	ntdll	wine-spec	wstr,long,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/loader/dll_search.rs::dll_path_matches_windows_orders_and_flags;test:crates/nt-ntdll/src/loader/dll_search.rs::default_directory_flags_combine_application_user_and_system32
+LdrRemoveDllDirectory	stdcall	ptr	-	-	L1-search	ntdll	wine-spec	ptr	ntstatus	implemented	test:crates/nt-ntdll/src/loader/dll_search.rs::cookies_are_opaque_unique_and_validated;test:crates/nt-ntdll/src/loader/dll_search.rs::add_dll_directory_requires_an_existing_absolute_path
+LdrResolveDelayLoadedAPI	stdcall	ptr,ptr,ptr,ptr,ptr,long	-	-	L2-resolve	ntdll	wine-spec	ptr,ptr,ptr,ptr,ptr,long	ptr	exported-unsupported	stub-body:delay-load resolution not implemented; returns a null function pointer
+LdrSetDefaultDllDirectories	stdcall	long	-	-	L1-search	ntdll	wine-spec	long	ntstatus	implemented	test:crates/nt-ntdll/src/loader/dll_search.rs::default_dll_directories_reject_invalid_flags;test:crates/nt-ntdll/src/loader/dll_search.rs::default_directory_flags_combine_application_user_and_system32
+LdrSetDllDirectory	stdcall	ptr	-	-	L1-search	ntdll	wine-spec	ptr	ntstatus	implemented	test:crates/nt-ntdll/src/loader/dll_search.rs::set_dll_directory_replaces_and_clears
+LdrSystemDllInitBlock	extern	-	-	-	L3-data	ntdll-data	source-override	-	data-block	exported-untested	source:crates/nt-ntdll-dll/src/loader_init_block.rs
+NtAccessCheckByTypeAndAuditAlarm	stdcall	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	syscall=0x0059	-	K-security	kernel	wine-spec	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	ntstatus	exported-unsupported	executive-not-implemented:the executive arm returns STATUS_NOT_IMPLEMENTED for audit-alarm access checks
+NtAlertMultipleThreadByThreadId	stdcall	ptr,long,ptr,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlertResumeThread	stdcall	long,ptr	syscall	-	K-thread	kernel	wine-spec	long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlertThread	stdcall	long	syscall	-	K-thread	kernel	wine-spec	long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlertThreadByThreadId	stdcall	ptr	syscall	-	K-thread	kernel	wine-spec	ptr	ntstatus	implemented	service:NtAlertThreadByThreadId;test:crates/nt-syscall-abi/src/tests.rs::released_libernt_raw_wait_for_alert_uses_registered_native_service
+NtAllocateReserveObject	stdcall	ptr,ptr,long	syscall	-	K-object	kernel	wine-spec	ptr,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAllocateUuids	stdcall	ptr,ptr,ptr,ptr	syscall	-	K-time	kernel	wine-spec	ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAllocateVirtualMemoryEx	stdcall	long,ptr,ptr,long,long,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,ptr,ptr,long,long,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlpcAcceptConnectPort	stdcall	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlpcConnectPort	stdcall	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlpcCreatePort	stdcall	ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlpcDisconnectPort	stdcall	ptr,long	syscall	-	K-alpc	kernel	wine-spec	ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlpcImpersonateClientOfPort	stdcall	ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAlpcSendWaitReceivePort	stdcall	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	syscall	-	K-alpc	kernel	wine-spec	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtAreMappedFilesTheSame	stdcall	ptr,ptr	syscall	-	K-vm	kernel	wine-spec	ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCancelIoFileEx	stdcall	long,ptr,ptr	syscall	-	K-io	kernel	wine-spec	long,ptr,ptr	ntstatus	implemented	service:NtCancelIoFileEx;test:crates/nt-syscall/tests/logon_shell_services.rs::shell_startup_services_route_at_the_numbers_ntdll_issues;test:crates/nt-io-manager/src/pending_io/process_cancel.rs::selects_every_thread_of_the_process_on_the_exact_file
+NtCancelSynchronousIoFile	stdcall	long,ptr,ptr	syscall	-	K-io	kernel	wine-spec	long,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCommitTransaction	stdcall	long,long	syscall	-	K-ktm	kernel	wine-spec	long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCompareObjects	stdcall	ptr,ptr	syscall	-	K-object	kernel	wine-spec	ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCompareTokens	stdcall	ptr,ptr,ptr	syscall	-	K-security	kernel	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtContinueEx	stdcall	ptr,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtConvertBetweenAuxiliaryCounterAndPerformanceCounter	stdcall	long,ptr,ptr,ptr	syscall	-	K-time	kernel	wine-spec	long,ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCreateKeyTransacted	stdcall	ptr,long,ptr,long,ptr,long,long,ptr	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long,ptr,long,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCreateLowBoxToken	stdcall	ptr,long,long,ptr,ptr,long,ptr,long,ptr	syscall	-	K-security	kernel	wine-spec	ptr,long,long,ptr,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCreateSectionEx	stdcall	ptr,long,ptr,ptr,long,long,long,ptr,long	syscall	-	K-vm	kernel	wine-spec	ptr,long,ptr,ptr,long,long,long,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCreateThreadEx	stdcall	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	ntstatus	implemented	service:NtCreateThreadEx;test:crates/nt-syscall-abi/src/tests.rs::arity_anchors_and_fallback
+NtCreateTransaction	stdcall	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	syscall	-	K-ktm	kernel	wine-spec	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtCreateUserProcess	stdcall	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	syscall	-	K-process	kernel	wine-spec	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	ntstatus	implemented	trap-override:nt_create_user_process;test:crates/nt-ntdll/src/user_process_create/tests.rs::a_process_under_a_user_token_is_built_in_kernel_order_with_the_token_before_any_thread;test:crates/nt-ntdll/src/user_process_create/tests.rs::a_failure_after_the_process_exists_terminates_it_and_closes_every_handle
+NtDeleteFile	stdcall	ptr	syscall	-	K-io	kernel	wine-spec	ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtFlushBuffersFileEx	stdcall	long,long,ptr,long,ptr	syscall	-	K-io	kernel	wine-spec	long,long,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtFlushProcessWriteBuffers	stdcall	-	syscall	-	K-vm	kernel	wine-spec	-	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtGetCurrentProcessorNumber	stdcall	-	syscall	-	K-system	kernel	wine-spec	-	u32	implemented	service:NtGetCurrentProcessorNumber;test:crates/nt-syscall/tests/current_processor_services.rs::current_processor_services_are_explicit_native_contracts
+NtGetNextProcess	stdcall	ptr,long,long,long,ptr	syscall	-	K-process	kernel	wine-spec	ptr,long,long,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtGetNextThread	stdcall	ptr,ptr,long,long,long,ptr	syscall	-	K-process	kernel	wine-spec	ptr,ptr,long,long,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtGetNlsSectionPtr	stdcall	long,long,long,ptr,ptr	syscall	-	K-nls	kernel	wine-spec	long,long,long,ptr,ptr	ntstatus	implemented	trap-override:nt_get_nls_section_ptr;test:crates/nt-ntdll/src/nls.rs::sortdefault_section_maps_exact_installed_file_into_independent_views;test:crates/nt-ntdll/src/nls.rs::sortdefault_rejects_invalid_id_and_malformed_file_without_publishing_a_view
+NtInitializeNlsFiles	stdcall	ptr,ptr,ptr	syscall	-	K-nls	kernel	wine-spec	ptr,ptr,ptr	ntstatus	implemented	trap-override:nt_initialize_nls_files;test:crates/nt-ntdll/src/nls.rs::maps_installed_locale_bytes_into_independent_views_and_closes_handles;test:crates/nt-ntdll/src/nls.rs::section_failure_closes_file_and_malformed_mapping_is_unmapped
+NtMapViewOfSectionEx	stdcall	long,long,ptr,ptr,ptr,long,long,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,long,ptr,ptr,ptr,long,long,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtNotifyChangeMultipleKeys	stdcall	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	syscall	-	K-config	kernel	wine-spec	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	ntstatus	implemented	service:NtNotifyChangeMultipleKeys;test:crates/nt-syscall/tests/logon_shell_services.rs::shell_startup_services_route_at_the_numbers_ntdll_issues
+NtOpenKeyEx	stdcall	ptr,long,ptr,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long	ntstatus	implemented	service:NtOpenKeyEx;test:crates/nt-syscall/src/tests.rs::extended_key_open_routes_the_released_kernelbase_syscall
+NtOpenKeyTransacted	stdcall	ptr,long,ptr,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtOpenKeyTransactedEx	stdcall	ptr,long,ptr,long,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtOpenKeyedEvent	stdcall	ptr,long,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtQueryLicenseValue	stdcall	ptr,ptr,ptr,long,ptr	syscall	-	K-config	kernel	wine-spec	ptr,ptr,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtQueryMultipleValueKey	stdcall	long,ptr,long,ptr,long,ptr	syscall	-	K-config	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtQueryMutant	stdcall	long,long,ptr,long,ptr	syscall	-	K-thread	kernel	wine-spec	long,long,ptr,long,ptr	ntstatus	implemented	service:NtQueryMutant;test:crates/nt-syscall/src/tests.rs::mutant_family_uses_native_numbers_and_argument_contracts
+NtQuerySystemEnvironmentValue	stdcall	ptr,ptr,long,ptr	syscall	-	K-system	kernel	wine-spec	ptr,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtQuerySystemInformationEx	stdcall	long,ptr,long,ptr,long,ptr	syscall	-	K-system	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	implemented	service:NtQuerySystemInformationEx;test:crates/nt-syscall/src/supported_architectures.rs::the_native_amd64_machine_is_the_only_entry;test:crates/nt-syscall/src/supported_architectures.rs::rejects_a_wrong_input_and_reports_the_size_needed
+NtQueryTimer	stdcall	ptr,long,ptr,long,ptr	syscall=0x0038	-	K-time	kernel	wine-spec	ptr,long,ptr,long,ptr	ntstatus	implemented	service:NtQueryTimer;test:crates/nt-syscall/src/tests.rs::timer_query_uses_native_number_and_argument_contract
+NtQueryTimerResolution	stdcall	ptr,ptr,ptr	syscall	-	K-time	kernel	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtQueueApcThreadEx	stdcall	long,long,ptr,long,long,long	syscall	-	K-thread	kernel	wine-spec	long,long,ptr,long,long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtQueueApcThreadEx2	stdcall	long,long,long,ptr,long,long,long	syscall	-	K-thread	kernel	wine-spec	long,long,long,ptr,long,long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtReadRequestData	stdcall	long,ptr,long,ptr,long,ptr	syscall=0x0054	-	K-lpc	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtRemoveIoCompletionEx	stdcall	ptr,ptr,long,ptr,ptr,long	syscall	-	K-io	kernel	wine-spec	ptr,ptr,long,ptr,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtRenameKey	stdcall	long,ptr	syscall	-	K-config	kernel	wine-spec	long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtReplyWaitReceivePortEx	stdcall	long,ptr,ptr,ptr,ptr	syscall=0x002b	-	K-lpc	kernel	wine-spec	long,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtRollbackTransaction	stdcall	long,long	syscall	-	K-ktm	kernel	wine-spec	long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSetEventBoostPriority	stdcall	long	syscall=0x002d	-	K-thread	kernel	wine-spec	long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSetInformationKey	stdcall	long,long,ptr,long	syscall	-	K-config	kernel	wine-spec	long,long,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSetInformationVirtualMemory	stdcall	long,long,ptr,ptr,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,long,ptr,ptr,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSetIntervalProfile	stdcall	long,long	syscall	-	K-time	kernel	wine-spec	long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSetIoCompletionEx	stdcall	ptr,ptr,long,long,long,long	syscall	-	K-io	kernel	wine-spec	ptr,ptr,long,long,long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSetLdtEntries	stdcall	long,long,long,long,long,long	syscall	-	K-arch	kernel	wine-spec	long,long,long,long,long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSetTimerResolution	stdcall	long,long,ptr	syscall	-	K-time	kernel	wine-spec	long,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtSystemDebugControl	stdcall	long,ptr,long,ptr,long,ptr	syscall	-	K-system	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtTraceControl	stdcall	long,ptr,long,ptr,long,long	syscall	-	K-system	kernel	wine-spec	long,ptr,long,ptr,long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtTraceEvent	stub	-	syscall=0x005e	-	K-system	kernel	reactos-sysfuncs	long,long,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtUnmapViewOfSectionEx	stdcall	long,ptr,long	syscall	-	K-vm	kernel	wine-spec	long,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtWaitForAlertByThreadId	stdcall	ptr,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,ptr	ntstatus	implemented	service:NtWaitForAlertByThreadId;test:crates/nt-syscall-abi/src/tests.rs::released_libernt_raw_wait_for_alert_uses_registered_native_service
+NtWaitForMultipleObjects32	stub	-	syscall=0x001a	-	K-thread	kernel	reactos-sysfuncs	long,ptr,long,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtWorkerFactoryWorkerReady	stdcall	ptr	syscall=0x0001	-	K-thread	kernel	wine-spec	ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtWriteRequestData	stdcall	long,ptr,long,ptr,long,ptr	syscall=0x0057	-	K-lpc	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtdllDefWindowProc_A	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+NtdllDefWindowProc_W	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+NtdllDialogWndProc_A	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+NtdllDialogWndProc_W	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlAddGrowableFunctionTable	stdcall	ptr,ptr,long,long,long,long	arch=!i386	-	U1-context	ntdll	wine-spec	ptr,ptr,long,long,long,long	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_table_publishes_only_current_rows_and_deletes_by_handle;test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_rejects_invalid_count_without_publishing
+RtlAddProcessTrustLabelAce	stdcall	ptr,long,long,ptr,long,long	-	-	U3-security	ntdll	wine-spec	ptr,long,long,ptr,long,long	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/security_exports.rs
+RtlBarrier	stdcall	ptr,long	-	-	U2-sync	ntdll	wine-spec	ptr,long	bool	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlClosePropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr	ntstatus	planned	-
+RtlConvertDeviceFamilyInfoToString	stdcall	ptr,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr,ptr	u32	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
+RtlConvertUiListToApiList	stub	-	-	-	U5-nls	ntdll	nt5-source	ptr,ptr,long	ntstatus	exported-unsupported	stub-body:UI language list conversion not implemented; STATUS_NOT_IMPLEMENTED
+RtlCopyContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/context_function_exports.rs
+RtlCopyExtendedContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
+RtlCreateAndSetSD	stub	-	-	-	U3-security	ntdll	nt5-source	ptr,long,ptr,ptr,ptr	ntstatus	exported-unsupported	stub-body:no security-descriptor construction; always STATUS_NOT_IMPLEMENTED
+RtlCreatePropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,ptr,long,ptr,ptr,ptr	ntstatus	planned	-
+RtlCreateServiceSid	stdcall	ptr,ptr,ptr	-	-	U3-security	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/security_sid_extra.rs
+RtlCreateUserSecurityObject	stub	-	-	-	U3-security	ntdll	nt5-source	ptr,long,ptr,ptr,long,ptr,ptr	ntstatus	exported-unsupported	stub-body:needs token queries; always STATUS_NOT_IMPLEMENTED
+RtlDebugPrintTimes	stub	-	-	-	U10-misc	ntdll	nt5-source	-	void	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlDeleteBarrier	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlDeleteGrowableFunctionTable	stdcall	ptr	arch=!i386	-	U1-context	ntdll	wine-spec	ptr	void	implemented	test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_table_publishes_only_current_rows_and_deletes_by_handle
+RtlDeleteOwnersRanges	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,ptr	ntstatus	planned	-
+RtlDeleteRange	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,int64,int64,ptr	ntstatus	planned	-
+RtlDeriveCapabilitySidsFromName	stdcall	ptr,ptr,ptr	-	-	U3-security	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/security_sid_extra.rs
+RtlEnumProcessHeaps	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
+RtlEnumerateProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,ptr,ptr	ntstatus	planned	-
+RtlExtendHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long,ptr,int64	ntstatus	planned	-
+RtlFindExportedRoutineByName	stdcall	ptr,str	-	-	U9-pe-rb	ntdll	wine-spec	ptr,str	ptr	exported-untested	source:crates/nt-ntdll-dll/src/find_exported_routine.rs
+RtlFindLastBackwardRunSet	stdcall	ptr,long,ptr	-	-	U8-bitmap	ntdll	wine-spec	ptr,long,ptr	u32	implemented	test:crates/nt-ntdll/src/rtl/bitmap.rs::backward_set_run_includes_the_start_bit_and_clips_to_logical_length
+RtlFindLongestRunSet	stdcall	ptr,ptr	-	-	U8-bitmap	ntdll	wine-spec	ptr,ptr	u32	implemented	test:crates/nt-ntdll/src/rtl/bitmap.rs::longest_set_run_accepts_an_optional_index_and_ignores_padding_bits
+RtlFindRange	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,int64,int64,long,long,long,long,ptr,ptr,ptr	ntstatus	planned	-
+RtlFindSetRuns	stdcall	ptr,ptr,long,long	-	-	U8-bitmap	ntdll	wine-spec	ptr,ptr,long,long	u32	implemented	test:crates/nt-ntdll/src/rtl/bitmap.rs::set_runs_select_the_first_or_longest_within_the_output_capacity
+RtlFlushPropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr	ntstatus	planned	-
+RtlGetDeviceFamilyInfoEnum	stdcall	ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr	void	implemented	test:crates/nt-ntdll/src/rtl/version.rs::device_family_follows_the_published_version_and_product
+RtlGetEnabledExtendedFeatures	stdcall	int64	-	-	U1-context	ntdll	wine-spec	int64	u64	implemented	test:crates/nt-ntdll-layout/src/kuser.rs::enabled_extended_features_reads_the_pinned_nt10_field_and_masks_it
+RtlGetExePath	stdcall	wstr,ptr	-	-	U6-path	ntdll	wine-spec	wstr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/search_path.rs::exe_path_skips_the_current_directory_only_for_bare_names_when_asked;test:crates/nt-ntdll/src/rtl/search_path.rs::search_path_orders_image_current_system_then_path
+RtlGetExtendedContextLength	stdcall	long,ptr	-	-	U1-context	ntdll	wine-spec	long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
+RtlGetExtendedContextLength2	stdcall	long,ptr,int64	-	-	U1-context	ntdll	wine-spec	long,ptr,int64	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
+RtlGetExtendedFeaturesMask	stdcall	ptr	ret64	-	U1-context	ntdll	wine-spec	ptr	u64	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
+RtlGetFullPathName_UEx	stdcall	wstr,long,ptr,ptr,ptr	-	-	U6-path	ntdll	wine-spec	wstr,long,ptr,ptr,ptr	u32	exported-untested	source:crates/nt-ntdll-dll/src/rtl_search_path.rs
+RtlGetLocaleFileMappingAddress	stdcall	ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/locale_exports.rs
+RtlGetProcessPreferredUILanguages	stdcall	long,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/locale_exports.rs
+RtlGetSearchPath	stdcall	ptr	-	-	U6-path	ntdll	wine-spec	ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/search_path.rs::search_path_orders_image_current_system_then_path;test:crates/nt-ntdll/src/rtl/search_path.rs::search_path_mode_validates_flags_and_honours_permanence
+RtlGetSystemTimePrecise	stdcall	-	ret64	-	U10-misc	ntdll	wine-spec	-	u64	exported-untested	source:crates/nt-ntdll-dll/src/system_time_precise.rs
+RtlGrowFunctionTable	stdcall	ptr,long	arch=!i386	-	U1-context	ntdll	wine-spec	ptr,long	void	implemented	test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_table_publishes_only_current_rows_and_deletes_by_handle
+RtlGuidToPropertySetName	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	u32	planned	-
+RtlIdnToAscii	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
+RtlIdnToNameprepUnicode	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
+RtlIdnToUnicode	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
+RtlInitBarrier	stdcall	ptr,long,long	-	-	U2-sync	ntdll	wine-spec	ptr,long,long	ntstatus	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlInitializeContext	stub	-	-	-	U1-context	ntdll	reactos-source	long,ptr,ptr,ptr,ptr	void	exported-untested	source:crates/nt-ntdll-dll/src/context_function_exports.rs
+RtlInitializeExtendedContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
+RtlInitializeExtendedContext2	stdcall	ptr,long,ptr,int64	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr,int64	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
+RtlInitializeNtUserPfn	stdcall	ptr,long,ptr,long,ptr,long	-	-	U10-misc	ntdll	wine-spec	ptr,long,ptr,long,ptr,long	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/user_pfn.rs
+RtlIsCurrentProcess	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	implemented	test:crates/nt-ntdll/src/rtl/current_object.rs::a_pseudo_handle_is_current_without_a_query;test:crates/nt-ntdll/src/rtl/current_object.rs::a_real_handle_is_current_only_when_its_query_reports_the_caller
+RtlIsCurrentThread	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	implemented	test:crates/nt-ntdll/src/rtl/current_object.rs::a_pseudo_handle_is_current_without_a_query;test:crates/nt-ntdll/src/rtl/current_object.rs::a_real_handle_is_current_only_when_its_query_reports_the_caller
+RtlIsEcCode	stdcall	ptr	arch=x86_64;norelay	-	U1-context	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
+RtlIsNormalizedString	stdcall	long,wstr,long,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
+RtlIsValidLocaleName	stdcall	wstr,long	-	-	U5-nls	ntdll	wine-spec	wstr,long	bool	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
+RtlLocateExtendedFeature	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ptr	exported-unsupported	stub-body:no XState features; clears the length and returns NULL
+RtlLocateExtendedFeature2	stdcall	ptr,long,ptr,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr,ptr	ptr	exported-unsupported	stub-body:no XState features; clears the length and returns NULL
+RtlLocateLegacyContext	stdcall	ptr,ptr	-	-	U1-context	ntdll	wine-spec	ptr,ptr	ptr	exported-untested	source:crates/nt-ntdll-dll/src/context_function_exports.rs
+RtlNormalizeString	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
+RtlOpenCrossProcessEmulatorWorkConnection	stdcall	long,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	void	exported-unsupported	stub-body:no cross-process emulator work; clears the section and address outputs
+RtlPropertySetNameToGuid	stub	-	-	-	U4-property	ntdll	nt5-source	long,ptr,ptr	ntstatus	planned	-
+RtlProtectHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long	void	exported-unsupported	stub-body:heap protection unsupported; the ReactOS ABI reports it by NULL
+RtlQueryDynamicTimeZoneInformation	stdcall	ptr	-	-	U5-nls	ntdll	wine-spec	ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/time_exports.rs
+RtlQueryPackageIdentity	stdcall	long,ptr,ptr,ptr,ptr,ptr	-	-	U10-misc	ntdll	wine-spec	long,ptr,ptr,ptr,ptr,ptr	ntstatus	planned	-
+RtlQueryPerformanceCounter	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/performance.rs
+RtlQueryPerformanceFrequency	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/performance.rs
+RtlQueryProcessBackTraceInformation	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr	ntstatus	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlQueryProcessLockInformation	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr	ntstatus	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlQueryProcessPlaceholderCompatibilityMode	stdcall	-	-	-	U10-misc	ntdll	wine-spec	-	u32	planned	-
+RtlQueryProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,ptr,ptr,ptr	ntstatus	planned	-
+RtlQueryPropertyNames	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr	ntstatus	planned	-
+RtlQueryPropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	ntstatus	planned	-
+RtlQueryRegistryValuesEx	stdcall	long,ptr,ptr,ptr,ptr	-	RtlQueryRegistryValues	U10-misc	ntdll	wine-spec	long,ptr,ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
+RtlQueryUnbiasedInterruptTime	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/time_exports.rs
+RtlQueueApcWow64Thread	stub	-	-	-	U11-wow64	ntdll	nt5-source	long,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 APC queueing; STATUS_NOT_IMPLEMENTED
+RtlRbInsertNodeEx	stdcall	ptr,ptr,long,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr,long,ptr	void	implemented	test:crates/nt-ntdll/src/rtl/rb_tree.rs::wine_sequence_keeps_invariants_after_every_insert_and_remove;test:crates/nt-ntdll/src/rtl/rb_tree.rs::an_occupied_slot_or_bad_side_leaves_the_tree_unchanged
+RtlRbRemoveNode	stdcall	ptr,ptr	-	-	U9-pe-rb	ntdll	wine-spec	ptr,ptr	void	implemented	test:crates/nt-ntdll/src/rtl/rb_tree.rs::wine_sequence_keeps_invariants_after_every_insert_and_remove;test:crates/nt-ntdll/src/rtl/rb_tree.rs::removing_the_minimum_moves_it_to_the_successor
+RtlRegisterSecureMemoryCacheCallback	stub	-	-	-	U3-security	ntdll	nt5-source	ptr	ntstatus	exported-unsupported	stub-body:no secure-memory cache callbacks; STATUS_NOT_IMPLEMENTED
+RtlReleasePath	stdcall	ptr	-	-	U6-path	ntdll	wine-spec	ptr	void	exported-untested	source:crates/nt-ntdll-dll/src/rtl_search_path.rs
+RtlRemoteCall	stub	-	-	-	U10-misc	ntdll	nt5-source	long,long,ptr,long,ptr,long,long	ntstatus	exported-unsupported	stub-body:remote thread calls not implemented; STATUS_NOT_IMPLEMENTED
+RtlResetNtUserPfn	stdcall	-	-	-	U10-misc	ntdll	wine-spec	-	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/user_pfn.rs
+RtlRetrieveNtUserPfn	stdcall	ptr,ptr,ptr	-	-	U10-misc	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/user_pfn.rs
+RtlSetExtendedFeaturesMask	stdcall	ptr,int64	-	-	U1-context	ntdll	wine-spec	ptr,int64	void	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
+RtlSetProcessPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/locale_exports.rs
+RtlSetProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,long,ptr,ptr,ptr,ptr	ntstatus	planned	-
+RtlSetPropertyClassId	stub	-	-	-	U4-property	ntdll	unknown	unresolved	unresolved	blocked-abi	-
+RtlSetPropertyNames	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr	ntstatus	planned	-
+RtlSetPropertySetClassId	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	ntstatus	planned	-
+RtlSetSearchPathMode	stdcall	long	-	-	U6-path	ntdll	wine-spec	long	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/search_path.rs::search_path_mode_validates_flags_and_honours_permanence
+RtlSetThreadPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	exported-unsupported	stub-body:thread UI languages not implemented; STATUS_NOT_IMPLEMENTED
+RtlUsageHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long,ptr	ntstatus	planned	-
+RtlUserThreadStart	stdcall	ptr,ptr	norelay	-	U1-context	ntdll	wine-spec	ptr,ptr	noreturn	exported-untested	source:crates/nt-ntdll-dll/src/user_thread_start.rs
+RtlVirtualUnwind2	stdcall	long,long,long,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,long	arch=!i386	-	U1-context	ntdll	wine-spec	long,long,long,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,long	ntstatus	exported-unsupported	stub-body:handler-filtered unwind not integrated; STATUS_NOT_IMPLEMENTED
+RtlWaitOnAddress	stdcall	ptr,ptr,long,ptr	-	-	U2-sync	ntdll	wine-spec	ptr,ptr,long,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/wait_address.rs::validates_size_and_skips_native_wait_when_bytes_differ;test:crates/nt-ntdll/src/rtl/wait_address.rs::equal_bytes_park_and_timeout_removes_waiter;test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_single_selects_oldest_and_alert_maps_to_success
+RtlWakeAddressAll	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	implemented	test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_all_does_not_include_later_waiters
+RtlWakeAddressSingle	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	implemented	test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_single_is_fifo_per_address;test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_single_selects_oldest_and_alert_maps_to_success
+RtlWow64GetCpuAreaInfo	stdcall	ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64GetCurrentCpuArea	stdcall	ptr,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64GetCurrentMachine	stdcall	-	-	-	U11-wow64	ntdll	wine-spec	-	u32	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64GetProcessMachines	stdcall	long,ptr,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64GetSharedInfoProcess	stdcall	long,ptr,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64GetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64GetThreadSelectorEntry	stdcall	long,ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr,long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64IsWowGuestMachineSupported	stdcall	long,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/wow64_machines.rs::only_a_non_native_listed_machine_is_a_guest
+RtlWow64PopAllCrossProcessWorkFromWorkList	stdcall	ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr	ptr	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64PopCrossProcessWorkFromFreeList	stdcall	ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr	ptr	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64PushCrossProcessWorkOntoFreeList	stdcall	ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64PushCrossProcessWorkOntoWorkList	stdcall	ptr,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr,ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64RequestCrossProcessHeavyFlush	stdcall	ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64SetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64SuspendThread	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+TpAllocCleanupGroup	stdcall	ptr	-	-	T2-cleanup	ntdll	wine-spec	ptr	ntstatus	exported-unsupported	stub-macro:T-family object ownership not integrated; allocation fails with STATUS_NOT_SUPPORTED
+TpAllocIoCompletion	stdcall	ptr,ptr,ptr,ptr,ptr	-	-	T6-io	ntdll	wine-spec	ptr,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	stub-macro:T-family object ownership not integrated; allocation fails with STATUS_NOT_SUPPORTED
+TpAllocPool	stdcall	ptr,ptr	-	-	T1-pool	ntdll	wine-spec	ptr,ptr	ntstatus	exported-unsupported	stub-macro:T-family object ownership not integrated; allocation fails with STATUS_NOT_SUPPORTED
+TpAllocTimer	stdcall	ptr,ptr,ptr,ptr	-	-	T4-timer	ntdll	wine-spec	ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	stub-macro:T-family object ownership not integrated; allocation fails with STATUS_NOT_SUPPORTED
+TpAllocWait	stdcall	ptr,ptr,ptr,ptr	-	-	T5-wait	ntdll	wine-spec	ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	stub-macro:T-family object ownership not integrated; allocation fails with STATUS_NOT_SUPPORTED
+TpAllocWork	stdcall	ptr,ptr,ptr,ptr	-	-	T3-work	ntdll	wine-spec	ptr,ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/threadpool.rs
+TpCallbackLeaveCriticalSectionOnCompletion	stdcall	ptr,ptr	-	-	T7-callback	ntdll	wine-spec	ptr,ptr	void	exported-unsupported	stub-macro:T7 callback-completion actions need a thread pool; STATUS_NOT_SUPPORTED
+TpCallbackMayRunLong	stdcall	ptr	-	-	T7-callback	ntdll	wine-spec	ptr	ntstatus	exported-unsupported	stub-macro:thread pool not integrated; STATUS_NOT_SUPPORTED
+TpCallbackReleaseMutexOnCompletion	stdcall	ptr,long	-	-	T7-callback	ntdll	wine-spec	ptr,long	void	exported-unsupported	stub-macro:T7 callback-completion actions need a thread pool; STATUS_NOT_SUPPORTED
+TpCallbackReleaseSemaphoreOnCompletion	stdcall	ptr,long,long	-	-	T7-callback	ntdll	wine-spec	ptr,long,long	void	exported-unsupported	stub-macro:T7 callback-completion actions need a thread pool; STATUS_NOT_SUPPORTED
+TpCallbackSetEventOnCompletion	stdcall	ptr,long	-	-	T7-callback	ntdll	wine-spec	ptr,long	void	exported-unsupported	stub-macro:T7 callback-completion actions need a thread pool; STATUS_NOT_SUPPORTED
+TpCallbackUnloadDllOnCompletion	stdcall	ptr,ptr	-	-	T7-callback	ntdll	wine-spec	ptr,ptr	void	exported-unsupported	stub-macro:T7 callback-completion actions need a thread pool; STATUS_NOT_SUPPORTED
+TpCancelAsyncIoOperation	stdcall	ptr	-	-	T6-io	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpDisassociateCallback	stdcall	ptr	-	-	T7-callback	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpIsTimerSet	stdcall	ptr	-	-	T4-timer	ntdll	wine-spec	ptr	bool	exported-unsupported	stub-macro:thread pool not integrated; FALSE
+TpPostWork	stdcall	ptr	-	-	T3-work	ntdll	wine-spec	ptr	void	exported-untested	source:crates/nt-ntdll-dll/src/threadpool.rs
+TpQueryPoolStackInformation	stdcall	ptr,ptr	-	-	T1-pool	ntdll	wine-spec	ptr,ptr	ntstatus	exported-unsupported	stub-macro:T1 pool stacks need a thread pool; STATUS_NOT_SUPPORTED
+TpReleaseCleanupGroup	stdcall	ptr	-	-	T2-cleanup	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpReleaseCleanupGroupMembers	stdcall	ptr,long,ptr	-	-	T2-cleanup	ntdll	wine-spec	ptr,long,ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpReleaseIoCompletion	stdcall	ptr	-	-	T6-io	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpReleasePool	stdcall	ptr	-	-	T1-pool	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpReleaseTimer	stdcall	ptr	-	-	T4-timer	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpReleaseWait	stdcall	ptr	-	-	T5-wait	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpReleaseWork	stdcall	ptr	-	-	T3-work	ntdll	wine-spec	ptr	void	exported-untested	source:crates/nt-ntdll-dll/src/threadpool.rs
+TpSetPoolMaxThreads	stdcall	ptr,long	-	-	T1-pool	ntdll	wine-spec	ptr,long	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpSetPoolMinThreads	stdcall	ptr,long	-	-	T1-pool	ntdll	wine-spec	ptr,long	bool	exported-unsupported	stub-macro:thread pool not integrated; FALSE
+TpSetPoolStackInformation	stdcall	ptr,ptr	-	-	T1-pool	ntdll	wine-spec	ptr,ptr	ntstatus	exported-unsupported	stub-macro:T1 pool stacks need a thread pool; STATUS_NOT_SUPPORTED
+TpSetTimer	stdcall	ptr,ptr,long,long	-	-	T4-timer	ntdll	wine-spec	ptr,ptr,long,long	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpSetWait	stdcall	ptr,long,ptr	-	-	T5-wait	ntdll	wine-spec	ptr,long,ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpSimpleTryPost	stdcall	ptr,ptr,ptr	-	-	T3-work	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/threadpool.rs
+TpStartAsyncIoOperation	stdcall	ptr	-	-	T6-io	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpWaitForIoCompletion	stdcall	ptr,long	-	-	T6-io	ntdll	wine-spec	ptr,long	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpWaitForTimer	stdcall	ptr,long	-	-	T4-timer	ntdll	wine-spec	ptr,long	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpWaitForWait	stdcall	ptr,long	-	-	T5-wait	ntdll	wine-spec	ptr,long	void	exported-unsupported	stub-macro:thread pool not integrated; raises STATUS_NOT_SUPPORTED
+TpWaitForWork	stdcall	ptr,long	-	-	T3-work	ntdll	wine-spec	ptr,long	void	exported-untested	source:crates/nt-ntdll-dll/src/threadpool.rs
+WinSqmIncrementDWORD	stdcall	long,long,long	-	-	S1-winsqm	ntdll	source-override	long,long,long	void	exported-unsupported	stub-body:SQM telemetry disabled; no-op
+WinSqmSetDWORD	stdcall	ptr,long,long	-	-	S1-winsqm	ntdll	source-override	ptr,long,long	void	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+WinSqmSetIfMaxDWORD	stdcall	long,long,long	-	-	S1-winsqm	ntdll	source-override	long,long,long	void	exported-unsupported	stub-body:SQM telemetry disabled; no-op
+ZwAccessCheckByTypeAndAuditAlarm	stdcall	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	private	NtAccessCheckByTypeAndAuditAlarm	A-native	alias	wine-spec	ptr,long,ptr,ptr,ptr,ptr,long,long,long,ptr,long,ptr,long,ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlertMultipleThreadByThreadId	stdcall	ptr,long,ptr,ptr	private	NtAlertMultipleThreadByThreadId	A-native	alias	wine-spec	ptr,long,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlertResumeThread	stdcall	long,ptr	private	NtAlertResumeThread	A-native	alias	wine-spec	long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlertThread	stdcall	long	private	NtAlertThread	A-native	alias	wine-spec	long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlertThreadByThreadId	stdcall	ptr	private	NtAlertThreadByThreadId	A-native	alias	wine-spec	ptr	ntstatus	alias	-
+ZwAllocateReserveObject	stdcall	ptr,ptr,long	private	NtAllocateReserveObject	A-native	alias	wine-spec	ptr,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAllocateUuids	stdcall	ptr,ptr,ptr,ptr	private	NtAllocateUuids	A-native	alias	wine-spec	ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAllocateVirtualMemoryEx	stdcall	long,ptr,ptr,long,long,ptr,long	private	NtAllocateVirtualMemoryEx	A-native	alias	wine-spec	long,ptr,ptr,long,long,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlpcAcceptConnectPort	stdcall	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	private	NtAlpcAcceptConnectPort	A-native	alias	wine-spec	ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlpcConnectPort	stdcall	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	private	NtAlpcConnectPort	A-native	alias	wine-spec	ptr,ptr,ptr,ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlpcCreatePort	stdcall	ptr,ptr,ptr	private	NtAlpcCreatePort	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlpcDisconnectPort	stdcall	ptr,long	private	NtAlpcDisconnectPort	A-native	alias	wine-spec	ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlpcImpersonateClientOfPort	stdcall	ptr,ptr,ptr	private	NtAlpcImpersonateClientOfPort	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAlpcSendWaitReceivePort	stdcall	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	private	NtAlpcSendWaitReceivePort	A-native	alias	wine-spec	ptr,long,ptr,ptr,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwAreMappedFilesTheSame	stdcall	ptr,ptr	private	NtAreMappedFilesTheSame	A-native	alias	wine-spec	ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCancelIoFileEx	stdcall	long,ptr,ptr	private	NtCancelIoFileEx	A-native	alias	wine-spec	long,ptr,ptr	ntstatus	alias	-
+ZwCancelSynchronousIoFile	stdcall	long,ptr,ptr	private	NtCancelSynchronousIoFile	A-native	alias	wine-spec	long,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCommitTransaction	stdcall	long,long	private	NtCommitTransaction	A-native	alias	wine-spec	long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCompareObjects	stdcall	ptr,ptr	private	NtCompareObjects	A-native	alias	wine-spec	ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCompareTokens	stdcall	ptr,ptr,ptr	private	NtCompareTokens	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwContinueEx	stdcall	ptr,ptr	private	NtContinueEx	A-native	alias	wine-spec	ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwConvertBetweenAuxiliaryCounterAndPerformanceCounter	stdcall	long,ptr,ptr,ptr	private	NtConvertBetweenAuxiliaryCounterAndPerformanceCounter	A-native	alias	wine-spec	long,ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCreateKeyTransacted	stdcall	ptr,long,ptr,long,ptr,long,long,ptr	private	NtCreateKeyTransacted	A-native	alias	wine-spec	ptr,long,ptr,long,ptr,long,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCreateLowBoxToken	stdcall	ptr,long,long,ptr,ptr,long,ptr,long,ptr	private	NtCreateLowBoxToken	A-native	alias	wine-spec	ptr,long,long,ptr,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCreateSectionEx	stdcall	ptr,long,ptr,ptr,long,long,long,ptr,long	private	NtCreateSectionEx	A-native	alias	wine-spec	ptr,long,ptr,ptr,long,long,long,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCreateThreadEx	stdcall	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	private	NtCreateThreadEx	A-native	alias	wine-spec	ptr,long,ptr,long,ptr,ptr,long,long,long,long,ptr	ntstatus	alias	-
+ZwCreateTransaction	stdcall	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	private	NtCreateTransaction	A-native	alias	wine-spec	ptr,long,ptr,ptr,long,long,long,long,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwCreateUserProcess	stdcall	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	private	NtCreateUserProcess	A-native	alias	wine-spec	ptr,ptr,long,long,ptr,ptr,long,long,ptr,ptr,ptr	ntstatus	alias	-
+ZwDeleteFile	stdcall	ptr	private	NtDeleteFile	A-native	alias	wine-spec	ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwFlushBuffersFileEx	stdcall	long,long,ptr,long,ptr	private	NtFlushBuffersFileEx	A-native	alias	wine-spec	long,long,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwFlushProcessWriteBuffers	stdcall	-	private	NtFlushProcessWriteBuffers	A-native	alias	wine-spec	-	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwGetCurrentProcessorNumber	stdcall	-	private	NtGetCurrentProcessorNumber	A-native	alias	wine-spec	-	u32	alias	-
+ZwGetNextProcess	stdcall	ptr,long,long,long,ptr	private	NtGetNextProcess	A-native	alias	wine-spec	ptr,long,long,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwGetNextThread	stdcall	ptr,ptr,long,long,long,ptr	private	NtGetNextThread	A-native	alias	wine-spec	ptr,ptr,long,long,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwGetNlsSectionPtr	stdcall	long,long,long,ptr,ptr	private	NtGetNlsSectionPtr	A-native	alias	wine-spec	long,long,long,ptr,ptr	ntstatus	alias	-
+ZwInitializeNlsFiles	stdcall	ptr,ptr,ptr	private	NtInitializeNlsFiles	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	alias	-
+ZwMapViewOfSectionEx	stdcall	long,long,ptr,ptr,ptr,long,long,ptr,long	private	NtMapViewOfSectionEx	A-native	alias	wine-spec	long,long,ptr,ptr,ptr,long,long,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwNotifyChangeMultipleKeys	stdcall	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	private	NtNotifyChangeMultipleKeys	A-native	alias	wine-spec	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,long,long	ntstatus	alias	-
+ZwOpenKeyEx	stdcall	ptr,long,ptr,long	private	NtOpenKeyEx	A-native	alias	wine-spec	ptr,long,ptr,long	ntstatus	alias	-
+ZwOpenKeyTransacted	stdcall	ptr,long,ptr,long	private	NtOpenKeyTransacted	A-native	alias	wine-spec	ptr,long,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwOpenKeyTransactedEx	stdcall	ptr,long,ptr,long,long	private	NtOpenKeyTransactedEx	A-native	alias	wine-spec	ptr,long,ptr,long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwOpenKeyedEvent	stdcall	ptr,long,ptr	private	NtOpenKeyedEvent	A-native	alias	wine-spec	ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwQueryLicenseValue	stdcall	ptr,ptr,ptr,long,ptr	private	NtQueryLicenseValue	A-native	alias	wine-spec	ptr,ptr,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwQueryMultipleValueKey	stdcall	long,ptr,long,ptr,long,ptr	private	NtQueryMultipleValueKey	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwQueryMutant	stdcall	long,long,ptr,long,ptr	private	NtQueryMutant	A-native	alias	wine-spec	long,long,ptr,long,ptr	ntstatus	alias	-
+ZwQuerySystemEnvironmentValue	stdcall	ptr,ptr,long,ptr	private	NtQuerySystemEnvironmentValue	A-native	alias	wine-spec	ptr,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwQuerySystemInformationEx	stdcall	long,ptr,long,ptr,long,ptr	private	NtQuerySystemInformationEx	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	alias	-
+ZwQueryTimer	stdcall	ptr,long,ptr,long,ptr	private	NtQueryTimer	A-native	alias	wine-spec	ptr,long,ptr,long,ptr	ntstatus	alias	-
+ZwQueryTimerResolution	stdcall	ptr,ptr,ptr	private	NtQueryTimerResolution	A-native	alias	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwQueueApcThreadEx	stdcall	long,long,ptr,long,long,long	private	NtQueueApcThreadEx	A-native	alias	wine-spec	long,long,ptr,long,long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwQueueApcThreadEx2	stdcall	long,long,long,ptr,long,long,long	private	NtQueueApcThreadEx2	A-native	alias	wine-spec	long,long,long,ptr,long,long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwReadRequestData	stdcall	long,ptr,long,ptr,long,ptr	private	NtReadRequestData	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwRemoveIoCompletionEx	stdcall	ptr,ptr,long,ptr,ptr,long	private	NtRemoveIoCompletionEx	A-native	alias	wine-spec	ptr,ptr,long,ptr,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwRenameKey	stdcall	long,ptr	private	NtRenameKey	A-native	alias	wine-spec	long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwReplyWaitReceivePortEx	stdcall	long,ptr,ptr,ptr,ptr	private	NtReplyWaitReceivePortEx	A-native	alias	wine-spec	long,ptr,ptr,ptr,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwRollbackTransaction	stdcall	long,long	private	NtRollbackTransaction	A-native	alias	wine-spec	long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSetEventBoostPriority	stdcall	long	private	NtSetEventBoostPriority	A-native	alias	wine-spec	long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSetInformationKey	stdcall	long,long,ptr,long	private	NtSetInformationKey	A-native	alias	wine-spec	long,long,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSetInformationVirtualMemory	stdcall	long,long,ptr,ptr,ptr,long	private	NtSetInformationVirtualMemory	A-native	alias	wine-spec	long,long,ptr,ptr,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSetIntervalProfile	stdcall	long,long	private	NtSetIntervalProfile	A-native	alias	wine-spec	long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSetIoCompletionEx	stdcall	ptr,ptr,long,long,long,long	private	NtSetIoCompletionEx	A-native	alias	wine-spec	ptr,ptr,long,long,long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSetLdtEntries	stdcall	long,long,long,long,long,long	private	NtSetLdtEntries	A-native	alias	wine-spec	long,long,long,long,long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSetTimerResolution	stdcall	long,long,ptr	private	NtSetTimerResolution	A-native	alias	wine-spec	long,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwSystemDebugControl	stdcall	long,ptr,long,ptr,long,ptr	private	NtSystemDebugControl	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwTraceControl	stdcall	long,ptr,long,ptr,long,long	private	NtTraceControl	A-native	alias	wine-spec	long,ptr,long,ptr,long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwTraceEvent	stdcall	-	private	NtTraceEvent	A-native	alias	wine-spec	long,long,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwUnmapViewOfSectionEx	stdcall	long,ptr,long	private	NtUnmapViewOfSectionEx	A-native	alias	wine-spec	long,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwWaitForAlertByThreadId	stdcall	ptr,ptr	private	NtWaitForAlertByThreadId	A-native	alias	wine-spec	ptr,ptr	ntstatus	alias	-
+ZwWaitForMultipleObjects32	stdcall	-	private	NtWaitForMultipleObjects32	A-native	alias	wine-spec	long,ptr,long,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwWorkerFactoryWorkerReady	stdcall	ptr	private	NtWorkerFactoryWorkerReady	A-native	alias	wine-spec	ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwWriteRequestData	stdcall	long,ptr,long,ptr,long,ptr	private	NtWriteRequestData	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+_errno	cdecl	-	-	-	D1-data-tls	ntdll-data	source-override	-	ptr	implemented	test:crates/nt-ntdll/src/loader/process_tls.rs::crt_state_survives_application_tls_set_value_on_every_obtainable_index
+_fltused	stub	-	-	-	D1-data-tls	ntdll-data	source-override	-	data-i32	exported-untested	source:crates/nt-ntdll-dll/src/crt_state.rs
+_i64toa_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::sixty_four_bit_secure_conversions_share_the_contract
+_i64tow_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::sixty_four_bit_secure_conversions_share_the_contract
+_itoa_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::itoa_s_matches_native_parameter_and_range_contract
+_itow_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::itoa_s_matches_native_parameter_and_range_contract
+_ltoa_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::itoa_s_matches_native_parameter_and_range_contract
+_ltow_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::itoa_s_matches_native_parameter_and_range_contract
+_makepath_s	cdecl	ptr,long,str,str,str,str	-	-	C3-path-case	ntdll	wine-spec	ptr,long,str,str,str,str	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::makepath_s_matches_native_cases
+_setjmp	cdecl	ptr,ptr	arch=arm,x86_64;norelay	NTDLL__setjmpex	J1-jump	ntdll	wine-spec	ptr,ptr	i32	exported-untested	source:crates/nt-ntdll-dll/src/crt_state.rs
+_setjmpex	cdecl	ptr,ptr	arch=!i386;norelay	NTDLL__setjmpex	J1-jump	ntdll	wine-spec	ptr,ptr	i32	exported-untested	source:crates/nt-ntdll-dll/src/crt_state.rs
+_snprintf_s	varargs	ptr,long,long,str	-	-	C4-printf	ntdll	wine-spec	ptr,long,long,str	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::snprintf_s_matches_native_ntdll_results;test:crates/nt-ntdll/src/crt_printf.rs::secure_forms_reject_missing_buffer_size_or_format
+_snwprintf_s	varargs	ptr,long,long,wstr	-	-	C4-printf	ntdll	wine-spec	ptr,long,long,wstr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsnwprintf_s_truncate_keeps_the_fitting_prefix
+_splitpath_s	cdecl	str,ptr,long,ptr,long,ptr,long,ptr,long	-	-	C3-path-case	ntdll	wine-spec	str,ptr,long,ptr,long,ptr,long,ptr,long	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::splitpath_s_plans_before_publishing
+_strlwr_s	cdecl	str,long	-	-	C3-path-case	ntdll	wine-spec	str,long	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::strlwr_s_requires_a_terminator_within_size;test:crates/nt-ntdll/src/crt.rs::ascii_ctype_ops
+_strupr_s	cdecl	str,long	-	-	C3-path-case	ntdll	wine-spec	str,long	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::strlwr_s_requires_a_terminator_within_size;test:crates/nt-ntdll/src/crt_path_case.rs::wide_case_s_matches_native_contract;test:crates/nt-ntdll/src/crt.rs::ascii_ctype_ops
+_swprintf	varargs	ptr,wstr	-	NTDLL_swprintf	C4-printf	ntdll	wine-spec	ptr,wstr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsnprintf_leaves_an_exact_fit_unterminated
+_ui64toa_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::sixty_four_bit_secure_conversions_share_the_contract
+_ui64tow_s	cdecl	int64,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	int64,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::sixty_four_bit_secure_conversions_share_the_contract
+_ultoa_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::ultoa_s_matches_native_parameter_and_range_contract
+_ultow_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,long	i32	implemented	test:crates/nt-ntdll/src/crt_integer.rs::ultoa_s_matches_native_parameter_and_range_contract
+_vscprintf	cdecl	str,ptr	-	-	C4-printf	ntdll	wine-spec	str,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vscprintf_counts_units_without_the_terminator
+_vsnprintf_s	cdecl	ptr,long,str,ptr	-	-	C4-printf	ntdll	source-override	ptr,usize,usize,str,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::snprintf_s_matches_native_ntdll_results;test:crates/nt-ntdll/src/crt_printf.rs::secure_forms_reject_missing_buffer_size_or_format
+_vsnwprintf_s	cdecl	ptr,long,long,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,long,long,wstr,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsnwprintf_s_truncate_keeps_the_fitting_prefix
+_vswprintf	cdecl	ptr,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,wstr,ptr	i32	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+_wcslwr_s	cdecl	wstr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,long	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::wide_case_s_matches_native_contract
+_wcstoi64	cdecl	wstr,ptr,long	ret64	-	C2-integer	ntdll	wine-spec	wstr,ptr,long	i64	implemented	test:crates/nt-ntdll/src/crt_integer.rs::wcstoi64_and_wcstoui64_match_wine_rows;test:crates/nt-ntdll/src/crt_integer.rs::wide_parsers_report_end_and_reject_invalid_bases
+_wcsupr_s	cdecl	wstr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,long	i32	exported-untested	source:crates/nt-ntdll-dll/src/crt_path_case.rs
+_wmakepath_s	cdecl	ptr,long,wstr,wstr,wstr,wstr	-	-	C3-path-case	ntdll	wine-spec	ptr,long,wstr,wstr,wstr,wstr	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::makepath_s_matches_native_cases
+_wsplitpath_s	cdecl	wstr,ptr,long,ptr,long,ptr,long,ptr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,ptr,long,ptr,long,ptr,long,ptr,long	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::splitpath_s_plans_before_publishing
+atan	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	exported-untested	source:crates/nt-ntdll-dll/src/crt_math.rs
+atan2	cdecl	double,double	-	-	C8-math	ntdll	wine-spec	double,double	f64	exported-untested	source:crates/nt-ntdll-dll/src/crt_math.rs
+bsearch_s	cdecl	ptr,ptr,long,long,ptr,ptr	-	-	C7-sort	ntdll	wine-spec	ptr,ptr,long,long,ptr,ptr	ptr	implemented	test:crates/nt-ntdll/src/crt_sort.rs::bsearch_s_finds_with_wine_probe_order;test:crates/nt-ntdll/src/crt_sort.rs::bsearch_s_rejects_missing_comparator_or_width
+iswalnum	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented	test:crates/nt-ntdll/src/crt.rs::wide_composite_classes_return_matching_masks
+iswascii	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented	test:crates/nt-ntdll/src/crt.rs::wide_is_ascii_checks_the_whole_value
+iswgraph	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented	test:crates/nt-ntdll/src/crt.rs::wide_composite_classes_return_matching_masks
+iswprint	cdecl	long	-	-	C5-classify	ntdll	wine-spec	long	i32	implemented	test:crates/nt-ntdll/src/crt.rs::wide_composite_classes_return_matching_masks
+log	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	exported-untested	source:crates/nt-ntdll-dll/src/crt_math.rs
+longjmp	cdecl	ptr,long	arch=!i386	NTDLL_longjmp	J1-jump	ntdll	wine-spec	ptr,long	noreturn	exported-untested	source:crates/nt-ntdll-dll/src/crt_state.rs
+memcpy_s	cdecl	ptr,long,ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,ptr,long	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::memcpy_s_clears_on_failure_and_tolerates_overlap
+memmove_s	cdecl	ptr,long,ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,ptr,long	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::memmove_s_leaves_destination_on_failure
+pow	cdecl	double,double	-	-	C8-math	ntdll	wine-spec	double,double	f64	exported-untested	source:crates/nt-ntdll-dll/src/crt_math.rs
+qsort_s	cdecl	ptr,long,long,ptr,ptr	-	-	C7-sort	ntdll	wine-spec	ptr,long,long,ptr,ptr	void	implemented	test:crates/nt-ntdll/src/crt_sort.rs::qsort_s_sorts_elements_by_the_comparator;test:crates/nt-ntdll/src/crt_sort.rs::qsort_s_rejects_invalid_shapes_without_touching_the_array
+sprintf_s	varargs	ptr,long,str	-	-	C4-printf	ntdll	wine-spec	ptr,long,str	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsprintf_s_clears_on_overflow_and_terminates_on_fit
+sqrt	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	exported-untested	source:crates/nt-ntdll-dll/src/crt_math.rs
+sscanf	varargs	str,str	-	-	C4-printf	ntdll	wine-spec	str,str	i32	exported-unsupported	stub-body:scanf format grammar not implemented; returns EOF
+strcat_s	cdecl	str,long,str	-	-	C6-memory-string	ntdll	wine-spec	str,long,str	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::strcpy_s_and_strcat_s_clear_only_the_first_unit
+strcpy_s	cdecl	ptr,long,str	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,str	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::strcpy_s_and_strcat_s_clear_only_the_first_unit
+strncat_s	cdecl	str,long,str,long	-	-	C6-memory-string	ntdll	wine-spec	str,long,str,long	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::bounded_concatenation_matches_native_contract
+strncpy_s	cdecl	ptr,long,str,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,str,long	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::wide_copies_match_native_contract
+strnlen	cdecl	ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long	usize	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::bounded_length_stops_at_limit_or_terminator
+strtok_s	cdecl	str,str,ptr	-	-	C6-memory-string	ntdll	wine-spec	str,str,ptr	ptr	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::tokenizer_keeps_caller_context
+swprintf_s	varargs	ptr,long,wstr	-	-	C4-printf	ntdll	wine-spec	ptr,long,wstr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsprintf_s_clears_on_overflow_and_terminates_on_fit
+tan	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	exported-untested	source:crates/nt-ntdll-dll/src/crt_math.rs
+vsprintf_s	cdecl	ptr,long,str,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,long,str,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsprintf_s_clears_on_overflow_and_terminates_on_fit
+vswprintf_s	cdecl	ptr,long,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,long,wstr,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsprintf_s_clears_on_overflow_and_terminates_on_fit
+wcscat_s	cdecl	wstr,long,wstr	-	-	C6-memory-string	ntdll	wine-spec	wstr,long,wstr	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::strcpy_s_and_strcat_s_clear_only_the_first_unit
+wcscpy_s	cdecl	ptr,long,wstr	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,wstr	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::wide_copies_match_native_contract
+wcsncat_s	cdecl	wstr,long,wstr,long	-	-	C6-memory-string	ntdll	wine-spec	wstr,long,wstr,long	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::bounded_concatenation_matches_native_contract
+wcsncpy_s	cdecl	ptr,long,wstr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,wstr,long	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::wide_copies_match_native_contract
+wcsnlen	cdecl	ptr,long	-	-	C6-memory-string	ntdll	wine-spec	ptr,long	usize	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::bounded_length_stops_at_limit_or_terminator
+wcstok	cdecl	wstr,wstr	-	-	C6-memory-string	ntdll	wine-spec	wstr,wstr	ptr	implemented	test:crates/nt-ntdll/src/loader/process_tls.rs::legacy_wcstok_keeps_native_end_state_per_thread
+wcstok_s	cdecl	wstr,wstr,ptr	-	-	C6-memory-string	ntdll	wine-spec	wstr,wstr,ptr	ptr	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::tokenizer_keeps_caller_context;test:crates/nt-ntdll/src/crt_secure_string.rs::tokenizer_matches_native_token_offsets

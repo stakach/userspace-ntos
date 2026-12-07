@@ -108,8 +108,29 @@ pub fn device_family_info(version: PebVersion, product_type: u32) -> (u64, u32, 
     let packed = (u64::from(version.major as u16) << 48)
         | (u64::from(version.minor as u16) << 32)
         | (u64::from(version.build) << 16);
-    let family = if product_type == NT_PRODUCT_WIN_NT { DEVICE_FAMILY_DESKTOP } else { DEVICE_FAMILY_SERVER };
-    (packed, family, 0)
+    (packed, device_family(product_type), DEVICE_FORM_UNKNOWN)
+}
+
+/// `DEVICEFAMILYDEVICEFORM_UNKNOWN`.
+const DEVICE_FORM_UNKNOWN: u32 = 0;
+
+fn device_family(product_type: u32) -> u32 {
+    if product_type == NT_PRODUCT_WIN_NT {
+        DEVICE_FAMILY_DESKTOP
+    } else {
+        DEVICE_FAMILY_SERVER
+    }
+}
+
+/// `RtlConvertDeviceFamilyInfoToString`: the names of the family and form
+/// [`device_family_info`] reports for `product_type`, each NUL-terminated UTF-16.
+pub fn device_family_names(product_type: u32) -> (alloc::vec::Vec<u16>, alloc::vec::Vec<u16>) {
+    let family = match device_family(product_type) {
+        DEVICE_FAMILY_DESKTOP => "Windows.Desktop",
+        _ => "Windows.Server",
+    };
+    let names = |name: &str| name.encode_utf16().chain([0]).collect();
+    (names(family), names("Unknown"))
 }
 
 #[cfg(test)]
@@ -118,6 +139,24 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+
+    fn text(units: &[u16]) -> alloc::string::String {
+        alloc::string::String::from_utf16(units).unwrap()
+    }
+
+    /// Wine `ntdll/tests/rtl.c` `test_RtlConvertDeviceFamilyInfoToString` (a workstation).
+    #[test]
+    fn device_family_names_follow_the_reported_family() {
+        let (family, form) = device_family_names(NT_PRODUCT_WIN_NT);
+        assert_eq!(text(&family), "Windows.Desktop\0");
+        assert_eq!(text(&form), "Unknown\0");
+        assert_eq!((family.len() * 2, form.len() * 2), (32, 16));
+        let (_, server_family, server_form) = device_family_info(LIBERNT, 3);
+        assert_eq!((server_family, server_form), (DEVICE_FAMILY_SERVER, 0));
+        let (family, form) = device_family_names(3);
+        assert_eq!(text(&family), "Windows.Server\0");
+        assert_eq!(text(&form), "Unknown\0");
+    }
 
     const LIBERNT: PebVersion = PebVersion {
         major: 10,

@@ -19,6 +19,7 @@ use nt_syscall_abi::{NT_SYSCALLS, ZW_ALIASES};
 mod crt_entry;
 mod export_compare;
 mod native_stub;
+mod reconciliation_evidence;
 mod wine_spec;
 
 // IMAGE_FILE_CHARACTERISTICS.IMAGE_FILE_DLL

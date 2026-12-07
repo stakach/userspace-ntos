@@ -2,9 +2,10 @@
 
 use core::ffi::c_void;
 
-/// MSVC's floating-point marker is a data export with this conventional value.
+/// MSVC's floating-point marker is a writable `int` data export with this conventional value, as
+/// in Wine's spec (`extern _fltused`); the atomic has `i32`'s layout and places it in `.data`.
 #[no_mangle]
-pub static _fltused: i32 = 0x9875;
+pub static _fltused: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0x9875);
 
 /// Like Wine's ntdll, CRT errno is the low 32 bits of a TEB TLS slot the loader reserves.
 #[export_name = "_errno"]
