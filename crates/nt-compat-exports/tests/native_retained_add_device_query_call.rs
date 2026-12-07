@@ -63,6 +63,7 @@ struct ParkedTurns { add_device: Option<()> }
 impl ParkedTurns {
     fn add_device(&self) -> Option<&()> { self.add_device.as_ref() }
     fn queued_callbacks(&self) -> &[()] { &[] }
+    fn observe_park(&mut self) {}
 }
 struct Ingress { parked_turns: ParkedTurns, fault_ep: u64 }
 struct ExecNtHandler;

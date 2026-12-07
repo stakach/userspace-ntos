@@ -25,7 +25,7 @@ fn held_page_capture_retries_before_old_event_maintenance() {
     let turn = body(BODY, "unsafe fn serve(");
     let retry = turn.find("pending_page_busy.take()")
         .expect("held child must intercept the next turn");
-    let maintenance = turn.find("loop_maintenance::maintain(lp)")
+    let maintenance = turn.find("loop_maintenance::maintain(lp, rescan)")
         .expect("ordinary maintenance remains available after the child settles");
     assert!(retry < maintenance, "old event maintenance must not run before held-child retry");
 

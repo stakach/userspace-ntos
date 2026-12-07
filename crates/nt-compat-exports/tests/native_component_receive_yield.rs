@@ -138,7 +138,7 @@ fn sealed_receive_child_delivery_preempts_ordinary_older_call() {
     assert!(selection[child..ordinary].contains("receive.transferred")
         && selection[child..ordinary].contains("receive.parent.is_none()"),
         "delivery requires an untransferred child with its retained physical parent");
-    let root_receive = INGRESS.split("pub(crate) unsafe fn receive(").nth(1)
+    let root_receive = INGRESS.split("pub(crate) unsafe fn receive_waiting(").nth(1)
         .expect("root receive delivery boundary");
     assert!(root_receive.contains("take_hosted_with("),
         "root delivery must use the sealed-child-priority selector");
@@ -375,7 +375,7 @@ fn actual_hosted_call_owns_exact_settlement_through_reply_reconciliation_and_rec
 #[test]
 fn settled_child_returns_typed_outer_boundary_before_receive_or_autonomous_work() {
     let source = syn::parse_file(INGRESS).unwrap();
-    let receive = function(&source, "receive");
+    let receive = function(&source, "receive_waiting");
     assert!(
         matches!(&receive.sig.output, syn::ReturnType::Type(_, ty)
         if !matches!(ty.as_ref(), syn::Type::Tuple(_))),

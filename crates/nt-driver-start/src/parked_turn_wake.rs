@@ -140,6 +140,12 @@ pub enum ParkedWait {
     StartBudget,
     /// A CONNECT pump yielded with no child to run (its sealed empty child observation).
     ConnectChild,
+    /// A Call the turn admitted was refused by its busy provider lane and waits, retained, in
+    /// its own ingress row until that lane is released.
+    BusyLaneCall,
+    /// The queued fence's owner settled to `Retained` at the receive boundary: it waits on its
+    /// own native completion, which arrives on the root's endpoint.
+    RetainedOwner,
 }
 
 /// The lifecycle states of a parked turn.
@@ -174,11 +180,11 @@ pub enum TurnWake {
 pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
     match state {
         ParkedTurnState::Claimed => Some(TurnWake::CurrentPass),
-        ParkedTurnState::Parked(ParkedWait::ChildCall | ParkedWait::Irq) => {
-            Some(TurnWake::Endpoint)
-        }
+        ParkedTurnState::Parked(
+            ParkedWait::ChildCall | ParkedWait::Irq | ParkedWait::RetainedOwner,
+        ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
-        ParkedTurnState::Parked(ParkedWait::LaneIdle) => {
+        ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {
             Some(TurnWake::Epoch(WakeSource::LaneIdle))
         }
         ParkedTurnState::Parked(ParkedWait::CallbackRetire) => {

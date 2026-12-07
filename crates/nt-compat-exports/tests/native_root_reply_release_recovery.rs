@@ -11,7 +11,7 @@ fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn refused_hosted_release_quarantines_the_exact_reply_before_receive() {
     let receive = INGRESS
-        .split_once("pub(crate) unsafe fn receive(reply_cptr: u64)")
+        .split_once("pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool)")
         .expect("root receive")
         .1
         .split_once("pub(crate) unsafe fn reply_receive(")
@@ -24,17 +24,17 @@ fn refused_hosted_release_quarantines_the_exact_reply_before_receive() {
 
 #[test]
 fn uncertain_root_reply_quarantines_exact_owner_before_fresh_receive() {
-    let ordinary = function_body(INGRESS, "pub(crate) unsafe fn reply_receive(");
+    let ordinary = function_body(INGRESS, "pub(crate) unsafe fn reply_receive_waiting(");
     let observed = function_body(INGRESS, "pub(crate) unsafe fn reply_receive_observed(");
     let after_reply = function_body(INGRESS, "unsafe fn receive_after_reply(");
 
     assert!(ordinary.contains("let delivered = client_reply_on(")
-        && ordinary.contains("receive_after_reply(reply_cptr, delivered)"));
+        && ordinary.contains("receive_after_reply(reply_cptr, delivered, blocking)"));
     assert!(observed.contains("let observation = client_reply_on_observed(")
-        && observed.contains("receive_after_reply(reply_cptr, observation.delivered())"));
+        && observed.contains("receive_after_reply(reply_cptr, observation.delivered(), blocking)"));
     let refusal = after_reply.split_once("if !delivered {")
         .expect("refused Reply is handled before receiving").1;
-    let fresh_receive = refusal.find("return receive(0)").expect("fresh Reply slot");
+    let fresh_receive = refusal.find("return receive_waiting(0, blocking)").expect("fresh Reply slot");
     for guard in ["runtime::owns_hosted_reply(reply_cptr)",
         "REPLY_MAIN_SLOT.load(Ordering::Relaxed) == reply_cptr",
         "quarantine_current_hosted_reply()"] {
@@ -48,7 +48,7 @@ fn uncertain_root_reply_quarantines_exact_owner_before_fresh_receive() {
 #[test]
 fn receive_failure_retains_incomplete_ingress_without_panicking() {
     let receive = INGRESS
-        .split_once("pub(crate) unsafe fn receive(reply_cptr: u64)")
+        .split_once("pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool)")
         .expect("root receive")
         .1
         .split_once("pub(crate) unsafe fn reply_receive(")
@@ -64,7 +64,7 @@ fn receive_failure_retains_incomplete_ingress_without_panicking() {
 #[test]
 fn retained_hosted_handoff_refusal_does_not_unwind_root_ingress() {
     let receive = INGRESS
-        .split_once("pub(crate) unsafe fn receive(reply_cptr: u64)")
+        .split_once("pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool)")
         .expect("root receive")
         .1
         .split_once("pub(crate) unsafe fn reply_receive(")

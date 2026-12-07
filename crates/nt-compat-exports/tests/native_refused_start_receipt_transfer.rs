@@ -114,8 +114,8 @@ fn refused_child_certificate_resumes_only_its_exact_start() {
         .next()
         .unwrap();
     assert!(
-        budget.contains("prepare_parked_add_device_receive("),
-        "ready local child work needs a finite retry wake after the root budget",
+        budget.contains("note_budget_remaining()") && !budget.contains("prepare_parked_add_device_receive("),
+        "ready local child work wakes its parked turn through the spent budget, not a timer (#382)",
     );
 }
 

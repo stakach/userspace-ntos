@@ -6,7 +6,7 @@ use nt_driver_start::{
     WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 8] = [
+const WAITS: [ParkedWait; 10] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
@@ -15,6 +15,8 @@ const WAITS: [ParkedWait; 8] = [
     ParkedWait::ProviderCompletion,
     ParkedWait::StartBudget,
     ParkedWait::ConnectChild,
+    ParkedWait::BusyLaneCall,
+    ParkedWait::RetainedOwner,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -53,6 +55,8 @@ fn no_parked_turn_state_is_strandable() {
 fn each_root_made_progress_wakes_through_its_own_epoch() {
     let expected = [
         (ParkedWait::LaneIdle, WakeSource::LaneIdle),
+        // A busy-lane refusal leaves the Call in its row; the lane's release is its event.
+        (ParkedWait::BusyLaneCall, WakeSource::LaneIdle),
         (ParkedWait::CallbackRetire, WakeSource::CallbackRetire),
         (ParkedWait::CallbackQuarantine, WakeSource::Quarantine),
         (ParkedWait::ProviderCompletion, WakeSource::Completion),
