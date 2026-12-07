@@ -38950,11 +38950,7 @@ impl ExecNtHandler {
             // NtCreateSymbolicLinkObject(*Handle[R10]=args[0], access, *OA[R8]=args[2],
             // *LinkTarget[R9]=args[3]). SmpInit creates the \?? drive-letter links.
             NativeService::NtCreateSymbolicLinkObject => unsafe {
-                let status = self.nt_create_symbolic_link_object(args);
-                if status & 0xC000_0000 == 0xC000_0000 {
-                    self.trace_symbolic_link_failure(args, status);
-                }
-                status
+                self.nt_create_symbolic_link_object(args)
             },
             // NtOpenSymbolicLinkObject(*Handle[R10]=args[0], DesiredAccess, *OA[R8]=args[2]).
             // Resolve; hand back a handle only for an actual symbolic link (a dir match is a miss).

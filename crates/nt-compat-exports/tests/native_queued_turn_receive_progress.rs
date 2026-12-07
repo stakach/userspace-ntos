@@ -156,10 +156,6 @@ unsafe fn prepare_service_receive(_: &mut ExecNtHandler) -> bool {
     effect("service-receive");
     true
 }
-/// The receive receipts (#656) decide nothing; the fixture drops them.
-#[derive(Clone, Copy)]
-enum ReceiveKind { AddDevice, QueuedCallback, QueuedRetained, ReceiveChild, Idle }
-unsafe fn note_receive_park(_: &mut Ingress, _: &ExecNtHandler, _: ReceiveKind, _: bool) {}
 /// The ready-now decision (#656) is tested by `native_parked_turn_owner`.
 unsafe fn parked_receive_blocks(ingress: &mut Ingress, _: &ExecNtHandler) -> bool {
     ingress.parked_turns.receive_blocks()

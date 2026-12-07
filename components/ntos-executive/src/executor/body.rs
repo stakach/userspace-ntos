@@ -43,6 +43,8 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
                 }
                 Outcome::RetainedFailure => (b"retained-failure", None),
                 Outcome::Message(_) => (b"message", None),
+                // The retry never polls; an Empty here is unexpected and stops like the rest.
+                Outcome::Empty => (b"empty", None),
             };
         print_str(b"[receive-page-boundary-retained] outcome=");
         print_str(outcome);

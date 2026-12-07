@@ -132,7 +132,7 @@ const PARKED_ITEMS: &[&str] = &[
     "pub(crate) struct ParkedTurnSnapshot",
     "pub(crate) fn parked_turn_snapshot(",
     "pub(super) struct ParkedTurns",
-    "pub(super) unsafe fn wake_epochs(",
+    "unsafe fn wake_epochs(",
     "impl ParkedTurns",
     "fn lower_queued_callback_fence(",
     "pub(super) unsafe fn settle_parked_queued_callback_turn(",

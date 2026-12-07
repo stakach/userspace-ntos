@@ -74,7 +74,7 @@ pub(crate) fn root_connect_child_retry_wake_due(now: u64) -> u64 {
 }
 
 /// The exact epochs a parked turn's wake record compares.
-pub(super) unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
+unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
     let (callback_retired, callback_quarantined) =
         crate::driver_launch::queued_callback_settlement_epochs();
     nt_driver_start::WakeEpochs {

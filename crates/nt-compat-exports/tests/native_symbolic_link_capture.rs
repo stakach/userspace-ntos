@@ -29,9 +29,6 @@ fn the_link_target_is_captured_through_the_prepared_reader() {
     for unprepared in ["read_unicode_string16(", "xas_read("] {
         assert!(!create.contains(unprepared), "the service reads a caller buffer via {unprepared}");
     }
-    let receipt = function(SYMLINK, "pub(super) unsafe fn trace_symbolic_link_failure(");
-    assert!(receipt.contains("self.capture_user_unicode_string16(self.pi, args[3])"),
-        "the receipt reports what the service captured");
 }
 
 #[test]
