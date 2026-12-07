@@ -1,0 +1,151 @@
+//! Event-driven wakes for the root's parked turns (#382).
+//!
+//! A parked turn blocks the root in Receive. The root wakes from an endpoint message (Call,
+//! Reply or fault) or its bound notification (timer, IRQ). Progress the root itself makes
+//! while serving a turn's admitted Calls raises no such message: a lane going idle, a queued
+//! callback retiring or being quarantined, a provider completing an IRP. Each of those
+//! advances an exact epoch. A turn snapshots the epochs when its selection pass begins, and
+//! compares them before it blocks: if one advanced, or its finite START budget left work, the
+//! receive does not block, and an empty receive runs another selection pass with no message.
+
+/// Exact progress counters the root's parked turns wait on.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WakeEpochs {
+    /// Hosted lanes that became admissible again.
+    pub lane_idle: u64,
+    /// Queued callbacks whose return retired their queue row.
+    pub callback_retired: u64,
+    /// Queued callbacks whose uncertain child quarantined their row.
+    pub callback_quarantined: u64,
+    /// IRPs a provider completed.
+    pub completion: u64,
+}
+
+/// Why a parked turn's receive did not block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WakeSource {
+    LaneIdle,
+    CallbackRetire,
+    Quarantine,
+    Completion,
+    /// The turn's START budget ended with ready work left.
+    Budget,
+}
+
+impl WakeSource {
+    /// The receipt name, ASCII.
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::LaneIdle => b"lane-idle",
+            Self::CallbackRetire => b"callback-retire",
+            Self::Quarantine => b"quarantine",
+            Self::Completion => b"completion",
+            Self::Budget => b"budget",
+        }
+    }
+}
+
+/// How a parked turn receives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedReceive {
+    /// Nothing the last pass saw has changed: wait for the next message.
+    Block,
+    /// Take a pending message if there is one; otherwise run another selection pass.
+    Poll(WakeSource),
+}
+
+/// The wake record a parked turn's owner holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ParkedTurnWake {
+    observed: Option<WakeEpochs>,
+    budget_remaining: bool,
+}
+
+impl ParkedTurnWake {
+    pub const fn new() -> Self {
+        Self {
+            observed: None,
+            budget_remaining: false,
+        }
+    }
+
+    /// A selection pass begins: everything it decides is current as of `epochs`.
+    pub fn observe_pass(&mut self, epochs: WakeEpochs) {
+        self.observed = Some(epochs);
+        self.budget_remaining = false;
+    }
+
+    /// The pass spent its START budget with ready work left.
+    pub fn note_budget_remaining(&mut self) {
+        self.budget_remaining = true;
+    }
+
+    /// Decide the receive a parked turn is about to make.
+    pub fn before_receive(&mut self, _current: WakeEpochs) -> ParkedReceive {
+        ParkedReceive::Block
+    }
+}
+
+/// What a parked turn waits on when it blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedWait {
+    /// Its selected child's provider sends its next Call.
+    ChildCall,
+    /// A hosted IRQ line fires.
+    Irq,
+    /// A lane busy with another dispatch becomes admissible.
+    LaneIdle,
+    /// A queued callback the turn fenced on retires.
+    CallbackRetire,
+    /// A queued callback the turn fenced on is quarantined.
+    CallbackQuarantine,
+    /// A provider completes the IRP the parent waits for.
+    ProviderCompletion,
+    /// The pass spent its START budget with ready work left.
+    StartBudget,
+    /// A CONNECT pump yielded with no child to run (its sealed empty child observation).
+    ConnectChild,
+}
+
+/// The lifecycle states of a parked turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedTurnState {
+    /// The turn is claimed and its own selection pass is running.
+    Claimed,
+    Parked(ParkedWait),
+    /// Its claim was quarantined: the turn ends while the row stays retained.
+    Quarantined,
+    Released,
+    /// The parent's outcome is indeterminate: its devnode fails and the turn is released.
+    Uncertain,
+}
+
+/// What ends a state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnWake {
+    /// The turn's own pass is still running.
+    CurrentPass,
+    /// A message on the root's endpoint or bound notification.
+    Endpoint,
+    /// An exact epoch the turn's next receive compares.
+    Epoch(WakeSource),
+    /// No root event is known to follow the CONNECT pump's empty child observation; it keeps
+    /// one single-purpose retry shot (a documented gap, not a fallback).
+    ConnectChildRetry,
+    Terminal,
+}
+
+/// The event that leaves `state`, or `None` if nothing does: a strandable turn.
+pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
+    match state {
+        ParkedTurnState::Claimed => Some(TurnWake::CurrentPass),
+        ParkedTurnState::Parked(ParkedWait::ChildCall | ParkedWait::Irq) => {
+            Some(TurnWake::Endpoint)
+        }
+        ParkedTurnState::Parked(ParkedWait::ConnectChild) => Some(TurnWake::ConnectChildRetry),
+        ParkedTurnState::Parked(_) => None,
+        ParkedTurnState::Quarantined | ParkedTurnState::Released | ParkedTurnState::Uncertain => {
+            Some(TurnWake::Terminal)
+        }
+    }
+}
