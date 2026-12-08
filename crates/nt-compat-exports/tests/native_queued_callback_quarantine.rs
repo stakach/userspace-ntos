@@ -121,7 +121,12 @@ const SERVICE_ITEMS: &[&str] = &[
 ];
 
 /// The words the parked-turn owner publishes in the executor-local block.
-const LOCAL_ITEMS: &[&str] = &["pub(crate) struct ParkedTurnSignals", "impl ParkedTurnSignals"];
+const LOCAL_ITEMS: &[&str] = &[
+    "pub(crate) struct ParkedTurnSignals",
+    "impl ParkedTurnSignals",
+    "pub(crate) struct ParkedTurnPublisher",
+    "impl ParkedTurnPublisher",
+];
 
 /// The parked-turn owner's queued-callback state and settlement.
 const PARKED_ITEMS: &[&str] = &[
@@ -334,8 +339,10 @@ unsafe fn trace_queued_callback_root_failure(
 /// The parked-turn owner also holds an AddDevice turn, unused by these cases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RootAddDeviceOwner {}
-struct ExecutorLocal { parked_turns: ParkedTurnSignals }
-static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: ParkedTurnSignals::new() };
+struct ExecutorLocal { parked_turns: &'static ParkedTurnSignals }
+static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
+static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: &ROOT_PARKED_TURN_SIGNALS };
+fn parked_turn_publisher() -> ParkedTurnPublisher { ParkedTurnPublisher(&ROOT_PARKED_TURN_SIGNALS) }
 fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
 "#;
 

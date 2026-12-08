@@ -82,8 +82,10 @@ fn hoisted(source: &str) -> String {
 
 /// The only part that names the owner's spelling: everything the cases call goes through here.
 const HARNESS: &str = r#"
-struct ExecutorLocal { parked_turns: ParkedTurnSignals }
-static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: ParkedTurnSignals::new() };
+struct ExecutorLocal { parked_turns: &'static ParkedTurnSignals }
+static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
+static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: &ROOT_PARKED_TURN_SIGNALS };
+fn parked_turn_publisher() -> ParkedTurnPublisher { ParkedTurnPublisher(&ROOT_PARKED_TURN_SIGNALS) }
 fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
 
 type Parked = ParkedTurns;
@@ -139,7 +141,12 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
         fixture.push_str(&item(SERVICE, declaration));
         fixture.push('\n');
     }
-    for declaration in ["pub(crate) struct ParkedTurnSignals", "impl ParkedTurnSignals"] {
+    for declaration in [
+        "pub(crate) struct ParkedTurnSignals",
+        "impl ParkedTurnSignals",
+        "pub(crate) struct ParkedTurnPublisher",
+        "impl ParkedTurnPublisher",
+    ] {
         fixture.push_str(&item(LOCAL, declaration));
         fixture.push('\n');
     }

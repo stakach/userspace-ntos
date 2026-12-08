@@ -126,3 +126,82 @@ pub(super) fn reply_receive(
     }
     (info, word)
 }
+
+/// One root turn's request (#382 step 2a): the job nonce in MR0 and two turn words in MR1 and
+/// MR2. The result returns in MR0 and the echoed nonce in MR1, as for every private Call.
+pub(super) fn call_turn(
+    endpoint: u64,
+    reply: u64,
+    request_info: u64,
+    nonce: u64,
+    words: [u64; 2],
+) -> (u64, u64, u64) {
+    let info: u64;
+    let result: u64;
+    let echoed: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rdx") SYS_CALL as u64 => _,
+            inout("rdi") endpoint => _,
+            inout("rsi") request_info => info,
+            inout("r10") nonce => result,
+            inout("r8") words[0] => echoed,
+            inout("r9") words[1] => _, inout("r15") 0u64 => _,
+            in("r12") reply, in("r13") 0u64,
+            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (info, result, echoed)
+}
+
+/// A member's receive of its next turn request: (info, nonce, turn words).
+pub(super) fn receive_turn(endpoint: u64, reply: u64) -> (u64, u64, [u64; 2]) {
+    let info: u64;
+    let (nonce, first, second): (u64, u64, u64);
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("rdx") SYS_RECV as u64,
+            inout("rdi") endpoint => _,
+            in("r12") reply,
+            in("r13") 0u64,
+            lateout("rsi") info,
+            lateout("r10") nonce,
+            lateout("r8") first, lateout("r9") second, lateout("r15") _,
+            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (info, nonce, [first, second])
+}
+
+/// Answer the current turn and receive the next one: (info, nonce, turn words).
+pub(super) fn reply_receive_turn(
+    endpoint: u64,
+    reply: u64,
+    label: u64,
+    result: u32,
+    nonce: u64,
+) -> (u64, u64, [u64; 2]) {
+    let info: u64;
+    let (next, first, second): (u64, u64, u64);
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("rdx") SYS_NB_SEND_RECV as u64,
+            inout("rdi") endpoint => _,
+            inout("rsi") label => info,
+            inout("r10") result as u64 => next,
+            inout("r8") nonce => first,
+            inout("r9") 0u64 => second,
+            inout("r15") 0u64 => _,
+            in("r12") reply,
+            in("r13") reply,
+            lateout("rax") _, lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (info, next, [first, second])
+}

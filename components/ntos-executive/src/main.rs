@@ -29664,15 +29664,16 @@ struct Fat32 {
     root_cl: u32,    // root directory cluster
 }
 
-#[cfg(feature = "executor-local-fs-probe")]
-static PROBE_EXECUTOR_LOCAL: executor::ExecutorLocal = executor::ExecutorLocal::new();
-
 /// The only root handle to the proof worker's durable owner. Publish before the first native
 /// effect; a later exact-TCB retirement path can recover the owner here. Never clear or reuse it
 /// merely because a checked invocation failed or its effect is uncertain.
 #[cfg(feature = "executor-passive-worker-probe")]
 static NATIVE_WORKER_PROBE_OWNER: core::sync::atomic::AtomicPtr<executor::NativeWorkerProbe> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The FS probe's second block, outside the executor's one-block layout rule.
+#[cfg(feature = "executor-local-fs-probe")]
+static PROBE_EXECUTOR_LOCAL: executor::ExecutorLocal = executor::ExecutorLocal::fs_probe();
 
 #[no_mangle]
 #[link_section = ".text._start"]
@@ -29709,7 +29710,11 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     NEXT_SLOT.store(bi.empty.start, Ordering::Relaxed);
     ROOT_CSPACE_START.store(bi.empty.start, Ordering::Relaxed);
     ROOT_CSPACE_END.store(bi.empty.end, Ordering::Relaxed);
-    executor::local().ipc_buffer.store(bi.ipc_buffer as u64, Ordering::Relaxed);
+    let Some(ipc_buffer) = core::num::NonZeroU64::new(bi.ipc_buffer as u64) else {
+        print_str(b"[boot] BootInfo published no root IPC buffer\n");
+        park();
+    };
+    executor::publish_root_ipc_buffer(ipc_buffer);
     let img = bi.user_image_frames;
     IMAGE_FRAMES_START.store(img.start, Ordering::Relaxed);
     let image_frame_count = bi.user_image_elf_frame_count;

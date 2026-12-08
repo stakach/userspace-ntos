@@ -105,11 +105,28 @@ struct WorkerCell {
     stack: nt_executive_layout::Region,
     ipc: nt_executive_layout::Region,
     transient: Option<nt_executive_layout::Region>,
+    /// A driver-turn member's own supervisor pages. A typed worker's supervisor takes the
+    /// unused half of its typed cell instead ([`NativeWorkerRole::supervisor_slot`]).
+    supervisor: Option<nt_executive_layout::root::ExecutorWorkerSlot>,
 }
 
 impl WorkerCell {
     const fn typed(slot: nt_executive_layout::root::ExecutorWorkerSlot) -> Self {
-        Self { stack: slot.stack, ipc: slot.ipc, transient: None }
+        Self { stack: slot.stack, ipc: slot.ipc, transient: None, supervisor: None }
+    }
+
+    /// The block this cell's executor runs with: the IPC page its TCB is given, its own
+    /// transient lane (a typed worker keeps the lane it had), and the boot client.
+    fn member_seed(&self) -> Result<super::MemberSeed, ProbeFailure> {
+        Ok(super::MemberSeed {
+            ipc_buffer: core::num::NonZeroU64::new(self.ipc.base)
+                .ok_or(ProbeFailure::at(b"ipc-va", 0))?,
+            transient: match self.transient {
+                Some(lane) => super::TransientLane::private(lane.end() as usize, lane.len as usize),
+                None => super::TransientLane::root(),
+            },
+            client: super::ClientContext::BOOT,
+        })
     }
 
     fn pages(region: nt_executive_layout::Region) -> usize {
@@ -177,6 +194,11 @@ struct NativePassiveWorker {
     passive: Option<PassiveWorker>,
     ingress_claim: Option<PhysicalWorkerEndpointClaim>,
     private_reply: Option<RootReplyIdentity>,
+    /// A driver-turn member's fault supervisor; the typed workers' are held by the probe.
+    #[cfg(feature = "executor-fault-supervisor-probe")]
+    supervisor: Option<Box<NativeSupervisorProbe>>,    /// The supervisor Reply table a driver turn's fault binding names. Retained once a turn is
+    /// bound: a faulted or uncertain turn may still report against it.
+    turn_fault_replies: Option<RootReplySlotTable>,
 }
 
 impl NativePassiveWorker {
@@ -212,6 +234,9 @@ impl NativePassiveWorker {
             passive: None,
             ingress_claim: None,
             private_reply: None,
+            #[cfg(feature = "executor-fault-supervisor-probe")]
+            supervisor: None,
+            turn_fault_replies: None,
         })
     }
 }
@@ -454,10 +479,7 @@ impl NativeWorkerProbe {
             .map_err(|_| ProbeFailure::at(b"register-unready", u64::MAX))?;
         worker.executor = Some(executor);
         // A pool member's transient scopes carve only its own cell's lane.
-        let payload = match worker.slot.transient {
-            Some(lane) => ExecutorLocal::with_private_transient(lane.end() as usize, lane.len as usize),
-            None => ExecutorLocal::new(),
-        };
+        let payload = ExecutorLocal::member(worker.slot.member_seed()?);
         let payload = try_box(payload, b"local-alloc")?;
         unsafe { payload.initialize_self_anchor() };
         worker.unbound_local = Some(payload);
@@ -611,28 +633,41 @@ impl NativeWorkerProbe {
             .map_err(|_| ProbeFailure::at(b"ready-proof", u64::MAX))?,
         );
         #[cfg(feature = "executor-fault-supervisor-probe")]
-        if matches!(role, NativeWorkerRole::Processor | NativeWorkerRole::Timer) {
+        if !matches!(role, NativeWorkerRole::Diagnostic) {
             // Keep the worker Unready until its separate fault receiver is installed. A
             // refusal retains both owners, with no path to the run token or a second attempt.
-            let owner = match role {
-                NativeWorkerRole::Processor => &mut self.production_supervisor,
-                NativeWorkerRole::Timer => &mut self.timer_supervisor,
-                NativeWorkerRole::Diagnostic | NativeWorkerRole::DriverTurn(_) =>
-                    return Err(ProbeFailure::at(b"supervisor-role", 0)),
-            };
-            let supervisor_slot = role.supervisor_slot()
-                .ok_or(ProbeFailure::at(b"supervisor-slot", 0))?;
-            *owner = Some(NativeSupervisorProbe::try_new_boxed_for_worker(supervisor_slot)?);
-            let (owner_stage, handler_stage): (&'static [u8], &'static [u8]) = match role {
-                NativeWorkerRole::Processor =>
-                    (b"production-supervisor-owner", b"production-fault-handler"),
-                NativeWorkerRole::Timer =>
-                    (b"timer-supervisor-owner", b"timer-fault-handler"),
-                NativeWorkerRole::Diagnostic | NativeWorkerRole::DriverTurn(_) =>
-                    return Err(ProbeFailure::at(b"supervisor-role", 0)),
-            };
-            let supervisor = owner.as_mut()
-                .ok_or(ProbeFailure::at(owner_stage, supervisor_slot as u64))?;
+            // A pool member owns its supervisor, so a fault in a turn's pump ends root's
+            // private Call with a terminal instead of leaving root blocked (#382 step 2a).
+            let cell_supervisor = worker.slot.supervisor;
+            let (owner, owner_stage, handler_stage): (_, &'static [u8], &'static [u8]) =
+                match role {
+                    NativeWorkerRole::Processor => (
+                        &mut self.production_supervisor,
+                        b"production-supervisor-owner",
+                        b"production-fault-handler",
+                    ),
+                    NativeWorkerRole::Timer => (
+                        &mut self.timer_supervisor,
+                        b"timer-supervisor-owner",
+                        b"timer-fault-handler",
+                    ),
+                    NativeWorkerRole::DriverTurn(_) => (
+                        &mut worker.supervisor,
+                        b"driver-turn-supervisor-owner",
+                        b"driver-turn-fault-handler",
+                    ),
+                    NativeWorkerRole::Diagnostic =>
+                        return Err(ProbeFailure::at(b"supervisor-role", 0)),
+                };
+            *owner = Some(if let NativeWorkerRole::DriverTurn(_) = role {
+                let cell = cell_supervisor.ok_or(ProbeFailure::at(b"supervisor-cell", 0))?;
+                NativeSupervisorProbe::try_new_boxed_for_slot(cell)?
+            } else {
+                let supervisor_slot = role.supervisor_slot()
+                    .ok_or(ProbeFailure::at(b"supervisor-slot", 0))?;
+                NativeSupervisorProbe::try_new_boxed_for_worker(supervisor_slot)?
+            });
+            let supervisor = owner.as_mut().ok_or(ProbeFailure::at(owner_stage, 0))?;
             let fault_endpoint = unsafe { supervisor.prepare(tcb, reply)? };
             checked(handler_stage, unsafe {
                 tcb_set_space_r(tcb, fault_endpoint, 0, 0)

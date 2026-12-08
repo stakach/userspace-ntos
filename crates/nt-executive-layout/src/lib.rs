@@ -200,11 +200,14 @@ pub mod root {
         pub guard: Region,
         pub stack: Region,
         pub ipc: Region,
+        /// The member's fault supervisor (#382 step 2a): its own guarded stack and IPC page.
+        pub supervisor: ExecutorWorkerSlot,
         /// The executor's rewindable transient allocation lane, carved downward from its end.
         pub transient: Region,
     }
 
-    /// Cell layout: guard page, 256 KiB stack, unmapped page, IPC page, unmapped page, then
+    /// Cell layout: guard page, 256 KiB stack, unmapped page, IPC page, then the supervisor's
+    /// unmapped guard page, its stack, an unmapped page, its IPC page, an unmapped page, and
     /// the transient lane to the end of the cell.
     pub const fn driver_turn_executor_slot(index: usize) -> Option<DriverTurnExecutorSlot> {
         if index >= DRIVER_TURN_EXECUTOR_SLOTS {
@@ -213,13 +216,29 @@ pub mod root {
         let base = DRIVER_TURN_EXECUTORS.base + index as u64 * DRIVER_TURN_EXECUTOR_STRIDE;
         let stack = Region::new("driver-turn executor stack", base + PAGE, DRIVER_TURN_STACK);
         let ipc = Region::new("driver-turn executor IPC", stack.end() + PAGE, PAGE);
+        let supervisor_guard = Region::new("driver-turn supervisor guard", ipc.end(), PAGE);
+        let supervisor_stack = Region::new(
+            "driver-turn supervisor stack",
+            supervisor_guard.end(),
+            EXECUTOR_FAULT_SUPERVISOR.stack.len,
+        );
+        let supervisor_ipc = Region::new(
+            "driver-turn supervisor IPC",
+            supervisor_stack.end() + PAGE,
+            PAGE,
+        );
         Some(DriverTurnExecutorSlot {
             guard: Region::new("driver-turn executor guard", base, PAGE),
             stack,
             ipc,
+            supervisor: ExecutorWorkerSlot {
+                guard: supervisor_guard,
+                stack: supervisor_stack,
+                ipc: supervisor_ipc,
+            },
             transient: Region::spanning(
                 "driver-turn executor transient lane",
-                ipc.end() + PAGE,
+                supervisor_ipc.end() + PAGE,
                 base + DRIVER_TURN_EXECUTOR_STRIDE,
             ),
         })

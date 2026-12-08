@@ -29,7 +29,7 @@
 //! This file is declared from `service_sec_image.rs`, like the other hoisted loop files.
 
 use super::*;
-use crate::executor::local;
+use crate::executor::{local, parked_turn_publisher};
 
 /// A queued-callback turn is its queue claim's exact selector. Like the AddDevice turn, an
 /// unrelated Call runs or returns to its own row (#382), and the parked provider's lane
@@ -46,10 +46,10 @@ pub(crate) struct ParkedTurnSnapshot {
 }
 
 pub(crate) fn parked_turn_snapshot() -> ParkedTurnSnapshot {
-    let signals = &local().parked_turns;
+    let signals = local().parked_turns;
     ParkedTurnSnapshot {
-        add_device_exclusive: signals.add_device_exclusive.load(Ordering::Acquire),
-        queued_callback_exclusive: signals.queued_callback_exclusive.load(Ordering::Acquire),
+        add_device_exclusive: signals.add_device_exclusive(),
+        queued_callback_exclusive: signals.queued_callback_exclusive(),
     }
 }
 
@@ -77,15 +77,14 @@ pub(crate) struct StartAdmissionDrive {
 
 impl StartAdmissionDrive {
     pub(crate) fn enter(turn_owner: bool) -> Self {
-        let enclosing = local().parked_turns.add_device_owner_drive
-            .swap(turn_owner, Ordering::AcqRel);
+        let enclosing = parked_turn_publisher().swap_add_device_owner_drive(turn_owner);
         Self { enclosing }
     }
 }
 
 impl Drop for StartAdmissionDrive {
     fn drop(&mut self) {
-        local().parked_turns.add_device_owner_drive.store(self.enclosing, Ordering::Release);
+        parked_turn_publisher().restore_add_device_owner_drive(self.enclosing);
     }
 }
 
@@ -93,30 +92,27 @@ impl Drop for StartAdmissionDrive {
 /// an AddDevice turn is parked, only the turn owner's drive starts a devnode. Every other
 /// START stays unentered in its batch, and the turn's release redrives it.
 pub(crate) fn start_device_admission() -> nt_driver_start::StartDeviceAdmission {
-    let signals = &local().parked_turns;
+    let signals = local().parked_turns;
     let admission = nt_driver_start::start_device_admission(
-        signals.add_device_exclusive.load(Ordering::Acquire),
-        signals.add_device_owner_drive.load(Ordering::Acquire),
+        signals.add_device_exclusive(),
+        signals.add_device_owner_drive(),
     );
     if admission == nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn {
-        signals.start_deferred.store(true, Ordering::Release);
+        parked_turn_publisher().defer_start();
     }
     admission
 }
 
 /// Whether a START deferred behind the AddDevice turn is admissible again: work ready now.
 pub(super) fn deferred_start_ready() -> bool {
-    let signals = &local().parked_turns;
-    !signals.add_device_exclusive.load(Ordering::Acquire)
-        && signals.start_deferred.load(Ordering::Acquire)
+    let signals = local().parked_turns;
+    !signals.add_device_exclusive() && signals.start_deferred()
 }
 
 /// Consume the wake of a START deferred behind the AddDevice turn, once that turn is gone.
 /// The root then redrives its batches before it waits for another event.
 pub(super) fn take_deferred_start_wake() -> bool {
-    let signals = &local().parked_turns;
-    !signals.add_device_exclusive.load(Ordering::Acquire)
-        && signals.start_deferred.swap(false, Ordering::AcqRel)
+    !local().parked_turns.add_device_exclusive() && parked_turn_publisher().take_start_deferred()
 }
 
 /// The root's parked turns. Every change to a turn, its wake record or a fence goes through
@@ -212,22 +208,19 @@ impl ParkedTurns {
     }
 
     fn publish_add_device(&self) {
-        local().parked_turns.add_device_exclusive
-            .store(self.add_device.is_some(), Ordering::Release);
+        parked_turn_publisher().set_add_device_exclusive(self.add_device.is_some());
     }
 
     fn push_queued_callback(&mut self, turn: QueuedCallbackSelector) {
         self.queued_callbacks.push(turn);
-        local().parked_turns.queued_callback_exclusive.store(true, Ordering::Release);
+        parked_turn_publisher().set_queued_callback_exclusive(true);
     }
 }
 
 /// Count a Call a parked queued-callback turn admitted (#382). The total saturates; its receipt
 /// is bounded to the first eight admissions, then powers of two.
 pub(super) fn note_queued_callback_turn_admission() {
-    let word = &local().parked_turns.queued_callback_admitted;
-    let admitted = word.load(Ordering::Relaxed).saturating_add(1);
-    word.store(admitted, Ordering::Relaxed);
+    let admitted = parked_turn_publisher().note_queued_callback_admitted();
     if admitted > 8 && !admitted.is_power_of_two() { return; }
     print_str(b"[queued-callback-turn] admitted=");
     print_u64(admitted);
@@ -236,7 +229,7 @@ pub(super) fn note_queued_callback_turn_admission() {
 
 /// No callback is unsettled and no turn is left: the callback no longer owns the root.
 fn lower_queued_callback_fence() {
-    local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
+    parked_turn_publisher().set_queued_callback_exclusive(false);
 }
 
 /// End the root's exclusive AddDevice turn for `owner`, or name the exit reason.

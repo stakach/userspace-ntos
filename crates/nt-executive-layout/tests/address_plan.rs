@@ -294,7 +294,16 @@ fn every_driver_turn_executor_cell_keeps_guarded_private_parts() {
         "a pump needs more than the 47 KB to reach its entry"
     );
     assert_eq!(first.ipc.base, 0x0106_1024_2000);
-    assert_eq!(first.transient.base, 0x0106_1024_4000);
+    // #382 step 2a: each member's fault supervisor has its own guarded stack and IPC page.
+    assert_eq!(first.supervisor.guard.base, 0x0106_1024_3000);
+    assert_eq!(first.supervisor.stack.base, 0x0106_1024_4000);
+    assert_eq!(
+        first.supervisor.stack.len,
+        root::EXECUTOR_FAULT_SUPERVISOR.stack.len,
+        "the supervisor's stack is the typed supervisors' size"
+    );
+    assert_eq!(first.supervisor.ipc.base, 0x0106_1024_d000);
+    assert_eq!(first.transient.base, 0x0106_1024_f000);
     assert_eq!(first.transient.end(), 0x0106_1028_0000);
     assert!(root::driver_turn_executor_slot(root::DRIVER_TURN_EXECUTOR_SLOTS).is_none());
     let mut parts = Vec::new();
@@ -303,9 +312,23 @@ fn every_driver_turn_executor_cell_keeps_guarded_private_parts() {
         // An unmapped page separates the stack from the IPC page and the IPC page from the lane.
         assert_eq!(slot.guard.end(), slot.stack.base);
         assert!(slot.ipc.base > slot.stack.end());
-        assert!(slot.transient.base > slot.ipc.end());
+        let supervisor = slot.supervisor;
+        assert_eq!(
+            supervisor.guard.base,
+            slot.ipc.end(),
+            "the supervisor's guard is unmapped"
+        );
+        assert_eq!(supervisor.guard.end(), supervisor.stack.base);
+        assert!(supervisor.ipc.base > supervisor.stack.end());
+        assert!(slot.transient.base > supervisor.ipc.end());
         assert!(slot.transient.end() <= root::DRIVER_TURN_EXECUTORS.end());
-        for part in [slot.stack, slot.ipc, slot.transient] {
+        for part in [
+            slot.stack,
+            slot.ipc,
+            supervisor.stack,
+            supervisor.ipc,
+            slot.transient,
+        ] {
             assert_eq!(part.base % PAGE, 0);
             assert_eq!(part.len % PAGE, 0);
         }
@@ -315,7 +338,16 @@ fn every_driver_turn_executor_cell_keeps_guarded_private_parts() {
         ));
         assert!(!root::in_driver_turn_transient_lane(slot.ipc.base));
         assert!(!root::in_driver_turn_transient_lane(slot.stack.end() - 8));
-        parts.extend([slot.guard, slot.stack, slot.ipc, slot.transient]);
+        assert!(!root::in_driver_turn_transient_lane(supervisor.ipc.base));
+        parts.extend([
+            slot.guard,
+            slot.stack,
+            slot.ipc,
+            supervisor.guard,
+            supervisor.stack,
+            supervisor.ipc,
+            slot.transient,
+        ]);
     }
     assert_disjoint("driver-turn executor cells", &parts);
     assert!(!root::in_driver_turn_transient_lane(

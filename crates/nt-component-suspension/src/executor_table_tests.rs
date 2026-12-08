@@ -1506,3 +1506,6 @@ fn a_wait_advance_refuses_stale_foreign_and_wrong_generation_witnesses() {
     }
     assert_eq!(root.turn(Routed(parked), Idle), executor);
 }
+
+#[path = "executor_turn_job_tests.rs"]
+mod turn_job;
