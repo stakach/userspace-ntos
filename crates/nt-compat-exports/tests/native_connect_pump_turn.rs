@@ -266,3 +266,18 @@ fn every_ended_member_turn_observes_its_slots_stack_high_water() {
     );
     assert_eq!(POOL.matches("[executor-stack] slot/high-water=").count(), 1);
 }
+
+/// #382 S3c: once the census run is admitted, every refusal keeps it with the member. A `?`
+/// there would drop the run, and root's only run token with it.
+#[test]
+fn an_admitted_census_run_is_never_dropped() {
+    let census = POOL
+        .split_once("let token = self.root.take().ok_or(at(b\"census-root-token\"))?;")
+        .expect("census admission")
+        .1
+        .split_once("\n    }\n")
+        .expect("end of census")
+        .0;
+    let early = census.split_once("let result = match").expect("terminal").0;
+    assert!(!early.contains(")?;"), "no early return drops the admitted run:\n{early}");
+}
