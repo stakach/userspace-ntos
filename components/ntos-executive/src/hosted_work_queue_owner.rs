@@ -376,6 +376,12 @@ pub(super) unsafe fn pending(index: usize) -> bool {
 /// Whether the drain may claim this provider lane's next entry. A quarantined row fences only
 /// its own lane; a row that still owns the root makes the whole drain yield to it.
 pub(super) unsafe fn lane_admission(index: usize) -> QueuedCallbackLaneAdmission {
+    // A quarantined CONNECT pump holds this exact port lane for good (#382 S3c).
+    if instance(index).and_then(instance_domain_identity).is_some_and(|domain| {
+        crate::driver_launch::connect_port_lane_quarantined(index, domain)
+    }) {
+        return QueuedCallbackLaneAdmission::Fenced;
+    }
     let rows = &*core::ptr::addr_of!(CLAIMS);
     let row = rows.get(index).and_then(Option::as_ref);
     queued_callback_lane_admission(row.map(|row| row.continuation.occupancy()),

@@ -128,3 +128,21 @@ fn the_terminal_returns_through_the_outer_token_and_continues_first() {
         "if matches!(continuation.pending, PendingComponentDispatch::GuiCopyout(_)) && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::ContinueAndRepark(_) | SharedReturn::Repark(_))))"
     ));
 }
+
+/// KVM evidence: a GUI copyout admitted to the root inside a callback is the one new runtime
+/// path, so each admission leaves a bounded receipt naming its lane, token and dispatch.
+#[test]
+fn a_tokened_root_gui_admission_leaves_a_bounded_receipt() {
+    let handoff = body(SERVICE, "unsafe fn admit_pending_win32k_dispatch(");
+    let park = handoff.find("trace_win32k_handoff_refusal(b\"ordinary-gui-root-park\");").unwrap();
+    let receipt = handoff[park..]
+        .find("trace_gui_copyout_nested_admit(&pending);")
+        .expect("receipt after the successful park");
+    assert!(handoff[park + receipt..].find("parked: true").is_some());
+    let trace = body(SERVICE, "unsafe fn trace_gui_copyout_nested_admit(");
+    assert!(trace.contains("let Some(token) = pending.callback_token else { return; };"));
+    assert!(trace.contains("GUI_COPYOUT_NESTED_ADMIT_TRACES.fetch_add(1, Ordering::Relaxed) >= 64"));
+    assert!(trace.contains("[gui-copyout-nested-admit] lane="));
+    assert!(trace.contains(" token="));
+    assert!(trace.contains(" dispatch="));
+}

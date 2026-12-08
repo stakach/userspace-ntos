@@ -46,6 +46,80 @@ struct PortTerminalCandidate {
     completed: Option<IrpId>,
 }
 
+/// Why a Hook source holding a consumed File return was quarantined (#382 S3c). The File row
+/// retired with the take, so the source alone owns that return, for good.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HookSourceCause {
+    /// The source could not record the File row's retirement receipt.
+    RetirementUnrecorded,
+    /// The return is not the exact terminal the source observed.
+    ReturnMismatch,
+    /// The source terminal's publication had an uncertain native effect.
+    PublishUncertain,
+    /// The dispatch yielded with no File row to hold it; `unowned_yield` keeps its owners.
+    UnownedYield,
+}
+
+impl HookSourceCause {
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::RetirementUnrecorded => b"retirement-unrecorded",
+            Self::ReturnMismatch => b"return-mismatch",
+            Self::PublishUncertain => b"publish-uncertain",
+            Self::UnownedYield => b"unowned-yield",
+        }
+    }
+}
+
+/// A quarantined Hook source's cause and the consumed return it keeps, if any.
+struct HookSourceQuarantine {
+    cause: HookSourceCause,
+    held: Option<hosted_file_owners::DispatchResult>,
+}
+
+/// The one transition into a quarantined Hook source: it keeps the consumed return and emits a
+/// bounded receipt. No predicate counts the source again, and no redrive advances it.
+fn quarantine_hook_source(
+    quarantine: &mut Option<HookSourceQuarantine>,
+    owner_id: u64,
+    irp: u64,
+    cause: HookSourceCause,
+    held: Option<hosted_file_owners::DispatchResult>,
+) {
+    if quarantine.is_some() {
+        // A second cause never replaces the first; any further return is kept with it.
+        if let Some(held) = held { settlement_fault::retain_orphan(held); }
+        return;
+    }
+    let kept = quarantine.insert(HookSourceQuarantine { cause, held });
+    static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 32 { return; }
+    print_str(b"[hook-source-quarantine] owner=");
+    print_u64(owner_id);
+    print_str(b" irp=");
+    print_hex64(irp);
+    print_str(b" cause=");
+    print_str(kept.cause.name());
+    print_str(b" held=");
+    print_u64(u64::from(kept.held.is_some()));
+    print_str(b"\n");
+}
+
+/// The retired File IRP of a taken Hook return that is exactly the zero-information terminal
+/// its source observed, or `None` for any other return.
+fn exact_hook_terminal(
+    returned: &hosted_file_owners::DispatchResult,
+    status: nt_status::NtStatus,
+    input: &[u8],
+) -> Option<IrpId> {
+    match returned {
+        hosted_file_owners::DispatchResult::Returned {
+            irp_id, status: returned_status, information: 0, buffers, ..
+        } if *returned_status == status && buffers.input() == input => Some(*irp_id),
+        _ => None,
+    }
+}
+
 struct PortSource {
     source: hosted_input_hook_dispatch::HookWork,
     instance: DriverInstance,
@@ -68,6 +142,7 @@ struct PortSource {
     published: bool,
     blocked: bool,
     source_retired: bool,
+    quarantine: Option<HookSourceQuarantine>,
 }
 
 struct ClassSource {
@@ -98,6 +173,7 @@ struct ClassSource {
     canonical_acknowledged: bool,
     pin_released: bool,
     source_released: bool,
+    quarantine: Option<HookSourceQuarantine>,
 }
 
 static mut ACTIVE_CLASS_DISPATCH: Vec<ActiveClassDispatch> = Vec::new();
@@ -539,6 +615,7 @@ unsafe fn dispatch_class_lower(
         returned_terminal: None,
         terminal_status: None, published: false,
         canonical_acknowledged: false, pin_released: false, source_released: false,
+        quarantine: None,
     }));
     super::mark_hook_class_source_completion_probe(irp);
     None
@@ -584,7 +661,7 @@ unsafe fn dispatch_port_source(
         class_alias: None, unowned_yield: None,
         terminal_candidate: None, terminal_observed: None,
         terminal_status: None, published: false,
-        blocked: false, source_retired: false,
+        blocked: false, source_retired: false, quarantine: None,
     }));
     super::mark_hook_source_completion_probe(irp);
     None
@@ -645,7 +722,7 @@ unsafe fn class_terminal(
 }
 
 unsafe fn advance_class_source(work: &mut ClassSource) {
-    if work.published { return; }
+    if work.published || work.quarantine.is_some() { return; }
     if !work.entered {
         if hosted_reverse_class_projection::validate(work.owner_id).is_err()
             || hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
@@ -704,6 +781,9 @@ unsafe fn advance_class_source(work: &mut ClassSource) {
             }
             Err(failure @ hosted_file_owners::HookDispatchFailure::UnownedYield { .. }) => {
                 work.unowned_yield = Some(failure);
+                // No pump key: nothing can redrive it, so it holds only this source.
+                quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                    HookSourceCause::UnownedYield, None);
                 return;
             }
             Ok(_) => return,
@@ -739,16 +819,18 @@ unsafe fn advance_class_source(work: &mut ClassSource) {
                             irp_id, key, work.owner_id, work.port_device.device_id(),
                         ).is_err()
                     { return; }
-                    let Ok(Some(hosted_file_owners::DispatchResult::Returned {
-                        status, information: 0, buffers, ..
-                    })) = hosted_file_owners::take_returned_hook_pump(
+                    let Ok(Some(returned)) = hosted_file_owners::take_returned_hook_pump(
                         irp_id, key, work.owner_id, work.port_device.device_id(),
                     ) else { return; };
-                    let (updated, _) = buffers.into_parts();
+                    // The File row retired with the take: from here the source owns it.
                     work.pump_return_consumed = true;
-                    if status != candidate.status
-                        || updated.as_slice() != &candidate.updated[..work.input_length]
-                    { return; }
+                    if exact_hook_terminal(&returned, candidate.status,
+                        &candidate.updated[..work.input_length]).is_none()
+                    {
+                        quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                            HookSourceCause::ReturnMismatch, Some(returned));
+                        return;
+                    }
                     work.pump_key = None;
                     work.canonical_acknowledged = true;
                 }
@@ -849,19 +931,23 @@ unsafe fn advance_port_terminal(work: &mut PortSource) {
         if hosted_file_owners::mark_returned_hook_pump_observed(
             irp_id, key, work.owner_id, work.source.class_target_registration().device_id(),
         ).is_err() { return; }
-        let Ok(Some(hosted_file_owners::DispatchResult::Returned {
-            irp_id: retired_irp, status: returned_status, information: 0, buffers, ..
-        })) = hosted_file_owners::take_returned_hook_pump(
+        let Ok(Some(returned)) = hosted_file_owners::take_returned_hook_pump(
             irp_id, key, work.owner_id, work.source.class_target_registration().device_id(),
         ) else { return; };
+        // The File row retired with the take: from here the source owns its return.
+        work.pump_return_consumed = true;
+        let Some(retired_irp) =
+            exact_hook_terminal(&returned, status, &candidate.updated[..work.input_length])
+        else {
+            work.blocked = true;
+            quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                HookSourceCause::ReturnMismatch, Some(returned));
+            return;
+        };
         if !work.source.record_returned_file_retirement(retired_irp) {
             work.blocked = true;
-            return;
-        }
-        let (updated, _) = buffers.into_parts();
-        work.pump_return_consumed = true;
-        if returned_status != status || updated.as_slice() != &candidate.updated[..work.input_length] {
-            work.blocked = true;
+            quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                HookSourceCause::RetirementUnrecorded, Some(returned));
             return;
         }
         work.pump_key = None;
@@ -872,6 +958,11 @@ unsafe fn advance_port_terminal(work: &mut PortSource) {
         // native write or deferred-free arm is indeterminate and must never be replayed.
         work.blocked = !work.source.terminal_publication_retryable();
         trace_port_source(31, work, u64::from(work.blocked));
+        if work.blocked && work.pump_return_consumed {
+            // Its consumed return can never be published: it holds only this source.
+            quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                HookSourceCause::PublishUncertain, None);
+        }
         return;
     }
     work.terminal_status = Some(status);
@@ -879,7 +970,7 @@ unsafe fn advance_port_terminal(work: &mut PortSource) {
 }
 
 unsafe fn advance_port_source(work: &mut PortSource) {
-    if work.published || work.blocked { return; }
+    if work.published || work.blocked || work.quarantine.is_some() { return; }
     if !work.entered {
         // Construct and authenticate a separate class worker before committing the HOOK source
         // sequence. Kbdclass's primary AddDevice thread still owns its parked request bank.
@@ -975,6 +1066,9 @@ unsafe fn advance_port_source(work: &mut PortSource) {
                     status.raw() as u32 as u64, 0);
                 work.unowned_yield = Some(failure);
                 work.blocked = true;
+                // No pump key: nothing can redrive it, so it holds only this source.
+                quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                    HookSourceCause::UnownedYield, None);
                 return;
             }
             Ok(hosted_file_owners::HookDispatchResult::Returned(
@@ -1190,20 +1284,66 @@ fn returned_hook_state(
         .ok().or(Some(hosted_file_owners::HookPumpState::Blocked))
 }
 
-/// A returned exact Hook terminal is ready for its redrive, and a lost one fences the outer
-/// CONNECT. A blocked row's pump is quarantined (#382 S3b): no redrive can advance it, so it is
-/// not ready, and the root does not wait on it.
+/// A returned exact Hook terminal is ready for its redrive. A blocked row's pump is quarantined
+/// (#382 S3b) and a lost row is a named stop (#382 S3c): no redrive can advance either, so
+/// neither is ready, and the root does not wait on it.
 fn returned_hook_pump_ready_for(
     irp_id: Option<IrpId>, key: Option<ExternalFileIrpPumpKey>, owner_id: u64,
     device: nt_io_manager::DeviceId,
 ) -> bool {
     let (Some(irp_id), Some(key)) = (irp_id, key) else { return false; };
     matches!(hosted_file_owners::hook_pump_state(irp_id, key, owner_id, device),
-        Ok(hosted_file_owners::HookPumpState::Returned) | Err(_))
+        Ok(hosted_file_owners::HookPumpState::Returned))
 }
 
-/// Only a returned or lost exact Hook terminal fences the outer CONNECT here; a quarantined one
-/// does not (#382 S3b). A real
+/// An unconsumed Hook pump whose exact File row is gone (#382 S3c). The source takes its
+/// return before any check, so only a broken owner invariant loses the row: no redrive can
+/// advance the source and nothing will ever wake it.
+fn hook_pump_row_lost(
+    irp_id: Option<IrpId>, key: Option<ExternalFileIrpPumpKey>, owner_id: u64,
+    device: nt_io_manager::DeviceId,
+) -> bool {
+    let (Some(irp_id), Some(key)) = (irp_id, key) else { return false; };
+    hosted_file_owners::hook_pump_state(irp_id, key, owner_id, device).is_err()
+}
+
+/// A Hook source above `floor` whose pump row is lost is the root's broken invariant: its
+/// bounded receipt, then the fault that stops the loop by name.
+pub(super) fn lost_hook_pump_after(floor: u64) -> Option<hosted_file_owners::FilePumpFault> {
+    let (owner, irp, row) = lost_hook_pump_source_after(floor)?;
+    let fault = hosted_file_owners::FilePumpFault::HookRowLost;
+    static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        print_str(b"[hook-pump-fault] owner=");
+        print_u64(owner);
+        print_str(b" irp=");
+        print_hex64(irp);
+        print_str(b" row=");
+        print_u64(row);
+        print_str(b" reason=");
+        print_str(fault.reason());
+        print_str(b"\n");
+    }
+    Some(fault)
+}
+
+/// The first Hook source above `floor` whose pump row is lost: `(owner, irp, row)`.
+fn lost_hook_pump_source_after(floor: u64) -> Option<(u64, u64, u64)> {
+    class_sources().iter().find(|row| source_after_floor(row.file_owner_row_id, floor)
+        && row.quarantine.is_none() && !row.pump_return_consumed
+        && hook_pump_row_lost(row.pending, row.pump_key, row.owner_id,
+            row.port_device.device_id()))
+        .map(|row| (row.owner_id, row.irp, row.file_owner_row_id.unwrap_or(0)))
+    .or_else(|| port_sources().iter().find(|row| source_after_floor(row.file_owner_row_id, floor)
+        && row.quarantine.is_none() && !row.pump_return_consumed
+        && hook_pump_row_lost(row.pending, row.pump_key, row.owner_id,
+            row.source.class_target_registration().device_id()))
+        .map(|row| (row.owner_id, row.irp, row.file_owner_row_id.unwrap_or(0))))
+}
+
+/// Only a returned exact Hook terminal, or a consumed one not yet published, fences the outer
+/// CONNECT here. A quarantined source does not (#382 S3b, S3c), nor does an unowned yield,
+/// which quarantines its source. A real
 /// provider Pending is handled by the ordinary completion path after the pump has returned.
 pub(super) fn returned_hook_pump_ready() -> bool {
     returned_hook_pump_ready_after(0)
@@ -1213,13 +1353,13 @@ pub(super) fn returned_hook_pump_ready() -> bool {
 /// boundary. The retained row ID remains available after the File row retires.
 pub(super) fn returned_hook_pump_ready_after(floor: u64) -> bool {
     class_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-        && (row.unowned_yield.is_some()
-            || row.pump_return_consumed && !row.published
+        && row.quarantine.is_none()
+        && (row.pump_return_consumed && !row.published
             || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
                 row.port_device.device_id())))
     || port_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-        && (row.unowned_yield.is_some()
-            || row.pump_return_consumed && !row.published
+        && row.quarantine.is_none()
+        && (row.pump_return_consumed && !row.published
             || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
                 row.source.class_target_registration().device_id())))
 }
@@ -1236,9 +1376,9 @@ pub(super) fn hook_source_unsettled() -> bool {
 
 pub(super) fn hook_source_unsettled_after(floor: u64) -> bool {
     class_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-        && row.pump_return_consumed && !row.published)
+        && row.quarantine.is_none() && row.pump_return_consumed && !row.published)
         || port_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-            && row.pump_return_consumed && !row.published)
+            && row.quarantine.is_none() && row.pump_return_consumed && !row.published)
 }
 
 /// Advance only entered Hook work whose real File terminal is held for observation. Never
@@ -1252,7 +1392,7 @@ pub(super) unsafe fn redrive_returned_hook_pump_after(floor: u64) -> bool {
     let class_count = class_sources().len();
     for index in 0..class_count {
         let ptr = class_sources()[index].as_mut() as *mut ClassSource;
-        if source_after_floor((*ptr).file_owner_row_id, floor)
+        if source_after_floor((*ptr).file_owner_row_id, floor) && (*ptr).quarantine.is_none()
             && ((*ptr).pump_return_consumed && !(*ptr).published
                 || returned_hook_state((*ptr).pending, (*ptr).pump_key, (*ptr).owner_id,
                     (*ptr).port_device.device_id()) == Some(hosted_file_owners::HookPumpState::Returned))
@@ -1275,7 +1415,7 @@ pub(super) unsafe fn redrive_returned_hook_pump_after(floor: u64) -> bool {
                 (*ptr).pending.map_or(0, |id| id.raw()), (*ptr).pump_key.is_some(),
                 u64::from((*ptr).pump_return_consumed), u64::from((*ptr).published));
         }
-        if source_after_floor((*ptr).file_owner_row_id, floor)
+        if source_after_floor((*ptr).file_owner_row_id, floor) && (*ptr).quarantine.is_none()
             && ((*ptr).pump_return_consumed && !(*ptr).published
                 || returned_hook_state((*ptr).pending, (*ptr).pump_key, (*ptr).owner_id,
                     (*ptr).source.class_target_registration().device_id())

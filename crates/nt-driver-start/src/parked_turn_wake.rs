@@ -27,6 +27,8 @@ pub struct WakeEpochs {
     /// File rows that blocked: a blocked Hook pump row is quarantined and stops owning the
     /// root (#382 S3b).
     pub file_blocked: u64,
+    /// CONNECT rows quarantined: a quarantined port pump stops owning the root (#382 S3c).
+    pub connect_quarantined: u64,
     /// The identity of a CONNECT pump's empty child decision's inputs
     /// ([`local_child_identity`]).
     pub local_child: u64,
@@ -78,6 +80,8 @@ pub enum WakeSource {
     Completion,
     /// A File row blocked.
     FileBlock,
+    /// A CONNECT row's port pump was quarantined.
+    ConnectQuarantine,
     /// The turn's START budget ended with ready work left.
     Budget,
     /// A kept service pump or tail its lane replied to is drivable.
@@ -103,6 +107,7 @@ impl WakeSource {
             Self::Quarantine => b"quarantine",
             Self::Completion => b"completion",
             Self::FileBlock => b"file-block",
+            Self::ConnectQuarantine => b"connect-quarantine",
             Self::Budget => b"budget",
             Self::KeptPump => b"kept-pump",
             Self::NestedRunner => b"nested-runner",
@@ -252,6 +257,10 @@ fn advanced(seen: WakeEpochs, current: WakeEpochs) -> Option<WakeSource> {
         (
             seen.file_blocked != current.file_blocked,
             WakeSource::FileBlock,
+        ),
+        (
+            seen.connect_quarantined != current.connect_quarantined,
+            WakeSource::ConnectQuarantine,
         ),
         (
             seen.local_child != current.local_child,

@@ -1290,6 +1290,37 @@ unsafe fn deliver_mechanism_stage(
     !accepted
 }
 
+static EXTERNAL_RETIRE_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: KVM receipt for the shared action a terminal naming an external token retires with.
+fn trace_external_retire(
+    identity: TerminalIdentity,
+    pending: &PendingComponentDispatch,
+    action: Option<SharedReturn>,
+) {
+    let Some(token) = identity.external_token() else { return; };
+    if EXTERNAL_RETIRE_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[terminal-external-retire] lane=");
+    print_u64(u64::from(identity.lane().index)); print_str(b"/");
+    print_u64(identity.lane().generation);
+    print_str(b" token="); print_hex_u64(token);
+    print_str(b" pending=");
+    print_str(match pending {
+        PendingComponentDispatch::NestedRestore(_) => b"nested-restore",
+        PendingComponentDispatch::GuiCopyout(_) => b"gui-copyout",
+        PendingComponentDispatch::RootMaintenance(_) => b"root-maintenance",
+        _ => b"other",
+    });
+    print_str(b" action=");
+    print_str(match action {
+        Some(SharedReturn::Repark(_)) => b"repark",
+        Some(SharedReturn::ContinueAndRepark(_)) => b"continue-repark",
+        Some(SharedReturn::Complete) => b"complete",
+        None => b"none",
+    });
+    print_str(b"\n");
+}
+
 /// Retire one acknowledged terminal. Returns the rows retired, including the shared returns it
 /// published; the drain steps past this terminal either way.
 #[inline(never)]
@@ -1323,6 +1354,7 @@ unsafe fn retire_acknowledged(
             Some((route, dispatch, action))
         })
     };
+    trace_external_retire(identity, &continuation.pending, shared.map(|(_, _, action)| action));
     let is_shared = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .peer_route(identity.lane()).ok().flatten().is_some();
     if is_shared && shared.is_none() {
