@@ -1461,9 +1461,22 @@ pub(super) enum PortConnectPumpDrive {
     Rejected(nt_status::NtStatus),
     Yielded { irp_id: IrpId, key: ExternalFileIrpPumpKey },
     Retained,
+    /// The row quarantined the stopped pump it holds.
     Blocked,
+    /// The row refused to quarantine its own stopped pump: a broken owner invariant.
+    QuarantineRefused,
     UnownedYield(PortConnectDispatchFailure),
     UnownedReturned(ExternalFileIrpReturn),
+}
+
+/// A stopped pump's row either quarantined it for good, or refused to.
+fn port_connect_quarantine_outcome(
+    quarantined: Result<(), nt_status::NtStatus>,
+) -> PortConnectPumpDrive {
+    match quarantined {
+        Ok(()) => PortConnectPumpDrive::Blocked,
+        Err(_) => PortConnectPumpDrive::QuarantineRefused,
+    }
 }
 
 /// Resume only the receive half. The child receipt is already in the native continuation;
@@ -1475,8 +1488,9 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
     let (invocation, continuation) = match resume_dispatch_from_pump(irp_id, key) {
         Ok(owners) => owners,
         Err(status) => {
-            let _ = quarantine_dispatch_pump(irp_id, key, status, BlockCause::ResumeRefused);
-            return PortConnectPumpDrive::Blocked;
+            return port_connect_quarantine_outcome(
+                quarantine_dispatch_pump(irp_id, key, status, BlockCause::ResumeRefused),
+            );
         }
     };
     let progress = continuation.resume_after_child(invocation);
@@ -1518,12 +1532,9 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
     match suspend_dispatch_for_pump(irp_id, invocation, next_key, continuation, None) {
         Ok(()) if child_ready => PortConnectPumpDrive::Yielded { irp_id, key: next_key },
         Ok(()) if retryable => PortConnectPumpDrive::Retained,
-        Ok(()) => {
-            let _ = quarantine_dispatch_pump(
-                irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL, BlockCause::Unresumable,
-            );
-            PortConnectPumpDrive::Blocked
-        }
+        Ok(()) => port_connect_quarantine_outcome(quarantine_dispatch_pump(
+            irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL, BlockCause::Unresumable,
+        )),
         Err((status, invocation, continuation)) => {
             PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::UnownedYield {
                 status, invocation, continuation,
@@ -1569,6 +1580,8 @@ pub(crate) enum FilePumpFault {
     ReturnUnheld,
     /// A pump's return or child step had no row that could hold it.
     Orphaned(FileOrphanStage),
+    /// An unconsumed Hook source's exact pump row is gone (#382 S3c).
+    HookRowLost,
 }
 
 /// Where a generic File pump's return or child step lost its row.
@@ -1600,6 +1613,7 @@ impl FilePumpFault {
             Self::QuarantineRefused => b"file-pump-quarantine-refused",
             Self::ReturnUnheld => b"file-pump-return-unheld",
             Self::Orphaned(_) => b"file-pump-orphaned",
+            Self::HookRowLost => b"hook-pump-row-lost",
         }
     }
 }
@@ -2598,18 +2612,15 @@ fn defer_pump(
 }
 
 /// Entered native owners nothing can key or park: an impossible malformed epoch, or a row
-/// that no longer accepts the suspension. Both owners are kept and never resumed; the row is
-/// fenced as an uncertain native effect is, and its caller keeps waiting on it.
-static mut ORPHANED_PLAIN_PUMPS: Vec<(ExternalFileIrpInvocation, FileDispatchContinuation)> =
-    Vec::new();
-
+/// that no longer accepts the suspension. Both owners are kept for good and never resumed
+/// (#723): `retain_orphan` needs no storage, so keeping them cannot fail. The row is fenced as
+/// an uncertain native effect is, and its caller keeps waiting on it.
 fn orphan_plain_pump(
     irp_id: IrpId, status: nt_status::NtStatus,
     invocation: ExternalFileIrpInvocation, continuation: FileDispatchContinuation,
 ) -> DispatchResult {
     trace_plain_pump(b"orphaned", irp_id);
-    let orphans = unsafe { &mut *core::ptr::addr_of_mut!(ORPHANED_PLAIN_PUMPS) };
-    if orphans.try_reserve(1).is_ok() { orphans.push((invocation, continuation)); }
+    retain_orphan((invocation, continuation));
     if let Some(id) = find(irp_id) {
         block_row(id, status, BlockCause::PlainPumpOrphaned);
     }
@@ -2691,6 +2702,8 @@ fn take_plain_refusal(irp_id: IrpId) -> Option<nt_status::NtStatus> {
 /// Root boundary only: continue each ordinary row's kept pump once (#420). A return stays in
 /// the row for its caller; a no-effect refusal keeps the pump; an uncertain one is fenced.
 pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
+    // The root's records disagree: nothing more is driven before the loop stops (#723).
+    if plain_pump_fault().is_some() { return 0; }
     redrive_plain_child_step_orphans();
     // A failed exact deposit still owns a completed child observation. Do not run any
     // other plain child or parent while that receipt is outside its File row.
@@ -2722,6 +2735,9 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
             // Its prior one-use observation is still retained outside the row.
             continue;
         }
+        // A refused resume's record has its storage before the resume can produce it, so
+        // the record is never lost (#723).
+        if (*core::ptr::addr_of_mut!(PLAIN_REFUSALS)).try_reserve(1).is_err() { continue; }
         let child_ready = suspended_pump_child_ready(irp_id, key);
         if child_ready {
             // Reserve the fallback owner before entering child effects. A no-ready step
@@ -2753,29 +2769,77 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
             }
         }
         drop(scope_guard);
-        match drive {
-            PortConnectPumpDrive::Returned(_) => {
-                trace_plain_pump(b"returned", irp_id);
-                progressed += 1;
-            }
-            PortConnectPumpDrive::Retained | PortConnectPumpDrive::Yielded { .. } => {}
-            PortConnectPumpDrive::Blocked => trace_plain_pump(b"fenced", irp_id),
-            PortConnectPumpDrive::Rejected(status) => {
-                let refusals = &mut *core::ptr::addr_of_mut!(PLAIN_REFUSALS);
-                if refusals.try_reserve(1).is_ok() { refusals.push((irp_id, status)); }
-                progressed += 1;
-            }
-            PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::UnownedYield {
-                status, invocation, continuation,
-            }) => { let _ = orphan_plain_pump(irp_id, status, invocation, continuation); }
-            PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::Status(_))
-            | PortConnectPumpDrive::UnownedReturned(_) => trace_plain_pump(b"unowned", irp_id),
-        }
+        if settle_plain_drive(irp_id, drive) { progressed += 1; }
         // A child can publish newer File work. Give that work its own root turn before
         // selecting another child from the previous snapshot of retained parents.
         if child_ready { break; }
     }
     progressed
+}
+
+/// Settle one resumed plain pump's drive. `true` is progress the caller can collect.
+fn settle_plain_drive(irp_id: IrpId, drive: PortConnectPumpDrive) -> bool {
+    match drive {
+        PortConnectPumpDrive::Returned(_) => {
+            trace_plain_pump(b"returned", irp_id);
+            true
+        }
+        PortConnectPumpDrive::Retained | PortConnectPumpDrive::Yielded { .. } => false,
+        PortConnectPumpDrive::Blocked => {
+            trace_plain_pump(b"fenced", irp_id);
+            false
+        }
+        PortConnectPumpDrive::QuarantineRefused => {
+            trace_plain_pump(b"quarantine-refused", irp_id);
+            false
+        }
+        PortConnectPumpDrive::Rejected(status) => {
+            // The redrive reserved this record's storage before the resume.
+            unsafe { (*core::ptr::addr_of_mut!(PLAIN_REFUSALS)).push((irp_id, status)); }
+            true
+        }
+        PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::UnownedYield {
+            status, invocation, continuation,
+        }) => {
+            let _ = orphan_plain_pump(irp_id, status, invocation, continuation);
+            false
+        }
+        PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::Status(_)) => {
+            trace_plain_pump(b"unowned", irp_id);
+            false
+        }
+        // The manager's return outlived its File row: the root's own records disagree. The
+        // return and its buffers are kept for good and the loop stops by name (#723).
+        PortConnectPumpDrive::UnownedReturned(returned) => {
+            retain_orphan(returned);
+            latch_plain_pump_fault(irp_id, FilePumpFault::Orphaned(FileOrphanStage::Return));
+            false
+        }
+    }
+}
+
+/// A plain pump's broken root invariant, latched until the loop stops under its name.
+static mut PLAIN_PUMP_FAULT: Option<FilePumpFault> = None;
+
+pub(super) fn plain_pump_fault() -> Option<FilePumpFault> {
+    unsafe { *core::ptr::addr_of!(PLAIN_PUMP_FAULT) }
+}
+
+/// Latch the first plain pump fault and emit its bounded receipt.
+fn latch_plain_pump_fault(irp_id: IrpId, fault: FilePumpFault) {
+    let latched = unsafe { &mut *core::ptr::addr_of_mut!(PLAIN_PUMP_FAULT) };
+    if latched.is_none() { *latched = Some(fault); }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    print_str(b"[file-plain-pump-fault] irp=0x");
+    print_hex_u64(irp_id.raw());
+    print_str(b" reason=");
+    print_str(fault.reason());
+    if let FilePumpFault::Orphaned(stage) = fault {
+        print_str(b" stage=");
+        print_str(stage.name());
+    }
+    print_str(b"\n");
 }
 
 pub(super) fn dispatch_port_connect(

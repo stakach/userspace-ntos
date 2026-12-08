@@ -5,6 +5,8 @@
 //! return is never treated as completion, and neither the source nor port IRP can be replayed.
 
 use super::*;
+use super::settlement_fault::retain_orphan;
+use super::hosted_connect_occupancy::ConnectPumpOccupancy;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -34,16 +36,136 @@ struct Work {
     sequence: I8042ConnectHookSequence,
     caller: nt_process::native_handle::NativeHandleCaller,
     provider_entered: bool,
-    blocked: bool,
+    /// Why the row stopped, set only by [`block_work`]. Every selector skips a blocked row.
+    block: Option<WorkBlock>,
+    /// The exact witness of a quarantined port pump, recorded once by
+    /// [`note_connect_row_quarantined`].
+    quarantine: Option<ConnectRowQuarantine>,
     source_acknowledged: bool,
     port_acknowledged: bool,
 }
 
+/// Why a CONNECT Work row stopped (#382 S3c). Only a reply-unconfirmed row can resume: its
+/// exact source arm reconciles the Reply. Every other block keeps the row's owners for good.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkBlock {
+    /// The port pump stopped with an uncertain handoff and keeps every owner.
+    PumpQuarantined,
+    /// The Pending source reply was not confirmed; the source arm reconciles it.
+    ReplyUnconfirmed,
+    /// The retained class source failed validation before provider entry.
+    SourceInvalid,
+    /// The source refused its entry into the provider projection.
+    EntryRefused,
+    /// The reverse owner refused provider entry.
+    ProviderEntryRefused,
+    /// The source terminal's completion preparation is uncertain.
+    PreparationUncertain,
+}
+
+impl WorkBlock {
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::PumpQuarantined => b"pump-quarantined",
+            Self::ReplyUnconfirmed => b"reply-unconfirmed",
+            Self::SourceInvalid => b"source-invalid",
+            Self::EntryRefused => b"entry-refused",
+            Self::ProviderEntryRefused => b"provider-entry-refused",
+            Self::PreparationUncertain => b"preparation-uncertain",
+        }
+    }
+}
+
+/// The one transition into a blocked Work row. A reconcilable reply-unconfirmed block never
+/// replaces a permanent one.
+fn block_work(work: &mut Work, cause: WorkBlock) {
+    if work.block.is_some_and(|held| held != WorkBlock::ReplyUnconfirmed) {
+        return;
+    }
+    work.block = Some(cause);
+    trace_work_blocked(work, cause);
+}
+
+fn trace_work_blocked(work: &Work, cause: WorkBlock) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    print_str(b"[connect-work-blocked] irp=");
+    print_hex64(work.source.source_irp_address());
+    print_str(b" owner=");
+    print_u64(work.reverse_owner_id);
+    print_str(b" cause=");
+    print_str(cause.name());
+    print_str(b"\n");
+}
+
+/// The exact identity a quarantined CONNECT row keeps for good (#382 S3c): its slot, its
+/// reverse owner and class source, the port pump it stopped, and the source origin's dispatch
+/// and Reply that stay unissued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConnectRowQuarantine {
+    row_index: usize,
+    reverse_owner_id: u64,
+    source_irp: u64,
+    irp_id: Option<nt_io_manager::IrpId>,
+    key: Option<nt_io_manager::detached_file_irp::ExternalFileIrpPumpKey>,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    cause: hosted_input_connect_dispatch::ConnectQuarantineCause,
+}
+
+/// CONNECT rows quarantined, ever: an epoch a parked root turn compares (#382 S3c).
+static CONNECT_ROWS_QUARANTINED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn connect_row_quarantine_epoch() -> u64 {
+    CONNECT_ROWS_QUARANTINED.load(Ordering::Acquire)
+}
+
+/// The one Work-level record of a quarantined port pump: it stores the exact witness, blocks
+/// the row, emits the bounded receipt and advances the epoch parked turns compare.
+fn note_connect_row_quarantined(
+    row_index: usize,
+    work: &mut Work,
+    cause: hosted_input_connect_dispatch::ConnectQuarantineCause,
+) {
+    let (irp_id, key) = work.port.quarantined_irp();
+    let origin = work.source.origin();
+    let quarantine = ConnectRowQuarantine {
+        row_index,
+        reverse_owner_id: work.reverse_owner_id,
+        source_irp: work.source.source_irp_address(),
+        irp_id,
+        key,
+        dispatch: origin.dispatch,
+        reply: origin.reply,
+        cause,
+    };
+    work.quarantine = Some(quarantine);
+    block_work(work, WorkBlock::PumpQuarantined);
+    trace_connect_row_quarantine(work.port_storage_instance, quarantine);
+    CONNECT_ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
+}
+
+fn trace_connect_row_quarantine(port_lane: usize, quarantine: ConnectRowQuarantine) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    print_str(b"[connect-row-quarantine] row=");
+    print_u64(quarantine.row_index as u64);
+    print_str(b" port-lane=");
+    print_u64(port_lane as u64);
+    print_str(b" dispatch=");
+    print_u64(u64::from(quarantine.dispatch.lane().index));
+    print_str(b"/");
+    print_u64(quarantine.dispatch.lane().generation);
+    print_str(b"/");
+    print_u64(quarantine.dispatch.epoch());
+    print_str(b" reply=");
+    print_hex64(quarantine.reply);
+    print_str(b" cause=");
+    print_str(quarantine.cause.name());
+    print_str(b"\n");
+}
+
 static mut WORK: Vec<Option<Box<Work>>> = Vec::new();
-/// A claimed boxed row is never removed while its source is unsettled. If that invariant is
-/// broken by a future retirement path, retain the already-run child receipt for diagnosis.
-static mut ORPHANED_CONNECT_PUMP_STEPS:
-    Vec<(PortConnectPumpSelector, crate::service_sec_image::NestedChildStep)> = Vec::new();
 
 fn trace_connect_live(stage: u64, source_irp: u64, first: u64, second: u64) {
     static TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -123,14 +245,14 @@ pub(super) unsafe fn parked_source_channel(ch: &crate::spawn_hosts::PumpChannel)
         return false;
     };
     rows().iter_mut().flatten().any(|work| {
-        let state = u64::from(work.blocked)
+        let state = u64::from(work.blocked())
             | (u64::from(work.provider_entered) << 1)
             | (u64::from(work.source_acknowledged) << 2)
             | (u64::from(work.source.source_pin_owned()) << 3)
             | (u64::from(ch.physical_domain == Some(work.class_domain)) << 4)
             | (u64::from(instance(work.class_instance).is_some_and(|inst| inst.pml4 == ch.pml4)) << 5);
         trace_parked_connect_gate(3, ch.tcb, state);
-        if work.blocked || work.provider_entered || work.source_acknowledged
+        if work.blocked() || work.provider_entered || work.source_acknowledged
             || !work.source.source_pin_owned() || ch.physical_domain != Some(work.class_domain)
             || instance(work.class_instance).is_none_or(|inst| inst.pml4 != ch.pml4)
         {
@@ -185,7 +307,7 @@ pub(super) unsafe fn with_hook_sequence<R>(
 ) -> Option<R> {
     let work = rows().iter_mut().flatten().find(|work| {
         work.reverse_owner_id == reverse_owner_id && work.provider_entered
-            && !work.blocked && !work.source_acknowledged && !work.port_acknowledged
+            && !work.blocked() && !work.source_acknowledged && !work.port_acknowledged
             && work.source.source_pin_owned()
     })?;
     let forward = work.source.forward()?;
@@ -494,7 +616,8 @@ impl ConnectSubmit {
             sequence,
             caller,
             provider_entered: false,
-            blocked: false,
+            block: None,
+            quarantine: None,
             source_acknowledged: false,
             port_acknowledged: false,
         });
@@ -589,10 +712,11 @@ unsafe fn arm(
     }
     let status = work.source.origin_mut().arm(token).map_or_else(|status| status, |_| 0);
     trace_connect_live(5, source_irp, token, status as u32 as u64);
-    if status == 0 {
+    if status == 0 && work.block == Some(WorkBlock::ReplyUnconfirmed) {
         // A failed wake can still consume the Reply. This exact source arm reconciles its
-        // acknowledgement without a second wake or provider dispatch.
-        work.blocked = false;
+        // acknowledgement without a second wake or provider dispatch. It never resumes a
+        // row blocked for any other cause: that row keeps its owners for good.
+        work.block = None;
     }
     Some((status, false))
 }
@@ -637,15 +761,9 @@ pub(crate) struct PortConnectPumpSelector {
 /// Claim one exact source before the outer root loop runs a child. Work rows are boxed and
 /// never removed while their source/port ownership remains unsettled.
 pub(super) fn claim_suspended_port_connect_pump() -> Option<PortConnectPumpSelector> {
-    if unsafe { !(*core::ptr::addr_of!(ORPHANED_CONNECT_PUMP_STEPS)).is_empty() }
-        || unsafe { &mut *core::ptr::addr_of_mut!(ORPHANED_CONNECT_PUMP_STEPS) }
-            .try_reserve(1).is_err()
-    {
-        return None;
-    }
     rows().iter_mut().enumerate().find_map(|(row_index, slot)| {
         let work = slot.as_deref_mut()?;
-        if work.blocked || work.port_acknowledged || !work.provider_entered
+        if work.blocked() || work.port_acknowledged || !work.provider_entered
             || !work.source.source_pin_owned()
         {
             return None;
@@ -664,12 +782,9 @@ pub(super) fn claim_suspended_port_connect_pump() -> Option<PortConnectPumpSelec
 /// The child receipt was deposited on a previous root turn, but an inner Hook File pump
 /// deferred this parent. Select it again without running or admitting another child.
 pub(super) fn recorded_suspended_connect_pump() -> Option<PortConnectPumpSelector> {
-    if unsafe { !(*core::ptr::addr_of!(ORPHANED_CONNECT_PUMP_STEPS)).is_empty() } {
-        return None;
-    }
     rows().iter().enumerate().find_map(|(row_index, slot)| {
         let work = slot.as_deref()?;
-        if work.blocked || work.port_acknowledged || !work.source.source_pin_owned() {
+        if work.blocked() || work.port_acknowledged || !work.source.source_pin_owned() {
             return None;
         }
         let (irp_id, key) = work.port.recorded_pump_selector()?;
@@ -684,16 +799,24 @@ pub(super) fn recorded_suspended_connect_pump() -> Option<PortConnectPumpSelecto
 }
 
 /// Root must not enter unrelated providers or admit another ingress while any CONNECT parent
-/// still owns a parked physical pump, including a failed handoff or quarantined child receipt.
+/// still owns a parked physical pump it can drive. A quarantined pump never settles: it
+/// fences only its own port lane.
 pub(super) fn unsettled_suspended_connect_pump() -> bool {
-    if unsafe { !(*core::ptr::addr_of!(ORPHANED_CONNECT_PUMP_STEPS)).is_empty() } {
-        return true;
-    }
-    rows().iter().flatten().any(|work| matches!(work.port.phase(),
-        hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked))
+    rows().iter().flatten().any(|work| work.port.phase().occupancy().owns_root())
+}
+
+/// Any CONNECT row still holds a pump, quarantined or not.
+pub(super) fn connect_pump_occupies() -> bool {
+    rows().iter().flatten().any(|work| work.port.phase().occupancy().occupies_lane())
+}
+
+/// A quarantined CONNECT pump holds this exact port lane for good: no new entry may use it.
+pub(super) fn port_lane_quarantined(instance: usize, domain: HostedDomainIdentity) -> bool {
+    rows().iter().flatten().any(|work| {
+        work.port.phase().occupancy() == ConnectPumpOccupancy::Quarantined
+            && work.port_storage_instance == instance
+            && work.port_storage_domain == domain
+    })
 }
 
 pub(crate) enum PortConnectPumpProgress {
@@ -705,18 +828,112 @@ pub(crate) enum PortConnectPumpProgress {
     /// running dispatch. Its Reply and any earlier restores remain owned.
     DeferredRunning(component_scheduler::DeferredRunningLane),
     Blocked,
+    /// The row was quarantined for good holding its pump (#382 S3c): progress, since the row
+    /// no longer owns the root.
+    Quarantined,
+    /// The root's own records disagree: the loop stops under the fault's name.
+    Fault(ConnectPumpFault),
+}
+
+/// A CONNECT pump's root bookkeeping invariant broke (#382 S3c). Nothing can be contained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectPumpFault {
+    /// The row the root selected no longer matches its selector.
+    SelectorDrift,
+    /// The File row refused to quarantine the CONNECT pump it holds.
+    QuarantineRefused,
+    /// A pump's child step or return had no row that could hold it.
+    Orphaned(ConnectOrphanStage),
+}
+
+/// Where a CONNECT pump's child step or return lost its row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectOrphanStage {
+    /// A root-issued child step (`record_suspended_connect_pump_child_step`).
+    ChildStep,
+    /// A resumed pump's manager return whose File row is gone.
+    Return,
+}
+
+impl ConnectOrphanStage {
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::ChildStep => b"child-step",
+            Self::Return => b"return",
+        }
+    }
+}
+
+impl ConnectPumpFault {
+    /// The loop's stop reason. Exhaustive, with no default arm.
+    pub(crate) const fn reason(self) -> &'static [u8] {
+        match self {
+            Self::SelectorDrift => b"connect-pump-selector-drift",
+            Self::QuarantineRefused => b"connect-pump-quarantine-refused",
+            Self::Orphaned(_) => b"connect-pump-orphaned",
+        }
+    }
+}
+
+/// Bounded receipt of a CONNECT pump fault, before the loop stops under its name.
+fn trace_connect_pump_fault(selector: PortConnectPumpSelector, fault: ConnectPumpFault) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    print_str(b"[connect-pump-fault] row=");
+    print_u64(selector.row_index as u64);
+    print_str(b" owner=");
+    print_u64(selector.reverse_owner_id);
+    print_str(b" irp=");
+    print_hex64(selector.irp_id.raw());
+    print_str(b" reason=");
+    print_str(fault.reason());
+    if let ConnectPumpFault::Orphaned(stage) = fault {
+        print_str(b" stage=");
+        print_str(stage.name());
+    }
+    print_str(b"\n");
+}
+
+/// A fault found while driving `selector`: its receipt, then the progress that stops the loop.
+fn connect_pump_fault(
+    selector: PortConnectPumpSelector,
+    fault: ConnectPumpFault,
+) -> PortConnectPumpProgress {
+    trace_connect_pump_fault(selector, fault);
+    PortConnectPumpProgress::Fault(fault)
+}
+
+/// An orphan found at `stage`: its receipt, then the value kept for good and the stop.
+fn connect_pump_orphaned<T>(
+    selector: PortConnectPumpSelector,
+    stage: ConnectOrphanStage,
+    orphan: T,
+) -> PortConnectPumpProgress {
+    let progress = connect_pump_fault(selector, ConnectPumpFault::Orphaned(stage));
+    retain_orphan(orphan);
+    progress
 }
 
 /// Resume an exact retained pump after its own scheduler yield or a recorded child step. This
 /// does not run another child or reissue the original provider entry.
 pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress {
-    for work in rows().iter_mut().flatten() {
-        if work.blocked || work.port.restore_retryable_selector().is_none() {
-            continue;
-        }
-        let phase = work.port.resume_pump_after_child();
-        let observed = observe_port_dispatch_result(work, Ok(phase));
-        if work.blocked { return PortConnectPumpProgress::Blocked; }
+    for (row_index, slot) in rows().iter_mut().enumerate() {
+        let Some(work) = slot.as_deref_mut() else { continue; };
+        if work.blocked() { continue; }
+        let Some((irp_id, key)) = work.port.restore_retryable_selector() else { continue; };
+        let phase = match work.port.resume_pump_after_child() {
+            Ok(phase) => phase,
+            Err(fault) => return connect_pump_fault(PortConnectPumpSelector {
+                row_index,
+                reverse_owner_id: work.reverse_owner_id,
+                source_irp: work.source.source_irp_address(),
+                irp_id,
+                key,
+            }, fault),
+        };
+        let observed = observe_port_dispatch_result(row_index, work, Ok(phase));
+        if work.quarantine.is_some() { return PortConnectPumpProgress::Quarantined; }
+        if work.blocked() { return PortConnectPumpProgress::Blocked; }
         return match phase {
             hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
                 PortConnectPumpProgress::Yielded,
@@ -725,8 +942,8 @@ pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress
                     PortConnectPumpProgress::Retained,
                     PortConnectPumpProgress::DeferredRunning,
                 ),
-            hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked =>
-                PortConnectPumpProgress::Blocked,
+            hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) =>
+                PortConnectPumpProgress::Quarantined,
             _ if observed => PortConnectPumpProgress::Returned,
             _ => PortConnectPumpProgress::Retained,
         };
@@ -735,19 +952,14 @@ pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress
 }
 
 /// Deposit the one-use child certificate before any operation that may return to root. A
-/// missing or changed Work row leaves the receipt in the orphan quarantine, never on the stack.
+/// missing or changed Work row is the root's broken invariant: the already-run receipt is kept
+/// for good and the loop stops by name, never handing it to a different Work in the same slot.
 pub(super) unsafe fn record_suspended_connect_pump_child_step(
     selector: PortConnectPumpSelector,
     step: crate::service_sec_image::NestedChildStep,
 ) -> PortConnectPumpProgress {
-    // The selected row may have been touched by the child. Own the already-run certificate
-    // with its selector before inspecting that row; a mismatch quarantines this pair, not a
-    // different Work that might now occupy the same numeric slot.
-    let orphaned = &mut *core::ptr::addr_of_mut!(ORPHANED_CONNECT_PUMP_STEPS);
-    orphaned.push((selector, step));
-    let selector = &orphaned.last().expect("just retained CONNECT child step").0;
     let Some(work) = rows().get_mut(selector.row_index).and_then(Option::as_deref_mut) else {
-        return PortConnectPumpProgress::Blocked;
+        return connect_pump_orphaned(selector, ConnectOrphanStage::ChildStep, step);
     };
     if work.reverse_owner_id != selector.reverse_owner_id
         || work.source.source_irp_address() != selector.source_irp
@@ -755,9 +967,10 @@ pub(super) unsafe fn record_suspended_connect_pump_child_step(
             selector.irp_id, selector.key,
         )
     {
-        return PortConnectPumpProgress::Blocked;
+        let progress = connect_pump_fault(selector, ConnectPumpFault::SelectorDrift);
+        retain_orphan(step);
+        return progress;
     }
-    let (_, step) = orphaned.pop().expect("validated CONNECT child step missing");
     work.port.retain_child_step(step);
     PortConnectPumpProgress::Retained
 }
@@ -768,7 +981,7 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
     selector: PortConnectPumpSelector,
 ) -> PortConnectPumpProgress {
     let Some(work) = rows().get_mut(selector.row_index).and_then(Option::as_deref_mut) else {
-        return PortConnectPumpProgress::Blocked;
+        return connect_pump_fault(selector, ConnectPumpFault::SelectorDrift);
     };
     if work.reverse_owner_id != selector.reverse_owner_id
         || work.source.source_irp_address() != selector.source_irp
@@ -776,11 +989,15 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
             selector.irp_id, selector.key,
         )
     {
-        return PortConnectPumpProgress::Blocked;
+        return connect_pump_fault(selector, ConnectPumpFault::SelectorDrift);
     }
-    let phase = work.port.resume_pump_after_child();
-    let observed = observe_port_dispatch_result(work, Ok(phase));
-    if work.blocked { return PortConnectPumpProgress::Blocked; }
+    let phase = match work.port.resume_pump_after_child() {
+        Ok(phase) => phase,
+        Err(fault) => return connect_pump_fault(selector, fault),
+    };
+    let observed = observe_port_dispatch_result(selector.row_index, work, Ok(phase));
+    if work.quarantine.is_some() { return PortConnectPumpProgress::Quarantined; }
+    if work.blocked() { return PortConnectPumpProgress::Blocked; }
     match phase {
         hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
             PortConnectPumpProgress::Yielded,
@@ -790,25 +1007,26 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
                 PortConnectPumpProgress::Retained,
                 PortConnectPumpProgress::DeferredRunning,
             ),
-        hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked =>
-            PortConnectPumpProgress::Blocked,
+        hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) =>
+            PortConnectPumpProgress::Quarantined,
         _ if observed => PortConnectPumpProgress::Returned,
         _ => PortConnectPumpProgress::Retained,
     }
 }
 
 unsafe fn observe_port_dispatch_result(
+    row_index: usize,
     work: &mut Work,
     phase: Result<hosted_input_connect_dispatch::PortConnectPhase, nt_status::NtStatus>,
 ) -> bool {
-    if matches!(phase, Ok(hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _))) {
-        return false;
-    }
-    if matches!(phase, Ok(hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked)) {
-        work.blocked = true;
-        return false;
+    // A row still holding its pump has not returned: its source Reply stays unissued.
+    match phase {
+        Ok(hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(cause)) => {
+            note_connect_row_quarantined(row_index, work, cause);
+            return false;
+        }
+        Ok(phase) if phase.occupancy().occupies_lane() => return false,
+        Ok(_) | Err(_) => {}
     }
     let (phase_kind, phase_detail) = match phase {
         Ok(hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(irp)) => (1, irp.0),
@@ -845,9 +1063,9 @@ unsafe fn observe_port_dispatch_result(
     let replied = work.source.origin_mut().reply_dispatch(
         HostedForwardDispatchReply::Pending, false);
     trace_connect_live(10, work.source.source_irp_address(),
-        u64::from(replied), u64::from(work.blocked));
+        u64::from(replied), u64::from(work.blocked()));
     if !replied {
-        work.blocked = true;
+        block_work(work, WorkBlock::ReplyUnconfirmed);
     }
     true
 }
@@ -870,7 +1088,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
             Some(work) => work as *mut Work,
             None => continue,
         };
-        if (*work_ptr).port_acknowledged || (*work_ptr).blocked
+        if (*work_ptr).port_acknowledged || (*work_ptr).blocked()
             || (mode == RedriveMode::NestedReady && !(*work_ptr).nested_ready())
             || (mode == RedriveMode::EnteredCompletion
                 && (!(*work_ptr).provider_entered
@@ -940,7 +1158,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
                 continue;
             };
             if work.source.validate_source().is_err() {
-                work.blocked = true;
+                block_work(work, WorkBlock::SourceInvalid);
                 hosted_class_callback_thunk::block(work.port_thunk().cookie);
                 hosted_reverse_class_projection::block_uncertain(work.reverse_owner_id);
                 continue;
@@ -956,14 +1174,14 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
                 continue;
             }
             if work.source.enter(projection).is_err() {
-                work.blocked = true;
+                block_work(work, WorkBlock::EntryRefused);
                 hosted_class_callback_thunk::block(work.port_thunk().cookie);
                 hosted_reverse_class_projection::block_uncertain(work.reverse_owner_id);
                 continue;
             }
             if hosted_reverse_class_projection::begin_provider_entry(work.reverse_owner_id)
                 .is_err() {
-                work.blocked = true;
+                block_work(work, WorkBlock::ProviderEntryRefused);
                 hosted_class_callback_thunk::block(work.port_thunk().cookie);
                 hosted_reverse_class_projection::block_uncertain(work.reverse_owner_id);
                 continue;
@@ -982,8 +1200,8 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
             trace_connect_redrive(2, mode == RedriveMode::NestedReady,
                 (*work_ptr).source.source_irp_address());
             let work = &mut *work_ptr;
-            let _ = observe_port_dispatch_result(work, phase);
-            if work.blocked { return false; }
+            let _ = observe_port_dispatch_result(index, work, phase);
+            if work.blocked() { return false; }
             trace_connect_redrive(3, mode == RedriveMode::NestedReady,
                 work.source.source_irp_address());
             trace_connect_redrive(4, mode == RedriveMode::NestedReady,
@@ -1014,7 +1232,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
             let source_before = work.source.terminal_progress();
             work.source_acknowledged = work.source.complete_terminal();
             if work.source.origin().preparation_uncertain() {
-                work.blocked = true;
+                block_work(work, WorkBlock::PreparationUncertain);
                 return false;
             }
             advanced |= work.source.terminal_progress() != source_before;
@@ -1055,7 +1273,7 @@ pub(super) fn root_probe_phase() -> u64 {
             hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) => 4,
             hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _) => 5,
             hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _) => 6,
-            hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked => 7,
+            hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) => 7,
             hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(_) => 8,
             hosted_input_connect_dispatch::PortConnectPhase::Terminal(_) => 9,
             hosted_input_connect_dispatch::PortConnectPhase::Acknowledged => 10,
@@ -1079,6 +1297,10 @@ pub(super) unsafe fn redrive_nested_ready() -> bool {
 }
 
 impl Work {
+    const fn blocked(&self) -> bool {
+        self.block.is_some()
+    }
+
     fn entered_nested_step_ready(&self) -> bool {
         if !self.source.origin().armed() { return false; }
         if self.source.terminal_status().is_some() {
@@ -1110,15 +1332,10 @@ impl Work {
     fn nested_ready(&self) -> bool {
         // A parked provider parent cannot be its own child. Its source Reply is still held,
         // and redriving this Work before native receive resumes makes no progress.
-        if matches!(self.port.phase(),
-            hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _)
-            | hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _)
-            | hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _)
-            | hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked)
-        {
+        if self.port.phase().occupancy().occupies_lane() {
             return false;
         }
-        let active = !self.blocked && !self.port_acknowledged;
+        let active = !self.blocked() && !self.port_acknowledged;
         let source_admissible = active && !self.provider_entered
             && unsafe { self.source.nested_preparation_ready() };
         nt_io_manager::source_completion_preparation::nested_connect_ready(

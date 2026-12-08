@@ -16193,6 +16193,7 @@ unsafe fn trace_connect_pump_progress(progress: &crate::driver_launch::PortConne
         Progress::NoWork => 0, Progress::Returned => 1, Progress::Yielded => 2,
         Progress::Retained => 3, Progress::Blocked => 4,
         Progress::DeferredRunning(_) => 5,
+        Progress::Fault(_) => 6, Progress::Quarantined => 7,
     };
     trace_connect_add_device_boundary(1, code);
 }
@@ -16240,11 +16241,14 @@ unsafe fn redrive_recorded_connect_pump_turn(
                 Err(error) => (error.stage, error.status),
             }
         };
-        crate::print_str(b"[executor-turn] connect-refused stage=");
-        crate::print_str(stage);
-        crate::print_str(b" status=");
-        crate::print_hex_u64(status);
-        crate::print_str(b"\n");
+        static REFUSALS: AtomicU64 = AtomicU64::new(0);
+        if REFUSALS.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::print_str(b"[executor-turn] connect-refused stage=");
+            crate::print_str(stage);
+            crate::print_str(b" status=");
+            crate::print_hex_u64(status);
+            crate::print_str(b"\n");
+        }
         Progress::Blocked
     }
     #[cfg(not(feature = "executor-processor-number-route"))]
@@ -16275,21 +16279,26 @@ unsafe fn settle_suspended_connect_pumps_inner(
             trace_connect_pump_progress(&progress);
             match progress {
                 Progress::Blocked => return ConnectPumpSettlement::Blocked,
+                Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
                 Progress::Retained => return ConnectPumpSettlement::Retained,
                 Progress::DeferredRunning(owner) => {
                     *deferred_running = Some(owner);
                     return ConnectPumpSettlement::Retained;
                 }
+                // A quarantined row left selection; reselect without it (#382 S3c).
+                Progress::Quarantined => continue,
                 Progress::NoWork | Progress::Returned | Progress::Yielded => continue,
             }
         }
         match crate::driver_launch::redrive_retryable_connect_pump() {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
+            Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
             Progress::Retained => return ConnectPumpSettlement::Retained,
             Progress::DeferredRunning(owner) => {
                 *deferred_running = Some(owner);
                 return ConnectPumpSettlement::Retained;
             }
+            Progress::Quarantined => {}
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }
         let Some(selector) = crate::driver_launch::claim_suspended_port_connect_pump()
@@ -16303,6 +16312,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
         match crate::driver_launch::record_suspended_connect_pump_child_step(selector, step) {
             Progress::Retained => {}
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
+            Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
             _ => return ConnectPumpSettlement::Retained,
         }
         // A reverse Hook can itself yield a nested File pump. Its exact invocation and
@@ -16331,12 +16341,14 @@ unsafe fn settle_suspended_connect_pumps_inner(
         trace_connect_pump_progress(&progress);
         match progress {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
+            Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
             Progress::Retained => return ConnectPumpSettlement::Retained,
             Progress::DeferredRunning(owner) => {
                 *deferred_running = Some(owner);
                 return ConnectPumpSettlement::Retained;
             }
             Progress::Yielded if !ran_child => return ConnectPumpSettlement::AwaitingLocalChild,
+            Progress::Quarantined => continue,
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }
     }
@@ -16519,6 +16531,14 @@ unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
     }
     // A queued callback's floor excludes its older File/Hook parent. Source rows keep
     // their exact File owner ID even after the File row retires.
+    // A plain pump's return outlived its row: the root's records disagree (#723).
+    if let Some(fault) = crate::driver_launch::plain_file_pump_fault() {
+        return FilePumpTurn::Fault(fault.into());
+    }
+    // An unconsumed Hook source whose pump row is gone can never advance: stop by name.
+    if let Some(fault) = crate::driver_launch::lost_hook_pump_after(floor) {
+        return FilePumpTurn::Fault(fault.into());
+    }
     if crate::driver_launch::returned_hook_pump_ready_after(floor) {
         return if crate::driver_launch::redrive_returned_hook_pump_after(floor) {
             FilePumpTurn::Progressed
