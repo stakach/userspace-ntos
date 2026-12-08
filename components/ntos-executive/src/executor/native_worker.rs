@@ -264,6 +264,9 @@ pub(crate) struct NativeWorkerProbe {
     /// A member's run whose idle answer was uncertain. It holds the run token, so no other
     /// executor runs until root reconciles it; it is never yielded or retried blindly.
     retained_driver_turn_run: Option<nt_component_suspension::ExecutorRun>,
+    /// Bounded `[executor-turn] slot/turn=connect/...` receipts printed so far.
+    #[cfg(feature = "executor-processor-number-route")]
+    connect_receipts: u64,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_probe_attempted: bool,
     #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -313,6 +316,8 @@ impl NativeWorkerProbe {
                 driver_turns,
                 driver_turn_pool: nt_component_suspension::ExecutorPool::new(),
                 retained_driver_turn_run: None,
+                #[cfg(feature = "executor-processor-number-route")]
+                connect_receipts: 0,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_probe_attempted: false,
                 #[cfg(feature = "executor-fault-supervisor-probe")]

@@ -654,6 +654,7 @@ pub struct NativeWorkerProbe {
     pub driver_turns: Vec<DriverTurn>,
     pub locals: Locals,
     pub retained_driver_turn_run: Option<ExecutorRun>,
+    pub connect_receipts: u64,
 }
 
 pub struct WorkerEntryArgs {
@@ -698,6 +699,7 @@ pub fn spawn_member(endpoint: u64, refuse_park: bool) -> &'static mut NativeWork
         }],
         locals: Locals,
         retained_driver_turn_run: None,
+        connect_receipts: 0,
     }))
 }
 "##;

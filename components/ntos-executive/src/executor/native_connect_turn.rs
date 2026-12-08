@@ -221,19 +221,7 @@ unsafe fn receive_for_parked(request: &ParkedReceive) -> ParkedReceiveOutcome {
     }
 }
 
-/// Bounded `[executor-turn] slot/turn=connect/...` receipts.
-static CONNECT_RECEIPTS: AtomicU64 = AtomicU64::new(0);
 const CONNECT_RECEIPT_LIMIT: u64 = 64;
-
-fn connect_receipt(index: usize, what: &[u8]) {
-    if CONNECT_RECEIPTS.fetch_add(1, Ordering::Relaxed) < CONNECT_RECEIPT_LIMIT {
-        crate::print_str(b"[executor-turn] slot/turn=");
-        crate::print_u64(index as u64);
-        crate::print_str(b"/connect/");
-        crate::print_str(what);
-        crate::print_str(b"\n");
-    }
-}
 
 /// The exact identities of one member, read once per turn.
 struct Member {
@@ -414,7 +402,7 @@ impl NativeWorkerProbe {
             Err((_, run, _parked)) =>
                 return self.retain_connect_run(run, at(b"connect-park-refused")),
         };
-        connect_receipt(member.index, b"parked");
+        self.connect_receipt(member.index, b"parked");
         let outcome = unsafe { receive_for_parked(&request) };
         if !unsafe { (*cell).post_outcome(job.nonce(), outcome) } {
             self.root = Some(token);
@@ -482,8 +470,21 @@ impl NativeWorkerProbe {
         let cell = self.connect_cell(member.index)?;
         let progress = unsafe { (*cell).take_progress(job.nonce()) }
             .ok_or(at(b"connect-progress"))?;
-        connect_receipt(member.index, b"terminal");
+        self.connect_receipt(member.index, b"terminal");
         Ok(progress)
+    }
+
+    /// A bounded `[executor-turn] slot/turn=<index>/connect/<what>` receipt.
+    fn connect_receipt(&mut self, index: usize, what: &[u8]) {
+        if self.connect_receipts >= CONNECT_RECEIPT_LIMIT {
+            return;
+        }
+        self.connect_receipts += 1;
+        crate::print_str(b"[executor-turn] slot/turn=");
+        crate::print_u64(index as u64);
+        crate::print_str(b"/connect/");
+        crate::print_str(what);
+        crate::print_str(b"\n");
     }
 
     /// A CONNECT turn that could not end exactly keeps its run with the member: it holds the
