@@ -1491,6 +1491,63 @@ pub(crate) enum GenericFilePumpDrive {
     /// continuation is the only receiver for that lane; the root drives it again at once.
     SchedulerYielded,
     Blocked,
+    /// The row blocked for good holding its pump (#382 S3b): progress, since the row no
+    /// longer owns the root.
+    Quarantined,
+    /// The root's own records disagree: the loop stops under the fault's name.
+    Fault(FilePumpFault),
+}
+
+/// A generic File pump's root bookkeeping invariant broke (#382 S3b). Nothing can be contained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FilePumpFault {
+    /// The row the root selected no longer matches its selector, or lost its sealed receipt.
+    SelectorDrift,
+    /// The row refused to quarantine its own stopped pump.
+    QuarantineRefused,
+    /// The pump's return settled in a way its row cannot hold.
+    ReturnUnheld,
+}
+
+impl FilePumpFault {
+    /// The loop's stop reason. Exhaustive, with no default arm.
+    pub(crate) const fn reason(self) -> &'static [u8] {
+        match self {
+            Self::SelectorDrift => b"file-pump-selector-drift",
+            Self::QuarantineRefused => b"file-pump-quarantine-refused",
+            Self::ReturnUnheld => b"file-pump-return-unheld",
+        }
+    }
+}
+
+/// Bounded receipt of a File pump fault, before the loop stops under its name.
+fn trace_file_pump_fault(selector: GenericFilePumpSelector, fault: FilePumpFault) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    print_str(b"[file-pump-fault] row=");
+    print_u64(selector.row_id);
+    print_str(b" irp=0x");
+    print_hex_u64(selector.irp_id.raw());
+    print_str(b" reason=");
+    print_str(fault.reason());
+    print_str(b"\n");
+}
+
+/// A fault found while driving `selector`: its receipt, then the drive that stops the loop.
+fn file_pump_fault(selector: GenericFilePumpSelector, fault: FilePumpFault) -> GenericFilePumpDrive {
+    trace_file_pump_fault(selector, fault);
+    GenericFilePumpDrive::Fault(fault)
+}
+
+/// A stopped pump's row either quarantines it for good, or refused to: a broken invariant.
+fn quarantine_outcome(
+    selector: GenericFilePumpSelector,
+    quarantined: Result<(), nt_status::NtStatus>,
+) -> GenericFilePumpDrive {
+    match quarantined {
+        Ok(()) => GenericFilePumpDrive::Quarantined,
+        Err(_) => file_pump_fault(selector, FilePumpFault::QuarantineRefused),
+    }
 }
 
 /// A refused post-child handoff still owns the one-use receipt or both physical owners.
@@ -1681,7 +1738,9 @@ unsafe fn resume_generic_file_pump(
     selector: GenericFilePumpSelector,
 ) -> GenericFilePumpDrive {
     trace_generic_file_resume(10, selector);
-    if !exact_generic_pump(selector) { return GenericFilePumpDrive::Blocked; }
+    if !exact_generic_pump(selector) {
+        return file_pump_fault(selector, FilePumpFault::SelectorDrift);
+    }
     let recorded_child_ran = rows().iter().find(|owner| owner.id == selector.row_id)
         .and_then(|owner| owner.recorded_generic_child_ran);
     trace_generic_file_resume(11, selector);
@@ -1689,10 +1748,9 @@ unsafe fn resume_generic_file_pump(
         Ok(owners) => owners,
         Err(status) => {
             trace_generic_file_resume(19, selector);
-            let _ = quarantine_dispatch_pump(
+            return quarantine_outcome(selector, quarantine_dispatch_pump(
                 selector.irp_id, selector.key, status, BlockCause::ResumeRefused,
-            );
-            return GenericFilePumpDrive::Blocked;
+            ));
         }
     };
     trace_generic_file_resume(12, selector);
@@ -1734,7 +1792,9 @@ unsafe fn resume_generic_file_pump(
                     GenericFilePumpDrive::Returned,
                 Ok(DispatchResult::Outstanding { .. }) if row(id).flight == Flight::Idle =>
                     GenericFilePumpDrive::Pending,
-                Ok(_) | Err(_) => GenericFilePumpDrive::Blocked,
+                Ok(DispatchResult::Outstanding { .. }) if row(id).flight == Flight::Blocked =>
+                    GenericFilePumpDrive::Quarantined,
+                Ok(_) | Err(_) => file_pump_fault(selector, FilePumpFault::ReturnUnheld),
             };
         }
         Ok(hosted_file_dispatch::InvokeResult::ChildWorkYield {
@@ -1777,13 +1837,10 @@ unsafe fn resume_generic_file_pump(
                 GenericFilePumpDrive::Retained
             }
         }
-        Ok(()) => {
-            let _ = quarantine_dispatch_pump(
-                selector.irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL,
-                BlockCause::Unresumable,
-            );
-            GenericFilePumpDrive::Blocked
-        }
+        Ok(()) => quarantine_outcome(selector, quarantine_dispatch_pump(
+            selector.irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL,
+            BlockCause::Unresumable,
+        )),
         Err((_, invocation, continuation)) => {
             generic_orphans().push(OrphanedGenericFilePump::Yield(
                 selector, invocation, continuation,
@@ -1831,17 +1888,19 @@ pub(super) unsafe fn redrive_recorded_generic_file_pump(
     selector: GenericFilePumpSelector,
 ) -> GenericFilePumpDrive {
     trace_generic_file_resume(1, selector);
-    if !exact_generic_pump(selector) { return GenericFilePumpDrive::Blocked; }
+    if !exact_generic_pump(selector) {
+        return file_pump_fault(selector, FilePumpFault::SelectorDrift);
+    }
     let Some(ran_child) = rows().iter().find(|owner| owner.id == selector.row_id)
         .and_then(|owner| owner.recorded_generic_child_ran) else {
-        return GenericFilePumpDrive::Blocked;
+        return file_pump_fault(selector, FilePumpFault::SelectorDrift);
     };
     let recorded = rows().iter().find(|owner| owner.id == selector.row_id)
         .and_then(|owner| owner.payload.as_ref())
         .is_some_and(|payload| matches!(payload, Payload::PumpSuspended(pump)
             if pump.invocation.key() == selector.key
                 && pump.continuation.retry_without_new_child()));
-    if !recorded { return GenericFilePumpDrive::Blocked; }
+    if !recorded { return file_pump_fault(selector, FilePumpFault::SelectorDrift); }
     if newer_pump_fences(selector.row_id) {
         return GenericFilePumpDrive::Yielded;
     }

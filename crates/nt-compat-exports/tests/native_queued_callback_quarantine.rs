@@ -202,7 +202,10 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
         fixture.push_str(&item(SERVICE, declaration));
         fixture.push('\n');
     }
-    for declaration in ["pub(crate) enum SettlementFault", "impl SettlementFault", "impl From<QueueFault>"] {
+    for declaration in [
+        "pub(crate) enum SettlementFault", "impl SettlementFault", "impl From<QueueFault>",
+        "impl From<FilePumpFault>",
+    ] {
         fixture.push_str(&item(FAULT, declaration));
         fixture.push('\n');
     }
@@ -248,6 +251,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::ptr::{read_volatile, write_volatile};
 use nt_component_suspension::*;
+
+/// This fixture drives no generic File pump, so no File pump fault arises.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FilePumpFault {}
+impl FilePumpFault {
+    pub(crate) const fn reason(self) -> &'static [u8] { match self {} }
+}
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
