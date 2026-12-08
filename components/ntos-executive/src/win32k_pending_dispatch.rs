@@ -348,8 +348,8 @@ impl Drop for RootMaintenanceDispatchScope {
 }
 
 impl RootMaintenanceReceivePage {
-    pub(crate) fn new(pending: PendingRootMaintenanceDispatch) -> Self {
-        let snapshot = pending.snapshot;
+    pub(crate) fn new(pending: &PendingRootMaintenanceDispatch) -> Self {
+        let snapshot = &pending.snapshot;
         let identity = nt_user_callback::SharedPageLeaseIdentity {
             dispatch: snapshot.dispatch, client: shared_page_client_identity(snapshot.client),
         };
@@ -628,6 +628,7 @@ pub(crate) unsafe fn settle_pump_page(
 
 /// Root maintenance must prove one exact settlement before interpreting a returned pump.
 /// A callback rendezvous already parked the page and supplies its own exact witness.
+#[inline(never)]
 pub(crate) unsafe fn settle_root_maintenance_pump_page(
     dispatch: nt_user_callback::DispatchContext,
     client: Win32kClientContext,
