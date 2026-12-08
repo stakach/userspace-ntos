@@ -2142,6 +2142,49 @@ pub(crate) unsafe fn has_deferred_timer_process(pi: usize, preserve_tid: Option<
     })
 }
 
+pub(crate) type ProcessorIngressWitness =
+    nt_user_host::processor_park_refusal::ProcessorIngressWitness<Binding, RootReplyIdentity>;
+
+/// Witness the exact delivered Call and root's Reply object before a processor park. `None`
+/// means there is no single exact Call, so no later refusal can be proven free of effects.
+pub(crate) unsafe fn witness_processor_ingress(caller: Binding) -> Option<ProcessorIngressWitness> {
+    let cap = crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+    let reply = crate::wait_reply_pool_ref().find_cap(cap)?;
+    let records = &*core::ptr::addr_of!(CALLS);
+    let mut rows = records.iter().flatten().filter(|row| {
+        row.binding == caller && row.delivered && !row.released && row.completion.is_none()
+            && row.call.as_ref().is_some_and(|call| call.reply() == cap)
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() { return None; }
+    Some(ProcessorIngressWitness {
+        caller, reply, reply_cap: cap, admission_sequence: row.call.as_ref()?.admission_sequence(),
+    })
+}
+
+/// After a refused park: true only if root still holds the same Reply object, in use, and the
+/// witnessed Call's row is untouched. The refusal's error kind is not evidence.
+pub(crate) unsafe fn processor_park_left_no_effect(witness: &ProcessorIngressWitness) -> bool {
+    let pool = crate::wait_reply_pool_ref();
+    let root = pool.find_cap(crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed))
+        .map(|reply| (reply, pool.state(reply) == Ok(RootReplySlotState::Used)));
+    let records = &*core::ptr::addr_of!(CALLS);
+    nt_user_host::processor_park_refusal::park_left_no_effect(
+        witness, root,
+        records.iter().flatten().filter_map(|row| {
+            let call = row.call.as_ref()?;
+            Some(nt_user_host::processor_park_refusal::ObservedCallRow {
+                binding: row.binding, delivered: row.delivered, released: row.released,
+                completed: row.completion.is_some(), reply_cap: call.reply(),
+                admission_sequence: call.admission_sequence(),
+                owner_attached: row.deferred_processor.is_some() || row.deferred_timer.is_some()
+                    || row.root_ingress.is_some() || row.receive_settlement.is_some()
+                    || row.handoff_quarantine.is_some(),
+            })
+        }),
+    )
+}
+
 /// Retain the exact delivered Call before changing the root selector. The row itself is the
 /// durable owner, so a refused or uncertain park cannot erase the physical Reply.
 pub(crate) unsafe fn park_processor_query(
