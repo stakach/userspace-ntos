@@ -135,17 +135,21 @@ pub(super) unsafe fn drive_running_lane(
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
 ) -> ControlFlow<Turn, ()> {
-    match running_lane_gate(
+    let reason: &'static [u8] = match running_lane_gate(
         nt_handler, &mut ingress.parked_turns, &mut ingress.root_start_prerequisite,
     ) {
-        nt_user_host::component_pump::RunningLaneGate::Idle => ControlFlow::Continue(()),
-        nt_user_host::component_pump::RunningLaneGate::Undriven => {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"idle-receive-running-lane");
-            ControlFlow::Break(Turn::Exit)
+        ControlFlow::Continue(nt_user_host::component_pump::RunningLaneGate::Idle) => {
+            return ControlFlow::Continue(());
         }
-    }
+        ControlFlow::Continue(nt_user_host::component_pump::RunningLaneGate::Undriven) => {
+            b"idle-receive-running-lane"
+        }
+        ControlFlow::Break(reason) => reason,
+    };
+    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+    exit.stop_ssn = 0;
+    exit.record(reason);
+    ControlFlow::Break(Turn::Exit)
 }
 
 /// Was `component_recv!`.
@@ -211,6 +215,49 @@ pub(super) enum QueuedFenceReceive {
     Retained,
 }
 
+/// What settling the queued callbacks leaves the root's next receive. `Blocked` is none of
+/// these: it is the root's exit.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum QueuedSettlement {
+    /// Every retained callback settled.
+    Settled,
+    /// The newest callback needs a local child or may retry its restore: its turn can park.
+    Parkable,
+    /// An owner waits on its own native completion.
+    Retained,
+}
+
+/// Settle the queued callbacks before a receive. The running-lane gate and the queued fence's
+/// receive preparation both settle through this one helper, so they classify every result the
+/// same way: a `Blocked` settlement is the exit `queued-callback-blocked` on either path and is
+/// never discarded. A retried restore whose child yielded with its lane running gets that
+/// child's next turn here, as maintenance's settlement loop gives it: the receive never runs
+/// beside a running lane.
+pub(super) unsafe fn settle_queued_callbacks_before_receive()
+    -> Result<QueuedSettlement, &'static [u8]>
+{
+    loop {
+        let settlement = {
+            let _message = crate::ipc_message::SavedMessageBuffer::capture();
+            settle_queued_callbacks()
+        };
+        return match settlement {
+            ConnectPumpSettlement::Settled => Ok(QueuedSettlement::Settled),
+            ConnectPumpSettlement::Retained => Ok(QueuedSettlement::Retained),
+            ConnectPumpSettlement::AwaitingLocalChild => Ok(QueuedSettlement::Parkable),
+            ConnectPumpSettlement::RetryableRestore => {
+                if ParkedRootQueuedCallbackPermit::retained()
+                    .is_some_and(|permit| queued_child_yield_owns_dispatch(&permit))
+                {
+                    continue;
+                }
+                Ok(QueuedSettlement::Parkable)
+            }
+            ConnectPumpSettlement::Blocked => Err(b"queued-callback-blocked"),
+        };
+    }
+}
+
 /// A queued-callback turn parks the root only on a parkable action: a child it needs or a
 /// restore it may retry. The running-lane gate, or a Call the turn admitted, may already have
 /// advanced its callback: a recorded child step, a retired or quarantined claim, a newer claim.
@@ -228,25 +275,8 @@ pub(super) unsafe fn settle_queued_fence_before_receive(
     if queued_callback_turn_wait(&ingress.parked_turns)
         != Some(nt_driver_start::ParkedWait::ChildCall)
     {
-        // A retried restore whose child yielded with its lane running gets that child's next
-        // turn here, as maintenance's settlement loop gives it: the receive below never runs
-        // beside a running lane.
-        let settlement = loop {
-            let settlement = {
-                let _message = crate::ipc_message::SavedMessageBuffer::capture();
-                settle_queued_callbacks()
-            };
-            if matches!(settlement, ConnectPumpSettlement::RetryableRestore)
-                && ParkedRootQueuedCallbackPermit::retained()
-                    .is_some_and(|permit| queued_child_yield_owns_dispatch(&permit))
-            {
-                continue;
-            }
-            break settlement;
-        };
-        match settlement {
-            ConnectPumpSettlement::Blocked => return Err(b"queued-callback-blocked"),
-            ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore => {
+        match settle_queued_callbacks_before_receive()? {
+            QueuedSettlement::Parkable => {
                 let Some(permit) = ParkedRootQueuedCallbackPermit::retained() else {
                     return Err(b"queued-callback-owner");
                 };
@@ -254,7 +284,7 @@ pub(super) unsafe fn settle_queued_fence_before_receive(
                     return Err(b"queued-callback-owner-changed");
                 }
             }
-            ConnectPumpSettlement::Settled | ConnectPumpSettlement::Retained => {
+            QueuedSettlement::Settled | QueuedSettlement::Retained => {
                 if !settle_parked_queued_callback_turn(&mut ingress.parked_turns) {
                     return Err(b"queued-callback-settle");
                 }

@@ -17,6 +17,8 @@ const RECEIVE: &str = include_str!("../../../components/ntos-executive/src/execu
 
 /// The production items the fixture compiles, from their declaration to their closing brace.
 const ITEMS: &[&str] = &[
+    "enum QueuedSettlement",
+    "unsafe fn settle_queued_callbacks_before_receive(",
     "enum QueuedFenceReceive",
     "unsafe fn settle_queued_fence_before_receive(",
     "unsafe fn prepare_receive(",
