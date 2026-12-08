@@ -1,5 +1,8 @@
 //! x64 wire header for LiberNT's DXGK present-dirty-rect control.
 
+/// The present-dirty-rect device control win32k sends to the display provider.
+pub const IOCTL_PRESENT_DIRTY_RECT: u32 = 0x0023_2480;
+
 /// LiberNT's `DXGK_PRESENT_DIRTY_RECTS_INPUT` is inside `#pragma pack(push, 4)`.
 /// Its header ends immediately before the variable `RECTL Rects[]` array.
 #[repr(C, packed(4))]
