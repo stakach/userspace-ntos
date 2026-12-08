@@ -657,6 +657,13 @@ pub struct NativeWorkerProbe {
     pub connect_receipts: u64,
 }
 
+impl NativeWorkerProbe {
+    /// The slot's stack receipt, due once its turn has ended.
+    pub(crate) unsafe fn report_stack_high_water(&mut self, index: usize) {
+        crate::print_str(format!("[executor-stack] observed slot={index}\n").as_bytes());
+    }
+}
+
 pub struct WorkerEntryArgs {
     pub endpoint: u64,
     pub reply: u64,
@@ -891,6 +898,9 @@ mod cases {
         let parked = world.out.find("[executor-turn] slot/turn=0/connect/parked\n");
         let terminal = world.out.find("[executor-turn] slot/turn=0/connect/terminal\n");
         assert!(parked.is_some() && terminal > parked, "{}", world.out);
+        let stack = world.out.find("[executor-stack] observed slot=0\n");
+        assert!(stack > terminal, "the slot's stack is observed after its terminal");
+        assert_eq!(world.out.matches("[executor-stack]").count(), 1);
         assert!(!world.out.contains("connect-refused"), "{}", world.out);
     }
 
@@ -981,6 +991,7 @@ mod cases {
         assert!(world.member_saw.is_empty(), "the member was never resumed");
         assert_eq!(world.pump_steps, ["member"]);
         assert!(world.suspended, "the step stays recorded");
+        assert!(!world.out.contains("[executor-stack]"), "a retained run's stack is live");
     }
 }
 "##;

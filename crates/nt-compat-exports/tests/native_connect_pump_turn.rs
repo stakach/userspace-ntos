@@ -235,3 +235,32 @@ fn connect_dispatches_are_counted_suspended_versus_returned_and_printed_once_at_
     assert!(printed > seal);
     assert_eq!(note.matches("print_connect_dispatch_census").count(), 1);
 }
+
+/// A slot's `[executor-stack]` receipt is due after every turn it ends, not only its first idle
+/// yield, so a deeper CONNECT or census turn re-reports a risen high-water.
+#[test]
+fn every_ended_member_turn_observes_its_slots_stack_high_water() {
+    let observe = "self.report_stack_high_water(";
+    let idle = body_of(POOL, "    unsafe fn report_driver_turn_yield(");
+    assert!(idle.contains(observe));
+    let census = body_of(POOL, "    unsafe fn run_state_census(");
+    ordered(
+        census,
+        &["self.table.accept_turn_terminal(run, terminal)", observe],
+    );
+    let connect = body_of(TURN, "    unsafe fn settle_connect_terminal(");
+    ordered(
+        connect,
+        &["self.table.accept_turn_terminal(run, terminal)", observe],
+    );
+    let report = body_of(POOL, "    pub(super) unsafe fn report_stack_high_water(");
+    ordered(
+        report,
+        &[
+            "high_water(worker.slot.stack)",
+            "worker.stack_report.observe(used)",
+            "[executor-stack] slot/high-water=",
+        ],
+    );
+    assert_eq!(POOL.matches("[executor-stack] slot/high-water=").count(), 1);
+}

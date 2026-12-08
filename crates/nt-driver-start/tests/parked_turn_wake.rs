@@ -310,7 +310,7 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
 }
 
 /// Every kind of work the root can run now, each alone with its identity.
-fn ready_now_states() -> [(ReadyNow, WakeSource); 4] {
+fn ready_now_states() -> [(ReadyNow, WakeSource); 5] {
     [
         (
             ReadyNow {
@@ -339,6 +339,13 @@ fn ready_now_states() -> [(ReadyNow, WakeSource); 4] {
                 ..ReadyNow::NONE
             },
             WakeSource::DeferredStart,
+        ),
+        (
+            ReadyNow {
+                queued_settlement: Some(1),
+                ..ReadyNow::NONE
+            },
+            WakeSource::QueuedSettlement,
         ),
     ]
 }
@@ -402,6 +409,7 @@ fn ready_work_polls_once_per_identity() {
             nested_runner: ready.nested_runner.map(|identity| identity + 1),
             add_device_child: ready.add_device_child.map(|identity| identity + 1),
             deferred_start: ready.deferred_start.map(|identity| identity + 1),
+            queued_settlement: ready.queued_settlement.map(|identity| identity + 1),
         };
         assert_eq!(
             wake.before_receive(epochs, progressed),

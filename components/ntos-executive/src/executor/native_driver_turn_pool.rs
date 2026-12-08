@@ -208,6 +208,7 @@ impl NativeWorkerProbe {
         crate::print_str(b"/");
         crate::print_hex_u64(u64::from(expected));
         crate::print_str(b"\n");
+        unsafe { self.report_stack_high_water(index) };
         if result != u64::from(expected) {
             return Err(ProbeFailure::at(b"census-mismatch", result));
         }
@@ -235,7 +236,6 @@ impl NativeWorkerProbe {
         let tcb = worker.tcb.as_ref().ok_or(at(b"idle-tcb"))?.value();
         let endpoint = worker.endpoint.as_ref().ok_or(at(b"idle-endpoint"))?.value();
         let reply = worker.reply.as_ref().ok_or(at(b"idle-reply"))?.value();
-        let stack = worker.slot.stack;
         let token = self.root.take().ok_or(at(b"idle-root-token"))?;
         let run = match self.table.resume(token, ExecutorResume::UnroutedTo(executor)) {
             Ok(run) => run,
@@ -262,17 +262,13 @@ impl NativeWorkerProbe {
                 return Err(at(b"idle-yield-refused"));
             }
         }
-        unsafe { self.report_driver_turn_yield(index, stack) };
+        unsafe { self.report_driver_turn_yield(index) };
         Ok(())
     }
 
     /// `[executor-stack] slot/high-water` and `[executor-pool] parked/high/nested-depth`.
-    unsafe fn report_driver_turn_yield(&self, index: usize, stack: nt_executive_layout::Region) {
-        crate::print_str(b"[executor-stack] slot/high-water=");
-        crate::print_u64(index as u64);
-        crate::print_str(b"/");
-        crate::print_u64(unsafe { high_water(stack) } as u64);
-        crate::print_str(b"\n");
+    unsafe fn report_driver_turn_yield(&mut self, index: usize) {
+        unsafe { self.report_stack_high_water(index) };
         let receipt = self.driver_turn_pool.receipt(&self.table);
         crate::print_str(b"[executor-pool] parked/high/nested-depth=");
         crate::print_u64(receipt.parked as u64);
@@ -280,6 +276,22 @@ impl NativeWorkerProbe {
         crate::print_u64(receipt.high as u64);
         crate::print_str(b"/");
         crate::print_u64(receipt.nested_depth as u64);
+        crate::print_str(b"\n");
+    }
+
+    /// `[executor-stack] slot/high-water` after a member's turn ends: on the slot's first
+    /// receipt and whenever its high-water rises, so a deeper turn is never hidden.
+    ///
+    /// # Safety
+    /// The member is idle: root holds the run token, so its stack is not being written.
+    pub(super) unsafe fn report_stack_high_water(&mut self, index: usize) {
+        let worker = &mut self.driver_turns[index];
+        let used = unsafe { high_water(worker.slot.stack) };
+        let Some(used) = worker.stack_report.observe(used) else { return };
+        crate::print_str(b"[executor-stack] slot/high-water=");
+        crate::print_u64(index as u64);
+        crate::print_str(b"/");
+        crate::print_u64(used as u64);
         crate::print_str(b"\n");
     }
 }
