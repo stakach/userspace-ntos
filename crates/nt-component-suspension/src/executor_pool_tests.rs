@@ -196,3 +196,14 @@ fn stack_high_water_counts_from_the_lowest_overwritten_word() {
     stack[0] = 2;
     assert_eq!(stack_high_water(&stack), 8 * 8);
 }
+
+#[test]
+fn a_slot_reports_its_first_high_water_and_every_rise_after_it() {
+    let mut report = StackHighWaterReport::new();
+    assert_eq!(report.observe(0), Some(0), "the first observation always reports");
+    assert_eq!(report.observe(0), None);
+    assert_eq!(report.observe(4096), Some(4096), "a deeper turn re-reports");
+    assert_eq!(report.observe(4096), None, "an unchanged high-water stays quiet");
+    assert_eq!(report.observe(2048), None, "a high-water never falls");
+    assert_eq!(report.observe(4104), Some(4104));
+}
