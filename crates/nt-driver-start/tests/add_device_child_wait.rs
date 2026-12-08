@@ -8,7 +8,7 @@
 use nt_component_suspension::{
     peer_registry::PeerRegistry, ComponentSuspensionLanes, LaneBinding, ReplyBindingObservation,
 };
-use nt_driver_start::{arm_connect_child_retry_shot, AddDeviceChildAction, AddDeviceChildWait};
+use nt_driver_start::{AddDeviceChildAction, AddDeviceChildWait};
 
 type Lanes = ComponentSuspensionLanes<(), (), ()>;
 
@@ -48,16 +48,12 @@ fn a_waiting_child_is_selected_exactly_when_its_target_lane_goes_idle() {
     );
     wait.observe(true, lanes.idle_epoch());
 
-    // Every root event while the target is busy runs nothing and arms no retry.
+    // Every root event while the target is busy runs nothing.
     for _ in 0..3 {
         assert_eq!(
             wait.action(lanes.idle_epoch()),
             AddDeviceChildAction::AwaitLaneIdle,
             "a child was polled while its target lane was busy"
-        );
-        assert!(
-            !arm_connect_child_retry_shot(false),
-            "a retry shot polled the busy target"
         );
     }
 
@@ -70,12 +66,10 @@ fn a_waiting_child_is_selected_exactly_when_its_target_lane_goes_idle() {
 }
 
 #[test]
-fn a_child_that_was_not_refused_runs_and_only_a_connect_child_keeps_a_retry_shot() {
+fn a_child_that_was_not_refused_runs_and_a_refused_one_waits_for_its_epoch() {
     let mut wait = AddDeviceChildWait::new();
     wait.observe(false, 4);
     assert_eq!(wait.action(4), AddDeviceChildAction::RunChild);
-    assert!(!arm_connect_child_retry_shot(false));
-    assert!(arm_connect_child_retry_shot(true));
     // A refused child that was retried and admitted stops waiting.
     wait.observe(true, 4);
     assert_eq!(wait.action(4), AddDeviceChildAction::AwaitLaneIdle);

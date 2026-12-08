@@ -301,6 +301,11 @@ enum RestoreReceipt {
 static mut PARENTS: Vec<Option<Parent>> = Vec::new();
 static NEXT_PARENT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Advanced each time a pump parks a nested parent: a parked CONNECT child's wake input (#652).
+pub(crate) fn parked_parent_generation() -> u64 {
+    NEXT_PARENT_GENERATION.load(Ordering::Acquire)
+}
+
 /// Observe whether an exact physical executor is still fenced by any retained parent row.
 /// A failed child startup may retire its own route only after this parent hold is gone.
 pub(crate) unsafe fn has_retained_parent_for_executor(executor: u64) -> bool {

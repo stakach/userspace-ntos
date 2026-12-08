@@ -34,7 +34,6 @@ pub(super) struct OwnerDeadlines {
     pub user_timer: Option<u64>,
     pub job_time: Option<u64>,
     pub component_resume: Option<u64>,
-    pub root_connect_child: Option<u64>,
     pub root_receive_restore: Option<u64>,
     pub primary_alias: Option<u64>,
     pub hosted_spawn_abort: Option<u64>,
@@ -46,7 +45,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 67;
+pub(super) const OWNER_COUNT: usize = 66;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an
@@ -192,7 +191,6 @@ pub(super) unsafe fn owners(
             DELAY_TIMER_SOURCE_MOUNTED_NATIVE_BLOCK,
         ),
         (owner.component_resume, DELAY_TIMER_SOURCE_COMPONENT_RESUME),
-        (owner.root_connect_child, DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY),
         (owner.root_receive_restore, DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY),
         (queued_work_receive_poll_deadline(), DELAY_TIMER_SOURCE_QUEUED_WORK_RECEIVE_POLL),
         (installer_child_span_census::next_gap_deadline(),

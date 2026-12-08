@@ -23,7 +23,7 @@ mod loop_state;
 #[path = "executor/parked_turns.rs"]
 pub(crate) mod parked_turns;
 pub(crate) use parked_turns::{
-    parked_turn_snapshot, root_connect_child_retry_wake_due, start_device_admission,
+    parked_turn_snapshot, start_device_admission,
     StartAdmissionDrive,
 };
 use parked_turns::{
@@ -8780,6 +8780,19 @@ unsafe fn nested_child_ready_bits() -> u64 {
         | bit!(21, provider_file_objects::device_name_nested_ready())
         | bit!(20, crate::provider_directory_broker::nested_work_ready())
         | bit!(22, crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_parent_ready())
+}
+
+/// The inputs of a CONNECT pump's empty child decision (#652): `drive_one_nested_file_child_step`
+/// returns `NoReady` when no runner is ready or every ready row was refused admission (or its
+/// publication was busy with no effect, which waits on its root-polled owner's own deadline).
+pub(crate) unsafe fn local_child_inputs() -> nt_driver_start::LocalChildInputs {
+    nt_driver_start::LocalChildInputs {
+        ready: nested_child_ready_bits(),
+        nested_parked: crate::spawn_hosts::shared_ingress::owner::runtime::nested::parked_parent_generation(),
+        admission: crate::driver_launch::hosted_admission_epoch(),
+        execution_busy: component_execution_is_busy(),
+        fresh_dispatch_busy: component_fresh_dispatch_busy(),
+    }
 }
 
 unsafe fn trace_nested_child_selection(stage: u64, detail: u64) {

@@ -1,9 +1,9 @@
 //! #382 item B: pin the root's parked AddDevice and queued-callback turn behaviour.
 //!
-//! Compile the production turn bodies (receive preparation, release, settlement, the CONNECT
-//! child retry deadline, the wake record and the exclusive fences) against stubs for the timer and the queue owner, and
+//! Compile the production turn bodies (receive preparation, release, settlement, the wake
+//! record and the exclusive fences) against stubs for the timer and the queue owner, and
 //! drive them through a thin harness. The cases describe what other code observes: which
-//! fence is up, which retry shot is armed, and when each is cleared. The consolidation of
+//! fence is up, which timer is programmed, which wake polls, and when each is cleared. The consolidation of
 //! this state into one owner must leave every case passing unchanged.
 
 use std::process::Command;
@@ -92,13 +92,11 @@ fn reset_signals() {
     let signals = &local().parked_turns;
     signals.add_device_exclusive.store(false, Ordering::Release);
     signals.queued_callback_exclusive.store(false, Ordering::Release);
-    signals.connect_child_retry_deadline.store(u64::MAX, Ordering::Release);
     signals.add_device_owner_drive.store(false, Ordering::Release);
     signals.start_deferred.store(false, Ordering::Release);
 }
 fn install_add(p: &mut Parked, owner: RootAddDeviceOwner) { p.install_add_device(owner) }
 fn add_owner(p: &Parked) -> Option<RootAddDeviceOwner> { p.add_device() }
-fn set_awaiting(p: &mut Parked, awaiting: bool) { p.set_add_device_awaiting_connect_child(awaiting) }
 unsafe fn park(p: &mut Parked) { p.observe_park() }
 fn budget_left(p: &mut Parked) { p.note_budget_remaining() }
 /// The root's receive decision with the ready-now facts the test set.
@@ -118,13 +116,11 @@ unsafe fn ensure_queued(p: &mut Parked, permit: &ParkedRootQueuedCallbackPermit)
     ensure_queued_callback_root_turn(p, permit)
 }
 unsafe fn settle_queued(p: &mut Parked) -> bool { settle_parked_queued_callback_turn(p) }
-/// What code outside the root loop reads: (AddDevice fence, queued fence, CONNECT deadline).
-fn observed() -> (bool, bool, Option<u64>) {
+/// What code outside the root loop reads: (AddDevice fence, queued fence).
+fn observed() -> (bool, bool) {
     let snapshot = parked_turn_snapshot();
-    (snapshot.add_device_exclusive, snapshot.queued_callback_exclusive,
-        snapshot.connect_child_retry_deadline)
+    (snapshot.add_device_exclusive, snapshot.queued_callback_exclusive)
 }
-fn add_wake_due(now: u64) -> u64 { root_connect_child_retry_wake_due(now) }
 /// One batch drive; `turn_owner` only for the flat-root AddDevice phase's drive.
 fn batch_drive(turn_owner: bool) -> StartAdmissionDrive { StartAdmissionDrive::enter(turn_owner) }
 /// What an unentered StartDevice reached in the current batch drive gets.
@@ -183,9 +179,6 @@ pub mod nt_driver_start {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct PendingOperationReservation(pub u64);
     pub use crate::start_device_admission_model::{start_device_admission, StartDeviceAdmission};
-    pub const fn arm_connect_child_retry_shot(awaiting_connect_child: bool) -> bool {
-        awaiting_connect_child
-    }
     WAKE_MODEL
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum RootAddDeviceStop { ParentRetained, Settle, Notification }
@@ -214,7 +207,12 @@ static NOW: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
-const DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY: u64 = 34;
+/// The inputs of a CONNECT pump's empty child decision, as `local_child_inputs` reads them.
+static LOCAL_CHILD: Mutex<nt_driver_start::LocalChildInputs> = Mutex::new(
+    nt_driver_start::LocalChildInputs {
+        ready: 0, nested_parked: 0, admission: 0, execution_busy: false, fresh_dispatch_busy: false,
+    });
+unsafe fn local_child_inputs() -> nt_driver_start::LocalChildInputs { *LOCAL_CHILD.lock().unwrap() }
 /// What `root_work_ready_now` would report (#656).
 static READY: Mutex<nt_driver_start::ReadyNow> = Mutex::new(nt_driver_start::ReadyNow::NONE);
 /// The root's handler: the parked receive reads its owners only through the registry stub.
@@ -225,8 +223,8 @@ pub mod timer_deadline {
 struct Rearm;
 impl Rearm { fn deadline_programmed(self) -> bool { true } }
 unsafe fn delay_timer_rearm(_: &ExecNtHandler) -> Rearm { log("rearm"); Rearm }
-/// The root-polled owners the registry holds besides the CONNECT child retry, as
-/// `root_polled_owners` would report them: (next deadline, timer source).
+/// The root-polled owners the registry holds, as `root_polled_owners` would report them:
+/// (next deadline, timer source).
 static OWNERS: Mutex<Vec<(Option<u64>, u64)>> = Mutex::new(Vec::new());
 const DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY: u64 = 24;
 const DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN: u64 = 42;
@@ -237,12 +235,9 @@ pub mod nt_time {
 fn nt_time_snapshot() -> nt_time::TimeSnapshot {
     nt_time::TimeSnapshot { monotonic_100ns: monotonic_time_100ns() }
 }
-/// The registry: the test's owners, and the CONNECT child retry the parked turns publish.
+/// The registry: the test's owners. The parked turns publish no deadline of their own.
 unsafe fn root_polled_owners(_: &ExecNtHandler, _: nt_time::TimeSnapshot) -> Vec<(Option<u64>, u64)> {
-    let mut owners = OWNERS.lock().unwrap().clone();
-    owners.push((parked_turn_snapshot().connect_child_retry_deadline,
-        DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY));
-    owners
+    OWNERS.lock().unwrap().clone()
 }
 static PROGRAM_OK: AtomicBool = AtomicBool::new(true);
 unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
@@ -355,99 +350,85 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
     OWNERS.lock().unwrap().clear();
     *READY.lock().unwrap() = nt_driver_start::ReadyNow::NONE;
+    *LOCAL_CHILD.lock().unwrap() = nt_driver_start::LocalChildInputs::default();
     guard
 }
 
 #[test]
-fn add_device_turn_raises_its_fence_and_arms_only_the_connect_child_shot() {
+fn add_device_turn_raises_its_fence_and_programs_no_shot_of_its_own() {
     let _guard = begin();
     let mut p = parked();
     unsafe {
-        assert_eq!(observed(), (false, false, None));
+        assert_eq!(observed(), (false, false));
         assert!(!prepare_add(&mut p), "no turn, nothing to park on");
         assert!(take_log().is_empty(), "no shot without a turn");
 
-        // Every state but the CONNECT child observation wakes on an event: no shot.
+        // Every parked state wakes on an event or a polled owner's deadline (#652): no shot.
         install_add(&mut p, DRIVER_START);
         assert!(add_owner(&p) == Some(DRIVER_START));
-        assert_eq!(observed(), (true, false, None));
+        assert_eq!(observed(), (true, false));
         assert!(prepare_add(&mut p));
         assert!(take_log().is_empty(), "an event-woken AddDevice programs no timer");
-        assert_eq!(observed(), (true, false, None));
 
-        set_awaiting(&mut p, true);
-        assert!(prepare_add(&mut p));
-        assert_eq!(observed(), (true, false, Some(1_000 + RETRY)));
-        assert_eq!(take_log(), vec![format!("program:34:{}", 1_000 + RETRY)]);
-
-        // A later receive before the deadline reprograms the same shot.
-        NOW.store(2_000, Ordering::Relaxed);
-        assert!(prepare_add(&mut p));
-        assert_eq!(take_log(), vec![format!("program:34:{}", 1_000 + RETRY)]);
-
-        // The timer consumes the published deadline exactly once, and only when due.
-        assert_eq!(add_wake_due(1_000 + RETRY - 1), 0);
-        assert_eq!(add_wake_due(1_000 + RETRY), 1);
-        assert_eq!(add_wake_due(1_000 + RETRY), 0);
-        assert_eq!(observed(), (true, false, None));
-
-        // A tick drained before the deadline keeps the turn's exact deadline.
-        DELAY_TIMER_TICKS_PENDING.store(1, Ordering::Relaxed);
-        NOW.store(1_000 + RETRY - 1, Ordering::Relaxed);
-        assert!(prepare_add(&mut p));
-        assert_eq!(take_log(), vec![format!("program:34:{}", 1_000 + RETRY)],
-            "an early tick cannot consume the turn's later deadline");
-        PUMP_TIMER_TICKS_DRAINED.store(0, Ordering::Relaxed);
-
-        // Nested pump ticks are drained into the turn, which then arms a fresh shot.
+        // Nested pump ticks are drained into the turn and arm nothing.
         DELAY_TIMER_TICKS_PENDING.store(2, Ordering::Relaxed);
-        NOW.store(1_500 + RETRY, Ordering::Relaxed);
-        PROGRAM_OK.store(false, Ordering::Relaxed);
-        assert!(!prepare_add(&mut p), "a failed program is reported");
+        assert!(prepare_add(&mut p));
         assert_eq!(DELAY_TIMER_TICKS_PENDING.load(Ordering::Relaxed), 0);
         assert_eq!(PUMP_TIMER_TICKS_DRAINED.load(Ordering::Relaxed), 2);
-        let fresh = 1_500 + 2 * RETRY;
-        assert_eq!(take_log(), vec![format!("program:34:{fresh}")]);
-        assert_eq!(observed(), (true, false, Some(fresh)),
-            "the deadline stays published when its program fails");
+        assert!(take_log().is_empty());
+
+        // A polled owner's deadline is the registry's, armed as it is; a failed program is
+        // reported and the turn is retained.
+        *OWNERS.lock().unwrap() = vec![(Some(5_000), DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY)];
+        PROGRAM_OK.store(false, Ordering::Relaxed);
+        assert!(!prepare_add(&mut p), "a failed program is reported");
+        assert_eq!(take_log(), vec!["program:24:5000".to_owned()]);
         assert!(add_owner(&p) == Some(DRIVER_START), "the turn is retained");
     }
 }
 
+/// #652: a parked CONNECT pump's empty child observation kept a 100 ms shot. It now waits on
+/// its decision's inputs: each change polls once, and an unchanged decision blocks.
 #[test]
-fn add_device_connect_child_wait_and_release_clear_every_signal() {
+fn add_device_connect_child_wakes_on_its_inputs_and_release_clears_the_fence() {
     let _guard = begin();
     let mut p = parked();
+    let polls = |log: &[String]| log.iter().filter(|event| *event == "print:local-child").count();
     unsafe {
         install_add(&mut p, DRIVER_START);
-        set_awaiting(&mut p, true);
+        *LOCAL_CHILD.lock().unwrap() = nt_driver_start::LocalChildInputs {
+            ready: 1 << 7, nested_parked: 12, admission: 7,
+            execution_busy: true, fresh_dispatch_busy: true,
+        };
+        park(&mut p);
         assert!(prepare_add(&mut p));
-        take_log();
+        assert!(take_log().is_empty(), "the CONNECT child takes no retry shot");
+        assert!(blocks(&mut p), "an unchanged decision blocks");
 
-        // The child observation ends: the deadline is withdrawn and no shot is taken.
-        set_awaiting(&mut p, false);
-        assert!(prepare_add(&mut p));
-        assert!(take_log().is_empty());
-        assert_eq!(observed(), (true, false, None));
+        let transitions: [(&str, fn(&mut nt_driver_start::LocalChildInputs)); 5] = [
+            ("ready", |inputs| inputs.ready |= 1 << 2),
+            ("nested-parked", |inputs| inputs.nested_parked += 1),
+            ("admission", |inputs| inputs.admission += 1),
+            ("execution", |inputs| inputs.execution_busy = false),
+            ("fresh-dispatch", |inputs| inputs.fresh_dispatch_busy = false),
+        ];
+        for (transition, change) in transitions {
+            park(&mut p);
+            change(&mut LOCAL_CHILD.lock().unwrap());
+            assert!(!blocks(&mut p), "{transition}: the parked CONNECT child stranded");
+            assert!(blocks(&mut p), "{transition}: the poll consumed its change");
+            assert_eq!(polls(&take_log()), 1, "{transition}");
+        }
 
         // Another reservation's release keeps the turn and its fence.
-        set_awaiting(&mut p, true);
-        assert!(prepare_add(&mut p));
-        take_log();
         assert_eq!(release_add(&mut p, REBALANCE), Err(&b"add-device-settle"[..]));
         assert!(add_owner(&p) == Some(DRIVER_START));
         assert_eq!(observed().0, true);
         assert_eq!(release_add(&mut p, DRIVER_START), Ok(()));
         assert!(add_owner(&p) == None);
-        assert_eq!(observed(), (false, false, None));
+        assert_eq!(observed(), (false, false));
         assert_eq!(release_add(&mut p, DRIVER_START), Err(&b"add-device-settle"[..]),
             "nothing left to release");
-
-        // The release also ended the child wait: the next turn takes no shot until it
-        // observes its own empty CONNECT child.
-        install_add(&mut p, REBALANCE);
-        assert!(prepare_add(&mut p));
-        assert!(take_log().is_empty());
     }
 }
 
@@ -463,7 +444,7 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
         let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
         assert!(ensure_queued(&mut p, &permit));
         assert_eq!(queued_owners(&p), vec![first]);
-        assert_eq!(observed(), (false, true, None));
+        assert_eq!(observed(), (false, true));
         assert_eq!(take_log(), vec!["watch:1".to_owned()]);
         // The same claim's turn is reused rather than pushed again.
         assert!(ensure_queued(&mut p, &permit));
@@ -471,7 +452,7 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
 
         assert!(can_park_queued(&p));
         assert!(prepare_queued(&mut p));
-        assert_eq!(observed(), (false, true, None));
+        assert_eq!(observed(), (false, true));
         assert!(take_log().is_empty(), "its child's Call or the wake epochs end the wait");
 
         // A recorded step is not a parkable action.
@@ -525,14 +506,14 @@ fn queued_callback_fence_outlives_its_turns_until_no_callback_is_unsettled() {
         assert!(settle_queued(&mut p));
         assert!(queued_owners(&p).is_empty());
         assert_eq!(take_log(), vec!["consume:1".to_owned()]);
-        assert_eq!(observed(), (false, true, None));
+        assert_eq!(observed(), (false, true));
         *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(first));
         assert!(!prepare_queued(&mut p), "a fence without a turn cannot park");
 
         // Only when no callback is unsettled does the fence fall.
         driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
         assert!(settle_queued(&mut p));
-        assert_eq!(observed(), (false, false, None));
+        assert_eq!(observed(), (false, false));
     }
 }
 

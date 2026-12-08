@@ -29,9 +29,10 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let policy: String = POLICY.lines().filter(|line| !line.starts_with("//!"))
         .map(|line| format!("{line}\n")).collect();
     let fixture = format!(
-        "{SUPPORT}\nmod nt_driver_start {{\n{policy}\n}}\n{}\n{}\n{}\n{CASES}",
+        "{SUPPORT}\nmod nt_driver_start {{\n{policy}\n}}\n{}\n{}\n{}\n{}\n{CASES}",
         function("pub(super) unsafe fn parked_turn_call("),
         function("pub(super) unsafe fn park_queued_callback_root_receive("),
+        function("pub(super) unsafe fn queued_child_yield_owns_dispatch("),
         function("pub(super) unsafe fn wait_retained_settlement("),
     );
     let directory = std::env::temp_dir().join(format!(

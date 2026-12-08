@@ -1,10 +1,10 @@
 //! A parked turn leaves every state through a root event, an exact epoch or a terminal
-//! transition (#382). No state waits on a generic retry shot: the only shots are the CONNECT
-//! child's and a root-polled owner's own deadline, where no root event follows.
+//! transition (#382). No state waits on a generic retry shot: the only shot is a root-polled
+//! owner's own deadline, where no root event follows.
 
 use nt_driver_start::{
-    parked_turn_wake, DueOwnerGuard, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait,
-    ReadyNow, TurnWake, WakeEpochs, WakeSource,
+    local_child_identity, parked_turn_wake, DueOwnerGuard, LocalChildInputs, ParkedReceive,
+    ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow, TurnWake, WakeEpochs, WakeSource,
 };
 
 const WAITS: [ParkedWait; 13] = [
@@ -46,20 +46,15 @@ fn no_parked_turn_state_is_strandable() {
             ParkedTurnState::Quarantined
             | ParkedTurnState::Released
             | ParkedTurnState::Uncertain => assert_eq!(wake, Some(TurnWake::Terminal), "{state:?}"),
+            // A CONNECT pump's empty child observation waits on its decision's inputs (#652).
             ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
-                assert_eq!(wake, Some(TurnWake::ConnectChildRetry))
+                assert_eq!(wake, Some(TurnWake::Epoch(WakeSource::LocalChild)))
             }
             ParkedTurnState::Parked(ParkedWait::OwnerDeadline) => {
                 assert_eq!(wake, Some(TurnWake::OwnerDeadline))
             }
-            // Only those two waits, which no root event follows, keep a timer.
-            _ => assert!(
-                !matches!(
-                    wake,
-                    Some(TurnWake::ConnectChildRetry | TurnWake::OwnerDeadline)
-                ),
-                "{state:?}"
-            ),
+            // Only a root-polled owner's own deadline, which no root event follows, keeps a timer.
+            _ => assert!(!matches!(wake, Some(TurnWake::OwnerDeadline)), "{state:?}"),
         }
     }
 }
@@ -120,6 +115,7 @@ fn advance(epochs: &mut WakeEpochs, source: WakeSource) {
         WakeSource::CallbackRetire => epochs.callback_retired += 1,
         WakeSource::Quarantine => epochs.callback_quarantined += 1,
         WakeSource::Completion => epochs.completion += 1,
+        WakeSource::LocalChild => epochs.local_child += 1,
         source => unreachable!("{source:?} is not an epoch"),
     }
 }
@@ -131,12 +127,14 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
         WakeSource::CallbackRetire,
         WakeSource::Quarantine,
         WakeSource::Completion,
+        WakeSource::LocalChild,
     ] {
         let mut epochs = WakeEpochs {
             lane_idle: 7,
             callback_retired: 3,
             callback_quarantined: 1,
             completion: 40,
+            local_child: 0,
         };
         let mut wake = ParkedTurnWake::new();
         wake.observe_park(epochs);
@@ -485,5 +483,87 @@ fn a_due_owner_arms_once_per_identity() {
         guard.select(1_500, &[moved]),
         Some((1_150, 42)),
         "a set that emptied and came back is new"
+    );
+}
+
+/// #652: a CONNECT pump yielded a child its nested step could not run (`NoReady`): no retained
+/// child was ready, or every ready one was refused admission. Without a retry shot, each
+/// transition that can make that child runnable must wake the parked turn exactly once, and
+/// an unchanged decision must not.
+#[test]
+fn a_parked_connect_child_wakes_on_every_transition_that_can_run_it() {
+    let refused = LocalChildInputs {
+        ready: 0b1000_0000,
+        nested_parked: 12,
+        admission: 7,
+        execution_busy: true,
+        fresh_dispatch_busy: true,
+    };
+    let transitions: [(&str, LocalChildInputs); 5] = [
+        (
+            "a retained child became ready",
+            LocalChildInputs {
+                ready: 0b1000_0010,
+                ..refused
+            },
+        ),
+        (
+            "a pump parked a nested child into an already-ready runner",
+            LocalChildInputs {
+                nested_parked: 13,
+                ..refused
+            },
+        ),
+        (
+            "a lane went idle or a worker claim ended",
+            LocalChildInputs {
+                admission: 8,
+                ..refused
+            },
+        ),
+        (
+            "the running lane released execution",
+            LocalChildInputs {
+                execution_busy: false,
+                ..refused
+            },
+        ),
+        (
+            "a returning pump settled",
+            LocalChildInputs {
+                fresh_dispatch_busy: false,
+                ..refused
+            },
+        ),
+    ];
+    let parked = WakeEpochs {
+        local_child: local_child_identity(refused),
+        ..WakeEpochs::default()
+    };
+    for (transition, inputs) in transitions {
+        let mut wake = ParkedTurnWake::new();
+        wake.observe_park(parked);
+        let current = WakeEpochs {
+            local_child: local_child_identity(inputs),
+            ..parked
+        };
+        assert_eq!(
+            wake.before_receive(current, ReadyNow::NONE),
+            ParkedReceive::Poll(WakeSource::LocalChild),
+            "{transition}: the parked CONNECT child stranded"
+        );
+        // The poll consumed it: the same inputs again are the next pass's own decision.
+        assert_eq!(
+            wake.before_receive(current, ReadyNow::NONE),
+            ParkedReceive::Block,
+            "{transition}"
+        );
+    }
+    // An unchanged decision is no wake: no retry shot polls a child that still cannot run.
+    let mut wake = ParkedTurnWake::new();
+    wake.observe_park(parked);
+    assert_eq!(
+        wake.before_receive(parked, ReadyNow::NONE),
+        ParkedReceive::Block
     );
 }

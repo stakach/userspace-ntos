@@ -3,8 +3,7 @@
 //!
 //! [`ParkedTurns`] lives in the service loop's state and is the only writer. Code without that
 //! state (nested provider pumps, timer collection, admission gates) reads what the owner
-//! publishes through [`parked_turn_snapshot`], and the timer consumes a due CONNECT-child retry
-//! through `root_connect_child_retry_wake_due`. The published words sit in the executor-local
+//! publishes through [`parked_turn_snapshot`]. The published words sit in the executor-local
 //! block, so this directory holds no static of its own.
 //!
 //! A parked turn wakes on events (#382 step D). Endpoint messages and IRQs wake the root
@@ -13,8 +12,9 @@
 //! The wake record snapshots the epochs where a pass parks its turn, after the pass's own work,
 //! and compares them before every parked receive; a spent START budget does
 //! the same. Either makes that receive poll, and an empty poll ends the turn with
-//! `Turn::Rescan`: a selection pass with no message. The one state no root event is known to
-//! end, a CONNECT pump's empty child observation under AddDevice, keeps a single-purpose shot.
+//! `Turn::Rescan`: a selection pass with no message. A CONNECT pump's empty child observation
+//! under AddDevice waits on the identity of its decision's inputs (#652): a child becoming
+//! ready, a nested child parked, or File admission being released.
 //!
 //! The queued-callback fence stays an explicit published word rather than being derived from
 //! the queue owner's unsettled census: that census also counts callbacks that never parked a
@@ -43,31 +43,14 @@ pub(crate) struct ParkedTurnSnapshot {
     pub(crate) add_device_exclusive: bool,
     /// A root-owned queued callback is physically retained while its selected child is absent.
     pub(crate) queued_callback_exclusive: bool,
-    pub(crate) connect_child_retry_deadline: Option<u64>,
 }
 
 pub(crate) fn parked_turn_snapshot() -> ParkedTurnSnapshot {
     let signals = &local().parked_turns;
-    let deadline = |word: &AtomicU64| {
-        let deadline = word.load(Ordering::Acquire);
-        (deadline != u64::MAX).then_some(deadline)
-    };
     ParkedTurnSnapshot {
         add_device_exclusive: signals.add_device_exclusive.load(Ordering::Acquire),
         queued_callback_exclusive: signals.queued_callback_exclusive.load(Ordering::Acquire),
-        connect_child_retry_deadline: deadline(&signals.connect_child_retry_deadline),
     }
-}
-
-/// Consume a due deadline once. The turn's own deadline is consumed by its next arrival.
-fn retry_wake_due(word: &AtomicU64, now: u64) -> u64 {
-    let deadline = word.load(Ordering::Acquire);
-    if deadline == u64::MAX || now < deadline { return 0 }
-    u64::from(word.compare_exchange(deadline, u64::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok())
-}
-
-pub(crate) fn root_connect_child_retry_wake_due(now: u64) -> u64 {
-    retry_wake_due(&local().parked_turns.connect_child_retry_deadline, now)
 }
 
 /// The exact epochs a parked turn's wake record compares.
@@ -79,6 +62,7 @@ unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
         callback_retired,
         callback_quarantined,
         completion: crate::driver_launch::io_manager_mut().completion_sequence(),
+        local_child: nt_driver_start::local_child_identity(local_child_inputs()),
     }
 }
 
@@ -141,11 +125,6 @@ pub(super) struct ParkedTurns {
     /// The AddDevice turn: its exact batch reservation. A Call received while it is parked runs
     /// or is deferred to its own ingress row like any other (#420).
     add_device: Option<RootAddDeviceOwner>,
-    /// The AddDevice turn's CONNECT-child retry deadline, armed only in that state.
-    connect_child_retry_deadline: Option<u64>,
-    /// The parked AddDevice's CONNECT pump yielded with no child to run: the one state that
-    /// keeps a retry shot.
-    add_device_awaiting_connect_child: bool,
     /// Newest last. Each turn is one queue claim's exact physical parent.
     queued_callbacks: Vec<QueuedCallbackSelector>,
     wake: nt_driver_start::ParkedTurnWake,
@@ -162,8 +141,6 @@ impl ParkedTurns {
     pub(super) const fn new() -> Self {
         Self {
             add_device: None,
-            connect_child_retry_deadline: None,
-            add_device_awaiting_connect_child: false,
             queued_callbacks: Vec::new(),
             wake: nt_driver_start::ParkedTurnWake::new(),
             rescan: false,
@@ -231,21 +208,7 @@ impl ParkedTurns {
     /// Park the root on `owner`'s AddDevice. The caller has checked that no turn is held.
     pub(super) fn install_add_device(&mut self, owner: RootAddDeviceOwner) {
         self.add_device = Some(owner);
-        self.connect_child_retry_deadline = None;
         self.publish_add_device();
-    }
-
-    /// A timer tick reached the parked AddDevice: a due CONNECT-child deadline is consumed,
-    /// and an earlier tick cannot consume a later deadline.
-    pub(super) fn observe_add_device_timer(&mut self, now: u64) {
-        if self.connect_child_retry_deadline.is_some_and(|deadline| now >= deadline) {
-            self.connect_child_retry_deadline = None;
-        }
-    }
-
-    /// Whether the parked AddDevice's CONNECT pump yielded with no child to run.
-    pub(super) fn set_add_device_awaiting_connect_child(&mut self, awaiting: bool) {
-        self.add_device_awaiting_connect_child = awaiting;
     }
 
     fn publish_add_device(&self) {
@@ -257,10 +220,6 @@ impl ParkedTurns {
         self.queued_callbacks.push(turn);
         local().parked_turns.queued_callback_exclusive.store(true, Ordering::Release);
     }
-}
-
-fn publish_connect_child_retry(deadline: u64) {
-    local().parked_turns.connect_child_retry_deadline.store(deadline, Ordering::Release);
 }
 
 /// Count a Call a parked queued-callback turn admitted (#382). The total saturates; its receipt
@@ -292,18 +251,14 @@ pub(super) unsafe fn release_root_add_device_turn(
         return Err(b"add-device-settle");
     }
     current.add_device = None;
-    current.connect_child_retry_deadline = None;
-    publish_connect_child_retry(u64::MAX);
-    current.add_device_awaiting_connect_child = false;
     current.publish_add_device();
     Ok(())
 }
 
-/// A parked AddDevice keeps one retry of its own, in the one state no root event is known to
-/// end (#382): its CONNECT pump's empty child observation. It publishes that deadline to the
-/// root's registry of polled owners, and its receive arms from the whole registry (#656).
-/// Arming only programs the shot: its arrival is ACKed into the turn, never delivered to an
-/// owner whose callback could write this retained bank. Nested pump ticks are ACKed there too.
+/// A parked AddDevice wakes on a message, its wake record or a root-polled owner's deadline,
+/// a CONNECT pump's empty child observation included (#652). Its receive arms from the root's
+/// registry of polled owners (#656). A timer arrival is ACKed into the turn, never delivered to
+/// an owner whose callback could write this retained bank. Nested pump ticks are ACKed there too.
 pub(super) unsafe fn prepare_parked_add_device_receive(
     current: &mut ParkedTurns,
     handler: &ExecNtHandler,
@@ -312,26 +267,7 @@ pub(super) unsafe fn prepare_parked_add_device_receive(
     let pending = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
     if pending != 0 {
         PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
-        let now = monotonic_time_100ns();
-        let _ = root_connect_child_retry_wake_due(now);
-        current.observe_add_device_timer(now);
     }
-    if !nt_driver_start::arm_connect_child_retry_shot(current.add_device_awaiting_connect_child) {
-        // Every other parked state wakes on a message, the turn's wake record or a polled
-        // owner's deadline. A shot already programmed wakes the root once, harmlessly.
-        publish_connect_child_retry(u64::MAX);
-        return arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners));
-    }
-    let now = monotonic_time_100ns();
-    let deadline = match current.connect_child_retry_deadline {
-        Some(deadline) if deadline > now => deadline,
-        _ => {
-            let Some(deadline) = now.checked_add(1_000_000) else { return false };
-            current.connect_child_retry_deadline = Some(deadline);
-            deadline
-        }
-    };
-    publish_connect_child_retry(deadline);
     arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
 }
 

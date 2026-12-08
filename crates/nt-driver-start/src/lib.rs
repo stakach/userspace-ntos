@@ -12,9 +12,7 @@ mod parked_turn_call;
 mod parked_turn_wake;
 pub mod preload_catalog;
 mod start_device_admission;
-pub use add_device_child_wait::{
-    arm_connect_child_retry_shot, AddDeviceChildAction, AddDeviceChildWait,
-};
+pub use add_device_child_wait::{AddDeviceChildAction, AddDeviceChildWait};
 pub use add_device_root_policy::{
     parked_add_device_disposition, root_add_device_stop_action, FailedAddDevice,
     ParkedAddDeviceDisposition, ParkedAddDeviceReadiness, RootAddDeviceStop,
@@ -32,8 +30,8 @@ pub use add_device_start_prerequisite::{
 };
 pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
 pub use parked_turn_wake::{
-    parked_turn_wake, DueOwnerGuard, ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait,
-    ReadyNow, TurnWake, WakeEpochs, WakeSource,
+    local_child_identity, parked_turn_wake, DueOwnerGuard, LocalChildInputs, ParkedReceive,
+    ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow, TurnWake, WakeEpochs, WakeSource,
 };
 pub use start_device_admission::{start_device_admission, StartDeviceAdmission};
 

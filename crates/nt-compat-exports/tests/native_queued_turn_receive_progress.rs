@@ -58,7 +58,7 @@ fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued turn receive regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 8 passed"), "every case ran:\n{stdout}");
 }
 
 const SUPPORT: &str = r#"
@@ -83,6 +83,9 @@ enum Action {
     RetryAck,
     /// The turn's child yielded and the root owes it a restore retry: parkable.
     RetryRestore,
+    /// The retried restore resumed the turn's child, which took a scheduler yield: it still
+    /// owns the running dispatch, and the root owes it the next turn, not an idle receive.
+    ChildYielded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,9 +180,15 @@ unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
 struct ParkedRootQueuedCallbackPermit;
 impl ParkedRootQueuedCallbackPermit {
     fn retained() -> Option<Self> {
-        matches!(state().action, Action::NeedsChild | Action::Newer | Action::RetryRestore)
+        matches!(state().action,
+            Action::NeedsChild | Action::Newer | Action::RetryRestore | Action::ChildYielded)
             .then_some(Self)
     }
+}
+/// Production asks the lane owner whether the yielded child still owns the running dispatch.
+unsafe fn queued_child_yield_owns_dispatch(_: &ParkedRootQueuedCallbackPermit) -> bool {
+    effect("child-yield");
+    state().action == Action::ChildYielded
 }
 unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, _: &ParkedRootQueuedCallbackPermit) -> bool {
     effect("ensure");
@@ -304,13 +313,33 @@ fn a_turn_parked_on_a_restore_retry_retries_it_after_each_root_event() {
     let script = [(Action::RetryRestore, ConnectPumpSettlement::RetryableRestore)];
     for (flow, reason, effects) in prepare(Action::RetryRestore, &script) {
         assert!(proceeds(&flow) && reason.is_none());
-        assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
+        assert_eq!(effects, ["gate", "capture", "settle", "child-yield", "ensure", "observe-park",
+            "prepare-queued"]);
     }
     // The hold was released: the retry restores and the turn parks on the child it now needs.
     let script = [(Action::NeedsChild, ConnectPumpSettlement::AwaitingLocalChild)];
     for (flow, reason, effects) in prepare(Action::RetryRestore, &script) {
         assert!(proceeds(&flow) && reason.is_none());
         assert_eq!(effects, ["gate", "capture", "settle", "ensure", "observe-park", "prepare-queued"]);
+    }
+}
+
+/// KVM 47946597912: the root's receive preparation retried a parked turn's restore, which
+/// resumed its child on lane 20; the child yielded with that lane still running, and the root
+/// went on to its idle receive: `ownership-ingress-execution-busy`, a retained-ingress exit.
+/// Maintenance gives such a child its next turn in the same settlement; so must the receive.
+#[test]
+fn a_child_that_yielded_with_its_lane_running_is_resumed_before_any_receive() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let script = [
+        (Action::ChildYielded, ConnectPumpSettlement::RetryableRestore),
+        (Action::NeedsChild, ConnectPumpSettlement::AwaitingLocalChild),
+    ];
+    for (flow, reason, effects) in prepare(Action::RetryRestore, &script) {
+        assert!(proceeds(&flow) && reason.is_none());
+        assert_eq!(effects, ["gate", "capture", "settle", "child-yield", "capture", "settle",
+            "ensure", "observe-park", "prepare-queued"],
+            "the yielded child runs again before the turn parks; the receive never sees its lane");
     }
 }
 

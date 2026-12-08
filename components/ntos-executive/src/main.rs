@@ -3200,8 +3200,6 @@ const DELAY_TIMER_SOURCE_HOSTED_DYNAMIC_DELETE: u64 = 29;
 const DELAY_TIMER_SOURCE_HOSTED_PROVIDER_STARTUP_RESTORE: u64 = 30;
 const DELAY_TIMER_SOURCE_NESTED_ACQUIRE_ABORT: u64 = 31;
 const DELAY_TIMER_SOURCE_HOSTED_IRQ_RETRY: u64 = 33;
-/// A parked AddDevice whose CONNECT pump yielded with no child (#382: no root event is known).
-const DELAY_TIMER_SOURCE_ROOT_CONNECT_CHILD_RETRY: u64 = 34;
 const DELAY_TIMER_SOURCE_PRIMARY_ALIAS_RETRY: u64 = 35;
 const DELAY_TIMER_SOURCE_HOSTED_SPAWN_ABORT: u64 = 36;
 const DELAY_TIMER_SOURCE_WIN32K_STARTUP_RESTORE: u64 = 32;
@@ -17739,7 +17737,6 @@ unsafe fn root_polled_owners(
         user_timer: handler.user_timer_next_deadline(now),
         job_time: handler.job_time_sample_next_deadline(),
         component_resume: service_sec_image::component_resume::next_deadline(&handler.pm),
-        root_connect_child: service_sec_image::parked_turn_snapshot().connect_child_retry_deadline,
         root_receive_restore: service_sec_image::root_receive_restore_retry_deadline(),
         primary_alias: service_sec_image::primary_alias_retry_deadline(),
         hosted_spawn_abort: hosted_spawn_uncertainty::next_deadline(),
@@ -18155,7 +18152,6 @@ unsafe fn delay_timer_drain_due_work(
             now,
         ))
         + timer_retry_wake_due(now_100ns)
-        + service_sec_image::root_connect_child_retry_wake_due(now_100ns)
         + timer_deadline::queued_work_receive_poll_wake_due(now_100ns)
         + installer_child_span_census::consume_due_gap_deadlines(now_100ns)
         + service_sec_image::primary_alias_retry_wake_due(now_100ns)
@@ -18419,13 +18415,12 @@ unsafe fn delay_timer_interrupt(
 }
 
 /// A physically parked AddDevice bank excludes ordinary timer callbacks that may write that
-/// page. Consume only this root turn's wake and ACK the delivered one-shot. Other due owners
-/// retain their deadlines until the exact parent has released its shared banks.
+/// page. ACK the delivered one-shot into the turn: due owners retain their deadlines until the
+/// exact parent has released its shared banks.
 unsafe fn ack_parked_add_device_retry_timer() -> Result<(), nt_status::NtStatus> {
     let _delivery = TIMER_DELIVERY_GATE.try_enter()
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     LAST_REARM_AUTHORITY.invalidate();
-    let _ = service_sec_image::root_connect_child_retry_wake_due(monotonic_time_100ns());
     TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
     delay_timer_ack_irq()
 }
