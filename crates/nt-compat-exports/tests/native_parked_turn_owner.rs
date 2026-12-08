@@ -68,6 +68,13 @@ fn model_module(name: &str, source: &str) -> String {
 
 const SERVICE_ITEMS: &[&str] = &[
     "enum RootAddDeviceOwner",
+    "enum ConnectPumpSettlement",
+    "enum FilePumpTurn",
+    "static QUEUED_SETTLEMENT_BUDGETS_SPENT",
+    "static QUEUED_SETTLEMENT_WORK_LEFT",
+    "fn queued_settlement_ready(",
+    "unsafe fn settle_queued_callbacks(",
+    "pub(crate) unsafe fn root_work_ready_now(",
     "pub(crate) struct ParkedRootQueuedCallbackPermit",
     "impl ParkedRootQueuedCallbackPermit",
 ];
@@ -107,6 +114,11 @@ unsafe fn park(p: &mut Parked) { p.observe_park() }
 fn budget_left(p: &mut Parked) { p.note_budget_remaining() }
 /// The root's receive decision with the ready-now facts the test set.
 unsafe fn blocks(p: &mut Parked) -> bool { p.receive_blocks(*READY.lock().unwrap()) }
+/// The root's receive decision with the production ready-now predicate (#700).
+unsafe fn blocks_now(p: &mut Parked) -> bool {
+    let ready = root_work_ready_now(&ExecNtHandler, p);
+    p.receive_blocks(ready)
+}
 unsafe fn prepare_add(p: &mut Parked) -> bool { prepare_parked_add_device_receive(p, &ExecNtHandler) }
 unsafe fn release_add(p: &mut Parked, owner: RootAddDeviceOwner) -> Result<(), &'static [u8]> {
     release_root_add_device_turn(p, owner)
@@ -182,7 +194,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 14 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -191,6 +203,8 @@ pub mod nt_driver_start {
     pub struct PendingOperationReservation(pub u64);
     pub use crate::start_device_admission_model::{start_device_admission, StartDeviceAdmission};
     WAKE_MODEL
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ParkedAddDeviceDisposition { RunChild, AwaitOwnWake }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum RootAddDeviceStop { ParentRetained, Settle, Notification }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -319,6 +333,13 @@ pub mod driver_launch {
         static mut IO: IoManager = IoManager;
         &mut *core::ptr::addr_of_mut!(IO)
     }
+    pub struct Services;
+    impl Services {
+        pub fn ready_identity(&self) -> Option<u64> { None }
+    }
+    pub fn with_service_continuations<T>(observe: impl FnOnce(&Services) -> T) -> T {
+        observe(&Services)
+    }
 }
 
 pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
@@ -330,6 +351,23 @@ use spawn_hosts::shared_ingress::owner::runtime::LANE_IDLE;
 
 fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).unwrap())); }
 fn print_u64(value: u64) { log(format!("print:{value}")); }
+
+/// The queue owner's settlement turns, scripted: `Progressed` while any remain (#700).
+static PROGRESSED_TURNS: AtomicU64 = AtomicU64::new(0);
+unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
+    if PROGRESSED_TURNS.load(Ordering::Relaxed) == 0 { return FilePumpTurn::Settled; }
+    PROGRESSED_TURNS.fetch_sub(1, Ordering::Relaxed);
+    FilePumpTurn::Progressed
+}
+/// The other ready-now owners have nothing ready in these cases.
+unsafe fn nested_hosted_file_work_ready() -> bool { false }
+unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] { [None; 7] }
+unsafe fn root_add_device_disposition(_: &ExecNtHandler, _: RootAddDeviceOwner)
+    -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
+{
+    None
+}
+mod parked_turns { pub(crate) use super::deferred_start_ready; }
 
 unsafe fn trace_queued_callback_root_failure(
     stage: &str, _: &[QueuedCallbackSelector], _: Option<&ParkedRootQueuedCallbackPermit>,
@@ -362,6 +400,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     OWNERS.lock().unwrap().clear();
     *READY.lock().unwrap() = nt_driver_start::ReadyNow::NONE;
     *LOCAL_CHILD.lock().unwrap() = nt_driver_start::LocalChildInputs::default();
+    PROGRESSED_TURNS.store(0, Ordering::Relaxed);
     guard
 }
 
@@ -770,6 +809,51 @@ fn the_turn_release_admits_the_deferred_start_and_wakes_it_once() {
         let _pump = batch_drive(false);
         assert!(start_dispatched(), "the deferred START is admitted after the turn");
         assert!(!deferred_start_wake(), "an admitted START raises no wake");
+    }
+}
+
+/// #700: a queued-callback settlement that spends its budget on real progress has work left
+/// and no native completion to follow. The root's next receive must run another pass, once per
+/// spent budget, never block as though an owner waited on its own completion.
+#[test]
+fn a_spent_queued_settlement_budget_is_ready_now_work() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        install_add(&mut p, DRIVER_START);
+        park(&mut p);
+        assert!(blocks_now(&mut p), "nothing ready: the parked receive blocks");
+
+        PROGRESSED_TURNS.store(600, Ordering::Relaxed);
+        assert!(matches!(settle_queued_callbacks(), ConnectPumpSettlement::Retained));
+        park(&mut p);
+        assert!(!blocks_now(&mut p), "a spent budget left work: the receive polls");
+        assert!(blocks_now(&mut p), "one poll per spent budget, no spin");
+
+        // The next pass spends the budget again on new progress: a new identity, one poll.
+        PROGRESSED_TURNS.store(600, Ordering::Relaxed);
+        let _ = settle_queued_callbacks();
+        park(&mut p);
+        assert!(!blocks_now(&mut p), "new progress spent the budget again");
+        assert!(blocks_now(&mut p));
+
+        // The settlement finishes within its budget: nothing is ready now.
+        let _ = settle_queued_callbacks();
+        park(&mut p);
+        assert!(blocks_now(&mut p), "a finished settlement leaves no ready work");
+    }
+}
+
+/// The same spent budget with no turn parked: the root's receive must not block either.
+#[test]
+fn a_spent_queued_settlement_budget_never_blocks_an_unparked_receive() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        PROGRESSED_TURNS.store(600, Ordering::Relaxed);
+        let _ = settle_queued_callbacks();
+        assert!(!blocks_now(&mut p), "a spent budget is ready now with no turn parked");
+        assert!(blocks_now(&mut p), "one poll per spent budget, no spin");
     }
 }
 "#;

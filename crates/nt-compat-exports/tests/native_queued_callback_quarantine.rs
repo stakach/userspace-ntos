@@ -117,6 +117,8 @@ const SERVICE_ITEMS: &[&str] = &[
     "enum ConnectPumpSettlement",
     "enum FilePumpTurn",
     "unsafe fn settle_queued_callback_turn(",
+    "static QUEUED_SETTLEMENT_BUDGETS_SPENT",
+    "static QUEUED_SETTLEMENT_WORK_LEFT",
     "unsafe fn settle_queued_callbacks(",
 ];
 
