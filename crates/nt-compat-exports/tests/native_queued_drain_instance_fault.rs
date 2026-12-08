@@ -70,7 +70,7 @@ fn the_root_contains_an_instance_fault_and_stops_only_for_capacity() {
         "an instance fault is named and contained:\n{decision}"
     );
     let trace = item(REFUSAL, "pub(crate) fn trace_instance_faulted(");
-    for field in ["instance=", "stage=", "status=0x"] {
+    for field in ["instance=", "driver=", "stage=", "status=0x"] {
         assert!(trace.contains(field), "the receipt names {field}");
     }
     let fault = item(REFUSAL, "pub(crate) fn fault_instance(");
@@ -171,6 +171,10 @@ thread_local! {
     pub static REFUSE: RefCell<fn() -> QueuedDrainRefusal> = RefCell::new(refuse_0);
 }
 
+pub fn print_instance_driver_name(index: usize) {
+    print_str(format!("\\Driver\\fixture{index}").as_bytes());
+}
+
 pub fn register_instance_ready(index: usize, ready: bool) {
     INSTANCES.with(|all| {
         let mut all = all.borrow_mut();
@@ -261,7 +265,7 @@ mod cases {
             assert!(ROW_RETAINED.with(|row| *row.borrow()), "the row was not released");
             let out = OUT.with(|out| out.borrow().clone());
             assert!(out.contains(&format!(
-                "[queued-callback-instance-faulted] instance=0 stage={} status=0x",
+                "[queued-callback-instance-faulted] instance=0 driver=\\Driver\\fixture0 stage={} status=0x",
                 String::from_utf8_lossy(refusal.stage))), "{out}");
         }
     }

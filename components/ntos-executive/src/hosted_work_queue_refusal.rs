@@ -39,6 +39,8 @@ impl QueuedDrainRefusal {
     pub(crate) fn trace_instance_faulted(self) {
         crate::print_str(b"[queued-callback-instance-faulted] instance=");
         crate::print_u64(self.instance as u64);
+        crate::print_str(b" driver=");
+        super::print_instance_driver_name(self.instance);
         crate::print_str(b" stage=");
         crate::print_str(self.stage);
         crate::print_str(b" status=0x");

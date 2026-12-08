@@ -510,6 +510,24 @@ pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
 mod hosted_work_queue_owner;
 #[path = "hosted_work_queue_refusal.rs"]
 mod hosted_work_queue_refusal;
+
+/// Print a driver instance's object name, such as `\Driver\atapi`, so a receipt shows when it
+/// is the boot or storage stack. Units outside ASCII print as `?`.
+fn print_instance_driver_name(index: usize) {
+    let Some(record) = instance(index)
+        .and_then(|inst| io_manager_mut().driver(DriverId(inst.driver_id)))
+    else {
+        print_str(b"unnamed");
+        return;
+    };
+    for component in record.name.components() {
+        print_str(b"\\");
+        for &unit in component.as_units() {
+            let byte = if (0x20..0x7f).contains(&unit) { unit as u8 } else { b'?' };
+            print_str(&[byte]);
+        }
+    }
+}
 pub(crate) use hosted_work_queue_refusal::{QueuedDrainRefusal, QueuedDrainRefusalKind};
 pub(crate) use hosted_work_queue_owner::{
     QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
