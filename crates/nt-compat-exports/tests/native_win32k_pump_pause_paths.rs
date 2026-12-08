@@ -231,6 +231,18 @@ fn resume_paths_have_no_catch_all() {
             path.signature
         );
     }
+    for (source, signature) in GUI_RESULT_PATHS {
+        let body = body(source, signature);
+        assert!(!body.contains("_ =>"), "{signature} has a catch-all");
+        assert!(
+            !body.contains("trace_unowned_pump_pause("),
+            "{signature} still traces an unowned pause"
+        );
+        assert!(
+            !body.contains("Failed(pump.status)"),
+            "{signature} reduces a pause to its pending status"
+        );
+    }
     let maintenance = body(
         RECEIVE,
         "pub(crate) unsafe fn classify_root_maintenance_returned_pump(",
@@ -510,4 +522,86 @@ fn resume_paths_narrow_their_pause_and_retain_a_wall() {
         body(SPAWN, "unsafe fn component_pump_continue_receive_half(")
             .contains("return_on_seh_refusal, None, false, None, false,")
     );
+}
+
+const SEC_IMAGE: &str =
+    include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+
+/// #671: the returned pump of an ordinary GUI copyout, classified once, and its Root-origin
+/// admission. Neither may have a catch-all.
+const GUI_RESULT_PATHS: [(&str, &str); 2] = [
+    (
+        GLUE,
+        "pub(crate) unsafe fn classify_ordinary_gui_copyout_result(",
+    ),
+    (SEC_IMAGE, "unsafe fn admit_gui_classified("),
+];
+
+/// Pauses a GUI copyout's returned pump has no wait owner for. Both origins keep the raw
+/// pump in the GUI row: a Root row is quarantined, a Resumed frame retains its pump.
+const GUI_RETAINED: [&str; 12] = [
+    "CaptureRefused",
+    "RootIngress",
+    "RootMaintenance",
+    "NestedRestore",
+    "NestedChildReady",
+    "NestedChildQuarantined",
+    "NestedRestoreQuarantined",
+    "Scheduler",
+    "ServiceDeferred",
+    "GuiCopyoutReply",
+    "GuiCopyoutPending",
+    "Wall",
+];
+
+/// #671: the last pause classifier with the pre-#678 flag chain. A resumed frame's GUI copyout
+/// whose provider then paused was reported as `pump-failed status=0x103`.
+#[test]
+fn a_gui_copyout_result_names_every_pause() {
+    let classifier = body(GLUE, GUI_RESULT_PATHS[0].1);
+    assert_eq!(classifier.matches(".pause()").count(), 1, "classified once");
+    for flag_test in FLAG_TESTS.iter().chain(&[
+        "if pump.provider_wait_suspended()",
+        "if pump.lpc_wait_suspended",
+        "if pump.callback_suspended",
+        "if !pump.completed",
+    ]) {
+        assert!(!classifier.contains(flag_test), "still classifies with `{flag_test}`");
+    }
+    assert_eq!(named(classifier), ALL.to_vec());
+    let retained = classifier
+        .split_once("retained @ (PumpPause::")
+        .expect("the classifier retains the pauses it has no owner for")
+        .1;
+    let (pattern, arm) = retained.split_once("=>").unwrap();
+    assert_eq!(named(&format!("PumpPause::{pattern}")), GUI_RETAINED.to_vec());
+    assert!(arm[..arm.find("\n        }").unwrap()]
+        .contains("GuiCopyoutResult::PauseRetained(retained)"));
+    assert!(classifier.contains("trace_gui_copyout_result_pause(retained, dispatch"));
+    assert!(GLUE.contains("print_str(b\"[gui-copyout-result-pause] kind=\");"));
+
+    // Root origin: every pause is named; each retained one is quarantined in its exact row.
+    let root = body(SEC_IMAGE, GUI_RESULT_PATHS[1].1);
+    assert_eq!(named(root), ALL.to_vec());
+    let (pattern, arm) = root
+        .split_once("GuiCopyoutResult::PauseRetained(")
+        .expect("the Root admission names a retained pause")
+        .1
+        .split_once("=>")
+        .unwrap();
+    assert_eq!(named(pattern), GUI_RETAINED.to_vec());
+    assert!(arm[..arm.find("return false;").unwrap()]
+        .contains("ordinary_gui_copyout_owner::quarantine(gui.ticket);"));
+
+    // Resumed origin: the narrowed pause keeps the raw pump with the frame's prior owner.
+    let finish = body(RESUME_EXECUTE, "unsafe fn finish_gui_copyout(");
+    let arm = finish
+        .split_once("GuiCopyoutResult::PauseRetained(pause) =>")
+        .expect("a resumed GUI copyout retains its pause")
+        .1;
+    assert!(arm.contains("pause.resumed()"));
+    assert!(arm.contains(
+        "ComponentPumpCompletion::PauseRetained(continuation.pending, pump.pump, pump.channel,"
+    ));
+    assert!(!finish.contains("Failed("));
 }

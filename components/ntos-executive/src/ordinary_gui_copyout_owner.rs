@@ -28,7 +28,7 @@ struct Row {
     origin: Origin,
     page_restored: bool,
     reply_gate: nt_component_suspension::GuiCopyoutReplyGate,
-    classified: Option<ProviderWaitPumpCompletion>,
+    classified: Option<GuiCopyoutResult>,
     callback_capture_entered: bool,
     callback_token: Option<u64>,
     callback_transfer: Option<crate::service_sec_image::GuiCallbackTransfer>,
@@ -285,7 +285,7 @@ pub(crate) unsafe fn needs_callback_reservation(ticket: Ticket) -> bool {
 
 /// Classify the native result once. A refused pure admission may retry the transfer, never the
 /// physical GUI Reply or the completion-side client unregister/output capture.
-pub(crate) unsafe fn classify_once(ticket: Ticket) -> Option<ProviderWaitPumpCompletion> {
+pub(crate) unsafe fn classify_once(ticket: Ticket) -> Option<GuiCopyoutResult> {
     let (snapshot, pump, service_wait, nested_user_callback) = {
         let row = match (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut) {
@@ -324,8 +324,9 @@ pub(crate) unsafe fn mark_terminal(
     let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
     if !exact(row, ticket) || row.terminal.is_some()
-        || !matches!(row.classified, Some(ProviderWaitPumpCompletion::Completed(_)
-            | ProviderWaitPumpCompletion::UserCallbackSuspended))
+        || !matches!(row.classified, Some(GuiCopyoutResult::Pump(
+            ProviderWaitPumpCompletion::Completed(_)
+            | ProviderWaitPumpCompletion::UserCallbackSuspended)))
     { return false; }
     row.terminal = Some(terminal);
     true
