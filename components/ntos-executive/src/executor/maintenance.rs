@@ -497,10 +497,18 @@ pub(super) unsafe fn maintain(
                 crate::driver_launch::drain_hosted_queued_callbacks_at_root()
             };
             if let Err(refusal) = queued_admission {
-                lp.exit.stop = refusal.status as u32 as u64;
-                lp.exit.stop_ssn = 0;
-                lp.exit.record(b"queued-callback-admission");
-                return ControlFlow::Break(Turn::Exit);
+                match refusal.kind {
+                    crate::driver_launch::QueuedDrainRefusalKind::Capacity => {
+                        lp.exit.stop = refusal.status as u32 as u64;
+                        lp.exit.stop_ssn = 0;
+                        lp.exit.record(b"queued-callback-admission");
+                        return ControlFlow::Break(Turn::Exit);
+                    }
+                    // The refused entry failed its instance; its queue row stays retained
+                    // and every other instance keeps draining.
+                    crate::driver_launch::QueuedDrainRefusalKind::InstanceFaulted =>
+                        refusal.trace_instance_faulted(),
+                }
             }
         }
         let callback_settlement = {
