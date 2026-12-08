@@ -22,15 +22,32 @@ impl ExecNtHandler {
             Ok(captured) => captured,
             Err(status) => return status,
         };
+        let pi = self.pi;
+        let root = captured.root;
+        // Every refusal from here names its site (#731).
+        macro_rules! refuse {
+            ($site:literal, $status:expr) => { refuse!($site, $status, 0, u64::MAX) };
+            ($site:literal, $status:expr, $target:expr, $bad:expr) => {
+                return named_object_refusal::symlink_create_refused(named_object_refusal::Refusal {
+                    root, target_length: $target as u64, bad_unit: $bad,
+                    name_length: captured.path_len.unwrap_or(0) as u64,
+                    ..named_object_refusal::Refusal::new($site, $status, pi)
+                })
+            };
+        }
         // Capture each caller buffer once, through the prepared reader, before any other work
         // (#656): a stale read of SMSS's target failed its DosDevices links.
         let transient_scope = allocator::enter_transient();
         let target16 = match self.capture_user_unicode_string16(self.pi, tgt) {
             Ok(target) => target,
+            Err(status) if status == nt_fs::STATUS_OBJECT_NAME_INVALID =>
+                refuse!(b"target-shape", status),
             Err(status) => return status,
         };
         if target16.len() > OBJ_NAME_CAP || target16.iter().any(|unit| *unit > 0x7f) {
-            return nt_fs::STATUS_OBJECT_NAME_INVALID;
+            let bad = target16.iter().position(|unit| *unit > 0x7f)
+                .map_or(u64::MAX, |index| u64::from(target16[index]) | (index as u64) << 16);
+            refuse!(b"target-unit", nt_fs::STATUS_OBJECT_NAME_INVALID, target16.len(), bad);
         }
         let mut tbuf = [0u8; OBJ_NAME_CAP]; // keep the target's case (a device path)
         let tl = target16.len();
@@ -40,34 +57,34 @@ impl ExecNtHandler {
         drop(target16);
         drop(transient_scope);
         let Some(path) = captured.path() else {
-            return 0xC000_0033;
+            refuse!(b"path-absent", 0xC000_0033, tl, u64::MAX);
         };
         let permanent = captured.attributes & OBJ_PERMANENT != 0;
         let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
             Ok(resolved) => resolved,
-            Err(status) => return status,
+            Err(status) => refuse!(b"root-path", status, tl, u64::MAX),
         };
         let mut absolute_link = [0u8; NAMED_OBJECT_PATH_CAP];
         let Some(absolute_link_len) =
             self.object_namespace_absolute_name_into(root_idx, path, &mut absolute_link)
         else {
-            return nt_fs::STATUS_OBJECT_NAME_INVALID;
+            refuse!(b"absolute-name", nt_fs::STATUS_OBJECT_NAME_INVALID, tl, u64::MAX);
         };
         let Some(absolute_link) =
             core::str::from_utf8(&absolute_link[..absolute_link_len]).ok()
         else {
-            return nt_fs::STATUS_OBJECT_NAME_INVALID;
+            refuse!(b"absolute-utf8", nt_fs::STATUS_OBJECT_NAME_INVALID, tl, u64::MAX);
         };
         let Some(target) = core::str::from_utf8(&tbuf[..tl]).ok() else {
-            return nt_fs::STATUS_OBJECT_NAME_INVALID;
+            refuse!(b"target-utf8", nt_fs::STATUS_OBJECT_NAME_INVALID, tl, u64::MAX);
         };
         let local = self.obj_resolve_open_link(path, root_idx);
         if let Some(index) = local {
             if self.obj_ns[index].kind != OBJ_KIND_SYMBOLIC_LINK {
-                return 0xC000_0024;
+                refuse!(b"local-kind", 0xC000_0024, tl, u64::MAX);
             }
             if self.obj_ns[index].target() != &tbuf[..tl] {
-                return 0xC000_0035;
+                refuse!(b"local-target", 0xC000_0035, tl, u64::MAX);
             }
         }
         let open_if = captured.attributes & 0x80 != 0;
@@ -81,7 +98,7 @@ impl ExecNtHandler {
                 case_insensitive,
             ) {
                 Ok(result) => result,
-                Err(status) => return status.raw() as u32,
+                Err(status) => refuse!(b"canonical-create", status.raw() as u32, tl, u64::MAX),
             };
         let prior_payload = local.map(|index| self.obj_ns[index].payload);
         let index = match local {
