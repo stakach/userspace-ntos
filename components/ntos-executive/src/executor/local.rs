@@ -94,6 +94,9 @@ pub(crate) struct ExecutorLocal {
     /// What the service loop's parked-turn owner publishes for readers without its state. One
     /// set for every executor: a member reads root's fences, never an empty copy of its own.
     pub(crate) parked_turns: &'static ParkedTurnSignals,
+    /// Where root's signals live, so the executive keeps one static. Every block has the slot;
+    /// only root's is ever named, and only through `parked_turns` and the publisher.
+    parked_turn_storage: ParkedTurnSignals,
     /// Built only in this module.
     _sealed: Sealed,
 }
@@ -129,8 +132,11 @@ pub(crate) struct MemberSeed {
     pub(crate) client: ClientContext,
 }
 
-/// The one set of parked-turn signals. Only root's service-loop owner writes them.
-static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
+/// The one set of parked-turn signals, in root's block. Only root's service-loop owner writes
+/// them.
+fn root_parked_turn_signals() -> &'static ParkedTurnSignals {
+    &ROOT_EXECUTOR_LOCAL.parked_turn_storage
+}
 
 /// What the service loop's parked-turn owner (`service_sec_image::parked_turns::ParkedTurns`)
 /// publishes for readers outside the service loop. There is one set, a root static, and every
@@ -252,7 +258,7 @@ impl ParkedTurnPublisher {
 
 /// The writer of root's one set of parked-turn signals.
 pub(crate) fn parked_turn_publisher() -> ParkedTurnPublisher {
-    ParkedTurnPublisher(&ROOT_PARKED_TURN_SIGNALS)
+    ParkedTurnPublisher(root_parked_turn_signals())
 }
 
 /// An executor's rewindable allocation lane: the arena the allocator routes to while a
@@ -362,6 +368,13 @@ impl ExecutorLocal {
         Self::seeded(seed.ipc_buffer.get(), seed.transient, seed.client)
     }
 
+    /// A second root-shaped block for the FS probe, which selects it on root's own TCB before
+    /// boot publishes anything, so it is seeded exactly as root's block is.
+    #[cfg(feature = "executor-local-fs-probe")]
+    pub(crate) const fn fs_probe() -> Self {
+        Self::root()
+    }
+
     const fn seeded(ipc_buffer: u64, transient: TransientLane, client: ClientContext) -> Self {
         Self {
             self_anchor: AtomicPtr::new(core::ptr::null_mut()),
@@ -379,7 +392,8 @@ impl ExecutorLocal {
             client_pi: AtomicU64::new(client.pi),
             scratch_base: AtomicU64::new(client.scratch_base),
             transient,
-            parked_turns: &ROOT_PARKED_TURN_SIGNALS,
+            parked_turns: &ROOT_EXECUTOR_LOCAL.parked_turn_storage,
+            parked_turn_storage: ParkedTurnSignals::new(),
             _sealed: Sealed,
         }
     }
@@ -454,14 +468,8 @@ pub(crate) fn install_root() -> bool {
     select_current_tcb(&ROOT_EXECUTOR_LOCAL) == 0
 }
 
-/// A second root-shaped block. The FS probe selects it on root's own TCB before boot publishes
-/// anything, so it is seeded exactly as root's block is.
 #[cfg(feature = "executor-local-fs-probe")]
-static FS_PROBE_LOCAL: ExecutorLocal = ExecutorLocal::root();
-
-#[cfg(feature = "executor-local-fs-probe")]
-pub(crate) fn probe_fs_selection() -> bool {
-    let other = &FS_PROBE_LOCAL;
+pub(crate) fn probe_fs_selection(other: &'static ExecutorLocal) -> bool {
     let select_reply = select_current_tcb(other);
     let other_seen = if select_reply == 0 {
         local() as *const ExecutorLocal as u64

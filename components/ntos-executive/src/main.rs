@@ -29671,6 +29671,10 @@ struct Fat32 {
 static NATIVE_WORKER_PROBE_OWNER: core::sync::atomic::AtomicPtr<executor::NativeWorkerProbe> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// The FS probe's second block, outside the executor's one-block layout rule.
+#[cfg(feature = "executor-local-fs-probe")]
+static PROBE_EXECUTOR_LOCAL: executor::ExecutorLocal = executor::ExecutorLocal::fs_probe();
+
 #[no_mangle]
 #[link_section = ".text._start"]
 unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
@@ -29680,7 +29684,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             print_str(b"[boot] root executor FS anchor install failed\n");
             park();
         }
-        let passed = executor::probe_fs_selection();
+        let passed = executor::probe_fs_selection(&PROBE_EXECUTOR_LOCAL);
         if passed {
             print_str(b"[executor-local-fs-probe] PASS\n");
         } else {
