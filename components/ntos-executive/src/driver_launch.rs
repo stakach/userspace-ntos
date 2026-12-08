@@ -508,6 +508,27 @@ pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
 }
 #[path = "hosted_work_queue_owner.rs"]
 mod hosted_work_queue_owner;
+#[path = "hosted_work_queue_refusal.rs"]
+mod hosted_work_queue_refusal;
+
+/// Print a driver instance's object name, such as `\Driver\atapi`, so a receipt shows when it
+/// is the boot or storage stack. Units outside ASCII print as `?`.
+fn print_instance_driver_name(index: usize) {
+    let Some(record) = instance(index)
+        .and_then(|inst| io_manager_mut().driver(DriverId(inst.driver_id)))
+    else {
+        print_str(b"unnamed");
+        return;
+    };
+    for component in record.name.components() {
+        print_str(b"\\");
+        for &unit in component.as_units() {
+            let byte = if (0x20..0x7f).contains(&unit) { unit as u8 } else { b'?' };
+            print_str(&[byte]);
+        }
+    }
+}
+pub(crate) use hosted_work_queue_refusal::{QueuedDrainRefusal, QueuedDrainRefusalKind};
 pub(crate) use hosted_work_queue_owner::{
     QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
     UnselectableRow, settle_unselectable_queued_callback,
@@ -36465,7 +36486,7 @@ unsafe fn drain_hosted_work_queue_for_instance(
     inst: DriverInstance,
     caller: nt_process::native_handle::NativeHandleCaller,
     io_only: bool,
-) -> Result<HostedWorkQueueDrainProgress, i32> {
+) -> Result<HostedWorkQueueDrainProgress, QueuedDrainRefusal> {
     // A prior callback may own an entered Reply after its ring slot advanced. The global
     // drain guard is stack-scoped, so this per-instance claim fences later queue entries.
     // A quarantined claim fences only this lane: its entries stay published, unclaimed.
@@ -36479,7 +36500,7 @@ unsafe fn drain_hosted_work_queue_for_instance(
     let shared = inst.exec_shared_va;
     let Some(exec_code_va) = ExecVaWindow::try_for_instance(instance_index).map(|win| win.code_va)
     else {
-        return Err(STATUS_DEVICE_NOT_READY);
+        return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"exec-window"));
     };
     let saved_irql = read_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *const u8);
     let mut drained = 0u64;
@@ -36504,18 +36525,16 @@ unsafe fn drain_hosted_work_queue_for_instance(
         let claim_key = hosted_work_queue_owner::QueueEntryKey::new(inst, head, entry.work_item);
         let file_floor = hosted_file_owners::generic_file_owner_high_water();
         if !hosted_work_queue_owner::claim(instance_index, claim_key, entry, file_floor) {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(QueuedDrainRefusal::capacity(instance_index, STATUS_INSUFFICIENT_RESOURCES, b"claim"));
         }
         let Some(ready) = admission.claim_ready() else {
             if !hosted_work_queue_owner::discard_unclaimed(instance_index, claim_key) {
-                register_instance_ready(instance_index, false);
-                return Err(STATUS_DEVICE_NOT_READY);
+                return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"discard-unclaimed"));
             }
             break;
         };
         if !hosted_work_queue_owner::record_admission(instance_index, claim_key, ready) {
-            register_instance_ready(instance_index, false);
-            return Err(STATUS_DEVICE_NOT_READY);
+            return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"record-admission"));
         }
         let hosted_work_queue_owner::QueueEntry { kind, work_item, routine, arg0, arg1 } = entry;
         write_volatile((slot + SH_WORK_QUEUE_ENTRY_KIND) as *mut u64, 0);
@@ -36525,7 +36544,7 @@ unsafe fn drain_hosted_work_queue_for_instance(
         write_volatile((slot + SH_WORK_QUEUE_ENTRY_ARG1) as *mut u64, 0);
         if routine == 0 {
             if !hosted_work_queue_owner::abort_before_enter(instance_index, claim_key) {
-                return Err(STATUS_DEVICE_NOT_READY);
+                return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"abort-null-routine"));
             }
             continue;
         }
@@ -36534,7 +36553,7 @@ unsafe fn drain_hosted_work_queue_for_instance(
             HOSTED_WORK_QUEUE_KIND_IO => [arg0, arg1, 0, 0],
             _ => {
                 if !hosted_work_queue_owner::abort_before_enter(instance_index, claim_key) {
-                    return Err(STATUS_DEVICE_NOT_READY);
+                    return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"abort-unknown-kind"));
                 }
                 continue;
             }
@@ -36545,13 +36564,11 @@ unsafe fn drain_hosted_work_queue_for_instance(
                 Err(status) => {
                     // The NDIS shadow was not written and no provider callback entered.
                     if !hosted_work_queue_owner::abort_before_enter(instance_index, claim_key) {
-                        register_instance_ready(instance_index, false);
                         write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                        return Err(STATUS_DEVICE_NOT_READY);
+                        return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"ndis-begin-abort"));
                     }
-                    register_instance_ready(instance_index, false);
                     write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                    return Err(status);
+                    return Err(QueuedDrainRefusal::fault_instance(instance_index, status, b"ndis-begin"));
                 }
             }
         } else {
@@ -36562,15 +36579,13 @@ unsafe fn drain_hosted_work_queue_for_instance(
                 mark_hosted_provider_ndis_work_item_dispatch_indeterminate(dispatch);
             }
             // The NDIS shadow may have committed its token. Keep the queue claim fenced.
-            register_instance_ready(instance_index, false);
-            return Err(STATUS_DEVICE_NOT_READY);
+            return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"record-ndis"));
         }
         if hosted_work_queue_owner::enter(instance_index, claim_key).is_none() {
             if let Some(dispatch) = ndis_work_dispatch {
                 mark_hosted_provider_ndis_work_item_dispatch_indeterminate(dispatch);
             }
-            register_instance_ready(instance_index, false);
-            return Err(STATUS_DEVICE_NOT_READY);
+            return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"enter"));
         }
         write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, PASSIVE_LEVEL);
         match dispatch_queued_component_target(
@@ -36585,13 +36600,12 @@ unsafe fn drain_hosted_work_queue_for_instance(
                 if ndis_work_dispatch.is_some_and(|dispatch| {
                     !complete_hosted_provider_ndis_work_item_dispatch(dispatch)
                 }) {
-                    register_instance_ready(instance_index, false);
                     write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                    return Err(STATUS_DEVICE_NOT_READY);
+                    return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"ndis-complete"));
                 }
                 if !hosted_work_queue_owner::acknowledge_return(instance_index, claim_key) {
                     write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                    return Err(STATUS_DEVICE_NOT_READY);
+                    return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"acknowledge-return"));
                 }
                 drained = drained.saturating_add(1);
                 let total = read_volatile((shared + SH_WORK_QUEUE_DRAINED) as *const u64);
@@ -36611,9 +36625,8 @@ unsafe fn drain_hosted_work_queue_for_instance(
                     mark_hosted_provider_ndis_work_item_dispatch_indeterminate(dispatch);
                 }
                 let _ = hosted_work_queue_owner::acknowledge_return(instance_index, claim_key);
-                register_instance_ready(instance_index, false);
                 write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                return Err(status);
+                return Err(QueuedDrainRefusal::fault_instance(instance_index, status, b"provider-status"));
             }
             QueuedComponentTargetProgress::Returned(
                 Err(HostedComponentDispatchError::Wall(pr))) => {
@@ -36630,15 +36643,14 @@ unsafe fn drain_hosted_work_queue_for_instance(
                     pr,
                 );
                 write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                return Err(STATUS_UNSUCCESSFUL);
+                return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_UNSUCCESSFUL, b"provider-wall"));
             }
             QueuedComponentTargetProgress::Suspended(pump) => {
                 let retained = hosted_work_queue_owner::retain_pump(
                     instance_index, claim_key, pump);
                 write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
                 if retained != Some(hosted_work_queue_owner::RetainedCallback::Parked) {
-                    register_instance_ready(instance_index, false);
-                    return Err(STATUS_DEVICE_NOT_READY);
+                    return Err(QueuedDrainRefusal::fault_instance(instance_index, STATUS_DEVICE_NOT_READY, b"retain-pump"));
                 }
                 // The queue row owns the exact callback pump. Root settles its child and
                 // resumes this receive without replaying the queue entry or callback Call.
@@ -36654,7 +36666,7 @@ unsafe fn drain_hosted_work_queue_for_instance(
         trace_hosted_work_queue_capacity(instance_index, head, tail, drops, drained);
         register_instance_ready(instance_index, false);
         write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(QueuedDrainRefusal::capacity(instance_index, STATUS_INSUFFICIENT_RESOURCES, b"work-queue-drops"));
     }
     write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
     Ok(HostedWorkQueueDrainProgress::Drained(drained))
@@ -36753,7 +36765,7 @@ unsafe fn drain_hosted_connect_io_work_item(
         crate::initial_system_driver_caller(),
         true,
     );
-    drained.map_err(nt_status::NtStatus)
+    drained.map_err(|refusal| nt_status::NtStatus(refusal.status))
 }
 
 /// Run queued PASSIVE_LEVEL work only after the outermost hosted component call has returned.
@@ -36763,7 +36775,7 @@ unsafe fn drain_hosted_connect_io_work_item(
 /// work ownership dynamic (no NIC/driver bitset or identity list) and prevents a nested callback
 /// from running a passive worker before that outer state is released.
 unsafe fn drain_hosted_work_queues_at_passive_level(
-) -> Result<HostedWorkQueueDrainProgress, i32> {
+) -> Result<HostedWorkQueueDrainProgress, QueuedDrainRefusal> {
     if hosted_work_queue_owner::unsettled_queued_callback() {
         return Ok(HostedWorkQueueDrainProgress::Suspended);
     }
@@ -52229,7 +52241,7 @@ pub(crate) fn trace_queued_callback_drain_gate(add_device: bool) {
 /// result without replaying or retiring the callback's retained physical owner.
 #[track_caller]
 pub(crate) unsafe fn drain_hosted_queued_callbacks_at_root(
-) -> Result<HostedWorkQueueDrainProgress, i32> {
+) -> Result<HostedWorkQueueDrainProgress, QueuedDrainRefusal> {
     let _observation = HostedIoPumpObservation::enter();
     // An already unsettled callback holds every pass of the drain; trace only a new suspension.
     let held = hosted_work_queue_owner::unsettled_queued_callback();
