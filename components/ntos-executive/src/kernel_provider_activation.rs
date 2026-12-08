@@ -1236,6 +1236,8 @@ unsafe fn finish_shared_return(
 
 /// Only the initiating kernel recipient acknowledges its retained result. The exact receipt and
 /// both Ps references survive a failed acknowledgment; shared bytes are never read again here.
+/// Its acknowledgment temporaries stay in this frame, not the readiness caller's (#703).
+#[inline(never)]
 unsafe fn accept_driver_entry_completion(
     receipt: KernelProviderCompletionReceipt,
 ) -> Result<KernelJobCompletion, u32> {
@@ -1299,20 +1301,36 @@ impl CompletionDeliveryPass {
         {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
-        let completion = accept_driver_entry_completion(receipt)?;
-        // Neither an activation nor a Ps-manager borrow crosses readiness's nested IPC.
-        match completion.initialize() {
-            KernelJobInitialization::Complete(initialized) => Ok(initialized),
-            KernelJobInitialization::Pending(completion, parent) => {
-                *core::ptr::addr_of_mut!(PENDING_WIN32K_BOOTSTRAP) = Some(
-                    PendingWin32kBootstrap { receipt, completion, parent },
-                );
-                Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32)
-            }
-            KernelJobInitialization::Failed(completion) => {
-                (&mut *core::ptr::addr_of_mut!(FAILED_WIN32K_BOOTSTRAPS)).push(completion);
-                Ok(false)
-            }
+        initialize_accepted_completion(receipt)
+    }
+}
+
+/// Acknowledge the exact completion and run its readiness. The ~21 KiB recipient and its
+/// initialization result live only in this frame, after every admission check (#703).
+#[inline(never)]
+unsafe fn initialize_accepted_completion(
+    receipt: KernelProviderCompletionReceipt,
+) -> Result<bool, u32> {
+    // Matched in place: the acknowledged completion is moved once, into its owner.
+    let mut accepted = accept_driver_entry_completion(receipt);
+    let completion = match &mut accepted {
+        Ok(completion) => completion,
+        Err(status) => return Err(*status),
+    };
+    // Neither an activation nor a Ps-manager borrow crosses readiness's nested IPC.
+    match completion.initialize() {
+        KernelJobInitialization::Complete(initialized) => Ok(initialized),
+        KernelJobInitialization::Pending(parent) => {
+            let Ok(completion) = accepted else { unreachable!() };
+            *core::ptr::addr_of_mut!(PENDING_WIN32K_BOOTSTRAP) = Some(
+                PendingWin32kBootstrap { receipt, completion, parent },
+            );
+            Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32)
+        }
+        KernelJobInitialization::Failed => {
+            let Ok(completion) = accepted else { unreachable!() };
+            (&mut *core::ptr::addr_of_mut!(FAILED_WIN32K_BOOTSTRAPS)).push(completion);
+            Ok(false)
         }
     }
 }
@@ -1369,28 +1387,39 @@ unsafe fn pending_win32k_bootstrap_is_settled() -> bool {
     })
 }
 
+/// The pending bootstrap resumes in its retained slot: a still-pending lane only replaces its
+/// parent ticket, so the retained completion is moved once, when it leaves the slot (#703).
+#[inline(never)]
 unsafe fn redrive_pending_win32k_bootstrap(
     acknowledged: &mut impl FnMut(KernelProviderCompletionReceipt, bool),
 ) -> bool {
     if !pending_win32k_bootstrap_is_settled() { return false; }
-    let Some(pending) = (&mut *core::ptr::addr_of_mut!(PENDING_WIN32K_BOOTSTRAP)).take()
-    else { return false; };
-    match pending.completion.resume(pending.parent) {
-        KernelJobInitialization::Complete(initialized) => {
-            acknowledged(pending.receipt, initialized);
+    let slot = &mut *core::ptr::addr_of_mut!(PENDING_WIN32K_BOOTSTRAP);
+    let Some(pending) = slot.as_mut() else { return false; };
+    let receipt = pending.receipt;
+    match KernelJobCompletion::resume_startup(pending.parent) {
+        win32k_glue::Win32kBootstrapStartup::Ready => {
+            *slot = None;
+            acknowledged(receipt, true);
             true
         }
-        KernelJobInitialization::Pending(completion, parent) => {
-            *core::ptr::addr_of_mut!(PENDING_WIN32K_BOOTSTRAP) = Some(
-                PendingWin32kBootstrap { receipt: pending.receipt, completion, parent },
-            );
+        win32k_glue::Win32kBootstrapStartup::Pending(parent) => {
+            pending.parent = parent;
             false
         }
-        KernelJobInitialization::Failed(completion) => {
-            (&mut *core::ptr::addr_of_mut!(FAILED_WIN32K_BOOTSTRAPS)).push(completion);
-            acknowledged(pending.receipt, false);
+        win32k_glue::Win32kBootstrapStartup::Failed => {
+            retire_failed_pending_bootstrap();
+            acknowledged(receipt, false);
             true
         }
+    }
+}
+
+/// Move a failed pending bootstrap's completion into the failed list, its durable owner.
+#[inline(never)]
+unsafe fn retire_failed_pending_bootstrap() {
+    if let Some(pending) = (&mut *core::ptr::addr_of_mut!(PENDING_WIN32K_BOOTSTRAP)).take() {
+        (&mut *core::ptr::addr_of_mut!(FAILED_WIN32K_BOOTSTRAPS)).push(pending.completion);
     }
 }
 
