@@ -267,6 +267,12 @@ impl ParkedTurnPublisher {
 /// runs a turn, root is blocked in its Call and holds no witness. It is built only here, is
 /// neither `Clone` nor `Copy`, and is neither `Send` nor `Sync`, so it cannot be kept in a static
 /// for another executor to find.
+///
+/// Why block identity rather than root's `RunToken`: the token is the table-level proof of the
+/// same fact (root holds it exactly while no executor runs), but natively it lives inside the
+/// worker owner, which the pool borrows `&mut` for the whole of a turn. Reading it from code
+/// running on a member during that turn would alias that borrow. Only root's TCB selects root's
+/// block, so the block the running thread resolves states the same fact without the alias.
 pub(crate) struct RootSchedulingWitness {
     _sealed: Sealed,
     _this_thread: core::marker::PhantomData<*const ()>,
