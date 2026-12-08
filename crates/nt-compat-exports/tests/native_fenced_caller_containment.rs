@@ -13,6 +13,8 @@ const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor
 const WIN32K: &str =
     include_str!("../../../components/ntos-executive/src/executor/syscall_win32k.rs");
 const SYSCALL: &str = include_str!("../../../components/ntos-executive/src/executor/syscall.rs");
+const SERVICE: &str =
+    include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 
 /// The contained sites: (source, reason).
 const SITES: [(&str, &str); 6] = [
@@ -80,6 +82,25 @@ fn every_contained_site_decides_by_its_fence_and_never_ignores_it() {
     }
 }
 
+/// D3: a fenced Reply is recorded under the caller's exact identity (process generation,
+/// thread and TCB), never under a numeric pi/tid a later generation may reuse.
+#[test]
+fn the_fence_table_keys_each_reply_by_the_exact_caller() {
+    let fence = item(SERVICE, "pub(crate) unsafe fn fence_win32k_handoff_caller(");
+    assert!(
+        fence.contains("caller: nt_user_host::fenced_reply::FencedCaller,"),
+        "the fence names its exact caller:\n{fence}"
+    );
+    assert!(fence.contains("fenced.reserve(caller)"), "a slot is reserved before the Reply moves");
+    let reserve = fence.find("fenced.reserve(caller)").unwrap();
+    let steal = fence.find("steal_main_reply()").expect("the Reply leaves root's slot");
+    assert!(reserve < steal, "the reservation precedes the Reply rotation");
+    assert!(
+        SERVICE.contains("nt_user_host::fenced_reply::FencedReplyTable<WIN32K_HANDOFF_FENCE_CAP>"),
+        "the fence table is the exact-identity table"
+    );
+}
+
 #[test]
 fn a_fenced_caller_is_contained_and_only_a_refused_fence_stops_the_loop() {
     let helper = item(FLOW, "pub(super) unsafe fn contain_fenced_caller(");
@@ -145,7 +166,7 @@ pub enum Turn {
 
 pub struct World {
     pub fence_accepts: bool,
-    pub fenced: Vec<(Vec<u8>, usize, u64, u64)>,
+    pub fenced: Vec<(Vec<u8>, nt_user_host::fenced_reply::FencedCaller, u64)>,
     pub receives: Vec<u64>,
     pub out: String,
 }
@@ -175,13 +196,29 @@ pub fn local() -> Local {
     Local { reply_main_slot: &REPLY_MAIN_SLOT }
 }
 
-pub unsafe fn fence_win32k_handoff_caller(reason: &[u8], pi: usize, tid: u64, ssn: u64) -> bool {
+pub mod nt_user_host {
+    pub mod fenced_reply {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct FencedCaller {
+            pub pi: usize,
+            pub generation: u64,
+            pub tid: u64,
+            pub tcb: u64,
+        }
+    }
+}
+
+pub unsafe fn fence_win32k_handoff_caller(
+    reason: &[u8],
+    caller: nt_user_host::fenced_reply::FencedCaller,
+    ssn: u64,
+) -> bool {
     WORLD.with(|world| {
         let mut world = world.borrow_mut();
         if !world.fence_accepts {
             return false;
         }
-        world.fenced.push((reason.to_vec(), pi, tid, ssn));
+        world.fenced.push((reason.to_vec(), caller, ssn));
         REPLY_MAIN_SLOT.store(0x52, Ordering::Relaxed);
         true
     })
@@ -257,6 +294,9 @@ const CASES: &str = r##"
 mod cases {
     use super::*;
 
+    const CALLER: nt_user_host::fenced_reply::FencedCaller =
+        nt_user_host::fenced_reply::FencedCaller { pi: 1, generation: 3, tid: 0x2a, tcb: 0x900 };
+
     fn world(fence_accepts: bool) -> (LoopState, Vec<ProcExec>, Vec<[u64; 512]>) {
         WORLD.with(|world| {
             *world.borrow_mut() = World {
@@ -279,7 +319,7 @@ mod cases {
         let (mut lp, mut procs, mut pfilled) = world(true);
         let filled = [6u64; 512];
         let turn = unsafe {
-            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, 1, 0x2a, 0x1234,
+            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, CALLER, 0x1234,
                 b"win32k-arg-capture-retained")
         };
         assert_eq!(turn, Turn::Next);
@@ -287,7 +327,7 @@ mod cases {
         WORLD.with(|world| {
             let world = world.borrow();
             assert_eq!(world.fenced,
-                [(b"win32k-arg-capture-retained".to_vec(), 1, 0x2a, 0x1234)]);
+                [(b"win32k-arg-capture-retained".to_vec(), CALLER, 0x1234)]);
             assert_eq!(world.receives, [0x52], "the next receive uses root's fresh Reply");
             assert!(world.out.contains(
                 "[caller-contained] reason=win32k-arg-capture-retained pi/tid/ssn=1/42/0x1234\n"),
@@ -303,7 +343,7 @@ mod cases {
         let (mut lp, mut procs, mut pfilled) = world(false);
         let filled = [6u64; 512];
         let turn = unsafe {
-            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, 1, 0x2a, 0x1234,
+            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, CALLER, 0x1234,
                 b"callback-output-uncertain")
         };
         assert_eq!(turn, Turn::Exit);

@@ -133,6 +133,16 @@ impl HostedThreadRuntime {
             reservations: self.reservations,
         }
     }
+
+    /// The exact identity a fenced Reply of this thread's Call is recorded under.
+    pub(crate) fn fenced_caller(&self) -> nt_user_host::fenced_reply::FencedCaller {
+        nt_user_host::fenced_reply::FencedCaller {
+            pi: self.pi,
+            process: self.process,
+            tid: self.tid,
+            tcb: self.tcb,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

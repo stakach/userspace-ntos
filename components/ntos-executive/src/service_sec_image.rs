@@ -2721,8 +2721,9 @@ fn trace_win32k_handoff_refusal(stage: &[u8]) {
 
 const WIN32K_HANDOFF_FENCE_CAP: usize = 16;
 static WIN32K_HANDOFF_FENCE_RECEIPTS: AtomicU64 = AtomicU64::new(0);
-static mut WIN32K_HANDOFF_FENCED_REPLIES: [u64; WIN32K_HANDOFF_FENCE_CAP] =
-    [0; WIN32K_HANDOFF_FENCE_CAP];
+static mut WIN32K_HANDOFF_FENCED_REPLIES:
+    nt_user_host::fenced_reply::FencedReplyTable<WIN32K_HANDOFF_FENCE_CAP> =
+    nt_user_host::fenced_reply::FencedReplyTable::new();
 
 /// A bounded receipt for one fenced yield record or dispatch: which invariant, which record
 /// kind, the dispatch that published it and the dispatch whose handoff found it.
@@ -2757,30 +2758,53 @@ fn trace_win32k_handoff_fence(
 }
 
 /// Fence the caller of a dispatch whose handoff violated an invariant. Its Reply leaves the
-/// root slot and is recorded here, so it is never answered with a result the dispatch did not
-/// produce and never reused for another receive. `false` means the Reply is still in the slot.
+/// root slot and is recorded under the caller's exact identity, so it is never answered with a
+/// result the dispatch did not produce and never reused for another receive. `false` means the
+/// Reply is still in the slot.
 pub(crate) unsafe fn fence_win32k_handoff_caller(
     reason: &[u8],
-    pi: usize,
-    tid: u64,
+    caller: nt_user_host::fenced_reply::FencedCaller,
     ssn: u64,
 ) -> bool {
+    use nt_user_host::fenced_reply::FenceRefusal;
     let fenced = &mut *core::ptr::addr_of_mut!(WIN32K_HANDOFF_FENCED_REPLIES);
-    let Some(slot) = fenced.iter().position(|reply| *reply == 0) else {
-        trace_win32k_handoff_refusal(b"fence-capacity");
-        return false;
+    let reservation = match fenced.reserve(caller) {
+        Ok(reservation) => reservation,
+        Err(FenceRefusal::Capacity) => {
+            trace_win32k_handoff_refusal(b"fence-capacity");
+            return false;
+        }
+        Err(FenceRefusal::CallerAlreadyFenced) => {
+            trace_win32k_handoff_refusal(b"fence-caller-already-fenced");
+            return false;
+        }
     };
     let Some(reply) = steal_main_reply() else {
         trace_win32k_handoff_refusal(b"fence-reply-rotation");
         return false;
     };
-    fenced[slot] = reply;
+    // The reservation names a free slot and the stolen Reply is nonzero. The Reply has left
+    // root's slot, so a refusal here could neither return it nor answer it.
+    let slot = fenced.commit(reservation, reply)
+        .expect("fenced Reply lost its reserved slot");
     print_str(b"[win32k-handoff-fence] caller fenced reason=");
     print_str(reason);
     print_str(b" pi/tid=");
-    print_u64(pi as u64);
+    print_u64(caller.pi as u64);
     print_str(b"/");
-    print_u64(tid);
+    print_u64(caller.tid);
+    print_str(b" pid=");
+    print_u64(u64::from(caller.process.pid));
+    print_str(match caller.process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(_) => b" gen=h:",
+        nt_user_host::process_identity::ProcessGeneration::Temporary(_) => b" gen=t:",
+    });
+    print_u64(match caller.process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+        | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+    });
+    print_str(b" tcb=0x");
+    print_hex_u64(caller.tcb);
     print_str(b" ssn=0x");
     print_hex_u64(ssn);
     print_str(b" reply=0x");
