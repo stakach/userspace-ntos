@@ -1338,6 +1338,7 @@ impl HostedIrqRootSession {
             hosted_class_callback_thunk::block(command.service_id);
             return fatal_service_result(status.raw());
         }
+        crate::present_park_watch::watch().input(u64::from(consumed));
         match control {
             nt_io_manager::retained_connect_forward::ConnectControl::Keyboard => {
                 trace_keyboard_class_records(&input, command.arguments[1], bytes, consumed);

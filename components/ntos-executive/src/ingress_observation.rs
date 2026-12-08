@@ -262,6 +262,7 @@ pub(crate) fn print_hold_snapshot(now: u64) {
             cursor.bytes()
         });
     }
+    print_present_park(now);
     if (gate.retained.iter().any(Option::is_some) || gate.retained_overflow != 0)
         && sample_page < 64
     {
@@ -333,4 +334,30 @@ pub(crate) fn print_hold_snapshot(now: u64) {
             }
         }
     }
+}
+
+/// Name where the thread that presented last is parked while input waits for a present.
+fn print_present_park(now: u64) {
+    use core::fmt::Write;
+    let Some(park) = (unsafe { crate::present_park_watch::watch().park(now) }) else { return; };
+    let lane = nt_component_suspension::LaneHandle {
+        index: park.last.lane_index, generation: park.last.lane_generation,
+    };
+    let evidence = unsafe { lane_execution_evidence(lane, park.last.executor) };
+    let lanes = unsafe { &*core::ptr::addr_of!(crate::service_sec_image::COMPONENT_SUSPENSIONS) };
+    let mut record = nt_printf::record::RecordBuffer::<1024>::new();
+    let _ = writeln!(record,
+        "[present-park] t_ms={} age-ms={} presents={} input-since={} lane={}/{} epoch={} executor={} last-wait={} primitive={} wait-id={:#x} sequence={} regs-valid={} rip={:#x} rsp={:#x} phase={:?} active={:?} top={:?} external-depth={:?}",
+        now / 10_000, park.age / 10_000, park.presents, park.input_since,
+        lane.index, lane.generation, park.last.epoch, park.last.executor,
+        evidence.stamp.phase_name(), evidence.stamp.primitive_name(), evidence.stamp.wait_id,
+        evidence.stamp.sequence, u8::from(evidence.regs_valid), evidence.rip, evidence.rsp,
+        lanes.phase(lane), lanes.active_dispatch_identity(lane),
+        lanes.top(lane).map(|top| top.map(|frame| (frame.key, frame.owner.dispatch_id))),
+        lanes.external_depth(lane));
+    sel4_rt::print_record(if record.overflowed() {
+        b"[present-park] record-truncated\n"
+    } else {
+        record.bytes()
+    });
 }

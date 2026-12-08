@@ -1882,6 +1882,7 @@ pub(crate) unsafe fn retire_kernel_job_source_work(
         rows[index] = Some(work);
         return Err(nt_process::STATUS_UNSUCCESSFUL);
     }
+    note_present(&work);
     trace_direct_terminal_done(&work, false);
     Ok(())
 }
@@ -1971,6 +1972,17 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
     (selection, step)
 }
 
+/// A completed present names its lane to the root's present/input park watch.
+unsafe fn note_present(work: &Work) {
+    if work.code != nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT { return; }
+    let lane = work.dispatch.lane();
+    crate::present_park_watch::watch().present(crate::present_park_watch::LastPresent {
+        lane_index: lane.index, lane_generation: lane.generation,
+        executor: work.route.identity().executor, epoch: work.dispatch.epoch(),
+        at: crate::monotonic_time_100ns(),
+    });
+}
+
 /// Record a direct Work only after its exact child settlement restored the retained parent
 /// page and permitted source-owner retirement. The ACK has moved to that handoff by then.
 unsafe fn trace_direct_terminal_done(
@@ -2056,7 +2068,10 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         }
     }
     let progressed = done || before != work.progress_state();
-    if done { trace_direct_terminal_done(&work, nested_ready_only); }
+    if done {
+        note_present(&work);
+        trace_direct_terminal_done(&work, nested_ready_only);
+    }
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop(), Some(index));
     progressed
