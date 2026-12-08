@@ -1,4 +1,6 @@
 //! #628: a queued callback whose resumed child is Indeterminate must quarantine locally.
+//! #652: so must a returned callback whose terminal ACK is refused. The ACK is a local CAS on
+//! the provider ring; no native completion follows a refusal, so nothing can ever retry it.
 //!
 //! Compile the production queue owner, queued-callback settlement and root-turn settlement
 //! bodies, plus the host model they use, against stubs for the provider pump and physical
@@ -15,7 +17,8 @@ const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executo
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
-const MODEL: [&str; 3] = [
+const MODEL: [&str; 4] = [
+    include_str!("../../nt-component-suspension/src/hosted_work_queue_admission.rs"),
     include_str!("../../nt-component-suspension/src/hosted_work_queue_claim.rs"),
     include_str!("../../nt-component-suspension/src/root_child_retirement.rs"),
     include_str!("../../nt-component-suspension/src/queued_callback_continuation.rs"),
@@ -76,7 +79,9 @@ const QUEUE_ITEMS: &[&str] = &[
     "impl QueueEntryKey",
     "pub(super) struct QueueEntry ",
     "struct Row",
-    "struct TerminalAck",
+    "enum QuarantineCause",
+    "enum TerminalRefusal",
+    "impl QuarantineCause",
     "static mut CLAIMS",
     "static mut ORPHANED_PUMPS",
     "static mut ORPHANED_STEPS",
@@ -84,6 +89,7 @@ const QUEUE_ITEMS: &[&str] = &[
     "static NEXT_SEQUENCE",
     "static ROWS_RETIRED",
     "static ROWS_QUARANTINED",
+    "fn retire_row(",
     "pub(crate) fn queued_callback_settlement_epochs(",
     "pub(crate) struct QueuedCallbackClaim",
     "impl QueuedCallbackClaim",
@@ -93,10 +99,13 @@ const QUEUE_ITEMS: &[&str] = &[
     "pub(crate) enum QueuedCallbackProgress",
     "fn trace_queued_callback(",
     "pub(super) unsafe fn claim(",
+    "pub(super) unsafe fn record_admission(",
+    "unsafe fn acknowledge_admission(",
     "pub(super) unsafe fn pending(",
     "pub(super) unsafe fn lane_admission(",
     "pub(super) unsafe fn retain_pump(",
     "pub(super) unsafe fn enter(",
+    "unsafe fn acknowledge_resumed_return(",
     "fn selector_for(",
     "pub(crate) unsafe fn queued_callback_root_action(",
     "pub(crate) unsafe fn watch_queued_callback_root_retirement(",
@@ -108,8 +117,11 @@ const QUEUE_ITEMS: &[&str] = &[
     "fn newer_row_fences(",
     "fn same_selector(",
     "unsafe fn retain_result(",
+    "unsafe fn quarantine(",
     "fn trace_queued_callback_quarantine(",
     "pub(crate) unsafe fn queued_callback_claim_quarantined(",
+    "unsafe fn finish_returned_callback(",
+    "unsafe fn refuse_terminal(",
     "pub(crate) unsafe fn resume_queued_callback_after_file_settlement(",
 ];
 
@@ -144,7 +156,7 @@ const PARKED_ITEMS: &[&str] = &[
 fn indeterminate_queued_callback_child_quarantines_locally() {
     let mut fixture = String::from(STUBS);
     fixture.push_str("pub mod nt_component_suspension {\n");
-    for (name, source) in ["claim", "retirement", "continuation"].into_iter().zip(MODEL) {
+    for (name, source) in ["admission", "claim", "retirement", "continuation"].into_iter().zip(MODEL) {
         fixture.push_str(&model_module(name, source));
     }
     fixture.push_str(MODEL_STUBS);
@@ -193,7 +205,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 3 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 5 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -211,14 +223,41 @@ fn print_str(bytes: &[u8]) { OUT.lock().unwrap().push_str(std::str::from_utf8(by
 fn print_u64(value: u64) { OUT.lock().unwrap().push_str(&value.to_string()); }
 
 const STATUS_SUCCESS: i32 = 0;
-const SH_WORK_QUEUE_DRAINED: u64 = 0;
+const SH_REQ_STATUS: u64 = 0;
+const SH_WORK_QUEUE_DRAINED: u64 = 8;
+const SH_WORK_QUEUE_CAPACITY: u64 = 4;
+type Ring = HostedWorkQueueAdmission<4>;
 
+/// Each provider's shared page: request status, then the drained count.
+static mut SHARED: [[u64; 2]; 8] = [[0; 2]; 8];
 #[derive(Clone, Copy)]
 struct DriverInstance { hosted_domain_id: u64, hosted_domain_cookie: u64, exec_shared_va: u64 }
 fn driver(index: usize) -> DriverInstance {
-    DriverInstance { hosted_domain_id: 100 + index as u64, hosted_domain_cookie: 7, exec_shared_va: 0 }
+    DriverInstance {
+        hosted_domain_id: 100 + index as u64, hosted_domain_cookie: 7,
+        exec_shared_va: unsafe { core::ptr::addr_of_mut!(SHARED[index]) as u64 },
+    }
 }
 unsafe fn instance(index: usize) -> Option<DriverInstance> { Some(driver(index)) }
+/// The provider ring in each shared page. Replacing one models a ring this claim never held.
+static RINGS: Mutex<Vec<(u64, &'static Ring)>> = Mutex::new(Vec::new());
+fn hosted_work_queue_admission(shared_va: u64) -> &'static Ring {
+    let mut rings = RINGS.lock().unwrap();
+    if let Some((_, ring)) = rings.iter().find(|(va, _)| *va == shared_va) { return ring; }
+    let ring: &'static Ring = Box::leak(Box::new(Ring::new()));
+    rings.push((shared_va, ring));
+    ring
+}
+fn replace_ring(index: usize) {
+    let shared_va = driver(index).exec_shared_va;
+    RINGS.lock().unwrap().retain(|(va, _)| *va != shared_va);
+}
+fn mark_hosted_provider_ndis_work_item_dispatch_indeterminate(_: HostedProviderNdisWorkItemDispatch) {
+    panic!("no NDIS work item in these cases")
+}
+fn complete_hosted_provider_ndis_work_item_dispatch(_: HostedProviderNdisWorkItemDispatch) -> bool {
+    panic!("no NDIS work item in these cases")
+}
 unsafe fn register_instance_ready(index: usize, ready: bool) { log(format!("ready:{index}:{ready}")); }
 
 #[derive(Clone, Copy)]
@@ -291,19 +330,10 @@ unsafe fn drive_one_nested_file_child_step() -> service_sec_image::NestedChildSt
 }
 unsafe fn settle_one_generic_file_pump_after(_: u64) -> FilePumpTurn { FilePumpTurn::Settled }
 
+/// The scheduler's live physical check of the returned callback's exact source.
+static PHYSICAL_BOUND: AtomicBool = AtomicBool::new(true);
 unsafe fn terminal_physical_bound(_: QueuedCallbackSelector, _: DriverInstance) -> bool {
-    panic!("no terminal ACK is retried in these cases")
-}
-unsafe fn acknowledge_resumed_return(_: QueuedCallbackSelector) -> bool {
-    panic!("no terminal ACK is retried in these cases")
-}
-/// A returned callback retires its row; the real ACK path is covered elsewhere.
-unsafe fn finish_returned_callback(
-    selector: QueuedCallbackSelector, pr: component_scheduler::PumpResult,
-) -> QueuedCallbackProgress {
-    log(format!("returned:{}", pr.reply_cap));
-    (&mut *core::ptr::addr_of_mut!(CLAIMS))[selector.claim.index] = None;
-    QueuedCallbackProgress::Completed
+    PHYSICAL_BOUND.load(Ordering::Relaxed)
 }
 /// The scheduler's live route check, reduced to the retained pump's own identity.
 unsafe fn exact_physical_identity(
@@ -324,7 +354,9 @@ pub mod driver_launch {
         &mut *core::ptr::addr_of_mut!(IO)
     }
 }
-pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+pub mod spawn_hosts {
+    pub use crate::component_scheduler::PumpResult;
+    pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub fn lane_idle_epoch() -> u64 { 0 }
 }}}}
 unsafe fn local_child_inputs() -> nt_driver_start::LocalChildInputs {
@@ -352,8 +384,6 @@ fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
 
 const MODEL_STUBS: &str = r#"
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HostedWorkQueueReady;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lane { pub index: u32, pub generation: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LaneDispatchIdentity { pub lane: Lane, pub epoch: u64 }
@@ -379,11 +409,16 @@ fn identity(index: usize, reply: u64) -> component_scheduler::ChildWorkPhysicalI
 
 fn key(index: usize, head: u64) -> QueueEntryKey { QueueEntryKey::new(driver(index), head, 0x77) }
 
-/// Claim, enter and retain a stopped callback exactly as the drain does.
-unsafe fn park(index: usize, head: u64, reply: u64) -> QueuedCallbackSelector {
-    let key = key(index, head);
+/// Claim, enter and retain a stopped callback exactly as the drain does: the provider
+/// publishes one ring entry and the root claims it.
+unsafe fn park(index: usize, reply: u64) -> QueuedCallbackSelector {
+    let ring = hosted_work_queue_admission(driver(index).exec_shared_va);
+    ring.publish(ring.reserve().unwrap()).unwrap();
+    let ready = ring.claim_ready().expect("one published entry");
+    let key = key(index, ready.sequence());
     let entry = QueueEntry { kind: 1, work_item: 0x77, routine: 0x1000, arg0: 0, arg1: 0 };
     assert!(claim(index, key, entry, 0), "claim lane {index}");
+    assert!(record_admission(index, key, ready), "admission lane {index}");
     assert!(enter(index, key).is_some(), "enter lane {index}");
     assert!(retain_pump(index, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
         identity: identity(index, reply), parent: Box::new(reply + 1000),
@@ -403,6 +438,9 @@ fn reset() {
     }
     LOG.lock().unwrap().clear();
     OUT.lock().unwrap().clear();
+    RINGS.lock().unwrap().clear();
+    unsafe { *core::ptr::addr_of_mut!(SHARED) = [[0; 2]; 8]; }
+    PHYSICAL_BOUND.store(true, Ordering::Relaxed);
     local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
@@ -423,7 +461,7 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     reset();
     unsafe {
-        let selector = park(Q, 11, 79);
+        let selector = park(Q, 79);
         // The root took this callback's turn.
         let mut parked = ParkedTurns::new(root_publisher());
         let turn = selector;
@@ -468,7 +506,8 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
         // One bounded receipt names the exact claim, lane and Reply.
         let out = OUT.lock().unwrap().clone();
         let expected = format!(
-            "[queued-callback-quarantine] claim={Q} seq={} lane={} generation=9 epoch={} reply=79\n",
+            "[queued-callback-quarantine] claim={Q} seq={} lane={} generation=9 epoch={} reply=79 \
+             cause=child-indeterminate\n",
             selector.claim.sequence, 30 + Q, 40 + Q);
         assert_eq!(out.matches("[queued-callback-quarantine]").count(), 1, "{out}");
         assert!(out.contains(&expected), "{out}");
@@ -500,11 +539,11 @@ fn a_refreshed_witness_names_only_the_same_claim() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     reset();
     unsafe {
-        let turn = park(Q, 11, 79);
+        let turn = park(Q, 79);
         let refreshed = QueuedCallbackSelector { physical: identity(Q, 80), ..turn };
         assert!(refreshed.refreshes(turn), "a new Reply witnesses the same claim");
         assert!(!turn.refreshes(turn), "an unchanged witness is not a refresh");
-        let other = park(N, 3, 91);
+        let other = park(N, 91);
         let foreign = QueuedCallbackSelector { physical: identity(Q, 80), ..other };
         assert!(!foreign.refreshes(turn), "another claim is never a refresh");
     }
@@ -515,7 +554,7 @@ fn unrelated_lane_callback_still_runs_behind_a_quarantined_row() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     reset();
     unsafe {
-        park(Q, 11, 79);
+        park(Q, 79);
         NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
         assert_eq!(settled(settle_queued_callbacks()), "settled");
         // The quarantined lane cannot be claimed again; another provider lane can.
@@ -525,16 +564,89 @@ fn unrelated_lane_callback_still_runs_behind_a_quarantined_row() {
         assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::Fenced,
             "the drain skips only this lane instead of suspending every provider");
         assert_eq!(lane_admission(N), QueuedCallbackLaneAdmission::Admit);
-        let newer = park(N, 3, 91);
+        let newer = park(N, 91);
         assert!(newer.claim.sequence > 0);
         NEXT_STEP_INDETERMINATE.store(false, Ordering::Relaxed);
         assert_eq!(settled(settle_queued_callbacks()), "settled");
-        assert!(LOG.lock().unwrap().iter().any(|event| event == "returned:91"),
-            "the unrelated callback resumed and returned: {:?}", LOG.lock().unwrap());
-        assert!((&*core::ptr::addr_of!(CLAIMS))[N].is_none(), "its row retired");
+        assert!((&*core::ptr::addr_of!(CLAIMS))[N].is_none(), "the unrelated callback returned");
+        assert_eq!(hosted_work_queue_admission(driver(N).exec_shared_va).cursors().retired(), 1,
+            "its exact ring slot was acknowledged");
+        assert_eq!((*core::ptr::addr_of!(SHARED))[N][1], 1, "and counted as drained");
         assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().unwrap().continuation,
             QueuedCallbackContinuation::Quarantined { .. }), "the quarantined row is untouched");
         assert!(!unsettled_queued_callback());
+    }
+}
+
+/// Drive a parked callback whose child returns, under a refusal of its terminal, and prove the
+/// row quarantines locally: a refused terminal has no native event that could ever retry it.
+unsafe fn refused_terminal_quarantines(cause: &str, refuse: impl FnOnce()) {
+    let selector = park(Q, 79);
+    refuse();
+    let mut parked = ParkedTurns::new(root_publisher());
+    assert!(watch_queued_callback_root_retirement(selector));
+    parked.push_queued_callback(selector);
+    parked.observe_park();
+    let (retired, quarantined) = queued_callback_settlement_epochs();
+    let ring = hosted_work_queue_admission(driver(Q).exec_shared_va).cursors();
+
+    assert_eq!(settled(settle_queued_callbacks()), "settled",
+        "a refused terminal is local to its row; Blocked ends the service loop");
+    assert_eq!(component_scheduler::RESUMES.load(Ordering::Relaxed), 1);
+    let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the claim is retained");
+    assert!(selector.claim.owns(row) && row.claim.entered(), "the claim was never acknowledged");
+    match &row.continuation {
+        QueuedCallbackContinuation::Quarantined { pump, witness } => {
+            assert!(matches!(pump, component_scheduler::HostedPumpRestore::Restored(
+                component_scheduler::PumpResult { reply_cap: 79, completed: true })));
+            assert_eq!(*witness, selector.physical);
+        }
+        other => panic!("{cause}: row not quarantined: {other:?}"),
+    }
+    assert_eq!(hosted_work_queue_admission(driver(Q).exec_shared_va).cursors(), ring,
+        "{cause}: the ring is untouched");
+    assert_eq!((*core::ptr::addr_of!(SHARED))[Q][1], 0, "{cause}: nothing drained");
+
+    // The quarantine wakes and ends the parked turn; the row leaves selection for good.
+    assert_eq!(queued_callback_settlement_epochs(), (retired, quarantined + 1));
+    assert!(!parked.receive_blocks(nt_driver_start::ReadyNow::NONE));
+    assert!(settle_parked_queued_callback_turn(&mut parked));
+    assert!(parked.queued_callbacks().is_empty());
+    assert!(queued_callback_root_action().is_none());
+    assert!(!unsettled_queued_callback());
+    assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::Fenced);
+
+    // One bounded receipt names the exact claim and the refusal.
+    let out = OUT.lock().unwrap().clone();
+    let expected = format!(
+        "[queued-callback-quarantine] claim={Q} seq={} lane={} generation=9 epoch={} reply=79 \
+         cause={cause}\n",
+        selector.claim.sequence, 30 + Q, 40 + Q);
+    assert_eq!(out.matches("[queued-callback-quarantine]").count(), 1, "{out}");
+    assert!(out.contains(&expected), "{out}");
+
+    // No later pass retries the ACK or prints again.
+    assert_eq!(settled(settle_queued_callbacks()), "settled");
+    assert_eq!(component_scheduler::RESUMES.load(Ordering::Relaxed), 1);
+    assert_eq!(OUT.lock().unwrap().matches("[queued-callback-quarantine]").count(), 1);
+}
+
+/// The ring this claim was admitted from is gone: the ACK's CAS is refused (#652).
+#[test]
+fn a_refused_terminal_ack_quarantines_and_names_the_refusal() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe { refused_terminal_quarantines("ring-wrong-claim", || replace_ring(Q)); }
+}
+
+/// The returned callback's source is no longer the exact physical binding the claim had.
+#[test]
+fn an_unbound_terminal_quarantines_before_any_ack() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        refused_terminal_quarantines("physical-unbound",
+            || PHYSICAL_BOUND.store(false, Ordering::Relaxed));
     }
 }
 
