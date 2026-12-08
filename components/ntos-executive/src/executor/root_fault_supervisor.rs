@@ -42,18 +42,6 @@ pub(crate) struct RootFaultSupervisor {
     args: Option<Box<RootFaultArgs>>,
 }
 
-unsafe extern "C" {
-    static __executive_text_start: u8;
-    static __executive_text_end: u8;
-    static __executive_image_end: u8;
-}
-
-/// The root boot stack, from the image end and the root's published IPC buffer.
-pub(crate) fn boot_stack(ipc_buffer: u64) -> Option<RootStack> {
-    let image_end = core::ptr::addr_of!(__executive_image_end) as u64;
-    RootStack::from_boot(image_end, ipc_buffer)
-}
-
 impl RootFaultSupervisor {
     pub(crate) fn try_new_boxed() -> Result<Box<Self>, ProbeFailure> {
         let thread = SupervisorThread::new(nt_executive_layout::root::ROOT_FAULT_SUPERVISOR)?;
@@ -64,12 +52,17 @@ impl RootFaultSupervisor {
         )
     }
 
-    /// Start the supervisor, then make it the root TCB's fault handler. One-shot.
+    /// Start the supervisor, then make it the root TCB's fault handler. One-shot. `text` is
+    /// the image's executable range; only return addresses inside it are frames.
     ///
     /// # Safety
     /// Root must be the only accessor, and must retain this owner for the executive's life.
     /// `stack` must contain the calling root's stack pointer.
-    pub(crate) unsafe fn install(&mut self, stack: RootStack) -> Result<(), ProbeFailure> {
+    pub(crate) unsafe fn install(
+        &mut self,
+        stack: RootStack,
+        text: core::ops::Range<usize>,
+    ) -> Result<(), ProbeFailure> {
         if core::mem::replace(&mut self.attempted, true) {
             return Err(ProbeFailure::at(b"root-fault-supervisor-attempted", u64::MAX));
         }
@@ -90,8 +83,8 @@ impl RootFaultSupervisor {
                 fault_reply,
                 expected_local,
                 stack,
-                text_start: core::ptr::addr_of!(__executive_text_start) as usize,
-                text_end: core::ptr::addr_of!(__executive_text_end) as usize,
+                text_start: text.start,
+                text_end: text.end,
             },
             b"root-fault-args-alloc",
         )?);

@@ -29685,7 +29685,9 @@ static ROOT_FAULT_SUPERVISOR_OWNER: core::sync::atomic::AtomicPtr<executor::Root
 /// kernel's own fault log; nothing else depends on the supervisor.
 #[cfg(feature = "executor-fault-supervisor-probe")]
 unsafe fn install_root_fault_supervisor(ipc_buffer: u64, within_root_stack: u64) {
-    let Some(stack) = executor::boot_stack(ipc_buffer) else {
+    let image_end = allocator::executive_image_end();
+    let Some(stack) = nt_stack_diagnostics::root_stack::RootStack::from_boot(image_end, ipc_buffer)
+    else {
         print_str(b"[root-fault-supervisor] FAIL stage=boot-stack-layout\n");
         return;
     };
@@ -29710,7 +29712,7 @@ unsafe fn install_root_fault_supervisor(ipc_buffer: u64, within_root_stack: u64)
         print_str(b"[root-fault-supervisor] FAIL stage=already-installed\n");
         return;
     }
-    match unsafe { (*owner).install(stack) } {
+    match unsafe { (*owner).install(stack, allocator::executive_text()) } {
         Ok(()) => {
             let range = stack.stack();
             print_str(b"[root-fault-supervisor] PASS stack=0x");

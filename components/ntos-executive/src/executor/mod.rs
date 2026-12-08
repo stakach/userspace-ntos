@@ -34,6 +34,6 @@ pub(crate) use local::{install_root, probe_fs_selection, ExecutorLocal};
 #[cfg(feature = "executor-passive-worker-probe")]
 pub(crate) use native_worker::NativeWorkerProbe;
 #[cfg(feature = "executor-fault-supervisor-probe")]
-pub(crate) use root_fault_supervisor::{boot_stack, RootFaultSupervisor};
+pub(crate) use root_fault_supervisor::RootFaultSupervisor;
 #[cfg(feature = "executor-processor-number-route")]
 pub(crate) use native_worker::{park_current_processor_number, ProcessorDispatch};
