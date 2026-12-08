@@ -5343,13 +5343,11 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
         // pump and Reply stay retained for good. This is the wall's owner.
+        // Returned above, before the dispatch return was captured.
+        ResumePumpPause::CaptureRefused =>
+            unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ProviderWaitResume::PauseRetained(wall, pump, channel);
-        }
-        unowned => {
-            trace_unowned_pump_pause(b"provider-wait", unowned.into(), pending.dispatch, client,
-                pump.status);
-            ProviderWaitPumpCompletion::Failed(pump.status)
         }
     };
     completion.into()
@@ -5706,12 +5704,11 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
         // pump and Reply stay retained for good. This is the wall's owner.
+        // Returned above, before the dispatch return was captured.
+        ResumePumpPause::CaptureRefused =>
+            unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return LpcWaitPumpCompletion::PauseRetained(wall, pump, channel);
-        }
-        unowned => {
-            trace_unowned_pump_pause(b"lpc-wait", unowned.into(), pending.dispatch, client, pump.status);
-            return LpcWaitPumpCompletion::Failed(pump.status);
         }
     }
     if !complete_wait_resumed_user_callback_dispatch(

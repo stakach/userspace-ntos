@@ -175,7 +175,7 @@ impl PumpPause {
     }
 }
 
-/// A pause a resumed Win32k pump can return: every [`PumpPause`] except two the resume
+/// A pause a resumed Win32k pump can return: every [`PumpPause`] except three the resume
 /// paths make impossible.
 ///
 /// - `Scheduler`: every scheduler-yield producer requires an IRP channel or
@@ -183,8 +183,10 @@ impl PumpPause {
 /// - `GuiCopyoutReply`: a GUI copyout Reply is retained only for a nested parent (nested
 ///   restore and claimed GUI Reply entries). The provider-wait, LPC-wait, service-wait and
 ///   receive resumes never ask for that.
+/// - `RootMaintenance`: the maintenance checkpoint requires an empty suspension stack, and a
+///   resumed frame stays on its lane's stack, marked Resuming, until it is rearmed or ends.
 ///
-/// Matching on this type lets the compiler prove neither one needs a resume owner.
+/// Matching on this type lets the compiler prove none of them needs a resume owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResumePumpPause {
     Completed,
@@ -192,7 +194,6 @@ pub enum ResumePumpPause {
     Receive,
     RootIngress,
     ServiceWait,
-    RootMaintenance,
     NestedRestore,
     NestedChildReady,
     NestedChildQuarantined,
@@ -214,7 +215,6 @@ impl ResumePumpPause {
             Self::Receive => PumpPause::Receive,
             Self::RootIngress => PumpPause::RootIngress,
             Self::ServiceWait => PumpPause::ServiceWait,
-            Self::RootMaintenance => PumpPause::RootMaintenance,
             Self::NestedRestore => PumpPause::NestedRestore,
             Self::NestedChildReady => PumpPause::NestedChildReady,
             Self::NestedChildQuarantined => PumpPause::NestedChildQuarantined,
@@ -246,7 +246,6 @@ impl TryFrom<PumpPause> for ResumePumpPause {
             PumpPause::Receive => Self::Receive,
             PumpPause::RootIngress => Self::RootIngress,
             PumpPause::ServiceWait => Self::ServiceWait,
-            PumpPause::RootMaintenance => Self::RootMaintenance,
             PumpPause::NestedRestore => Self::NestedRestore,
             PumpPause::NestedChildReady => Self::NestedChildReady,
             PumpPause::NestedChildQuarantined => Self::NestedChildQuarantined,
@@ -257,7 +256,9 @@ impl TryFrom<PumpPause> for ResumePumpPause {
             PumpPause::LpcWait => Self::LpcWait,
             PumpPause::GuiCopyoutPending => Self::GuiCopyoutPending,
             PumpPause::Wall => Self::Wall,
-            PumpPause::Scheduler | PumpPause::GuiCopyoutReply => return Err(pause),
+            PumpPause::Scheduler | PumpPause::GuiCopyoutReply | PumpPause::RootMaintenance => {
+                return Err(pause);
+            }
         })
     }
 }

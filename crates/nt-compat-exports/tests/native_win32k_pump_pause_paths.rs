@@ -136,6 +136,7 @@ const PATHS: [Path; 8] = [
             "NestedRestoreQuarantined",
             "Callback",
             "ProviderWait",
+            "ServiceDeferred",
             "LpcWait",
             "GuiCopyoutPending",
             "Wall",
@@ -157,6 +158,7 @@ const PATHS: [Path; 8] = [
             "NestedRestoreQuarantined",
             "Callback",
             "ProviderWait",
+            "ServiceDeferred",
             "LpcWait",
             "GuiCopyoutPending",
             "Wall",
@@ -205,26 +207,28 @@ fn every_pump_path_classifies_once_through_the_shared_pause() {
     }
 }
 
+/// #671 B2.3: every resume path matches every possible resumed pause by name, so a new
+/// `PumpPause` kind fails to compile until a path owns it. Root maintenance's own returned
+/// classifier still traces the pauses it retains verbatim.
 #[test]
-fn unowned_resume_pauses_are_traced_at_the_catch_all() {
-    for path in PATHS {
+fn resume_paths_have_no_catch_all() {
+    for path in PATHS.iter().filter(|path| path.unowned_trace.is_some()) {
         let body = body(path.source, path.signature);
-        match path.unowned_trace {
-            Some(name) => {
-                let at = body
-                    .find("unowned => {")
-                    .unwrap_or_else(|| panic!("{name} catch-all"));
-                let arm = &body[at..];
-                let trace = arm
-                    .find(&format!("trace_unowned_pump_pause(b\"{name}\""))
-                    .unwrap_or_else(|| panic!("{name} trace"));
-                let failed = arm
-                    .find("Failed(pump.status)")
-                    .unwrap_or_else(|| panic!("{name} catch-all result"));
-                assert!(trace < failed, "{name} traces before its catch-all result");
-            }
-            None => assert!(!body.contains("unowned => {"), "{}", path.signature),
-        }
+        assert!(
+            !body.contains("unowned =>"),
+            "{} has a catch-all",
+            path.signature
+        );
+        assert!(
+            !body.contains("trace_unowned_pump_pause("),
+            "{} still traces an unowned pause",
+            path.signature
+        );
+        assert!(
+            !body.contains("Failed(pump.status)"),
+            "{} reduces a pause to its pending status",
+            path.signature
+        );
     }
     let maintenance = body(
         RECEIVE,
@@ -235,6 +239,48 @@ fn unowned_resume_pauses_are_traced_at_the_catch_all() {
         .expect("root-maintenance trace");
     assert!(maintenance[retained..]
         .contains("return unclassified_root_maintenance_return(pending, pump, channel);"));
+}
+
+/// Why a resumed pump never yields root maintenance: the resumed frame stays on its lane's
+/// stack while Resuming, and the maintenance checkpoint requires an empty stack.
+#[test]
+fn a_resumed_pump_cannot_yield_root_maintenance() {
+    let prepare = body(
+        RECEIVE,
+        "pub(crate) unsafe fn prepare_root_maintenance_yield(",
+    );
+    assert!(prepare.contains("|| lanes.suspension_count(running.lane) != Ok(0)"));
+    let suspension = include_str!("../../../crates/nt-component-suspension/src/lib.rs");
+    assert!(suspension.contains(
+        "pub fn suspension_count(&self, handle: LaneHandle) -> Result<usize, LaneError> {\n        Ok(self.lane(handle)?.suspensions.len())"
+    ));
+    assert!(suspension.contains("        frame.phase = SuspensionPhase::Resuming {"));
+    let shared = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
+    assert!(shared.contains(
+        "Err(_) => trace_ps_create_receive(ch, b\"root-maintenance-refused\", Some(route)),"
+    ));
+}
+
+/// A deferred service has no labelled request to repark: a service-wait or receive resume
+/// keeps its raw pump and Reply for good.
+#[test]
+fn a_resumed_deferred_service_is_retained() {
+    for signature in [
+        "pub(crate) unsafe fn resume_suspended_service_wait_component(",
+        "pub(crate) unsafe fn resume_suspended_receive_component(",
+    ] {
+        let body = body(RECEIVE, signature);
+        let arm = body
+            .split_once("deferred @ ResumePumpPause::ServiceDeferred =>")
+            .unwrap_or_else(|| panic!("{signature} owns a deferred service"))
+            .1;
+        let arm = &arm[..arm.find("\n        }").unwrap()];
+        assert!(
+            arm.contains("PauseRetained(deferred, pump, channel"),
+            "{signature}"
+        );
+    }
+    assert!(TERMINAL.contains("ResumePumpPause::ServiceDeferred => b\"pump-service-deferred\""));
 }
 
 #[test]
