@@ -18,6 +18,7 @@ use nt_user_host::processor_deferred_query::{DeferredProcessorQuery, ReadyProces
 use nt_user_host::thread_physical_placement::PlacementIdentity;
 use crate::spawn_hosts::shared_ingress::owner::runtime::{
     ProcessorDeferredTicket, park_processor_query, take_deferred_processor_query,
+    witness_processor_ingress, processor_park_left_no_effect,
     restore_deferred_processor_query, mark_deferred_processor_call_entry_intent,
     mark_deferred_processor_call_entered,
     demote_deferred_processor_before_call,
@@ -129,9 +130,12 @@ pub(super) struct ProcessorCallOwner {
 }
 
 /// `Owned` means root detached the old hosted Reply and may receive with selector zero.
+/// `Refused` means the park was refused and its post-state proves no effect: the exact Call
+/// and the same Reply object are untouched, so the Call may be rejected as ordinary ingress.
 /// `RetainedFailure` means no new receive is permitted until the exact owner is reconciled.
 pub(crate) enum ProcessorDispatch {
     Owned,
+    Refused,
     RetainedFailure,
 }
 
@@ -163,16 +167,22 @@ fn initial_preflight_block(stage: &'static [u8], ticket: ProcessorDeferredTicket
 pub(crate) unsafe fn park_current_processor_number(
     caller: HostedThreadRuntime,
 ) -> Result<ProcessorDeferredTicket, ProcessorDispatch> {
+    let witness = unsafe { witness_processor_ingress(caller.binding()) };
+    let refusal = || match witness {
+        Some(witness) if unsafe { processor_park_left_no_effect(&witness) } =>
+            ProcessorDispatch::Refused,
+        _ => ProcessorDispatch::RetainedFailure,
+    };
     let cap = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     let Some(reply) = (unsafe { wait_reply_pool_ref().find_cap(cap) }) else {
-        return Err(ProcessorDispatch::RetainedFailure);
+        return Err(refusal());
     };
     let placement = PlacementIdentity {
         process: caller.process, tid: caller.tid, tcb: caller.tcb,
         sched_context: caller.mechanism.sched_context,
     };
     unsafe { park_processor_query(caller.binding(), placement, reply) }
-        .map_err(|_| ProcessorDispatch::RetainedFailure)
+        .map_err(|_| refusal())
 }
 
 impl NativeWorkerProbe {

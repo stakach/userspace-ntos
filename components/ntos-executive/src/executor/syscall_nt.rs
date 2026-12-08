@@ -292,7 +292,8 @@ pub(super) unsafe fn syscall_nt_route(
             match unsafe { crate::executor::park_current_processor_number(event_runtime) } {
                 Ok(_) if REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0 =>
                     crate::executor::ProcessorDispatch::Owned,
-                _ => crate::executor::ProcessorDispatch::RetainedFailure,
+                Ok(_) => crate::executor::ProcessorDispatch::RetainedFailure,
+                Err(outcome) => outcome,
             }
         } else {
             // The root loop is the sole owner of both the published worker and this exact
@@ -300,6 +301,16 @@ pub(super) unsafe fn syscall_nt_route(
             unsafe { (&mut *owner).dispatch_processor_number(&mut nt_handler, event_runtime) }
         };
         match outcome {
+            crate::executor::ProcessorDispatch::Refused => {
+                // Proven no effect: the exact Call and its Reply object are untouched, as
+                // before the park. Reject this one Call; every other caller is still served.
+                print_str(b"[executor-processor-route] refused stage=park-no-effect pi=");
+                print_u64(event_runtime.pi as u64);
+                print_str(b" tid=");
+                print_u64(event_runtime.tid);
+                print_str(b"\n");
+                return ControlFlow::Break(lp.reject_hosted_ingress());
+            }
             crate::executor::ProcessorDispatch::RetainedFailure => {
                 print_str(b"[executor-processor-route] FAIL stage=selector-retained\n");
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
