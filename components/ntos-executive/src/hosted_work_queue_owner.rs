@@ -47,9 +47,11 @@ struct Row {
     admission: Option<HostedWorkQueueReady>,
     ndis: Option<HostedProviderNdisWorkItemDispatch>,
     /// The callback's retained pump. A quarantine witness is the exact physical identity the
-    /// root authenticated for the resume whose child effect became uncertain.
+    /// root authenticated for the resume that could not settle, or none for a first entry the
+    /// root never authenticated (#382 S3a).
     continuation: QueuedCallbackContinuation<
-        component_scheduler::HostedPumpRestore, component_scheduler::ChildWorkPhysicalIdentity>,
+        component_scheduler::HostedPumpRestore,
+        Option<component_scheduler::ChildWorkPhysicalIdentity>>,
     child_step: Option<crate::service_sec_image::NestedChildStep>,
 }
 
@@ -324,27 +326,48 @@ pub(super) unsafe fn lane_admission(index: usize) -> QueuedCallbackLaneAdmission
         .and_then(Option::as_ref).map(|row| row.continuation.occupancy()))
 }
 
+/// Where a stopped first entry's pump went.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetainedCallback {
+    /// The root drives it from its row.
+    Parked,
+    /// The root can never drive it: its row keeps it for good and fences its lane (#382 S3a).
+    Quarantined,
+}
+
 /// Store the move-only callback result before returning to the root. The orphan reserve was
 /// made before dispatch; an impossible lost queue row still retains the physical pump.
 pub(super) unsafe fn retain_pump(
     index: usize, key: QueueEntryKey, pump: component_scheduler::HostedPumpRestore,
-) -> bool {
+) -> Option<RetainedCallback> {
     let rows = &mut *core::ptr::addr_of_mut!(CLAIMS);
     let mut pump = pump;
     if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
         if row.claim.invocation() == key {
-            match row.continuation.retain(pump) {
-                Ok(()) => {
-                    trace_queued_callback(3, index, row.sequence);
-                    return true;
-                }
-                Err(returned) => pump = returned,
+            let claim = QueuedCallbackClaim::of(index, row);
+            match QuarantineCause::undrivable(&pump) {
+                None => match row.continuation.retain(pump) {
+                    Ok(()) => {
+                        trace_queued_callback(3, index, row.sequence);
+                        return Some(RetainedCallback::Parked);
+                    }
+                    Err(returned) => pump = returned,
+                },
+                // The root never authenticated this pump: no witness.
+                Some(cause) => match row.continuation.quarantine_entry(pump, None) {
+                    Ok(()) => {
+                        ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
+                        trace_queued_callback_quarantine(claim, None, cause);
+                        return Some(RetainedCallback::Quarantined);
+                    }
+                    Err(returned) => pump = returned,
+                },
             }
         }
     }
     (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
     trace_queued_callback(4, index, 0);
-    false
+    None
 }
 
 /// Return only copied callback arguments; the row keeps the physical queue claim.
@@ -700,10 +723,10 @@ unsafe fn quarantine(
         .get_mut(selector.claim.index).and_then(Option::as_mut)
     {
         if selector.claim.owns(row) {
-            match row.continuation.quarantine_resume(pump, selector.physical) {
+            match row.continuation.quarantine_resume(pump, Some(selector.physical)) {
                 Ok(()) => {
                     ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
-                    trace_queued_callback_quarantine(selector, cause);
+                    trace_queued_callback_quarantine(selector.claim, Some(selector.physical), cause);
                     return QueuedCallbackProgress::Quarantined;
                 }
                 Err(returned) => pump = returned,
@@ -715,18 +738,28 @@ unsafe fn quarantine(
 }
 
 /// Bounded receipt for each queue row that enters quarantine: its exact claim generation, the
-/// dispatch and Reply its resume was authenticated against, and why it can never retire.
-fn trace_queued_callback_quarantine(selector: QueuedCallbackSelector, cause: QuarantineCause) {
+/// dispatch and Reply its resume was authenticated against (none for a first entry the root
+/// never authenticated), and why it can never retire.
+fn trace_queued_callback_quarantine(
+    claim: QueuedCallbackClaim,
+    physical: Option<component_scheduler::ChildWorkPhysicalIdentity>,
+    cause: QuarantineCause,
+) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
-    let (dispatch, reply) = selector.dispatch_reply();
     print_str(b"[queued-callback-quarantine] claim=");
-    print_u64(selector.claim.index as u64);
-    print_str(b" seq="); print_u64(selector.claim.sequence);
-    print_str(b" lane="); print_u64(u64::from(dispatch.lane().index));
-    print_str(b" generation="); print_u64(dispatch.lane().generation);
-    print_str(b" epoch="); print_u64(dispatch.epoch());
-    print_str(b" reply="); print_u64(reply);
+    print_u64(claim.index as u64);
+    print_str(b" seq="); print_u64(claim.sequence);
+    match physical {
+        Some(physical) => {
+            let dispatch = physical.dispatch;
+            print_str(b" lane="); print_u64(u64::from(dispatch.lane().index));
+            print_str(b" generation="); print_u64(dispatch.lane().generation);
+            print_str(b" epoch="); print_u64(dispatch.epoch());
+            print_str(b" reply="); print_u64(physical.reply_cap);
+        }
+        None => print_str(b" witness=none"),
+    }
     print_str(b" cause="); print_str(cause.name());
     print_str(b"\n");
 }

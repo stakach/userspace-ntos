@@ -104,6 +104,7 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn acknowledge_admission(",
     "pub(super) unsafe fn pending(",
     "pub(super) unsafe fn lane_admission(",
+    "pub(crate) enum RetainedCallback",
     "pub(super) unsafe fn retain_pump(",
     "pub(super) unsafe fn enter(",
     "unsafe fn acknowledge_resumed_return(",
@@ -211,7 +212,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 8 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -466,9 +467,9 @@ unsafe fn park(index: usize, reply: u64) -> QueuedCallbackSelector {
     assert!(claim(index, key, entry, 0), "claim lane {index}");
     assert!(record_admission(index, key, ready), "admission lane {index}");
     assert!(enter(index, key).is_some(), "enter lane {index}");
-    assert!(retain_pump(index, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
+    assert_eq!(retain_pump(index, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
         identity: identity(index, reply), parent: Box::new(reply + 1000),
-    }));
+    }), Some(RetainedCallback::Parked));
     match queued_callback_root_action() {
         Some(QueuedCallbackRootAction::NeedsChild(selector)) => selector,
         _ => panic!("lane {index} is the newest drivable callback"),
@@ -535,7 +536,7 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
                 assert!(matches!(pump,
                     component_scheduler::HostedPumpRestore::ChildWorkQuarantined { reply: 79, parent }
                         if **parent == 1079));
-                assert_eq!(*witness, selector.physical, "witness is the authenticated resume");
+                assert_eq!(*witness, Some(selector.physical), "witness is the authenticated resume");
             }
             other => panic!("row not quarantined: {other:?}"),
         }
@@ -647,7 +648,7 @@ unsafe fn refused_terminal_quarantines(cause: &str, refuse: impl FnOnce()) {
         QueuedCallbackContinuation::Quarantined { pump, witness } => {
             assert!(matches!(pump, component_scheduler::HostedPumpRestore::Restored(
                 component_scheduler::PumpResult { reply_cap: 79, completed: true })));
-            assert_eq!(*witness, selector.physical);
+            assert_eq!(*witness, Some(selector.physical));
         }
         other => panic!("{cause}: row not quarantined: {other:?}"),
     }
@@ -710,7 +711,7 @@ unsafe fn undrivable_resume_quarantines(stop: &'static str, cause: &str) {
     assert!(selector.claim.owns(row) && row.claim.entered(), "{stop}: never ACKed");
     match &row.continuation {
         QueuedCallbackContinuation::Quarantined { witness, .. } =>
-            assert_eq!(*witness, selector.physical, "{stop}"),
+            assert_eq!(*witness, Some(selector.physical), "{stop}"),
         other => panic!("{stop}: row not quarantined: {other:?}"),
     }
     assert!(!unsettled_queued_callback(), "{stop}: the row no longer owns the root");
@@ -734,6 +735,51 @@ fn a_callback_stopped_on_an_unretryable_continuation_quarantines_as_unresumable(
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     reset();
     unsafe { undrivable_resume_quarantines("unretryable", "unresumable"); }
+}
+
+/// #382 S3a: a callback whose first entry stops on its own service wait has no child identity.
+/// Parked, the root could never select it and it owned the root for good: every later settlement
+/// returned Retained. It is quarantined at entry instead and its lane is fenced.
+#[test]
+fn a_first_entry_stopped_on_its_own_service_wait_quarantines_at_entry() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let ring = hosted_work_queue_admission(driver(Q).exec_shared_va);
+        ring.publish(ring.reserve().unwrap()).unwrap();
+        let ready = ring.claim_ready().expect("one published entry");
+        let key = key(Q, ready.sequence());
+        let entry = QueueEntry { kind: 1, work_item: 0x77, routine: 0x1000, arg0: 0, arg1: 0 };
+        assert!(claim(Q, key, entry, 0));
+        assert!(record_admission(Q, key, ready));
+        assert!(enter(Q, key).is_some());
+        assert_eq!(
+            retain_pump(Q, key, component_scheduler::HostedPumpRestore::ParkedDispatchWait {
+                ready: false, reply: 79, parent: Box::new(1079),
+            }),
+            Some(RetainedCallback::Quarantined),
+        );
+        let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+        assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Quarantined,
+            "an undrivable first entry must not own the root");
+        match &row.continuation {
+            QueuedCallbackContinuation::Quarantined { pump, witness } => {
+                assert!(matches!(pump, component_scheduler::HostedPumpRestore::ParkedDispatchWait {
+                    reply: 79, parent, .. } if **parent == 1079), "the pump stays in its row");
+                assert_eq!(*witness, None, "the root never authenticated a first entry");
+            }
+            other => panic!("not quarantined: {other:?}"),
+        }
+        assert!(row.claim.entered(), "never ACKed");
+        assert!(!unsettled_queued_callback());
+        assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::Fenced, "its lane is fenced");
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        let out = OUT.lock().unwrap().clone();
+        let expected = format!(
+            "[queued-callback-quarantine] claim={Q} seq={} witness=none cause=awaiting-own-wake\n",
+            row.sequence);
+        assert!(out.contains(&expected), "{out}");
+    }
 }
 
 unsafe fn queued_callback_root_watch_present_for(selector: QueuedCallbackSelector) -> bool {

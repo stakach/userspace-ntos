@@ -36622,11 +36622,10 @@ unsafe fn drain_hosted_work_queue_for_instance(
                 return Err(STATUS_UNSUCCESSFUL);
             }
             QueuedComponentTargetProgress::Suspended(pump) => {
-                let actionable = pump.child_work_identity().is_some();
                 let retained = hosted_work_queue_owner::retain_pump(
                     instance_index, claim_key, pump);
                 write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                if !retained || !actionable {
+                if retained != Some(hosted_work_queue_owner::RetainedCallback::Parked) {
                     register_instance_ready(instance_index, false);
                     return Err(STATUS_DEVICE_NOT_READY);
                 }
