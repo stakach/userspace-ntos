@@ -20,10 +20,9 @@ mod receive;
 pub(crate) mod ordinary_gui_copyout_owner;
 #[path = "win32k_lane_diagnostics.rs"]
 mod lane_diagnostics;
-pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prepare_service_wait_yield,
+pub(crate) use receive::{prepare_receive_yield, prepare_service_wait_yield,
     prepare_root_maintenance_yield,
     root_maintenance_continuation_is_current,
-    root_ingress_unwind_continuation_is_current,
     resume_suspended_receive_component, receive_continuation_is_current,
     resume_suspended_service_wait_component, service_wait_continuation_is_current,
     trace_service_wait_stale,
@@ -32,8 +31,6 @@ pub(crate) use receive::{prepare_receive_yield, prepare_root_ingress_yield, prep
     RootMaintenancePumpCompletion, RootMaintenancePumpReturn,
     resume_suspended_root_maintenance_component, classify_root_maintenance_returned_pump,
     unclassified_root_maintenance_return,
-    RootIngressUnwindPumpCompletion, classify_root_ingress_unwind_result,
-    resume_root_ingress_after_unwind_receive,
     resume_suspended_nested_restore_receive, resume_nested_gui_copyout_capture,
     resume_nested_gui_copyout_reply,
     resume_root_maintenance_gui_copyout_reply, RootGuiReplyError,
@@ -58,11 +55,6 @@ pub(crate) use pending_dispatch::{
     PendingLpcWaitDispatch, PendingProviderWaitDispatch, ProviderWaitPumpCompletion, ProviderWaitResume,
     PendingReceiveDispatch, ReceiveYield, take_pending_receive_dispatch,
     restore_pending_receive_dispatch,
-    PendingRootIngressDispatch, RootIngressYield,
-    pending_root_ingress_dispatch_is_some, pending_root_ingress_dispatch_identity,
-    pending_root_ingress_selector,
-    TakenRootIngressDispatch,
-    take_pending_root_ingress_dispatch, restore_pending_root_ingress_dispatch,
     PendingServiceWaitDispatch, ServiceWaitYield, take_pending_service_wait_dispatch,
     DirectSourcePageRestore,
     KernelJobPublication, park_kernel_job_publication, restore_kernel_job_publication,
@@ -80,7 +72,7 @@ use pending_dispatch::{
     settle_pump_page, settle_service_wait_pump_page,
     LPC_WAIT_LAST_PUMP_SUSPENDED, LPC_WAIT_PENDING_DISPATCH, PROVIDER_WAIT_LAST_PUMP_SUSPENDED,
     PROVIDER_WAIT_PENDING_DISPATCH,
-    RECEIVE_PENDING_DISPATCH, ROOT_INGRESS_PENDING_DISPATCH,
+    RECEIVE_PENDING_DISPATCH,
     SERVICE_WAIT_PENDING_DISPATCH,
     ROOT_MAINTENANCE_PENDING_DISPATCH,
     NESTED_RESTORE_PENDING_DISPATCH,
@@ -669,7 +661,6 @@ unsafe fn win32k_lane_channel(
     }
     let binding = win32k_physical_lane_binding(handle)?;
     Some(crate::spawn_hosts::PumpChannel {
-        initial_root_dispatch: None,
         ingress_route: Some(shared_win32k_lane_route(handle)?),
         fault_ep: binding.receive_endpoint,
         physical_domain: None,
@@ -773,7 +764,6 @@ pub(crate) unsafe fn initialize_win32k_physical_lane(pml4: u64) -> bool {
         shared_endpoint,
     );
     let mut channel = crate::spawn_hosts::PumpChannel {
-        initial_root_dispatch: None,
         ingress_route: None,
         fault_ep: worker.endpoint,
         physical_domain: None,
@@ -4868,7 +4858,7 @@ pub(crate) unsafe fn retire_bugchecked_vspace(vspace: u64, reporting_tcb: u64) {
 
 unsafe fn retire_win32k_on_wall(pr: &crate::spawn_hosts::PumpResult) {
     if pr.completed || pr.callback_suspended || pr.provider_wait_suspended() || pr.lpc_wait_suspended
-        || pr.receive_yield().is_some() || pr.root_ingress_yield().is_some()
+        || pr.receive_yield().is_some()
         || pr.service_wait_yield.is_some()
         || pr.maintenance_yield.is_some() || pr.nested_restore_yield.is_some()
         || pr.nested_restore_quarantined.is_some()
@@ -5337,8 +5327,8 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         ResumePumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
         ResumePumpPause::Completed => complete_resumed_dispatch(pending.dispatch, client,
             pending.nested_user_callback, pending.arg_snapshot_len, pending.arg_snapshot, pump),
-        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+        // #628 owns these; until then the raw pump and its Reply stay retained.
+        retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
             | ResumePumpPause::NestedRestoreQuarantined) => {
             return ProviderWaitResume::PauseRetained(retained, pump, channel);
@@ -5489,11 +5479,11 @@ pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
             dispatch, client, nested_user_callback, snapshot.arg_snapshot_len,
             snapshot.arg_snapshot, pump,
         ),
-        // No wait owner exists here for these: root ingress (#676), the nested kinds (#628),
+        // No wait owner exists here for these: the nested kinds (#628),
         // a deferred service or refused capture with no request to repark, and a wall whose
         // Reply delivery is unknown. A further GUI copyout is continued by the owner before
         // classification, and a Win32k channel never yields to the scheduler.
-        retained @ (PumpPause::CaptureRefused | PumpPause::RootIngress
+        retained @ (PumpPause::CaptureRefused
             | PumpPause::RootMaintenance | PumpPause::NestedRestore
             | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
             | PumpPause::NestedRestoreQuarantined | PumpPause::Scheduler
@@ -5733,8 +5723,8 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
         }
         ResumePumpPause::Callback => return LpcWaitPumpCompletion::UserCallbackSuspended,
         ResumePumpPause::Completed => {}
-        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+        // #628 owns these; until then the raw pump and its Reply stay retained.
+        retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
             | ResumePumpPause::NestedRestoreQuarantined) => {
             return LpcWaitPumpCompletion::PauseRetained(retained, pump, channel);
@@ -8342,31 +8332,6 @@ unsafe fn publish_initial_receive(
 }
 
 #[inline(never)]
-unsafe fn publish_initial_root_ingress(
-    pr: &crate::spawn_hosts::PumpResult,
-    ch: &crate::spawn_hosts::PumpChannel,
-    dispatch: UserCallbackDispatchContext,
-    client: Win32kClientContext,
-    arg_snapshot_len: u32,
-    arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
-) {
-    let yielded = pr.root_ingress_yield().expect("classified root ingress");
-    assert!((*core::ptr::addr_of!(ROOT_INGRESS_PENDING_DISPATCH)).is_none());
-    let shared_resume = match yielded {
-        RootIngressYield::ParkedUnbound { shared_resume, .. } => shared_resume,
-        RootIngressYield::Retained { .. } => capture_shared_resume_snapshot(dispatch, client),
-    };
-    core::ptr::write(core::ptr::addr_of_mut!(ROOT_INGRESS_PENDING_DISPATCH),
-        Some(PendingRootIngressDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump: *pr, channel: *ch, dispatch, shared_resume,
-                client, callback_token: None, arg_snapshot_len, arg_snapshot,
-            },
-        }));
-}
-
-#[inline(never)]
 unsafe fn publish_initial_service_wait(
     pr: &crate::spawn_hosts::PumpResult,
     ch: &crate::spawn_hosts::PumpChannel,
@@ -8764,9 +8729,6 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         && !nested_user_callback && outer_callback.is_none();
     ch.caps.nested_service_wait_yield = request_kind == win32k_subsystem::WIN32K_REQUEST_SSDT
         && nested_user_callback && outer_callback.is_some();
-    ch.initial_root_dispatch = ch.caps.hosted_receive_yield.then(|| {
-        crate::spawn_hosts::InitialRootDispatchProvenance::capture(&ch)
-    }).flatten();
     let nested_restore_owner = crate::current_win32k_provider_domain().and_then(|provider| {
         let owner = nt_component_suspension::SuspensionOwner {
             provider_domain: provider.domain,
@@ -8957,7 +8919,6 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             | (u16::from(pr.provider_wait_suspended()) << 2)
             | (u16::from(pr.lpc_wait_suspended) << 3)
             | (u16::from(pr.receive_yield().is_some()) << 4)
-            | (u16::from(pr.root_ingress_yield().is_some()) << 5)
             | (u16::from(pr.service_wait_yield.is_some()) << 6)
             | (u16::from(pr.maintenance_yield.is_some()) << 7)
             | (u16::from(pr.nested_restore_yield.is_some()) << 8)
@@ -8985,7 +8946,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
     // The pending owners below retain the pump of these pauses. Callback, provider-wait and
     // LPC-wait records retain a lane and request instead.
     let pause_publishes_pump = matches!(pause,
-        PumpPause::Receive | PumpPause::RootIngress | PumpPause::ServiceWait
+        PumpPause::Receive | PumpPause::ServiceWait
             | PumpPause::RootMaintenance | PumpPause::NestedRestore
             | PumpPause::NestedRestoreQuarantined
             | PumpPause::GuiCopyoutPending | PumpPause::GuiCopyoutReply);
@@ -8994,7 +8955,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             crate::service_sec_image::suspend_component_execution_lane_for_callback(lane, token)
         }),
         PumpPause::ProviderWait | PumpPause::ServiceDeferred | PumpPause::LpcWait
-            | PumpPause::Receive | PumpPause::RootIngress | PumpPause::ServiceWait
+            | PumpPause::Receive | PumpPause::ServiceWait
             | PumpPause::RootMaintenance | PumpPause::NestedRestore
             | PumpPause::NestedRestoreQuarantined
             | PumpPause::GuiCopyoutPending | PumpPause::GuiCopyoutReply => true,
@@ -9025,12 +8986,6 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             assert!(!nested_user_callback && outer_callback.is_none(), "Receive owns only an initial hosted dispatch");
             let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
             publish_initial_receive(&pr, &ch, dispatch, client, arg_snapshot_len, arg_snapshot);
-        }
-        PumpPause::RootIngress => {
-            assert!(!nested_user_callback && outer_callback.is_none(),
-                "root ingress owns only an initial hosted dispatch");
-            let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
-            publish_initial_root_ingress(&pr, &ch, dispatch, client, arg_snapshot_len, arg_snapshot);
         }
         PumpPause::ServiceWait => {
             assert!(!nested_user_callback || outer_callback.is_some(),
@@ -9205,7 +9160,6 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         && !pr.provider_wait_suspended()
         && !pr.lpc_wait_suspended
         && pr.receive_yield().is_none()
-        && pr.root_ingress_yield().is_none()
         && pr.service_wait_yield.is_none()
         && pr.gui_copyout_pending.is_none() && pr.gui_copyout_reply.is_none()
         && pr.maintenance_yield.is_none()

@@ -87,8 +87,6 @@ use component_continuation::{HostedNativeContinuation,
 pub(crate) use component_continuation::{ComponentNativeContinuation, ComponentSuspensionCompletion};
 #[path = "root_maintenance_owner.rs"]
 pub(crate) mod root_maintenance_owner;
-#[path = "root_ingress_owner.rs"]
-pub(crate) mod root_ingress_owner;
 #[path = "nested_restore_owner.rs"]
 pub(crate) mod nested_restore_owner;
 
@@ -1065,7 +1063,6 @@ pub(crate) fn provider_wait_runtime_stats() -> ProviderWaitRuntimeStats {
                             matches!(hosted.pending, PendingComponentDispatch::Provider(_))
                         }
                         ComponentNativeContinuation::Kernel(_) => true,
-                        ComponentNativeContinuation::RootIngress(_) => false,
                     }
                 })
                 .count(),
@@ -2055,7 +2052,7 @@ enum ComponentPumpCompletion {
     Completed(win32k_glue::CompletedWin32kDispatch),
     Reparked(PendingComponentDispatch),
     CaptureRefused(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel),
-    /// A legitimate pause with no owner yet (#676, #628): its raw pump and Reply stay in
+    /// A legitimate pause with no owner yet (#628): its raw pump and Reply stay in
     /// terminal quarantine, never reduced to a status.
     PauseRetained(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel,
         nt_user_host::pump_pause::ResumePumpPause),
@@ -2920,7 +2917,6 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
     use nt_user_host::yield_handoff::YieldKind;
     if reply_cap == 0 { return Retained; }
     if win32k_glue::pending_nested_restore_dispatch_is_some()
-        || win32k_glue::pending_root_ingress_dispatch_is_some()
         || win32k_glue::pending_root_maintenance_dispatch_is_some()
     { return RetryNoEffect; }
     let destination = HostedContinuationDestination::InitialThread(origin);
@@ -3266,7 +3262,7 @@ unsafe fn admit_gui_classified(
         GuiCopyoutResult::Pump(completion) => completion,
         // #671: no wait owner exists for these. The exact row keeps the raw pump and Reply.
         GuiCopyoutResult::PauseRetained(
-            PumpPause::CaptureRefused | PumpPause::RootIngress | PumpPause::RootMaintenance
+            PumpPause::CaptureRefused | PumpPause::RootMaintenance
             | PumpPause::NestedRestore | PumpPause::NestedChildReady
             | PumpPause::NestedChildQuarantined | PumpPause::NestedRestoreQuarantined
             | PumpPause::Scheduler | PumpPause::ServiceDeferred | PumpPause::GuiCopyoutReply
@@ -3489,20 +3485,6 @@ unsafe fn admit_pending_win32k_dispatch(
         return PendingWin32kHandoff {
             callback_suspended: false, admitted_dispatch_id, parked: true,
             provider_wait_admitted, maintenance_ticket, retained_failure, fenced: false,
-        };
-    }
-    if win32k_glue::pending_root_ingress_dispatch_is_some() {
-        if let Some((client, dispatch)) = win32k_glue::pending_root_ingress_dispatch_identity() {
-            trace_cursor_lookup_owner("handoff-kind:root-ingress-refused", client,
-                dispatch.ssn, dispatch.dispatch_id, Some(dispatch.lane), true, true, false);
-        }
-        // The distinct owner is retained in the Win32k pending slot, CALLS and PARENTS. This
-        // dormant path must not import the child or rotate either Reply until the serialized
-        // route preflight and undelivered-parent unwind are implemented together.
-        trace_win32k_handoff_refusal(b"root-ingress-unimplemented");
-        return PendingWin32kHandoff {
-            callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-            maintenance_ticket, retained_failure: true, fenced: false,
         };
     }
     if win32k_glue::pending_root_maintenance_dispatch_is_some() {
@@ -3774,7 +3756,6 @@ unsafe fn component_suspension_cancel_scope(
             .clone();
         let external_cancelled = match wait_key.kind {
             nt_component_suspension::SuspensionKind::Receive
-            | nt_component_suspension::SuspensionKind::RootIngress
             | nt_component_suspension::SuspensionKind::ServiceWait
             | nt_component_suspension::SuspensionKind::RootMaintenance
             | nt_component_suspension::SuspensionKind::NestedRestore

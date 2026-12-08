@@ -55,12 +55,6 @@ impl RootReplyReservation {
     }
 }
 
-pub(crate) enum SelectedParkRefusal {
-    /// The selected attempt made no Reply-pool or main-selector change. The native child owner
-    /// must still recheck exact CALLS and physical binding before reopening its pure pass.
-    NoEffect(nt_user_host::root_ingress_pass::RootReplyParkNoEffect<crate::HostedThreadRole>),
-}
-
 impl RootReplyPark {
     pub(crate) unsafe fn prepare() -> Option<Self> {
         let active = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
@@ -133,26 +127,6 @@ impl RootReplyPark {
             }
         }
         Ok(())
-    }
-
-    /// Only this selected wrapper converts a proven pre-effect refusal to a move-only receipt.
-    /// A mismatched prepared Reply is refused before try_commit can affect that other Reply.
-    pub(crate) unsafe fn try_commit_selected(
-        self,
-        attempt: nt_user_host::root_ingress_pass::RootIngressParkAttempt<crate::HostedThreadRole>,
-    ) -> Result<nt_user_host::root_ingress_pass::RootReplyParkCommitted<crate::HostedThreadRole>, SelectedParkRefusal> {
-        if self.active != attempt.reply() {
-            // `self` is only a read-only prepared plan. No selected native effect was entered.
-            return Err(SelectedParkRefusal::NoEffect(
-                attempt.after_no_effect_native_refusal(),
-            ));
-        }
-        match self.try_commit() {
-            Ok(()) => Ok(attempt.after_positive_native_park()),
-            Err(_park) => Err(SelectedParkRefusal::NoEffect(
-                attempt.after_no_effect_native_refusal(),
-            )),
-        }
     }
 }
 

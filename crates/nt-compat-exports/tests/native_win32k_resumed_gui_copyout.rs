@@ -104,7 +104,7 @@ fn no_resume_retains_a_gui_copyout_raw() {
     for (source, signature, _, _) in OWNED {
         let body = body(source, signature);
         let at = body
-            .find("retained @ (ResumePumpPause::RootIngress")
+            .find("retained @ (ResumePumpPause::NestedRestore")
             .unwrap_or_else(|| panic!("{signature}"));
         let pattern = body[at..].split_once("=>").unwrap().0;
         assert!(

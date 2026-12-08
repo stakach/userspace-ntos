@@ -15,7 +15,7 @@ fn witness_checks_original_call_and_physical_reply() {
     let exact = body("unsafe fn exact_delivered_win32k_preentry(");
     for required in [
         "REPLY_MAIN_SLOT.load", "row.delivered", "row.completion.is_some()",
-        "row.released", "row.receive_settlement.is_some()", "row.root_ingress.is_some()",
+        "row.released", "row.receive_settlement.is_some()",
         "call.can_park()", "call.message().badge()", "call.message().info()",
         "call.message().word(0) != Some(service_number)", "is_win32k_preentry_call",
         "call.admission_key()", "hosted_ingress_binding",

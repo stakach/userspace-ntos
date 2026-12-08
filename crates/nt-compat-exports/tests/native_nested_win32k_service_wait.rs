@@ -17,7 +17,6 @@ fn nested_callback_gets_only_exact_service_wait_yield() {
         .unwrap();
     assert!(setup.contains("ch.caps.nested_service_wait_yield"));
     assert!(setup.contains("nested_user_callback && outer_callback.is_some()"));
-    assert!(setup.contains("ch.initial_root_dispatch = ch.caps.hosted_receive_yield"));
     let preflight = RECEIVE
         .split("pub(crate) unsafe fn prepare_service_wait_yield(")
         .nth(1)
