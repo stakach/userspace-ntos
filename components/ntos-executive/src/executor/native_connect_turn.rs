@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nt_component_suspension::{
     arrival_owner, executive_remainder, ArrivalOwner, ExactPassiveReceiveProof, ExecutiveEventSeen,
     ExecutorFaultBinding, ExecutorResume, ExecutorRun, ExecutorWait, IngressExecutionOwner,
-    NoBatchDrive, ParkedArrivalKind, ReceivedMessage, RootReplySlotTable, RootTurn, TurnJobId,
+    NoBatchDrive, ParkedArrivalKind, ReceivedMessage, RootReplySlotTable, RootTurn, RunToken, TurnJobId,
     TurnMailbox, TurnNesting, TurnParked, TurnTerminal,
 };
 use nt_component_suspension::peer_registry::PeerRoute;
@@ -138,7 +138,8 @@ impl ConnectTurnCell {
 /// A member parked on a CONNECT turn that root could not resume (#382 S3c). The member keeps
 /// its pump and private Reply on its wait, and nothing resumes or replays it. The arrival root
 /// consumed for it is never dropped: it stays here when its post was refused, and in the
-/// member's cell once posted.
+/// member's cell once posted. The record only owns: no path reads it back to resume the member.
+#[allow(dead_code)]
 pub(crate) struct QuarantinedConnectMember {
     pub(super) slot: usize,
     pub(super) job: TurnJobId,
@@ -413,6 +414,11 @@ impl NativeWorkerProbe {
         let Some(parked) = parked else {
             return self.retain_connect_run(run, at(b"connect-park"));
         };
+        // Own the record that keeps this member's arrival before root consumes one for it, so
+        // a refused handoff below can always retain it.
+        if self.quarantined_connect_members.try_reserve(1).is_err() {
+            return self.retain_connect_run(run, at(b"connect-quarantine-reserve"));
+        }
         let token = match self.table.accept_turn_parked(run, parked) {
             Ok(token) => token,
             Err((_, run, _parked)) =>
@@ -420,16 +426,16 @@ impl NativeWorkerProbe {
         };
         self.connect_receipt(member.index, b"parked");
         let outcome = unsafe { receive_for_parked(&request) };
-        if unsafe { (*cell).post_outcome(job.nonce(), outcome) }.is_err() {
-            self.root = Some(token);
-            return Err(at(b"connect-outcome"));
+        if let Err(outcome) = unsafe { (*cell).post_outcome(job.nonce(), outcome) } {
+            return self.quarantine_parked_member(
+                member, job, wait, token, Some(outcome), at(b"connect-outcome"));
         }
         let run = match self.table.resume(token, ExecutorResume::Routed(wait)) {
             Ok(run) => run,
-            Err((_, token)) => {
-                self.root = Some(token);
-                return Err(at(b"connect-resume"));
-            }
+            // The posted arrival stays in the parked member's cell.
+            Err((_, token)) =>
+                return self.quarantine_parked_member(
+                    member, job, wait, token, None, at(b"connect-resume")),
         };
         let binding = match self.connect_fault_binding(&run, member) {
             Ok(binding) => binding,
@@ -502,6 +508,39 @@ impl NativeWorkerProbe {
         crate::print_str(b"/connect/");
         crate::print_str(what);
         crate::print_str(b"\n");
+    }
+
+    /// A parked member root cannot resume keeps its pump, its private Reply on its wait, and the
+    /// arrival root consumed for it: `unposted` when its post was refused, its cell otherwise
+    /// (#382 S3c). The member is parked, not running, so the run token returns to root; nothing
+    /// resumes or replays the member. Storage was reserved before the arrival was consumed.
+    fn quarantine_parked_member<T>(
+        &mut self,
+        member: &Member,
+        job: TurnJobId,
+        wait: ExecutorWait,
+        token: RunToken,
+        unposted: Option<ParkedReceiveOutcome>,
+        failure: ProbeFailure,
+    ) -> Result<T, ProbeFailure> {
+        self.root = Some(token);
+        let arrival: &[u8] = if unposted.is_some() { b"retained" } else { b"in-cell" };
+        self.quarantined_connect_members.push(QuarantinedConnectMember {
+            slot: member.index, job, wait, unposted,
+        });
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        if COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::print_str(b"[executor-turn-quarantine] slot=");
+            crate::print_u64(member.index as u64);
+            crate::print_str(b" turn=connect job=");
+            crate::print_u64(job.nonce());
+            crate::print_str(b" stage=");
+            crate::print_str(failure.stage);
+            crate::print_str(b" arrival=");
+            crate::print_str(arrival);
+            crate::print_str(b"\n");
+        }
+        Err(failure)
     }
 
     /// A CONNECT turn that could not end exactly keeps its run with the member: it holds the

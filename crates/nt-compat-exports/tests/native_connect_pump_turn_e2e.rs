@@ -71,8 +71,9 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         "{SUPPORT}\npub mod nt_component_suspension {{\n{suspension}\n{SUSPENSION_STUBS}\n}}\n\
          pub mod executor {{\n{EXECUTOR}\n\
          pub mod private_transport {{\nuse crate::sel4_rt;\n{checked}\n{TRANSPORT_STUBS}\n}}\n\
-         mod connect_turn {{\n{turn}\nuse crate::nt_component_suspension;\n}}\n\
+         mod connect_turn {{\n{turn}\nuse crate::nt_component_suspension;\n{TURN_HOOKS}\n}}\n\
          pub(crate) use connect_turn::{{park_receive, ParkedReceive, ParkedReceiveOutcome}};\n\
+         pub(crate) use connect_turn::test_hooks;\n\
          pub mod driver_turn_pool {{\n{POOL_STUBS}\n{worker}\n}}\n}}\n\
          pub mod component_shared_pump {{\n\
          use crate::nt_component_suspension;\nuse crate::spawn_hosts::shared_ingress::owner::runtime;\n\
@@ -133,7 +134,7 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 5 passed"),
+        stdout.contains("test result: ok. 7 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -163,6 +164,8 @@ pub struct World {
     /// What the member's receive returned: the arrival and any root-handled remainder.
     pub member_saw: Vec<(Result<Arrival, Error>, Option<Option<ExecutiveEventSeen>>)>,
     pub member_panicked: bool,
+    /// Root's receive finds the member's outcome slot already answered (#382 S3c).
+    pub spoil_outcome: bool,
 }
 
 pub static WORLD: Mutex<World> = Mutex::new(World {
@@ -176,6 +179,7 @@ pub static WORLD: Mutex<World> = Mutex::new(World {
     ticks: Vec::new(),
     member_saw: Vec::new(),
     member_panicked: false,
+    spoil_outcome: false,
 });
 
 pub fn world() -> std::sync::MutexGuard<'static, World> {
@@ -239,9 +243,19 @@ pub mod spawn_hosts {
                     _blocking: bool,
                     _trace_enclosed: bool,
                 ) -> Result<Arrival, Error> {
-                    let mut world = crate::world();
-                    world.receives.push(crate::who());
-                    world.arrivals.pop_front().expect("a scripted arrival")
+                    let (arrival, spoil) = {
+                        let mut world = crate::world();
+                        world.receives.push(crate::who());
+                        (world.arrivals.pop_front().expect("a scripted arrival"),
+                            core::mem::take(&mut world.spoil_outcome))
+                    };
+                    if spoil {
+                        let owner = crate::service_sec_image::NATIVE_WORKER_PROBE_OWNER
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let args = unsafe { &*owner }.driver_turns[0].entry_args.unwrap();
+                        unsafe { crate::executor::test_hooks::spoil_outcome(args) };
+                    }
+                    arrival
                 }
             }
         }
@@ -481,11 +495,12 @@ pub enum Phase {
 pub struct ExecutorTable {
     pub phase: Phase,
     pub refuse_park: bool,
+    pub refuse_resume: bool,
     pub log: Vec<&'static str>,
 }
 impl ExecutorTable {
     pub fn new(refuse_park: bool) -> Self {
-        Self { phase: Phase::Root, refuse_park, log: Vec::new() }
+        Self { phase: Phase::Root, refuse_park, refuse_resume: false, log: Vec::new() }
     }
     pub fn bind_fault(&mut self, _run: &ExecutorRun, _binding: ExecutorFaultBinding) -> Result<(), ()> {
         self.log.push("bind-fault");
@@ -539,6 +554,10 @@ impl ExecutorTable {
         resume: ExecutorResume,
     ) -> Result<ExecutorRun, ((), RunToken)> {
         let ExecutorResume::Routed(wait) = resume;
+        if self.refuse_resume {
+            self.log.push("resume-refused");
+            return Err(((), token));
+        }
         match self.phase {
             Phase::Parked(job, held) if held == wait => {
                 self.phase = Phase::Resumed(job);
@@ -661,6 +680,7 @@ pub struct NativeWorkerProbe {
     pub locals: Locals,
     pub retained_driver_turn_run: Option<ExecutorRun>,
     pub connect_receipts: u64,
+    pub quarantined_connect_members: Vec<connect_turn::QuarantinedConnectMember>,
 }
 
 impl NativeWorkerProbe {
@@ -713,6 +733,7 @@ pub fn spawn_member(endpoint: u64, refuse_park: bool) -> &'static mut NativeWork
         locals: Locals,
         retained_driver_turn_run: None,
         connect_receipts: 0,
+        quarantined_connect_members: Vec::new(),
     }))
 }
 "##;
@@ -846,6 +867,38 @@ pub(crate) unsafe fn settle() -> ConnectPumpSettlement {
 }
 "##;
 
+/// Fixture-only access to the turn module's private cell and quarantine records.
+const TURN_HOOKS: &str = r##"
+pub(crate) mod test_hooks {
+    use super::*;
+
+    /// Answer the member's outcome slot before root does, so root's own post is refused.
+    pub(crate) unsafe fn spoil_outcome(args: &crate::executor::WorkerEntryArgs) {
+        let cell = &args.connect_turn;
+        let nonce = cell.nonce.load(Ordering::Relaxed);
+        let spoiled = ParkedReceiveOutcome::Pump(Err(runtime::Error::Receive));
+        assert!(unsafe { cell.receives() }.post_response(nonce, spoiled).is_ok());
+    }
+
+    fn describe(outcome: &ParkedReceiveOutcome) -> String {
+        match outcome {
+            ParkedReceiveOutcome::Pump(arrival) => format!("pump:{arrival:?}"),
+            ParkedReceiveOutcome::Executive { message, .. } =>
+                format!("executive:{:#x}", message.badge()),
+        }
+    }
+
+    /// Each quarantined member: its slot, its turn's nonce and the arrival retained with it.
+    pub(crate) fn quarantined(
+        probe: &crate::executor::NativeWorkerProbe,
+    ) -> Vec<(usize, u64, Option<String>)> {
+        probe.quarantined_connect_members.iter()
+            .map(|held| (held.slot, held.job.nonce(), held.unposted.as_ref().map(describe)))
+            .collect()
+    }
+}
+"##;
+
 const CASES: &str = r##"
 mod cases {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -875,6 +928,7 @@ mod cases {
                 ticks: Vec::new(),
                 member_saw: Vec::new(),
                 member_panicked: false,
+                spoil_outcome: false,
             };
         }
         if !pool {
@@ -974,6 +1028,57 @@ mod cases {
             probe.table.log,
             ["admit", "bind-fault", "bind-job", "call-entered", "park-refused"],
         );
+    }
+
+    /// #382 S3c: root consumed an arrival for the parked member, but the member's cell refused
+    /// it. The arrival stays with the quarantined member, which keeps its pump and private
+    /// Reply on its wait; it is never resumed, and the run token stays with root.
+    #[test]
+    fn a_refused_outcome_post_keeps_the_consumed_arrival_with_the_parked_member() {
+        let owner = world(true, false).unwrap();
+        {
+            let mut world = crate::world();
+            world.arrivals.push_back(Ok(Arrival::Call { badge: 0x52 }));
+            world.spoil_outcome = true;
+        }
+        assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
+        let probe = unsafe { &*owner };
+        quarantined(probe, "connect-outcome", "retained");
+        assert_eq!(
+            crate::executor::test_hooks::quarantined(probe),
+            [(0, 0x10b, Some("pump:Ok(Call { badge: 82 })".to_string()))],
+            "the consumed arrival is retained whole",
+        );
+    }
+
+    /// The outcome was posted, but the table refused the resume: the arrival stays in the
+    /// parked member's cell, and the member is quarantined the same way.
+    #[test]
+    fn a_refused_resume_keeps_the_posted_arrival_in_the_parked_members_cell() {
+        let owner = world(true, false).unwrap();
+        crate::world().arrivals.push_back(Ok(Arrival::Call { badge: 0x53 }));
+        unsafe { (*(owner as *mut NativeWorkerProbe)).table.refuse_resume = true };
+        assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
+        let probe = unsafe { &*owner };
+        quarantined(probe, "connect-resume", "in-cell");
+        assert_eq!(crate::executor::test_hooks::quarantined(probe), [(0, 0x10b, None)]);
+        assert_eq!(probe.table.log.last(), Some(&"resume-refused"));
+    }
+
+    fn quarantined(probe: &NativeWorkerProbe, stage: &str, arrival: &str) {
+        let world = crate::world();
+        assert!(!world.member_panicked, "{}", world.out);
+        let receipt = format!(
+            "[executor-turn-quarantine] slot=0 turn=connect job=267 stage={stage} arrival={arrival}\n");
+        assert!(world.out.contains(&receipt), "{}", world.out);
+        assert!(world.out.contains(&format!("connect-refused stage={stage}")), "{}", world.out);
+        assert!(world.member_saw.is_empty(), "the member is never resumed");
+        assert_eq!(world.pump_steps, ["member"], "the step never runs twice");
+        assert_eq!(world.receives, ["root"], "root consumed exactly one arrival");
+        assert!(matches!(probe.table.phase, crate::nt_component_suspension::Phase::Parked(
+            TurnJobId(0x10b), _)), "the member stays parked on its wait");
+        assert!(probe.root.is_some(), "a parked member leaves the run token with root");
+        assert!(probe.retained_driver_turn_run.is_none());
     }
 
     /// With no pool the step never runs, and never on root's own stack.
