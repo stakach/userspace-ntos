@@ -107,7 +107,7 @@ enum PortConnectPhase {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConnectQuarantineCause {
-    ChildStepRefused, ReturnShape, FileRowQuarantined, UnownedYield, UnownedReturn,
+    ChildStepRefused, ReturnShape, FileRowQuarantined, UnownedYield,
 }
 struct Buffers([u8; 16]);
 impl Buffers { fn input(&self) -> &[u8] { &self.0 } }
@@ -121,15 +121,26 @@ struct PortLocalConnect {
     returned_input: Option<[u8; 16]>,
     retained_buffers: Option<Buffers>,
     unowned_yield: Option<()>,
-    unowned_return: Option<()>,
     deferred_running: Option<component_scheduler::DeferredRunningLane>,
     quarantined_pump: Option<(IrpId, ExternalFileIrpPumpKey)>,
 }
 enum PortConnectPumpDrive {
     Returned(DispatchResult), Rejected(NtStatus),
     Yielded { irp_id: IrpId, key: ExternalFileIrpPumpKey },
-    Retained, Blocked, UnownedYield(()), UnownedReturned(()),
+    Retained, Blocked, QuarantineRefused, UnownedYield(()), UnownedReturned(()),
 }
+mod hosted_connect_live {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ConnectOrphanStage { ChildStep, Return }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ConnectPumpFault { SelectorDrift, QuarantineRefused, Orphaned(ConnectOrphanStage) }
+}
+use hosted_connect_live::{ConnectOrphanStage, ConnectPumpFault};
+static RETAINED: AtomicUsize = AtomicUsize::new(0);
+fn retain_orphan<T>(orphan: T) { RETAINED.fetch_add(1, Ordering::SeqCst); std::mem::forget(orphan) }
+/// The File row's scripted resume outcome: 0 a receive, 1 a refused quarantine, 2 a return
+/// whose row is gone, 3 a quarantine the row accepted.
+static DRIVE: AtomicUsize = AtomicUsize::new(0);
 
 const IRP: IrpId = IrpId(0x0000_0a00_0000_0002);
 const KEY: u64 = 740;
@@ -169,6 +180,12 @@ mod hosted_file_owners {
         -> PortConnectPumpDrive
     {
         if !exact(irp, key) { return PortConnectPumpDrive::Blocked }
+        match DRIVE.load(Ordering::SeqCst) {
+            1 => return PortConnectPumpDrive::QuarantineRefused,
+            2 => return PortConnectPumpDrive::UnownedReturned(()),
+            3 => return PortConnectPumpDrive::Blocked,
+            _ => {}
+        }
         RECEIVES.fetch_add(1, Ordering::SeqCst);
         PortConnectPumpDrive::Returned(DispatchResult::Outstanding { irp_id: irp })
     }
@@ -179,7 +196,7 @@ const RUNNER: &str = r#"
 fn port(phase: PortConnectPhase) -> PortLocalConnect {
     PortLocalConnect {
         phase, child_steps: Vec::new(), returned_input: None,
-        retained_buffers: None, unowned_yield: None, unowned_return: None,
+        retained_buffers: None, unowned_yield: None,
         deferred_running: None, quarantined_pump: None,
     }
 }
@@ -190,6 +207,40 @@ fn reset(child_ready: bool, retryable: bool, route_current: bool) {
     DEFERRED_RUNNING.store(false, Ordering::SeqCst);
     CHILD_STEPS.store(0, Ordering::SeqCst);
     RECEIVES.store(0, Ordering::SeqCst);
+    RETAINED.store(0, Ordering::SeqCst);
+    DRIVE.store(0, Ordering::SeqCst);
+}
+
+#[test]
+fn a_refused_file_quarantine_is_a_named_stop_never_ignored() {
+    reset(false, true, true);
+    DRIVE.store(1, Ordering::SeqCst);
+    let mut port = port(PortConnectPhase::PumpRestoreRetry(IRP, KEY));
+    assert_eq!(unsafe { port.resume_pump_after_child() },
+        Err(ConnectPumpFault::QuarantineRefused));
+    assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_accepted_file_quarantine_quarantines_the_exact_pump() {
+    reset(false, true, true);
+    DRIVE.store(3, Ordering::SeqCst);
+    let mut port = port(PortConnectPhase::PumpRestoreRetry(IRP, KEY));
+    assert_eq!(unsafe { port.resume_pump_after_child() },
+        Ok(PortConnectPhase::PumpQuarantined(ConnectQuarantineCause::FileRowQuarantined)));
+    assert_eq!(port.quarantined_pump, Some((IRP, KEY)), "the stopped pump's identity is kept");
+}
+
+#[test]
+fn a_return_whose_file_row_is_gone_is_an_orphan_kept_for_good() {
+    reset(false, true, true);
+    DRIVE.store(2, Ordering::SeqCst);
+    let mut port = port(PortConnectPhase::PumpRestoreRetry(IRP, KEY));
+    assert_eq!(unsafe { port.resume_pump_after_child() },
+        Err(ConnectPumpFault::Orphaned(ConnectOrphanStage::Return)));
+    assert_eq!(RETAINED.load(Ordering::SeqCst), 1, "the manager return is never dropped");
+    assert_eq!(port.phase, PortConnectPhase::PumpRestoreRetry(IRP, KEY),
+        "a broken invariant is not a quarantine");
 }
 
 #[test]
@@ -200,7 +251,7 @@ fn exact_retryable_suspended_connect_without_child_resumes_once() {
     assert_eq!(port.restore_retryable_selector(), Some((IRP, KEY)),
         "the retained scheduler yield itself owns the next receive");
     assert_eq!(unsafe { port.resume_pump_after_child() },
-        PortConnectPhase::AwaitingCompletion(IRP));
+        Ok(PortConnectPhase::AwaitingCompletion(IRP)));
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 1);
     assert_eq!(CHILD_STEPS.load(Ordering::SeqCst), 0, "no synthetic child step");
 }
@@ -213,7 +264,7 @@ fn child_ready_uses_existing_one_step_selector() {
     assert_eq!(port.claim_suspended_pump_step(), Some((IRP, KEY)));
     port.retain_child_step(42);
     assert_eq!(unsafe { port.resume_pump_after_child() },
-        PortConnectPhase::AwaitingCompletion(IRP));
+        Ok(PortConnectPhase::AwaitingCompletion(IRP)));
     assert_eq!(CHILD_STEPS.load(Ordering::SeqCst), 1);
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 1);
 }
@@ -236,12 +287,12 @@ fn wrong_key_phase_and_foreign_route_take_no_receive() {
         PortConnectPhase::PumpSuspended(IrpId(IRP.0 + 1), KEY)] {
         let mut port = port(phase);
         assert_eq!(port.restore_retryable_selector(), None);
-        assert_eq!(unsafe { port.resume_pump_after_child() }, phase);
+        assert_eq!(unsafe { port.resume_pump_after_child() }, Ok(phase));
     }
     ROUTE_CURRENT.store(false, Ordering::SeqCst);
     let mut foreign = port(PortConnectPhase::PumpSuspended(IRP, KEY));
     assert_eq!(foreign.restore_retryable_selector(), None);
-    assert_eq!(unsafe { foreign.resume_pump_after_child() }, foreign.phase);
+    assert_eq!(unsafe { foreign.resume_pump_after_child() }, Ok(foreign.phase));
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
     assert_eq!(CHILD_STEPS.load(Ordering::SeqCst), 0);
 }

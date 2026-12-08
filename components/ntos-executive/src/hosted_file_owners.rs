@@ -1461,9 +1461,22 @@ pub(super) enum PortConnectPumpDrive {
     Rejected(nt_status::NtStatus),
     Yielded { irp_id: IrpId, key: ExternalFileIrpPumpKey },
     Retained,
+    /// The row quarantined the stopped pump it holds.
     Blocked,
+    /// The row refused to quarantine its own stopped pump: a broken owner invariant.
+    QuarantineRefused,
     UnownedYield(PortConnectDispatchFailure),
     UnownedReturned(ExternalFileIrpReturn),
+}
+
+/// A stopped pump's row either quarantined it for good, or refused to.
+fn port_connect_quarantine_outcome(
+    quarantined: Result<(), nt_status::NtStatus>,
+) -> PortConnectPumpDrive {
+    match quarantined {
+        Ok(()) => PortConnectPumpDrive::Blocked,
+        Err(_) => PortConnectPumpDrive::QuarantineRefused,
+    }
 }
 
 /// Resume only the receive half. The child receipt is already in the native continuation;
@@ -1475,8 +1488,9 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
     let (invocation, continuation) = match resume_dispatch_from_pump(irp_id, key) {
         Ok(owners) => owners,
         Err(status) => {
-            let _ = quarantine_dispatch_pump(irp_id, key, status, BlockCause::ResumeRefused);
-            return PortConnectPumpDrive::Blocked;
+            return port_connect_quarantine_outcome(
+                quarantine_dispatch_pump(irp_id, key, status, BlockCause::ResumeRefused),
+            );
         }
     };
     let progress = continuation.resume_after_child(invocation);
@@ -1518,12 +1532,9 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
     match suspend_dispatch_for_pump(irp_id, invocation, next_key, continuation, None) {
         Ok(()) if child_ready => PortConnectPumpDrive::Yielded { irp_id, key: next_key },
         Ok(()) if retryable => PortConnectPumpDrive::Retained,
-        Ok(()) => {
-            let _ = quarantine_dispatch_pump(
-                irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL, BlockCause::Unresumable,
-            );
-            PortConnectPumpDrive::Blocked
-        }
+        Ok(()) => port_connect_quarantine_outcome(quarantine_dispatch_pump(
+            irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL, BlockCause::Unresumable,
+        )),
         Err((status, invocation, continuation)) => {
             PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::UnownedYield {
                 status, invocation, continuation,
@@ -2760,6 +2771,8 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
             }
             PortConnectPumpDrive::Retained | PortConnectPumpDrive::Yielded { .. } => {}
             PortConnectPumpDrive::Blocked => trace_plain_pump(b"fenced", irp_id),
+            PortConnectPumpDrive::QuarantineRefused =>
+                trace_plain_pump(b"quarantine-refused", irp_id),
             PortConnectPumpDrive::Rejected(status) => {
                 let refusals = &mut *core::ptr::addr_of_mut!(PLAIN_REFUSALS);
                 if refusals.try_reserve(1).is_ok() { refusals.push((irp_id, status)); }

@@ -277,6 +277,12 @@ pub mod driver_launch {
     impl SettlementFault {
         pub const fn reason(self) -> &'static [u8] { match self {} }
     }
+    /// Nor does a CONNECT pump fault: the scripted row never drifts.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ConnectPumpFault {}
+    impl From<ConnectPumpFault> for SettlementFault {
+        fn from(fault: ConnectPumpFault) -> Self { match fault {} }
+    }
     use crate::nt_component_suspension::peer_registry::PeerRoute;
     use crate::nt_component_suspension::{DispatchId, IngressExecutionOwner};
 
@@ -292,6 +298,7 @@ pub mod driver_launch {
         Retained,
         Blocked,
         DeferredRunning(DeferredRunningLane),
+        Fault(ConnectPumpFault),
     }
 
     pub const SELECTOR: PortConnectPumpSelector = PortConnectPumpSelector(0x5e1);

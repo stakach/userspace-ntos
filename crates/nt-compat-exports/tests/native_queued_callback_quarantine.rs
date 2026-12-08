@@ -211,7 +211,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     }
     for declaration in [
         "pub(crate) enum SettlementFault", "impl SettlementFault", "impl From<QueueFault>",
-        "impl From<FilePumpFault>", "pub(crate) fn retain_orphan<",
+        "impl From<FilePumpFault>", "impl From<ConnectPumpFault>", "pub(crate) fn retain_orphan<",
     ] {
         fixture.push_str(&item(FAULT, declaration));
         fixture.push('\n');
@@ -263,6 +263,13 @@ use nt_component_suspension::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FilePumpFault {}
 impl FilePumpFault {
+    pub(crate) const fn reason(self) -> &'static [u8] { match self {} }
+}
+
+/// Nor does it drive a CONNECT pump, so no CONNECT pump fault arises.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectPumpFault {}
+impl ConnectPumpFault {
     pub(crate) const fn reason(self) -> &'static [u8] { match self {} }
 }
 

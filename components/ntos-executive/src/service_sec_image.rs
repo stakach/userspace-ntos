@@ -16158,6 +16158,7 @@ unsafe fn trace_connect_pump_progress(progress: &crate::driver_launch::PortConne
         Progress::NoWork => 0, Progress::Returned => 1, Progress::Yielded => 2,
         Progress::Retained => 3, Progress::Blocked => 4,
         Progress::DeferredRunning(_) => 5,
+        Progress::Fault(_) => 6,
     };
     trace_connect_add_device_boundary(1, code);
 }
@@ -16243,6 +16244,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
             trace_connect_pump_progress(&progress);
             match progress {
                 Progress::Blocked => return ConnectPumpSettlement::Blocked,
+                Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
                 Progress::Retained => return ConnectPumpSettlement::Retained,
                 Progress::DeferredRunning(owner) => {
                     *deferred_running = Some(owner);
@@ -16253,6 +16255,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
         }
         match crate::driver_launch::redrive_retryable_connect_pump() {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
+            Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
             Progress::Retained => return ConnectPumpSettlement::Retained,
             Progress::DeferredRunning(owner) => {
                 *deferred_running = Some(owner);
@@ -16271,6 +16274,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
         match crate::driver_launch::record_suspended_connect_pump_child_step(selector, step) {
             Progress::Retained => {}
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
+            Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
             _ => return ConnectPumpSettlement::Retained,
         }
         // A reverse Hook can itself yield a nested File pump. Its exact invocation and
@@ -16299,6 +16303,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
         trace_connect_pump_progress(&progress);
         match progress {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
+            Progress::Fault(fault) => return ConnectPumpSettlement::Fault(fault.into()),
             Progress::Retained => return ConnectPumpSettlement::Retained,
             Progress::DeferredRunning(owner) => {
                 *deferred_running = Some(owner);

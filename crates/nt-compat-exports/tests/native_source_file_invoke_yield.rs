@@ -91,7 +91,7 @@ fn nonretryable_native_restore_blocks_the_port_parent() {
         .0;
     assert!(resume.contains("continuation.retry_without_new_child()"));
     assert!(resume.contains("quarantine_dispatch_pump"));
-    assert!(resume.contains("PortConnectPumpDrive::Blocked"));
+    assert!(resume.contains("port_connect_quarantine_outcome("));
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn every_unsettled_port_parent_is_visible_to_root_gate() {
         .0;
     // The occupancy map itself is pinned by native_connect_pump_quarantine.
     assert!(gate.contains("occupancy().owns_root()"));
-    assert!(gate.contains("ORPHANED_CONNECT_PUMP_STEPS"));
+    assert!(!LIVE.contains("ORPHANED_CONNECT_PUMP_STEPS"), "no hidden orphan list gates the root");
 }
 
 #[test]

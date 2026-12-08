@@ -6,6 +6,7 @@
 //! owned by `hosted_file_owners` until the real provider completion is acknowledged.
 
 use super::*;
+use super::settlement_fault::retain_orphan;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_io_abi::major;
@@ -77,8 +78,6 @@ pub(super) enum ConnectQuarantineCause {
     FileRowQuarantined,
     /// A native yield no File row could take; `unowned_yield` keeps its owners.
     UnownedYield,
-    /// A manager return whose File row is gone; `unowned_return` keeps it.
-    UnownedReturn,
 }
 
 impl ConnectQuarantineCause {
@@ -88,7 +87,6 @@ impl ConnectQuarantineCause {
             Self::ReturnShape => b"return-shape",
             Self::FileRowQuarantined => b"file-row-quarantined",
             Self::UnownedYield => b"unowned-yield",
-            Self::UnownedReturn => b"unowned-return",
         }
     }
 }
@@ -121,7 +119,6 @@ pub(super) struct PortLocalConnect {
     pending_irp: Option<nt_io_manager::IrpId>,
     returned_input: Option<[u8; 16]>,
     unowned_yield: Option<hosted_file_owners::PortConnectDispatchFailure>,
-    unowned_return: Option<nt_io_manager::detached_file_irp::ExternalFileIrpReturn>,
     retained_buffers: Option<nt_io_manager::detached_file_irp::ExternalFileIrpBuffers>,
     child_steps: Vec<crate::service_sec_image::NestedChildStep>,
     /// The exact pump a quarantine stopped, when one had been issued.
@@ -175,7 +172,6 @@ impl PortLocalConnect {
             pending_irp: None,
             returned_input: None,
             unowned_yield: None,
-            unowned_return: None,
             retained_buffers: None,
             child_steps: Vec::new(),
             quarantined_pump: None,
@@ -267,20 +263,23 @@ impl PortLocalConnect {
 
     /// Consume no new root event here. A child step, if needed, was retained before this method
     /// starts; a refused native restore keeps both the File owner and its one-use certificate.
-    pub(super) unsafe fn resume_pump_after_child(&mut self) -> PortConnectPhase {
+    /// An `Err` is the root's broken owner invariant: the caller stops the loop by its name.
+    pub(super) unsafe fn resume_pump_after_child(
+        &mut self,
+    ) -> Result<PortConnectPhase, hosted_connect_live::ConnectPumpFault> {
         let (irp, key, first_restore) = match self.phase {
             PortConnectPhase::PumpStepClaimed(irp, key) => (irp, key, true),
             PortConnectPhase::PumpRestoreRetry(irp, key) => (irp, key, false),
             PortConnectPhase::PumpSuspended(irp, key)
                 if self.restore_retryable_selector() == Some((irp, key)) => (irp, key, false),
-            _ => return self.phase,
+            _ => return Ok(self.phase),
         };
         self.deferred_running = None;
         if first_restore {
-            let Some(step) = self.child_steps.pop() else { return self.phase; };
+            let Some(step) = self.child_steps.pop() else { return Ok(self.phase); };
             if let Err(step) = hosted_file_owners::record_suspended_pump_child_step(irp, key, step) {
                 self.child_steps.push(step);
-                return self.quarantine(ConnectQuarantineCause::ChildStepRefused);
+                return Ok(self.quarantine(ConnectQuarantineCause::ChildStepRefused));
             }
         }
         match hosted_file_owners::resume_suspended_port_connect_pump(irp, key) {
@@ -290,7 +289,7 @@ impl PortLocalConnect {
                 let mut returned = [0u8; 16];
                 if buffers.input().len() != returned.len() {
                     self.retained_buffers = Some(buffers);
-                    return self.quarantine(ConnectQuarantineCause::ReturnShape);
+                    return Ok(self.quarantine(ConnectQuarantineCause::ReturnShape));
                 }
                 returned.copy_from_slice(buffers.input());
                 self.returned_input = Some(returned);
@@ -312,16 +311,23 @@ impl PortLocalConnect {
             hosted_file_owners::PortConnectPumpDrive::Blocked => {
                 self.quarantine(ConnectQuarantineCause::FileRowQuarantined);
             }
+            hosted_file_owners::PortConnectPumpDrive::QuarantineRefused => {
+                return Err(hosted_connect_live::ConnectPumpFault::QuarantineRefused);
+            }
             hosted_file_owners::PortConnectPumpDrive::UnownedYield(failure) => {
                 self.unowned_yield = Some(failure);
                 self.quarantine(ConnectQuarantineCause::UnownedYield);
             }
             hosted_file_owners::PortConnectPumpDrive::UnownedReturned(returned) => {
-                self.unowned_return = Some(returned);
-                self.quarantine(ConnectQuarantineCause::UnownedReturn);
+                // The exact File row must remain until this manager return settles. With the
+                // row gone, the return is an orphan kept for good (as in S3b's File pump).
+                retain_orphan(returned);
+                return Err(hosted_connect_live::ConnectPumpFault::Orphaned(
+                    hosted_connect_live::ConnectOrphanStage::Return,
+                ));
             }
         }
-        self.phase
+        Ok(self.phase)
     }
     pub(super) const fn source(&self) -> ConnectPayloadIdentity {
         self.source

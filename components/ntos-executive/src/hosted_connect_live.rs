@@ -5,6 +5,7 @@
 //! return is never treated as completion, and neither the source nor port IRP can be replayed.
 
 use super::*;
+use super::settlement_fault::retain_orphan;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -164,10 +165,6 @@ fn trace_connect_row_quarantine(port_lane: usize, quarantine: ConnectRowQuaranti
 }
 
 static mut WORK: Vec<Option<Box<Work>>> = Vec::new();
-/// A claimed boxed row is never removed while its source is unsettled. If that invariant is
-/// broken by a future retirement path, retain the already-run child receipt for diagnosis.
-static mut ORPHANED_CONNECT_PUMP_STEPS:
-    Vec<(PortConnectPumpSelector, crate::service_sec_image::NestedChildStep)> = Vec::new();
 
 fn trace_connect_live(stage: u64, source_irp: u64, first: u64, second: u64) {
     static TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -763,12 +760,6 @@ pub(crate) struct PortConnectPumpSelector {
 /// Claim one exact source before the outer root loop runs a child. Work rows are boxed and
 /// never removed while their source/port ownership remains unsettled.
 pub(super) fn claim_suspended_port_connect_pump() -> Option<PortConnectPumpSelector> {
-    if unsafe { !(*core::ptr::addr_of!(ORPHANED_CONNECT_PUMP_STEPS)).is_empty() }
-        || unsafe { &mut *core::ptr::addr_of_mut!(ORPHANED_CONNECT_PUMP_STEPS) }
-            .try_reserve(1).is_err()
-    {
-        return None;
-    }
     rows().iter_mut().enumerate().find_map(|(row_index, slot)| {
         let work = slot.as_deref_mut()?;
         if work.blocked() || work.port_acknowledged || !work.provider_entered
@@ -790,9 +781,6 @@ pub(super) fn claim_suspended_port_connect_pump() -> Option<PortConnectPumpSelec
 /// The child receipt was deposited on a previous root turn, but an inner Hook File pump
 /// deferred this parent. Select it again without running or admitting another child.
 pub(super) fn recorded_suspended_connect_pump() -> Option<PortConnectPumpSelector> {
-    if unsafe { !(*core::ptr::addr_of!(ORPHANED_CONNECT_PUMP_STEPS)).is_empty() } {
-        return None;
-    }
     rows().iter().enumerate().find_map(|(row_index, slot)| {
         let work = slot.as_deref()?;
         if work.blocked() || work.port_acknowledged || !work.source.source_pin_owned() {
@@ -812,9 +800,6 @@ pub(super) fn recorded_suspended_connect_pump() -> Option<PortConnectPumpSelecto
 /// Root must not enter unrelated providers or admit another ingress while any CONNECT parent
 /// still owns a parked physical pump, including a failed handoff or quarantined child receipt.
 pub(super) fn unsettled_suspended_connect_pump() -> bool {
-    if unsafe { !(*core::ptr::addr_of!(ORPHANED_CONNECT_PUMP_STEPS)).is_empty() } {
-        return true;
-    }
     rows().iter().flatten().any(|work| work.port.phase().occupancy().owns_root())
 }
 
@@ -827,6 +812,87 @@ pub(crate) enum PortConnectPumpProgress {
     /// running dispatch. Its Reply and any earlier restores remain owned.
     DeferredRunning(component_scheduler::DeferredRunningLane),
     Blocked,
+    /// The root's own records disagree: the loop stops under the fault's name.
+    Fault(ConnectPumpFault),
+}
+
+/// A CONNECT pump's root bookkeeping invariant broke (#382 S3c). Nothing can be contained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectPumpFault {
+    /// The row the root selected no longer matches its selector.
+    SelectorDrift,
+    /// The File row refused to quarantine the CONNECT pump it holds.
+    QuarantineRefused,
+    /// A pump's child step or return had no row that could hold it.
+    Orphaned(ConnectOrphanStage),
+}
+
+/// Where a CONNECT pump's child step or return lost its row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectOrphanStage {
+    /// A root-issued child step (`record_suspended_connect_pump_child_step`).
+    ChildStep,
+    /// A resumed pump's manager return whose File row is gone.
+    Return,
+}
+
+impl ConnectOrphanStage {
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::ChildStep => b"child-step",
+            Self::Return => b"return",
+        }
+    }
+}
+
+impl ConnectPumpFault {
+    /// The loop's stop reason. Exhaustive, with no default arm.
+    pub(crate) const fn reason(self) -> &'static [u8] {
+        match self {
+            Self::SelectorDrift => b"connect-pump-selector-drift",
+            Self::QuarantineRefused => b"connect-pump-quarantine-refused",
+            Self::Orphaned(_) => b"connect-pump-orphaned",
+        }
+    }
+}
+
+/// Bounded receipt of a CONNECT pump fault, before the loop stops under its name.
+fn trace_connect_pump_fault(selector: PortConnectPumpSelector, fault: ConnectPumpFault) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    print_str(b"[connect-pump-fault] row=");
+    print_u64(selector.row_index as u64);
+    print_str(b" owner=");
+    print_u64(selector.reverse_owner_id);
+    print_str(b" irp=");
+    print_hex64(selector.irp_id.raw());
+    print_str(b" reason=");
+    print_str(fault.reason());
+    if let ConnectPumpFault::Orphaned(stage) = fault {
+        print_str(b" stage=");
+        print_str(stage.name());
+    }
+    print_str(b"\n");
+}
+
+/// A fault found while driving `selector`: its receipt, then the progress that stops the loop.
+fn connect_pump_fault(
+    selector: PortConnectPumpSelector,
+    fault: ConnectPumpFault,
+) -> PortConnectPumpProgress {
+    trace_connect_pump_fault(selector, fault);
+    PortConnectPumpProgress::Fault(fault)
+}
+
+/// An orphan found at `stage`: its receipt, then the value kept for good and the stop.
+fn connect_pump_orphaned<T>(
+    selector: PortConnectPumpSelector,
+    stage: ConnectOrphanStage,
+    orphan: T,
+) -> PortConnectPumpProgress {
+    let progress = connect_pump_fault(selector, ConnectPumpFault::Orphaned(stage));
+    retain_orphan(orphan);
+    progress
 }
 
 /// Resume an exact retained pump after its own scheduler yield or a recorded child step. This
@@ -834,10 +900,18 @@ pub(crate) enum PortConnectPumpProgress {
 pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress {
     for (row_index, slot) in rows().iter_mut().enumerate() {
         let Some(work) = slot.as_deref_mut() else { continue; };
-        if work.blocked() || work.port.restore_retryable_selector().is_none() {
-            continue;
-        }
-        let phase = work.port.resume_pump_after_child();
+        if work.blocked() { continue; }
+        let Some((irp_id, key)) = work.port.restore_retryable_selector() else { continue; };
+        let phase = match work.port.resume_pump_after_child() {
+            Ok(phase) => phase,
+            Err(fault) => return connect_pump_fault(PortConnectPumpSelector {
+                row_index,
+                reverse_owner_id: work.reverse_owner_id,
+                source_irp: work.source.source_irp_address(),
+                irp_id,
+                key,
+            }, fault),
+        };
         let observed = observe_port_dispatch_result(row_index, work, Ok(phase));
         if work.blocked() { return PortConnectPumpProgress::Blocked; }
         return match phase {
@@ -858,19 +932,14 @@ pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress
 }
 
 /// Deposit the one-use child certificate before any operation that may return to root. A
-/// missing or changed Work row leaves the receipt in the orphan quarantine, never on the stack.
+/// missing or changed Work row is the root's broken invariant: the already-run receipt is kept
+/// for good and the loop stops by name, never handing it to a different Work in the same slot.
 pub(super) unsafe fn record_suspended_connect_pump_child_step(
     selector: PortConnectPumpSelector,
     step: crate::service_sec_image::NestedChildStep,
 ) -> PortConnectPumpProgress {
-    // The selected row may have been touched by the child. Own the already-run certificate
-    // with its selector before inspecting that row; a mismatch quarantines this pair, not a
-    // different Work that might now occupy the same numeric slot.
-    let orphaned = &mut *core::ptr::addr_of_mut!(ORPHANED_CONNECT_PUMP_STEPS);
-    orphaned.push((selector, step));
-    let selector = &orphaned.last().expect("just retained CONNECT child step").0;
     let Some(work) = rows().get_mut(selector.row_index).and_then(Option::as_deref_mut) else {
-        return PortConnectPumpProgress::Blocked;
+        return connect_pump_orphaned(selector, ConnectOrphanStage::ChildStep, step);
     };
     if work.reverse_owner_id != selector.reverse_owner_id
         || work.source.source_irp_address() != selector.source_irp
@@ -878,9 +947,10 @@ pub(super) unsafe fn record_suspended_connect_pump_child_step(
             selector.irp_id, selector.key,
         )
     {
-        return PortConnectPumpProgress::Blocked;
+        let progress = connect_pump_fault(selector, ConnectPumpFault::SelectorDrift);
+        retain_orphan(step);
+        return progress;
     }
-    let (_, step) = orphaned.pop().expect("validated CONNECT child step missing");
     work.port.retain_child_step(step);
     PortConnectPumpProgress::Retained
 }
@@ -891,7 +961,7 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
     selector: PortConnectPumpSelector,
 ) -> PortConnectPumpProgress {
     let Some(work) = rows().get_mut(selector.row_index).and_then(Option::as_deref_mut) else {
-        return PortConnectPumpProgress::Blocked;
+        return connect_pump_fault(selector, ConnectPumpFault::SelectorDrift);
     };
     if work.reverse_owner_id != selector.reverse_owner_id
         || work.source.source_irp_address() != selector.source_irp
@@ -899,9 +969,12 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
             selector.irp_id, selector.key,
         )
     {
-        return PortConnectPumpProgress::Blocked;
+        return connect_pump_fault(selector, ConnectPumpFault::SelectorDrift);
     }
-    let phase = work.port.resume_pump_after_child();
+    let phase = match work.port.resume_pump_after_child() {
+        Ok(phase) => phase,
+        Err(fault) => return connect_pump_fault(selector, fault),
+    };
     let observed = observe_port_dispatch_result(selector.row_index, work, Ok(phase));
     if work.blocked() { return PortConnectPumpProgress::Blocked; }
     match phase {

@@ -230,7 +230,7 @@ fn a_connect_pump_quarantines_through_one_transition() {
         .matches("self.quarantine(ConnectQuarantineCause::")
         .count();
     assert_eq!(
-        sites, 7,
+        sites, 6,
         "every stopped pump names its cause at its own site"
     );
 
@@ -267,5 +267,184 @@ fn a_connect_pump_quarantines_through_one_transition() {
         epochs
             .contains("connect_quarantined: crate::driver_launch::connect_row_quarantine_epoch()"),
         "a parked turn must wake when a CONNECT row is quarantined"
+    );
+}
+
+/// Stub rows for the production CONNECT child-step deposit and recorded-resume gate. A step
+/// counts as kept only through `retain_orphan` or the exact row; a drop is a lost receipt.
+const STEP_ROWS: &str = r#"
+use std::sync::atomic::{AtomicUsize, Ordering};
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+static RETAINED: AtomicUsize = AtomicUsize::new(0);
+static FAULT_RECEIPTS: AtomicUsize = AtomicUsize::new(0);
+mod service_sec_image {
+    pub struct NestedChildStep(pub u64);
+    impl Drop for NestedChildStep {
+        fn drop(&mut self) { super::DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
+}
+mod nt_io_manager {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct IrpId(pub u64);
+    pub mod detached_file_irp {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ExternalFileIrpPumpKey(pub u64);
+    }
+}
+mod hosted_input_connect_dispatch {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PortConnectPhase {
+        PumpStepClaimed(super::nt_io_manager::IrpId,
+            super::nt_io_manager::detached_file_irp::ExternalFileIrpPumpKey),
+        Prepared,
+    }
+}
+use hosted_input_connect_dispatch::PortConnectPhase;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectOrphanStage { ChildStep, Return }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectPumpFault { SelectorDrift, QuarantineRefused, Orphaned(ConnectOrphanStage) }
+#[derive(Debug, PartialEq, Eq)]
+pub enum PortConnectPumpProgress { NoWork, Returned, Yielded, Retained, Blocked, Fault(ConnectPumpFault) }
+#[derive(Clone, Copy)]
+pub struct PortConnectPumpSelector {
+    row_index: usize,
+    reverse_owner_id: u64,
+    source_irp: u64,
+    irp_id: nt_io_manager::IrpId,
+    key: nt_io_manager::detached_file_irp::ExternalFileIrpPumpKey,
+}
+struct Source(u64);
+impl Source { fn source_irp_address(&self) -> u64 { self.0 } }
+struct Port { phase: PortConnectPhase, steps: Vec<service_sec_image::NestedChildStep> }
+impl Port {
+    fn phase(&self) -> PortConnectPhase { self.phase }
+    fn retain_child_step(&mut self, step: service_sec_image::NestedChildStep) { self.steps.push(step); }
+}
+struct Work { reverse_owner_id: u64, source: Source, port: Port }
+static mut WORK: Vec<Option<Box<Work>>> = Vec::new();
+fn rows() -> &'static mut Vec<Option<Box<Work>>> { unsafe { &mut *std::ptr::addr_of_mut!(WORK) } }
+static mut ORPHANED_CONNECT_PUMP_STEPS:
+    Vec<(PortConnectPumpSelector, service_sec_image::NestedChildStep)> = Vec::new();
+fn retain_orphan<T>(orphan: T) { RETAINED.fetch_add(1, Ordering::SeqCst); std::mem::forget(orphan) }
+fn connect_pump_fault(_: PortConnectPumpSelector, fault: ConnectPumpFault) -> PortConnectPumpProgress {
+    FAULT_RECEIPTS.fetch_add(1, Ordering::SeqCst);
+    PortConnectPumpProgress::Fault(fault)
+}
+fn connect_pump_orphaned<T>(selector: PortConnectPumpSelector, stage: ConnectOrphanStage, orphan: T)
+    -> PortConnectPumpProgress
+{
+    let progress = connect_pump_fault(selector, ConnectPumpFault::Orphaned(stage));
+    retain_orphan(orphan);
+    progress
+}
+const IRP: nt_io_manager::IrpId = nt_io_manager::IrpId(0x0a00_0002);
+const KEY: nt_io_manager::detached_file_irp::ExternalFileIrpPumpKey =
+    nt_io_manager::detached_file_irp::ExternalFileIrpPumpKey(740);
+fn selector() -> PortConnectPumpSelector {
+    PortConnectPumpSelector { row_index: 0, reverse_owner_id: 5, source_irp: 0x40, irp_id: IRP, key: KEY }
+}
+fn reset(row: Option<Work>) {
+    *rows() = vec![row.map(Box::new)];
+    unsafe { (*std::ptr::addr_of_mut!(ORPHANED_CONNECT_PUMP_STEPS)).clear(); }
+    DROPPED.store(0, Ordering::SeqCst);
+    RETAINED.store(0, Ordering::SeqCst);
+    FAULT_RECEIPTS.store(0, Ordering::SeqCst);
+}
+fn claimed(owner: u64) -> Work {
+    Work { reverse_owner_id: owner, source: Source(0x40),
+        port: Port { phase: PortConnectPhase::PumpStepClaimed(IRP, KEY), steps: Vec::new() } }
+}
+"#;
+
+const STEP_CASES: &str = r#"
+use service_sec_image::NestedChildStep;
+
+#[test]
+fn an_exact_claimed_row_takes_its_child_step() {
+    reset(Some(claimed(5)));
+    let progress = unsafe { record_suspended_connect_pump_child_step(selector(), NestedChildStep(1)) };
+    assert_eq!(progress, PortConnectPumpProgress::Retained);
+    assert_eq!(rows()[0].as_ref().unwrap().port.steps.len(), 1);
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_child_step_whose_row_is_gone_is_an_orphan_kept_for_good() {
+    reset(None);
+    let progress = unsafe { record_suspended_connect_pump_child_step(selector(), NestedChildStep(1)) };
+    assert_eq!(progress, PortConnectPumpProgress::Fault(ConnectPumpFault::Orphaned(
+        ConnectOrphanStage::ChildStep)), "a lost row is the root's broken invariant, by name");
+    assert_eq!(RETAINED.load(Ordering::SeqCst), 1, "the already-run receipt is kept");
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 0, "the receipt is never dropped");
+    assert_eq!(FAULT_RECEIPTS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_child_step_for_a_drifted_row_is_a_selector_drift_kept_for_good() {
+    for row in [claimed(6), Work { port: Port { phase: PortConnectPhase::Prepared, steps: Vec::new() },
+        ..claimed(5) }]
+    {
+        reset(Some(row));
+        let progress =
+            unsafe { record_suspended_connect_pump_child_step(selector(), NestedChildStep(1)) };
+        assert_eq!(progress, PortConnectPumpProgress::Fault(ConnectPumpFault::SelectorDrift));
+        assert_eq!(RETAINED.load(Ordering::SeqCst), 1, "the already-run receipt is kept");
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 0);
+        assert!(rows()[0].as_ref().unwrap().port.steps.is_empty(),
+            "a different Work never takes another row's receipt");
+    }
+}
+
+#[test]
+fn a_recorded_resume_for_a_drifted_or_missing_row_is_a_selector_drift() {
+    reset(None);
+    assert_eq!(unsafe { recorded_gate(selector()) },
+        PortConnectPumpProgress::Fault(ConnectPumpFault::SelectorDrift));
+    reset(Some(claimed(6)));
+    assert_eq!(unsafe { recorded_gate(selector()) },
+        PortConnectPumpProgress::Fault(ConnectPumpFault::SelectorDrift));
+    reset(Some(claimed(5)));
+    assert_eq!(unsafe { recorded_gate(selector()) }, PortConnectPumpProgress::NoWork,
+        "the exact row passes the gate to its resume");
+}
+"#;
+
+#[test]
+fn a_connect_child_step_without_its_exact_row_is_a_named_stop() {
+    let record = between(
+        LIVE,
+        "pub(super) unsafe fn record_suspended_connect_pump_child_step(",
+        "\n/// Resume only after",
+    );
+    let gate = between(
+        LIVE,
+        "pub(super) unsafe fn redrive_recorded_connect_pump(\n    selector: PortConnectPumpSelector,\n) -> PortConnectPumpProgress {",
+        "\n    let phase",
+    );
+    run_fixture(
+        "connect-child-step",
+        format!(
+            "{STEP_ROWS}\nunsafe fn record_suspended_connect_pump_child_step({record}\n\
+             unsafe fn recorded_gate(selector: PortConnectPumpSelector) -> PortConnectPumpProgress {{\
+             {gate}\nPortConnectPumpProgress::NoWork\n}}\n{STEP_CASES}"
+        ),
+    );
+}
+
+#[test]
+fn no_connect_pump_orphan_list_exists() {
+    assert!(
+        !LIVE.contains("ORPHANED_CONNECT_PUMP_STEPS"),
+        "an orphaned CONNECT step is a named stop, never hidden global state"
+    );
+    const OWNERS: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
+    let resume = between(
+        OWNERS,
+        "fn resume_suspended_port_connect_pump(",
+        "\n#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) struct GenericFilePumpSelector",
+    );
+    assert!(
+        !resume.contains("let _ = quarantine_dispatch_pump"),
+        "a refused File quarantine is a named stop, never ignored"
     );
 }
