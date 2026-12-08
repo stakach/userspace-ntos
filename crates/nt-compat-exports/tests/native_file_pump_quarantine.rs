@@ -98,19 +98,14 @@ fn a_queued_callback_waits_below_every_occupied_file_row_quarantined_or_not() {
 }
 
 const ROWS: &str = r#"
-use std::sync::atomic::{AtomicBool, Ordering};
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Flight { Dispatch, PumpSuspended, PumpReturned, Idle, Blocked }
 struct Row { id: u64, hook_pump: Option<u64>, flight: Flight }
 static mut ROWS: Vec<Row> = Vec::new();
-static ORPHANED: AtomicBool = AtomicBool::new(false);
 fn rows() -> &'static mut Vec<Row> { unsafe { &mut *std::ptr::addr_of_mut!(ROWS) } }
-fn generic_orphan_after(_: u64) -> bool { ORPHANED.load(Ordering::SeqCst) }
 fn hook(id: u64, flight: Flight) -> Row { Row { id, hook_pump: Some(id + 100), flight } }
 fn reset(next: Vec<Row>) {
     *rows() = next;
-    ORPHANED.store(false, Ordering::SeqCst);
 }
 "#;
 
@@ -141,15 +136,12 @@ fn a_blocked_row_fences_a_queued_callback_floor_below_it() {
 }
 
 #[test]
-fn live_pump_rows_and_orphans_still_own_the_root() {
+fn live_pump_rows_still_own_the_root() {
     for flight in [Flight::PumpSuspended, Flight::PumpReturned] {
         reset(vec![hook(27, flight)]);
         assert!(generic_file_pump_unsettled_after(0), "{flight:?}");
         assert!(!generic_file_pump_unsettled_after(27), "{flight:?}");
     }
-    reset(vec![]);
-    ORPHANED.store(true, Ordering::SeqCst);
-    assert!(generic_file_pump_unsettled_after(0));
 }
 
 #[test]
@@ -194,5 +186,17 @@ fn every_file_row_block_names_its_cause_and_advances_the_wake_epoch() {
     assert!(
         epochs.contains("file_blocked: crate::driver_launch::file_row_block_epoch()"),
         "a parked turn must wake when a File row blocks and stops owning the root"
+    );
+}
+
+#[test]
+fn no_file_pump_orphan_list_exists() {
+    assert!(
+        !OWNERS.contains("ORPHANED_GENERIC_FILE_PUMPS") && !OWNERS.contains("generic_orphan"),
+        "a File pump orphan is a named stop, never a hidden list the root waits on"
+    );
+    assert!(
+        !OWNERS.contains("core::mem::forget("),
+        "only the shared retain_orphan forgets a value"
     );
 }

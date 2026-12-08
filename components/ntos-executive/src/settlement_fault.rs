@@ -22,6 +22,15 @@ impl SettlementFault {
     }
 }
 
+/// Keep an orphaned owner for good (#382 S3). Its row is gone or in the wrong phase, so the
+/// root's own records disagree and the loop stops right after. It is never dropped: a dropped
+/// `ParkedParentHandle` hands its refused row back to the root for retry
+/// (`component_ingress_nested.rs`), and a dropped File invocation or return would release an
+/// IRP no row holds. This is the only place a settlement owner forgets a value.
+pub(crate) fn retain_orphan<T>(orphan: T) {
+    core::mem::forget(orphan)
+}
+
 impl From<QueueFault> for SettlementFault {
     fn from(fault: QueueFault) -> Self {
         Self::Queue(fault)

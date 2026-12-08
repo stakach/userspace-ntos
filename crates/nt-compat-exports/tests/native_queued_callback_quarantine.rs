@@ -129,7 +129,6 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn retain_result(",
     "unsafe fn quarantine(",
     "fn trace_queued_callback_quarantine(",
-    "fn retain_orphan<",
     "fn orphaned<",
     "fn trace_queued_callback_orphan(",
     "pub(crate) unsafe fn queued_callback_claim_quarantined(",
@@ -173,9 +172,10 @@ const PARKED_ITEMS: &[&str] = &[
 fn no_queued_callback_orphan_list_exists() {
     assert!(!QUEUE.contains("ORPHANED_PUMPS") && !QUEUE.contains("ORPHANED_STEPS"),
         "the queue owner keeps no orphan list");
-    assert_eq!(QUEUE.matches("core::mem::forget(").count(), 1,
+    assert!(!QUEUE.contains("core::mem::forget("), "the queue owner forgets nothing itself");
+    assert_eq!(FAULT.matches("core::mem::forget(").count(), 1,
         "only retain_orphan forgets a value");
-    let helper = item(QUEUE, "fn retain_orphan<");
+    let helper = item(FAULT, "pub(crate) fn retain_orphan<");
     assert!(helper.contains("core::mem::forget(orphan)"), "{helper}");
     let unsettled = item(QUEUE, "pub(crate) unsafe fn unsettled_queued_callback(");
     assert!(!unsettled.contains("ORPHAN"), "the unsettled census reads only the rows");
@@ -204,7 +204,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     }
     for declaration in [
         "pub(crate) enum SettlementFault", "impl SettlementFault", "impl From<QueueFault>",
-        "impl From<FilePumpFault>",
+        "impl From<FilePumpFault>", "pub(crate) fn retain_orphan<",
     ] {
         fixture.push_str(&item(FAULT, declaration));
         fixture.push('\n');

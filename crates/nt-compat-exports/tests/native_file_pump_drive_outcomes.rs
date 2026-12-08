@@ -30,12 +30,13 @@ fn a_resumed_file_pump_progresses_quarantines_or_names_its_fault() {
         .split_once("\n/// A generic File pump's root bookkeeping invariant broke")
         .expect("File pump faults")
         .1
-        .split_once("\n/// A refused post-child handoff")
+        .split_once("\n/// Capped boot probe for the exact Hook File resume.")
         .expect("File pump fault boundary")
         .0;
     let source = format!(
-        "{SUPPORT}\n/// {faults}\nmod native {{\nuse super::*;\npub(super) fn exact_generic_pump({}\n}}\n\
+        "{SUPPORT}\nconst OWNERS_HAVE_ORPHAN_LIST: bool = {};\n/// {faults}\nmod native {{\nuse super::*;\npub(super) fn exact_generic_pump({}\n}}\n\
          use native::*;\n{CASES}",
+        OWNERS.contains("ORPHANED_GENERIC_FILE_PUMPS"),
         bodies.replace("\nunsafe fn ", "\npub(super) unsafe fn ")
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
@@ -134,7 +135,7 @@ impl Invocation {
 #[derive(Debug)]
 struct Continuation { ready: bool, own_wait: bool, outcome: Option<Outcome> }
 #[derive(Debug)]
-enum Outcome { Returned, Yield(u64), Unkeyed, Stop }
+enum Outcome { Returned, ReturnedRowGone, Yield(u64), Unkeyed, Stop }
 #[derive(Debug)]
 struct Returned { irp: u64 }
 mod hosted_file_dispatch {
@@ -155,6 +156,10 @@ impl Continuation {
         log("resume-after-child");
         match self.outcome.take().expect("one native outcome") {
             Outcome::Returned => Ok(R::Returned(Returned { irp: invocation.irp })),
+            Outcome::ReturnedRowGone => {
+                rows().clear();
+                Ok(R::Returned(Returned { irp: invocation.irp }))
+            }
             Outcome::Yield(key) => Ok(R::ChildWorkYield { invocation, key, continuation: self }),
             Outcome::Unkeyed => Ok(R::UnkeyedChildWorkYield { invocation, continuation: self }),
             Outcome::Stop => Err((invocation, self)),
@@ -178,10 +183,8 @@ struct GenericFilePumpSelector {
 #[derive(Debug, PartialEq, Eq)]
 enum GenericFilePumpDrive {
     NoWork, Returned, Pending, Yielded, AwaitingLocalChild, Retained, SchedulerYielded,
-    Blocked, Quarantined, Fault(FilePumpFault),
+    Quarantined, Fault(FilePumpFault),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileOrphanStage { ChildStep, Return, Yield }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockCause { ResumeRefused, Unresumable, Unsuspended }
 enum DispatchResult { Outstanding { irp_id: IrpId }, Returned { irp_id: IrpId } }
@@ -276,10 +279,12 @@ fn record_suspended_pump_child_step(
 ) -> Result<(), service_sec_image::NestedChildStep> {
     if world(|w| w.record_refuses) { Err(step) } else { log("recorded"); Ok(()) }
 }
-fn retain_orphan<T: std::fmt::Debug>(value: T) {
-    world(|w| w.retained.push(format!("{value:?}")));
+fn retain_orphan<T>(value: T) {
+    world(|w| w.retained.push(std::any::type_name::<T>().to_string()));
     std::mem::forget(value);
 }
+type ExternalFileIrpInvocation = Invocation;
+type FileDispatchContinuation = Continuation;
 use std::sync::atomic::{AtomicU64, Ordering};
 fn print_str(text: &[u8]) {
     let text = String::from_utf8_lossy(text).into_owned();
@@ -291,16 +296,6 @@ mod hosted_input_hook_live {
     pub fn with_suspended_hook_alias<R>(
         _: super::IrpId, _: u64, _: u64, _: u64, f: impl FnOnce() -> R,
     ) -> Result<R, ()> { Ok(f()) }
-}
-// Pre-S3b orphan list, present only until the list is deleted.
-enum OrphanedGenericFilePump {
-    Step(GenericFilePumpSelector, service_sec_image::NestedChildStep),
-    Yield(GenericFilePumpSelector, Invocation, Continuation),
-    Return(GenericFilePumpSelector, Returned),
-}
-fn generic_orphans() -> &'static mut Vec<OrphanedGenericFilePump> {
-    static mut ORPHANS: Vec<OrphanedGenericFilePump> = Vec::new();
-    unsafe { &mut *std::ptr::addr_of_mut!(ORPHANS) }
 }
 "#;
 
@@ -314,7 +309,6 @@ fn selector() -> GenericFilePumpSelector {
 }
 fn reset(outcome: Outcome, ready: bool, own_wait: bool) {
     world(|w| *w = World::default());
-    generic_orphans().clear();
     *rows() = vec![Row {
         id: ROW, irp_id: Some(IRP),
         hook_pump: Some(HookPumpIdentity {
@@ -333,7 +327,7 @@ fn faults() -> Vec<String> {
     world(|w| w.log.iter().filter(|e| e.starts_with("fault:")).cloned().collect())
 }
 fn no_orphan_list() {
-    assert!(generic_orphans().is_empty(), "no File orphan is parked in a hidden list");
+    assert!(!OWNERS_HAVE_ORPHAN_LIST, "no File orphan is parked in a hidden list");
 }
 
 #[test]
@@ -402,5 +396,71 @@ fn a_selector_that_no_longer_matches_its_row_is_a_named_fault() {
         GenericFilePumpDrive::Fault(FilePumpFault::SelectorDrift));
     assert!(!world(|w| w.log.iter().any(|e| e.starts_with("resume-dispatch"))),
         "a drifted selector never moves the pump");
+}
+
+fn shown(drive: GenericFilePumpDrive) -> String { format!("{drive:?}") }
+fn retained() -> Vec<String> { world(|w| w.retained.clone()) }
+fn step(ran: bool) -> service_sec_image::NestedChildStep { service_sec_image::NestedChildStep { ran } }
+
+#[test]
+fn an_unkeyed_yield_is_quarantined_in_its_own_row() {
+    reset(Outcome::Unkeyed, false, false);
+    assert_eq!(shown(unsafe { resume_generic_file_pump(selector()) }), "Quarantined");
+    assert_eq!(flight(), Flight::Blocked);
+    assert!(matches!(row(ROW).payload, Some(Payload::Unsuspended(..))),
+        "the row keeps the pump it could not suspend");
+    no_orphan_list();
+}
+
+#[test]
+fn a_pump_its_row_refuses_to_suspend_is_quarantined_in_that_row() {
+    reset(Outcome::Yield(42), false, false);
+    world(|w| w.suspend_refuses = true);
+    assert_eq!(shown(unsafe { resume_generic_file_pump(selector()) }), "Quarantined");
+    assert!(world(|w| w.log.contains(&"quarantine-unsuspended:Unsuspended".to_string())));
+    assert!(matches!(row(ROW).payload, Some(Payload::Unsuspended(..))));
+    no_orphan_list();
+}
+
+#[test]
+fn a_return_whose_row_is_gone_is_an_orphan_stop() {
+    reset(Outcome::ReturnedRowGone, false, false);
+    assert_eq!(shown(unsafe { resume_generic_file_pump(selector()) }), "Fault(Orphaned(Return))");
+    assert_eq!(retained().len(), 1, "the return is kept for good, never dropped");
+    assert_eq!(faults(), ["fault:orphaned"]);
+    no_orphan_list();
+}
+
+#[test]
+fn a_child_step_its_row_refuses_is_an_orphan_stop() {
+    reset(Outcome::Stop, false, false);
+    row(ROW).recorded_generic_child_ran = None;
+    world(|w| w.record_refuses = true);
+    assert_eq!(shown(record_suspended_generic_file_pump_child_step(selector(), step(true))),
+        "Fault(Orphaned(ChildStep))");
+    assert_eq!(row(ROW).recorded_generic_child_ran, None, "no receipt is half-recorded");
+    assert_eq!(retained().len(), 1, "the one-use child observation is kept for good");
+    no_orphan_list();
+}
+
+#[test]
+fn a_child_step_for_a_drifted_selector_is_an_orphan_stop() {
+    reset(Outcome::Stop, false, false);
+    row(ROW).hook_pump_claimed = false;
+    assert_eq!(shown(record_suspended_generic_file_pump_child_step(selector(), step(false))),
+        "Fault(Orphaned(ChildStep))");
+    assert_eq!(retained().len(), 1);
+    no_orphan_list();
+}
+
+#[test]
+fn a_child_step_its_row_accepts_is_sealed_in_the_row() {
+    reset(Outcome::Stop, false, false);
+    row(ROW).recorded_generic_child_ran = None;
+    assert_eq!(shown(record_suspended_generic_file_pump_child_step(selector(), step(true))),
+        "Retained");
+    assert_eq!(row(ROW).recorded_generic_child_ran, Some(true));
+    assert!(retained().is_empty());
+    no_orphan_list();
 }
 "#;

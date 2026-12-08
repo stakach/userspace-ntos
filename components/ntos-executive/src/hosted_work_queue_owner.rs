@@ -4,6 +4,7 @@
 //! and authenticate its physical route, dispatch, TCB, Reply, and epoch before root resumes it.
 
 use super::*;
+use super::settlement_fault::retain_orphan;
 use nt_component_suspension::{
     queued_callback_lane_admission, queued_callback_row_fenced, queued_callback_rows_unsettled,
     select_queued_callback_row, HostedWorkQueueAdmissionError, HostedWorkQueueClaim,
@@ -841,15 +842,6 @@ unsafe fn quarantine(
         }
     }
     QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::Quarantine, pump))
-}
-
-/// Keep an orphaned pump or child step for good (#382 S3a). Its row is gone or in the wrong
-/// phase, so the root's own records disagree and the loop stops right after. It is never
-/// dropped: a dropped `ParkedParentHandle` hands its refused row back to the root for retry
-/// (`component_ingress_nested.rs`), which would replay an owner that no row holds. This is the
-/// only place the queue owner forgets a value.
-fn retain_orphan<T>(orphan: T) {
-    core::mem::forget(orphan)
 }
 
 /// An orphan found at `stage`: its receipt, then the fault that stops the loop.

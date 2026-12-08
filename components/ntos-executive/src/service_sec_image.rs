@@ -16459,7 +16459,6 @@ unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
         Progress::Retained if deposited => FilePumpTurn::Progressed,
         Progress::Retained => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
-        Progress::Blocked => FilePumpTurn::Blocked,
         // The row holds its pump for good and no longer owns the root (#382 S3b).
         Progress::Quarantined => FilePumpTurn::Progressed,
         Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),

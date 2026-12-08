@@ -104,11 +104,9 @@ struct GenericFilePumpSelector {
 #[derive(Debug, PartialEq, Eq)]
 enum GenericFilePumpDrive { NoWork, SchedulerYielded, Returned }
 static mut ROWS: Vec<Row> = Vec::new();
-static ORPHANED: AtomicBool = AtomicBool::new(false);
 static RESUMES: AtomicUsize = AtomicUsize::new(0);
 static CHILD_STEPS: AtomicUsize = AtomicUsize::new(0);
 fn rows() -> &'static mut Vec<Row> { unsafe { &mut *std::ptr::addr_of_mut!(ROWS) } }
-fn generic_orphan_after(_: u64) -> bool { ORPHANED.load(Ordering::SeqCst) }
 fn hosted_completion_storage_instance(dependent: u64) -> u64 { dependent + 1000 }
 fn live_route(id: u64) -> bool {
     let row = rows().iter().find(|row| row.id == id).expect("retained File row");
@@ -161,7 +159,6 @@ fn row(id: u64, flight: Flight, claimed: bool, key: u64, live: bool, retryable: 
 }
 fn reset(next: Vec<Row>) {
     *rows() = next;
-    ORPHANED.store(false, Ordering::SeqCst);
     RESUMES.store(0, Ordering::SeqCst);
     CHILD_STEPS.store(0, Ordering::SeqCst);
 }

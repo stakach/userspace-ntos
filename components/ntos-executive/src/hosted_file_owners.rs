@@ -1,6 +1,7 @@
 //! Native File IRP ownership across provider IPC and completion delivery.
 
 use super::*;
+use super::settlement_fault::retain_orphan;
 use hosted_file_dispatch::FileDispatchContinuation;
 use nt_io_manager::detached_file_irp::{
     ExternalFileIrpBuffers, ExternalFileIrpCancelPhase, ExternalFileIrpCancelReturn,
@@ -31,6 +32,8 @@ enum Payload {
     NoEntry(ExternalFileIrpNoEntryReceipt),
     Returned(ExternalFileIrpReturn),
     PumpSuspended(SuspendedFilePumpOwner),
+    /// A resumed pump its row could not suspend again, kept for good in that blocked row.
+    Unsuspended(UnsuspendedFilePump),
     HookReturned(HookReturned),
     Retained(RetainedExternalFileIrp),
     Completion(ExternalFileIrpCompletionInvocation),
@@ -43,6 +46,13 @@ enum Payload {
 #[must_use = "retain both the manager invocation and native pump continuation"]
 struct SuspendedFilePumpOwner {
     invocation: SuspendedExternalFileIrpInvocation,
+    continuation: FileDispatchContinuation,
+}
+
+/// Both physical owners of a pump that yielded without a key or whose suspension refused
+/// (#382 S3b). Neither is dropped: the row is blocked and quarantined with them.
+struct UnsuspendedFilePump {
+    invocation: ExternalFileIrpInvocation,
     continuation: FileDispatchContinuation,
 }
 
@@ -740,6 +750,7 @@ pub(super) fn trace_scsi_provider_owner(phase: u64, source: u64, use_epoch: u64,
                 Some(Payload::Acknowledgement(_)) => 8,
                 Some(Payload::Copy(_)) => 9, Some(Payload::Cancel(_)) => 10,
                 Some(Payload::Terminal(_)) => 11,
+                Some(Payload::Unsuspended(_)) => 12,
             };
             let authority = row.authorities.iter().find(|authority| {
                 row.primary_driver.is_some_and(|driver| driver.raw() == authority.driver_id)
@@ -1085,6 +1096,8 @@ pub(super) enum BlockCause {
     Unresumable,
     /// A plain pump's continuation could not be suspended back into its row.
     PlainPumpOrphaned,
+    /// A generic pump's yield could not be suspended back into its row.
+    Unsuspended,
 }
 
 impl BlockCause {
@@ -1099,6 +1112,7 @@ impl BlockCause {
             Self::ResumeRefused => b"resume-refused",
             Self::Unresumable => b"unresumable",
             Self::PlainPumpOrphaned => b"plain-pump-orphaned",
+            Self::Unsuspended => b"unsuspended",
         }
     }
 }
@@ -1343,6 +1357,24 @@ pub(super) fn quarantine_dispatch_pump(
     Ok(())
 }
 
+/// Keep a resumed pump its row could not suspend again in that row, blocked for good. Only the
+/// exact row still in the dispatch phase with no payload may take it.
+fn quarantine_unsuspended_pump(
+    irp_id: IrpId,
+    invocation: ExternalFileIrpInvocation,
+    continuation: FileDispatchContinuation,
+    cause: BlockCause,
+) -> Result<(), (ExternalFileIrpInvocation, FileDispatchContinuation)> {
+    let Some(id) = find(irp_id).filter(|&id| invocation.irp_id() == irp_id
+        && row(id).flight == Flight::Dispatch && row(id).payload.is_none())
+    else {
+        return Err((invocation, continuation));
+    };
+    row(id).payload = Some(Payload::Unsuspended(UnsuspendedFilePump { invocation, continuation }));
+    block_row(id, nt_status::NtStatus::UNSUCCESSFUL, cause);
+    Ok(())
+}
+
 pub(super) fn suspended_pump_child_ready(
     irp_id: IrpId,
     key: ExternalFileIrpPumpKey,
@@ -1490,7 +1522,6 @@ pub(crate) enum GenericFilePumpDrive {
     /// The pump returned with its lane still running after a scheduler yield. Its typed
     /// continuation is the only receiver for that lane; the root drives it again at once.
     SchedulerYielded,
-    Blocked,
     /// The row blocked for good holding its pump (#382 S3b): progress, since the row no
     /// longer owns the root.
     Quarantined,
@@ -1507,6 +1538,29 @@ pub(crate) enum FilePumpFault {
     QuarantineRefused,
     /// The pump's return settled in a way its row cannot hold.
     ReturnUnheld,
+    /// A pump's return or child step had no row that could hold it.
+    Orphaned(FileOrphanStage),
+}
+
+/// Where a generic File pump's return or child step lost its row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileOrphanStage {
+    /// A root-issued child step (`record_suspended_generic_file_pump_child_step`).
+    ChildStep,
+    /// A resumed pump's return.
+    Return,
+    /// A resumed pump's yield that neither its row nor a quarantine could take back.
+    Yield,
+}
+
+impl FileOrphanStage {
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::ChildStep => b"child-step",
+            Self::Return => b"return",
+            Self::Yield => b"yield",
+        }
+    }
 }
 
 impl FilePumpFault {
@@ -1516,6 +1570,7 @@ impl FilePumpFault {
             Self::SelectorDrift => b"file-pump-selector-drift",
             Self::QuarantineRefused => b"file-pump-quarantine-refused",
             Self::ReturnUnheld => b"file-pump-return-unheld",
+            Self::Orphaned(_) => b"file-pump-orphaned",
         }
     }
 }
@@ -1530,7 +1585,37 @@ fn trace_file_pump_fault(selector: GenericFilePumpSelector, fault: FilePumpFault
     print_hex_u64(selector.irp_id.raw());
     print_str(b" reason=");
     print_str(fault.reason());
+    if let FilePumpFault::Orphaned(stage) = fault {
+        print_str(b" stage=");
+        print_str(stage.name());
+    }
     print_str(b"\n");
+}
+
+/// An orphan found at `stage`: its receipt, then the value kept for good and the stopping drive.
+fn file_pump_orphaned<T>(
+    selector: GenericFilePumpSelector,
+    stage: FileOrphanStage,
+    orphan: T,
+) -> GenericFilePumpDrive {
+    let drive = file_pump_fault(selector, FilePumpFault::Orphaned(stage));
+    retain_orphan(orphan);
+    drive
+}
+
+/// A yield the row could not suspend is quarantined in that row; with no row in the dispatch
+/// phase to hold it, it is an orphan.
+fn quarantine_yield(
+    selector: GenericFilePumpSelector,
+    invocation: ExternalFileIrpInvocation,
+    continuation: FileDispatchContinuation,
+) -> GenericFilePumpDrive {
+    match quarantine_unsuspended_pump(
+        selector.irp_id, invocation, continuation, BlockCause::Unsuspended,
+    ) {
+        Ok(()) => GenericFilePumpDrive::Quarantined,
+        Err(owners) => file_pump_orphaned(selector, FileOrphanStage::Yield, owners),
+    }
 }
 
 /// A fault found while driving `selector`: its receipt, then the drive that stops the loop.
@@ -1548,27 +1633,6 @@ fn quarantine_outcome(
         Ok(()) => GenericFilePumpDrive::Quarantined,
         Err(_) => file_pump_fault(selector, FilePumpFault::QuarantineRefused),
     }
-}
-
-/// A refused post-child handoff still owns the one-use receipt or both physical owners.
-enum OrphanedGenericFilePump {
-    Step(GenericFilePumpSelector, crate::service_sec_image::NestedChildStep),
-    Yield(GenericFilePumpSelector, ExternalFileIrpInvocation, FileDispatchContinuation),
-    Return(GenericFilePumpSelector, ExternalFileIrpReturn),
-}
-
-static mut ORPHANED_GENERIC_FILE_PUMPS: Vec<OrphanedGenericFilePump> = Vec::new();
-
-fn generic_orphans() -> &'static mut Vec<OrphanedGenericFilePump> {
-    unsafe { &mut *core::ptr::addr_of_mut!(ORPHANED_GENERIC_FILE_PUMPS) }
-}
-
-fn generic_orphan_after(floor: u64) -> bool {
-    generic_orphans().iter().any(|orphan| match orphan {
-        OrphanedGenericFilePump::Step(selector, _)
-        | OrphanedGenericFilePump::Yield(selector, _, _)
-        | OrphanedGenericFilePump::Return(selector, _) => selector.row_id > floor,
-    })
 }
 
 /// Capped boot probe for the exact Hook File resume. Stages: 1/2/3 recorded
@@ -1589,7 +1653,7 @@ fn trace_generic_file_resume(stage: u64, selector: GenericFilePumpSelector) {
 /// Flight: 1 preparing, 2 queued, 3 dispatch, 4 suspended, 5 returned,
 /// 6 copy, 7 cancel, 8 acknowledge, 9 idle, 10 blocked.
 fn trace_generic_file_selector(
-    owner: &Row, orphaned: bool, reserved: bool, authorities_live: bool,
+    owner: &Row, authorities_live: bool,
     key_matches: bool, child_ready: bool, retryable: bool, selected: bool,
 ) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1600,7 +1664,7 @@ fn trace_generic_file_selector(
         Flight::Cancel => 7, Flight::Acknowledge => 8, Flight::Idle => 9,
         Flight::Blocked => 10,
     };
-    print_str(b"[hook-file-selector] row/irp/flight/claimed/authority/key/child/retry/orphan/reserve/selected=");
+    print_str(b"[hook-file-selector] row/irp/flight/claimed/authority/key/child/retry/selected=");
     print_u64(owner.id); print_str(b"/0x");
     print_hex_u64(owner.irp_id.map_or(0, |id| id.raw())); print_str(b"/");
     print_u64(flight); print_str(b"/");
@@ -1609,8 +1673,6 @@ fn trace_generic_file_selector(
     print_u64(u64::from(key_matches)); print_str(b"/");
     print_u64(u64::from(child_ready)); print_str(b"/");
     print_u64(u64::from(retryable)); print_str(b"/");
-    print_u64(u64::from(orphaned)); print_str(b"/");
-    print_u64(u64::from(reserved)); print_str(b"/");
     print_u64(u64::from(selected)); print_str(b"\n");
 }
 
@@ -1647,9 +1709,9 @@ fn pump_occupies(owner: &Row) -> bool {
         && matches!(owner.flight, Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked)
 }
 
-/// A newer occupied Hook File row, or a pump orphaned above it, is nested above row `id`.
+/// A newer occupied Hook File row is nested above row `id`.
 fn newer_pump_fences(id: u64) -> bool {
-    generic_orphan_after(id) || rows().iter().any(|inner| inner.id > id && pump_occupies(inner))
+    rows().iter().any(|inner| inner.id > id && pump_occupies(inner))
 }
 
 /// An occupied row the root can still drive owns the root until it settles. A blocked row is
@@ -1659,8 +1721,7 @@ fn pump_owns_root(owner: &Row) -> bool {
 }
 
 pub(super) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
-    generic_orphan_after(floor)
-        || rows().iter().any(|owner| owner.id > floor && pump_owns_root(owner))
+    rows().iter().any(|owner| owner.id > floor && pump_owns_root(owner))
 }
 
 /// Every occupied row created above a queued callback's File floor, quarantined or not, is
@@ -1682,8 +1743,6 @@ pub(super) fn claim_suspended_generic_file_pump() -> Option<GenericFilePumpSelec
 pub(super) fn claim_suspended_generic_file_pump_after(
     floor: u64,
 ) -> Option<GenericFilePumpSelector> {
-    let orphaned = generic_orphan_after(floor);
-    let reserved = !orphaned && generic_orphans().try_reserve(1).is_ok();
     let index = rows().iter().enumerate()
         .filter(|(_, owner)| owner.id > floor && pump_occupies(owner))
         .max_by_key(|(_, owner)| owner.id).map(|(index, _)| index);
@@ -1703,10 +1762,9 @@ pub(super) fn claim_suspended_generic_file_pump_after(
                 ),
                 _ => (false, false, false),
             };
-        let selected = !orphaned && reserved
-            && owner.flight == Flight::PumpSuspended && !owner.hook_pump_claimed
+        let selected = owner.flight == Flight::PumpSuspended && !owner.hook_pump_claimed
             && owner.irp_id.is_some() && authorities_live && key_matches && child_ready;
-        trace_generic_file_selector(owner, orphaned, reserved, authorities_live,
+        trace_generic_file_selector(owner, authorities_live,
             key_matches, child_ready, retryable, selected);
         if !selected {
             return None;
@@ -1781,9 +1839,8 @@ unsafe fn resume_generic_file_pump(
             trace_generic_file_resume(16, selector);
             trace_file_return_probe(60, selector.irp_id);
             let Some(id) = find(selector.irp_id) else {
-                generic_orphans().push(OrphanedGenericFilePump::Return(selector, returned));
                 trace_file_return_probe(61, selector.irp_id);
-                return GenericFilePumpDrive::Blocked;
+                return file_pump_orphaned(selector, FileOrphanStage::Return, returned);
             };
             let settled = settle_returned_dispatch(id, selector.irp_id, returned);
             trace_file_return_probe(62, selector.irp_id);
@@ -1805,12 +1862,7 @@ unsafe fn resume_generic_file_pump(
         },
         Ok(hosted_file_dispatch::InvokeResult::UnkeyedChildWorkYield {
             invocation, continuation,
-        }) => {
-            generic_orphans().push(OrphanedGenericFilePump::Yield(
-                selector, invocation, continuation,
-            ));
-            return GenericFilePumpDrive::Blocked;
-        }
+        }) => return quarantine_yield(selector, invocation, continuation),
         Err((invocation, continuation)) => {
             // A parked service Call is live even before its wake is acknowledged. Keep
             // the exact File row; the retry selector resumes it only once ready.
@@ -1841,43 +1893,30 @@ unsafe fn resume_generic_file_pump(
             selector.irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL,
             BlockCause::Unresumable,
         )),
-        Err((_, invocation, continuation)) => {
-            generic_orphans().push(OrphanedGenericFilePump::Yield(
-                selector, invocation, continuation,
-            ));
-            GenericFilePumpDrive::Blocked
-        }
+        Err((_, invocation, continuation)) => quarantine_yield(selector, invocation, continuation),
     }
 }
 
 /// Seal one selected child observation in its exact File continuation before running any
-/// dependency that child created. A refused deposit stays in the orphan row and cannot be
-/// silently rerun or interpreted as a provider completion.
+/// dependency that child created. A refused deposit is an orphan: it is kept for good, never
+/// rerun or interpreted as a provider completion, and the loop stops under its name.
 pub(super) fn record_suspended_generic_file_pump_child_step(
     selector: GenericFilePumpSelector,
     step: crate::service_sec_image::NestedChildStep,
 ) -> GenericFilePumpDrive {
     let ran_child = step.ran_child();
-    generic_orphans().push(OrphanedGenericFilePump::Step(selector, step));
-    if !exact_generic_pump(selector) { return GenericFilePumpDrive::Blocked; }
-    let Some(index) = generic_orphans().iter().rposition(|orphan|
-        matches!(orphan, OrphanedGenericFilePump::Step(key, _) if *key == selector)) else {
-        return GenericFilePumpDrive::Blocked;
-    };
-    let OrphanedGenericFilePump::Step(_, step) = generic_orphans().remove(index) else {
-        unreachable!("selected exact generic File child observation changed kind");
-    };
+    if !exact_generic_pump(selector) {
+        return file_pump_orphaned(selector, FileOrphanStage::ChildStep, step);
+    }
     let Some(owner) = rows().iter_mut().find(|owner| owner.id == selector.row_id) else {
-        generic_orphans().push(OrphanedGenericFilePump::Step(selector, step));
-        return GenericFilePumpDrive::Blocked;
+        return file_pump_orphaned(selector, FileOrphanStage::ChildStep, step);
     };
     owner.recorded_generic_child_ran = Some(ran_child);
     if let Err(step) = record_suspended_pump_child_step(selector.irp_id, selector.key, step) {
         if let Some(owner) = rows().iter_mut().find(|owner| owner.id == selector.row_id) {
             owner.recorded_generic_child_ran = None;
         }
-        generic_orphans().push(OrphanedGenericFilePump::Step(selector, step));
-        return GenericFilePumpDrive::Blocked;
+        return file_pump_orphaned(selector, FileOrphanStage::ChildStep, step);
     }
     GenericFilePumpDrive::Retained
 }
@@ -2828,7 +2867,7 @@ fn trace_nested_pnp_create_owner(stage: u64, id: u64, irp: IrpId) {
         Some(Payload::HookReturned(_)) => 5, Some(Payload::Retained(_)) => 6,
         Some(Payload::Completion(_)) => 7, Some(Payload::Acknowledgement(_)) => 8,
         Some(Payload::Copy(_)) => 9, Some(Payload::Cancel(_)) => 10,
-        Some(Payload::Terminal(_)) => 11,
+        Some(Payload::Terminal(_)) => 11, Some(Payload::Unsuspended(_)) => 12,
     };
     let pump = match owner.plain_pump.as_ref() {
         None => 0, Some(nt_hosted_runtime::KeptFilePump::Suspended(_)) => 1,
