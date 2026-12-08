@@ -173,7 +173,8 @@ struct Parent {
     child_work_retained: bool,
     physical: PhysicalExecutionHold,
     scope: Option<NestedExecutionScope>,
-    child: Option<ParentChild>,
+    /// A Receive child is bound to this parent.
+    receive_child: bool,
     receive_restore:
         Option<nt_user_host::receive_child_barrier::ReceiveRestorePermit<crate::HostedThreadRole>>,
     claimed_receive: Option<ClaimedReceiveOwner<ReceiveResources>>,
@@ -231,11 +232,6 @@ enum ParentPhase {
     Quarantined,
     /// Physical parent release acknowledged; the exact page claim still awaits its own ACK.
     ReceiveParentRestored,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ParentChild {
-    Receive,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -405,7 +401,7 @@ pub(crate) unsafe fn trace_source_terminal_lane(
         for value in [sample, index as u64, parent.generation, parent.phase as u64,
             u64::from(parent.physical.held()),
             u64::from(parent.physical.canonical_pending()),
-            u64::from(parent.scope.is_some()), u64::from(parent.child.is_some()),
+            u64::from(parent.scope.is_some()), u64::from(parent.receive_child),
             u64::from(parent.source_ioctl.is_some()), parent.route.identity().executor,
             u64::from(parent.dispatch.lane().index), parent.dispatch.lane().generation,
             parent.dispatch.epoch(), parent.reply,
@@ -545,7 +541,7 @@ unsafe fn park_current_attempt(
         child_work_retained: false,
         physical: PhysicalExecutionHold::new(route, dispatch),
         scope: None,
-        child: None,
+        receive_child: false,
         receive_restore: None,
         claimed_receive: None,
         source_ioctl,
@@ -704,13 +700,13 @@ pub(crate) unsafe fn bind_receive_child(
         .ok_or(Error::Admission)?;
     let scope = parent.scope.as_ref().ok_or(Error::Admission)?;
     if !row_matches(handle, parent) || parent.phase != ParentPhase::Parked
-        || !parent.physical.canonical_pending() || parent.child.is_some() {
+        || !parent.physical.canonical_pending() || parent.receive_child {
         return Err(Error::Admission);
     }
     barrier
         .bind_parent(scope, dispatch)
         .map_err(|_| Error::Admission)?;
-    parent.child = Some(ParentChild::Receive);
+    parent.receive_child = true;
     Ok(())
 }
 
@@ -761,7 +757,7 @@ pub(crate) unsafe fn install_receive_resources(
     };
     if !row_matches(handle, parent) || key.parent != handle.identity
         || parent.phase != ParentPhase::Parked
-        || parent.child != Some(ParentChild::Receive)
+        || !parent.receive_child
         || parent.receive_restore.is_some() || parent.claimed_receive.is_some()
         || !parent.physical.canonical_pending() || !parent.physical.held()
     {
@@ -819,7 +815,7 @@ pub(crate) unsafe fn consume_receive_settlement(
     if !row_matches(handle, parent) || parent.phase != ParentPhase::Parked
         || !parent.physical.canonical_pending()
         || parent.receive_restore.is_some()
-        || parent.child != Some(ParentChild::Receive)
+        || !parent.receive_child
         || parent.claimed_receive.as_ref().is_none_or(|owner| {
             owner.key().parent != handle.identity
                 || owner.key().child != barrier.admission_key()
@@ -846,7 +842,7 @@ pub(crate) unsafe fn record_receive_frame_resuming(
     let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
         .get_mut(handle.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
     if !row_matches(handle, parent) || parent.phase != ParentPhase::Parked
-        || parent.child != Some(ParentChild::Receive)
+        || !parent.receive_child
         || parent.receive_restore.as_ref().is_none_or(|permit| {
             permit.parent() != key.parent || permit.admission_key() != key.child
         })
@@ -912,7 +908,7 @@ unsafe fn restore_stages(
         return Err(Error::Admission);
     }
     if restore_owner == RestoreOwner::ClaimedReceive
-        && (parent.child != Some(ParentChild::Receive)
+        && (!parent.receive_child
             || parent.claimed_receive.as_ref().is_none_or(|owner| {
                 !matches!(owner.phase(), ClaimedReceivePhase::FrameResuming
                     | ClaimedReceivePhase::ParentRestorePending)
@@ -920,7 +916,7 @@ unsafe fn restore_stages(
     {
         return Err(Error::Admission);
     }
-    if parent.child == Some(ParentChild::Receive)
+    if parent.receive_child
         && parent.receive_restore.as_ref().is_none_or(|permit| {
             !permit.matches_scope(parent.scope.as_ref().expect("validated scope"))
         })
@@ -1030,7 +1026,7 @@ pub(crate) unsafe fn restore_claimed_receive_parent(
     let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
         .get_mut(ticket.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
     if !ticket_matches(ticket, parent) || key.parent != ticket.identity
-        || parent.child != Some(ParentChild::Receive)
+        || !parent.receive_child
         || !matches!(parent.phase, ParentPhase::Parked | ParentPhase::RestorePending)
         || parent.receive_restore.as_ref().is_none_or(|permit| {
             permit.parent() != key.parent || permit.admission_key() != key.child
@@ -1108,7 +1104,7 @@ pub(crate) unsafe fn claimed_receive_restore_step(
     let parent = (&*core::ptr::addr_of!(PARENTS))
         .get(ticket.index).and_then(Option::as_ref).ok_or(Error::Admission)?;
     if !ticket_matches(ticket, parent) || key.parent != ticket.identity
-        || parent.child != Some(ParentChild::Receive)
+        || !parent.receive_child
         || parent.phase != ParentPhase::RestorePending
         || !restore_refusal_is_retryable(parent)
         || parent.claimed_receive.as_ref().is_none_or(|owner| {
@@ -1128,7 +1124,7 @@ pub(crate) unsafe fn quarantine_claimed_receive_parent(
 ) -> Result<(), Error> {
     let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
         .get_mut(ticket.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
-    if !ticket_matches(ticket, parent) || parent.child != Some(ParentChild::Receive)
+    if !ticket_matches(ticket, parent) || !parent.receive_child
         || !matches!(parent.phase,
             ParentPhase::Parked | ParentPhase::RestorePending | ParentPhase::RestoreAttempt
                 | ParentPhase::ReceiveParentRestored | ParentPhase::Quarantined)
@@ -1264,12 +1260,11 @@ impl RetainedChildWorkCensus {
     pub(crate) const SCOPE_PRESENT: u64 = 1 << 3;
     pub(crate) const SCOPE_ROUTE_DISPATCH_MATCH: u64 = 1 << 4;
     pub(crate) const SCOPE_UNCONSUMED: u64 = 1 << 5;
-    pub(crate) const ROOT_ADMISSION_ABSENT: u64 = 1 << 6;
-    pub(crate) const PHYSICAL_HELD: u64 = 1 << 7;
-    pub(crate) const CANONICAL_PENDING: u64 = 1 << 8;
-    pub(crate) const CHILD_WORK_RETAINED: u64 = 1 << 9;
-    pub(crate) const RESTORE_PENDING: u64 = 1 << 10;
-    pub(crate) const PARENT_REPLY_MATCH: u64 = 1 << 11;
+    pub(crate) const PHYSICAL_HELD: u64 = 1 << 6;
+    pub(crate) const CANONICAL_PENDING: u64 = 1 << 7;
+    pub(crate) const CHILD_WORK_RETAINED: u64 = 1 << 8;
+    pub(crate) const RESTORE_PENDING: u64 = 1 << 9;
+    pub(crate) const PARENT_REPLY_MATCH: u64 = 1 << 10;
 }
 
 /// Read-only witness for a hosted primary temporarily parked by an entered nested child.
@@ -1319,7 +1314,7 @@ pub(crate) unsafe fn transient_nested_parent(
     }
     Some(nt_component_suspension::TransientNestedParent {
         route, dispatch, reply, scope_sequence: sequence, unique: true, parked: true,
-        physical_held: true, canonical_pending: true, root_admission_absent: true,
+        physical_held: true, canonical_pending: true,
     })
 }
 
@@ -1378,7 +1373,6 @@ pub(crate) unsafe fn retained_child_work_census(route: PeerRoute) -> RetainedChi
                 flags |= RetainedChildWorkCensus::SCOPE_UNCONSUMED;
             }
         }
-        flags |= RetainedChildWorkCensus::ROOT_ADMISSION_ABSENT;
         if parent.physical.held() {
             flags |= RetainedChildWorkCensus::PHYSICAL_HELD;
         }
@@ -1517,7 +1511,7 @@ pub(crate) unsafe fn pending_ticket(ticket: NestedRestoreTicket) -> bool {
 pub(crate) unsafe fn await_service(handle: &ParkedParentHandle) -> Result<(), Error> {
     let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
         .get_mut(handle.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
-    if !row_matches(handle, parent) || !ordinary_row(parent) || parent.child.is_some()
+    if !row_matches(handle, parent) || !ordinary_row(parent) || parent.receive_child
         || parent.phase != ParentPhase::Parked || !parent.physical.held()
     {
         return Err(Error::Admission);

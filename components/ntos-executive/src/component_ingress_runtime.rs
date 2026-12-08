@@ -68,7 +68,6 @@ pub(crate) use hosted::{
     trace_win32k_preentry_refusal,
     is_win32k_native_call,
     finish_acknowledged_hosted_reply, hosted_can_resume, hosted_cancellation_census,
-    hosted_cancellation_proven,
     hosted_reply_cancelled, owns_hosted_reply, release_hosted_reply, reply_hosted, reply_hosted_observed,
     current_hosted_call_key, hosted_file_reply_owner_snapshot, HostedFileReplyCompletion,
     HostedFileReplyOwnerSnapshot, HostedReplyTimingReceipt, restart_hosted, can_restart_hosted,

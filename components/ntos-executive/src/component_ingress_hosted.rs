@@ -700,15 +700,6 @@ pub(crate) fn hosted_cancellation_census() -> (usize, usize) {
     (cancellations.len(), cancellations.capacity() * core::mem::size_of::<Cancellation>())
 }
 
-pub(crate) unsafe fn hosted_cancellation_proven(badge: u64, reply: u64) -> bool {
-    let Some(binding) = crate::service_sec_image::hosted_ingress_binding(badge) else {
-        return false;
-    };
-    (&*core::ptr::addr_of!(CANCELLATIONS))
-        .iter()
-        .any(|cancelled| cancelled.binding == binding && cancelled.reply == reply)
-}
-
 pub(crate) unsafe fn hosted_can_resume(tcb: u64) -> bool {
     let stopped_call = (&*core::ptr::addr_of!(CALLS))
         .iter()

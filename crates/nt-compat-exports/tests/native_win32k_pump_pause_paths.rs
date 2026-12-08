@@ -503,11 +503,11 @@ fn resume_paths_narrow_their_pause_and_retain_a_wall() {
         "pub(crate) unsafe fn component_pump_continue_service_wait(",
     ] {
         assert!(body(SPAWN, entry)
-            .contains("component_pump_continue_receive_half(ch, previous, false, false, false)"));
+            .contains("component_pump_continue_receive_half(ch, previous, false, false)"));
     }
     assert!(
         body(SPAWN, "unsafe fn component_pump_continue_receive_half(")
-            .contains("return_on_seh_refusal, None, false, None, false,")
+            .contains("false, None, false, None, false,")
     );
 }
 
