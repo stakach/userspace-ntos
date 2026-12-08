@@ -124,6 +124,8 @@ pub(crate) enum ReceivePumpCompletion {
 }
 
 pub(crate) enum ServiceWaitPumpCompletion {
+    /// An ordinary GUI copyout with its page still active, for the GUI copyout owner.
+    GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     Restored(ProviderWaitPumpCompletion),
     ServiceReparked(PendingServiceWaitDispatch),
     ReceiveReparked(PendingReceiveDispatch),
@@ -1798,9 +1800,11 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             pump,
         ),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
+        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
         retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined) => {
+            | ResumePumpPause::NestedRestoreQuarantined
+            | ResumePumpPause::GuiCopyoutPending) => {
             return ReceivePumpCompletion::PauseRetained(retained, pump, channel, callback_transfer);
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
@@ -1851,6 +1855,7 @@ pub(crate) unsafe fn trace_callback_service_wait_resumed(
         ServiceWaitPumpCompletion::ResumeRefused(_) => 10,
         ServiceWaitPumpCompletion::Fenced => 11,
         ServiceWaitPumpCompletion::PauseRetained(..) => 12,
+        ServiceWaitPumpCompletion::GuiCopyoutPending(..) => 13,
     };
     print_str(b"[callback-return-service-wait] stage=resumed sample/dispatch/ssn/pi/tid/lane/service-token/callback-token/outcome=");
     for value in [sample, dispatch.dispatch_id, dispatch.ssn, client.pi as u64, client.tid,
@@ -1938,10 +1943,19 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             );
         }
     };
-    settle_service_wait_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
-        b"service-wait-resume");
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
+    // #671: an ordinary GUI copyout keeps its exact page until the GUI copyout owner has
+    // captured it, as the initial dispatch does; the owner then parks the page.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending
+        && pending.snapshot.callback_token.is_none();
+    if !gui_owned {
+        settle_service_wait_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
+            b"service-wait-resume");
+    }
+    if gui_owned {
+        return ServiceWaitPumpCompletion::GuiCopyoutPending(pump, channel);
+    }
     match pause {
         ResumePumpPause::CaptureRefused => {
             return ServiceWaitPumpCompletion::CaptureRefused(pending, pump, channel);
@@ -2050,9 +2064,11 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             pump,
         ),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
+        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
         retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined) => {
+            | ResumePumpPause::NestedRestoreQuarantined
+            | ResumePumpPause::GuiCopyoutPending) => {
             return ServiceWaitPumpCompletion::PauseRetained(retained, pump, channel);
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
