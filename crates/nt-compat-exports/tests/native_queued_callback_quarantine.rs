@@ -84,8 +84,6 @@ const QUEUE_ITEMS: &[&str] = &[
     "enum TerminalRefusal",
     "impl QuarantineCause",
     "static mut CLAIMS",
-    "static mut ORPHANED_PUMPS",
-    "static mut ORPHANED_STEPS",
     "static mut ROOT_RETIREMENT_WATCHES",
     "static NEXT_SEQUENCE",
     "static ROWS_RETIRED",
@@ -130,6 +128,9 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn retain_result(",
     "unsafe fn quarantine(",
     "fn trace_queued_callback_quarantine(",
+    "fn retain_orphan<",
+    "fn orphaned<",
+    "fn trace_queued_callback_orphan(",
     "pub(crate) unsafe fn queued_callback_claim_quarantined(",
     "unsafe fn finish_returned_callback(",
     "unsafe fn refuse_terminal(",
@@ -164,6 +165,20 @@ const PARKED_ITEMS: &[&str] = &[
     "fn lower_queued_callback_fence(",
     "pub(super) unsafe fn settle_parked_queued_callback_turn(",
 ];
+
+/// #382 S3a: no orphan list exists. Every lost pump or step is a named stop at its own site,
+/// and only one helper keeps such a value for good, so no other code learns to forget handles.
+#[test]
+fn no_queued_callback_orphan_list_exists() {
+    assert!(!QUEUE.contains("ORPHANED_PUMPS") && !QUEUE.contains("ORPHANED_STEPS"),
+        "the queue owner keeps no orphan list");
+    assert_eq!(QUEUE.matches("core::mem::forget(").count(), 1,
+        "only retain_orphan forgets a value");
+    let helper = item(QUEUE, "fn retain_orphan<");
+    assert!(helper.contains("core::mem::forget(orphan)"), "{helper}");
+    let unsettled = item(QUEUE, "pub(crate) unsafe fn unsettled_queued_callback(");
+    assert!(!unsettled.contains("ORPHAN"), "the unsettled census reads only the rows");
+}
 
 #[test]
 fn indeterminate_queued_callback_child_quarantines_locally() {
@@ -219,7 +234,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 10 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -486,8 +501,6 @@ unsafe fn park(index: usize, reply: u64) -> QueuedCallbackSelector {
 fn reset() {
     unsafe {
         (&mut *core::ptr::addr_of_mut!(CLAIMS)).clear();
-        (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).clear();
-        (&mut *core::ptr::addr_of_mut!(ORPHANED_STEPS)).clear();
         *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES) = RootChildRetirementWatches::new();
     }
     LOG.lock().unwrap().clear();
@@ -842,6 +855,52 @@ fn a_parked_rows_dispatch_or_reply_drift_stops_under_its_own_name() {
                 selector.claim.sequence)), "{check:?}: {out}");
         }
     }
+}
+
+/// #382 S3a: a child step the root ran for a row that no longer takes it is an orphan. It went
+/// to a global list that fenced every provider for good (a silent stall). Now the receipt names
+/// the claim and stage, and the settlement stops the loop under queued-callback-orphaned.
+#[test]
+fn an_orphaned_child_step_is_a_named_stop() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        let first = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, first),
+            QueuedCallbackProgress::RecordedStep));
+        // A second step for the same row: the row already holds one.
+        let second = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, second),
+            QueuedCallbackProgress::Fault(QueueFault::Orphaned(OrphanStage::ChildStep))));
+        let out = OUT.lock().unwrap().clone();
+        assert!(out.contains(&format!(
+            "[queued-callback-orphaned] claim={Q} seq={} stage=child-step\n",
+            selector.claim.sequence)), "{out}");
+        assert!(unsettled_queued_callback(), "the row itself still owns the root");
+    }
+}
+
+/// #382 S3a: a first entry whose reserved row is gone has no settlement to stop through: the
+/// drain fails fast, after its receipt, so the panic is never the only evidence.
+#[test]
+fn an_orphaned_first_entry_fails_fast_after_its_receipt() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    let key = key(Q, 1);
+    let panicked = std::panic::catch_unwind(|| unsafe {
+        retain_pump(Q, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
+            identity: identity(Q, 79), parent: Box::new(1079),
+        })
+    });
+    let message = panicked.expect_err("an orphaned entry must not return");
+    let message = message.downcast_ref::<String>().cloned()
+        .or_else(|| message.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_default();
+    assert!(message.contains("queued-callback-orphaned stage=entry"), "{message}");
+    let out = OUT.lock().unwrap().clone();
+    assert!(out.contains(&format!("[queued-callback-orphaned] claim={Q} seq=none stage=entry\n")),
+        "{out}");
 }
 
 unsafe fn queued_callback_root_watch_present_for(selector: QueuedCallbackSelector) -> bool {

@@ -146,8 +146,6 @@ impl QuarantineCause {
 }
 
 static mut CLAIMS: Vec<Option<Row>> = Vec::new();
-static mut ORPHANED_PUMPS: Vec<component_scheduler::HostedPumpRestore> = Vec::new();
-static mut ORPHANED_STEPS: Vec<crate::service_sec_image::NestedChildStep> = Vec::new();
 /// Root waits register before retrying a retained callback. The one-use queue ACK seals an
 /// exact retirement receipt without allocating after the physical provider effect. A receipt
 /// belongs to the queue claim, so it survives every Reply that claim's resumed parent refreshes.
@@ -293,7 +291,7 @@ impl QueueFault {
 }
 
 /// Capped boot probe: 1 exact claim, 2 callback entry, 3 pump retained,
-/// 4 orphaned pump, 5 callback return ACK, 6 root child step recorded.
+/// 5 callback return ACK, 6 root child step recorded.
 fn trace_queued_callback(stage: u64, index: usize, sequence: u64) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if COUNT.fetch_add(1, Ordering::Relaxed) >= 48 { return; }
@@ -307,10 +305,6 @@ fn trace_queued_callback(stage: u64, index: usize, sequence: u64) {
 pub(super) unsafe fn claim(
     index: usize, key: QueueEntryKey, entry: QueueEntry, file_floor: u64,
 ) -> bool {
-    let orphaned = &mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS);
-    if !orphaned.is_empty() || orphaned.try_reserve(1).is_err() { return false; }
-    let orphaned_steps = &mut *core::ptr::addr_of_mut!(ORPHANED_STEPS);
-    if !orphaned_steps.is_empty() || orphaned_steps.try_reserve(1).is_err() { return false; }
     let rows = &mut *core::ptr::addr_of_mut!(CLAIMS);
     if rows.len() <= index {
         let additional = index + 1 - rows.len();
@@ -420,9 +414,13 @@ pub(super) unsafe fn retain_pump(
             }
         }
     }
-    (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-    trace_queued_callback(4, index, 0);
-    None
+    // The drain has no settlement to stop through: the row it reserved for this entry is gone
+    // or already holds a pump, a broken invariant. Fail fast after the receipt (#382 S3a).
+    let sequence = rows.get(index).and_then(Option::as_ref)
+        .filter(|row| row.claim.invocation() == key).map(|row| row.sequence);
+    trace_queued_callback_orphan(index, sequence, OrphanStage::Entry);
+    retain_orphan(pump);
+    panic!("queued-callback-orphaned stage=entry");
 }
 
 /// Return only copied callback arguments; the row keeps the physical queue claim.
@@ -570,9 +568,6 @@ fn selector_for(index: usize, row: &Row) -> Option<QueuedCallbackSelector> {
 /// Newer claimed callbacks are physically nested beneath older work, including older File
 /// pumps. Select in reverse claim order; a recorded step never authorizes a second child.
 pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> {
-    if !(&*core::ptr::addr_of!(ORPHANED_PUMPS)).is_empty()
-        || !(&*core::ptr::addr_of!(ORPHANED_STEPS)).is_empty()
-    { return None; }
     let rows = &*core::ptr::addr_of!(CLAIMS);
     // Pick the newest retained row first. A blocked or currently resuming inner callback
     // fences every older row; filtering by action before ordering would violate LIFO.
@@ -636,10 +631,7 @@ pub(crate) unsafe fn settle_unselectable_queued_callback() -> Option<Unselectabl
             trace_queued_callback_quarantine(claim, witness, cause);
             Some(UnselectableRow::Quarantined)
         }
-        Err(pump) => {
-            (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-            None
-        }
+        Err(pump) => Some(UnselectableRow::Fault(orphaned(claim, OrphanStage::Quarantine, pump))),
     }
 }
 
@@ -750,15 +742,14 @@ pub(crate) unsafe fn record_queued_callback_child_step(
         }
     }
     if step.ran_child() {
-        (&mut *core::ptr::addr_of_mut!(ORPHANED_STEPS)).push(step);
+        return QueuedCallbackProgress::Fault(
+            orphaned(selector.claim, OrphanStage::ChildStep, step));
     }
     QueuedCallbackProgress::Blocked
 }
 
 pub(crate) unsafe fn unsettled_queued_callback() -> bool {
-    !(&*core::ptr::addr_of!(ORPHANED_PUMPS)).is_empty()
-        || !(&*core::ptr::addr_of!(ORPHANED_STEPS)).is_empty()
-        || queued_callback_rows_unsettled((&*core::ptr::addr_of!(CLAIMS)).iter().flatten()
+    queued_callback_rows_unsettled((&*core::ptr::addr_of!(CLAIMS)).iter().flatten()
             .map(|row| row.continuation.occupancy()))
 }
 
@@ -825,13 +816,12 @@ unsafe fn retain_result(
             }
         }
     }
-    (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-    QueuedCallbackProgress::Blocked
+    QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::ResumeResult, pump))
 }
 
 /// Retain the resume's own result in its row for good. The selector is the identity the root
 /// authenticated for this resume; it stays with the pump as the row's permanent witness. Only
-/// the claim's resuming row takes it; anything else keeps the pump as an orphan.
+/// the claim's resuming row takes it; anything else is an orphan, a named stop.
 unsafe fn quarantine(
     selector: QueuedCallbackSelector, mut pump: component_scheduler::HostedPumpRestore,
     cause: QuarantineCause,
@@ -850,8 +840,38 @@ unsafe fn quarantine(
             }
         }
     }
-    (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-    QueuedCallbackProgress::Blocked
+    QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::Quarantine, pump))
+}
+
+/// Keep an orphaned pump or child step for good (#382 S3a). Its row is gone or in the wrong
+/// phase, so the root's own records disagree and the loop stops right after. It is never
+/// dropped: a dropped `ParkedParentHandle` hands its refused row back to the root for retry
+/// (`component_ingress_nested.rs`), which would replay an owner that no row holds. This is the
+/// only place the queue owner forgets a value.
+fn retain_orphan<T>(orphan: T) {
+    core::mem::forget(orphan)
+}
+
+/// An orphan found at `stage`: its receipt, then the fault that stops the loop.
+fn orphaned<T>(claim: QueuedCallbackClaim, stage: OrphanStage, orphan: T) -> QueueFault {
+    trace_queued_callback_orphan(claim.index, Some(claim.sequence), stage);
+    retain_orphan(orphan);
+    QueueFault::Orphaned(stage)
+}
+
+/// Bounded receipt for a retained pump or child step that lost its row.
+fn trace_queued_callback_orphan(index: usize, sequence: Option<u64>, stage: OrphanStage) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    print_str(b"[queued-callback-orphaned] claim=");
+    print_u64(index as u64);
+    print_str(b" seq=");
+    match sequence {
+        Some(sequence) => print_u64(sequence),
+        None => print_str(b"none"),
+    }
+    print_str(b" stage="); print_str(stage.name());
+    print_str(b"\n");
 }
 
 /// Bounded receipt for each queue row that enters quarantine: its exact claim generation, the
@@ -1021,9 +1041,8 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
                         }
                     }
                 }
-                (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-                (&mut *core::ptr::addr_of_mut!(ORPHANED_STEPS)).push(step);
-                return QueuedCallbackProgress::Blocked;
+                return QueuedCallbackProgress::Fault(
+                    orphaned(selector.claim, OrphanStage::ResumeStep, (pump, step)));
             }
         }
     };
