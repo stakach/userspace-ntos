@@ -2767,31 +2767,47 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
             }
         }
         drop(scope_guard);
-        match drive {
-            PortConnectPumpDrive::Returned(_) => {
-                trace_plain_pump(b"returned", irp_id);
-                progressed += 1;
-            }
-            PortConnectPumpDrive::Retained | PortConnectPumpDrive::Yielded { .. } => {}
-            PortConnectPumpDrive::Blocked => trace_plain_pump(b"fenced", irp_id),
-            PortConnectPumpDrive::QuarantineRefused =>
-                trace_plain_pump(b"quarantine-refused", irp_id),
-            PortConnectPumpDrive::Rejected(status) => {
-                let refusals = &mut *core::ptr::addr_of_mut!(PLAIN_REFUSALS);
-                if refusals.try_reserve(1).is_ok() { refusals.push((irp_id, status)); }
-                progressed += 1;
-            }
-            PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::UnownedYield {
-                status, invocation, continuation,
-            }) => { let _ = orphan_plain_pump(irp_id, status, invocation, continuation); }
-            PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::Status(_))
-            | PortConnectPumpDrive::UnownedReturned(_) => trace_plain_pump(b"unowned", irp_id),
-        }
+        if settle_plain_drive(irp_id, drive) { progressed += 1; }
         // A child can publish newer File work. Give that work its own root turn before
         // selecting another child from the previous snapshot of retained parents.
         if child_ready { break; }
     }
     progressed
+}
+
+/// Settle one resumed plain pump's drive. `true` is progress the caller can collect.
+fn settle_plain_drive(irp_id: IrpId, drive: PortConnectPumpDrive) -> bool {
+    match drive {
+        PortConnectPumpDrive::Returned(_) => {
+            trace_plain_pump(b"returned", irp_id);
+            true
+        }
+        PortConnectPumpDrive::Retained | PortConnectPumpDrive::Yielded { .. } => false,
+        PortConnectPumpDrive::Blocked => {
+            trace_plain_pump(b"fenced", irp_id);
+            false
+        }
+        PortConnectPumpDrive::QuarantineRefused => {
+            trace_plain_pump(b"quarantine-refused", irp_id);
+            false
+        }
+        PortConnectPumpDrive::Rejected(status) => {
+            let refusals = unsafe { &mut *core::ptr::addr_of_mut!(PLAIN_REFUSALS) };
+            if refusals.try_reserve(1).is_ok() { refusals.push((irp_id, status)); }
+            true
+        }
+        PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::UnownedYield {
+            status, invocation, continuation,
+        }) => {
+            let _ = orphan_plain_pump(irp_id, status, invocation, continuation);
+            false
+        }
+        PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::Status(_))
+        | PortConnectPumpDrive::UnownedReturned(_) => {
+            trace_plain_pump(b"unowned", irp_id);
+            false
+        }
+    }
 }
 
 pub(super) fn dispatch_port_connect(
