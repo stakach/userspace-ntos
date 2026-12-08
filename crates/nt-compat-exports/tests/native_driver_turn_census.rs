@@ -9,13 +9,11 @@ const POOL: &str =
     include_str!("../../../components/ntos-executive/src/executor/native_driver_turn_pool.rs");
 
 fn body_of<'a>(source: &'a str, declaration: &str) -> &'a str {
-    let start = source
-        .find(declaration)
-        .unwrap_or_else(|| panic!("`{declaration}`"));
-    let end = source[start..].find("\n}\n").map_or_else(
-        || source[start..].find("\n    }\n").expect("end of item"),
-        |end| end,
-    ) + start;
+    let start = source.find(declaration).unwrap_or_else(|| panic!("`{declaration}`"));
+    // An item ends at the closing brace at its own indentation.
+    let indent = &declaration[..declaration.len() - declaration.trim_start().len()];
+    let close = format!("\n{indent}}}\n");
+    let end = source[start..].find(&close).expect("end of item") + start;
     &source[start..end]
 }
 
