@@ -3258,10 +3258,29 @@ unsafe fn admit_gui_classified(
     handler: &mut ExecNtHandler,
     gui: GuiCopyoutOwner,
     snapshot: &win32k_glue::SuspendedPumpSnapshot,
-    classified: &win32k_glue::ProviderWaitPumpCompletion,
+    classified: &win32k_glue::GuiCopyoutResult,
 ) -> bool {
-    use win32k_glue::ProviderWaitPumpCompletion;
-    let admitted = match *classified {
+    use nt_user_host::pump_pause::PumpPause;
+    use win32k_glue::{GuiCopyoutResult, ProviderWaitPumpCompletion};
+    let completion = match *classified {
+        GuiCopyoutResult::Pump(completion) => completion,
+        // #671: no wait owner exists for these. The exact row keeps the raw pump and Reply.
+        GuiCopyoutResult::PauseRetained(
+            PumpPause::CaptureRefused | PumpPause::RootIngress | PumpPause::RootMaintenance
+            | PumpPause::NestedRestore | PumpPause::NestedChildReady
+            | PumpPause::NestedChildQuarantined | PumpPause::NestedRestoreQuarantined
+            | PumpPause::Scheduler | PumpPause::ServiceDeferred | PumpPause::GuiCopyoutReply
+            | PumpPause::GuiCopyoutPending | PumpPause::Wall,
+        ) => {
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(gui.ticket);
+            return false;
+        }
+        GuiCopyoutResult::PauseRetained(
+            PumpPause::Completed | PumpPause::Receive | PumpPause::ServiceWait
+            | PumpPause::Callback | PumpPause::ProviderWait | PumpPause::LpcWait,
+        ) => unreachable!("an owned pause was classified as retained"),
+    };
+    let admitted = match completion {
         ProviderWaitPumpCompletion::Reparked(next)
             if provider_wait_expected_owner(next) == Some(gui.owner) =>
                 provider_wait_admit_with_transfer(
@@ -3286,9 +3305,15 @@ unsafe fn admit_gui_classified(
             return retain_gui_completed_terminal(gui, snapshot, completed),
         ProviderWaitPumpCompletion::UserCallbackSuspended =>
             return retain_gui_callback_terminal(gui, snapshot),
-        _ => {
-            // Uncertain native shapes remain in the exact row; none can be represented as a
-            // successful GUI Reply or fabricated provider completion.
+        // Uncertain native shapes, and waits for another owner, remain in the exact row;
+        // none can be represented as a successful GUI Reply or fabricated provider completion.
+        ProviderWaitPumpCompletion::Reparked(_) | ProviderWaitPumpCompletion::LpcReparked(_)
+        | ProviderWaitPumpCompletion::ReceiveReparked(_)
+        | ProviderWaitPumpCompletion::ServiceReparked(_)
+        | ProviderWaitPumpCompletion::NestedSourceDeferred
+        | ProviderWaitPumpCompletion::CaptureRefused(..)
+        | ProviderWaitPumpCompletion::RetainedFailure(..)
+        | ProviderWaitPumpCompletion::Failed(_) => {
             win32k_glue::ordinary_gui_copyout_owner::quarantine(gui.ticket);
             return false;
         }

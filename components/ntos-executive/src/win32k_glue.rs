@@ -54,6 +54,7 @@ pub(crate) use pending_dispatch::{
     pending_owner_epoch, advance_pending_owner_epoch,
     restore_pending_lpc_wait_dispatch, restore_pending_provider_wait_dispatch,
     LpcWaitPumpCompletion,
+    GuiCopyoutResult,
     PendingLpcWaitDispatch, PendingProviderWaitDispatch, ProviderWaitPumpCompletion, ProviderWaitResume,
     PendingReceiveDispatch, ReceiveYield, take_pending_receive_dispatch,
     restore_pending_receive_dispatch,
@@ -5420,13 +5421,14 @@ unsafe fn complete_resumed_dispatch(
 
 /// Classify a genuine ordinary GUI copyout receive-half return using the same typed wait and
 /// terminal owners as provider resumes. The caller retains the returned pump until one of those
-/// owners accepts it; a shape without an existing transfer remains fenced in its GUI row.
+/// owners accepts it; a pause with no wait owner stays in its GUI row, raw (#671).
 pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
     snapshot: SuspendedPumpSnapshot,
     mut pump: crate::spawn_hosts::PumpResult,
     service_wait: bool,
     nested_user_callback: bool,
-) -> ProviderWaitPumpCompletion {
+) -> GuiCopyoutResult {
+    use nt_user_host::pump_pause::PumpPause;
     let dispatch = snapshot.dispatch;
     let client = snapshot.client;
     pump.dispatch_return = capture_win32k_dispatch_return(
@@ -5439,57 +5441,87 @@ pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
         settle_pump_page(dispatch, client, &pump, b"ordinary-gui-copyout");
     }
     retire_win32k_on_wall(&pump);
-    if let Some(yielded) = pump.receive_yield() {
-        return ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, shared_resume: yielded.shared_resume, ..snapshot
-            },
-        });
-    }
-    if let Some(yielded) = pump.service_wait_yield {
-        return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
-            direct_page_restore: DirectSourcePageRestore::None,
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, shared_resume: capture_shared_resume_snapshot(dispatch, client), ..snapshot
-            },
-        });
-    }
-    if pump.provider_wait_suspended() {
-        let Some(request) = pump.provider_wait_request else {
-            return ProviderWaitPumpCompletion::Failed(nt_process::STATUS_UNSUCCESSFUL as i32);
-        };
-        return ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
-            request, dispatch, client,
-            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
-            nested_user_callback,
-            arg_snapshot_len: snapshot.arg_snapshot_len,
-            arg_snapshot: snapshot.arg_snapshot,
-        });
-    }
-    if pump.lpc_wait_suspended {
-        let Some(request) = win32k_subsystem::capture_lpc_wait_request() else {
-            return ProviderWaitPumpCompletion::Failed(nt_process::STATUS_INVALID_PARAMETER as i32);
-        };
-        return ProviderWaitPumpCompletion::LpcReparked(PendingLpcWaitDispatch {
-            request, dispatch, client,
-            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
-            nested_user_callback,
-            arg_snapshot_len: snapshot.arg_snapshot_len,
-            arg_snapshot: snapshot.arg_snapshot,
-        });
-    }
-    if pump.callback_suspended {
-        return ProviderWaitPumpCompletion::UserCallbackSuspended;
-    }
-    if !pump.completed {
-        return ProviderWaitPumpCompletion::Failed(pump.status);
-    }
-    complete_resumed_dispatch(
-        dispatch, client, nested_user_callback, snapshot.arg_snapshot_len, snapshot.arg_snapshot,
-        pump,
-    )
+    let completion = match pump.pause() {
+        PumpPause::Receive => {
+            let yielded = pump.receive_yield().expect("classified Receive");
+            ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, shared_resume: yielded.shared_resume, ..snapshot
+                },
+            })
+        }
+        PumpPause::ServiceWait => {
+            let yielded = pump.service_wait_yield.expect("classified service wait");
+            ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, shared_resume: capture_shared_resume_snapshot(dispatch, client),
+                    ..snapshot
+                },
+            })
+        }
+        PumpPause::ProviderWait => {
+            let request = pump.provider_wait_request.expect("classified provider wait");
+            ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
+                request, dispatch, client,
+                shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+                nested_user_callback,
+                arg_snapshot_len: snapshot.arg_snapshot_len,
+                arg_snapshot: snapshot.arg_snapshot,
+            })
+        }
+        PumpPause::LpcWait => match win32k_subsystem::capture_lpc_wait_request() {
+            Some(request) => ProviderWaitPumpCompletion::LpcReparked(PendingLpcWaitDispatch {
+                request, dispatch, client,
+                shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+                nested_user_callback,
+                arg_snapshot_len: snapshot.arg_snapshot_len,
+                arg_snapshot: snapshot.arg_snapshot,
+            }),
+            None => ProviderWaitPumpCompletion::Failed(
+                nt_process::STATUS_INVALID_PARAMETER as i32,
+            ),
+        },
+        PumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
+        PumpPause::Completed => complete_resumed_dispatch(
+            dispatch, client, nested_user_callback, snapshot.arg_snapshot_len,
+            snapshot.arg_snapshot, pump,
+        ),
+        // No wait owner exists here for these: root ingress (#676), the nested kinds (#628),
+        // a deferred service or refused capture with no request to repark, and a wall whose
+        // Reply delivery is unknown. A further GUI copyout is continued by the owner before
+        // classification, and a Win32k channel never yields to the scheduler.
+        retained @ (PumpPause::CaptureRefused | PumpPause::RootIngress
+            | PumpPause::RootMaintenance | PumpPause::NestedRestore
+            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
+            | PumpPause::NestedRestoreQuarantined | PumpPause::Scheduler
+            | PumpPause::ServiceDeferred | PumpPause::GuiCopyoutReply
+            | PumpPause::GuiCopyoutPending | PumpPause::Wall) => {
+            trace_gui_copyout_result_pause(retained, dispatch, service_wait, nested_user_callback);
+            return GuiCopyoutResult::PauseRetained(retained);
+        }
+    };
+    GuiCopyoutResult::Pump(completion)
+}
+
+static GUI_COPYOUT_RESULT_PAUSE_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: KVM receipt naming the pause a GUI copyout's returned pump retained; bounded.
+fn trace_gui_copyout_result_pause(
+    pause: nt_user_host::pump_pause::PumpPause, dispatch: UserCallbackDispatchContext,
+    service_wait: bool, nested_user_callback: bool,
+) {
+    if GUI_COPYOUT_RESULT_PAUSE_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[gui-copyout-result-pause] kind=");
+    print_str(pause.name().as_bytes());
+    print_str(b" lane="); print_u64(u64::from(dispatch.lane.index));
+    print_str(b"/"); print_u64(dispatch.lane.generation);
+    print_str(b" dispatch="); print_u64(dispatch.dispatch_id);
+    print_str(b" service-wait="); print_u64(service_wait as u64);
+    print_str(b" nested="); print_u64(nested_user_callback as u64);
+    print_str(b"\n");
 }
 
 /// #671: a resumed frame's ordinary GUI copyout. As the initial dispatch does, the owner

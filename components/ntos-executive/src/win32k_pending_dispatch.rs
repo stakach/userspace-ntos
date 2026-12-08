@@ -1208,6 +1208,15 @@ pub(crate) enum ProviderWaitResume {
         crate::spawn_hosts::PumpChannel),
 }
 
+/// #671: an ordinary GUI copyout's returned pump, classified once and cached in its row.
+#[derive(Clone, Copy)]
+pub(crate) enum GuiCopyoutResult {
+    Pump(ProviderWaitPumpCompletion),
+    /// A pause with no wait owner here. The GUI row keeps the raw pump: a Root row is
+    /// quarantined, a Resumed frame retains it in its terminal. Never a status.
+    PauseRetained(nt_user_host::pump_pause::PumpPause),
+}
+
 impl From<ProviderWaitPumpCompletion> for ProviderWaitResume {
     fn from(completion: ProviderWaitPumpCompletion) -> Self {
         Self::Pump(completion)
