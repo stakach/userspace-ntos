@@ -129,6 +129,10 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn retain_result(",
     "unsafe fn quarantine(",
     "fn trace_queued_callback_quarantine(",
+    "fn row_occupancies(",
+    "fn waits_on_quarantined(",
+    "unsafe fn note_row_quarantined(",
+    "fn trace_queued_callback_waits(",
     "fn orphaned<",
     "fn trace_queued_callback_orphan(",
     "pub(crate) unsafe fn queued_callback_claim_quarantined(",
@@ -242,7 +246,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 13 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -662,6 +666,40 @@ fn unrelated_lane_callback_still_runs_behind_a_quarantined_row() {
         assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().unwrap().continuation,
             QueuedCallbackContinuation::Quarantined { .. }), "the quarantined row is untouched");
         assert!(!unsettled_queued_callback());
+    }
+}
+
+/// #382 S3b: a parked row below a quarantined row waits on a child that can never finish. Its
+/// work item stays pending, as under a hung driver, while the rest of the system runs: it no
+/// longer owns the root, its lane alone is fenced, and an unrelated lane's callback drains.
+#[test]
+fn an_unrelated_lane_drains_while_a_parent_waits_below_a_quarantined_row() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        const P: usize = 1;
+        let parent = park(P, 71);
+        let child = park(Q, 79);
+        assert!(child.claim.sequence > parent.claim.sequence);
+        NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "settled",
+            "the parent waiting below the quarantined row must not park the root on it");
+        NEXT_STEP_INDETERMINATE.store(false, Ordering::Relaxed);
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[P].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Parked(_)), "the parent keeps its pump and Reply");
+        assert!(!unsettled_queued_callback(), "a waiting parent is lane-local");
+        assert_eq!(lane_admission(P), QueuedCallbackLaneAdmission::Fenced,
+            "only the parent's own lane is fenced; the drain continues to other lanes");
+        assert_eq!(lane_admission(N), QueuedCallbackLaneAdmission::Admit);
+        park(N, 91);
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        assert!((&*core::ptr::addr_of!(CLAIMS))[N].is_none(), "the unrelated callback returned");
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[P].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Parked(_)), "the waiting parent is untouched");
+        let out = OUT.lock().unwrap().clone();
+        let expected = format!("[queued-callback-waits-on-quarantined] claim={P} seq={} below={}\n",
+            parent.claim.sequence, child.claim.sequence);
+        assert!(out.contains(&expected), "{out}");
     }
 }
 

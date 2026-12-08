@@ -135,12 +135,28 @@ where
     (occupancy == QueuedCallbackOccupancy::Parked).then_some(index)
 }
 
-/// Whether any row still owns the root. A quarantined row does not.
+/// Whether a newer quarantined row is physically above the row at `sequence` (#382 S3b). A
+/// parked row there waits on a child that can never finish: its work item stays pending, as
+/// under a hung driver, and its pump holds only its own lane's Reply.
+pub fn queued_callback_row_waits_on_quarantined<I>(rows: I, sequence: u64) -> bool
+where
+    I: IntoIterator<Item = (u64, QueuedCallbackOccupancy)>,
+{
+    rows.into_iter().any(|(other, occupancy)|
+        other > sequence && occupancy == QueuedCallbackOccupancy::Quarantined)
+}
+
+/// Whether any row still owns the root. A quarantined row does not, nor does a parked row
+/// waiting below one: both stay lane-local.
 pub fn queued_callback_rows_unsettled<I>(rows: I) -> bool
 where
-    I: IntoIterator<Item = QueuedCallbackOccupancy>,
+    I: IntoIterator<Item = (u64, QueuedCallbackOccupancy)>,
+    I::IntoIter: Clone,
 {
-    rows.into_iter().any(QueuedCallbackOccupancy::owns_root)
+    let rows = rows.into_iter();
+    rows.clone().any(|(sequence, occupancy)| occupancy.owns_root()
+        && !(occupancy == QueuedCallbackOccupancy::Parked
+            && queued_callback_row_waits_on_quarantined(rows.clone(), sequence)))
 }
 
 /// Whether the root may claim a new queue entry for one provider lane.
@@ -150,17 +166,22 @@ pub enum QueuedCallbackLaneAdmission {
     Admit,
     /// The lane's row is entering or still owns the root; the whole drain yields to it.
     SettleFirst,
-    /// The lane's row is quarantined: only this lane is skipped, other lanes still drain.
+    /// The lane's row is quarantined, or parked waiting below a quarantined row: only this
+    /// lane is skipped, other lanes still drain.
     Fenced,
 }
 
-/// Admission for one lane from the occupancy of its row, if it has one.
+/// Admission for one lane from the occupancy of its row, if it has one, and whether that row
+/// waits below a quarantined row ([`queued_callback_row_waits_on_quarantined`]).
 pub const fn queued_callback_lane_admission(
     row: Option<QueuedCallbackOccupancy>,
+    waits_on_quarantined: bool,
 ) -> QueuedCallbackLaneAdmission {
     match row {
         None => QueuedCallbackLaneAdmission::Admit,
         Some(QueuedCallbackOccupancy::Quarantined) => QueuedCallbackLaneAdmission::Fenced,
+        Some(QueuedCallbackOccupancy::Parked) if waits_on_quarantined =>
+            QueuedCallbackLaneAdmission::Fenced,
         Some(_) => QueuedCallbackLaneAdmission::SettleFirst,
     }
 }

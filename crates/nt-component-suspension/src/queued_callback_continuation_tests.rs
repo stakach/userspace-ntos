@@ -125,20 +125,38 @@ fn quarantined_row_fences_only_older_rows() {
 
 #[test]
 fn quarantined_row_is_excluded_from_the_unsettled_predicate() {
-    assert!(!queued_callback_rows_unsettled([Quarantined, Absent]),
+    assert!(!queued_callback_rows_unsettled([(5, Quarantined), (3, Absent)]),
         "a quarantined row no longer owns the root");
-    assert!(queued_callback_rows_unsettled([Quarantined, Parked]));
-    assert!(queued_callback_rows_unsettled([Resuming]));
-    assert!(!queued_callback_rows_unsettled([Absent]));
+    assert!(queued_callback_rows_unsettled([(3, Quarantined), (5, Parked)]),
+        "a parked row above a quarantined one still owns the root");
+    assert!(queued_callback_rows_unsettled([(1, Resuming)]));
+    assert!(!queued_callback_rows_unsettled([(1, Absent)]));
+}
+
+#[test]
+fn a_parked_row_below_a_quarantined_row_waits_lane_local() {
+    let rows = [(3, Parked), (5, Quarantined)];
+    assert!(queued_callback_row_waits_on_quarantined(rows, 3));
+    assert!(!queued_callback_row_waits_on_quarantined(rows, 5));
+    assert!(!queued_callback_rows_unsettled(rows),
+        "a parent waiting on a child that can never finish does not own the root");
+    assert!(queued_callback_rows_unsettled([(3, Parked), (5, Quarantined), (9, Parked)]),
+        "a live row above the quarantine still owns the root");
+    assert!(!queued_callback_row_waits_on_quarantined([(3, Parked), (5, Parked)], 3),
+        "a live newer row is not a quarantine");
+    assert_eq!(queued_callback_lane_admission(Some(Parked), true),
+        QueuedCallbackLaneAdmission::Fenced);
+    assert_eq!(queued_callback_lane_admission(Some(Resuming), true),
+        QueuedCallbackLaneAdmission::SettleFirst, "only a parked row waits");
 }
 
 #[test]
 fn quarantined_lane_is_fenced_without_suspending_other_lanes() {
-    assert_eq!(queued_callback_lane_admission(None), QueuedCallbackLaneAdmission::Admit);
-    assert_eq!(queued_callback_lane_admission(Some(Quarantined)), QueuedCallbackLaneAdmission::Fenced,
+    assert_eq!(queued_callback_lane_admission(None, false), QueuedCallbackLaneAdmission::Admit);
+    assert_eq!(queued_callback_lane_admission(Some(Quarantined), false), QueuedCallbackLaneAdmission::Fenced,
         "its own provider claims nothing new, but the drain continues to other lanes");
     for owner in [Absent, Parked, Resuming] {
-        assert_eq!(queued_callback_lane_admission(Some(owner)),
+        assert_eq!(queued_callback_lane_admission(Some(owner), false),
             QueuedCallbackLaneAdmission::SettleFirst);
     }
 }
