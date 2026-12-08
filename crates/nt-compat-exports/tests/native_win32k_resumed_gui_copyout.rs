@@ -151,6 +151,8 @@ fn the_resume_reserves_the_gui_owner_and_hands_the_frame_over() {
         .expect("finish owns a resumed GUI copyout")
         .1;
     let arm = &arm[..arm.find("\n        ComponentPumpCompletion::").unwrap()];
+    assert!(arm.contains("retain_gui_copyout(row, origin, ticket, previous, pump, channel)"));
+    let arm = body(EXECUTE, "unsafe fn retain_gui_copyout(");
     assert!(arm.contains("win32k_glue::retain_resumed_gui_copyout("));
     assert!(arm.contains("ComponentSuspensionRuntimeOutcome::Parked"));
     assert!(arm.contains("component_terminal::retain_paused_pump("));

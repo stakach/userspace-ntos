@@ -475,11 +475,13 @@ fn receive_resume_consumes_settlement_before_parent_restore_and_never_replays_re
     let executor = syn::parse_file(RESUME).unwrap();
     let execute = audit(function(&executor, "run_receive"));
     assert!(
-        call_position(&execute, "begin_receive_restore")
+        call_position(&execute, "prepare_receive")
             < call_position(&execute, "resume_suspended_receive_component"),
         "the real child's sealed settlement authorizes the exact lane before native restoration"
     );
-    call_position(&execute, "settlement");
+    let prepare = audit(function(&executor, "prepare_receive"));
+    call_position(&prepare, "begin_receive_restore");
+    call_position(&prepare, "settlement");
     for forbidden in [
         "oldest_pending_snapshot",
         "timer_work_pending",
@@ -650,7 +652,11 @@ fn repeated_receive_uses_exact_scope_rearm_without_disabling_the_live_invocation
     assert!(resumed.variants.iter().any(|variant| variant == "Reparked"));
     let executor = syn::parse_file(RESUME).unwrap();
     call_position(
-        &audit(function(&executor, "run_receive")),
+        &audit(function(&executor, "finish_receive")),
+        "rearm_receive_reparked",
+    );
+    call_position(
+        &audit(function(&executor, "rearm_receive_reparked")),
         "rearm_receive_owned",
     );
     assert!(!RECEIVE.contains("hosted_receive_yield = false"),

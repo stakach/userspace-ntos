@@ -24,13 +24,25 @@ from pathlib import Path
 
 
 MAX_FRAME_BYTES = 8192
-# Whole-image budget (#703), measured on the CI-identical build of the #703 step 1 head
-# (nightly 0d885462f): largest 343,608 bytes (run_root_maintenance), top 16 together
-# 3,279,488 bytes. The margin is about 1 KiB on the largest frame and 4 KiB on the sum, for
-# compiler drift, not for new stack scratch. Lower both as large frames move off the stack.
+# Whole-image budget (#703), measured on the CI-identical build (nightly 0d885462f). Step 1
+# measured largest 343,608 bytes (run_root_maintenance) and top 16 together 3,279,488 bytes.
+# Step 2 moved the service-loop arm payloads into callee frames: largest 233,544 bytes
+# (run_ordinary_gui_copyout), top 16 together 2,603,072 bytes. The margin is about 1 KiB on
+# the largest frame and 4 KiB on the sum, for compiler drift, not for new stack scratch.
+# Lower both as large frames move off the stack.
 TOP_FRAMES = 16
-MAX_IMAGE_FRAME_BYTES = 0x54400
-TOP_FRAMES_SUM_BYTES = 802 * 4096
+MAX_IMAGE_FRAME_BYTES = 0x39400
+TOP_FRAMES_SUM_BYTES = 637 * 4096
+# The service-loop frames that held 1.1 MiB of the KVM 47996601776 chain (#703). Step 2
+# measured run_root_maintenance 51,880, drain_for 1,320, run_receive 44,088 and
+# finish_hosted_resume 17,336 bytes, down from 343,608, 337,416, 297,448 and 249,384.
+SERVICE_LOOP_FRAME_BYTES = 64 * 1024
+SERVICE_LOOP_FUNCTIONS = (
+    "ntos_executive::service_sec_image::component_resume::maintenance::run_root_maintenance",
+    "ntos_executive::service_sec_image::component_terminal::drain_for",
+    "ntos_executive::service_sec_image::component_resume::execute::run_receive",
+    "ntos_executive::service_sec_image::component_resume::execute::finish_hosted_resume",
+)
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40
 OWNER = "<ntos_executive::driver_launch::hosted_irq_broker::forwarded_irps::ForwardedIrpOwners>::"
@@ -176,6 +188,21 @@ def check_image_budget(frames, top=TOP_FRAMES, max_frame=MAX_IMAGE_FRAME_BYTES,
     return failures
 
 
+def check_named_budget(frames, functions=SERVICE_LOOP_FUNCTIONS,
+                       budget=SERVICE_LOOP_FRAME_BYTES):
+    """Return the failures of named functions over `budget`, or absent from the image."""
+    failures = []
+    for function in functions:
+        size = frames.get(function)
+        if size is None:
+            failures.append(f"{function} is not in the image; update the gate with its new name")
+            continue
+        print(f"native service-loop frame: {size} bytes {function}; budget={budget} bytes")
+        if size > budget:
+            failures.append(f"{function} frame {size} bytes exceeds {budget}")
+    return failures
+
+
 def measure_image(elf, objdump):
     with subprocess.Popen([objdump, "-d", "-C", str(elf)], stdout=subprocess.PIPE,
                           text=True) as listing:
@@ -203,9 +230,10 @@ def main():
         total = sum(frames[function] for function in chain)
         print(f"native {name} chain={total} bytes; budget={MAX_FRAME_BYTES} bytes")
         failed |= total > MAX_FRAME_BYTES
+    image = measure_image(args.elf, objdump)
     image_failures = check_image_budget(
-        measure_image(args.elf, objdump), max_frame=args.max_image_frame,
-        top_sum=args.top_frames_sum)
+        image, max_frame=args.max_image_frame, top_sum=args.top_frames_sum)
+    image_failures += check_named_budget(image)
     for failure in image_failures:
         print(f"native image frame budget: {failure}")
     if failed:
