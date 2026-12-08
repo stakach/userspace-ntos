@@ -500,10 +500,13 @@ pub(crate) struct KernelJobCompletion {
     recipient: KernelJobRecipient,
 }
 
+/// Readiness of one acknowledged completion. The completion itself stays with its caller, which
+/// places it in its pending or failed owner, so the ~21 KiB recipient is not moved through the
+/// result (#703).
 pub(super) enum KernelJobInitialization {
     Complete(bool),
-    Pending(KernelJobCompletion, win32k_glue::Win32kBootstrapPending),
-    Failed(KernelJobCompletion),
+    Pending(win32k_glue::Win32kBootstrapPending),
+    Failed,
 }
 
 impl KernelJobCompletion {
@@ -515,7 +518,7 @@ impl KernelJobCompletion {
     }
 
     /// Readiness is the initiating bootstrap consumer's work, not a generic Reply effect.
-    pub(crate) unsafe fn initialize(mut self) -> KernelJobInitialization {
+    pub(crate) unsafe fn initialize(&mut self) -> KernelJobInitialization {
         let recipient = &mut self.recipient;
         let executive_result = match &recipient.destination {
             KernelJobDestination::Executive(result) => Some(result.clone()),
@@ -545,30 +548,27 @@ impl KernelJobCompletion {
         match win32k_glue::initialize_win32k_bootstrap_lane(channel.pml4) {
             win32k_glue::Win32kBootstrapStartup::Ready => {}
             win32k_glue::Win32kBootstrapStartup::Pending(ticket) => {
-                return KernelJobInitialization::Pending(self, ticket);
+                return KernelJobInitialization::Pending(ticket);
             }
             win32k_glue::Win32kBootstrapStartup::Failed => {
-                return KernelJobInitialization::Failed(self);
+                return KernelJobInitialization::Failed;
             }
         }
         report_win32k_bootstrap_display();
         KernelJobInitialization::Complete(true)
     }
 
-    pub(crate) unsafe fn resume(
-        self,
+    /// Resume a pending bootstrap lane. The retained completion stays where its owner keeps
+    /// it; only the startup result is returned, so the ~21 KiB recipient is never moved
+    /// through the resume (#703).
+    pub(crate) unsafe fn resume_startup(
         pending: win32k_glue::Win32kBootstrapPending,
-    ) -> KernelJobInitialization {
-        match win32k_glue::resume_win32k_bootstrap_lane(pending) {
-            win32k_glue::Win32kBootstrapStartup::Ready => {
-                report_win32k_bootstrap_display();
-                KernelJobInitialization::Complete(true)
-            }
-            win32k_glue::Win32kBootstrapStartup::Pending(ticket) => {
-                KernelJobInitialization::Pending(self, ticket)
-            }
-            win32k_glue::Win32kBootstrapStartup::Failed => KernelJobInitialization::Failed(self),
+    ) -> win32k_glue::Win32kBootstrapStartup {
+        let startup = win32k_glue::resume_win32k_bootstrap_lane(pending);
+        if matches!(startup, win32k_glue::Win32kBootstrapStartup::Ready) {
+            report_win32k_bootstrap_display();
         }
+        startup
     }
 }
 

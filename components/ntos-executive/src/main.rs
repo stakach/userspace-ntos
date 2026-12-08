@@ -1610,6 +1610,25 @@ pub(crate) unsafe fn process_committed_mapping_snapshot(
     process_committed_mapping_table(pi as usize).copied()
 }
 
+/// A durable heap copy of one process's committed-range table, for a prepared replacement
+/// that moves through several frames before it is committed. The table is ~24.5 KiB, so it
+/// is never carried by value (#703). The copy is allocated fallibly before any effect.
+pub(crate) unsafe fn process_committed_mapping_prepared_copy(
+    pi: u64,
+) -> Result<Box<nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>>, u32> {
+    type Table = nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>;
+    let table = process_committed_mapping_table(pi as usize)
+        .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    // A prepared spawn commitment outlives the transient scope that prepared it.
+    let _durable = allocator::enter_durable();
+    let pointer = alloc(core::alloc::Layout::new::<Table>()).cast::<Table>();
+    if pointer.is_null() {
+        return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
+    }
+    core::ptr::copy_nonoverlapping(table, pointer, 1);
+    Ok(Box::from_raw(pointer))
+}
+
 pub(crate) unsafe fn process_committed_mapping_commit_bytes(pi: u64) -> Option<u64> {
     process_committed_mapping_table(pi as usize)
         .map(|table| table.process_commit_bytes_with_private_pages(process_private_backing_pages(pi)))
@@ -1637,12 +1656,12 @@ pub(crate) unsafe fn process_committed_allocation_commit_bytes(
 
 pub(crate) unsafe fn process_committed_mapping_replace(
     pi: u64,
-    replacement: nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
+    replacement: &nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
 ) -> bool {
     let Some(table) = process_committed_mapping_table_mut(pi as usize) else {
         return false;
     };
-    *table = replacement;
+    *table = *replacement;
     note_high_water(&VM_COMMITTED_MAPPING_HW, table.range_count() as u64);
     true
 }

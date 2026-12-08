@@ -106,6 +106,14 @@ class NativeImageFrameBudgetTests(unittest.TestCase):
         frames = {"run_ordinary_gui_copyout": 233_544, "rest_of_top_16": 2_603_072 - 233_544}
         self.assertEqual(len(check_image_budget(frames)), 2)
 
+    def test_the_step3_image_fails_the_ratcheted_sum(self):
+        # RED: the #703 step 3 image kept its largest frame but summed 1,304,800 bytes.
+        rest = [80_428] * 14 + [1_304_800 - 98_376 - 14 * 80_428]
+        frames = {"nt_privilege_check": 98_376} | {f"top_{i}": size for i, size in enumerate(rest)}
+        failures = check_image_budget(frames)
+        self.assertEqual(len(failures), 1)
+        self.assertGreater(1_304_800, TOP_FRAMES_SUM_BYTES)
+
     def test_a_new_large_frame_entering_the_top_fails_the_sum(self):
         frames = image_frames(IMAGE_LISTING.splitlines(True))
         frames["new::scratch_buffer_on_stack"] = 0x8000
@@ -118,10 +126,16 @@ class ServiceLoopFrameBudgetTests(unittest.TestCase):
     # #703 step 1 measured these frames on the CI-identical build of the faulting image.
     STEP1_FRAMES = dict(zip(SERVICE_LOOP_FUNCTIONS, (343_608, 337_416, 297_448, 249_384)))
     # #703 step 2 left these in-loop frames over the budget; the rest of the list was within.
-    STEP2_FRAMES = dict(zip(SERVICE_LOOP_FUNCTIONS, (
+    STEP2_FRAMES = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 0x1000) | dict(zip(SERVICE_LOOP_FUNCTIONS, (
         51_880, 1_320, 44_088, 17_336, 233_544, 174_584, 176_008, 136_744, 122_936, 86_296,
         146_744, 119_880, 103_704, 219_064, 232_072,
     )))
+    # #703 step 3 left these loop-reachable frames over the budget (initialize_accepted_completion
+    # did not exist yet; its work was inlined into deliver).
+    STEP3_FRAMES = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 0x1000) | dict(zip(
+        SERVICE_LOOP_FUNCTIONS[15:],
+        (86_120, 0x1000, 76_808, 75_640, 69_496, 66_920, 66_296),
+    ))
 
     def test_the_step1_service_loop_frames_fail_the_budget(self):
         # RED: every frame of the KVM 47996601776 chain is over the per-function budget.
@@ -135,6 +149,13 @@ class ServiceLoopFrameBudgetTests(unittest.TestCase):
         failures = check_named_budget(self.STEP2_FRAMES)
         self.assertEqual(len(failures), 11)
         self.assertIn("run_ordinary_gui_copyout frame 233544 bytes exceeds 65536", failures[0])
+
+    def test_the_step3_service_loop_frames_fail_the_budget(self):
+        # RED: the six loop-reachable step 3 frames over 64 KiB.
+        failures = check_named_budget(self.STEP3_FRAMES)
+        self.assertEqual(len(failures), 6)
+        self.assertIn("CompletionDeliveryPass>::deliver frame 86120 bytes exceeds 65536",
+                      failures[0])
 
     def test_frames_within_the_budget_pass(self):
         frames = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 64 * 1024)

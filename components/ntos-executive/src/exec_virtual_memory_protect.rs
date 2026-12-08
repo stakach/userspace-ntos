@@ -214,7 +214,7 @@ impl ExecNtHandler {
                 Err(status) => return status,
             };
             assert!(
-                process_committed_mapping_replace(target_pi as u64, *after_committed),
+                process_committed_mapping_replace(target_pi as u64, after_committed),
                 "validated process mapping table remains present through protection publication"
             );
             commit_transition_protection(transition);
