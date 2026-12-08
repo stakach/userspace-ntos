@@ -104,6 +104,7 @@ members = [
     "crates/nt-syscall-abi",
     "crates/nt-ntdll-layout",
     "crates/nt-executive-layout",
+    "crates/nt-stack-diagnostics",
     "crates/nt-printf",
     "crates/nt-ntdll",
     "crates/nt-unwind",
