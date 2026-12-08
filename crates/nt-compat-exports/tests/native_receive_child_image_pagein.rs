@@ -127,7 +127,8 @@ fn root_admits_only_notifications_while_the_child_reply_is_owned() {
     let action = maintenance.find("receive_child_root_action").expect("root action");
     let service = maintenance.find("receive_child_pagein::service_notification")
         .expect("restricted notification service");
-    let ordinary = maintenance.find("admit_hosted_thread_ingress").expect("selected child");
+    // The selected child is admitted by the pending-child arrival handler (#710).
+    let ordinary = maintenance.find("pending_receive_child_arrival").expect("selected child");
     assert!(action < service && service < ordinary);
 
     for wrapper in ["pub(super) unsafe fn receive(", "pub(super) unsafe fn reply_receive("] {

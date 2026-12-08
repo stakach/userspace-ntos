@@ -42,8 +42,8 @@ unsafe fn admit_parked_turn_call(
 }
 
 /// The stop a settlement that cannot park records, named for the owner whose settlement it
-/// is (#382 S2). Only a queued callback parks an awaited local child or a retryable restore;
-/// a File or CONNECT pump's own is a stop until its containment (#382 S3).
+/// is (#382 S2). A queued callback's awaited child or restore without its exact selector
+/// permit has lost its identity; every other stop is a Blocked settlement.
 fn unsettled_stop(owner: nt_driver_start::ParkedTurn, settlement: ConnectPumpSettlement) -> &'static [u8] {
     use nt_driver_start::ParkedTurn as Owner;
     use ConnectPumpSettlement as S;
@@ -51,21 +51,19 @@ fn unsettled_stop(owner: nt_driver_start::ParkedTurn, settlement: ConnectPumpSet
         (Owner::QueuedCallback, S::AwaitingLocalChild | S::RetryableRestore) =>
             b"queued-callback-owner",
         (Owner::QueuedCallback, _) => b"queued-callback-unsettled",
-        (Owner::FilePump, S::AwaitingLocalChild) => b"file-pump-local-child",
-        (Owner::FilePump, S::RetryableRestore) => b"file-pump-restore-retry",
         (Owner::FilePump, _) => b"file-pump-unsettled",
-        (Owner::ConnectPump, S::AwaitingLocalChild) => b"connect-pump-local-child",
-        (Owner::ConnectPump, S::RetryableRestore) => b"connect-pump-restore-retry",
         (Owner::ConnectPump, _) => b"connect-pump-unsettled",
         (Owner::AddDevice, _) => b"add-device-unsettled",
     }
 }
 
-/// A root settlement that did not settle (#382 S2). A retained owner, or a queued callback's
-/// awaited local child or retryable restore, still holds its Reply and waits for its next root
-/// event, so the pass parks on that event and lets through only a Call the held owner admits.
-/// No later provider enters in this pass. `owner` names the settlement; a refusal stops the
-/// loop under that owner's reason.
+/// A root settlement that did not settle (#382 S2). A retained owner, or an awaited local child
+/// or retryable restore, still holds its Reply and waits for its next root event, so the pass
+/// parks on that event and lets through only a Call the held owner admits. A queued callback
+/// parks its own under its exact selector permit; a File or CONNECT pump's own parks as a held
+/// owner, whose receive compares the child decision's inputs (#382 S3d). No later provider
+/// enters in this pass. `owner` names the settlement; a refusal stops the loop under that
+/// owner's reason.
 #[track_caller]
 unsafe fn park_unsettled(
     lp: &mut LoopState<'_>,
@@ -80,10 +78,16 @@ unsafe fn park_unsettled(
         ConnectPumpSettlement::Retained => wait_retained_settlement(
             &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
         ),
-        // Only the queued callback that owns it parks this; any other owner's is its own stop.
+        // The queued callback that owns it parks it under its exact selector permit.
         ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore
             if ParkedRootQueuedCallbackPermit::retained().is_some() =>
             park_queued_callback_root_receive(
+                &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
+            ),
+        // A pump's own holds only its own row: it waits as a held owner.
+        ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore
+            if owner.parks_own_child() =>
+            wait_retained_settlement(
                 &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
             ),
         ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore
@@ -1583,17 +1587,7 @@ pub(super) unsafe fn maintain(
     // This delivery still owns its Reply and captured message. An outer resume can select
     // a different Receive child, so leave that work to a boundary without this ingress.
     } else if let Some(action) = crate::native_image_pagein_work::receive_child_root_action(
-        &mut *nt_handler, nt_dispatcher,
-        if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
-            nt_user_host::receive_child_pagein::ReceiveChildRootEvent::Notification
-        } else if hosted_ingress_binding(lp.msg.badge).is_some_and(|binding|
-            crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_is_current(
-                binding, local().reply_main_slot.load(Ordering::Relaxed)))
-        {
-            nt_user_host::receive_child_pagein::ReceiveChildRootEvent::SelectedChild
-        } else {
-            nt_user_host::receive_child_pagein::ReceiveChildRootEvent::Unrelated
-        },
+        &mut *nt_handler, nt_dispatcher, receive_child_root_event(&lp.msg),
     ) {
         // An owned page-in holds the child's Reply while its parent stays held. Only storage
         // completion and that exact row may run until the child's settlement boundary.
@@ -1660,11 +1654,8 @@ pub(super) unsafe fn maintain(
         (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
         return ControlFlow::Break(Turn::Next);
     } else {
-        ingress = Some(nt_handler.admit_hosted_thread_ingress(lp.msg.badge)
-            .expect("selected Receive child retains its current ingress binding"));
-        assert!(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_is_current(
-            ingress.as_ref().unwrap().binding(), local().reply_main_slot.load(Ordering::Relaxed),
-        ), "only the exact selected Receive child may run while its parent is held");
+        // Provider work above can select the child after this turn's event was received (#710).
+        ingress = Some(lp.pending_receive_child_arrival(rescan)?);
     }
     ControlFlow::Continue((ingress, native_ingress_request))
 }
