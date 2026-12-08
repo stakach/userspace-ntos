@@ -1,0 +1,190 @@
+//! A Hook source whose File pump row blocked holds that row's quarantined pump (#382 S3b). No
+//! redrive can advance it, so it must not report a returned pump ready: the root's File
+//! settlement would return Retained for it forever and park on it with nothing to wake it.
+//! Compile the production Hook readiness predicate against controlled sources.
+
+use std::process::Command;
+
+const HOOK: &str = include_str!("../../../components/ntos-executive/src/hosted_input_hook_live.rs");
+
+struct FixtureDirectory(std::path::PathBuf);
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_blocked_hook_pump_is_not_a_returned_pump_the_root_can_redrive() {
+    let predicates = HOOK
+        .split_once("\nfn returned_hook_state(")
+        .expect("Hook pump state")
+        .1
+        .split_once("\n/// A consumed File terminal is still owned")
+        .expect("Hook readiness boundary")
+        .0;
+    let source = format!(
+        "{SUPPORT}\nmod native {{\nuse super::*;\npub(super) fn returned_hook_state({}\n}}\n\
+         use native::*;\n{CASES}",
+        predicates.replace("\nfn ", "\npub(super) fn ")
+    );
+    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+        "nt-hook-blocked-source-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let input = directory.0.join("fixture.rs");
+    let binary = directory.0.join("fixture-tests");
+    std::fs::write(&input, source).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "Hook readiness fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&binary)
+        .arg("--test-threads=1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "Hook readiness regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+const SUPPORT: &str = r#"
+use std::cell::RefCell;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrpId(pub u64);
+type ExternalFileIrpPumpKey = u64;
+mod nt_io_manager { pub type DeviceId = u64; }
+mod nt_status {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct NtStatus(pub i32);
+    impl NtStatus { pub const INVALID_HANDLE: Self = Self(0xC000_0008u32 as i32); }
+}
+pub mod hosted_file_owners {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HookPumpState { Suspended, Returned, Pending, Blocked }
+    pub fn hook_pump_state(_: super::IrpId, _: u64, _: u64, _: u64)
+        -> Result<HookPumpState, super::nt_status::NtStatus>
+    {
+        super::STATE.with(|state| *state.borrow())
+    }
+}
+thread_local! {
+    static STATE: RefCell<Result<hosted_file_owners::HookPumpState, nt_status::NtStatus>> =
+        RefCell::new(Ok(hosted_file_owners::HookPumpState::Suspended));
+}
+pub struct Device(pub u64);
+impl Device { pub fn device_id(&self) -> u64 { self.0 } }
+pub struct Registration(pub u64);
+impl Registration { pub fn device_id(&self) -> u64 { self.0 } }
+pub struct Source(pub u64);
+impl Source { pub fn class_target_registration(&self) -> Registration { Registration(self.0) } }
+pub struct ClassSource {
+    pub file_owner_row_id: Option<u64>, pub unowned_yield: Option<()>,
+    pub pump_return_consumed: bool, pub published: bool,
+    pub pending: Option<IrpId>, pub pump_key: Option<u64>, pub owner_id: u64,
+    pub port_device: Device,
+}
+pub struct PortSource {
+    pub file_owner_row_id: Option<u64>, pub unowned_yield: Option<()>,
+    pub pump_return_consumed: bool, pub published: bool,
+    pub pending: Option<IrpId>, pub pump_key: Option<u64>, pub owner_id: u64,
+    pub source: Source,
+}
+static mut CLASS: Vec<Box<ClassSource>> = Vec::new();
+static mut PORT: Vec<Box<PortSource>> = Vec::new();
+pub fn class_sources() -> &'static mut Vec<Box<ClassSource>> {
+    unsafe { &mut *std::ptr::addr_of_mut!(CLASS) }
+}
+pub fn port_sources() -> &'static mut Vec<Box<PortSource>> {
+    unsafe { &mut *std::ptr::addr_of_mut!(PORT) }
+}
+"#;
+
+const CASES: &str = r#"
+use hosted_file_owners::HookPumpState;
+
+fn class(row: u64) -> Box<ClassSource> {
+    Box::new(ClassSource {
+        file_owner_row_id: Some(row), unowned_yield: None, pump_return_consumed: false,
+        published: false, pending: Some(IrpId(0x1000 + row)), pump_key: Some(41),
+        owner_id: 200 + row, port_device: Device(300 + row),
+    })
+}
+fn port(row: u64) -> Box<PortSource> {
+    Box::new(PortSource {
+        file_owner_row_id: Some(row), unowned_yield: None, pump_return_consumed: false,
+        published: false, pending: Some(IrpId(0x1000 + row)), pump_key: Some(41),
+        owner_id: 200 + row, source: Source(300 + row),
+    })
+}
+fn with_state(state: Result<HookPumpState, nt_status::NtStatus>) {
+    STATE.with(|cell| *cell.borrow_mut() = state);
+}
+
+#[test]
+fn a_blocked_class_or_port_hook_pump_is_not_ready() {
+    with_state(Ok(HookPumpState::Blocked));
+    *class_sources() = vec![class(27)];
+    port_sources().clear();
+    assert!(!returned_hook_pump_ready_after(0), "the class source's quarantined pump");
+    class_sources().clear();
+    *port_sources() = vec![port(27)];
+    assert!(!returned_hook_pump_ready_after(0), "the port source's quarantined pump");
+}
+
+#[test]
+fn a_returned_hook_pump_is_still_ready_above_its_floor_only() {
+    with_state(Ok(HookPumpState::Returned));
+    *class_sources() = vec![class(27)];
+    port_sources().clear();
+    assert!(returned_hook_pump_ready_after(0));
+    assert!(returned_hook_pump_ready_after(26));
+    assert!(!returned_hook_pump_ready_after(27));
+}
+
+#[test]
+fn suspended_and_pending_hook_pumps_are_not_ready() {
+    for state in [HookPumpState::Suspended, HookPumpState::Pending] {
+        with_state(Ok(state));
+        *class_sources() = vec![class(27)];
+        *port_sources() = vec![port(28)];
+        assert!(!returned_hook_pump_ready_after(0), "{state:?}");
+    }
+}
+
+#[test]
+fn a_consumed_unpublished_terminal_is_still_ready() {
+    with_state(Ok(HookPumpState::Blocked));
+    let mut source = class(27);
+    source.pump_return_consumed = true;
+    *class_sources() = vec![source];
+    port_sources().clear();
+    assert!(returned_hook_pump_ready_after(0));
+}
+
+#[test]
+fn a_lost_hook_pump_row_still_fences_as_before() {
+    with_state(Err(nt_status::NtStatus::INVALID_HANDLE));
+    *class_sources() = vec![class(27)];
+    port_sources().clear();
+    assert!(returned_hook_pump_ready_after(0), "a lost exact terminal still fences CONNECT");
+}
+"#;
