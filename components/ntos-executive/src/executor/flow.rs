@@ -513,9 +513,11 @@ pub(super) unsafe fn queued_child_yield_owns_dispatch(
 }
 
 /// A `Retained` settlement is an owner waiting on its own native completion (for example a hook
-/// File pump behind the lazy checkpoint's physical command). It is never a loop exit: the root
-/// waits for its next event with every retained turn kept, using the parking primitive of the
-/// turn that owns the root. Only a proven `Blocked` settlement may exit.
+/// File pump behind the lazy checkpoint's physical command). Local work with no completion is
+/// never `Retained`: a refused queued-callback terminal ACK quarantines its row (#652). It is
+/// never a loop exit: the root waits for its next event with every retained turn kept, using
+/// the parking primitive of the turn that owns the root. Only a proven `Blocked` settlement
+/// may exit.
 pub(super) unsafe fn wait_retained_settlement(
     msg: &mut Message,
     ingress: &mut Ingress,
