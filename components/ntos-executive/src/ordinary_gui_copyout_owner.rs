@@ -83,6 +83,15 @@ enum Slot {
 
 static mut ROWS: Vec<Option<Slot>> = Vec::new();
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static LANE_DISPATCH_FENCE_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: a retry whose recorded lane dispatch is no longer active is named, not silent.
+fn trace_lane_dispatch_fence(ticket: Ticket) {
+    if LANE_DISPATCH_FENCE_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[gui-copyout-retry] fence=lane-dispatch generation=");
+    print_hex_u64(ticket.generation);
+    print_str(b"\n");
+}
 
 /// Reserve the owner before the initial provider pump enters native effects. A returned GUI
 /// packet then transfers with no allocation; a non-GUI return releases this reservation.
@@ -597,6 +606,7 @@ pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<c
     if !(&*core::ptr::addr_of!(crate::service_sec_image::COMPONENT_SUSPENSIONS))
         .is_dispatch_identity_active(lane_dispatch)
     {
+        trace_lane_dispatch_fence(ticket);
         quarantine(ticket);
         clear_native_in_flight(ticket);
         return Err(nt_process::STATUS_INVALID_PARAMETER);

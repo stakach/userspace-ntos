@@ -45,10 +45,22 @@ static RESUME_GATE_TRACES: AtomicU64 = AtomicU64::new(0);
 static RESUME_ELIGIBILITY_TRACES: AtomicU64 = AtomicU64::new(0);
 static RESUME_SELECTION_TRACES: AtomicU64 = AtomicU64::new(0);
 static RESUME_PRECLAIM_TRACES: AtomicU64 = AtomicU64::new(0);
+/// Sampled separately for refused (0) and progressed (1) retries.
+static GUI_COPYOUT_RETRY_TRACES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn resume_trace_sample(counter: &AtomicU64) -> bool {
     let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
     count <= 16 || count.is_power_of_two()
+}
+
+/// #671: KVM evidence that a retained GUI copyout retry reached its frame or root Reply.
+fn trace_gui_copyout_retry(resumed: bool, generation: u64, progressed: bool) {
+    if !resume_trace_sample(&GUI_COPYOUT_RETRY_TRACES[progressed as usize]) { return; }
+    print_str(b"[gui-copyout-retry] origin=");
+    print_str(if resumed { b"resumed" } else { b"root" });
+    print_str(b" generation="); print_hex_u64(generation);
+    print_str(b" progressed="); print_hex_u64(progressed as u64);
+    print_str(b"\n");
 }
 
 fn trace_resume_frame(
@@ -925,11 +937,13 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         let _durable = allocator::enter_durable();
         win32k_glue::ordinary_gui_copyout_owner::defer_retry(ticket);
         // A resumed frame's row finishes that frame; an initial dispatch's row its root.
-        let progressed = if win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some() {
+        let resumed = win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some();
+        let progressed = if resumed {
             execute::resume_gui_copyout(handler, ticket).is_some()
         } else {
             super::run_ordinary_gui_copyout(ticket, handler)
         };
+        trace_gui_copyout_retry(resumed, ticket.generation(), progressed);
         if progressed {
             let _ = drain_terminals(handler);
         }
