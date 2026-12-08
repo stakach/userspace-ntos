@@ -112,6 +112,16 @@ impl ProviderLogicalCaller {
         Ok(())
     }
 
+    /// Whether this caller is exactly `binding`'s thread: slot, process generation, TID, badge
+    /// and TCB. A recycled TID or TCB under another process generation is a different caller.
+    pub fn names<R>(&self, binding: &ThreadBinding<R>) -> bool {
+        self.pi == binding.pi
+            && self.process == binding.process
+            && u64::from(self.thread.thread_id()) == binding.tid
+            && self.badge == binding.badge
+            && self.tcb == binding.tcb
+    }
+
     pub const fn pi(self) -> usize {
         self.pi
     }

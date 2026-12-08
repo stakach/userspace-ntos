@@ -50,7 +50,8 @@ pub(crate) use pending_dispatch::{
     SuspendedPumpSnapshot,
     restore_shared_resume_snapshot_effect, SharedResumeRestoreEffect, SharedResumeSnapshot,
     take_pending_lpc_wait_dispatch, take_pending_provider_wait_dispatch,
-    pending_yield_observation, fence_pending_yield,
+    pending_yield_observation, fence_pending_yield, peek_pending_yield_client,
+    pending_owner_epoch, advance_pending_owner_epoch,
     restore_pending_lpc_wait_dispatch, restore_pending_provider_wait_dispatch,
     LpcWaitPumpCompletion,
     PendingLpcWaitDispatch, PendingProviderWaitDispatch, ProviderWaitPumpCompletion, ProviderWaitResume,
@@ -8305,6 +8306,7 @@ unsafe fn publish_initial_receive(
             client, callback_token: None, arg_snapshot_len, arg_snapshot,
         },
     }));
+    advance_pending_owner_epoch();
 }
 
 #[inline(never)]
@@ -8354,6 +8356,7 @@ unsafe fn publish_initial_service_wait(
                 client, callback_token, arg_snapshot_len, arg_snapshot,
             },
         }));
+    advance_pending_owner_epoch();
 }
 
 #[inline(never)]
@@ -9044,6 +9047,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
                 }),
             );
             PROVIDER_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+            advance_pending_owner_epoch();
         }
         PumpPause::LpcWait => {
             let Some(request) = win32k_subsystem::capture_lpc_wait_request() else {
@@ -9076,6 +9080,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
                 }),
             );
             LPC_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+            advance_pending_owner_epoch();
         }
         // GUI copyout owners are published by the copyout path itself; the rest publish nothing.
         PumpPause::Completed | PumpPause::CaptureRefused | PumpPause::ServiceDeferred
