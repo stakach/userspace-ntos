@@ -84,6 +84,19 @@ enum Slot {
 static mut ROWS: Vec<Option<Slot>> = Vec::new();
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static LANE_DISPATCH_FENCE_TRACES: AtomicU64 = AtomicU64::new(0);
+/// Advances whenever a retained row is published or settled. A suspended initial callout
+/// whose own row is absent waits on it instead of re-evaluating every root pass.
+static ROW_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn advance_row_epoch() { ROW_EPOCH.fetch_add(1, Ordering::Relaxed); }
+
+pub(crate) fn row_epoch() -> u64 { ROW_EPOCH.load(Ordering::Relaxed) }
+
+/// The single settle point for a retained row.
+unsafe fn release_row(ticket: Ticket) {
+    (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
+    advance_row_epoch();
+}
 
 /// #671: a retry whose recorded lane dispatch is no longer active is named, not silent.
 fn trace_lane_dispatch_fence(ticket: Ticket) {
@@ -238,6 +251,7 @@ unsafe fn retain(
         terminal: None,
         due_at: monotonic_time_100ns(),
     }));
+    advance_row_epoch();
     true
 }
 
@@ -345,7 +359,7 @@ pub(crate) unsafe fn retire_terminal(ticket: Ticket) -> bool {
     let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
         .get(ticket.index).and_then(Option::as_ref) else { return false; };
     if !exact(row, ticket) || row.terminal.is_none() || row.native_in_flight { return false; }
-    (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
+    release_row(ticket);
     true
 }
 
@@ -359,7 +373,7 @@ pub(crate) unsafe fn retire_transferred_wait(ticket: Ticket) -> bool {
     {
         return false;
     }
-    (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
+    release_row(ticket);
     true
 }
 
@@ -469,7 +483,7 @@ pub(crate) unsafe fn retire_resumed(ticket: Ticket) -> bool {
     {
         return false;
     }
-    (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
+    release_row(ticket);
     true
 }
 
@@ -477,6 +491,22 @@ pub(crate) unsafe fn next_unparked() -> Option<Ticket> {
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, slot)| {
         let Slot::Retained(row) = slot.as_ref()? else { return None; };
         (!row.origin.attached()).then_some(Ticket { index, generation: row.generation })
+    })
+}
+
+/// The first unattached row that belongs to this suspended initial callout's target thread.
+/// Rows of other threads are skipped: they never receive or block this source Reply.
+pub(crate) unsafe fn next_unparked_for(
+    origin: nt_user_host::process_create_callout::InitialThreadReplyOrigin<HostedThreadRole>,
+) -> Option<(Ticket, nt_user_host::process_create_callout::InitialGuiRow)> {
+    use nt_user_host::process_create_callout::{initial_gui_row, InitialGuiRow};
+    (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, slot)| {
+        let Slot::Retained(row) = slot.as_ref()? else { return None; };
+        if row.origin.attached() { return None; }
+        match initial_gui_row(origin, row.snapshot.client.logical_caller, row.snapshot.callback_token) {
+            InitialGuiRow::Foreign => None,
+            own => Some((Ticket { index, generation: row.generation }, own)),
+        }
     })
 }
 

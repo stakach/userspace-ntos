@@ -42,12 +42,54 @@ fn root_admission_accepts_only_the_exact_live_outer_callback() {
 }
 
 #[test]
-fn the_initial_thread_destination_keeps_its_refusal() {
+fn the_initial_thread_destination_selects_only_its_own_target_row() {
     let initial = body(
         SERVICE,
         "pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(",
     );
-    assert!(initial.contains("if pending.callback_token.is_some() || pending.pump.reply_cap == 0"));
+    // Another thread's unattached row must never receive this callout's source Reply.
+    assert!(!initial.contains("ordinary_gui_copyout_owner::next_unparked()"));
+    assert!(initial.contains("ordinary_gui_copyout_owner::next_unparked_for(origin)"));
+    assert!(initial.contains("InitialGuiRow::OwnInCallback"));
+    assert!(initial.contains("b\"initial-gui-callback-token\""));
+    for refusal in [b"initial-gui-owner-absent".as_slice(), b"initial-gui-reply", b"initial-gui-attach"] {
+        let name = core::str::from_utf8(refusal).unwrap();
+        assert!(initial.contains(&format!("b\"{name}\"")), "{name}");
+    }
+    // The target's initial thread owns no callback: there is no outer token to park under.
+    assert!(!initial.contains("prepare_exact_hosted"));
+    // A foreign row never blocks; a missing own row waits for one GUI row change.
+    assert!(initial.contains("AwaitOwnGuiRow"));
+    let select = flat(body(OWNER, "pub(crate) unsafe fn next_unparked_for("));
+    assert!(select.contains("initial_gui_row(origin, row.snapshot.client.logical_caller, row.snapshot.callback_token)"));
+}
+
+#[test]
+fn the_gui_row_wake_epoch_advances_on_every_publish_and_settle() {
+    let retain = body(OWNER, "unsafe fn retain(\n");
+    assert!(retain.contains("advance_row_epoch()"));
+    for settle in [
+        "pub(crate) unsafe fn retire_terminal(",
+        "pub(crate) unsafe fn retire_transferred_wait(",
+        "pub(crate) unsafe fn retire_resumed(",
+    ] {
+        let settle_body = body(OWNER, settle);
+        assert!(settle_body.contains("release_row(ticket)"), "{settle}");
+        assert!(!settle_body.contains("[ticket.index] = None"), "{settle}");
+    }
+    assert!(body(OWNER, "unsafe fn release_row(").contains("advance_row_epoch()"));
+    let creation = include_str!("../../../components/ntos-executive/src/initial_thread_creation.rs");
+    let redrive = flat(body(creation, "pub(crate) unsafe fn redrive_retry_no_effect("));
+    assert!(redrive.contains("ordinary_gui_copyout_owner::row_epoch()"));
+    assert!(redrive.contains("RetainedInitialCalloutHandoff::AwaitOwnGuiRow(epoch) => RetryPhase::AwaitingGuiRow(epoch)"));
+}
+
+#[test]
+fn the_root_gui_retry_trace_names_its_destination() {
+    let resume = include_str!("../../../components/ntos-executive/src/component_resume.rs");
+    assert!(resume.contains("b\"root-initial\""));
+    assert!(resume.contains("b\"root-win32k\""));
+    assert!(!resume.contains("b\"root\" }"));
 }
 
 #[test]

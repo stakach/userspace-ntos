@@ -67,7 +67,7 @@ fn each_gui_copyout_retry_reports_its_outcome() {
         .find("if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry()")
         .expect("retry hook")..];
     let hook = &hook[..hook.find("\n    }\n").unwrap()];
-    assert!(hook.contains("trace_gui_copyout_retry(resumed, ticket.generation(), progressed);"));
+    assert!(hook.contains("trace_gui_copyout_retry(origin, ticket.generation(), progressed);"));
     let trace = body(RESUME, "fn trace_gui_copyout_retry(");
     assert!(trace.contains("[gui-copyout-retry] origin="));
     assert!(trace.contains(" progressed="));

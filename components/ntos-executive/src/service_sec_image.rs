@@ -2847,7 +2847,20 @@ unsafe fn admit_pending_nested_restore_dispatch(
 pub(crate) enum RetainedInitialCalloutHandoff {
     Accepted,
     RetryNoEffect,
+    /// No owner for this callout is retained yet. Redrive after the GUI copyout row epoch
+    /// moves past the observed value; foreign rows never block it.
+    AwaitOwnGuiRow(u64),
     Retained,
+}
+
+static INITIAL_GUI_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: bounded receipt for each initial-thread GUI copyout handoff outcome.
+fn trace_initial_gui(stage: &'static [u8], detail: u64) {
+    if INITIAL_GUI_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[initial-gui-handoff] stage="); print_str(stage);
+    print_str(b" detail="); print_hex_u64(detail);
+    print_str(b"\n");
 }
 
 /// A retained initial syscall can run inside an active redirected callback. Its wait inherits
@@ -2876,18 +2889,35 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
         || win32k_glue::pending_root_maintenance_dispatch_is_some()
     { return RetryNoEffect; }
     let destination = HostedContinuationDestination::InitialThread(origin);
-    if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_unparked() {
+    // Observe the epoch before selection: a row published after this read redrives again.
+    let gui_row_epoch = win32k_glue::ordinary_gui_copyout_owner::row_epoch();
+    if let Some((ticket, row)) =
+        win32k_glue::ordinary_gui_copyout_owner::next_unparked_for(origin)
+    {
+        use nt_user_host::process_create_callout::InitialGuiRow;
+        let generation = ticket.generation();
+        if row == InitialGuiRow::OwnInCallback {
+            trace_initial_gui(b"initial-gui-callback-token", generation);
+            return Retained;
+        }
         let Some(pending) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
+            trace_initial_gui(b"initial-gui-owner-absent", generation);
             return Retained;
         };
-        if pending.callback_token.is_some() || pending.pump.reply_cap == 0
+        if pending.pump.reply_cap == 0
             || !win32k_glue::win32k_client_context_is_admitted(pending.client)
-        { return Retained; }
-        return if win32k_glue::ordinary_gui_copyout_owner::attach_root(
+        {
+            trace_initial_gui(b"initial-gui-reply", generation);
+            return Retained;
+        }
+        if !(win32k_glue::ordinary_gui_copyout_owner::attach_root(
             ticket, reply_cap, destination,
-        ) && win32k_glue::ordinary_gui_copyout_owner::mark_root_parked(ticket, reply_cap) {
-            Accepted
-        } else { Retained };
+        ) && win32k_glue::ordinary_gui_copyout_owner::mark_root_parked(ticket, reply_cap)) {
+            trace_initial_gui(b"initial-gui-attach", generation);
+            return Retained;
+        }
+        trace_initial_gui(b"accepted", generation);
+        return Accepted;
     }
     if let Some(pending) = win32k_glue::take_pending_receive_dispatch() {
         let Some(transfer) = retained_initial_callback_transfer(
@@ -2983,7 +3013,8 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
             RetainedWaitAdmission::Indeterminate => Retained,
         };
     }
-    Retained
+    trace_initial_gui(b"await-own-row", gui_row_epoch);
+    AwaitOwnGuiRow(gui_row_epoch)
 }
 
 /// A returned physical reply effect is never replayed when its receipt is uncertain.

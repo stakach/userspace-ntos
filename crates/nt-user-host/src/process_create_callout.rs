@@ -1,6 +1,7 @@
 //! Exact ownership for a provider process-create callout before the initial user loader.
 
 use crate::process_identity::ProcessIdentity;
+use crate::provider_logical_caller::ProviderLogicalCaller;
 use crate::hosted_return_target::HostedReturnTarget;
 use crate::thread_binding::ThreadBinding;
 
@@ -41,6 +42,9 @@ pub enum InitialReplyRetryPhase {
     Cancelling(u32),
     Finishing,
     SuspendedTransfer,
+    /// The suspended callout's own GUI copyout row is not retained yet. Redrive only after the
+    /// GUI row wake epoch moves past this value, so each publish or settle re-evaluates once.
+    AwaitingGuiRow(u64),
     Replying(u32),
     ReplyUncertain,
     Transferred,
@@ -91,9 +95,14 @@ impl<R: Copy + Eq> InitialReplyRetry<R> {
     }
     pub fn can_redrive_while(
         &self, source: ThreadBinding<R>, target: ThreadBinding<R>, shared_page_busy: bool,
+        gui_row_epoch: u64,
     ) -> bool {
         self.can_redrive(source, target)
-            && (!shared_page_busy || self.phase != InitialReplyRetryPhase::AwaitingPage)
+            && match self.phase {
+                InitialReplyRetryPhase::AwaitingPage => !shared_page_busy,
+                InitialReplyRetryPhase::AwaitingGuiRow(seen) => gui_row_epoch != seen,
+                _ => true,
+            }
     }
     /// The root selector was rotated before this marker can be consumed. It cannot be taken
     /// twice, even if the same source process calls again on a recycled thread identifier.
@@ -108,11 +117,38 @@ impl<R: Copy + Eq> InitialReplyRetry<R> {
             (AwaitingPage, AwaitingPage | Cancelling(_) | Finishing | SuspendedTransfer | ReplyUncertain)
             | (Cancelling(_), Cancelling(_) | Replying(_) | ReplyUncertain)
             | (Finishing, Finishing | Replying(_) | ReplyUncertain)
-            | (SuspendedTransfer, SuspendedTransfer | Transferred | ReplyUncertain)
+            | (SuspendedTransfer | AwaitingGuiRow(_),
+                SuspendedTransfer | AwaitingGuiRow(_) | Transferred | ReplyUncertain)
             | (Replying(_), Complete | ReplyUncertain)
             | (ReplyUncertain, ReplyUncertain));
         if valid { self.phase = next; }
         valid
+    }
+}
+
+/// Which retained GUI copyout row a suspended initial-thread callout may take. Only a row whose
+/// logical caller is exactly the dormant target thread can carry the source Reply; any other
+/// row is irrelevant to this callout and never blocks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialGuiRow {
+    Own,
+    Foreign,
+    /// The target's initial thread has never entered user mode, so it cannot own a callback.
+    /// Its row inside one is an invariant break, fenced rather than parked under a token.
+    OwnInCallback,
+}
+
+pub fn initial_gui_row<R: Copy + Eq>(
+    origin: InitialThreadReplyOrigin<R>,
+    caller: Option<ProviderLogicalCaller>,
+    callback_token: Option<u64>,
+) -> InitialGuiRow {
+    match caller {
+        Some(caller) if caller.names(&origin.target) => match callback_token {
+            None => InitialGuiRow::Own,
+            Some(_) => InitialGuiRow::OwnInCallback,
+        },
+        _ => InitialGuiRow::Foreign,
     }
 }
 
@@ -325,14 +361,14 @@ mod tests {
         let origin = reply_origin();
         let mut retry = InitialReplyRetry::new(origin, 41).unwrap();
         assert!(retry.take_root_transfer(origin.source()));
-        assert!(!retry.can_redrive_while(origin.source(), origin.target(), true));
+        assert!(!retry.can_redrive_while(origin.source(), origin.target(), true, 0));
         assert!(retry.transition(InitialReplyRetryPhase::SuspendedTransfer));
-        assert!(retry.can_redrive_while(origin.source(), origin.target(), true),
+        assert!(retry.can_redrive_while(origin.source(), origin.target(), true, 0),
             "a captured pending wait must still transfer while its page owner is active");
         let mut finishing = InitialReplyRetry::new(origin, 42).unwrap();
         assert!(finishing.take_root_transfer(origin.source()));
         assert!(finishing.transition(InitialReplyRetryPhase::Finishing));
-        assert!(finishing.can_redrive_while(origin.source(), origin.target(), true));
+        assert!(finishing.can_redrive_while(origin.source(), origin.target(), true, 0));
     }
 
     #[test]
@@ -343,7 +379,7 @@ mod tests {
         assert_eq!(retry.phase(), InitialReplyRetryPhase::Cancelling(status));
         assert!(!retry.can_redrive(origin.source(), origin.target()));
         assert!(retry.take_root_transfer(origin.source()));
-        assert!(retry.can_redrive_while(origin.source(), origin.target(), true));
+        assert!(retry.can_redrive_while(origin.source(), origin.target(), true, 0));
         assert!(retry.transition(InitialReplyRetryPhase::Cancelling(status)),
             "failed cleanup keeps the exact Reply and reservation pending");
         assert_eq!(retry.reply_cap(), 41);
@@ -562,5 +598,88 @@ mod tests {
         assert_eq!(callout.resolve_suspended(
             target.pi, target.process, CalloutResult::Returned(0),
         ), Err(ProcessCreateCalloutError::InvalidPhase));
+    }
+
+    /// The dormant target thread of `reply_origin`, as a ProcessManager-admitted caller, plus a
+    /// sibling thread of the same process whose GUI row is foreign to this callout.
+    fn gui_callers() -> (InitialThreadReplyOrigin<u8>, ProviderLogicalCaller, ProviderLogicalCaller) {
+        let mut pm = nt_process::ProcessManager::new();
+        let pid = pm.create_process("gui-target", None, None);
+        let tid = pm.create_thread(pid, 0x5000, 0, false).unwrap();
+        let sibling = pm.create_thread(pid, 0x6000, 0, false).unwrap();
+        let identity = ProcessIdentity { pid, generation: ProcessGeneration::Hosted(20) };
+        let target = ThreadBinding {
+            pi: 8, process: identity, tid: u64::from(tid), badge: 29,
+            role: 0, tcb: 0x2000, reservations: None,
+        };
+        let origin = InitialThreadReplyOrigin::new(reply_origin().source(), target).unwrap();
+        let own = ProviderLogicalCaller::capture(target, pm.thread_lifetime(tid).unwrap()).unwrap();
+        let foreign = ProviderLogicalCaller::capture(
+            ThreadBinding { tid: u64::from(sibling), badge: 31, tcb: 0x3000, ..target },
+            pm.thread_lifetime(sibling).unwrap(),
+        ).unwrap();
+        (origin, own, foreign)
+    }
+
+    #[test]
+    fn an_initial_callout_selects_only_its_own_target_gui_row() {
+        let (origin, own, foreign) = gui_callers();
+        assert_eq!(initial_gui_row(origin, Some(own), None), InitialGuiRow::Own);
+        assert_eq!(initial_gui_row(origin, Some(foreign), None), InitialGuiRow::Foreign,
+            "another thread's GUI copyout must never carry this callout's source Reply");
+        assert_eq!(initial_gui_row(origin, None, None), InitialGuiRow::Foreign,
+            "a row without a logical caller cannot prove it belongs to the target");
+        let target = origin.target();
+        for stale in [
+            ThreadBinding { tcb: target.tcb + 1, ..target },
+            ThreadBinding { badge: target.badge + 1, ..target },
+            ThreadBinding { pi: target.pi + 1, ..target },
+            ThreadBinding { process: ProcessIdentity {
+                generation: ProcessGeneration::Hosted(21), ..target.process
+            }, ..target },
+        ] {
+            let stale = InitialThreadReplyOrigin::new(origin.source(), stale).unwrap();
+            assert_eq!(initial_gui_row(stale, Some(own), None), InitialGuiRow::Foreign,
+                "a recycled TCB, badge, slot or process generation is not the target");
+        }
+    }
+
+    #[test]
+    fn a_tokened_own_row_is_an_invariant_break_and_a_foreign_one_never_blocks() {
+        let (origin, own, foreign) = gui_callers();
+        // The target's initial thread has never entered user mode, so it owns no callback.
+        assert_eq!(initial_gui_row(origin, Some(own), Some(5)), InitialGuiRow::OwnInCallback);
+        assert_eq!(initial_gui_row(origin, Some(foreign), Some(5)), InitialGuiRow::Foreign);
+    }
+
+    #[test]
+    fn a_missing_own_gui_row_redrives_once_per_gui_row_change() {
+        let origin = reply_origin();
+        let mut retry = InitialReplyRetry::new(origin, 41).unwrap();
+        assert!(retry.take_root_transfer(origin.source()));
+        assert!(retry.transition(InitialReplyRetryPhase::SuspendedTransfer));
+        assert!(retry.transition(InitialReplyRetryPhase::AwaitingGuiRow(7)));
+        assert!(!retry.can_redrive_while(origin.source(), origin.target(), false, 7),
+            "no GUI row was published or settled: re-evaluating would spin");
+        assert!(retry.can_redrive_while(origin.source(), origin.target(), false, 8));
+        assert!(retry.can_redrive_while(origin.source(), origin.target(), true, 8),
+            "a page-busy fence applies only to fresh callout entry");
+        assert!(retry.transition(InitialReplyRetryPhase::AwaitingGuiRow(8)));
+        assert!(!retry.can_redrive_while(origin.source(), origin.target(), false, 8));
+        assert!(retry.blocks_terminal_quiescence(), "the waiting source Reply is still owned");
+        assert!(!retry.transition(InitialReplyRetryPhase::Replying(0)));
+        assert!(!retry.transition(InitialReplyRetryPhase::AwaitingPage));
+        assert!(retry.transition(InitialReplyRetryPhase::SuspendedTransfer));
+        assert!(retry.can_redrive_while(origin.source(), origin.target(), false, 8),
+            "an ordinary no-effect transfer refusal is not gated on GUI rows");
+        assert!(retry.transition(InitialReplyRetryPhase::AwaitingGuiRow(9)));
+        assert!(retry.transition(InitialReplyRetryPhase::Transferred));
+        let mut uncertain = InitialReplyRetry::new(origin, 42).unwrap();
+        assert!(uncertain.transition(InitialReplyRetryPhase::SuspendedTransfer));
+        assert!(uncertain.transition(InitialReplyRetryPhase::AwaitingGuiRow(1)));
+        assert!(uncertain.transition(InitialReplyRetryPhase::ReplyUncertain));
+        assert!(!InitialReplyRetry::new(origin, 43).unwrap()
+            .transition(InitialReplyRetryPhase::AwaitingGuiRow(1)),
+            "only a suspended transfer can wait for its GUI row");
     }
 }
