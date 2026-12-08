@@ -813,9 +813,8 @@ fn release_projection_owners(id: u64) -> Result<(), nt_status::NtStatus> {
 }
 
 fn quarantine_release(id: u64, status: nt_status::NtStatus) {
+    block_row(id, status, BlockCause::ReleaseRefused);
     let owner = row(id);
-    owner.flight = Flight::Blocked;
-    owner.blocked_status = Some(status);
     owner.retry_after = 0;
     owner.work_ready = false;
 }
@@ -1063,12 +1062,87 @@ fn live_route(id: u64) -> bool {
     row(id).live_route()
 }
 
+/// Why a File row blocked (#382 S3b). A blocked row keeps whatever it holds for good; only an
+/// exact owner's reconciliation can retire it. A blocked Hook pump row is quarantined: no
+/// selector drives it again and it no longer owns the root.
+#[derive(Clone, Copy)]
+pub(super) enum BlockCause {
+    /// The I/O Manager or provider refused the step the row's payload waited for.
+    Refused,
+    /// Releasing the row's projection owners refused.
+    ReleaseRefused,
+    /// The row's exact route is no longer live.
+    RouteLost,
+    /// The I/O Manager refused to report the queued caller's intent.
+    IntentRefused,
+    /// The queued caller abandoned the IRP without a proven no-entry result.
+    Abandoned,
+    /// The row held no payload of the kind its step needs.
+    PayloadMismatch,
+    /// Recovering the suspended pump from the row refused.
+    ResumeRefused,
+    /// The pump stopped neither child-ready nor retryable: nothing can resume it.
+    Unresumable,
+    /// A plain pump's continuation could not be suspended back into its row.
+    PlainPumpOrphaned,
+}
+
+impl BlockCause {
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Refused => b"refused",
+            Self::ReleaseRefused => b"release-refused",
+            Self::RouteLost => b"route-lost",
+            Self::IntentRefused => b"intent-refused",
+            Self::Abandoned => b"abandoned",
+            Self::PayloadMismatch => b"payload-mismatch",
+            Self::ResumeRefused => b"resume-refused",
+            Self::Unresumable => b"unresumable",
+            Self::PlainPumpOrphaned => b"plain-pump-orphaned",
+        }
+    }
+}
+
+/// File rows blocked, ever: an epoch a parked root turn compares, because a blocked Hook pump
+/// row stops owning the root (#382 S3b).
+static FILE_ROWS_BLOCKED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn file_row_block_epoch() -> u64 {
+    FILE_ROWS_BLOCKED.load(Ordering::Acquire)
+}
+
+/// The one transition into `Flight::Blocked`: it records the status, emits the row's bounded
+/// receipt and advances the epoch parked turns compare.
+fn block_row(id: u64, status: nt_status::NtStatus, cause: BlockCause) {
+    let owner = row(id);
+    owner.flight = Flight::Blocked;
+    owner.blocked_status = Some(status);
+    trace_file_row_blocked(owner, cause);
+    FILE_ROWS_BLOCKED.fetch_add(1, Ordering::Release);
+}
+
+fn trace_file_row_blocked(owner: &Row, cause: BlockCause) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[file-row-blocked] row=");
+    print_u64(owner.id);
+    print_str(b" irp=0x");
+    print_hex_u64(owner.irp_id.map_or(0, |id| id.raw()));
+    print_str(b" driver=");
+    print_u64(owner.primary_driver.map_or(0, |driver| driver.raw()));
+    print_str(b" hook=");
+    print_u64(u64::from(owner.hook_pump.is_some()));
+    print_str(b" cause=");
+    print_str(cause.name());
+    print_str(b" status=0x");
+    print_hex_u64(owner.blocked_status.map_or(0, |status| status.raw() as u32 as u64));
+    print_str(b"\n");
+}
+
 fn block(id: u64, payload: Payload, status: nt_status::NtStatus) {
-    let row = row(id);
-    row.payload = Some(payload);
-    row.flight = Flight::Blocked;
-    row.blocked_status = Some(status);
-    if let Some(irp) = row.irp_id {
+    row(id).payload = Some(payload);
+    block_row(id, status, BlockCause::Refused);
+    if let Some(irp) = row(id).irp_id {
         trace_nested_pnp_create_owner(3, id, irp);
     }
 }
@@ -1249,6 +1323,7 @@ pub(super) fn quarantine_dispatch_pump(
     irp_id: IrpId,
     key: ExternalFileIrpPumpKey,
     status: nt_status::NtStatus,
+    cause: BlockCause,
 ) -> Result<(), nt_status::NtStatus> {
     let id = find(irp_id).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     if row(id).flight != Flight::PumpSuspended || !status.is_error() {
@@ -1264,8 +1339,7 @@ pub(super) fn quarantine_dispatch_pump(
     let outcome = suspended.invocation.quarantine(key);
     row(id).payload = Some(Payload::PumpSuspended(suspended));
     outcome?;
-    row(id).flight = Flight::Blocked;
-    row(id).blocked_status = Some(status);
+    block_row(id, status, cause);
     Ok(())
 }
 
@@ -1340,7 +1414,7 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
     let (invocation, continuation) = match resume_dispatch_from_pump(irp_id, key) {
         Ok(owners) => owners,
         Err(status) => {
-            let _ = quarantine_dispatch_pump(irp_id, key, status);
+            let _ = quarantine_dispatch_pump(irp_id, key, status, BlockCause::ResumeRefused);
             return PortConnectPumpDrive::Blocked;
         }
     };
@@ -1385,7 +1459,7 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
         Ok(()) if retryable => PortConnectPumpDrive::Retained,
         Ok(()) => {
             let _ = quarantine_dispatch_pump(
-                irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL,
+                irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL, BlockCause::Unresumable,
             );
             PortConnectPumpDrive::Blocked
         }
@@ -1615,7 +1689,9 @@ unsafe fn resume_generic_file_pump(
         Ok(owners) => owners,
         Err(status) => {
             trace_generic_file_resume(19, selector);
-            let _ = quarantine_dispatch_pump(selector.irp_id, selector.key, status);
+            let _ = quarantine_dispatch_pump(
+                selector.irp_id, selector.key, status, BlockCause::ResumeRefused,
+            );
             return GenericFilePumpDrive::Blocked;
         }
     };
@@ -1704,6 +1780,7 @@ unsafe fn resume_generic_file_pump(
         Ok(()) => {
             let _ = quarantine_dispatch_pump(
                 selector.irp_id, next_key, nt_status::NtStatus::UNSUCCESSFUL,
+                BlockCause::Unresumable,
             );
             GenericFilePumpDrive::Blocked
         }
@@ -2390,8 +2467,7 @@ fn orphan_plain_pump(
     let orphans = unsafe { &mut *core::ptr::addr_of_mut!(ORPHANED_PLAIN_PUMPS) };
     if orphans.try_reserve(1).is_ok() { orphans.push((invocation, continuation)); }
     if let Some(id) = find(irp_id) {
-        row(id).flight = Flight::Blocked;
-        row(id).blocked_status = Some(status);
+        block_row(id, status, BlockCause::PlainPumpOrphaned);
     }
     DispatchResult::Outstanding { irp_id }
 }
@@ -3414,8 +3490,7 @@ fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {
     {
         Ok(intent) => intent,
         Err(status) => {
-            row(id).flight = Flight::Blocked;
-            row(id).blocked_status = Some(status);
+            block_row(id, status, BlockCause::IntentRefused);
             return QueuedReadRedriveOutcome::Retained(status);
         }
     };
@@ -3424,16 +3499,14 @@ fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {
     {
         // Activation gate: abandoned preparation needs a manager-proven no-entry result.
         let status = nt_status::NtStatus::CANCELLED;
-        row(id).flight = Flight::Blocked;
-        row(id).blocked_status = Some(status);
+        block_row(id, status, BlockCause::Abandoned);
         return QueuedReadRedriveOutcome::Retained(status);
     }
     let prepared = match row(id).payload.take() {
         Some(Payload::Prepared(prepared)) => prepared,
         other => {
             row(id).payload = other;
-            row(id).flight = Flight::Blocked;
-            row(id).blocked_status = Some(nt_status::NtStatus::INVALID_PARAMETER);
+            block_row(id, nt_status::NtStatus::INVALID_PARAMETER, BlockCause::PayloadMismatch);
             return QueuedReadRedriveOutcome::Retained(nt_status::NtStatus::INVALID_PARAMETER);
         }
     };
@@ -3660,8 +3733,7 @@ fn copy_chunk(id: u64) -> Result<(), nt_status::NtStatus> {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
     if !live_route(id) {
-        row(id).flight = Flight::Blocked;
-        row(id).blocked_status = Some(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+        block_row(id, nt_status::NtStatus::DEVICE_NOT_CONNECTED, BlockCause::RouteLost);
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
     }
     let payload = row(id)
@@ -3921,8 +3993,7 @@ fn cancel_queued(id: u64) -> bool {
         return false;
     }
     if !live_route(id) {
-        row(id).flight = Flight::Blocked;
-        row(id).blocked_status = Some(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+        block_row(id, nt_status::NtStatus::DEVICE_NOT_CONNECTED, BlockCause::RouteLost);
         return false;
     }
     let payload = row(id).payload.take().expect("File cancel owner missing");

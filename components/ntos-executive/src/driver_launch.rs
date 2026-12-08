@@ -79572,6 +79572,10 @@ pub(crate) fn generic_file_pump_fences_after(floor: u64) -> bool {
     hosted_file_owners::generic_file_pump_fences_after(floor)
 }
 
+pub(crate) fn file_row_block_epoch() -> u64 {
+    hosted_file_owners::file_row_block_epoch()
+}
+
 pub(crate) fn claim_suspended_generic_file_pump_after(
     floor: u64,
 ) -> Option<hosted_file_owners::GenericFilePumpSelector> {

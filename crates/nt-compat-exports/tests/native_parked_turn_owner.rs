@@ -335,6 +335,8 @@ pub mod driver_launch {
     pub static RETIRE_EPOCH: AtomicU64 = AtomicU64::new(0);
     pub static QUARANTINE_EPOCH: AtomicU64 = AtomicU64::new(0);
     pub static COMPLETION_EPOCH: AtomicU64 = AtomicU64::new(0);
+    pub static FILE_BLOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
+    pub fn file_row_block_epoch() -> u64 { FILE_BLOCK_EPOCH.load(Ordering::Relaxed) }
     pub unsafe fn queued_callback_settlement_epochs() -> (u64, u64) {
         (RETIRE_EPOCH.load(Ordering::Relaxed), QUARANTINE_EPOCH.load(Ordering::Relaxed))
     }
@@ -684,6 +686,7 @@ fn a_parked_receive_polls_once_per_advance_after_its_park_and_blocks_otherwise()
             (&driver_launch::RETIRE_EPOCH, "callback-retire"),
             (&driver_launch::QUARANTINE_EPOCH, "quarantine"),
             (&driver_launch::COMPLETION_EPOCH, "completion"),
+            (&driver_launch::FILE_BLOCK_EPOCH, "file-block"),
         ] {
             park(&mut p);
             epoch.fetch_add(1, Ordering::Relaxed);

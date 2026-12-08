@@ -160,3 +160,39 @@ fn rows_outside_the_pump_stack_neither_fence_nor_own_the_root() {
     assert!(!generic_file_pump_unsettled_after(0));
 }
 "#;
+
+#[test]
+fn every_file_row_block_names_its_cause_and_advances_the_wake_epoch() {
+    let assignments: Vec<usize> = OWNERS
+        .match_indices("flight = Flight::Blocked")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        assignments.len(),
+        1,
+        "a row may block only through block_row, which emits its receipt and wakes parked turns"
+    );
+    let block_row = OWNERS
+        .split_once("\nfn block_row(")
+        .expect("the one File row block transition")
+        .1
+        .split_once("\n}\n")
+        .expect("block_row boundary")
+        .0;
+    assert!(block_row.contains("flight = Flight::Blocked"));
+    assert!(block_row.contains("FILE_ROWS_BLOCKED.fetch_add(1"));
+    assert!(block_row.contains("trace_file_row_blocked(") && block_row.contains("cause"));
+    const PARKED: &str =
+        include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
+    let epochs = PARKED
+        .split_once("unsafe fn wake_epochs()")
+        .expect("parked turn wake epochs")
+        .1
+        .split_once("\n}\n")
+        .expect("wake epochs boundary")
+        .0;
+    assert!(
+        epochs.contains("file_blocked: crate::driver_launch::file_row_block_epoch()"),
+        "a parked turn must wake when a File row blocks and stops owning the root"
+    );
+}
