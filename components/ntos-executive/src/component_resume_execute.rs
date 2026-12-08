@@ -128,6 +128,12 @@ pub(crate) unsafe fn run_hosted(
         trace_preclaim_refusal(b"callback-transfer-capacity", trace_lane, trace_key, trace_owner, 0);
         return None;
     };
+    // #671: reserve the GUI copyout owner before the provider can pause on a GUI copyout.
+    // Dropping the unused reservation releases it; a retained row keeps its owner.
+    let Some(gui_reservation) = win32k_glue::ordinary_gui_copyout_owner::Reservation::new() else {
+        trace_preclaim_refusal(b"gui-owner-capacity", trace_lane, trace_key, trace_owner, 0);
+        return None;
+    };
     let admitted = {
         let _durable = allocator::enter_durable();
         (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS)).begin_resume(
@@ -168,6 +174,16 @@ pub(crate) unsafe fn run_hosted(
             );
             let resumed = match resumed {
                 win32k_glue::ProviderWaitResume::Pump(completion) => completion,
+                win32k_glue::ProviderWaitResume::GuiCopyoutPending(pump, channel) => {
+                    clock.pump_finished();
+                    let gui = ComponentPumpCompletion::GuiCopyoutPending(
+                        gui_reservation.ticket(), continuation.pending, pump, channel,
+                    );
+                    return finish_hosted_resume(
+                        nt_handler, lane, lane_resume.binding, admitted_dispatch, resume, frame,
+                        continuation, callback_transfer, gui, false,
+                    );
+                }
                 // #676/#628: no owner yet; the raw pump and Reply stay with the prior owner.
                 win32k_glue::ProviderWaitResume::PauseRetained(pause, pump, channel) => {
                     clock.pump_finished();
@@ -185,45 +201,7 @@ pub(crate) unsafe fn run_hosted(
                 pending.dispatch.dispatch_id, pending.client.pi, pending.client.tid,
                 resume.key.id, resume.completion.status, &resumed,
             );
-            match resumed {
-                win32k_glue::ProviderWaitPumpCompletion::NestedSourceDeferred => {
-                    crate::spawn_hosts::shared_ingress::owner::runtime::nested::trace_deferred_resume_owner(
-                        lane, resume.key, frame.owner,
-                    );
-                    return None;
-                }
-                win32k_glue::ProviderWaitPumpCompletion::Completed(dispatch) => {
-                    ComponentPumpCompletion::Completed(dispatch)
-                }
-                win32k_glue::ProviderWaitPumpCompletion::Reparked(pending) => {
-                    ComponentPumpCompletion::Reparked(PendingComponentDispatch::Provider(pending))
-                }
-                win32k_glue::ProviderWaitPumpCompletion::LpcReparked(pending) => {
-                    ComponentPumpCompletion::Reparked(PendingComponentDispatch::Lpc(pending))
-                }
-                win32k_glue::ProviderWaitPumpCompletion::ReceiveReparked(pending) => {
-                    ComponentPumpCompletion::Reparked(PendingComponentDispatch::Receive(pending))
-                }
-                win32k_glue::ProviderWaitPumpCompletion::ServiceReparked(pending) => {
-                    ComponentPumpCompletion::Reparked(PendingComponentDispatch::ServiceWait(pending))
-                }
-                win32k_glue::ProviderWaitPumpCompletion::UserCallbackSuspended => {
-                    ComponentPumpCompletion::UserCallbackSuspended
-                }
-                win32k_glue::ProviderWaitPumpCompletion::Failed(status) => {
-                    ComponentPumpCompletion::Failed(status)
-                }
-                win32k_glue::ProviderWaitPumpCompletion::CaptureRefused(_, pump, channel) => {
-                    ComponentPumpCompletion::CaptureRefused(
-                        continuation.pending, pump, channel,
-                    )
-                }
-                win32k_glue::ProviderWaitPumpCompletion::RetainedFailure(pending, status) => {
-                    ComponentPumpCompletion::FailedRetained(
-                        PendingComponentDispatch::Provider(pending), status,
-                    )
-                }
-            }
+            component_completion(resumed, continuation.pending, lane, resume.key, frame.owner)?
         }
         PendingComponentDispatch::Lpc(pending) => {
             match win32k_glue::resume_suspended_lpc_wait_component(
@@ -258,6 +236,11 @@ pub(crate) unsafe fn run_hosted(
                         continuation.pending, pump, channel,
                     )
                 }
+                win32k_glue::LpcWaitPumpCompletion::GuiCopyoutPending(pump, channel) => {
+                    ComponentPumpCompletion::GuiCopyoutPending(
+                        gui_reservation.ticket(), continuation.pending, pump, channel,
+                    )
+                }
                 win32k_glue::LpcWaitPumpCompletion::PauseRetained(pause, pump, channel) => {
                     ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel, pause)
                 }
@@ -285,36 +268,8 @@ pub(crate) unsafe fn run_hosted(
                 );
             }
             match resumed {
-                win32k_glue::ServiceWaitPumpCompletion::Restored(completion) => match completion {
-                    win32k_glue::ProviderWaitPumpCompletion::NestedSourceDeferred => {
-                        crate::spawn_hosts::shared_ingress::owner::runtime::nested::trace_deferred_resume_owner(
-                            lane, resume.key, frame.owner,
-                        );
-                        return None;
-                    }
-                    win32k_glue::ProviderWaitPumpCompletion::Completed(dispatch) =>
-                        ComponentPumpCompletion::Completed(dispatch),
-                    win32k_glue::ProviderWaitPumpCompletion::Reparked(pending) =>
-                        ComponentPumpCompletion::Reparked(PendingComponentDispatch::Provider(pending)),
-                    win32k_glue::ProviderWaitPumpCompletion::LpcReparked(pending) =>
-                        ComponentPumpCompletion::Reparked(PendingComponentDispatch::Lpc(pending)),
-                    win32k_glue::ProviderWaitPumpCompletion::ReceiveReparked(pending) =>
-                        ComponentPumpCompletion::Reparked(PendingComponentDispatch::Receive(pending)),
-                    win32k_glue::ProviderWaitPumpCompletion::ServiceReparked(pending) =>
-                        ComponentPumpCompletion::Reparked(PendingComponentDispatch::ServiceWait(pending)),
-                    win32k_glue::ProviderWaitPumpCompletion::UserCallbackSuspended =>
-                        ComponentPumpCompletion::UserCallbackSuspended,
-                    win32k_glue::ProviderWaitPumpCompletion::Failed(status) =>
-                        ComponentPumpCompletion::Failed(status),
-                    win32k_glue::ProviderWaitPumpCompletion::CaptureRefused(_, pump, channel) =>
-                        ComponentPumpCompletion::CaptureRefused(
-                            continuation.pending, pump, channel,
-                        ),
-                    win32k_glue::ProviderWaitPumpCompletion::RetainedFailure(pending, status) =>
-                        ComponentPumpCompletion::FailedRetained(
-                            PendingComponentDispatch::Provider(pending), status,
-                        ),
-                },
+                win32k_glue::ServiceWaitPumpCompletion::Restored(completion) =>
+                    component_completion(completion, continuation.pending, lane, resume.key, frame.owner)?,
                 win32k_glue::ServiceWaitPumpCompletion::ResumeRefused(status) =>
                     ComponentPumpCompletion::ResumeRefused(status),
                 win32k_glue::ServiceWaitPumpCompletion::Fenced => return None,
@@ -325,6 +280,10 @@ pub(crate) unsafe fn run_hosted(
                 win32k_glue::ServiceWaitPumpCompletion::CaptureRefused(_, pump, channel) =>
                     ComponentPumpCompletion::CaptureRefused(
                         continuation.pending, pump, channel,
+                    ),
+                win32k_glue::ServiceWaitPumpCompletion::GuiCopyoutPending(pump, channel) =>
+                    ComponentPumpCompletion::GuiCopyoutPending(
+                        gui_reservation.ticket(), continuation.pending, pump, channel,
                     ),
                 win32k_glue::ServiceWaitPumpCompletion::PauseRetained(pause, pump, channel) =>
                     ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel, pause),
@@ -350,6 +309,7 @@ pub(crate) unsafe fn run_hosted(
             ComponentPumpCompletion::CaptureRefused(_, _, _) => (0, 10),
             ComponentPumpCompletion::ResumeRefused(_) => (0, 11),
             ComponentPumpCompletion::PauseRetained(_, _, _, _) => (0, 12),
+            ComponentPumpCompletion::GuiCopyoutPending(_, _, _, _) => (0, 13),
         };
         trace_nested_provider_outer(b"pump-return", resume.key,
             frame.owner.dispatch_id, next_wait, detail);
@@ -366,6 +326,57 @@ pub(crate) unsafe fn run_hosted(
         pump_completion,
         trace_nested_provider,
     )
+}
+
+/// #671: drive a resumed frame's ordinary GUI copyout. The frame has stayed Resuming under
+/// the same owner since its pump paused; once the owner captured the page and completed the
+/// Reply, its one classified result finishes that frame through its own key.
+pub(crate) unsafe fn resume_gui_copyout(
+    nt_handler: *mut ExecNtHandler,
+    ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
+) -> Option<ComponentSuspensionRuntimeOutcome> {
+    use win32k_glue::ordinary_gui_copyout_owner as gui;
+    let origin = gui::resumed_origin(ticket)?;
+    let frame = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .frame(origin.lane, origin.key).ok().flatten().cloned()?;
+    let nt_component_suspension::SuspensionPhase::Resuming { completion, cancelled } =
+        frame.phase.clone() else {
+        gui::quarantine(ticket);
+        return None;
+    };
+    let ComponentNativeContinuation::Hosted(continuation) = frame.continuation else {
+        gui::quarantine(ticket);
+        return None;
+    };
+    if frame.owner != origin.owner || frame.admission_sequence != origin.admission_sequence {
+        gui::quarantine(ticket);
+        return None;
+    }
+    // Reserve callback storage before the receive half can yield one; Busy retries drop it.
+    let Ok(callback_transfer) = component_callback_transfer::CallbackTransfer::reserve() else {
+        return None;
+    };
+    match gui::resume_capture_and_reply(ticket) {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(_) => {
+            gui::quarantine(ticket);
+            return None;
+        }
+    }
+    let classified = gui::classify_once(ticket)?;
+    let resume = nt_component_suspension::SuspensionResume { key: frame.key, completion, cancelled };
+    let completion = component_completion(
+        classified, continuation.pending, origin.lane, origin.key, origin.owner,
+    )?;
+    let outcome = finish_hosted_resume(
+        nt_handler, origin.lane, origin.binding, origin.dispatch, resume, frame, continuation,
+        callback_transfer, completion, false,
+    );
+    if outcome.is_some() && !gui::retire_resumed(ticket) {
+        gui::quarantine(ticket);
+    }
+    outcome
 }
 
 /// Resume only the exact Receive child boundary retained by the physical parent owner.
@@ -538,40 +549,11 @@ pub(crate) unsafe fn run_receive(
     };
     let pump_completion = match restored {
         Err(retained) => retained,
-        Ok(pump_completion) => match pump_completion {
-        win32k_glue::ProviderWaitPumpCompletion::NestedSourceDeferred => {
-            runtime::nested::trace_deferred_resume_owner(lane, frame.key, frame.owner);
-            return Ok(None);
-        }
-        win32k_glue::ProviderWaitPumpCompletion::Completed(dispatch) => {
-            ComponentPumpCompletion::Completed(dispatch)
-        }
-        win32k_glue::ProviderWaitPumpCompletion::Reparked(pending) => {
-            ComponentPumpCompletion::Reparked(PendingComponentDispatch::Provider(pending))
-        }
-        win32k_glue::ProviderWaitPumpCompletion::LpcReparked(pending) => {
-            ComponentPumpCompletion::Reparked(PendingComponentDispatch::Lpc(pending))
-        }
-        win32k_glue::ProviderWaitPumpCompletion::ReceiveReparked(pending) => {
-            ComponentPumpCompletion::Reparked(PendingComponentDispatch::Receive(pending))
-        }
-        win32k_glue::ProviderWaitPumpCompletion::ServiceReparked(pending) => {
-            ComponentPumpCompletion::Reparked(PendingComponentDispatch::ServiceWait(pending))
-        }
-        win32k_glue::ProviderWaitPumpCompletion::UserCallbackSuspended => {
-            ComponentPumpCompletion::UserCallbackSuspended
-        }
-        win32k_glue::ProviderWaitPumpCompletion::Failed(status) => {
-            ComponentPumpCompletion::Failed(status)
-        }
-        win32k_glue::ProviderWaitPumpCompletion::CaptureRefused(_, pump, channel) => {
-            ComponentPumpCompletion::CaptureRefused(continuation.pending, pump, channel)
-        }
-        win32k_glue::ProviderWaitPumpCompletion::RetainedFailure(pending, status) => {
-            ComponentPumpCompletion::FailedRetained(
-                PendingComponentDispatch::Provider(pending), status,
-            )
-        }
+        Ok(pump_completion) => match component_completion(
+            pump_completion, continuation.pending, lane, frame.key, frame.owner,
+        ) {
+            Some(completion) => completion,
+            None => return Ok(None),
         },
     };
     let outcome = finish_hosted_resume(
@@ -591,6 +573,42 @@ pub(crate) unsafe fn run_receive(
         "restored Receive retains its terminal or re-wait owner"
     );
     Ok(None)
+}
+
+/// The one mapping from a restored provider pump result to a component completion. `None`
+/// is a nested source deferral: its exact owner keeps the frame, so this resume stops here.
+unsafe fn component_completion(
+    completion: win32k_glue::ProviderWaitPumpCompletion,
+    previous: PendingComponentDispatch,
+    lane: nt_component_suspension::LaneHandle,
+    key: nt_component_suspension::SuspensionKey,
+    owner: nt_component_suspension::SuspensionOwner,
+) -> Option<ComponentPumpCompletion> {
+    use win32k_glue::ProviderWaitPumpCompletion as Restored;
+    Some(match completion {
+        Restored::NestedSourceDeferred => {
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::trace_deferred_resume_owner(
+                lane, key, owner,
+            );
+            return None;
+        }
+        Restored::Completed(dispatch) => ComponentPumpCompletion::Completed(dispatch),
+        Restored::Reparked(pending) =>
+            ComponentPumpCompletion::Reparked(PendingComponentDispatch::Provider(pending)),
+        Restored::LpcReparked(pending) =>
+            ComponentPumpCompletion::Reparked(PendingComponentDispatch::Lpc(pending)),
+        Restored::ReceiveReparked(pending) =>
+            ComponentPumpCompletion::Reparked(PendingComponentDispatch::Receive(pending)),
+        Restored::ServiceReparked(pending) =>
+            ComponentPumpCompletion::Reparked(PendingComponentDispatch::ServiceWait(pending)),
+        Restored::UserCallbackSuspended => ComponentPumpCompletion::UserCallbackSuspended,
+        Restored::Failed(status) => ComponentPumpCompletion::Failed(status),
+        Restored::CaptureRefused(_, pump, channel) =>
+            ComponentPumpCompletion::CaptureRefused(previous, pump, channel),
+        Restored::RetainedFailure(pending, status) => ComponentPumpCompletion::FailedRetained(
+            PendingComponentDispatch::Provider(pending), status,
+        ),
+    })
 }
 
 unsafe fn finish_hosted_resume(
@@ -690,6 +708,36 @@ unsafe fn finish_hosted_resume(
                 frame.owner,
                 Some(next),
                 status as u32,
+            );
+            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+        }
+        ComponentPumpCompletion::GuiCopyoutPending(ticket, previous, pump, channel) => {
+            // #671: the frame stays Resuming while the GUI copyout owner captures its page and
+            // drives the Reply; `resume_gui_copyout` then finishes it through this same key.
+            let origin = win32k_glue::ordinary_gui_copyout_owner::ResumedOrigin {
+                lane, binding: original_binding, dispatch: admitted_dispatch, key: resume.key,
+                owner: frame.owner, admission_sequence: frame.admission_sequence,
+                service_wait: matches!(previous, PendingComponentDispatch::ServiceWait(_)),
+            };
+            let (dispatch, client, arg_snapshot_len, arg_snapshot) = match previous {
+                PendingComponentDispatch::Provider(pending) => (pending.dispatch, pending.client,
+                    pending.arg_snapshot_len, pending.arg_snapshot),
+                PendingComponentDispatch::Lpc(pending) => (pending.dispatch, pending.client,
+                    pending.arg_snapshot_len, pending.arg_snapshot),
+                PendingComponentDispatch::ServiceWait(pending) => (pending.snapshot.dispatch,
+                    pending.snapshot.client, pending.snapshot.arg_snapshot_len,
+                    pending.snapshot.arg_snapshot),
+                _ => panic!("only provider, LPC and service-wait resumes own a GUI copyout"),
+            };
+            if win32k_glue::retain_resumed_gui_copyout(
+                ticket, pump, channel, dispatch, client, arg_snapshot_len, arg_snapshot, origin,
+            ) {
+                return Some(ComponentSuspensionRuntimeOutcome::Parked);
+            }
+            // The row refused the exact page; the page is parked and the pump stays retained.
+            component_terminal::retain_paused_pump(
+                lane, reply_object, resume.key, frame.owner, previous, pump, channel,
+                nt_user_host::pump_pause::ResumePumpPause::GuiCopyoutPending,
             );
             return Some(ComponentSuspensionRuntimeOutcome::Terminal);
         }

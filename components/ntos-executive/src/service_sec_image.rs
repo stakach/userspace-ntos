@@ -2059,6 +2059,9 @@ enum ComponentPumpCompletion {
     /// terminal quarantine, never reduced to a status.
     PauseRetained(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel,
         nt_user_host::pump_pause::ResumePumpPause),
+    /// #671: an ordinary GUI copyout whose page is still active, for the reserved owner row.
+    GuiCopyoutPending(win32k_glue::ordinary_gui_copyout_owner::Ticket, PendingComponentDispatch,
+        spawn_hosts::PumpResult, spawn_hosts::PumpChannel),
     UserCallbackSuspended,
     FailedRetained(PendingComponentDispatch, i32),
     Failed(i32),
