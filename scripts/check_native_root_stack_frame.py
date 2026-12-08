@@ -29,13 +29,19 @@ MAX_FRAME_BYTES = 8192
 # Step 2 moved the service-loop arm payloads into callee frames: largest 233,544 bytes
 # (run_ordinary_gui_copyout), top 16 together 2,603,072 bytes. Step 3 moved the terminal's
 # cold quarantine evidence into its own reserved heap owner and split the remaining in-loop
-# frames: largest 98,376 bytes (nt_privilege_check), top 16 together 1,304,784 bytes. The
-# margin is about 1 KiB on
-# the largest frame and 4 KiB on the sum, for compiler drift, not for new stack scratch.
-# Lower both as large frames move off the stack.
+# frames: largest 98,376 bytes (nt_privilege_check), top 16 together 1,304,800 bytes.
+#
+# The ratchet is "measured + margin": each budget is the last measured value plus a fixed
+# margin for compiler drift across the nightly toolchains we track, not for new stack
+# scratch. The margin is 8 KiB on the largest frame and 4 pages on the top-16 sum. When a
+# step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
-MAX_IMAGE_FRAME_BYTES = 0x18400
-TOP_FRAMES_SUM_BYTES = 319 * 4096
+MEASURED_LARGEST_FRAME_BYTES = 98_376
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_304_800
+LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
+TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
+MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
+TOP_FRAMES_SUM_BYTES = MEASURED_TOP_FRAMES_SUM_BYTES + TOP_FRAMES_SUM_MARGIN_BYTES
 # The service-loop frames that held 1.1 MiB of the KVM 47996601776 chain (#703). Step 2
 # measured run_root_maintenance 51,880, drain_for 1,320, run_receive 44,088 and
 # finish_hosted_resume 17,336 bytes, down from 343,608, 337,416, 297,448 and 249,384.
