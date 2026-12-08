@@ -263,11 +263,17 @@ fn a_resumed_pump_cannot_yield_root_maintenance() {
 }
 
 /// A deferred service has no labelled request to repark: a service-wait or receive resume
-/// keeps its raw pump and Reply for good.
+/// keeps its raw pump and Reply for good. #703 classifies the returned ServiceWait pump in
+/// its own frame, so the service-wait resume must hand every pump to that classifier.
 #[test]
 fn a_resumed_deferred_service_is_retained() {
+    let resume = body(RECEIVE, "pub(crate) unsafe fn resume_suspended_service_wait_component(");
+    assert!(
+        resume.contains("classify_resumed_service_wait(&pending, pump, channel, nested)"),
+        "the service-wait resume classifies its returned pump in the deferred owner's frame"
+    );
     for signature in [
-        "pub(crate) unsafe fn resume_suspended_service_wait_component(",
+        "unsafe fn classify_resumed_service_wait(",
         "pub(crate) unsafe fn resume_suspended_receive_component(",
     ] {
         let body = body(RECEIVE, signature);
