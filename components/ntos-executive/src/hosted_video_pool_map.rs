@@ -9,7 +9,7 @@ use nt_video_miniport::caller_pool_map::{BackingSelection, PoolMapIdentity, Pool
 mod hosted_video_pool_cache;
 use hosted_video_pool_cache::VideoAliasBackingCache;
 
-const PRESENT_DIRTY_RECT: u32 = 0x0023_2480;
+use nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT as PRESENT_DIRTY_RECT;
 const PAGE_TABLE_BYTES: u64 = 0x20_0000;
 
 #[derive(Clone, Copy, Default)]

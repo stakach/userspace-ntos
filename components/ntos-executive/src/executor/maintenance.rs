@@ -61,7 +61,7 @@ fn unsettled_stop(owner: nt_driver_start::ParkedTurn, settlement: ConnectPumpSet
 /// the site's bounded receipt (#382 S3a).
 fn settlement_fault(
     exit: &mut LoopExit,
-    fault: crate::driver_launch::QueueFault,
+    fault: crate::driver_launch::SettlementFault,
 ) -> ControlFlow<Turn, Maintained> {
     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
     exit.stop_ssn = 0;

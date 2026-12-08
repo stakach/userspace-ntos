@@ -262,6 +262,7 @@ pub(crate) fn print_hold_snapshot(now: u64) {
             cursor.bytes()
         });
     }
+    print_present_park(now);
     if (gate.retained.iter().any(Option::is_some) || gate.retained_overflow != 0)
         && sample_page < 64
     {
@@ -333,4 +334,42 @@ pub(crate) fn print_hold_snapshot(now: u64) {
             }
         }
     }
+}
+
+/// Name where the thread that presented last is parked while input waits for a present.
+fn print_present_park(now: u64) {
+    use core::fmt::Write;
+    let Some(park) = (unsafe { crate::present_park_watch::watch().park(now) }) else { return; };
+    let lane = nt_component_suspension::LaneHandle {
+        index: park.last.lane_index, generation: park.last.lane_generation,
+    };
+    let lanes = unsafe { &*core::ptr::addr_of!(crate::service_sec_image::COMPONENT_SUSPENSIONS) };
+    // The executor comes from the lane's own binding, generation-checked: the TCB that
+    // `tcb_read_regs20_checked` reads, as for the running lane in `[ingress-hold-lane]`.
+    let binding = lanes.binding(lane);
+    let evidence = binding.ok().map(|binding| unsafe {
+        lane_execution_evidence(lane, binding.executor_id)
+    });
+    let mut record = nt_printf::record::RecordBuffer::<1024>::new();
+    let _ = writeln!(record,
+        "[present-park] t_ms={} age-ms={} presents={} input-since={} lane={}/{} epoch={} executor={:?}",
+        now / 10_000, park.age / 10_000, park.presents, park.input_since,
+        lane.index, lane.generation, park.last.epoch,
+        binding.map(|binding| binding.executor_id));
+    if let Some(evidence) = evidence {
+        let _ = writeln!(record,
+            "[present-park-lane] last-wait={} primitive={} wait-id={:#x} sequence={} regs-valid={} rip={:#x} rsp={:#x}",
+            evidence.stamp.phase_name(), evidence.stamp.primitive_name(), evidence.stamp.wait_id,
+            evidence.stamp.sequence, u8::from(evidence.regs_valid), evidence.rip, evidence.rsp);
+    }
+    let _ = writeln!(record,
+        "[present-park-frame] phase={:?} active={:?} top={:?} external-depth={:?}",
+        lanes.phase(lane), lanes.active_dispatch_identity(lane),
+        lanes.top(lane).map(|top| top.map(|frame| (frame.key, frame.owner.dispatch_id))),
+        lanes.external_depth(lane));
+    sel4_rt::print_record(if record.overflowed() {
+        b"[present-park] record-truncated\n"
+    } else {
+        record.bytes()
+    });
 }
