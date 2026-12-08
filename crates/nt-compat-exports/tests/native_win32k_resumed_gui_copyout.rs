@@ -28,43 +28,40 @@ fn before(body: &str, first: &str, second: &str) -> bool {
     }
 }
 
-/// (source, signature, page settlement, the owned GUI return, what keeps it ordinary)
-const OWNED: [(&str, &str, &str, &str, &str); 4] = [
+/// (source, signature, page settlement, the owned GUI return). A nested frame keeps its
+/// callback context through the owner, so every resumed GUI copyout is owned.
+const OWNED: [(&str, &str, &str, &str); 4] = [
     (
         GLUE,
         "pub(crate) unsafe fn resume_suspended_provider_wait_component(",
         "settle_pump_page(",
         "ProviderWaitResume::GuiCopyoutPending(pump, channel)",
-        " && !pending.nested_user_callback",
     ),
     (
         GLUE,
         "pub(crate) unsafe fn resume_suspended_lpc_wait_component(",
         "settle_pump_page(",
         "LpcWaitPumpCompletion::GuiCopyoutPending(pump, channel)",
-        " && !pending.nested_user_callback",
     ),
     (
         RECEIVE,
         "pub(crate) unsafe fn resume_suspended_service_wait_component(",
         "settle_service_wait_pump_page(",
         "ServiceWaitPumpCompletion::GuiCopyoutPending(pump, channel)",
-        " && pending.snapshot.callback_token.is_none()",
     ),
     // The receive parent row was taken and acknowledged before the pump ran; the frame is a
-    // plain Resuming frame, so every GUI copyout it returns is ordinary.
+    // plain Resuming frame.
     (
         RECEIVE,
         "pub(crate) unsafe fn resume_suspended_receive_component(",
         "settle_pump_page(",
         "ReceivePumpCompletion::GuiCopyoutPending(pump, channel, callback_transfer)",
-        "",
     ),
 ];
 
 #[test]
 fn a_resumed_gui_copyout_classifies_before_its_page_is_settled() {
-    for (source, signature, settle, owned, ordinary) in OWNED {
+    for (source, signature, settle, owned) in OWNED {
         let body = body(source, signature);
         assert!(
             before(body, "let pause = pump.pause().resumed();", settle),
@@ -73,9 +70,9 @@ fn a_resumed_gui_copyout_classifies_before_its_page_is_settled() {
         let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             flat.contains(&format!(
-                "let gui_owned = pause == ResumePumpPause::GuiCopyoutPending{ordinary};"
+                "let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;"
             )),
-            "{signature} owns only an ordinary GUI copyout"
+            "{signature} owns every GUI copyout"
         );
         let guarded = body
             .find("if !gui_owned {")
@@ -102,44 +99,60 @@ fn a_resumed_gui_copyout_classifies_before_its_page_is_settled() {
 }
 
 #[test]
-fn a_nested_gui_copyout_stays_retained() {
-    for (source, signature) in [
-        (
-            GLUE,
-            "pub(crate) unsafe fn resume_suspended_provider_wait_component(",
-        ),
-        (
-            GLUE,
-            "pub(crate) unsafe fn resume_suspended_lpc_wait_component(",
-        ),
-        (
-            RECEIVE,
-            "pub(crate) unsafe fn resume_suspended_service_wait_component(",
-        ),
-    ] {
+fn no_resume_retains_a_gui_copyout_raw() {
+    for (source, signature, _, _) in OWNED {
         let body = body(source, signature);
         let at = body
             .find("retained @ (ResumePumpPause::RootIngress")
             .unwrap_or_else(|| panic!("{signature}"));
         let pattern = body[at..].split_once("=>").unwrap().0;
         assert!(
-            pattern.contains("ResumePumpPause::GuiCopyoutPending"),
-            "{signature} retains a GUI copyout it does not own"
+            !pattern.contains("ResumePumpPause::GuiCopyoutPending"),
+            "{signature} retains a GUI copyout raw"
         );
     }
-}
-
-#[test]
-fn a_receive_gui_copyout_is_never_retained_raw() {
-    let body = body(RECEIVE, "pub(crate) unsafe fn resume_suspended_receive_component(");
-    let at = body
-        .find("retained @ (ResumePumpPause::RootIngress")
-        .expect("receive retained arm");
-    let pattern = body[at..].split_once("=>").unwrap().0;
-    assert!(!pattern.contains("ResumePumpPause::GuiCopyoutPending"));
     assert!(RECEIVE.contains(
         "GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,\n        crate::service_sec_image::GuiCallbackTransfer),"
     ));
+}
+
+/// A nested provider or LPC frame completes against its callback continuation, and a
+/// callback-token service wait reparks with its token, exactly as their own resumes do.
+#[test]
+fn a_nested_resume_keeps_its_callback_context_through_the_gui_owner() {
+    assert!(OWNER.contains("pub(crate) nested_user_callback: bool,"));
+    let retain = body(OWNER, "pub(crate) unsafe fn retain_resumed(");
+    assert!(retain.contains("callback_token: Option<u64>,"));
+    let flat = retain.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("retain(ticket, pump, channel, dispatch, client, callback_token,"));
+    let glue = body(GLUE, "pub(crate) unsafe fn retain_resumed_gui_copyout(");
+    assert!(glue.contains("callback_token: Option<u64>,"));
+
+    let classify = body(
+        GLUE,
+        "pub(crate) unsafe fn classify_ordinary_gui_copyout_result(",
+    );
+    assert!(classify.contains("nested_user_callback: bool,"));
+    assert!(!classify.contains("nested_user_callback: false"));
+    let flat = classify.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("complete_resumed_dispatch( dispatch, client, nested_user_callback,"));
+    let once = body(OWNER, "pub(crate) unsafe fn classify_once(");
+    assert!(once.contains(
+        "classify_ordinary_gui_copyout_result(snapshot, pump, service_wait, nested_user_callback)"
+    ));
+
+    let finish = body(EXECUTE, "unsafe fn finish_hosted_resume(");
+    let arm = finish
+        .split_once("ComponentPumpCompletion::GuiCopyoutPending(")
+        .unwrap()
+        .1;
+    let arm = &arm[..arm.find("\n        ComponentPumpCompletion::").unwrap()];
+    assert!(arm.contains("PendingComponentDispatch::Provider(pending) => pending.nested_user_callback"));
+    assert!(arm.contains("PendingComponentDispatch::Lpc(pending) => pending.nested_user_callback"));
+    assert!(arm.contains("pending.snapshot.callback_token.is_some()"));
+    let handover = body(EXECUTE, "unsafe fn retain_gui_copyout(");
+    assert!(handover.contains("pending.snapshot.client, pending.snapshot.callback_token,"));
+    assert!(!arm.contains("_ => false"));
 }
 
 #[test]

@@ -64,6 +64,9 @@ pub(crate) struct ResumedOrigin {
     /// A resumed SSDT service wait releases its page only on the handler's exact return
     /// receipt, not on transport completion.
     pub(crate) service_wait: bool,
+    /// The frame runs inside a user callback: its result completes against that callback's
+    /// continuation, and a provider or LPC repark stays nested.
+    pub(crate) nested_user_callback: bool,
 }
 
 impl Origin {
@@ -157,12 +160,13 @@ pub(crate) unsafe fn retain_resumed(
     channel: crate::spawn_hosts::PumpChannel,
     dispatch: UserCallbackDispatchContext,
     client: Win32kClientContext,
+    callback_token: Option<u64>,
     arg_snapshot_len: u32,
     arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
     origin: ResumedOrigin,
 ) -> bool {
-    retain(ticket, pump, channel, dispatch, client, None, arg_snapshot_len, arg_snapshot,
-        Origin::Resumed(origin))
+    retain(ticket, pump, channel, dispatch, client, callback_token, arg_snapshot_len,
+        arg_snapshot, Origin::Resumed(origin))
 }
 
 unsafe fn retain(
@@ -273,7 +277,7 @@ pub(crate) unsafe fn needs_callback_reservation(ticket: Ticket) -> bool {
 /// Classify the native result once. A refused pure admission may retry the transfer, never the
 /// physical GUI Reply or the completion-side client unregister/output capture.
 pub(crate) unsafe fn classify_once(ticket: Ticket) -> Option<ProviderWaitPumpCompletion> {
-    let (snapshot, pump, service_wait) = {
+    let (snapshot, pump, service_wait, nested_user_callback) = {
         let row = match (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut) {
             Some(Slot::Retained(row)) if exact(row, ticket) && row.origin.attached()
@@ -286,9 +290,11 @@ pub(crate) unsafe fn classify_once(ticket: Ticket) -> Option<ProviderWaitPumpCom
         row.native_in_flight = true;
         let service_wait = matches!(row.origin,
             Origin::Resumed(ResumedOrigin { service_wait: true, .. }));
-        (row.snapshot, row.snapshot.pump, service_wait)
+        let nested_user_callback = matches!(row.origin,
+            Origin::Resumed(ResumedOrigin { nested_user_callback: true, .. }));
+        (row.snapshot, row.snapshot.pump, service_wait, nested_user_callback)
     };
-    let result = classify_ordinary_gui_copyout_result(snapshot, pump, service_wait);
+    let result = classify_ordinary_gui_copyout_result(snapshot, pump, service_wait, nested_user_callback);
     let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut) else { return None; };
     if !exact(row, ticket) || !row.native_in_flight || row.classified.is_some() {

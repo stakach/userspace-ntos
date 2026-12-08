@@ -1960,10 +1960,10 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
     };
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
-    // #671: an ordinary GUI copyout keeps its exact page until the GUI copyout owner has
-    // captured it, as the initial dispatch does; the owner then parks the page.
-    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending
-        && pending.snapshot.callback_token.is_none();
+    // #671: a GUI copyout keeps its exact page until the GUI copyout owner has captured it,
+    // as the initial dispatch does; the owner then parks the page. A nested frame keeps its
+    // callback context through the owner's resumed origin.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;
     if !gui_owned {
         settle_service_wait_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
             b"service-wait-resume");
@@ -2079,11 +2079,9 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             pump,
         ),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
         retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined
-            | ResumePumpPause::GuiCopyoutPending) => {
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ServiceWaitPumpCompletion::PauseRetained(retained, pump, channel);
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
@@ -2094,7 +2092,8 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             return ServiceWaitPumpCompletion::PauseRetained(deferred, pump, channel);
         }
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive
+            | ResumePumpPause::GuiCopyoutPending =>
             unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ServiceWaitPumpCompletion::PauseRetained(wall, pump, channel);

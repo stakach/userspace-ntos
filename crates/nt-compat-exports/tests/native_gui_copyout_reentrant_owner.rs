@@ -26,7 +26,7 @@ fn gui_classification_releases_its_movable_row_before_native_completion() {
     let body = &OWNER[begin..end];
     let fence = body.find("row.native_in_flight = true;")
         .expect("classification must fence reentry before native completion");
-    let classify = body.find("classify_ordinary_gui_copyout_result(snapshot, pump, service_wait)")
+    let classify = body.find("classify_ordinary_gui_copyout_result(snapshot, pump, service_wait, nested_user_callback)")
         .expect("classification must use local copies, not a borrow into ROWS");
     let clear = body.find("row.native_in_flight = false;")
         .expect("classification must release the fence after recording the result");
