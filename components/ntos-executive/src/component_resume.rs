@@ -924,7 +924,13 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
         let _durable = allocator::enter_durable();
         win32k_glue::ordinary_gui_copyout_owner::defer_retry(ticket);
-        if super::run_ordinary_gui_copyout(ticket, handler) {
+        // A resumed frame's row finishes that frame; an initial dispatch's row its root.
+        let progressed = if win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some() {
+            execute::resume_gui_copyout(handler, ticket).is_some()
+        } else {
+            super::run_ordinary_gui_copyout(ticket, handler)
+        };
+        if progressed {
             let _ = drain_terminals(handler);
         }
     }

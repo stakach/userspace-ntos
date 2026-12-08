@@ -1189,6 +1189,8 @@ pub(crate) enum ProviderWaitPumpCompletion {
 /// #628) is not a provider completion: the caller retains it raw with its prior owner.
 pub(crate) enum ProviderWaitResume {
     Pump(ProviderWaitPumpCompletion),
+    /// An ordinary GUI copyout with its page still active, for the GUI copyout owner.
+    GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel),
 }
@@ -1200,6 +1202,8 @@ impl From<ProviderWaitPumpCompletion> for ProviderWaitResume {
 }
 
 pub(crate) enum LpcWaitPumpCompletion {
+    /// An ordinary GUI copyout with its page still active, for the GUI copyout owner.
+    GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     Completed(CompletedWin32kDispatch),
     ProviderReparked(PendingProviderWaitDispatch),
     Reparked(PendingLpcWaitDispatch),
