@@ -8,12 +8,12 @@ pub(crate) const STALL_100NS: u64 = 10_000_000;
 /// Reports per boot.
 pub(crate) const REPORT_LIMIT: u64 = 32;
 
-/// The provider lane and dispatch whose present completed last.
+/// The provider lane and dispatch whose present completed last. The lane's executor is read
+/// from its own generation-checked binding when reported, never retained here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LastPresent {
     pub(crate) lane_index: u32,
     pub(crate) lane_generation: u64,
-    pub(crate) executor: u64,
     pub(crate) epoch: u64,
     /// Monotonic 100ns time the present completed.
     pub(crate) at: u64,

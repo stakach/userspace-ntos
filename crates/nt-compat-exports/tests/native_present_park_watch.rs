@@ -10,7 +10,7 @@ use watch::{LastPresent, PresentPark, PresentParkWatch, REPORT_LIMIT, STALL_100N
 const AT: u64 = 7_000_000_000;
 
 fn present(at: u64) -> LastPresent {
-    LastPresent { lane_index: 12, lane_generation: 1, executor: 0x2b29e, epoch: 0xaad2, at }
+    LastPresent { lane_index: 12, lane_generation: 1, epoch: 0xaad2, at }
 }
 
 #[test]

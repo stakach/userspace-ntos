@@ -1977,8 +1977,7 @@ unsafe fn note_present(work: &Work) {
     if work.code != nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT { return; }
     let lane = work.dispatch.lane();
     crate::present_park_watch::watch().present(crate::present_park_watch::LastPresent {
-        lane_index: lane.index, lane_generation: lane.generation,
-        executor: work.route.identity().executor, epoch: work.dispatch.epoch(),
+        lane_index: lane.index, lane_generation: lane.generation, epoch: work.dispatch.epoch(),
         at: crate::monotonic_time_100ns(),
     });
 }
