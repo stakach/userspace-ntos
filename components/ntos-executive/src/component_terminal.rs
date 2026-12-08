@@ -1025,12 +1025,12 @@ unsafe fn drain_for(
                 let attempt = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
                     .begin_terminal_stage(identity, reply_object, stage)
                     .expect("terminal stage changed before entry");
-                if identity.external_token().is_some() {
-                    deliver_callback_stage(step, attempt, stage)
-                } else if stage == TerminalStage::Output {
-                    deliver_output_stage(nt_handler, procs, pfilled, step, attempt, stage)
-                } else {
-                    deliver_mechanism_stage(step, attempt, stage)
+                use nt_user_host::terminal_delivery::{stage_route, StageRoute};
+                match stage_route(hosted_terminal_shape(step), stage == TerminalStage::Output) {
+                    StageRoute::Callback => deliver_callback_stage(step, attempt, stage),
+                    StageRoute::Output =>
+                        deliver_output_stage(nt_handler, procs, pfilled, step, attempt, stage),
+                    StageRoute::Mechanism => deliver_mechanism_stage(step, attempt, stage),
                 }
             }
             TerminalPhase::Acknowledged { .. } => {
@@ -1081,6 +1081,16 @@ struct TerminalResult {
 unsafe fn hosted_terminal_result(step: HostedTerminalStep) -> (HostedNativeContinuation, TerminalResult) {
     with_hosted_terminal(step, |continuation, payload| {
         (*continuation, TerminalResult { returned: payload.returned, status: payload.status })
+    })
+}
+
+/// What this terminal holds, for the one delivery and retirement policy.
+unsafe fn hosted_terminal_shape(step: HostedTerminalStep) -> nt_user_host::terminal_delivery::TerminalShape {
+    with_hosted_terminal(step, |continuation, payload| nt_user_host::terminal_delivery::TerminalShape {
+        external_token: step.identity.external_token(),
+        callback_attached: payload.callback.is_some(),
+        hosted_return: matches!(payload.returned, NativeReturn::Hosted(_)),
+        nested_restore: matches!(continuation.pending, PendingComponentDispatch::NestedRestore(_)),
     })
 }
 
@@ -1290,20 +1300,17 @@ unsafe fn retire_acknowledged(
 ) -> u64 {
     let HostedTerminalStep { identity, reply_object, phase, callback_owned } = step;
     let (continuation, payload) = hosted_terminal_result(step);
+    let shape = hosted_terminal_shape(step);
     let shared = {
         let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
         lanes.peer_route(identity.lane()).ok().flatten().and_then(|route| {
             let dispatch = lanes.active_dispatch_identity(identity.lane()).ok().flatten()?;
-            let action = if let Some(token) = identity.external_token() {
-                // A completed nested receive must first return its physical
-                // subcall. A newly yielded callback has no completed subcall here.
-                if matches!(continuation.pending,
-                    PendingComponentDispatch::NestedRestore(_))
-                    && matches!(payload.returned, NativeReturn::Hosted(_))
-                {
-                    SharedReturn::ContinueAndRepark(token)
-                } else {
-                    SharedReturn::Repark(token)
+            use nt_user_host::terminal_delivery::{external_return, ExternalReturn};
+            let action = if let Some(external) = external_return(shape) {
+                match external {
+                    ExternalReturn::Repark(token) => SharedReturn::Repark(token),
+                    ExternalReturn::ContinueAndRepark(token) =>
+                        SharedReturn::ContinueAndRepark(token),
                 }
             } else if !matches!(payload.returned, NativeReturn::Hosted(_)) {
                 return None;
