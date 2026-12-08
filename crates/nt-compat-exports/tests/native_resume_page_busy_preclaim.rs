@@ -10,12 +10,12 @@ const AUTHORITY: &str = include_str!("../../../components/ntos-executive/src/win
 fn selected_hosted_resume_checks_exact_page_before_claiming_its_frame() {
     let eligible = &RESUME[RESUME.find("unsafe fn eligible(").unwrap()..];
     let eligible = &eligible[..eligible.find("unsafe fn candidate(").unwrap()];
-    assert!(eligible.contains("page_resume_admission(hosted.pending)"),
+    assert!(eligible.contains("page_resume_admission(&hosted.pending)"),
         "the scheduler must skip a parked provider while another dispatch owns the page");
 
     let run = &EXECUTE[EXECUTE.find("pub(crate) unsafe fn run_hosted(").unwrap()..];
     let preclaim = &run[..run.find(".begin_resume(").unwrap()];
-    assert!(preclaim.contains("page_resume_admission(continuation.pending)"),
+    assert!(preclaim.contains("page_resume_admission(&continuation.pending)"),
         "revalidate exact page readiness immediately before consuming a selected frame");
     assert!(preclaim.contains("PageResumeAdmission::Busy"),
         "Busy must leave the same frame, completion and Reply for another pass");

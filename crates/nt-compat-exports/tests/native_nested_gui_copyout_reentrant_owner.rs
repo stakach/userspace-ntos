@@ -7,7 +7,7 @@ const OWNER: &str = include_str!("../../../components/ntos-executive/src/nested_
 fn nested_gui_reply_fences_reentry_and_reacquires_its_row_after_native_effects() {
     let start = OWNER.find("while let Some(reply) = pump.gui_copyout_reply")
         .expect("nested GUI Reply loop");
-    let end = OWNER[start..].find("let mut next = pending;")
+    let end = OWNER[start..].find("unsafe fn record_nested_receive(")
         .expect("nested receive result") + start;
     let body = &OWNER[start..end];
     let fence = body.find("row.gui_copyout_in_flight = true;")
@@ -16,7 +16,7 @@ fn nested_gui_reply_fences_reentry_and_reacquires_its_row_after_native_effects()
         .expect("physical Reply claim");
     let record = body.find("row.quarantined_parent_pump = Some(pump);")
         .expect("durable original pump before native Reply");
-    let reply = body.find("resume_nested_gui_copyout_reply(pending, pump, claim)")
+    let reply = body.find("resume_nested_gui_copyout_reply(*pending, pump, claim)")
         .expect("native Reply and receive continuation");
     assert!(fence < claim && claim < record && record < reply);
     assert!(body.contains("row.gui_copyout_in_flight = false;"),
@@ -29,7 +29,7 @@ fn nested_gui_reply_fences_reentry_and_reacquires_its_row_after_native_effects()
 fn acknowledged_followup_reply_stays_durable_across_the_next_page_probe() {
     let start = OWNER.find("while let Some(reply) = pump.gui_copyout_reply")
         .expect("nested GUI Reply loop");
-    let end = OWNER[start..].find("let mut next = pending;")
+    let end = OWNER[start..].find("unsafe fn record_nested_receive(")
         .expect("nested receive result") + start;
     let body = &OWNER[start..end];
     let acknowledged = body.find("Ok(next) => {")
@@ -44,7 +44,7 @@ fn acknowledged_followup_reply_stays_durable_across_the_next_page_probe() {
 
 #[test]
 fn nested_receive_retains_pump_before_final_page_capture() {
-    let start = OWNER.find("let mut next = pending;")
+    let start = OWNER.find("let mut next = *pending;")
         .expect("final nested receive snapshot");
     let end = OWNER[start..].find("NestedRestorePassOutcome::ResultRetained")
         .expect("result retirement") + start;

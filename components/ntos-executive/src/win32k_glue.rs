@@ -5106,6 +5106,7 @@ unsafe fn restore_wait_argument_snapshot(
     true
 }
 
+#[inline(never)]
 pub(crate) unsafe fn resume_suspended_provider_wait_component(
     handler: *mut ExecNtHandler,
     pending: PendingProviderWaitDispatch,
@@ -5518,6 +5519,7 @@ pub(crate) unsafe fn settle_ordinary_gui_nested_repark_page(
     settle_pump_page(dispatch, client, pump, b"ordinary-gui-nested-repark");
 }
 
+#[inline(never)]
 pub(crate) unsafe fn resume_suspended_lpc_wait_component(
     pending: PendingLpcWaitDispatch,
     message_id: u32,

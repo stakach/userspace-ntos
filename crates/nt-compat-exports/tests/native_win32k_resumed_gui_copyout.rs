@@ -46,7 +46,8 @@ const OWNED: [(&str, &str, &str, &str, &str); 3] = [
     ),
     (
         RECEIVE,
-        "pub(crate) unsafe fn resume_suspended_service_wait_component(",
+        // #703: the returned ServiceWait pump is classified in its own frame.
+        "unsafe fn classify_resumed_service_wait(",
         "settle_service_wait_pump_page(",
         "ServiceWaitPumpCompletion::GuiCopyoutPending(pump, channel)",
         "pending.snapshot.callback_token.is_none()",
@@ -103,10 +104,7 @@ fn a_nested_or_receive_gui_copyout_stays_retained() {
             GLUE,
             "pub(crate) unsafe fn resume_suspended_lpc_wait_component(",
         ),
-        (
-            RECEIVE,
-            "pub(crate) unsafe fn resume_suspended_service_wait_component(",
-        ),
+        (RECEIVE, "unsafe fn classify_resumed_service_wait("),
         (
             RECEIVE,
             "pub(crate) unsafe fn resume_suspended_receive_component(",
@@ -132,6 +130,9 @@ fn the_resume_reserves_the_gui_owner_and_hands_the_frame_over() {
         "ordinary_gui_copyout_owner::Reservation::new()",
         ".begin_resume("
     ));
+    // #703: each continuation kind pumps in its own frame after run_hosted claimed it.
+    let run = &EXECUTE[EXECUTE.find("pub(crate) unsafe fn run_hosted(").unwrap()
+        ..EXECUTE.find("pub(crate) unsafe fn resume_gui_copyout(").unwrap()];
     for completion in [
         "win32k_glue::ProviderWaitResume::GuiCopyoutPending(pump, channel)",
         "win32k_glue::LpcWaitPumpCompletion::GuiCopyoutPending(pump, channel)",
@@ -151,7 +152,7 @@ fn the_resume_reserves_the_gui_owner_and_hands_the_frame_over() {
         .expect("finish owns a resumed GUI copyout")
         .1;
     let arm = &arm[..arm.find("\n        ComponentPumpCompletion::").unwrap()];
-    assert!(arm.contains("retain_gui_copyout(row, origin, ticket, previous, pump, channel)"));
+    assert!(arm.contains("retain_gui_copyout(row, origin, ticket, previous, pump, channel, evidence)"));
     let arm = body(EXECUTE, "unsafe fn retain_gui_copyout(");
     assert!(arm.contains("win32k_glue::retain_resumed_gui_copyout("));
     assert!(arm.contains("ComponentSuspensionRuntimeOutcome::Parked"));
@@ -178,15 +179,27 @@ fn the_gui_owner_finishes_a_resumed_frame_through_its_own_key() {
         "nt_component_suspension::SuspensionPhase::Resuming",
         "frame.owner != origin.owner || frame.admission_sequence != origin.admission_sequence",
         "CallbackTransfer::reserve()",
+        "EvidenceReservation::reserve()",
         "gui::resume_capture_and_reply(ticket)",
-        "gui::classify_once(ticket)",
-        "component_completion(",
-        "finish_hosted_resume(",
+        "finish_gui_copyout(",
         "gui::retire_resumed(ticket)",
     ] {
         let next = drive[at..]
             .find(step)
             .unwrap_or_else(|| panic!("resume_gui_copyout: {step}"));
+        at += next + step.len();
+    }
+    // #703: the captured copyout is classified and finished in its own frame.
+    let finish = body(EXECUTE, "unsafe fn finish_gui_copyout(");
+    let mut at = 0;
+    for step in [
+        "ordinary_gui_copyout_owner::classify_once(ticket)",
+        "component_completion(",
+        "finish_hosted_resume(",
+    ] {
+        let next = finish[at..]
+            .find(step)
+            .unwrap_or_else(|| panic!("finish_gui_copyout: {step}"));
         at += next + step.len();
     }
     assert!(OWNER.contains("Resumed(ResumedOrigin)"));
