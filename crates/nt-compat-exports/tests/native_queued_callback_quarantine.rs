@@ -107,6 +107,8 @@ const QUEUE_ITEMS: &[&str] = &[
     "pub(super) unsafe fn retain_pump(",
     "pub(super) unsafe fn enter(",
     "unsafe fn acknowledge_resumed_return(",
+    "pub(crate) enum IdentityCheck",
+    "impl IdentityCheck",
     "fn selector_for(",
     "pub(crate) unsafe fn queued_callback_root_action(",
     "pub(crate) unsafe fn watch_queued_callback_root_retirement(",
@@ -339,11 +341,18 @@ static PHYSICAL_BOUND: AtomicBool = AtomicBool::new(true);
 unsafe fn terminal_physical_bound(_: QueuedCallbackSelector, _: DriverInstance) -> bool {
     PHYSICAL_BOUND.load(Ordering::Relaxed)
 }
+/// The live route check a test makes fail, or `None` while the provider is unchanged.
+static IDENTITY_FAILS: std::sync::Mutex<Option<IdentityCheck>> = std::sync::Mutex::new(None);
 /// The scheduler's live route check, reduced to the retained pump's own identity.
 unsafe fn exact_physical_identity(
     _: usize, row: &Row,
-) -> Option<component_scheduler::ChildWorkPhysicalIdentity> {
-    row.continuation.parked()?.child_work_identity()
+) -> Result<component_scheduler::ChildWorkPhysicalIdentity, IdentityCheck> {
+    let pump = row.continuation.parked().ok_or(IdentityCheck::NotParked)?;
+    let identity = pump.child_work_identity().ok_or(IdentityCheck::NoChildIdentity)?;
+    match *IDENTITY_FAILS.lock().unwrap() {
+        Some(check) => Err(check),
+        None => Ok(identity),
+    }
 }
 
 /// The innermost held settlement owner (#382 S2). This fixture holds no File or CONNECT pump,
@@ -451,6 +460,7 @@ fn reset() {
     RINGS.lock().unwrap().clear();
     unsafe { *core::ptr::addr_of_mut!(SHARED) = [[0; 2]; 8]; }
     PHYSICAL_BOUND.store(true, Ordering::Relaxed);
+    *IDENTITY_FAILS.lock().unwrap() = None;
     local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);

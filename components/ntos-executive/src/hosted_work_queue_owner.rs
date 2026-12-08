@@ -394,31 +394,76 @@ pub(super) unsafe fn abort_before_enter(index: usize, key: QueueEntryKey) -> boo
     true
 }
 
+/// The check a parked row's retained child identity failed (#382 S3a). The first five are its
+/// provider's lifecycle: the instance, its domain, its primary route or thread, or the route's
+/// physical source changed, by relaunch or teardown. The pump holds its lane's Reply while the
+/// row is parked, so neither the lane's active dispatch nor its Reply can move under it: a
+/// `Dispatch` or `Reply` mismatch is a broken invariant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IdentityCheck {
+    /// The row holds no parked pump.
+    NotParked,
+    /// The parked pump has no child-work identity, so the root can never select it.
+    NoChildIdentity,
+    InstanceGone,
+    Domain,
+    Route,
+    Thread,
+    Source,
+    Dispatch,
+    Reply,
+}
+
+impl IdentityCheck {
+    pub(crate) const fn name(self) -> &'static [u8] {
+        match self {
+            Self::NotParked => b"not-parked",
+            Self::NoChildIdentity => b"no-child-identity",
+            Self::InstanceGone => b"instance-gone",
+            Self::Domain => b"domain",
+            Self::Route => b"route",
+            Self::Thread => b"thread",
+            Self::Source => b"source",
+            Self::Dispatch => b"dispatch",
+            Self::Reply => b"reply",
+        }
+    }
+}
+
 unsafe fn exact_physical_identity(
     index: usize, row: &Row,
-) -> Option<component_scheduler::ChildWorkPhysicalIdentity> {
+) -> Result<component_scheduler::ChildWorkPhysicalIdentity, IdentityCheck> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
-    let identity = row.continuation.parked()?.child_work_identity()?;
-    let inst = instance(index)?;
+    let pump = row.continuation.parked().ok_or(IdentityCheck::NotParked)?;
+    let identity = pump.child_work_identity().ok_or(IdentityCheck::NoChildIdentity)?;
+    let inst = instance(index).ok_or(IdentityCheck::InstanceGone)?;
     let key = row.claim.invocation();
-    let domain = instance_domain_identity(inst)?;
-    let source = runtime::physical_source(identity.route).ok()?;
-    if key.domain_id != inst.hosted_domain_id
-        || key.domain_cookie != inst.hosted_domain_cookie
-        || identity.route != hosted_ingress_sources::primary_route(index)?
-        || identity.tcb != inst.tcb || identity.pml4 != inst.pml4
+    let domain = instance_domain_identity(inst).ok_or(IdentityCheck::Domain)?;
+    if key.domain_id != inst.hosted_domain_id || key.domain_cookie != inst.hosted_domain_cookie {
+        return Err(IdentityCheck::Domain);
+    }
+    if Some(identity.route) != hosted_ingress_sources::primary_route(index) {
+        return Err(IdentityCheck::Route);
+    }
+    if identity.tcb != inst.tcb || identity.pml4 != inst.pml4
         || identity.shared_va != inst.exec_shared_va
-        || source.domain != runtime::PhysicalDomain::Hosted(domain)
+    { return Err(IdentityCheck::Thread); }
+    let source = runtime::physical_source(identity.route).map_err(|_| IdentityCheck::Source)?;
+    if source.domain != runtime::PhysicalDomain::Hosted(domain)
         || source.kind != runtime::PhysicalSourceKind::Primary
         || source.tcb != identity.tcb || source.pml4 != identity.pml4
-        || runtime::dispatch(identity.route).ok() != Some(identity.dispatch)
-        || runtime::current_reply(identity.route).ok() != Some(identity.reply_cap)
-    { return None; }
-    Some(identity)
+    { return Err(IdentityCheck::Source); }
+    if runtime::dispatch(identity.route).ok() != Some(identity.dispatch) {
+        return Err(IdentityCheck::Dispatch);
+    }
+    if runtime::current_reply(identity.route).ok() != Some(identity.reply_cap) {
+        return Err(IdentityCheck::Reply);
+    }
+    Ok(identity)
 }
 
 fn selector_for(index: usize, row: &Row) -> Option<QueuedCallbackSelector> {
-    let physical = unsafe { exact_physical_identity(index, row) }?;
+    let physical = unsafe { exact_physical_identity(index, row) }.ok()?;
     Some(QueuedCallbackSelector { claim: QueuedCallbackClaim::of(index, row), physical })
 }
 
@@ -481,7 +526,7 @@ pub(crate) unsafe fn queued_callback_refreshed_selector(
     let index = owner.claim.index;
     let row = (&*core::ptr::addr_of!(CLAIMS)).get(index)?.as_ref()?;
     if !owner.claim.owns(row) || row.continuation.is_resuming() { return None; }
-    let physical = exact_physical_identity(index, row)?;
+    let physical = exact_physical_identity(index, row).ok()?;
     (physical != owner.physical)
         .then_some(QueuedCallbackSelector { claim: owner.claim, physical })
 }
@@ -756,7 +801,7 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
             return QueuedCallbackProgress::Blocked;
         };
         if !same_selector(row, selector)
-            || exact_physical_identity(index, row) != Some(selector.physical)
+            || exact_physical_identity(index, row) != Ok(selector.physical)
             || newer_row_fences(rows, row)
         { return QueuedCallbackProgress::Blocked; }
         let retry = row.continuation.parked()
