@@ -5,6 +5,9 @@ use syn::visit::Visit;
 mod boot_progress;
 fn explorer_chrome_runtime_milestones_reached() -> bool { false }
 fn print_str(_: &[u8]) {}
+mod driver_launch {
+    pub(crate) fn print_connect_dispatch_census() {}
+}
 
 fn named_path(path: &syn::Path, name: &str) -> bool {
     path.segments.last().is_some_and(|part| part.ident == name)

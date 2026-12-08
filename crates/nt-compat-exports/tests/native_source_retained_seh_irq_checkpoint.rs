@@ -17,12 +17,12 @@ fn retained_seh_receive_services_irq_before_blocking_without_replaying_reply() {
     syn::parse_str::<syn::ItemFn>(receive).expect("parse the actual native receiver");
 
     let blocking = receive
-        .find("runtime::receive(execution, ch.tcb,")
+        .find("receive_or_park(route, execution, ch.tcb,")
         .expect("physical receive selected by timer checkpoint");
     let formula = receive.find("let blocking = serviced_scheduler_yield || !timer_checkpoint;")
         .expect("exact retained receive blocking rule");
     assert!(formula < blocking);
-    assert!(receive[blocking..].contains("runtime::receive(execution, ch.tcb, blocking, trace_enclosed)"));
+    assert!(receive[blocking..].contains("receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed)"));
     assert!(receive[..blocking].contains("let timer_checkpoint = !retained_seh"),
         "retained SEH must always use the blocking receive");
     assert!(
@@ -74,12 +74,12 @@ fn non_yielding_syscall_receive_services_latched_irq_before_blocking() {
         .next()
         .unwrap();
     let blocking = receive
-        .find("runtime::receive(execution, ch.tcb,")
+        .find("receive_or_park(route, execution, ch.tcb,")
         .expect("physical receive selected by timer checkpoint");
     let formula = receive.find("let blocking = serviced_scheduler_yield || !timer_checkpoint;")
         .expect("exact retained receive blocking rule");
     assert!(formula < blocking);
-    assert!(receive[blocking..].contains("runtime::receive(execution, ch.tcb, blocking, trace_enclosed)"));
+    assert!(receive[blocking..].contains("receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed)"));
     assert!(receive[..blocking].contains("ch.caps.kind == ReqKind::Irp || ch.caps.kernel_irq_yield"),
         "non-yielding syscall channels must always use the blocking receive");
     assert!(

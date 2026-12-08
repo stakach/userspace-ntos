@@ -284,8 +284,8 @@ impl NativeWorkerProbe {
     }
 }
 
-/// A member answers each exact idle request with an idle yield and each census turn with its
-/// census, then rearms its receive. Any other request is a protocol violation.
+/// A member answers each exact idle request with an idle yield, each census turn with its
+/// census and each CONNECT turn with its terminal after any parks, then rearms its receive. Any other request is a protocol violation.
 pub(super) fn worker_loop(args: &WorkerEntryArgs) -> ! {
     let (mut info, mut nonce, mut words) = private_transport::receive_turn(args.endpoint, args.reply);
     loop {
@@ -294,6 +294,10 @@ pub(super) fn worker_loop(args: &WorkerEntryArgs) -> ! {
             CENSUS_REQUEST_INFO => (CENSUS_YIELD_INFO, unsafe {
                 state_census(ClientContext { pi: words[0], scratch_base: words[1] })
             }),
+            super::connect_turn::CONNECT_REQUEST_INFO => {
+                unsafe { super::connect_turn::run_member_connect_turn(args, nonce) };
+                (super::connect_turn::CONNECT_DONE_INFO, 0)
+            }
             _ => unsafe { core::arch::asm!("ud2", options(noreturn)) },
         };
         (info, nonce, words) = private_transport::reply_receive_turn(

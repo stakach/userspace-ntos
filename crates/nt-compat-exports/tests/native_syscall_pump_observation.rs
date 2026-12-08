@@ -80,7 +80,7 @@ fn active_syscall_phase_follows_only_its_exact_scope_sequence() {
     assert!(transition.contains("slot.sequence.load(Ordering::Acquire) != sequence"),
         "an old scope must not update a slot reused by another provider call");
     let receive = fragment(PUMP, "pub(super) unsafe fn receive(", "pub(super) unsafe fn autonomous");
-    let native_receive = receive.find("runtime::receive(execution, ch.tcb,").unwrap();
+    let native_receive = receive.find("receive_or_park(route, execution, ch.tcb,").unwrap();
     let hosted = receive.find("Ok(runtime::Arrival::Hosted) =>").unwrap();
     let call = receive.find("Ok(runtime::Arrival::Call { route: sender, reply }) =>").unwrap();
     let notification = receive.find("Ok(runtime::Arrival::Notification(message)) =>").unwrap();
@@ -117,7 +117,7 @@ fn active_syscall_reply_observation_is_copied_at_a_safe_pump_boundary() {
             "the ingress observation must safely compare the current route, lane, and kernel binding: {call}");
     }
     let receive = fragment(PUMP, "pub(super) unsafe fn receive(", "pub(super) unsafe fn autonomous");
-    let native_receive = receive.find("runtime::receive(execution, ch.tcb,").unwrap();
+    let native_receive = receive.find("receive_or_park(route, execution, ch.tcb,").unwrap();
     assert!(receive[..native_receive].contains("record_active_syscall_physical_owner("),
         "the pump must copy physical evidence while it still owns a safe event boundary");
     let census = fragment(PUMP, "pub(super) fn print_active_syscall_receive_census()", "fn capture_active_irp_snapshot");
