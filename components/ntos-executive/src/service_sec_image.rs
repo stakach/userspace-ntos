@@ -16496,6 +16496,10 @@ unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
     }
     // A queued callback's floor excludes its older File/Hook parent. Source rows keep
     // their exact File owner ID even after the File row retires.
+    // A plain pump's return outlived its row: the root's records disagree (#723).
+    if let Some(fault) = crate::driver_launch::plain_file_pump_fault() {
+        return FilePumpTurn::Fault(fault.into());
+    }
     // An unconsumed Hook source whose pump row is gone can never advance: stop by name.
     if let Some(fault) = crate::driver_launch::lost_hook_pump_after(floor) {
         return FilePumpTurn::Fault(fault.into());

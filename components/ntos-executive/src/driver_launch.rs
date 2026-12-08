@@ -217,6 +217,11 @@ pub(crate) use component_scheduler::service_continuation::{ServiceDelivery, Serv
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, and each kept backend
 /// dispatch, once.
+/// A plain File pump's latched broken invariant: the root's File settlement stops by name (#723).
+pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFault> {
+    hosted_file_owners::plain_pump_fault()
+}
+
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
