@@ -1412,8 +1412,10 @@ unsafe fn retire_acknowledged(
             return 0;
         }
     }
+    // #671: a GUI copyout completed inside a callback continues its subcall, then reparks.
     if matches!(continuation.pending, PendingComponentDispatch::GuiCopyout(_))
-        && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
+        && (!matches!(shared, Some((_, _, SharedReturn::Complete
+            | SharedReturn::ContinueAndRepark(_) | SharedReturn::Repark(_))))
             || !gui_ticket.is_some_and(|ticket|
                 win32k_glue::ordinary_gui_copyout_owner::can_retire_terminal(ticket, identity)))
     {

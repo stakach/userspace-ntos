@@ -299,8 +299,12 @@ pub(crate) unsafe fn classify_once(ticket: Ticket) -> Option<ProviderWaitPumpCom
         row.native_in_flight = true;
         let service_wait = matches!(row.origin,
             Origin::Resumed(ResumedOrigin { service_wait: true, .. }));
-        let nested_user_callback = matches!(row.origin,
-            Origin::Resumed(ResumedOrigin { nested_user_callback: true, .. }));
+        // A Root row's dispatch is nested exactly when it ran inside an outer callback.
+        let nested_user_callback = match row.origin {
+            Origin::Resumed(origin) => origin.nested_user_callback,
+            Origin::Root { .. } => row.snapshot.callback_token.is_some(),
+            Origin::Unattached => false,
+        };
         (row.snapshot, row.snapshot.pump, service_wait, nested_user_callback)
     };
     let result = classify_ordinary_gui_copyout_result(snapshot, pump, service_wait, nested_user_callback);

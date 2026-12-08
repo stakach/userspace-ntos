@@ -256,6 +256,8 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
 
     /// Admit a completed ordinary GUI receive half directly to the existing terminal stages.
     /// The caller retains its root Reply until terminal retirement acknowledges the transfer.
+    /// Inside a user callback, `outer_callback_token` names that callback's exact live token;
+    /// the terminal returns through it and leaves it live.
     pub fn retain_gui_copyout_terminal_owned(
         &mut self,
         route: peer_registry::PeerRoute,
@@ -263,17 +265,19 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         reply: u64,
         owner: SuspensionOwner,
         generation: u64,
+        outer_callback_token: Option<u64>,
         admission_sequence: u64,
         continuation: C,
         payload: T,
     ) -> Result<TerminalIdentity, (LaneError, C, T)> {
         self.retain_external_terminal_with_callback_owned(
             route, dispatch, reply, owner, SuspensionKey::gui_copyout(generation),
-            None, None, admission_sequence, continuation, payload,
+            outer_callback_token, None, admission_sequence, continuation, payload,
         )
     }
 
-    /// Transfer one captured GUI callback above the already running ordinary dispatch.
+    /// Transfer one captured GUI callback above the already running ordinary dispatch, and
+    /// above its exact outer callback when that dispatch itself runs inside one.
     pub fn retain_gui_copyout_callback_terminal_owned(
         &mut self,
         route: peer_registry::PeerRoute,
@@ -281,6 +285,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         reply: u64,
         owner: SuspensionOwner,
         generation: u64,
+        outer_callback_token: Option<u64>,
         callback_token: u64,
         admission_sequence: u64,
         continuation: C,
@@ -291,7 +296,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         self.retain_external_terminal_with_callback_owned(
             route, dispatch, reply, owner, SuspensionKey::gui_copyout(generation),
-            None, Some(callback_token), admission_sequence, continuation, payload,
+            outer_callback_token, Some(callback_token), admission_sequence, continuation, payload,
         )
     }
 
