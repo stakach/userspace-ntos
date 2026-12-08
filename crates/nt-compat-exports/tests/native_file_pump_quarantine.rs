@@ -110,6 +110,44 @@ fn reset(next: Vec<Row>) {
 "#;
 
 const ROW_CASES: &str = r#"
+/// With no row Blocked, every S3b predicate equals the one it replaced: any Hook row above the
+/// floor in PumpSuspended or PumpReturned. This covers every stack of up to four rows, and
+/// every floor. A healthy boot schedules the File stack exactly as before (#382 S3b).
+#[test]
+fn without_a_blocked_row_every_predicate_matches_the_one_it_replaced() {
+    let flights = [Flight::Dispatch, Flight::PumpSuspended, Flight::PumpReturned, Flight::Idle];
+    // Per row: a hook_pump or none, and each non-Blocked flight.
+    let choices = 2 * flights.len();
+    for count in 0..=4u32 {
+        for mut code in 0..choices.pow(count) {
+            let mut next = Vec::new();
+            for id in 1..=u64::from(count) {
+                let choice = code % choices;
+                code /= choices;
+                next.push(Row {
+                    id,
+                    hook_pump: (choice % 2 == 0).then_some(id + 100),
+                    flight: flights[choice / 2],
+                });
+            }
+            reset(next);
+            for floor in 0..=5 {
+                let replaced = rows().iter().any(|owner| owner.id > floor
+                    && owner.hook_pump.is_some()
+                    && matches!(owner.flight, Flight::PumpSuspended | Flight::PumpReturned));
+                assert_eq!(generic_file_pump_unsettled_after(floor), replaced);
+                assert_eq!(generic_file_pump_fences_after(floor), replaced);
+                assert!(!generic_file_pump_quarantined_after(floor));
+                for owner in rows().iter() {
+                    assert_eq!(newer_pump_fences(owner.id), rows().iter().any(|inner|
+                        inner.id > owner.id && inner.hook_pump.is_some()
+                        && matches!(inner.flight, Flight::PumpSuspended | Flight::PumpReturned)));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_lone_blocked_row_leaves_the_root_settled() {
     reset(vec![hook(27, Flight::Blocked)]);

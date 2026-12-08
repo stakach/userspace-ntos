@@ -164,3 +164,27 @@ fn quarantined_lane_is_fenced_without_suspending_other_lanes() {
             QueuedCallbackLaneAdmission::SettleFirst);
     }
 }
+
+/// With no row Quarantined and no other owner's quarantine, the S3b predicates equal the ones
+/// they replaced: a row owns the root when Parked or Resuming, and a lane with a row settles
+/// first. This covers every set of up to four rows (#382 S3b).
+#[test]
+fn without_a_quarantine_every_predicate_matches_the_one_it_replaced() {
+    let states = [Absent, Parked, Resuming];
+    for count in 0..=4u32 {
+        for mut code in 0..states.len().pow(count) {
+            let mut rows = alloc::vec::Vec::new();
+            for sequence in 1..=u64::from(count) {
+                rows.push((sequence, states[code % states.len()]));
+                code /= states.len();
+            }
+            let replaced = rows.iter().any(|(_, occupancy)| matches!(occupancy, Parked | Resuming));
+            assert_eq!(queued_callback_rows_unsettled(rows.iter().copied(), |_| false), replaced);
+            for &(sequence, occupancy) in &rows {
+                assert!(!queued_callback_row_waits_on_quarantined(rows.iter().copied(), sequence));
+                assert_eq!(queued_callback_lane_admission(Some(occupancy), false),
+                    QueuedCallbackLaneAdmission::SettleFirst);
+            }
+        }
+    }
+}
