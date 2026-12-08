@@ -3,7 +3,11 @@
 import unittest
 
 from scripts.check_native_root_stack_frame import (
+    MAX_IMAGE_FRAME_BYTES,
+    SERVICE_LOOP_FUNCTIONS,
+    TOP_FRAMES_SUM_BYTES,
     check_image_budget,
+    check_named_budget,
     frame_bytes_from_disassembly,
     image_frames,
 )
@@ -89,12 +93,42 @@ class NativeImageFrameBudgetTests(unittest.TestCase):
         self.assertIn("win32k_dispatch_wide_observed_inner", failures[0])
         self.assertIn("top-2 frames total 67056 bytes exceeds 65536", failures[1])
 
+    def test_the_step1_image_fails_the_ratcheted_budget(self):
+        # RED: the #703 step 1 image, largest 343,608 and top 16 together 3,279,488 bytes.
+        frames = {"run_root_maintenance": 343_608, "rest_of_top_16": 3_279_488 - 343_608}
+        failures = check_image_budget(frames)
+        self.assertEqual(len(failures), 2)
+        self.assertGreater(343_608, MAX_IMAGE_FRAME_BYTES)
+        self.assertGreater(3_279_488, TOP_FRAMES_SUM_BYTES)
+
     def test_a_new_large_frame_entering_the_top_fails_the_sum(self):
         frames = image_frames(IMAGE_LISTING.splitlines(True))
         frames["new::scratch_buffer_on_stack"] = 0x8000
         self.assertEqual(check_image_budget(frames, top=2, max_frame=0x10568,
                                             top_sum=0x10568 + 0x88),
                          [f"top-2 frames total {0x10568 + 0x8000} bytes exceeds {0x10568 + 0x88}"])
+
+
+class ServiceLoopFrameBudgetTests(unittest.TestCase):
+    # #703 step 1 measured these frames on the CI-identical build of the faulting image.
+    STEP1_FRAMES = dict(zip(SERVICE_LOOP_FUNCTIONS, (343_608, 337_416, 297_448, 249_384)))
+
+    def test_the_step1_service_loop_frames_fail_the_budget(self):
+        # RED: every frame of the KVM 47996601776 chain is over the per-function budget.
+        failures = check_named_budget(self.STEP1_FRAMES)
+        self.assertEqual(len(failures), 4)
+        self.assertIn("run_root_maintenance frame 343608 bytes exceeds 65536", failures[0])
+
+    def test_frames_within_the_budget_pass(self):
+        frames = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 64 * 1024)
+        frames["unrelated::large"] = 0x40000
+        self.assertEqual(check_named_budget(frames), [])
+
+    def test_a_renamed_or_inlined_function_fails_rather_than_passing_unmeasured(self):
+        frames = dict.fromkeys(SERVICE_LOOP_FUNCTIONS[1:], 0x1000)
+        failures = check_named_budget(frames)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("run_root_maintenance is not in the image", failures[0])
 
 
 if __name__ == "__main__":

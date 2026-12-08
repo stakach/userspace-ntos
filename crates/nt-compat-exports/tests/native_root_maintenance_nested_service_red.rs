@@ -36,7 +36,7 @@ fn effectful_parked_return_is_owned_when_result_store_refuses() {
     assert!(!retained.contains("|| row.post_pump.is_some()"),
         "a second effectful return must be retained beside the first accepted result");
     let quarantine = run.find("root_maintenance_owner::is_quarantined(ticket)").unwrap();
-    let receive = run.find("resume_suspended_root_maintenance_component(pending)").unwrap();
+    let receive = run.find("resume_suspended_root_maintenance_component(*pending)").unwrap();
     assert!(quarantine < receive, "a quarantined owner must refuse before another receive");
     assert!(OWNER.contains("if row.state != State::Admitted || !row.physical.held()"));
     assert!(OWNER.contains("if row.state != State::Resuming { continue; }"));

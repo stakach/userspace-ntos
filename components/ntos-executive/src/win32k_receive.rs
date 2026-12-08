@@ -1683,11 +1683,13 @@ unsafe fn restore_claimed_receive_page(
     ReceivePageRestoreOutcome::Ready(resources.callback_transfer)
 }
 
+/// Its pump state lives in this frame only while the receive runs, not in each caller (#703).
+#[inline(never)]
 pub(crate) unsafe fn resume_suspended_receive_component(
-    pending: PendingReceiveDispatch,
+    pending: &PendingReceiveDispatch,
     boundary: runtime::ReceiveSettlementBoundary,
 ) -> ReceivePumpCompletion {
-    let callback_transfer = match restore_claimed_receive_page(&pending, boundary) {
+    let callback_transfer = match restore_claimed_receive_page(pending, boundary) {
         ReceivePageRestoreOutcome::Ready(callback_transfer) => callback_transfer,
         ReceivePageRestoreOutcome::Deferred(boundary) => return ReceivePumpCompletion::Deferred(boundary),
         ReceivePageRestoreOutcome::Fenced => return ReceivePumpCompletion::Fenced,
@@ -1729,7 +1731,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
     let pause = pump.pause().resumed();
     match pause {
         ResumePumpPause::CaptureRefused => {
-            return ReceivePumpCompletion::CaptureRefused(pending, pump, channel, callback_transfer);
+            return ReceivePumpCompletion::CaptureRefused(*pending, pump, channel, callback_transfer);
         }
         ResumePumpPause::Receive => {
             let yielded = pump.receive_yield().expect("classified Receive");
