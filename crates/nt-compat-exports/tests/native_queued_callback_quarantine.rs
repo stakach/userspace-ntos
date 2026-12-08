@@ -211,7 +211,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     }
     for declaration in [
         "pub(crate) enum SettlementFault", "impl SettlementFault", "impl From<QueueFault>",
-        "impl From<FilePumpFault>", "pub(crate) fn retain_orphan<",
+        "impl From<FilePumpFault>", "impl From<ConnectPumpFault>", "pub(crate) fn retain_orphan<",
     ] {
         fixture.push_str(&item(FAULT, declaration));
         fixture.push('\n');
@@ -249,7 +249,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 14 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 15 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -263,6 +263,13 @@ use nt_component_suspension::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FilePumpFault {}
 impl FilePumpFault {
+    pub(crate) const fn reason(self) -> &'static [u8] { match self {} }
+}
+
+/// Nor does it drive a CONNECT pump, so no CONNECT pump fault arises.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectPumpFault {}
+impl ConnectPumpFault {
     pub(crate) const fn reason(self) -> &'static [u8] { match self {} }
 }
 
@@ -290,6 +297,11 @@ fn driver(index: usize) -> DriverInstance {
     }
 }
 unsafe fn instance(index: usize) -> Option<DriverInstance> { Some(driver(index)) }
+fn instance_domain_identity(inst: DriverInstance) -> Option<(u64, u64)> {
+    Some((inst.hosted_domain_id, inst.hosted_domain_cookie))
+}
+/// The exact port lane a quarantined CONNECT pump holds, if any (#382 S3c).
+static CONNECT_LANE: Mutex<Option<(usize, (u64, u64))>> = Mutex::new(None);
 /// The provider ring in each shared page. Replacing one models a ring this claim never held.
 static RINGS: Mutex<Vec<(u64, &'static Ring)>> = Mutex::new(Vec::new());
 fn hosted_work_queue_admission(shared_va: u64) -> &'static Ring {
@@ -448,6 +460,10 @@ pub mod driver_launch {
     pub(crate) fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
     /// This fixture holds no File row, so none ever blocks.
     pub(crate) fn file_row_block_epoch() -> u64 { 0 }
+    pub(crate) fn connect_row_quarantine_epoch() -> u64 { 0 }
+    pub(crate) fn connect_port_lane_quarantined(instance: usize, domain: (u64, u64)) -> bool {
+        *CONNECT_LANE.lock().unwrap() == Some((instance, domain))
+    }
     pub(crate) struct IoManager;
     impl IoManager {
         pub(crate) fn completion_sequence(&self) -> u64 { 0 }
@@ -540,6 +556,7 @@ fn reset() {
     LOG.lock().unwrap().clear();
     OUT.lock().unwrap().clear();
     RINGS.lock().unwrap().clear();
+    *CONNECT_LANE.lock().unwrap() = None;
     unsafe { *core::ptr::addr_of_mut!(SHARED) = [[0; 2]; 8]; }
     PHYSICAL_BOUND.store(true, Ordering::Relaxed);
     *IDENTITY_FAILS.lock().unwrap() = None;
@@ -651,6 +668,23 @@ fn a_refreshed_witness_names_only_the_same_claim() {
         let other = park(N, 91);
         let foreign = QueuedCallbackSelector { physical: identity(Q, 80), ..other };
         assert!(!foreign.refreshes(turn), "another claim is never a refresh");
+    }
+}
+
+#[test]
+fn a_quarantined_connect_pump_fences_only_its_exact_port_lane() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let domain = instance_domain_identity(driver(N)).unwrap();
+        *CONNECT_LANE.lock().unwrap() = Some((N, domain));
+        assert_eq!(lane_admission(N), QueuedCallbackLaneAdmission::Fenced,
+            "no work item enters a driver whose CONNECT dispatch stopped for good");
+        assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::Admit,
+            "every other lane keeps running");
+        *CONNECT_LANE.lock().unwrap() = Some((N, (domain.0, domain.1 + 1)));
+        assert_eq!(lane_admission(N), QueuedCallbackLaneAdmission::Admit,
+            "only the exact domain generation is fenced");
     }
 }
 

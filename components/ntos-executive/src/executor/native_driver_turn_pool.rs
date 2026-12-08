@@ -157,8 +157,9 @@ impl NativeWorkerProbe {
         if self.table.bind_fault(&run, binding).is_err() {
             return self.retain_census_run(run, at(b"census-bind-fault"));
         }
-        let endpoint_claim = self.driver_turns[index].ingress_claim.as_ref()
-            .ok_or(at(b"census-endpoint-claim"))?;
+        let Some(endpoint_claim) = self.driver_turns[index].ingress_claim.as_ref() else {
+            return self.retain_census_run(run, at(b"census-endpoint-claim"));
+        };
         let job = match self.table.bind_turn_job(&run, endpoint_claim, RootTurn::StateCensus) {
             Ok(job) => job,
             Err(_) => return self.retain_census_run(run, at(b"census-bind-turn")),
@@ -173,8 +174,9 @@ impl NativeWorkerProbe {
         let exact = private_transport::checked_reoffer(
             info, result, echoed, CENSUS_YIELD_INFO, job.nonce(), tcb, reply, endpoint,
         );
-        let endpoint_claim = self.driver_turns[index].ingress_claim.as_ref()
-            .ok_or(at(b"census-endpoint-claim"))?;
+        let Some(endpoint_claim) = self.driver_turns[index].ingress_claim.as_ref() else {
+            return self.retain_census_run(run, at(b"census-endpoint-claim"));
+        };
         let terminal = if exact {
             unsafe { ExactPassiveReceiveProof::after_checked_query(executor, endpoint_claim, private_reply) }
                 .and_then(|rearm| unsafe {

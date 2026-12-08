@@ -1121,3 +1121,11 @@ diagnosis-free failure.
 ## Compare Branches In A Worktree, Not With Stash
 - `git stash` on a clean tree stashes nothing, and the next `git stash pop` applies an older
   unrelated stash. To compare branches, use a separate worktree or `git show <rev>:<path>`.
+
+## Focused Tests Do Not Prove A Commit
+- Native code can pass its focused fixtures and still break other checks. A function-local
+  static under `executor/` fails the layout check. A new retain site breaks another fixture's
+  count pin (#382 S3c, 543745541 and 1d5ce288c).
+- Before reporting any commit as done, run `scripts/check_executive_layout_statics.sh` and a
+  full `cargo test -p nt-compat-exports --locked --no-fail-fast`, and report their measured
+  results. Do the same for work delegated to a subagent.

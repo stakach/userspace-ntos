@@ -2,6 +2,7 @@
 //! disagree, so nothing can be contained: the service loop stops under the fault's own name,
 //! after the site's bounded receipt.
 
+use super::hosted_connect_live::ConnectPumpFault;
 use super::hosted_file_owners::FilePumpFault;
 use super::hosted_work_queue_owner::QueueFault;
 
@@ -10,6 +11,7 @@ use super::hosted_work_queue_owner::QueueFault;
 pub(crate) enum SettlementFault {
     Queue(QueueFault),
     FilePump(FilePumpFault),
+    ConnectPump(ConnectPumpFault),
 }
 
 impl SettlementFault {
@@ -18,6 +20,7 @@ impl SettlementFault {
         match self {
             Self::Queue(fault) => fault.reason(),
             Self::FilePump(fault) => fault.reason(),
+            Self::ConnectPump(fault) => fault.reason(),
         }
     }
 }
@@ -40,5 +43,11 @@ impl From<QueueFault> for SettlementFault {
 impl From<FilePumpFault> for SettlementFault {
     fn from(fault: FilePumpFault) -> Self {
         Self::FilePump(fault)
+    }
+}
+
+impl From<ConnectPumpFault> for SettlementFault {
+    fn from(fault: ConnectPumpFault) -> Self {
+        Self::ConnectPump(fault)
     }
 }

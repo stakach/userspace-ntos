@@ -51,7 +51,7 @@ fn root_binds_the_supervisor_and_exact_turn_before_the_call_and_settles_only_exa
     // Every refusal after the token moved keeps the run; nothing retries.
     assert_eq!(
         census.matches("return self.retain_census_run(run,").count(),
-        5
+        7
     );
     let start = body_of(POOL, "    pub(crate) unsafe fn start_driver_turn_pool(");
     ordered(

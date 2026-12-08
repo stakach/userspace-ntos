@@ -86,6 +86,8 @@ mod hosted_connect_capture;
 mod hosted_connect_work;
 #[path = "hosted_connect_live.rs"]
 mod hosted_connect_live;
+#[path = "hosted_connect_occupancy.rs"]
+mod hosted_connect_occupancy;
 pub(crate) use hosted_connect_live::{ParkedConnect, PendingConnectSubmit, SubmitRun};
 #[path = "hosted_class_callback_lane.rs"]
 mod hosted_class_callback_lane;
@@ -73260,6 +73262,11 @@ pub(crate) fn returned_hook_pump_ready() -> bool {
     hosted_input_hook_live::returned_hook_pump_ready()
 }
 
+/// An unconsumed Hook source above `floor` lost its exact pump row: a named stop (#382 S3c).
+pub(crate) fn lost_hook_pump_after(floor: u64) -> Option<hosted_file_owners::FilePumpFault> {
+    hosted_input_hook_live::lost_hook_pump_after(floor)
+}
+
 pub(crate) fn returned_hook_pump_ready_after(floor: u64) -> bool {
     hosted_input_hook_live::returned_hook_pump_ready_after(floor)
 }
@@ -79559,6 +79566,19 @@ pub(crate) fn unsettled_suspended_connect_pump() -> bool {
     hosted_connect_live::unsettled_suspended_connect_pump()
 }
 
+/// Any CONNECT row holds a pump, quarantined or not (#382 S3c).
+pub(crate) fn connect_pump_occupies() -> bool {
+    hosted_connect_live::connect_pump_occupies()
+}
+
+/// A quarantined CONNECT pump holds this exact port lane for good (#382 S3c).
+pub(crate) fn connect_port_lane_quarantined(
+    instance: usize,
+    domain: nt_io_manager::HostedDomainIdentity,
+) -> bool {
+    hosted_connect_live::port_lane_quarantined(instance, domain)
+}
+
 /// A reverse Hook's mutable METHOD_NEITHER File pump has its own durable row. The root
 /// selects its exact child after the provider stack has unwound, before restoring CONNECT.
 pub(crate) use hosted_file_owners::GenericFilePumpDrive;
@@ -79581,6 +79601,10 @@ pub(crate) fn generic_file_pump_quarantined_after(floor: u64) -> bool {
 
 pub(crate) fn file_row_block_epoch() -> u64 {
     hosted_file_owners::file_row_block_epoch()
+}
+
+pub(crate) fn connect_row_quarantine_epoch() -> u64 {
+    hosted_connect_live::connect_row_quarantine_epoch()
 }
 
 pub(crate) fn claim_suspended_generic_file_pump_after(

@@ -22,9 +22,8 @@ fn suspended_port_connect_keeps_source_reply_unissued_until_provider_return() {
         .split_once("fn redrive_inner(")
         .expect("CONNECT observation boundary")
         .0;
-    assert!(returned.contains("PortConnectPhase::PumpSuspended"));
-    assert!(returned.contains("return false;"));
-    assert!(returned.find("PortConnectPhase::PumpSuspended").unwrap()
+    assert!(returned.contains("phase.occupancy().occupies_lane() => return false"));
+    assert!(returned.find("phase.occupancy().occupies_lane()").unwrap()
         < returned.find("origin_mut().reply_dispatch").unwrap());
 }
 
@@ -65,7 +64,7 @@ fn root_deposits_one_use_child_step_before_native_resume() {
 fn unowned_native_yield_remains_in_the_port_work_row() {
     assert!(CONNECT.contains("unowned_yield: Option<hosted_file_owners::PortConnectDispatchFailure>"));
     assert!(CONNECT.contains("self.unowned_yield = Some(failure)"));
-    assert!(CONNECT.contains("self.phase = PortConnectPhase::PumpBlocked"));
+    assert!(CONNECT.contains("self.quarantine(ConnectQuarantineCause::UnownedYield)"));
     let returned = LIVE
         .split_once("fn observe_port_dispatch_result(")
         .expect("CONNECT dispatch observation")
@@ -73,8 +72,8 @@ fn unowned_native_yield_remains_in_the_port_work_row() {
         .split_once("fn redrive_inner(")
         .expect("observation boundary")
         .0;
-    assert!(returned.contains("PortConnectPhase::PumpBlocked"));
-    let blocked = returned.find("PortConnectPhase::PumpBlocked").unwrap();
+    assert!(returned.contains("PortConnectPhase::PumpQuarantined(cause)"));
+    let blocked = returned.find("PortConnectPhase::PumpQuarantined(cause)").unwrap();
     let refusal = returned[blocked..].find("return false;").unwrap() + blocked;
     let reply = returned.find("origin_mut().reply_dispatch").unwrap();
     assert!(blocked < refusal && refusal < reply);
@@ -92,7 +91,7 @@ fn nonretryable_native_restore_blocks_the_port_parent() {
         .0;
     assert!(resume.contains("continuation.retry_without_new_child()"));
     assert!(resume.contains("quarantine_dispatch_pump"));
-    assert!(resume.contains("PortConnectPumpDrive::Blocked"));
+    assert!(resume.contains("port_connect_quarantine_outcome("));
 }
 
 #[test]
@@ -104,10 +103,9 @@ fn every_unsettled_port_parent_is_visible_to_root_gate() {
         .split_once("fn ")
         .expect("gate boundary")
         .0;
-    for phase in ["PumpSuspended", "PumpStepClaimed", "PumpRestoreRetry", "PumpBlocked"] {
-        assert!(gate.contains(phase), "missing retained {phase} phase");
-    }
-    assert!(gate.contains("ORPHANED_CONNECT_PUMP_STEPS"));
+    // The occupancy map itself is pinned by native_connect_pump_quarantine.
+    assert!(gate.contains("occupancy().owns_root()"));
+    assert!(!LIVE.contains("ORPHANED_CONNECT_PUMP_STEPS"), "no hidden orphan list gates the root");
 }
 
 #[test]
@@ -119,8 +117,7 @@ fn suspended_parent_is_not_its_own_nested_child() {
         .split_once("fn port_thunk(")
         .expect("child readiness boundary")
         .0;
-    for phase in ["PumpSuspended", "PumpStepClaimed", "PumpRestoreRetry", "PumpBlocked"] {
-        assert!(ready.contains(phase), "parent {phase} must not be selected as child");
-    }
+    assert!(ready.contains("occupancy().occupies_lane()"),
+        "a parent holding its pump must not be selected as child");
     assert!(ready.contains("nested_connect_ready("));
 }

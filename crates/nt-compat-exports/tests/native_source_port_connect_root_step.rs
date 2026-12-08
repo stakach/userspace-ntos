@@ -24,7 +24,7 @@ fn recorded_connect_receipt_is_reselected_without_running_a_new_child() {
         .expect("recorded CONNECT selector").1
         .split_once("fn ").expect("selector boundary").0;
     assert!(selector.contains("recorded_pump_selector()")
-        && selector.contains("ORPHANED_CONNECT_PUMP_STEPS"),
+        && selector.contains("work.blocked()"),
         "only an exact Work with its sealed child receipt can be reselected");
     let settle = SERVICE.split_once("unsafe fn settle_suspended_connect_pumps()")
         .expect("root CONNECT settlement").1
