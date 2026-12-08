@@ -61,16 +61,21 @@ fn generic_file_parent_never_skips_newer_unsettled_hook_row() {
     let selector = OWNERS.split_once("fn claim_suspended_generic_file_pump()")
         .expect("generic File selector").1
         .split_once("fn exact_generic_pump(").expect("selector boundary").0;
-    assert!(selector.contains("max_by_key")
-        && selector.contains("Flight::PumpReturned")
-        && selector.contains("Flight::Blocked"),
+    assert!(selector.contains("max_by_key") && selector.contains("pump_occupies(owner)"),
         "claim must inspect the newest unsettled Hook row before an older parent");
+    let occupies = OWNERS.split_once("fn pump_occupies(")
+        .expect("Hook row occupancy").1
+        .split_once("\n}\n").expect("occupancy boundary").0;
+    assert!(occupies.contains("Flight::PumpReturned") && occupies.contains("Flight::Blocked"),
+        "a returned or blocked Hook row still holds its place above every older row");
+    let fences = OWNERS.split_once("fn newer_pump_fences(")
+        .expect("newer Hook row fence").1
+        .split_once("\n}\n").expect("fence boundary").0;
+    assert!(fences.contains("inner.id > id") && fences.contains("pump_occupies(inner)"));
     let retry = OWNERS.split_once("fn redrive_retryable_generic_file_pump()")
         .expect("generic File retry").1
         .split_once("pub(super) enum DispatchResult").expect("retry boundary").0;
-    assert!(retry.contains("inner.id > owner.id")
-        && retry.contains("Flight::PumpReturned")
-        && retry.contains("Flight::Blocked"),
+    assert!(retry.contains("newer_pump_fences(owner.id)"),
         "retry must not restore a parent ahead of a newer blocked or returned child");
 }
 

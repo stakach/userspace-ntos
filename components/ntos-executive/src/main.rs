@@ -76,6 +76,7 @@ mod hot_service_latency_census;
 mod reply_tail_step_census;
 mod delay_route_census;
 mod component_pump_label_census;
+mod present_park_watch;
 mod steady_trace;
 mod hosted_resume_census;
 mod process_deletion_demand;

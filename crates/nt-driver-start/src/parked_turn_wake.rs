@@ -24,6 +24,9 @@ pub struct WakeEpochs {
     pub callback_quarantined: u64,
     /// IRPs a provider completed.
     pub completion: u64,
+    /// File rows that blocked: a blocked Hook pump row is quarantined and stops owning the
+    /// root (#382 S3b).
+    pub file_blocked: u64,
     /// The identity of a CONNECT pump's empty child decision's inputs
     /// ([`local_child_identity`]).
     pub local_child: u64,
@@ -73,6 +76,8 @@ pub enum WakeSource {
     CallbackRetire,
     Quarantine,
     Completion,
+    /// A File row blocked.
+    FileBlock,
     /// The turn's START budget ended with ready work left.
     Budget,
     /// A kept service pump or tail its lane replied to is drivable.
@@ -97,6 +102,7 @@ impl WakeSource {
             Self::CallbackRetire => b"callback-retire",
             Self::Quarantine => b"quarantine",
             Self::Completion => b"completion",
+            Self::FileBlock => b"file-block",
             Self::Budget => b"budget",
             Self::KeptPump => b"kept-pump",
             Self::NestedRunner => b"nested-runner",
@@ -242,6 +248,10 @@ fn advanced(seen: WakeEpochs, current: WakeEpochs) -> Option<WakeSource> {
         (
             seen.completion != current.completion,
             WakeSource::Completion,
+        ),
+        (
+            seen.file_blocked != current.file_blocked,
+            WakeSource::FileBlock,
         ),
         (
             seen.local_child != current.local_child,

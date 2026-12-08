@@ -62,6 +62,7 @@ unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
         callback_retired,
         callback_quarantined,
         completion: crate::driver_launch::io_manager_mut().completion_sequence(),
+        file_blocked: crate::driver_launch::file_row_block_epoch(),
         local_child: nt_driver_start::local_child_identity(local_child_inputs()),
     }
 }

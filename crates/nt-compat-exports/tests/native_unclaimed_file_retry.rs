@@ -31,10 +31,18 @@ fn unclaimed_retryable_file_pump_is_driven_without_a_new_child() {
         .split_once("\n}\n\n/// Counts dispatches")
         .expect("File row authority boundary")
         .0;
+    let fences = OWNERS
+        .split_once("\nfn pump_occupies(")
+        .expect("native Hook row occupancy")
+        .1
+        .split_once("\npub(super) fn generic_file_pump_unsettled_after(")
+        .expect("Hook row fence boundary")
+        .0;
     assert!(!selector.contains("drive_one_nested_file_child_step"),
         "a no-child retry must not select or replay a nested child");
     let source = format!(
-        "{SUPPORT}\nimpl Row {{{row_authority}\n}}\nmod native {{\nuse super::*;\n\
+        "{SUPPORT}\nimpl Row {{{row_authority}\n}}\nfn pump_occupies({fences}\n\
+         mod native {{\nuse super::*;\n\
          pub(super) unsafe fn redrive_retryable_generic_file_pump_after({selector}\n}}\n{CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
@@ -96,11 +104,9 @@ struct GenericFilePumpSelector {
 #[derive(Debug, PartialEq, Eq)]
 enum GenericFilePumpDrive { NoWork, SchedulerYielded, Returned }
 static mut ROWS: Vec<Row> = Vec::new();
-static ORPHANED: AtomicBool = AtomicBool::new(false);
 static RESUMES: AtomicUsize = AtomicUsize::new(0);
 static CHILD_STEPS: AtomicUsize = AtomicUsize::new(0);
 fn rows() -> &'static mut Vec<Row> { unsafe { &mut *std::ptr::addr_of_mut!(ROWS) } }
-fn generic_orphan_after(_: u64) -> bool { ORPHANED.load(Ordering::SeqCst) }
 fn hosted_completion_storage_instance(dependent: u64) -> u64 { dependent + 1000 }
 fn live_route(id: u64) -> bool {
     let row = rows().iter().find(|row| row.id == id).expect("retained File row");
@@ -153,7 +159,6 @@ fn row(id: u64, flight: Flight, claimed: bool, key: u64, live: bool, retryable: 
 }
 fn reset(next: Vec<Row>) {
     *rows() = next;
-    ORPHANED.store(false, Ordering::SeqCst);
     RESUMES.store(0, Ordering::SeqCst);
     CHILD_STEPS.store(0, Ordering::SeqCst);
 }

@@ -502,7 +502,7 @@ pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
 #[path = "hosted_work_queue_owner.rs"]
 mod hosted_work_queue_owner;
 pub(crate) use hosted_work_queue_owner::{
-    QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector, QueueFault,
+    QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
     UnselectableRow, settle_unselectable_queued_callback,
     queued_callback_file_floor, queued_callback_root_action,
     watch_queued_callback_root_retirement, queued_callback_root_retired,
@@ -514,6 +514,9 @@ pub(crate) use hosted_work_queue_owner::{
 };
 #[path = "hosted_file_owners.rs"]
 mod hosted_file_owners;
+#[path = "settlement_fault.rs"]
+mod settlement_fault;
+pub(crate) use settlement_fault::SettlementFault;
 #[path = "scsi_srb_pump_phase.rs"]
 mod scsi_srb_pump_phase;
 use scsi_srb_pump_phase::ScsiSrbPumpPhase;
@@ -79566,6 +79569,18 @@ pub(crate) fn generic_file_owner_high_water() -> u64 {
 
 pub(crate) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
     hosted_file_owners::generic_file_pump_unsettled_after(floor)
+}
+
+pub(crate) fn generic_file_pump_fences_after(floor: u64) -> bool {
+    hosted_file_owners::generic_file_pump_fences_after(floor)
+}
+
+pub(crate) fn generic_file_pump_quarantined_after(floor: u64) -> bool {
+    hosted_file_owners::generic_file_pump_quarantined_after(floor)
+}
+
+pub(crate) fn file_row_block_epoch() -> u64 {
+    hosted_file_owners::file_row_block_epoch()
 }
 
 pub(crate) fn claim_suspended_generic_file_pump_after(

@@ -4,8 +4,10 @@
 //! and authenticate its physical route, dispatch, TCB, Reply, and epoch before root resumes it.
 
 use super::*;
+use super::settlement_fault::retain_orphan;
 use nt_component_suspension::{
-    queued_callback_lane_admission, queued_callback_row_fenced, queued_callback_rows_unsettled,
+    queued_callback_lane_admission, queued_callback_row_fenced,
+    queued_callback_row_waits_on_quarantined, queued_callback_rows_unsettled,
     select_queued_callback_row, HostedWorkQueueAdmissionError, HostedWorkQueueClaim,
     HostedWorkQueueReady,
     QueuedCallbackContinuation, QueuedCallbackLaneAdmission, QueuedCallbackOccupancy,
@@ -53,6 +55,8 @@ struct Row {
         component_scheduler::HostedPumpRestore,
         Option<component_scheduler::ChildWorkPhysicalIdentity>>,
     child_step: Option<crate::service_sec_image::NestedChildStep>,
+    /// The row's wait below a quarantined File row was reported (#382 S3b).
+    file_wait_reported: bool,
 }
 
 /// Why a row entered quarantine. Each cause is local and final: no native event follows it.
@@ -319,6 +323,7 @@ pub(super) unsafe fn claim(
         sequence, file_floor, claim: HostedWorkQueueClaim::dequeue(key, entry),
         admission: None,
         ndis: None, continuation: QueuedCallbackContinuation::new(), child_step: None,
+        file_wait_reported: false,
     });
     trace_queued_callback(1, index, sequence);
     true
@@ -371,8 +376,81 @@ pub(super) unsafe fn pending(index: usize) -> bool {
 /// Whether the drain may claim this provider lane's next entry. A quarantined row fences only
 /// its own lane; a row that still owns the root makes the whole drain yield to it.
 pub(super) unsafe fn lane_admission(index: usize) -> QueuedCallbackLaneAdmission {
-    queued_callback_lane_admission((&*core::ptr::addr_of!(CLAIMS)).get(index)
-        .and_then(Option::as_ref).map(|row| row.continuation.occupancy()))
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    let row = rows.get(index).and_then(Option::as_ref);
+    queued_callback_lane_admission(row.map(|row| row.continuation.occupancy()),
+        row.is_some_and(|row| row_waits(rows, row)))
+}
+
+/// The `(sequence, occupancy)` of every claimed row.
+fn row_occupancies(
+    rows: &[Option<Row>],
+) -> impl Iterator<Item = (u64, QueuedCallbackOccupancy)> + Clone + '_ {
+    rows.iter().flatten().map(|row| (row.sequence, row.continuation.occupancy()))
+}
+
+/// A newer quarantined row is above the row at `sequence` (#382 S3b).
+fn waits_on_quarantined(rows: &[Option<Row>], sequence: u64) -> bool {
+    queued_callback_row_waits_on_quarantined(row_occupancies(rows), sequence)
+}
+
+/// A quarantined File row is nested above the row's floor and no live File row there still
+/// owns the root: the callback can never resume past it (#382 S3b).
+fn waits_on_quarantined_file(row: &Row) -> bool {
+    crate::driver_launch::generic_file_pump_quarantined_after(row.file_floor)
+        && !crate::driver_launch::generic_file_pump_unsettled_after(row.file_floor)
+}
+
+/// A parked row waits, lane-local, on a quarantine above it: a queue row or a File row.
+fn row_waits(rows: &[Option<Row>], row: &Row) -> bool {
+    row.continuation.occupancy() == QueuedCallbackOccupancy::Parked
+        && (waits_on_quarantined(rows, row.sequence) || waits_on_quarantined_file(row))
+}
+
+/// A row just quarantined: advance the epoch parked turns compare, emit its receipt, and name
+/// every parked row it leaves waiting below it.
+unsafe fn note_row_quarantined(
+    claim: QueuedCallbackClaim,
+    witness: Option<component_scheduler::ChildWorkPhysicalIdentity>,
+    cause: QuarantineCause,
+) {
+    ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
+    trace_queued_callback_quarantine(claim, witness, cause);
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    for (index, row) in rows.iter().enumerate().filter_map(|(index, slot)|
+        slot.as_ref().map(|row| (index, row)))
+    {
+        if row.sequence < claim.sequence
+            && row.continuation.occupancy() == QueuedCallbackOccupancy::Parked
+        {
+            trace_queued_callback_waits(index, row.sequence, claim.sequence);
+        }
+    }
+}
+
+/// Name, once per claim, a parked row left waiting below a quarantined File row.
+unsafe fn note_quarantined_file_wait(index: usize) {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS)).get_mut(index)
+        .and_then(Option::as_mut) else { return };
+    if core::mem::replace(&mut row.file_wait_reported, true) { return; }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    print_str(b"[queued-callback-waits-on-quarantined-file] claim=");
+    print_u64(index as u64);
+    print_str(b" seq="); print_u64(row.sequence);
+    print_str(b" floor="); print_u64(row.file_floor);
+    print_str(b"\n");
+}
+
+/// Bounded receipt: a parked row waits, lane-local, below the quarantined row `below`.
+fn trace_queued_callback_waits(index: usize, sequence: u64, below: u64) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    print_str(b"[queued-callback-waits-on-quarantined] claim=");
+    print_u64(index as u64);
+    print_str(b" seq="); print_u64(sequence);
+    print_str(b" below="); print_u64(below);
+    print_str(b"\n");
 }
 
 /// Where a stopped first entry's pump went.
@@ -405,8 +483,7 @@ pub(super) unsafe fn retain_pump(
                 // The root never authenticated this pump: no witness.
                 Some(cause) => match row.continuation.quarantine_entry(pump, None) {
                     Ok(()) => {
-                        ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
-                        trace_queued_callback_quarantine(claim, None, cause);
+                        note_row_quarantined(claim, None, cause);
                         return Some(RetainedCallback::Quarantined);
                     }
                     Err(returned) => pump = returned,
@@ -574,6 +651,10 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
     let index = select_queued_callback_row(rows.iter().enumerate().filter_map(|(index, slot)|
         slot.as_ref().map(|row| (index, row.sequence, row.continuation.occupancy()))))?;
     let row = rows.get(index)?.as_ref()?;
+    if waits_on_quarantined_file(row) {
+        note_quarantined_file_wait(index);
+        return None;
+    }
     let selector = selector_for(index, row)?;
     match row.continuation.parked()? {
         component_scheduler::HostedPumpRestore::ChildWorkReady { .. }
@@ -627,8 +708,7 @@ pub(crate) unsafe fn settle_unselectable_queued_callback() -> Option<Unselectabl
     let pump = row.continuation.begin_resume()?;
     match row.continuation.quarantine_resume(pump, witness) {
         Ok(()) => {
-            ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
-            trace_queued_callback_quarantine(claim, witness, cause);
+            note_row_quarantined(claim, witness, cause);
             Some(UnselectableRow::Quarantined)
         }
         Err(pump) => Some(UnselectableRow::Fault(orphaned(claim, OrphanStage::Quarantine, pump))),
@@ -749,8 +829,9 @@ pub(crate) unsafe fn record_queued_callback_child_step(
 }
 
 pub(crate) unsafe fn unsettled_queued_callback() -> bool {
-    queued_callback_rows_unsettled((&*core::ptr::addr_of!(CLAIMS)).iter().flatten()
-            .map(|row| row.continuation.occupancy()))
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    queued_callback_rows_unsettled(row_occupancies(rows), |sequence| rows.iter().flatten()
+        .any(|row| row.sequence == sequence && waits_on_quarantined_file(row)))
 }
 
 /// Read-only census after Hook completion. A retired queue row means its callback return was
@@ -832,8 +913,7 @@ unsafe fn quarantine(
         if selector.claim.owns(row) {
             match row.continuation.quarantine_resume(pump, Some(selector.physical)) {
                 Ok(()) => {
-                    ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
-                    trace_queued_callback_quarantine(selector.claim, Some(selector.physical), cause);
+                    note_row_quarantined(selector.claim, Some(selector.physical), cause);
                     return QueuedCallbackProgress::Quarantined;
                 }
                 Err(returned) => pump = returned,
@@ -841,15 +921,6 @@ unsafe fn quarantine(
         }
     }
     QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::Quarantine, pump))
-}
-
-/// Keep an orphaned pump or child step for good (#382 S3a). Its row is gone or in the wrong
-/// phase, so the root's own records disagree and the loop stops right after. It is never
-/// dropped: a dropped `ParkedParentHandle` hands its refused row back to the root for retry
-/// (`component_ingress_nested.rs`), which would replay an owner that no row holds. This is the
-/// only place the queue owner forgets a value.
-fn retain_orphan<T>(orphan: T) {
-    core::mem::forget(orphan)
 }
 
 /// An orphan found at `stage`: its receipt, then the fault that stops the loop.
@@ -1006,7 +1077,7 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
             .is_some_and(component_scheduler::HostedPumpRestore::retryable_continuation);
         (row.file_floor, row.child_step.is_some(), retry)
     };
-    if crate::driver_launch::generic_file_pump_unsettled_after(floor) {
+    if crate::driver_launch::generic_file_pump_fences_after(floor) {
         return QueuedCallbackProgress::InnerFilePending;
     }
     if retry && has_step { return QueuedCallbackProgress::Blocked; }

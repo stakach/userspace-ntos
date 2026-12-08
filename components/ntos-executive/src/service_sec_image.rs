@@ -16096,7 +16096,7 @@ enum ConnectPumpSettlement {
     Retained,
     Blocked,
     /// A root bookkeeping invariant broke (#382 S3a): the loop stops under its own name.
-    Fault(crate::driver_launch::QueueFault),
+    Fault(crate::driver_launch::SettlementFault),
 }
 
 /// Capped root checkpoint around CONNECT, queue, and Hook settlement. This reads only
@@ -16372,7 +16372,7 @@ enum FilePumpTurn {
     RetryableRestore,
     Retained,
     Blocked,
-    Fault(crate::driver_launch::QueueFault),
+    Fault(crate::driver_launch::SettlementFault),
 }
 
 /// Settle only one queued callback transition. Its File floor is captured before native
@@ -16384,7 +16384,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         // A newest Parked row the root cannot select would own the root for good (#382 S3a).
         return match crate::driver_launch::settle_unselectable_queued_callback() {
             Some(crate::driver_launch::UnselectableRow::Quarantined) => FilePumpTurn::Progressed,
-            Some(crate::driver_launch::UnselectableRow::Fault(fault)) => FilePumpTurn::Fault(fault),
+            Some(crate::driver_launch::UnselectableRow::Fault(fault)) => FilePumpTurn::Fault(fault.into()),
             None if crate::driver_launch::unsettled_queued_callback() => FilePumpTurn::Retained,
             None => FilePumpTurn::Settled,
         };
@@ -16396,7 +16396,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
                 Progress::RecordedStep => FilePumpTurn::Progressed,
                 Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
                 Progress::Blocked => FilePumpTurn::Blocked,
-                Progress::Fault(fault) => FilePumpTurn::Fault(fault),
+                Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
                 _ => FilePumpTurn::Retained,
             };
         }
@@ -16423,7 +16423,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
         Progress::Blocked => FilePumpTurn::Blocked,
-        Progress::Fault(fault) => FilePumpTurn::Fault(fault),
+        Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
     }
 }
 
@@ -16520,7 +16520,9 @@ unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
         Progress::Retained if deposited => FilePumpTurn::Progressed,
         Progress::Retained => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
-        Progress::Blocked => FilePumpTurn::Blocked,
+        // The row holds its pump for good and no longer owns the root (#382 S3b).
+        Progress::Quarantined => FilePumpTurn::Progressed,
+        Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
     }
 }
 

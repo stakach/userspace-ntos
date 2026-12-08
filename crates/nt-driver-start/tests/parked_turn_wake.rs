@@ -187,6 +187,7 @@ fn advance(epochs: &mut WakeEpochs, source: WakeSource) {
         WakeSource::CallbackRetire => epochs.callback_retired += 1,
         WakeSource::Quarantine => epochs.callback_quarantined += 1,
         WakeSource::Completion => epochs.completion += 1,
+        WakeSource::FileBlock => epochs.file_blocked += 1,
         WakeSource::LocalChild => epochs.local_child += 1,
         source => unreachable!("{source:?} is not an epoch"),
     }
@@ -199,6 +200,7 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
         WakeSource::CallbackRetire,
         WakeSource::Quarantine,
         WakeSource::Completion,
+        WakeSource::FileBlock,
         WakeSource::LocalChild,
     ] {
         let mut epochs = WakeEpochs {
@@ -206,6 +208,7 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
             callback_retired: 3,
             callback_quarantined: 1,
             completion: 40,
+            file_blocked: 2,
             local_child: 0,
         };
         let mut wake = ParkedTurnWake::new();
