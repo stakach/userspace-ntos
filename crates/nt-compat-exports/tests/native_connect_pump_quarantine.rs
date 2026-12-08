@@ -130,7 +130,8 @@ fn a_quarantined_pump_occupies_its_lane() {
             .occupancy();
     assert_eq!(occupancy, Occupancy::Quarantined);
     assert!(occupancy.occupies_lane(), "a quarantined parent is never a nested child");
-    assert!(occupancy.owns_root());
+    assert!(!occupancy.owns_root(),
+        "a quarantined pump never settles, so it must not park the root on it");
 }
 "#;
 
@@ -446,5 +447,151 @@ fn no_connect_pump_orphan_list_exists() {
     assert!(
         !resume.contains("let _ = quarantine_dispatch_pump"),
         "a refused File quarantine is a named stop, never ignored"
+    );
+}
+
+/// Stub CONNECT rows for the production root and lane predicates.
+fn connect_rows_source() -> String {
+    let predicates = between(
+        LIVE,
+        "\npub(super) fn unsettled_suspended_connect_pump()",
+        "\npub(crate) enum PortConnectPumpProgress",
+    );
+    format!(
+        "{}\nmod live {{\nuse super::*;\nuse super::hosted_connect_occupancy::ConnectPumpOccupancy;\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct HostedDomainIdentity(pub u64);\n\
+         pub struct Port {{ pub phase: PortConnectPhase }}\n\
+         impl Port {{ pub fn phase(&self) -> PortConnectPhase {{ self.phase }} }}\n\
+         pub struct Work {{ pub port: Port, pub port_storage_instance: usize,\n\
+         pub port_storage_domain: HostedDomainIdentity }}\n\
+         pub static mut WORK: Vec<Option<Box<Work>>> = Vec::new();\n\
+         pub fn rows() -> &'static mut Vec<Option<Box<Work>>> {{\n\
+         unsafe {{ &mut *std::ptr::addr_of_mut!(WORK) }} }}\n\
+         pub fn unsettled_suspended_connect_pump(){predicates}\n}}\nuse live::*;\n",
+        phase_source()
+    )
+    .replace("pub(super) fn", "pub fn")
+}
+
+const ROOT_CASES: &str = r#"
+use dispatch::ConnectQuarantineCause;
+const IRP: nt_io_manager::IrpId = nt_io_manager::IrpId(7);
+const KEY: ExternalFileIrpPumpKey = ExternalFileIrpPumpKey(9);
+fn row(phase: PortConnectPhase, instance: usize, domain: u64) -> Option<Box<Work>> {
+    Some(Box::new(Work { port: Port { phase }, port_storage_instance: instance,
+        port_storage_domain: HostedDomainIdentity(domain) }))
+}
+fn quarantined() -> PortConnectPhase {
+    PortConnectPhase::PumpQuarantined(ConnectQuarantineCause::FileRowQuarantined)
+}
+
+#[test]
+fn a_lone_quarantined_connect_row_leaves_the_root_settled() {
+    *rows() = vec![row(quarantined(), 4, 40)];
+    assert!(!unsafe { unsettled_suspended_connect_pump() },
+        "a quarantined row the root can never drive must not park the root on it");
+}
+
+#[test]
+fn a_quarantined_connect_row_still_occupies_and_fences_only_its_exact_port_lane() {
+    *rows() = vec![row(quarantined(), 4, 40)];
+    assert!(connect_pump_occupies(), "AddDevice still waits on the occupied row");
+    assert!(port_lane_quarantined(4, HostedDomainIdentity(40)));
+    assert!(!port_lane_quarantined(4, HostedDomainIdentity(41)), "exact domain only");
+    assert!(!port_lane_quarantined(5, HostedDomainIdentity(40)), "exact lane only");
+    *rows() = vec![row(PortConnectPhase::PumpSuspended(IRP, KEY), 4, 40)];
+    assert!(connect_pump_occupies());
+    assert!(!port_lane_quarantined(4, HostedDomainIdentity(40)),
+        "a drivable pump owns the root instead of fencing its lane");
+    *rows() = vec![row(PortConnectPhase::AwaitingCompletion(IRP), 4, 40)];
+    assert!(!connect_pump_occupies());
+}
+
+#[test]
+fn a_drivable_connect_row_still_owns_the_root_beside_a_quarantined_one() {
+    *rows() = vec![row(quarantined(), 4, 40), None,
+        row(PortConnectPhase::PumpSuspended(IRP, KEY), 5, 50)];
+    assert!(unsafe { unsettled_suspended_connect_pump() });
+}
+"#;
+
+#[test]
+fn a_quarantined_connect_row_stops_owning_the_root() {
+    run_fixture(
+        "connect-root",
+        format!("{}\n{ROOT_CASES}", connect_rows_source()),
+    );
+}
+
+#[test]
+fn a_quarantined_connect_row_is_progress_and_fences_only_its_port_lane() {
+    const SERVICE: &str =
+        include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let settle = between(
+        SERVICE,
+        "unsafe fn settle_suspended_connect_pumps_inner(",
+        "\n/// Run every nested Hook File child",
+    );
+    assert_eq!(
+        settle.matches("Progress::Quarantined => continue").count(),
+        2,
+        "a quarantined row left selection: both recorded resumes reselect without it"
+    );
+    assert!(
+        settle.contains("Progress::Quarantined => {}"),
+        "a quarantined retryable restore is progress, not a stop"
+    );
+    for (name, body) in [
+        (
+            "recorded",
+            between(
+                LIVE,
+                "pub(super) unsafe fn redrive_recorded_connect_pump(",
+                "\nunsafe fn observe_port_dispatch_result(",
+            ),
+        ),
+        (
+            "retryable",
+            between(
+                LIVE,
+                "pub(super) unsafe fn redrive_retryable_connect_pump()",
+                "\n/// Deposit the one-use child certificate",
+            ),
+        ),
+    ] {
+        assert!(
+            body.contains("work.quarantine.is_some()")
+                && body.contains("PortConnectPumpProgress::Quarantined"),
+            "the {name} resume reports a quarantined row as such"
+        );
+    }
+
+    const PNP: &str = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
+    assert_eq!(
+        PNP.matches("driver_launch::connect_pump_occupies()")
+            .count(),
+        3,
+        "AddDevice keeps waiting on every occupied CONNECT row, quarantined or not"
+    );
+    assert!(!PNP.contains("unsettled_suspended_connect_pump"));
+
+    const LANE: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_class_irp_lane.rs");
+    let decision = between(
+        LANE,
+        "unsafe fn worker_decision(",
+        "\npub(super) unsafe fn worker(",
+    );
+    let fence = decision
+        .find("connect_port_lane_quarantined(instance_index, domain)")
+        .expect("a NewIrp into a quarantined CONNECT's exact port lane is refused");
+    assert!(decision[fence..].contains("WorkerLaneDecision::Busy"));
+    const QUEUE: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
+    let admission = between(QUEUE, "pub(super) unsafe fn lane_admission(", "\n}\n");
+    assert!(
+        admission.contains("connect_port_lane_quarantined(")
+            && admission.contains("QueuedCallbackLaneAdmission::Fenced"),
+        "a quarantined CONNECT fences its exact port lane's work queue"
     );
 }

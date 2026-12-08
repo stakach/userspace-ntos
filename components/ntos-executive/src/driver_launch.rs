@@ -79561,6 +79561,19 @@ pub(crate) fn unsettled_suspended_connect_pump() -> bool {
     hosted_connect_live::unsettled_suspended_connect_pump()
 }
 
+/// Any CONNECT row holds a pump, quarantined or not (#382 S3c).
+pub(crate) fn connect_pump_occupies() -> bool {
+    hosted_connect_live::connect_pump_occupies()
+}
+
+/// A quarantined CONNECT pump holds this exact port lane for good (#382 S3c).
+pub(crate) fn connect_port_lane_quarantined(
+    instance: usize,
+    domain: nt_io_manager::HostedDomainIdentity,
+) -> bool {
+    hosted_connect_live::port_lane_quarantined(instance, domain)
+}
+
 /// A reverse Hook's mutable METHOD_NEITHER File pump has its own durable row. The root
 /// selects its exact child after the provider stack has unwound, before restoring CONNECT.
 pub(crate) use hosted_file_owners::GenericFilePumpDrive;

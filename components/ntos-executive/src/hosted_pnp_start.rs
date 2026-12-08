@@ -556,7 +556,7 @@ impl OwnedHostedPnpStartBatch {
     {
         use nt_driver_start::{parked_add_device_disposition, ParkedAddDeviceReadiness};
         let cursor = self.coordinator.next_devnode();
-        let connect = driver_launch::unsettled_suspended_connect_pump();
+        let connect = driver_launch::connect_pump_occupies();
         let (facts, at_cursor, upper) =
             if let Some(pending) = self.pending_upper_filter.as_ref() {
                 (ParkedAddDeviceReadiness {
@@ -1018,7 +1018,7 @@ impl OwnedHostedPnpStartBatch {
                 // before this AddDevice parent resumes; neither path may replay AddDevice.
                 if pending.blocked || pending.quarantined_child_step.is_some()
                     || pending.continuation.awaiting_own_wake()
-                    || driver_launch::unsettled_suspended_connect_pump()
+                    || driver_launch::connect_pump_occupies()
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()
                 {
@@ -1059,7 +1059,7 @@ impl OwnedHostedPnpStartBatch {
                 }
                 if pending.blocked || pending.quarantined_child_step.is_some()
                     || pending.continuation.awaiting_own_wake()
-                    || driver_launch::unsettled_suspended_connect_pump()
+                    || driver_launch::connect_pump_occupies()
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()
                 {

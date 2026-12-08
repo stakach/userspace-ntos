@@ -298,6 +298,7 @@ pub mod driver_launch {
         Retained,
         Blocked,
         DeferredRunning(DeferredRunningLane),
+        Quarantined,
         Fault(ConnectPumpFault),
     }
 

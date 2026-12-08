@@ -16158,7 +16158,7 @@ unsafe fn trace_connect_pump_progress(progress: &crate::driver_launch::PortConne
         Progress::NoWork => 0, Progress::Returned => 1, Progress::Yielded => 2,
         Progress::Retained => 3, Progress::Blocked => 4,
         Progress::DeferredRunning(_) => 5,
-        Progress::Fault(_) => 6,
+        Progress::Fault(_) => 6, Progress::Quarantined => 7,
     };
     trace_connect_add_device_boundary(1, code);
 }
@@ -16250,6 +16250,8 @@ unsafe fn settle_suspended_connect_pumps_inner(
                     *deferred_running = Some(owner);
                     return ConnectPumpSettlement::Retained;
                 }
+                // A quarantined row left selection; reselect without it (#382 S3c).
+                Progress::Quarantined => continue,
                 Progress::NoWork | Progress::Returned | Progress::Yielded => continue,
             }
         }
@@ -16261,6 +16263,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
                 *deferred_running = Some(owner);
                 return ConnectPumpSettlement::Retained;
             }
+            Progress::Quarantined => {}
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }
         let Some(selector) = crate::driver_launch::claim_suspended_port_connect_pump()
@@ -16310,6 +16313,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
                 return ConnectPumpSettlement::Retained;
             }
             Progress::Yielded if !ran_child => return ConnectPumpSettlement::AwaitingLocalChild,
+            Progress::Quarantined => continue,
             Progress::NoWork | Progress::Returned | Progress::Yielded => {}
         }
     }

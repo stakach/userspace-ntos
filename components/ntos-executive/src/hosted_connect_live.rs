@@ -6,6 +6,7 @@
 
 use super::*;
 use super::settlement_fault::retain_orphan;
+use super::hosted_connect_occupancy::ConnectPumpOccupancy;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -798,9 +799,24 @@ pub(super) fn recorded_suspended_connect_pump() -> Option<PortConnectPumpSelecto
 }
 
 /// Root must not enter unrelated providers or admit another ingress while any CONNECT parent
-/// still owns a parked physical pump, including a failed handoff or quarantined child receipt.
+/// still owns a parked physical pump it can drive. A quarantined pump never settles: it
+/// fences only its own port lane.
 pub(super) fn unsettled_suspended_connect_pump() -> bool {
     rows().iter().flatten().any(|work| work.port.phase().occupancy().owns_root())
+}
+
+/// Any CONNECT row still holds a pump, quarantined or not.
+pub(super) fn connect_pump_occupies() -> bool {
+    rows().iter().flatten().any(|work| work.port.phase().occupancy().occupies_lane())
+}
+
+/// A quarantined CONNECT pump holds this exact port lane for good: no new entry may use it.
+pub(super) fn port_lane_quarantined(instance: usize, domain: HostedDomainIdentity) -> bool {
+    rows().iter().flatten().any(|work| {
+        work.port.phase().occupancy() == ConnectPumpOccupancy::Quarantined
+            && work.port_storage_instance == instance
+            && work.port_storage_domain == domain
+    })
 }
 
 pub(crate) enum PortConnectPumpProgress {
@@ -812,6 +828,9 @@ pub(crate) enum PortConnectPumpProgress {
     /// running dispatch. Its Reply and any earlier restores remain owned.
     DeferredRunning(component_scheduler::DeferredRunningLane),
     Blocked,
+    /// The row was quarantined for good holding its pump (#382 S3c): progress, since the row
+    /// no longer owns the root.
+    Quarantined,
     /// The root's own records disagree: the loop stops under the fault's name.
     Fault(ConnectPumpFault),
 }
@@ -913,6 +932,7 @@ pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress
             }, fault),
         };
         let observed = observe_port_dispatch_result(row_index, work, Ok(phase));
+        if work.quarantine.is_some() { return PortConnectPumpProgress::Quarantined; }
         if work.blocked() { return PortConnectPumpProgress::Blocked; }
         return match phase {
             hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
@@ -923,7 +943,7 @@ pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress
                     PortConnectPumpProgress::DeferredRunning,
                 ),
             hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) =>
-                PortConnectPumpProgress::Blocked,
+                PortConnectPumpProgress::Quarantined,
             _ if observed => PortConnectPumpProgress::Returned,
             _ => PortConnectPumpProgress::Retained,
         };
@@ -976,6 +996,7 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
         Err(fault) => return connect_pump_fault(selector, fault),
     };
     let observed = observe_port_dispatch_result(selector.row_index, work, Ok(phase));
+    if work.quarantine.is_some() { return PortConnectPumpProgress::Quarantined; }
     if work.blocked() { return PortConnectPumpProgress::Blocked; }
     match phase {
         hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
@@ -987,7 +1008,7 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
                 PortConnectPumpProgress::DeferredRunning,
             ),
         hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) =>
-            PortConnectPumpProgress::Blocked,
+            PortConnectPumpProgress::Quarantined,
         _ if observed => PortConnectPumpProgress::Returned,
         _ => PortConnectPumpProgress::Retained,
     }

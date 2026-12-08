@@ -26,11 +26,9 @@ impl ConnectPumpOccupancy {
         !matches!(self, Self::Absent)
     }
 
-    /// The row holds a pump the root still drives, or one it cannot yet tell apart from one.
+    /// The row holds a pump the root still drives. A quarantined pump never settles, so it
+    /// holds only its own port lane: the rest of the system keeps running.
     pub(crate) const fn owns_root(self) -> bool {
-        matches!(
-            self,
-            Self::Suspended | Self::Claimed | Self::RestoreRetry | Self::Quarantined
-        )
+        matches!(self, Self::Suspended | Self::Claimed | Self::RestoreRetry)
     }
 }
