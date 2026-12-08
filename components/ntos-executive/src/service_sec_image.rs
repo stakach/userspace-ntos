@@ -23,7 +23,7 @@ mod loop_state;
 #[path = "executor/parked_turns.rs"]
 pub(crate) mod parked_turns;
 pub(crate) use parked_turns::{
-    parked_turn_snapshot, start_device_admission,
+    parked_turn_snapshot, require_root, start_device_admission,
     StartAdmissionDrive,
 };
 use parked_turns::{
@@ -12620,7 +12620,9 @@ pub(crate) unsafe fn service_sec_image(
             receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
             receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate::new(),
             pending_page_busy: None,
-            parked_turns: ParkedTurns::new(),
+            parked_turns: ParkedTurns::new(executor::ParkedTurnPublisher::for_root(
+                &require_root(b"service-loop"),
+            )),
             root_start_prerequisite,
             add_device_selection_evidence,
             #[cfg(not(feature = "mup-provider-kernel-only"))]

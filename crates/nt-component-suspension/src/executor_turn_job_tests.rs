@@ -443,3 +443,259 @@ fn faulted_turn_is_retained_until_fault_retirement_and_the_reused_slot_has_no_tu
     assert_eq!(root.table.turn_job(replacement), Ok(None));
     assert_eq!(root.table.live_job(replacement), Ok(None));
 }
+
+// #382 step 2c: a turn parks at its provider's receive and resumes only on its exact arrival.
+
+fn turn_parked(
+    job: TurnJobId,
+    wait: ExecutorWait,
+    private_reply: RootReplyIdentity,
+    rearm: ExactPassiveReceiveProof,
+) -> TurnParked {
+    // SAFETY: memory-only fixture of a checked park ReplyRecv, its rearm query and an observed
+    // zero drive depth.
+    unsafe {
+        TurnParked::acknowledged(job, wait, private_reply, rearm, NoBatchDrive::attest()).unwrap()
+    }
+}
+
+/// Resume the parked turn for `cause` and enter its next private Call under a fresh binding.
+fn resume_parked_turn(
+    root: &mut Root,
+    cause: ExecutorResume,
+    claim: &PhysicalTcbClaim,
+    replies: &FaultReplyOwners,
+    endpoint: &PhysicalWorkerEndpointClaim,
+    job: TurnJobId,
+) -> ExecutorRun {
+    let run = root.resume(cause);
+    bind_fault(root, &run, claim, replies.root, replies.supervisor);
+    root.table
+        .mark_turn_call_entered(&run, job, endpoint)
+        .unwrap();
+    run
+}
+
+#[test]
+fn a_parked_turn_keeps_its_job_and_resumes_only_on_its_exact_arrival() {
+    let (mut root, run, executor, _, claim, replies, endpoint, job) = entered_turn();
+    let route = Routes::new().route();
+    let parked_on = wait(route, 1);
+    let parked = turn_parked(
+        job,
+        parked_on,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    root.token = Some(root.table.accept_turn_parked(run, parked).unwrap());
+    assert_eq!(root.state(executor), ExecutorState::Parked(parked_on));
+    assert_eq!(root.table.turn_job(executor), Ok(Some(job)));
+    // Unrouted work and an older or newer job on the route never reach it.
+    assert_eq!(root.refused(Unrouted), ExecutorError::NoIdleExecutor);
+    assert_eq!(
+        root.refused(Routed(wait(route, 2))),
+        ExecutorError::WrongDispatch
+    );
+
+    let resumed = resume_parked_turn(
+        &mut root,
+        Routed(parked_on),
+        &claim,
+        &replies,
+        &endpoint,
+        job,
+    );
+    assert_eq!(resumed.executor(), executor);
+    // The resumed turn is still the same job: it cannot idle or take a second job.
+    assert_eq!(
+        root.refused_yield(resumed, Idle).0,
+        ExecutorError::LiveJobOutstanding
+    );
+}
+
+#[test]
+fn a_resumed_turn_ends_only_through_its_exact_terminal() {
+    let (mut root, run, executor, _, claim, replies, endpoint, job) = entered_turn();
+    let parked_on = wait(Routes::new().route(), 1);
+    let parked = turn_parked(
+        job,
+        parked_on,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    root.token = Some(root.table.accept_turn_parked(run, parked).unwrap());
+    let resumed = resume_parked_turn(
+        &mut root,
+        Routed(parked_on),
+        &claim,
+        &replies,
+        &endpoint,
+        job,
+    );
+    assert_eq!(
+        root.table
+            .bind_turn_job(&resumed, &endpoint, RootTurn::StateCensus),
+        Err(ExecutorError::LiveJobOutstanding),
+    );
+    let terminal = turn_terminal(
+        job,
+        7,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    let (token, result) = root.table.accept_turn_terminal(resumed, terminal).unwrap();
+    root.token = Some(token);
+    assert_eq!(result, 7);
+    assert_eq!(root.state(executor), ExecutorState::Idle);
+    assert_eq!(root.table.turn_job(executor), Ok(None));
+}
+
+#[test]
+fn a_park_without_an_entered_call_or_exact_reply_quarantines_and_keeps_the_turn() {
+    // Not entered: the park cannot be the answer to this turn's Call.
+    let (mut root, run, executor, _, claim, replies) = active_fault_binding();
+    let endpoint = worker_endpoint(&claim, 0x180, 1);
+    let job = root
+        .table
+        .bind_turn_job(&run, &endpoint, RootTurn::StateCensus)
+        .unwrap();
+    let parked_on = wait(Routes::new().route(), 1);
+    let parked = turn_parked(
+        job,
+        parked_on,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    let (error, _run, _parked) = root.table.accept_turn_parked(run, parked).unwrap_err();
+    assert_eq!(error, ExecutorError::LiveTerminalUncertain);
+    assert_eq!(root.state(executor), ExecutorState::Quarantined);
+    assert_eq!(root.table.turn_job(executor), Ok(Some(job)));
+
+    // Entered, but answered on a foreign private Reply.
+    let (mut root, run, executor, _, _, replies, endpoint, job) = entered_turn();
+    let foreign = FaultReplyOwners::new();
+    let parked = turn_parked(
+        job,
+        parked_on,
+        foreign.root,
+        exact_rearm(executor, &endpoint, foreign.root),
+    );
+    let (error, _run, _parked) = root.table.accept_turn_parked(run, parked).unwrap_err();
+    assert_eq!(error, ExecutorError::LiveJobIdentityMismatch);
+    assert_eq!(root.state(executor), ExecutorState::Quarantined);
+    assert_eq!(root.table.turn_job(executor), Ok(Some(job)));
+    drop(replies);
+}
+
+#[test]
+fn a_second_waiter_on_the_route_is_refused_and_the_turn_keeps_running() {
+    let mut root = Root::new(2, 2);
+    let route = Routes::new().route();
+    let parked_on = wait(route, 1);
+    let first = root.resume(Unrouted);
+    root.yields(first, Parked(parked_on));
+    let run = root.resume(Unrouted);
+    let executor = run.executor();
+    let claim = unsafe { PhysicalTcbClaim::new(TcbIdentity::new(0x20, 7), 0x120).unwrap() };
+    let replies = FaultReplyOwners::new();
+    bind_fault(&mut root, &run, &claim, replies.root, replies.supervisor);
+    let endpoint = worker_endpoint(&claim, 0x180, 1);
+    let job = root
+        .table
+        .bind_turn_job(&run, &endpoint, RootTurn::StateCensus)
+        .unwrap();
+    root.table
+        .mark_turn_call_entered(&run, job, &endpoint)
+        .unwrap();
+    let parked = turn_parked(
+        job,
+        parked_on,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    let (error, _run, _parked) = root.table.accept_turn_parked(run, parked).unwrap_err();
+    assert_eq!(error, ExecutorError::RouteOccupied);
+    assert_eq!(root.state(executor), ExecutorState::Running);
+    assert_eq!(root.table.turn_job(executor), Ok(Some(job)));
+}
+
+#[test]
+fn a_turn_resumed_for_route_retirement_cannot_park_again() {
+    let (mut root, run, executor, _, claim, replies, endpoint, job) = entered_turn();
+    let route = Routes::new().route();
+    let parked_on = wait(route, 1);
+    let parked = turn_parked(
+        job,
+        parked_on,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    root.token = Some(root.table.accept_turn_parked(run, parked).unwrap());
+    let retired = resume_parked_turn(
+        &mut root,
+        RouteRetired(route),
+        &claim,
+        &replies,
+        &endpoint,
+        job,
+    );
+    // Nothing more can arrive on a retired route: the turn must end, never park on it again.
+    let parked = turn_parked(
+        job,
+        parked_on,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    let (error, retired, _parked) = root.table.accept_turn_parked(retired, parked).unwrap_err();
+    assert_eq!(error, ExecutorError::NotParked);
+    assert_eq!(root.state(executor), ExecutorState::Running);
+    let terminal = turn_terminal(
+        job,
+        0,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    root.token = Some(
+        root.table
+            .accept_turn_terminal(retired, terminal)
+            .unwrap()
+            .0,
+    );
+    assert_eq!(root.state(executor), ExecutorState::Idle);
+}
+
+#[test]
+fn a_parked_turn_follows_reply_rotation_and_an_unentered_resume_reparks_it() {
+    let (mut root, run, executor, _, claim, replies, endpoint, job) = entered_turn();
+    let route = Routes::new().route();
+    let (old, current) = (wait(route, 1), wait(route, 2));
+    let parked = turn_parked(
+        job,
+        old,
+        replies.root,
+        exact_rearm(executor, &endpoint, replies.root),
+    );
+    root.token = Some(root.table.accept_turn_parked(run, parked).unwrap());
+    root.table.advance_wait(executor, old, current).unwrap();
+    assert_eq!(root.refused(Routed(old)), ExecutorError::WrongDispatch);
+    let resumed = root.resume(Routed(current));
+    bind_fault(
+        &mut root,
+        &resumed,
+        &claim,
+        replies.root,
+        replies.supervisor,
+    );
+    // Root failed before its private Call entered the kernel: the arrival is still retained,
+    // so the turn goes back to waiting on it, never to Idle.
+    let token = unsafe {
+        root.table
+            .abort_turn_job_before_native(resumed, job, &endpoint)
+            .unwrap()
+    };
+    root.token = Some(token);
+    assert_eq!(root.state(executor), ExecutorState::Parked(current));
+    assert_eq!(root.table.turn_job(executor), Ok(Some(job)));
+    let again = resume_parked_turn(&mut root, Routed(current), &claim, &replies, &endpoint, job);
+    assert_eq!(again.executor(), executor);
+}

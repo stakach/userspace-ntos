@@ -85,11 +85,15 @@ const HARNESS: &str = r#"
 struct ExecutorLocal { parked_turns: &'static ParkedTurnSignals }
 static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
 static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: &ROOT_PARKED_TURN_SIGNALS };
-fn parked_turn_publisher() -> ParkedTurnPublisher { ParkedTurnPublisher(&ROOT_PARKED_TURN_SIGNALS) }
+fn root_parked_turn_signals() -> &'static ParkedTurnSignals { &ROOT_PARKED_TURN_SIGNALS }
+/// Root runs the harness, so it holds the witness.
+struct RootSchedulingWitness;
+fn root_scheduling_witness() -> Option<RootSchedulingWitness> { Some(RootSchedulingWitness) }
+fn root_publisher() -> ParkedTurnPublisher { ParkedTurnPublisher::for_root(&RootSchedulingWitness) }
 fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
 
 type Parked = ParkedTurns;
-fn parked() -> Parked { ParkedTurns::new() }
+fn parked() -> Parked { ParkedTurns::new(root_publisher()) }
 fn reset_signals() {
     let signals = &local().parked_turns;
     signals.add_device_exclusive.store(false, Ordering::Release);
@@ -124,12 +128,12 @@ fn observed() -> (bool, bool) {
     (snapshot.add_device_exclusive, snapshot.queued_callback_exclusive)
 }
 /// One batch drive; `turn_owner` only for the flat-root AddDevice phase's drive.
-fn batch_drive(turn_owner: bool) -> StartAdmissionDrive { StartAdmissionDrive::enter(turn_owner) }
+fn batch_drive(turn_owner: bool) -> StartAdmissionDrive { StartAdmissionDrive::enter(&RootSchedulingWitness, turn_owner) }
 /// What an unentered StartDevice reached in the current batch drive gets.
 fn start_dispatched() -> bool {
-    start_device_admission() == nt_driver_start::StartDeviceAdmission::Admit
+    start_device_admission(&RootSchedulingWitness) == nt_driver_start::StartDeviceAdmission::Admit
 }
-fn deferred_start_wake() -> bool { take_deferred_start_wake() }
+fn deferred_start_wake() -> bool { take_deferred_start_wake(&parked()) }
 "#;
 
 #[test]
@@ -648,15 +652,15 @@ fn queued_turn_admissions_are_counted_with_a_bounded_receipt() {
     let _guard = begin();
     let receipts = |log: Vec<String>| log.iter()
         .filter(|event| *event == "print:[queued-callback-turn] admitted=").count();
-    for _ in 0..8 { note_queued_callback_turn_admission(); }
+    for _ in 0..8 { note_queued_callback_turn_admission(&parked()); }
     assert_eq!(receipts(take_log()), 8, "the first eight admissions each leave a receipt");
-    for _ in 8..64 { note_queued_callback_turn_admission(); }
+    for _ in 8..64 { note_queued_callback_turn_admission(&parked()); }
     let log = take_log();
     assert_eq!(receipts(log.clone()), 3, "then only powers of two: 16, 32 and 64");
     assert!(log.contains(&"print:64".to_string()));
     assert_eq!(local().parked_turns.queued_callback_admitted.load(Ordering::Relaxed), 64);
     local().parked_turns.queued_callback_admitted.store(u64::MAX, Ordering::Relaxed);
-    note_queued_callback_turn_admission();
+    note_queued_callback_turn_admission(&parked());
     assert_eq!(local().parked_turns.queued_callback_admitted.load(Ordering::Relaxed), u64::MAX,
         "the count saturates");
 }

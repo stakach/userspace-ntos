@@ -29,7 +29,7 @@
 //! This file is declared from `service_sec_image.rs`, like the other hoisted loop files.
 
 use super::*;
-use crate::executor::{local, parked_turn_publisher};
+use crate::executor::{local, root_scheduling_witness, ParkedTurnPublisher, RootSchedulingWitness};
 
 /// A queued-callback turn is its queue claim's exact selector. Like the AddDevice turn, an
 /// unrelated Call runs or returns to its own row (#382), and the parked provider's lane
@@ -72,33 +72,52 @@ unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
 /// so a batch a nested pump drives inside the owner's drive is not the owner.
 #[must_use = "the standing lasts only while the drive holds it"]
 pub(crate) struct StartAdmissionDrive {
+    publisher: ParkedTurnPublisher,
     enclosing: bool,
 }
 
 impl StartAdmissionDrive {
-    pub(crate) fn enter(turn_owner: bool) -> Self {
-        let enclosing = parked_turn_publisher().swap_add_device_owner_drive(turn_owner);
-        Self { enclosing }
+    pub(crate) fn enter(root: &RootSchedulingWitness, turn_owner: bool) -> Self {
+        let publisher = ParkedTurnPublisher::for_root(root);
+        let enclosing = publisher.swap_add_device_owner_drive(turn_owner);
+        Self { publisher, enclosing }
     }
 }
 
 impl Drop for StartAdmissionDrive {
     fn drop(&mut self) {
-        parked_turn_publisher().restore_add_device_owner_drive(self.enclosing);
+        self.publisher.restore_add_device_owner_drive(self.enclosing);
     }
+}
+
+/// Root's witness for work only root may do: a START batch drive and its admission decision
+/// (#382 step 2c). Another executor reaching one is a protocol violation, not a service
+/// failure: no status is invented for the caller. The executor stops at once with a named
+/// receipt, and a pool member's fault supervisor then ends its turn while every Call it held
+/// stays retained. Making this a root-required yield is #692.
+pub(crate) fn require_root(site: &'static [u8]) -> RootSchedulingWitness {
+    if let Some(root) = root_scheduling_witness() {
+        return root;
+    }
+    print_str(b"[executor-turn] root-required site=");
+    print_str(site);
+    print_str(b"\n");
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
 /// The root's one decision whether an unentered StartDevice is dispatched now (#658). While
 /// an AddDevice turn is parked, only the turn owner's drive starts a devnode. Every other
 /// START stays unentered in its batch, and the turn's release redrives it.
-pub(crate) fn start_device_admission() -> nt_driver_start::StartDeviceAdmission {
+pub(crate) fn start_device_admission(
+    root: &RootSchedulingWitness,
+) -> nt_driver_start::StartDeviceAdmission {
     let signals = local().parked_turns;
     let admission = nt_driver_start::start_device_admission(
         signals.add_device_exclusive(),
         signals.add_device_owner_drive(),
     );
     if admission == nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn {
-        parked_turn_publisher().defer_start();
+        ParkedTurnPublisher::for_root(root).defer_start();
     }
     admission
 }
@@ -111,8 +130,8 @@ pub(super) fn deferred_start_ready() -> bool {
 
 /// Consume the wake of a START deferred behind the AddDevice turn, once that turn is gone.
 /// The root then redrives its batches before it waits for another event.
-pub(super) fn take_deferred_start_wake() -> bool {
-    !local().parked_turns.add_device_exclusive() && parked_turn_publisher().take_start_deferred()
+pub(super) fn take_deferred_start_wake(turns: &ParkedTurns) -> bool {
+    !local().parked_turns.add_device_exclusive() && turns.publisher.take_start_deferred()
 }
 
 /// The root's parked turns. Every change to a turn, its wake record or a fence goes through
@@ -131,11 +150,14 @@ pub(super) struct ParkedTurns {
     wakes: u64,
     /// The due root-polled owners the last parked receive saw (#656).
     due_owners: nt_driver_start::DueOwnerGuard,
+    /// Root's writer of the published signals: this owner is built on root.
+    publisher: ParkedTurnPublisher,
 }
 
 impl ParkedTurns {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(publisher: ParkedTurnPublisher) -> Self {
         Self {
+            publisher,
             add_device: None,
             queued_callbacks: Vec::new(),
             wake: nt_driver_start::ParkedTurnWake::new(),
@@ -208,19 +230,19 @@ impl ParkedTurns {
     }
 
     fn publish_add_device(&self) {
-        parked_turn_publisher().set_add_device_exclusive(self.add_device.is_some());
+        self.publisher.set_add_device_exclusive(self.add_device.is_some());
     }
 
     fn push_queued_callback(&mut self, turn: QueuedCallbackSelector) {
         self.queued_callbacks.push(turn);
-        parked_turn_publisher().set_queued_callback_exclusive(true);
+        self.publisher.set_queued_callback_exclusive(true);
     }
 }
 
 /// Count a Call a parked queued-callback turn admitted (#382). The total saturates; its receipt
 /// is bounded to the first eight admissions, then powers of two.
-pub(super) fn note_queued_callback_turn_admission() {
-    let admitted = parked_turn_publisher().note_queued_callback_admitted();
+pub(super) fn note_queued_callback_turn_admission(turns: &ParkedTurns) {
+    let admitted = turns.publisher.note_queued_callback_admitted();
     if admitted > 8 && !admitted.is_power_of_two() { return; }
     print_str(b"[queued-callback-turn] admitted=");
     print_u64(admitted);
@@ -228,8 +250,8 @@ pub(super) fn note_queued_callback_turn_admission() {
 }
 
 /// No callback is unsettled and no turn is left: the callback no longer owns the root.
-fn lower_queued_callback_fence() {
-    parked_turn_publisher().set_queued_callback_exclusive(false);
+fn lower_queued_callback_fence(publisher: &ParkedTurnPublisher) {
+    publisher.set_queued_callback_exclusive(false);
 }
 
 /// End the root's exclusive AddDevice turn for `owner`, or name the exit reason.
@@ -390,7 +412,7 @@ pub(super) unsafe fn settle_parked_queued_callback_turn(current: &mut ParkedTurn
             trace_queued_callback_root_failure("orphaned-turn", turns, None);
             return false;
         }
-        lower_queued_callback_fence();
+        lower_queued_callback_fence(&current.publisher);
     }
     true
 }

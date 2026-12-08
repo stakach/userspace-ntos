@@ -36,7 +36,7 @@ unsafe fn admit_parked_turn_call(
     };
     lp.handler.loop_ctx = lp.handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
     if turn == nt_driver_start::ParkedTurn::QueuedCallback {
-        note_queued_callback_turn_admission();
+        note_queued_callback_turn_admission(&lp.ingress.parked_turns);
     }
     ControlFlow::Continue((ingress, request))
 }
@@ -983,7 +983,7 @@ pub(super) unsafe fn maintain(
     }
     // A START the AddDevice turn deferred is due once the turn is released (#658). Redrive it
     // now: the event that ended the turn may be the last one before an idle receive.
-    if take_deferred_start_wake() {
+    if take_deferred_start_wake(&lp.ingress.parked_turns) {
         let _ = pump_hosted_io_and_redrive_driver_starts(
             driver_launch::drain_hosted_driver_dpcs(),
             &mut nt_handler,

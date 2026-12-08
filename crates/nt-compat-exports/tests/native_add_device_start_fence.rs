@@ -47,7 +47,7 @@ const START_DRIVE: &str = "unsafe fn drive_inner(&mut self, pump_before_observe:
 fn every_start_batch_drive_enters_its_standing_toward_the_turn() {
     let drive = body(START, START_DRIVE);
     let standing = at(drive,
-        "crate::service_sec_image::StartAdmissionDrive::enter(flat_root_add_device_permit)");
+        "crate::service_sec_image::StartAdmissionDrive::enter(&root, flat_root_add_device_permit)");
     assert!(standing < at(drive, "let mut flat_root_add_device_permit"),
         "the standing is the drive's own permit, taken before the drive consumes it");
     // Only the flat-root AddDevice phase drives with the permit; the pump never does.
@@ -62,7 +62,7 @@ fn every_start_batch_drive_enters_its_standing_toward_the_turn() {
 #[test]
 fn an_unentered_start_is_admitted_by_the_turn_owner_before_any_effect() {
     let decision = body(START, "fn start_waits_for_add_device_turn() -> bool");
-    assert!(decision.contains("crate::service_sec_image::start_device_admission()"));
+    assert!(decision.contains("crate::service_sec_image::start_device_admission(&root)"));
     assert!(decision.contains("== nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn"));
 
     let fresh = body(START, "unsafe fn start_filtered_devnode(");
@@ -85,7 +85,7 @@ fn an_unentered_start_is_admitted_by_the_turn_owner_before_any_effect() {
 
 #[test]
 fn the_turn_release_redrives_the_deferred_start_before_an_idle_receive() {
-    let wake = at(MAINTENANCE, "if take_deferred_start_wake() {");
+    let wake = at(MAINTENANCE, "if take_deferred_start_wake(&lp.ingress.parked_turns) {");
     let after = &MAINTENANCE[wake..];
     assert!(at(after, "pump_hosted_io_and_redrive_driver_starts(") < at(after, "}"),
         "the wake redrives the pending batches");

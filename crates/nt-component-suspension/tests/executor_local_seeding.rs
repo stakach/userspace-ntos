@@ -39,10 +39,27 @@ fn a_member_block_carries_its_seeded_ipc_buffer_client_and_roots_parked_turn_sig
     // Without the FS selection feature, `local()` is root's block.
     let root = native_local::local();
     assert!(core::ptr::eq(member.parked_turns, root.parked_turns));
-    native_local::parked_turn_publisher().set_add_device_exclusive(true);
+    let root_witness = native_local::root_scheduling_witness().expect("root runs these tests");
+    let publisher = native_local::ParkedTurnPublisher::for_root(&root_witness);
+    publisher.set_add_device_exclusive(true);
     assert!(member.parked_turns.add_device_exclusive());
-    native_local::parked_turn_publisher().set_add_device_exclusive(false);
+    publisher.set_add_device_exclusive(false);
     assert!(!member.parked_turns.add_device_exclusive());
+}
+
+/// #382 step 2c: only root's block yields the scheduling witness every signal writer needs, so
+/// a member running a turn cannot write a fence or a batch drive's standing.
+#[test]
+fn only_roots_block_yields_the_scheduling_witness() {
+    let member = Box::new(ExecutorLocal::member(MemberSeed {
+        ipc_buffer: NonZeroU64::new(0x4000_1000).unwrap(),
+        transient: TransientLane::private(0x8000, 0x1000),
+        client: ClientContext::BOOT,
+    }));
+    assert!(native_local::scheduling_witness_for_test(
+        native_local::local()
+    ));
+    assert!(!native_local::scheduling_witness_for_test(&member));
 }
 
 /// What code outside `local.rs` must not be able to write: a zero-state block or a fence write.
@@ -89,6 +106,29 @@ const FORBIDDEN: &[(&str, &str)] = &[
     (
         "a publisher made from a block's view",
         "let _ = native_local::ParkedTurnPublisher(native_local::local().parked_turns);",
+    ),
+    // #382 step 2c: the publisher needs root's witness, which only `local.rs` builds.
+    (
+        "a publisher without root's witness",
+        "let _ = native_local::ParkedTurnPublisher::for_root();",
+    ),
+    (
+        "a forged root witness",
+        "let _ = native_local::RootSchedulingWitness {
+            _sealed: unimplemented!(),
+            _this_thread: core::marker::PhantomData,
+        };",
+    ),
+    (
+        "a copied root witness",
+        "let witness = native_local::root_scheduling_witness().unwrap();
+        let _copy = witness.clone();",
+    ),
+    (
+        "a root witness kept for another thread",
+        "static KEPT: std::sync::Mutex<Option<native_local::RootSchedulingWitness>> =
+            std::sync::Mutex::new(None);
+        *KEPT.lock().unwrap() = native_local::root_scheduling_witness();",
     ),
 ];
 
@@ -164,14 +204,11 @@ fn no_executive_code_builds_a_block_through_a_defaulted_constructor() {
     }
 }
 
-/// Root's service-loop owner is the only code that writes the shared parked-turn signals, and a
-/// fault supervisor (its own scheduling context, possibly running while root is blocked) never
-/// touches them.
-#[test]
-fn only_the_parked_turn_owner_names_the_publisher() {
+/// Every executive file whose text contains `needle`, relative to the executive's `src`.
+fn files_naming(needle: &str) -> Vec<String> {
     let executive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../components/ntos-executive/src");
-    let mut writers = Vec::new();
+    let mut files = Vec::new();
     let mut pending = vec![executive.clone()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).unwrap() {
@@ -179,22 +216,24 @@ fn only_the_parked_turn_owner_names_the_publisher() {
             if path.is_dir() {
                 pending.push(path);
             } else if path.extension().is_some_and(|extension| extension == "rs")
-                && std::fs::read_to_string(&path)
-                    .unwrap()
-                    .contains("parked_turn_publisher")
+                && std::fs::read_to_string(&path).unwrap().contains(needle)
             {
-                writers.push(path.strip_prefix(&executive).unwrap().display().to_string());
+                files.push(path.strip_prefix(&executive).unwrap().display().to_string());
             }
         }
     }
-    writers.sort();
+    files.sort();
+    files
+}
+
+/// Root's service-loop owner and its START admission are the only code that writes the shared
+/// parked-turn signals, each under root's witness; a fault supervisor (its own scheduling
+/// context, possibly running while root is blocked) never touches them.
+#[test]
+fn only_the_parked_turn_owner_names_the_publisher() {
     assert_eq!(
-        writers,
-        [
-            "executor/local.rs",
-            "executor/mod.rs",
-            "executor/parked_turns.rs"
-        ]
+        files_naming("ParkedTurnPublisher::for_root("),
+        ["executor/parked_turns.rs", "service_sec_image.rs"]
     );
     let supervisor =
         include_str!("../../../components/ntos-executive/src/executor/native_supervisor.rs");
@@ -203,4 +242,54 @@ fn only_the_parked_turn_owner_names_the_publisher() {
         .unwrap()
         .1;
     assert!(!entry.contains("local()") && !entry.contains("parked_turn"));
+}
+
+/// #382 step 2c: a START batch drive and its admission are root's work. Another executor that
+/// reaches one stops at once with a named receipt, before any effect: never a status invented
+/// for the caller, never the drive itself.
+#[test]
+fn root_only_work_stops_any_other_executor_before_its_effect() {
+    let parked_turns =
+        include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
+    let require = parked_turns
+        .split_once("pub(crate) fn require_root(")
+        .unwrap()
+        .1
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        require.contains("if let Some(root) = root_scheduling_witness() {\n        return root;")
+    );
+    assert!(require.contains("[executor-turn] root-required site="));
+    assert!(require
+        .trim_end()
+        .ends_with("unsafe { core::arch::asm!(\"ud2\", options(noreturn)) }"));
+    assert_eq!(
+        files_naming("require_root("),
+        [
+            "executor/parked_turns.rs",
+            "hosted_pnp_start.rs",
+            "service_sec_image.rs"
+        ]
+    );
+    let start = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
+    let drive = start.split_once("unsafe fn drive_inner(").unwrap().1;
+    let root = drive.find("require_root(b\"start-batch-drive\")").unwrap();
+    let active = drive.find("ActiveHostedStartBatchDrive::enter()").unwrap();
+    let standing = drive.find("StartAdmissionDrive::enter(&root,").unwrap();
+    assert!(
+        root < active && active < standing,
+        "the witness precedes every drive effect"
+    );
+    let admission = start
+        .split_once("fn start_waits_for_add_device_turn()")
+        .unwrap()
+        .1;
+    assert!(
+        admission
+            .find("require_root(b\"start-admission\")")
+            .unwrap()
+            < admission.find("start_device_admission(&root)").unwrap()
+    );
 }
