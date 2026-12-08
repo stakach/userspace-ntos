@@ -207,6 +207,8 @@ struct NativePassiveWorker {
     supervisor: Option<Box<NativeSupervisorProbe>>,    /// The supervisor Reply table a driver turn's fault binding names. Retained once a turn is
     /// bound: a faulted or uncertain turn may still report against it.
     turn_fault_replies: Option<RootReplySlotTable>,
+    /// The high-water this slot's `[executor-stack]` receipt last reported.
+    stack_report: nt_component_suspension::StackHighWaterReport,
 }
 
 impl NativePassiveWorker {
@@ -245,6 +247,7 @@ impl NativePassiveWorker {
             #[cfg(feature = "executor-fault-supervisor-probe")]
             supervisor: None,
             turn_fault_replies: None,
+            stack_report: nt_component_suspension::StackHighWaterReport::new(),
         })
     }
 }

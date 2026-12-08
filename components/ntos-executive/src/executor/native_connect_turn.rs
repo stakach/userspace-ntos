@@ -471,6 +471,7 @@ impl NativeWorkerProbe {
         let progress = unsafe { (*cell).take_progress(job.nonce()) }
             .ok_or(at(b"connect-progress"))?;
         self.connect_receipt(member.index, b"terminal");
+        unsafe { self.report_stack_high_water(member.index) };
         Ok(progress)
     }
 
