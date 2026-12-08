@@ -144,10 +144,10 @@ fn returned_pump_result_is_durable_before_terminal_or_repark_transfer() {
         .split("unsafe fn repark_service(").next().unwrap();
     assert!(run.contains("root_maintenance_owner::result(ticket)"),
         "an already returned result must bypass the native receive half");
-    let pump = run.find("resume_suspended_root_maintenance_component(pending)").unwrap();
+    let pump = run.find("resume_suspended_root_maintenance_component(*pending)").unwrap();
     let store = run.find("root_maintenance_owner::store_result(ticket")
         .expect("retained returned-result owner");
-    let transfer = run.find("match pump {").unwrap();
+    let transfer = run.find("match *pump {").unwrap();
     assert!(pump < store && store < transfer,
         "the result must be owned before fallible terminal or repark semantics");
 }
@@ -167,9 +167,11 @@ fn callback_token_is_durable_before_typed_terminal_admission() {
 
 #[test]
 fn no_effect_terminal_and_repark_refusals_keep_returned_result_retryable() {
-    let terminal = RESUME.split("ProviderWaitPumpCompletion::Completed(dispatch)").nth(1)
+    assert!(RESUME.contains("ProviderWaitPumpCompletion::Completed(dispatch),\n        ) => transfer_completed_terminal(ticket, key, dispatch),"),
+        "the completed dispatch branch transfers through its terminal owner");
+    let terminal = RESUME.split("unsafe fn transfer_completed_terminal(").nth(1)
         .expect("real completed dispatch branch")
-        .split("ProviderWaitPumpCompletion::Reparked(next)").next().unwrap();
+        .split("\n}\n").next().unwrap();
     assert!(terminal.contains("begin_result_transfer"));
     assert!(terminal.contains("pure_transfer_refused"));
     let repark = RESUME.split("unsafe fn repark_service(").nth(1)
@@ -204,9 +206,13 @@ fn timer_selects_stored_returned_result_before_generic_busy_gate() {
 
 #[test]
 fn captured_callback_token_is_reused_without_recapture_after_terminal_refusal() {
-    let branch = RESUME.split("if matches!(&pump, win32k_glue::RootMaintenancePumpCompletion::Restored(")
+    let yielded = RESUME.split("if matches!(pump, win32k_glue::RootMaintenancePumpCompletion::Restored(")
         .nth(1).expect("maintenance callback branch")
         .split("// No callback was yielded").next().unwrap();
+    assert!(yielded.contains("return transfer_callback_terminal(ticket, pending, key);"));
+    let branch = RESUME.split("unsafe fn transfer_callback_terminal(").nth(1)
+        .expect("maintenance callback transfer")
+        .split("\n}\n").next().unwrap();
     let held = branch.find("root_maintenance_owner::callback_token(ticket)").unwrap();
     let capture = branch.find("callback_transfer.capture(").unwrap();
     let transfer = branch.find("retain_maintenance_callback_transfer(ticket").unwrap();

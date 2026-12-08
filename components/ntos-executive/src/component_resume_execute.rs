@@ -20,7 +20,7 @@ fn trace_nested_provider_outer(
 fn trace_repark_failure(
     branch: &'static [u8], lane: nt_component_suspension::LaneHandle,
     key: nt_component_suspension::SuspensionKey, status: u32,
-    next: Option<PendingComponentDispatch>,
+    next: Option<&PendingComponentDispatch>,
     error: Option<nt_component_suspension::LaneError>,
 ) {
     if REPARK_FAILURE_TRACE.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
@@ -180,17 +180,17 @@ pub(crate) unsafe fn run_hosted(
                         gui_reservation.ticket(), continuation.pending, pump, channel,
                     );
                     return finish_hosted_resume(
-                        nt_handler, lane, lane_resume.binding, admitted_dispatch, resume, frame,
-                        continuation, callback_transfer, gui, false,
+                        nt_handler, lane, lane_resume.binding, admitted_dispatch, &resume, &frame,
+                        &continuation, callback_transfer, &gui, false,
                     );
                 }
                 // #676/#628: no owner yet; the raw pump and Reply stay with the prior owner.
                 win32k_glue::ProviderWaitResume::PauseRetained(pause, pump, channel) => {
                     clock.pump_finished();
                     return finish_hosted_resume(
-                        nt_handler, lane, lane_resume.binding, admitted_dispatch, resume, frame,
-                        continuation, callback_transfer,
-                        ComponentPumpCompletion::PauseRetained(
+                        nt_handler, lane, lane_resume.binding, admitted_dispatch, &resume, &frame,
+                        &continuation, callback_transfer,
+                        &ComponentPumpCompletion::PauseRetained(
                             continuation.pending, pump, channel, pause,
                         ),
                         false,
@@ -319,11 +319,11 @@ pub(crate) unsafe fn run_hosted(
         lane,
         lane_resume.binding,
         admitted_dispatch,
-        resume,
-        frame,
-        continuation,
+        &resume,
+        &frame,
+        &continuation,
         callback_transfer,
-        pump_completion,
+        &pump_completion,
         trace_nested_provider,
     )
 }
@@ -370,8 +370,8 @@ pub(crate) unsafe fn resume_gui_copyout(
         classified, continuation.pending, origin.lane, origin.key, origin.owner,
     )?;
     let outcome = finish_hosted_resume(
-        nt_handler, origin.lane, origin.binding, origin.dispatch, resume, frame, continuation,
-        callback_transfer, completion, false,
+        nt_handler, origin.lane, origin.binding, origin.dispatch, &resume, &frame, &continuation,
+        callback_transfer, &completion, false,
     );
     if outcome.is_some() && !gui::retire_resumed(ticket) {
         gui::quarantine(ticket);
@@ -388,89 +388,10 @@ pub(crate) unsafe fn run_receive(
 ) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>, ()> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let mut frame_begun = false;
-    let prepared = (|| {
-        let handle = boundary.parent.as_ref()?;
-        let capture = |dispatch: nt_component_suspension::LaneDispatchIdentity| {
-                // Settlement certifies the captured child lifetime. Its current row may have retired
-                // or been reused after ACK; re-admission cannot revoke that exact settled receipt.
-                let lane = dispatch.lane();
-                let key = nt_component_suspension::SuspensionKey::receive(
-                    boundary.key.child.admission_sequence(),
-                );
-                let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
-                let frame = lanes
-                    .frame(lane, key)
-                    .map_err(|_| runtime::Error::Admission)?
-                    .ok_or(runtime::Error::Admission)?
-                    .clone();
-                let ComponentNativeContinuation::Hosted(continuation) = frame.continuation else {
-                    return Err(runtime::Error::Admission);
-                };
-                let PendingComponentDispatch::Receive(pending) = continuation.pending else {
-                    return Err(runtime::Error::Admission);
-                };
-                if pending.yielded.parent != boundary.key.parent
-                    || pending.yielded.child != boundary.key.child
-                    || pending.yielded.owner != frame.owner
-                    || !continuation.return_target.can_resume()
-                    || !win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
-                {
-                    return Err(runtime::Error::Admission);
-                }
-                let binding = lanes.binding(lane).map_err(|_| runtime::Error::Admission)?;
-                Ok((lane, binding, dispatch, frame, continuation, pending))
-        };
-        let (lane, binding, dispatch, frame, continuation, pending) = if boundary.restore_pending {
-            // The Parent row authenticates the exact pending phase before its physical retry.
-            // The lane has already consumed Waiting; never enter begin_receive_restore again.
-            capture(boundary.key.parent.dispatch()).ok()?
-        } else {
-            runtime::nested::with_receive_restore(handle, |scope, permit| {
-                if scope.identity() != boundary.key.parent
-                    || permit.admission_key() != boundary.key.child
-                {
-                    return Err(runtime::Error::Admission);
-                }
-                capture(scope.dispatch())
-            }).ok()?
-        };
-        let resume = if boundary.restore_pending {
-            let nt_component_suspension::SuspensionPhase::Resuming { completion, cancelled } =
-                &frame.phase else { return None };
-            nt_component_suspension::SuspensionResume {
-                key: frame.key,
-                completion: completion.clone(),
-                cancelled: *cancelled,
-            }
-        } else {
-            let resume = runtime::nested::with_receive_restore(handle, |scope, permit| {
-                // Internal readiness only: no completion value reaches a provider or user.
-                (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                    .begin_receive_restore(
-                        scope, frame.key, frame.owner, permit.settlement(),
-                        ComponentSuspensionCompletion::receive_ready(),
-                    )
-                    .map_err(|_| runtime::Error::Admission)
-            }).ok()?;
-            frame_begun = true;
-            if runtime::nested::record_receive_frame_resuming(handle, boundary.key).is_err() {
-                return None;
-            }
-            resume
-        };
-        Some((
-            lane,
-            binding,
-            dispatch,
-            frame,
-            continuation,
-            pending,
-            resume,
-        ))
-    })();
-    let Some((lane, binding, dispatch, frame, continuation, pending, resume)) =
-        prepared
-    else {
+    // Matched in place: moving the prepared frame out would copy it into a second slot that
+    // stays live across the Receive pump (#703).
+    let prepared = prepare_receive(&boundary, &mut frame_begun);
+    let Some(prepared) = &prepared else {
         if frame_begun {
             if let Some(parent) = boundary.parent.as_ref() {
                 let _ = runtime::nested::quarantine_claimed_receive_parent(parent.ticket());
@@ -479,65 +400,39 @@ pub(crate) unsafe fn run_receive(
         }
         return Ok(Some(boundary));
     };
-    let (restored, callback_transfer) = match win32k_glue::resume_suspended_receive_component(pending, boundary) {
+    let pumped = win32k_glue::resume_suspended_receive_component(prepared.pending(), boundary);
+    finish_receive(nt_handler, prepared, pumped)
+}
+
+/// Retire or rearm the exact Receive frame from its returned pump. It runs after the pump
+/// returned, so its completion copies are never live across the Receive (#703).
+#[inline(never)]
+unsafe fn finish_receive(
+    nt_handler: *mut ExecNtHandler,
+    prepared: &PreparedReceive,
+    pumped: win32k_glue::ReceivePumpCompletion,
+) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>, ()> {
+    let (lane, frame, continuation) = (prepared.lane, &prepared.frame, prepared.continuation());
+    let (pump_completion, callback_transfer) = match pumped {
         win32k_glue::ReceivePumpCompletion::Restored(completion, transfer) =>
-            (Ok(completion), transfer),
+            match component_completion(
+                completion, continuation.pending, lane, frame.key, frame.owner,
+            ) {
+                Some(completion) => (completion, transfer),
+                None => return Ok(None),
+            },
         win32k_glue::ReceivePumpCompletion::CaptureRefused(_, pump, channel, transfer) =>
-            (Err(ComponentPumpCompletion::CaptureRefused(continuation.pending, pump, channel)),
+            (ComponentPumpCompletion::CaptureRefused(continuation.pending, pump, channel),
                 transfer),
         win32k_glue::ReceivePumpCompletion::PauseRetained(pause, pump, channel, transfer) =>
-            (Err(ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel,
-                pause)), transfer),
+            (ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel,
+                pause), transfer),
         win32k_glue::ReceivePumpCompletion::Reparked(next) => {
-            assert!(
-                next.yielded.replaces == Some(frame.key) && next.yielded.owner == frame.owner,
-                "Receive repark retains the original exact continuation owner"
-            );
-            let next_key = component_suspension_key(PendingComponentDispatch::Receive(next));
-            let sequence = next_dispatcher_wait_sequence();
-            let next_continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
-                pending: PendingComponentDispatch::Receive(next),
-                return_target: continuation.return_target,
-                destination: continuation.destination,
-            });
-            runtime::with_bound_receive_scope(next.yielded.parent, |scope| {
-                (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                    .rearm_receive_owned(
-                        scope,
-                        frame.key,
-                        next_key,
-                        sequence,
-                        frame.owner,
-                        next.yielded.child,
-                        next_continuation,
-                    )
-                    .map(|_| ())
-                    .map_err(|_| runtime::Error::Admission)
-            })
-            .expect(
-                "Receive repark retains both sealed child and original continuation on refusal",
-            );
+            rearm_receive_reparked(prepared, &next);
             return Ok(None);
         }
         win32k_glue::ReceivePumpCompletion::ServiceReparked(next) => {
-            let yielded = next.yielded;
-            let next_owner = service_wait_expected_owner(next)
-                .expect("restored Receive retains its service wait provider identity");
-            let next_key = component_suspension_key(PendingComponentDispatch::ServiceWait(next));
-            let next_continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
-                pending: PendingComponentDispatch::ServiceWait(next),
-                return_target: continuation.return_target,
-                destination: continuation.destination,
-            });
-            (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .rearm_service_wait_external_owned(
-                    lane, yielded.reply, yielded.dispatch, yielded.token,
-                    frame.key, next_key, next_dispatcher_wait_sequence(), next_owner,
-                    next_continuation,
-                )
-                .unwrap_or_else(|(error, _)| {
-                    panic!("Receive to service wait transfer lost exact owner: {:?}", error)
-                });
+            rearm_receive_service_wait(prepared, &next);
             return Ok(None);
         }
         win32k_glue::ReceivePumpCompletion::Deferred(boundary) => {
@@ -547,25 +442,16 @@ pub(crate) unsafe fn run_receive(
         }
         win32k_glue::ReceivePumpCompletion::Fenced => return Err(()),
     };
-    let pump_completion = match restored {
-        Err(retained) => retained,
-        Ok(pump_completion) => match component_completion(
-            pump_completion, continuation.pending, lane, frame.key, frame.owner,
-        ) {
-            Some(completion) => completion,
-            None => return Ok(None),
-        },
-    };
     let outcome = finish_hosted_resume(
         nt_handler,
         lane,
-        binding,
-        dispatch,
-        resume,
+        prepared.binding,
+        prepared.dispatch,
+        &prepared.resume,
         frame,
         continuation,
         callback_transfer,
-        pump_completion,
+        &pump_completion,
         false,
     );
     assert!(
@@ -573,6 +459,181 @@ pub(crate) unsafe fn run_receive(
         "restored Receive retains its terminal or re-wait owner"
     );
     Ok(None)
+}
+
+/// The exact Receive frame and its resume authority, captured before the pump. The frame is
+/// held once; its hosted continuation and Receive dispatch are borrowed from it, not copied.
+struct PreparedReceive {
+    lane: nt_component_suspension::LaneHandle,
+    binding: nt_component_suspension::LaneBinding,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    frame: nt_component_suspension::SuspensionFrame<
+        ComponentNativeContinuation,
+        ComponentSuspensionCompletion,
+    >,
+    resume: nt_component_suspension::SuspensionResume<ComponentSuspensionCompletion>,
+}
+
+impl PreparedReceive {
+    /// `prepare_receive` admits only a hosted Receive frame.
+    fn continuation(&self) -> &HostedNativeContinuation {
+        match &self.frame.continuation {
+            ComponentNativeContinuation::Hosted(continuation) => continuation,
+            _ => unreachable!("prepared Receive frame is hosted"),
+        }
+    }
+
+    fn pending(&self) -> &win32k_glue::PendingReceiveDispatch {
+        match &self.continuation().pending {
+            PendingComponentDispatch::Receive(pending) => pending,
+            _ => unreachable!("prepared Receive frame holds a Receive dispatch"),
+        }
+    }
+}
+
+/// Authenticate the settled child boundary and begin its frame's restore. `frame_begun` records
+/// that the lane entered Resuming, so a later refusal fences rather than retries the parent.
+#[inline(never)]
+unsafe fn prepare_receive(
+    boundary: &crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary,
+    frame_begun: &mut bool,
+) -> Option<PreparedReceive> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let handle = boundary.parent.as_ref()?;
+    let capture = |dispatch: nt_component_suspension::LaneDispatchIdentity| {
+        // Settlement certifies the captured child lifetime. Its current row may have retired
+        // or been reused after ACK; re-admission cannot revoke that exact settled receipt.
+        let lane = dispatch.lane();
+        let key = nt_component_suspension::SuspensionKey::receive(
+            boundary.key.child.admission_sequence(),
+        );
+        let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+        let frame = lanes
+            .frame(lane, key)
+            .map_err(|_| runtime::Error::Admission)?
+            .ok_or(runtime::Error::Admission)?
+            .clone();
+        let ComponentNativeContinuation::Hosted(continuation) = frame.continuation else {
+            return Err(runtime::Error::Admission);
+            };
+            let PendingComponentDispatch::Receive(pending) = continuation.pending else {
+                return Err(runtime::Error::Admission);
+            };
+            if pending.yielded.parent != boundary.key.parent
+                || pending.yielded.child != boundary.key.child
+                || pending.yielded.owner != frame.owner
+                || !continuation.return_target.can_resume()
+                || !win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
+            {
+                return Err(runtime::Error::Admission);
+            }
+            let binding = lanes.binding(lane).map_err(|_| runtime::Error::Admission)?;
+            Ok((lane, binding, dispatch, frame))
+    };
+    let (lane, binding, dispatch, frame) = if boundary.restore_pending {
+        // The Parent row authenticates the exact pending phase before its physical retry.
+        // The lane has already consumed Waiting; never enter begin_receive_restore again.
+        capture(boundary.key.parent.dispatch()).ok()?
+    } else {
+        runtime::nested::with_receive_restore(handle, |scope, permit| {
+            if scope.identity() != boundary.key.parent
+                || permit.admission_key() != boundary.key.child
+            {
+                return Err(runtime::Error::Admission);
+            }
+            capture(scope.dispatch())
+        }).ok()?
+    };
+    let resume = if boundary.restore_pending {
+        let nt_component_suspension::SuspensionPhase::Resuming { completion, cancelled } =
+            &frame.phase else { return None };
+        nt_component_suspension::SuspensionResume {
+            key: frame.key,
+            completion: completion.clone(),
+            cancelled: *cancelled,
+        }
+    } else {
+        let resume = runtime::nested::with_receive_restore(handle, |scope, permit| {
+            // Internal readiness only: no completion value reaches a provider or user.
+            (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .begin_receive_restore(
+                    scope, frame.key, frame.owner, permit.settlement(),
+                    ComponentSuspensionCompletion::receive_ready(),
+                )
+                .map_err(|_| runtime::Error::Admission)
+        }).ok()?;
+        *frame_begun = true;
+        if runtime::nested::record_receive_frame_resuming(handle, boundary.key).is_err() {
+            return None;
+        }
+        resume
+    };
+    Some(PreparedReceive { lane, binding, dispatch, frame, resume })
+}
+
+/// A Receive reparked under its original exact continuation owner.
+#[inline(never)]
+unsafe fn rearm_receive_reparked(
+    prepared: &PreparedReceive,
+    next: &win32k_glue::PendingReceiveDispatch,
+) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let next = *next;
+    assert!(
+        next.yielded.replaces == Some(prepared.frame.key) && next.yielded.owner == prepared.frame.owner,
+        "Receive repark retains the original exact continuation owner"
+    );
+    let next_key = component_suspension_key(PendingComponentDispatch::Receive(next));
+    let sequence = next_dispatcher_wait_sequence();
+    let next_continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+        pending: PendingComponentDispatch::Receive(next),
+        return_target: prepared.continuation().return_target,
+        destination: prepared.continuation().destination,
+    });
+    runtime::with_bound_receive_scope(next.yielded.parent, |scope| {
+        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+            .rearm_receive_owned(
+                scope,
+                prepared.frame.key,
+                next_key,
+                sequence,
+                prepared.frame.owner,
+                next.yielded.child,
+                next_continuation,
+            )
+            .map(|_| ())
+            .map_err(|_| runtime::Error::Admission)
+    })
+    .expect(
+        "Receive repark retains both sealed child and original continuation on refusal",
+    );
+}
+
+/// A Receive whose provider now waits on a service, transferred to its service-wait owner.
+#[inline(never)]
+unsafe fn rearm_receive_service_wait(
+    prepared: &PreparedReceive,
+    next: &win32k_glue::PendingServiceWaitDispatch,
+) {
+    let next = *next;
+    let yielded = next.yielded;
+    let next_owner = service_wait_expected_owner(next)
+        .expect("restored Receive retains its service wait provider identity");
+    let next_key = component_suspension_key(PendingComponentDispatch::ServiceWait(next));
+    let next_continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+        pending: PendingComponentDispatch::ServiceWait(next),
+        return_target: prepared.continuation().return_target,
+        destination: prepared.continuation().destination,
+    });
+    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .rearm_service_wait_external_owned(
+            prepared.lane, yielded.reply, yielded.dispatch, yielded.token,
+            prepared.frame.key, next_key, next_dispatcher_wait_sequence(), next_owner,
+            next_continuation,
+        )
+        .unwrap_or_else(|(error, _)| {
+            panic!("Receive to service wait transfer lost exact owner: {:?}", error)
+        });
 }
 
 /// The one mapping from a restored provider pump result to a component completion. `None`
@@ -616,14 +677,14 @@ unsafe fn finish_hosted_resume(
     lane: nt_component_suspension::LaneHandle,
     original_binding: nt_component_suspension::LaneBinding,
     admitted_dispatch: nt_component_suspension::LaneDispatchIdentity,
-    resume: nt_component_suspension::SuspensionResume<ComponentSuspensionCompletion>,
-    frame: nt_component_suspension::SuspensionFrame<
+    resume: &nt_component_suspension::SuspensionResume<ComponentSuspensionCompletion>,
+    frame: &nt_component_suspension::SuspensionFrame<
         ComponentNativeContinuation,
         ComponentSuspensionCompletion,
     >,
-    continuation: HostedNativeContinuation,
+    continuation: &HostedNativeContinuation,
     mut callback_transfer: component_callback_transfer::CallbackTransfer,
-    pump_completion: ComponentPumpCompletion,
+    pump_completion: &ComponentPumpCompletion,
     trace_nested_provider: bool,
 ) -> Option<ComponentSuspensionRuntimeOutcome> {
     // An authenticated interim Call may replace the lane's Reply while the provider runs.
@@ -642,20 +703,13 @@ unsafe fn finish_hosted_resume(
         .expect("provider return retains an active dispatch");
     assert_eq!(dispatch, admitted_dispatch);
     let reply_object = current_binding.reply_object;
+    let row = ResumedRow { lane, reply_object, key: resume.key, owner: frame.owner };
+    // Each payload-carrying arm runs in its own frame and borrows its payload, so a moved pump,
+    // terminal or continuation copy is paid only by the arm that owns it (#703).
     match pump_completion {
         ComponentPumpCompletion::Completed(dispatch) => {
-            (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .retain_terminal_running(
-                    lane,
-                    reply_object,
-                    resume.key,
-                    frame.owner,
-                    component_terminal::NativeTerminal::completed(dispatch),
-                )
-                .unwrap_or_else(|(error, _)| {
-                    panic!("completed component lost its terminal owner: {:?}", error)
-                });
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            retain_completed_terminal(row, dispatch);
+            Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::UserCallbackSuspended => {
             let captured = callback_transfer.capture(
@@ -671,368 +725,432 @@ unsafe fn finish_hosted_resume(
                 callback_transfer,
                 captured,
             );
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::ResumeRefused(status) => {
             // Proven pre-effect: nothing reached the provider. Quarantine only this lane and
             // fail only this frame's client; every other lane and client keeps running.
             (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .refuse_resume_no_effects(lane, reply_object, resume.key, frame.owner, status as u32)
+                .refuse_resume_no_effects(lane, reply_object, resume.key, frame.owner, *status as u32)
                 .unwrap_or_else(|error| panic!("refused resume lost its running owner: {:?}", error));
-            component_terminal::fail_refused_client(lane, resume.key, continuation);
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            component_terminal::fail_refused_client(lane, resume.key, *continuation);
+            Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::Failed(status) => {
             // Failed includes pre-entry rejection, a still-parked provider, and uncertain
             // post-entry cleanup. Only Completed carries proof of an actual provider return.
-            trace_repark_failure(b"pump-failed", lane, resume.key, status as u32, None, None);
-            component_terminal::retain_incomplete_provider(
-                lane,
-                reply_object,
-                resume.key,
-                frame.owner,
-                None,
-                status as u32,
-            );
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            retain_incomplete(row, b"pump-failed", None, *status as u32);
+            Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::FailedRetained(next, status) => {
             // Page restoration was refused before publishing a result or entering the
             // provider. Keep the exact suspended owner in the terminal quarantine.
-            trace_repark_failure(b"pump-restore-refused", lane, resume.key,
-                status as u32, Some(next), None);
-            component_terminal::retain_incomplete_provider(
-                lane,
-                reply_object,
-                resume.key,
-                frame.owner,
-                Some(next),
-                status as u32,
-            );
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            retain_incomplete(row, b"pump-restore-refused", Some(next), *status as u32);
+            Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::GuiCopyoutPending(ticket, previous, pump, channel) => {
-            // #671: the frame stays Resuming while the GUI copyout owner captures its page and
-            // drives the Reply; `resume_gui_copyout` then finishes it through this same key.
             let origin = win32k_glue::ordinary_gui_copyout_owner::ResumedOrigin {
                 lane, binding: original_binding, dispatch: admitted_dispatch, key: resume.key,
                 owner: frame.owner, admission_sequence: frame.admission_sequence,
                 service_wait: matches!(previous, PendingComponentDispatch::ServiceWait(_)),
             };
-            let (dispatch, client, arg_snapshot_len, arg_snapshot) = match previous {
-                PendingComponentDispatch::Provider(pending) => (pending.dispatch, pending.client,
-                    pending.arg_snapshot_len, pending.arg_snapshot),
-                PendingComponentDispatch::Lpc(pending) => (pending.dispatch, pending.client,
-                    pending.arg_snapshot_len, pending.arg_snapshot),
-                PendingComponentDispatch::ServiceWait(pending) => (pending.snapshot.dispatch,
-                    pending.snapshot.client, pending.snapshot.arg_snapshot_len,
-                    pending.snapshot.arg_snapshot),
-                _ => panic!("only provider, LPC and service-wait resumes own a GUI copyout"),
-            };
-            if win32k_glue::retain_resumed_gui_copyout(
-                ticket, pump, channel, dispatch, client, arg_snapshot_len, arg_snapshot, origin,
-            ) {
-                return Some(ComponentSuspensionRuntimeOutcome::Parked);
-            }
-            // The row refused the exact page; the page is parked and the pump stays retained.
-            component_terminal::retain_paused_pump(
-                lane, reply_object, resume.key, frame.owner, previous, pump, channel,
-                nt_user_host::pump_pause::ResumePumpPause::GuiCopyoutPending,
-            );
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            Some(retain_gui_copyout(row, origin, ticket, previous, pump, channel))
         }
         ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) => {
             // #671: a Wall, or a pause whose owner is not implemented yet (#676, #628). Its
             // raw pump and Reply stay in the terminal quarantine; it is never a status.
-            component_terminal::retain_paused_pump(
-                lane, reply_object, resume.key, frame.owner, previous, pump, channel, pause,
-            );
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            retain_paused(row, previous, pump, channel, *pause);
+            Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::CaptureRefused(previous, pump, channel) => {
-            let refusal = pump.provider_wait_capture_refusal
-                .expect("capture refusal must retain its labelled Call observation");
-            let status = match refusal.reason {
-                spawn_hosts::ProviderWaitCaptureRefusalReason::BadBadge =>
-                    nt_process::STATUS_INVALID_PARAMETER,
-                spawn_hosts::ProviderWaitCaptureRefusalReason::MissingLanePage =>
-                    nt_process::STATUS_INVALID_HANDLE,
-            };
-            component_terminal::retain_capture_refused(
-                lane, reply_object, resume.key, frame.owner,
-                previous, pump, channel, status,
-            );
-            return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            retain_refused_capture(row, previous, pump, channel);
+            Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
-        ComponentPumpCompletion::Reparked(next) => {
-            if let PendingComponentDispatch::Receive(pending) = next {
-                assert!(pending.yielded.replaces == Some(resume.key)
-                    && pending.yielded.owner == frame.owner,
-                    "service wait to Receive retains exact prior owner");
-                let next_key = component_suspension_key(next);
-                let sequence = next_dispatcher_wait_sequence();
-                let mut next_continuation = continuation;
-                next_continuation.pending = next;
-                crate::spawn_hosts::shared_ingress::owner::runtime::with_bound_receive_scope(
-                    pending.yielded.parent,
-                    |scope| {
-                        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                            .rearm_receive_owned(
-                                scope, resume.key, next_key, sequence, frame.owner,
-                                pending.yielded.child,
-                                ComponentNativeContinuation::Hosted(next_continuation),
-                            )
-                            .map(|_| ())
-                            .map_err(|_| crate::spawn_hosts::shared_ingress::owner::runtime::Error::Admission)
-                    },
-                )
-                .expect("service wait to Receive retains sealed child and continuation");
-                return Some(ComponentSuspensionRuntimeOutcome::Parked);
-            }
-            if let PendingComponentDispatch::ServiceWait(pending) = next {
-                let yielded = pending.yielded;
-                let next_owner = service_wait_expected_owner(pending)
-                    .expect("reparked service wait retains admitted provider identity");
-                let next_key = component_suspension_key(next);
-                let sequence = next_dispatcher_wait_sequence();
-                let mut next_continuation = continuation;
-                next_continuation.pending = next;
+        ComponentPumpCompletion::Reparked(next) =>
+            rearm_reparked(nt_handler, row, continuation, next, trace_nested_provider),
+    }
+}
+
+/// The running lane row one resumed frame retires or rearms through.
+#[derive(Clone, Copy)]
+struct ResumedRow {
+    lane: nt_component_suspension::LaneHandle,
+    reply_object: u64,
+    key: nt_component_suspension::SuspensionKey,
+    owner: nt_component_suspension::SuspensionOwner,
+}
+
+#[inline(never)]
+unsafe fn retain_completed_terminal(row: ResumedRow, dispatch: &win32k_glue::CompletedWin32kDispatch) {
+    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .retain_terminal_running(
+            row.lane,
+            row.reply_object,
+            row.key,
+            row.owner,
+            component_terminal::NativeTerminal::completed(*dispatch),
+        )
+        .unwrap_or_else(|(error, _)| {
+            panic!("completed component lost its terminal owner: {:?}", error)
+        });
+}
+
+/// Retain an incomplete provider in terminal quarantine, with its rejected repark if any.
+#[inline(never)]
+unsafe fn retain_incomplete(
+    row: ResumedRow,
+    branch: &'static [u8],
+    next: Option<&PendingComponentDispatch>,
+    status: u32,
+) {
+    trace_repark_failure(branch, row.lane, row.key, status, next, None);
+    component_terminal::retain_incomplete_provider(
+        row.lane, row.reply_object, row.key, row.owner, next.copied(), status,
+    );
+}
+
+/// #671: the frame stays Resuming while the GUI copyout owner captures its page and drives the
+/// Reply; `resume_gui_copyout` then finishes it through this same key.
+#[inline(never)]
+unsafe fn retain_gui_copyout(
+    row: ResumedRow,
+    origin: win32k_glue::ordinary_gui_copyout_owner::ResumedOrigin,
+    ticket: &win32k_glue::ordinary_gui_copyout_owner::Ticket,
+    previous: &PendingComponentDispatch,
+    pump: &spawn_hosts::PumpResult,
+    channel: &spawn_hosts::PumpChannel,
+) -> ComponentSuspensionRuntimeOutcome {
+        let (dispatch, client, arg_snapshot_len, arg_snapshot) = match *previous {
+            PendingComponentDispatch::Provider(pending) => (pending.dispatch, pending.client,
+                pending.arg_snapshot_len, pending.arg_snapshot),
+            PendingComponentDispatch::Lpc(pending) => (pending.dispatch, pending.client,
+                pending.arg_snapshot_len, pending.arg_snapshot),
+            PendingComponentDispatch::ServiceWait(pending) => (pending.snapshot.dispatch,
+                pending.snapshot.client, pending.snapshot.arg_snapshot_len,
+                pending.snapshot.arg_snapshot),
+            _ => panic!("only provider, LPC and service-wait resumes own a GUI copyout"),
+        };
+        if win32k_glue::retain_resumed_gui_copyout(
+            *ticket, *pump, *channel, dispatch, client, arg_snapshot_len, arg_snapshot, origin,
+        ) {
+            return ComponentSuspensionRuntimeOutcome::Parked;
+        }
+        // The row refused the exact page; the page is parked and the pump stays retained.
+        component_terminal::retain_paused_pump(
+            row.lane, row.reply_object, row.key, row.owner, *previous, *pump, *channel,
+            nt_user_host::pump_pause::ResumePumpPause::GuiCopyoutPending,
+        );
+        ComponentSuspensionRuntimeOutcome::Terminal
+}
+
+#[inline(never)]
+unsafe fn retain_paused(
+    row: ResumedRow,
+    previous: &PendingComponentDispatch,
+    pump: &spawn_hosts::PumpResult,
+    channel: &spawn_hosts::PumpChannel,
+    pause: nt_user_host::pump_pause::ResumePumpPause,
+) {
+    component_terminal::retain_paused_pump(
+        row.lane, row.reply_object, row.key, row.owner, *previous, *pump, *channel, pause,
+    );
+}
+
+#[inline(never)]
+unsafe fn retain_refused_capture(
+    row: ResumedRow,
+    previous: &PendingComponentDispatch,
+    pump: &spawn_hosts::PumpResult,
+    channel: &spawn_hosts::PumpChannel,
+) {
+    let refusal = pump.provider_wait_capture_refusal
+        .expect("capture refusal must retain its labelled Call observation");
+    let status = match refusal.reason {
+        spawn_hosts::ProviderWaitCaptureRefusalReason::BadBadge =>
+            nt_process::STATUS_INVALID_PARAMETER,
+        spawn_hosts::ProviderWaitCaptureRefusalReason::MissingLanePage =>
+            nt_process::STATUS_INVALID_HANDLE,
+    };
+    component_terminal::retain_capture_refused(
+        row.lane, row.reply_object, row.key, row.owner,
+        *previous, *pump, *channel, status,
+    );
+}
+
+/// Rearm a reparked continuation under its next exact owner, or retain it terminally.
+#[inline(never)]
+unsafe fn rearm_reparked(
+    nt_handler: *mut ExecNtHandler,
+    row: ResumedRow,
+    continuation: &HostedNativeContinuation,
+    next: &PendingComponentDispatch,
+    trace_nested_provider: bool,
+) -> Option<ComponentSuspensionRuntimeOutcome> {
+    let next = *next;
+    if let PendingComponentDispatch::Receive(pending) = next {
+        assert!(pending.yielded.replaces == Some(row.key)
+            && pending.yielded.owner == row.owner,
+            "service wait to Receive retains exact prior owner");
+        let next_key = component_suspension_key(next);
+        let sequence = next_dispatcher_wait_sequence();
+        let mut next_continuation = *continuation;
+        next_continuation.pending = next;
+        crate::spawn_hosts::shared_ingress::owner::runtime::with_bound_receive_scope(
+            pending.yielded.parent,
+            |scope| {
                 (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                    .rearm_service_wait_external_owned(
-                        lane, yielded.reply, yielded.dispatch, yielded.token,
-                        resume.key, next_key, sequence, next_owner,
+                    .rearm_receive_owned(
+                        scope, row.key, next_key, sequence, row.owner,
+                        pending.yielded.child,
                         ComponentNativeContinuation::Hosted(next_continuation),
                     )
-                    .unwrap_or_else(|(error, _)| {
-                        panic!("service wait repark lost exact owner: {:?}", error)
-                    });
+                    .map(|_| ())
+                    .map_err(|_| crate::spawn_hosts::shared_ingress::owner::runtime::Error::Admission)
+            },
+        )
+        .expect("service wait to Receive retains sealed child and continuation");
+        return Some(ComponentSuspensionRuntimeOutcome::Parked);
+    }
+    if let PendingComponentDispatch::ServiceWait(pending) = next {
+        let yielded = pending.yielded;
+        let next_owner = service_wait_expected_owner(pending)
+            .expect("reparked service wait retains admitted provider identity");
+        let next_key = component_suspension_key(next);
+        let sequence = next_dispatcher_wait_sequence();
+        let mut next_continuation = *continuation;
+        next_continuation.pending = next;
+        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+            .rearm_service_wait_external_owned(
+                row.lane, yielded.reply, yielded.dispatch, yielded.token,
+                row.key, next_key, sequence, next_owner,
+                ComponentNativeContinuation::Hosted(next_continuation),
+            )
+            .unwrap_or_else(|(error, _)| {
+                panic!("service wait repark lost exact owner: {:?}", error)
+            });
+        return Some(ComponentSuspensionRuntimeOutcome::Parked);
+    }
+    if matches!(next, PendingComponentDispatch::Provider(_)) {
+        PROVIDER_WAIT_REARMS.fetch_add(1, Ordering::Relaxed);
+    }
+    let Some(next_owner) = component_expected_owner(next) else {
+        retain_incomplete(row, b"invalid-owner", Some(&next), 0xC000_000D);
+        return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+    };
+    let lpc_reservation = if matches!(next, PendingComponentDispatch::Lpc(_)) {
+        match (&mut *core::ptr::addr_of_mut!(LPC_COMPONENT_WAITS)).reserve() {
+            Ok(reservation) => Some(reservation),
+            Err(_) => {
+                retain_incomplete(row, b"lpc-capacity", Some(&next), 0xC000_009A);
+                return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+            }
+        }
+    } else {
+        None
+    };
+    let next_key = component_suspension_key(next);
+    let sequence = next_dispatcher_wait_sequence();
+    let mut next_continuation = *continuation;
+    next_continuation.pending = next;
+    if trace_nested_provider {
+        trace_nested_provider_outer(b"rearm-begin", row.key,
+            row.owner.dispatch_id, next_key.id,
+            (row.owner == next_owner) as u64);
+    }
+    let rearm_result = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .rearm_running(
+            row.lane,
+            row.reply_object,
+            row.key,
+            next_key,
+            sequence,
+            next_owner,
+            ComponentNativeContinuation::Hosted(next_continuation),
+        );
+    if trace_nested_provider {
+        trace_nested_provider_outer(b"rearm-end", row.key,
+            row.owner.dispatch_id, next_key.id, rearm_result.is_ok() as u64);
+    }
+    if let Err(error) = rearm_result {
+        trace_repark_failure(b"rearm", row.lane, row.key, 0xC000_000D, Some(&next), Some(error));
+        trace_rearm_conflict(row, next, next_key, next_owner, error);
+        if let Some(reservation) = lpc_reservation {
+            // The terminal below retains the incomplete provider whether or not the
+            // release proves no effect; an indeterminate release is named, not reused.
+            let _ = release_lpc_reservation(reservation, b"resume-rearm-conflict");
+        }
+        component_terminal::retain_incomplete_provider(
+            row.lane,
+            row.reply_object,
+            row.key,
+            row.owner,
+            Some(next),
+            0xC000_000D,
+        );
+        return Some(ComponentSuspensionRuntimeOutcome::Terminal);
+    }
+    match next {
+        PendingComponentDispatch::Provider(next) => {
+            if trace_nested_provider {
+                trace_nested_provider_outer(b"arbiter-begin", row.key,
+                    row.owner.dispatch_id, next.request.header.wait_id, sequence);
+            }
+            let admission = (&mut *core::ptr::addr_of_mut!(PROVIDER_WAIT_ARBITER)).admit(
+                &mut *nt_handler,
+                &next.request,
+                next_owner,
+                sequence,
+                nt_time_snapshot(),
+            );
+            if trace_nested_provider {
+                trace_nested_provider_outer(b"arbiter-end", row.key,
+                    row.owner.dispatch_id, next.request.header.wait_id,
+                    admission.is_ok() as u64);
+            }
+            match admission {
+                Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Parked {
+                    ..
+                }) => {
+                    PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
+                    trace_provider_wait_admission(
+                        b"repark",
+                        next.request.header.wait_id,
+                        0x0000_0103,
+                        next.request.header.object_count as u64,
+                    );
+                    return Some(ComponentSuspensionRuntimeOutcome::Parked);
+                }
+                Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Satisfied {
+                    wait_id,
+                    status,
+                }) => {
+                    trace_provider_wait_admission(
+                        b"ready-rearm",
+                        wait_id,
+                        status,
+                        next.request.header.object_count as u64,
+                    );
+                    let _ = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS)).select(
+                        provider_wait_key(wait_id),
+                        ComponentSuspensionCompletion::provider(status),
+                    );
+                }
+                Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::TimedOut {
+                    wait_id,
+                }) => {
+                    trace_provider_wait_admission(
+                        b"timeout-rearm",
+                        wait_id,
+                        nt_provider_wait::STATUS_TIMEOUT,
+                        next.request.header.object_count as u64,
+                    );
+                    let _ = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS)).select(
+                        provider_wait_key(wait_id),
+                        ComponentSuspensionCompletion::provider(
+                            nt_provider_wait::STATUS_TIMEOUT,
+                        ),
+                    );
+                }
+                Err(error) => {
+                    let status = provider_wait_status_for_error(error);
+                    trace_provider_wait_admission(
+                        b"reject-rearm",
+                        next.request.header.wait_id,
+                        status,
+                        provider_wait_error_detail(error),
+                    );
+                    let _ = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                        .cancel(next_key, ComponentSuspensionCompletion::provider(status));
+                }
+            }
+        }
+        PendingComponentDispatch::Lpc(next) => {
+            if lpc_wait_begin_after_stack_admission(
+                &mut *nt_handler,
+                next,
+                next_key,
+                lpc_reservation.expect("LPC re-wait has readiness reservation"),
+            ) {
                 return Some(ComponentSuspensionRuntimeOutcome::Parked);
             }
-            if matches!(next, PendingComponentDispatch::Provider(_)) {
-                PROVIDER_WAIT_REARMS.fetch_add(1, Ordering::Relaxed);
-            }
-            let Some(next_owner) = component_expected_owner(next) else {
-                trace_repark_failure(b"invalid-owner", lane, resume.key, 0xC000_000D, Some(next), None);
-                component_terminal::retain_incomplete_provider(
-                    lane,
-                    reply_object,
-                    resume.key,
-                    frame.owner,
-                    Some(next),
-                    0xC000_000D,
-                );
-                return Some(ComponentSuspensionRuntimeOutcome::Terminal);
-            };
-            let lpc_reservation = if matches!(next, PendingComponentDispatch::Lpc(_)) {
-                match (&mut *core::ptr::addr_of_mut!(LPC_COMPONENT_WAITS)).reserve() {
-                    Ok(reservation) => Some(reservation),
-                    Err(_) => {
-                        trace_repark_failure(b"lpc-capacity", lane, resume.key, 0xC000_009A, Some(next), None);
-                        component_terminal::retain_incomplete_provider(
-                            lane,
-                            reply_object,
-                            resume.key,
-                            frame.owner,
-                            Some(next),
-                            0xC000_009A,
-                        );
-                        return Some(ComponentSuspensionRuntimeOutcome::Terminal);
-                    }
-                }
-            } else {
-                None
-            };
-            let next_key = component_suspension_key(next);
-            let sequence = next_dispatcher_wait_sequence();
-            let mut next_continuation = continuation;
-            next_continuation.pending = next;
-            if trace_nested_provider {
-                trace_nested_provider_outer(b"rearm-begin", resume.key,
-                    frame.owner.dispatch_id, next_key.id,
-                    (frame.owner == next_owner) as u64);
-            }
-            let rearm_result = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .rearm_running(
-                    lane,
-                    reply_object,
-                    resume.key,
-                    next_key,
-                    sequence,
-                    next_owner,
-                    ComponentNativeContinuation::Hosted(next_continuation),
-                );
-            if trace_nested_provider {
-                trace_nested_provider_outer(b"rearm-end", resume.key,
-                    frame.owner.dispatch_id, next_key.id, rearm_result.is_ok() as u64);
-            }
-            if let Err(error) = rearm_result {
-                trace_repark_failure(b"rearm", lane, resume.key, 0xC000_000D, Some(next), Some(error));
-                if let Ok(Some(current)) = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
-                    .frame(lane, resume.key)
-                {
-                    print_str(b"[component-rearm-owner] old-key/new-key/same-owner/phase/old-dispatch/new-dispatch/old-pi/new-pi/old-tid/new-tid=");
-                    print_u64(resume.key.id); print_str(b"/");
-                    print_u64(next_key.id); print_str(b"/");
-                    print_u64((current.owner == next_owner) as u64); print_str(b"/");
-                    print_u64(match current.phase {
-                        nt_component_suspension::SuspensionPhase::Resuming { .. } => 1,
-                        nt_component_suspension::SuspensionPhase::ResumingChildParked { .. } => 2,
-                        nt_component_suspension::SuspensionPhase::ResumingChildQuarantined { .. } => 3,
-                        _ => 0,
-                    }); print_str(b"/");
-                    print_u64(current.owner.dispatch_id); print_str(b"/");
-                    print_u64(next_owner.dispatch_id); print_str(b"/");
-                    let old_client = current.owner.hosted_client();
-                    let new_client = next_owner.hosted_client();
-                    print_u64(old_client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
-                    print_u64(new_client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
-                    print_u64(old_client.map_or(0, |client| client.client_tid)); print_str(b"/");
-                    print_u64(new_client.map_or(0, |client| client.client_tid)); print_str(b"\n");
-                }
-                if matches!(error, nt_component_suspension::LaneError::Suspension(
-                    nt_component_suspension::SuspensionError::DuplicateIdentity,
-                )) && REPARK_CONFLICT_TRACE.fetch_add(1, Ordering::Relaxed) < 8 {
-                    if let PendingComponentDispatch::Provider(pending) = next {
-                        let request_owner = pending.request.header.owner();
-                        print_str(b"[component-rearm-request] wait/owner-valid/owner-matches-next/dispatch/pi/tid=");
-                        print_u64(pending.request.header.wait_id); print_str(b"/");
-                        print_u64(request_owner.is_some() as u64); print_str(b"/");
-                        print_u64((request_owner == Some(next_owner)) as u64); print_str(b"/");
-                        print_u64(request_owner.map_or(0, |owner| owner.dispatch_id)); print_str(b"/");
-                        let client = request_owner.and_then(|owner| owner.hosted_client());
-                        print_u64(client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
-                        print_u64(client.map_or(0, |client| client.client_tid)); print_str(b"\n");
-                    }
-                    for (conflict_lane, conflict) in (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
-                        .frames().filter(|(_, frame)| frame.key == next_key)
-                    {
-                        print_str(b"[component-rearm-conflict] lane/generation/owner-matches-next/dispatch/pi/tid/phase=");
-                        print_u64(u64::from(conflict_lane.index)); print_str(b"/");
-                        print_u64(conflict_lane.generation); print_str(b"/");
-                        print_u64((conflict.owner == next_owner) as u64); print_str(b"/");
-                        print_u64(conflict.owner.dispatch_id); print_str(b"/");
-                        let client = conflict.owner.hosted_client();
-                        print_u64(client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
-                        print_u64(client.map_or(0, |client| client.client_tid)); print_str(b"/");
-                        print_u64(match conflict.phase {
-                            nt_component_suspension::SuspensionPhase::Waiting => 1,
-                            nt_component_suspension::SuspensionPhase::Selected { .. } => 2,
-                            nt_component_suspension::SuspensionPhase::Resuming { .. } => 3,
-                            _ => 0,
-                        }); print_str(b"\n");
-                    }
-                }
-                if let Some(reservation) = lpc_reservation {
-                    // The terminal below retains the incomplete provider whether or not the
-                    // release proves no effect; an indeterminate release is named, not reused.
-                    let _ = release_lpc_reservation(reservation, b"resume-rearm-conflict");
-                }
-                component_terminal::retain_incomplete_provider(
-                    lane,
-                    reply_object,
-                    resume.key,
-                    frame.owner,
-                    Some(next),
-                    0xC000_000D,
-                );
-                return Some(ComponentSuspensionRuntimeOutcome::Terminal);
-            }
-            match next {
-                PendingComponentDispatch::Provider(next) => {
-                    if trace_nested_provider {
-                        trace_nested_provider_outer(b"arbiter-begin", resume.key,
-                            frame.owner.dispatch_id, next.request.header.wait_id, sequence);
-                    }
-                    let admission = (&mut *core::ptr::addr_of_mut!(PROVIDER_WAIT_ARBITER)).admit(
-                        &mut *nt_handler,
-                        &next.request,
-                        next_owner,
-                        sequence,
-                        nt_time_snapshot(),
-                    );
-                    if trace_nested_provider {
-                        trace_nested_provider_outer(b"arbiter-end", resume.key,
-                            frame.owner.dispatch_id, next.request.header.wait_id,
-                            admission.is_ok() as u64);
-                    }
-                    match admission {
-                        Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Parked {
-                            ..
-                        }) => {
-                            PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
-                            trace_provider_wait_admission(
-                                b"repark",
-                                next.request.header.wait_id,
-                                0x0000_0103,
-                                next.request.header.object_count as u64,
-                            );
-                            return Some(ComponentSuspensionRuntimeOutcome::Parked);
-                        }
-                        Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Satisfied {
-                            wait_id,
-                            status,
-                        }) => {
-                            trace_provider_wait_admission(
-                                b"ready-rearm",
-                                wait_id,
-                                status,
-                                next.request.header.object_count as u64,
-                            );
-                            let _ = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS)).select(
-                                provider_wait_key(wait_id),
-                                ComponentSuspensionCompletion::provider(status),
-                            );
-                        }
-                        Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::TimedOut {
-                            wait_id,
-                        }) => {
-                            trace_provider_wait_admission(
-                                b"timeout-rearm",
-                                wait_id,
-                                nt_provider_wait::STATUS_TIMEOUT,
-                                next.request.header.object_count as u64,
-                            );
-                            let _ = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS)).select(
-                                provider_wait_key(wait_id),
-                                ComponentSuspensionCompletion::provider(
-                                    nt_provider_wait::STATUS_TIMEOUT,
-                                ),
-                            );
-                        }
-                        Err(error) => {
-                            let status = provider_wait_status_for_error(error);
-                            trace_provider_wait_admission(
-                                b"reject-rearm",
-                                next.request.header.wait_id,
-                                status,
-                                provider_wait_error_detail(error),
-                            );
-                            let _ = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                                .cancel(next_key, ComponentSuspensionCompletion::provider(status));
-                        }
-                    }
-                }
-                PendingComponentDispatch::Lpc(next) => {
-                    if lpc_wait_begin_after_stack_admission(
-                        &mut *nt_handler,
-                        next,
-                        next_key,
-                        lpc_reservation.expect("LPC re-wait has readiness reservation"),
-                    ) {
-                        return Some(ComponentSuspensionRuntimeOutcome::Parked);
-                    }
-                }
-                PendingComponentDispatch::Receive(_) | PendingComponentDispatch::ServiceWait(_)
-                | PendingComponentDispatch::RootMaintenance(_)
-                | PendingComponentDispatch::NestedRestore(_)
-                | PendingComponentDispatch::GuiCopyout(_) => {
-                    unreachable!("nested and service waits transfer before readiness admission")
-                }
-            }
+        }
+        PendingComponentDispatch::Receive(_) | PendingComponentDispatch::ServiceWait(_)
+        | PendingComponentDispatch::RootMaintenance(_)
+        | PendingComponentDispatch::NestedRestore(_)
+        | PendingComponentDispatch::GuiCopyout(_) => {
+            unreachable!("nested and service waits transfer before readiness admission")
         }
     }
     Some(ComponentSuspensionRuntimeOutcome::Rearmed)
 }
+
+/// Diagnostics for a refused rearm; cold, so its iteration state is never on a resume path.
+#[cold]
+#[inline(never)]
+unsafe fn trace_rearm_conflict(
+    row: ResumedRow,
+    next: PendingComponentDispatch,
+    next_key: nt_component_suspension::SuspensionKey,
+    next_owner: nt_component_suspension::SuspensionOwner,
+    error: nt_component_suspension::LaneError,
+) {
+    if let Ok(Some(current)) = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .frame(row.lane, row.key)
+    {
+        print_str(b"[component-rearm-owner] old-key/new-key/same-owner/phase/old-dispatch/new-dispatch/old-pi/new-pi/old-tid/new-tid=");
+        print_u64(row.key.id); print_str(b"/");
+        print_u64(next_key.id); print_str(b"/");
+        print_u64((current.owner == next_owner) as u64); print_str(b"/");
+        print_u64(match current.phase {
+            nt_component_suspension::SuspensionPhase::Resuming { .. } => 1,
+            nt_component_suspension::SuspensionPhase::ResumingChildParked { .. } => 2,
+            nt_component_suspension::SuspensionPhase::ResumingChildQuarantined { .. } => 3,
+            _ => 0,
+        }); print_str(b"/");
+        print_u64(current.owner.dispatch_id); print_str(b"/");
+        print_u64(next_owner.dispatch_id); print_str(b"/");
+        let old_client = current.owner.hosted_client();
+        let new_client = next_owner.hosted_client();
+        print_u64(old_client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
+        print_u64(new_client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
+        print_u64(old_client.map_or(0, |client| client.client_tid)); print_str(b"/");
+        print_u64(new_client.map_or(0, |client| client.client_tid)); print_str(b"\n");
+    }
+    if matches!(error, nt_component_suspension::LaneError::Suspension(
+        nt_component_suspension::SuspensionError::DuplicateIdentity,
+    )) && REPARK_CONFLICT_TRACE.fetch_add(1, Ordering::Relaxed) < 8 {
+        if let PendingComponentDispatch::Provider(pending) = next {
+            let request_owner = pending.request.header.owner();
+            print_str(b"[component-rearm-request] wait/owner-valid/owner-matches-next/dispatch/pi/tid=");
+            print_u64(pending.request.header.wait_id); print_str(b"/");
+            print_u64(request_owner.is_some() as u64); print_str(b"/");
+            print_u64((request_owner == Some(next_owner)) as u64); print_str(b"/");
+            print_u64(request_owner.map_or(0, |owner| owner.dispatch_id)); print_str(b"/");
+            let client = request_owner.and_then(|owner| owner.hosted_client());
+            print_u64(client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
+            print_u64(client.map_or(0, |client| client.client_tid)); print_str(b"\n");
+        }
+        for (conflict_lane, conflict) in (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+            .frames().filter(|(_, frame)| frame.key == next_key)
+        {
+            print_str(b"[component-rearm-conflict] lane/generation/owner-matches-next/dispatch/pi/tid/phase=");
+            print_u64(u64::from(conflict_lane.index)); print_str(b"/");
+            print_u64(conflict_lane.generation); print_str(b"/");
+            print_u64((conflict.owner == next_owner) as u64); print_str(b"/");
+            print_u64(conflict.owner.dispatch_id); print_str(b"/");
+            let client = conflict.owner.hosted_client();
+            print_u64(client.map_or(0, |client| client.client_pi as u64)); print_str(b"/");
+            print_u64(client.map_or(0, |client| client.client_tid)); print_str(b"/");
+            print_u64(match conflict.phase {
+                nt_component_suspension::SuspensionPhase::Waiting => 1,
+                nt_component_suspension::SuspensionPhase::Selected { .. } => 2,
+                nt_component_suspension::SuspensionPhase::Resuming { .. } => 3,
+                _ => 0,
+            }); print_str(b"\n");
+        }
+    }
+}
+
 
 static PROVIDER_WAIT_RESUME_OUTCOMES: AtomicU64 = AtomicU64::new(0);
 

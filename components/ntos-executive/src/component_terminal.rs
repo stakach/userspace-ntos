@@ -99,6 +99,7 @@ impl NativeTerminal {
     }
 }
 
+#[inline(never)]
 pub(super) unsafe fn retain_callback_transfer(
     lane: nt_component_suspension::LaneHandle,
     reply_object: u64,
@@ -681,6 +682,7 @@ fn report_retained_failure(
 /// Fail the one client whose resume authority was refused, with the refusal status, exactly
 /// once. The lane was already quarantined with no provider effect; this is the client's only
 /// native effect, recorded before it is entered and never retried if uncertain.
+#[inline(never)]
 pub(super) unsafe fn fail_refused_client(
     lane: nt_component_suspension::LaneHandle,
     key: nt_component_suspension::SuspensionKey,
@@ -969,463 +971,547 @@ unsafe fn drain_for(
             .binding(identity.lane())
             .expect("terminal lane binding disappeared")
             .reply_object;
-        let (continuation, mut payload, phase, order, callback_owned) = {
+        let (hosted, phase, order, callback_owned) = {
             let terminal = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
                 .terminal(identity, reply_object)
                 .expect("selected terminal owner disappeared");
             (
-                terminal.frame.continuation,
-                terminal.payload.metadata(),
+                matches!(terminal.frame.continuation, ComponentNativeContinuation::Hosted(_)),
                 terminal.phase,
                 (terminal.frame.admission_sequence, identity.lane().index),
                 identity.external_token().is_some() || terminal.payload.callback.is_some(),
             )
         };
-        let continuation = match continuation {
-            ComponentNativeContinuation::Hosted(hosted) => hosted,
-            ComponentNativeContinuation::Kernel(_) => {
-                cursor = Some(order);
-                continue;
-            }
-            ComponentNativeContinuation::RootIngress(_) => {
-                cursor = Some(order);
-                continue;
-            }
-        };
-        assert!(
-            !matches!(payload.returned, NativeReturn::Kernel { .. }),
-            "kernel return cannot be delivered to a hosted recipient"
-        );
-        match phase {
+        if !hosted {
+            // Kernel and root-ingress terminals are not delivered to a hosted recipient.
+            cursor = Some(order);
+            continue;
+        }
+        // Each phase runs in its own frame and copies the retained continuation and payload
+        // only for the step that needs them, never across the whole drain (#703).
+        let step = HostedTerminalStep { identity, reply_object, phase, callback_owned };
+        let advance = match phase {
             TerminalPhase::Ready { stage, .. } => {
+                hosted_terminal_admissible(step);
                 assert_ne!(stage, TerminalStage::LocalDelivery, "hosted terminal cannot acknowledge local delivery");
-                let mut attempt = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                let attempt = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
                     .begin_terminal_stage(identity, reply_object, stage)
                     .expect("terminal stage changed before entry");
                 if identity.external_token().is_some() {
-                    let mut callback = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                        .with_terminal_payload(&attempt, reply_object, |payload| payload.callback.take())
-                        .expect("callback stage lost its owner")
-                        .expect("callback stage lost its owned payload");
-                    // Only local payload ownership crosses IPC; the coordinator's Invoking
-                    // phase fences new execution and teardown without retaining a global borrow.
-                    let result = if continuation.return_target.is_abandoned() {
-                        // Logical cancellation is not proof that the parked callback completed.
-                        // Retain it for acknowledged cancellation/quiescence, never fake a Reply.
-                        Err(0xC000_0120)
-                    } else {
-                        let reply = continuation.return_target.delivery()
-                            .expect("retiring target cannot transfer a callback");
-                        match stage {
-                            TerminalStage::LocalDelivery => unreachable!("hosted callback cannot use kernel-local delivery"),
-                            TerminalStage::Output => callback.prepare(),
-                            TerminalStage::Context => callback.install(),
-                            TerminalStage::Publication => callback.publish(),
-                            TerminalStage::Reply => {
-                                if callback.phase() != component_callback_transfer::TransferPhase::Published {
-                                    Err(0xC000_000D)
-                                } else if callback.restart(reply.reply_cap()) {
-                                    Ok(())
-                                } else {
-                                    Err(0xC000_0001)
-                                }
-                            }
-                        }
-                    };
-                    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                        .with_terminal_payload(&attempt, reply_object, |payload| {
-                            assert!(payload.callback.is_none());
-                            payload.callback = Some(callback);
-                        })
-                        .expect("callback stage could not retain its entered outcome");
-                    let outcome = match result {
-                        Ok(()) => TerminalStageOutcome::Acknowledged,
-                        Err(status) => TerminalStageOutcome::Indeterminate(status),
-                    };
-                    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                        .record_terminal_stage(&mut attempt, reply_object, outcome)
-                        .expect("callback stage ACK lost its original suspension");
-                    if result.is_err() {
-                        report_retained_failure(
-                            identity.lane(), b"callback-stage", Some(stage), Some(phase), true,
-                        );
-                        cursor = Some(order);
-                    }
-                    continue;
-                }
-                if stage == TerminalStage::Output {
-                    let mut completion_effect = None;
-                    let result = process_output(nt_handler, continuation, &mut payload,
-                        procs, pfilled, &mut completion_effect);
-                    if let Err(status) = result {
-                        let trace = HOSTED_OUTPUT_FAILURE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
-                        if trace <= 16 || trace.is_power_of_two() {
-                            let mut record = nt_printf::record::RecordBuffer::<512>::new();
-                            let client = continuation.pending.client();
-                            let (dispatch_id, ssn, provider_status, returned, arg_lease) =
-                                match payload.returned {
-                                    NativeReturn::Hosted(dispatch) => (
-                                        dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
-                                        dispatch.ssn, dispatch.status,
-                                        dispatch.dispatch_return.and_then(nt_user_callback::DispatchReturn::handler_value),
-                                        dispatch.arg_lease().is_some(),
-                                    ),
-                                    _ => (0, 0, 0, None, false),
-                                };
-                            let _ = writeln!(record,
-                                "[component-terminal-output-refused] sample={} lane/gen={}/{} dispatch={} ssn=0x{:x} pi/tid/tcb={}/{}/{} lane-reply={} client-reply={} status=0x{:x} provider-status=0x{:x} returned={:?} effect={:?} arg-lease={}",
-                                trace, identity.lane().index, identity.lane().generation,
-                                dispatch_id, ssn, client.pi, client.tid, client.tcb,
-                                reply_object,
-                                continuation.return_target.delivery().map_or(0, |reply| reply.reply_cap()),
-                                status, provider_status, returned, completion_effect, arg_lease,
-                            );
-                            sel4_rt::print_record(record.bytes());
-                        }
-                        let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
-                        lanes.with_terminal_payload(&attempt, reply_object, |retained| *retained = payload)
-                            .expect("terminal output lost its retained payload");
-                        lanes.record_terminal_stage(&mut attempt, reply_object,
-                            TerminalStageOutcome::Indeterminate(status))
-                            .expect("uncertain initial-thread completion lost its owner");
-                        report_retained_failure(identity.lane(), b"initial-output",
-                            Some(stage), Some(phase), callback_owned);
-                        cursor = Some(order);
-                    } else {
-                        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                            .record_terminal_stage_with_payload(&mut attempt, reply_object, payload)
-                            .expect("terminal output ACK lost its owner");
-                    }
-                    continue;
-                }
-                let accepted = if continuation.return_target.is_abandoned() {
-                    true
+                    deliver_callback_stage(step, attempt, stage)
+                } else if stage == TerminalStage::Output {
+                    deliver_output_stage(nt_handler, procs, pfilled, step, attempt, stage)
                 } else {
-                    let reply = continuation.return_target.delivery()
-                        .expect("retiring target cannot deliver a terminal result");
-                    match stage {
-                        TerminalStage::LocalDelivery => unreachable!("hosted return cannot use kernel-local delivery"),
-                        TerminalStage::Context => match reply {
-                            HostedReply::Syscall { .. } => true,
-                            HostedReply::Callback { context, .. } => {
-                                win32k_glue::complete_staged_user_callback_context(
-                                    context,
-                                    payload.status,
-                                )
-                            }
-                        },
-                        TerminalStage::Reply => match reply {
-                            HostedReply::Callback { reply_cap, context } => {
-                                win32k_glue::restart_staged_user_callback_context(context, reply_cap)
-                            }
-                            HostedReply::Syscall { reply_cap } => {
-                                reply_parked_syscall(reply_cap, payload.status)
-                            }
-                        },
-                        TerminalStage::Publication => true,
-                        TerminalStage::Output => unreachable!(),
-                    }
-                };
-                // These legacy bool adapters do not distinguish pre-entry rejection from an
-                // uncertain entered operation. Preserve uncertainty rather than retrying effects.
-                let outcome = if accepted {
-                    TerminalStageOutcome::Acknowledged
-                } else {
-                    TerminalStageOutcome::Indeterminate(0xC000_0001)
-                };
-                (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                    .record_terminal_stage(&mut attempt, reply_object, outcome)
-                    .expect("terminal mechanism outcome lost its owner");
-                if stage == TerminalStage::Reply && accepted
-                    && !continuation.return_target.is_abandoned()
-                {
-                    if let NativeReturn::Hosted(dispatch) = payload.returned {
-                        if let Some(identity) = class_output_receipts::authenticated_class_output(
-                            dispatch, continuation.pending.client(), payload.status,
-                        ) {
-                            class_output_receipt(identity,
-                                ClassOutputReceiptStage::Reply { result: payload.status });
-                        }
-                    }
-                }
-                if !accepted {
-                    report_retained_failure(
-                        identity.lane(), b"delivery-stage", Some(stage), Some(phase), callback_owned,
-                    );
-                    cursor = Some(order);
+                    deliver_mechanism_stage(step, attempt, stage)
                 }
             }
             TerminalPhase::Acknowledged { .. } => {
-                let shared = {
-                    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
-                    lanes.peer_route(identity.lane()).ok().flatten().and_then(|route| {
-                        let dispatch = lanes.active_dispatch_identity(identity.lane()).ok().flatten()?;
-                        let action = if let Some(token) = identity.external_token() {
-                            // A completed nested receive must first return its physical
-                            // subcall. A newly yielded callback has no completed subcall here.
-                            if matches!(continuation.pending,
-                                PendingComponentDispatch::NestedRestore(_))
-                                && matches!(payload.returned, NativeReturn::Hosted(_))
-                            {
-                                SharedReturn::ContinueAndRepark(token)
-                            } else {
-                                SharedReturn::Repark(token)
-                            }
-                        } else if !matches!(payload.returned, NativeReturn::Hosted(_)) {
-                            return None;
-                        } else if let Some(token) = lanes.external_top(identity.lane()).ok().flatten() {
-                            SharedReturn::ContinueAndRepark(token)
-                        } else if lanes.suspension_count(identity.lane()) == Ok(1) {
-                            SharedReturn::Complete
-                        } else {
-                            return None;
-                        };
-                        Some((route, dispatch, action))
-                    })
-                };
-                let is_shared = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
-                    .peer_route(identity.lane()).ok().flatten().is_some();
-                if is_shared && shared.is_none() {
-                    report_retained_failure(
-                        identity.lane(), b"shared-action-missing", None, Some(phase), callback_owned,
-                    );
-                    cursor = Some(order);
-                    continue;
-                }
-                if let Some((route, dispatch, _)) = shared {
-                    let index = identity.lane().index as usize;
-                    if index >= COMPONENT_EXECUTION_LANE_CAPACITY
-                        || (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].is_some()
-                        || (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).execution_busy()
-                    {
-                        report_retained_failure(
-                            identity.lane(), b"shared-retirement-busy", None, Some(phase), callback_owned,
-                        );
-                        cursor = Some(order);
-                        continue;
-                    }
-                    debug_assert_eq!(route.identity().lane, dispatch.lane());
-                }
-                let local = if shared.is_some() {
-                    let index = identity.lane().index as usize;
-                    match (&*core::ptr::addr_of!(SHARED_RETIRED_REPLIES))[index] {
-                        Some(saved) if saved == identity => Ok(()),
-                        Some(_) => {
-                            report_retained_failure(
-                                identity.lane(), b"retired-reply-identity", None, Some(phase), callback_owned,
-                            );
-                            cursor = Some(order);
-                            continue;
-                        }
-                        None => {
-                            let result = retire_reply(continuation);
-                            if result.is_ok() {
-                                (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))[index] =
-                                    Some(identity);
-                            }
-                            result
-                        }
-                    }
-                } else {
-                    retire_reply(continuation)
-                };
-                let maintenance_ticket = match continuation.pending {
-                    PendingComponentDispatch::RootMaintenance(pending) =>
-                        root_maintenance_owner::ticket_for(pending),
-                    _ => None,
-                };
-                let nested_ticket = match continuation.pending {
-                    PendingComponentDispatch::NestedRestore(pending) => Some(pending.ticket),
-                    _ => None,
-                };
-                let gui_ticket = match continuation.pending {
-                    PendingComponentDispatch::GuiCopyout(pending) => Some(pending.ticket),
-                    _ => None,
-                };
-                if matches!(continuation.pending, PendingComponentDispatch::RootMaintenance(_))
-                    && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
-                        || !maintenance_ticket.is_some_and(|ticket| root_maintenance_owner::can_retire(ticket)))
-                {
-                    report_retained_failure(identity.lane(), b"maintenance-owner-missing",
-                        None, Some(phase), callback_owned);
-                    cursor = Some(order);
-                    continue;
-                }
-                if let (Some(ticket), Some((route, dispatch, action))) = (maintenance_ticket, shared) {
-                    if !reserve_root_maintenance_shared_return(
-                        identity, route, dispatch, reply_object, action, ticket,
-                    ) {
-                        cursor = Some(order);
-                        continue;
-                    }
-                }
-                if matches!(continuation.pending, PendingComponentDispatch::NestedRestore(_))
-                    && (!matches!(shared, Some((_, _, SharedReturn::Complete
-                        | SharedReturn::ContinueAndRepark(_) | SharedReturn::Repark(_))))
-                        || !nested_ticket.is_some_and(|ticket| {
-                            nested_restore_owner::can_retire_terminal(ticket, identity)
-                        }))
-                {
-                    report_retained_failure(identity.lane(), b"nested-owner-missing",
-                        None, Some(phase), callback_owned);
-                    cursor = Some(order);
-                    continue;
-                }
-                if let (Some(ticket), Some((route, dispatch, action))) = (nested_ticket, shared) {
-                    if !reserve_nested_restore_shared_return(
-                        identity, route, dispatch, reply_object, action, ticket,
-                    ) {
-                        cursor = Some(order);
-                        continue;
-                    }
-                }
-                if matches!(continuation.pending, PendingComponentDispatch::GuiCopyout(_))
-                    && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
-                        || !gui_ticket.is_some_and(|ticket|
-                            win32k_glue::ordinary_gui_copyout_owner::can_retire_terminal(ticket, identity)))
-                {
-                    report_retained_failure(identity.lane(), b"ordinary-gui-owner-missing",
-                        None, Some(phase), callback_owned);
-                    cursor = Some(order);
-                    continue;
-                }
-                if let (Some(ticket), Some((route, dispatch, action))) = (gui_ticket, shared) {
-                    if !reserve_ordinary_gui_shared_return(
-                        identity, route, dispatch, reply_object, action, ticket,
-                    ) {
-                        cursor = Some(order);
-                        continue;
-                    }
-                }
-                let completed = if let Some((route, dispatch, action)) = shared {
-                    if let Some(ticket) = maintenance_ticket {
-                        match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                            .finish_shared_root_maintenance_terminal(
-                                route, dispatch, identity, reply_object, local,
-                            ) {
-                            Ok(Some(_retired)) => {
-                                let owner_retired = root_maintenance_owner::retire(ticket).is_some();
-                                if owner_retired {
-                                    let _ = publish_root_maintenance_shared_return(identity, ticket);
-                                }
-                                (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))
-                                    [identity.lane().index as usize] = None;
-                                true
-                            }
-                            Ok(None) | Err(_) => {
-                                (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))
-                                    [identity.lane().index as usize] = None;
-                                false
-                            }
-                        }
-                    } else if let Some(ticket) = nested_ticket {
-                        match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                            .finish_shared_nested_restore_terminal(
-                                route, dispatch, identity, reply_object, local,
-                            ) {
-                            Ok(Some(_retired)) => {
-                                let owner_retired = nested_restore_owner::retire_terminal(ticket);
-                                if owner_retired {
-                                    let index = identity.lane().index as usize;
-                                    if let Some(pending) =
-                                        (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index]
-                                            .as_mut()
-                                    {
-                                        pending.ready = true;
-                                        pending.nested_ticket = None;
-                                    }
-                                    (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))
-                                        [identity.lane().index as usize] = None;
-                                }
-                                owner_retired
-                            }
-                            Ok(None) | Err(_) => {
-                                (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))
-                                    [identity.lane().index as usize] = None;
-                                false
-                            }
-                        }
-                    } else if let Some(ticket) = gui_ticket {
-                        match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                            .finish_shared_gui_copyout_terminal(
-                                route, dispatch, identity, reply_object, local,
-                            ) {
-                            Ok(Some(_retired)) => {
-                                let owner_retired = win32k_glue::ordinary_gui_copyout_owner::retire_terminal(ticket);
-                                if owner_retired {
-                                    let index = identity.lane().index as usize;
-                                    if let Some(pending) =
-                                        (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index]
-                                            .as_mut()
-                                    {
-                                        pending.ready = true;
-                                        pending.gui_ticket = None;
-                                    }
-                                    (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))
-                                        [identity.lane().index as usize] = None;
-                                }
-                                owner_retired
-                            }
-                            Ok(None) | Err(_) => {
-                                (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))
-                                    [identity.lane().index as usize] = None;
-                                false
-                            }
-                        }
-                    } else {
-                    if let Some(pending) = PendingSharedReturn::new(
-                        route, dispatch, reply_object, action, true, None, None, None,
-                    ) {
-                        match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                            .finish_shared_terminal(route, dispatch, identity, reply_object, local)
-                        {
-                            Ok(Some(_retired)) => {
-                                let index = identity.lane().index as usize;
-                                (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index] =
-                                    Some(pending);
-                                (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))[index] = None;
-                                true
-                            }
-                            Ok(None) | Err(_) => false,
-                        }
-                    } else {
-                        false
-                    }
-                    }
-                } else {
-                    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                        .finish_terminal(identity, reply_object, local)
-                        .expect("acknowledged terminal retirement lost its owner").is_some()
-                };
-                if !completed {
-                    report_retained_failure(
-                        identity.lane(),
-                        if local.is_err() { b"reply-retirement" } else { b"semantic-retirement-refused" },
-                        None, Some(phase), callback_owned,
-                    );
-                    cursor = Some(order);
-                    continue;
-                }
-                crate::driver_launch::win32k_device_properties::retire_completed_transfers();
-                if matches!(continuation.pending, PendingComponentDispatch::Provider(_)) {
-                    PROVIDER_WAIT_DISPATCH_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
-                }
-                COMPONENT_WAIT_DISPATCH_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
-                if identity.external_token().is_some() {
-                    CALLBACK_HANDOFFS.fetch_add(1, Ordering::Relaxed);
-                }
-                RETIRED.fetch_add(1, Ordering::Relaxed);
-                retired += 1;
-                if shared.is_some() {
-                    // The exact terminal above just published this row. Its physical Reply
-                    // and lane dispatch bind the immediate post-publication drain to it.
-                    retired += drain_shared_returns_for(
-                        exact.map(|(_, dispatch)| (dispatch, reply_object)));
-                }
-                cursor = Some(order);
+                hosted_terminal_admissible(step);
+                retired += retire_acknowledged(step, exact);
+                true
             }
             _ => unreachable!("in-flight or uncertain terminal selected for replay"),
+        };
+        if advance {
+            cursor = Some(order);
         }
+    }
+    retired
+}
+
+/// One selected hosted terminal and the snapshot the drain selected it with.
+#[derive(Clone, Copy)]
+struct HostedTerminalStep {
+    identity: TerminalIdentity,
+    reply_object: u64,
+    phase: TerminalPhase,
+    callback_owned: bool,
+}
+
+/// Read one selected hosted terminal's retained continuation and payload. Each phase copies
+/// only what it needs into its own frame; nothing mutates the row between selection and phase.
+unsafe fn with_hosted_terminal<R>(
+    step: HostedTerminalStep,
+    read: impl FnOnce(&HostedNativeContinuation, &NativeTerminal) -> R,
+) -> R {
+    let terminal = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .terminal(step.identity, step.reply_object)
+        .expect("selected terminal owner disappeared");
+    let ComponentNativeContinuation::Hosted(continuation) = &terminal.frame.continuation else {
+        unreachable!("the drain selected a hosted terminal");
+    };
+    read(continuation, &terminal.payload)
+}
+
+/// The delivered result of a terminal payload, without its retained repark or pump.
+#[derive(Clone, Copy)]
+struct TerminalResult {
+    returned: NativeReturn,
+    status: u64,
+}
+
+unsafe fn hosted_terminal_result(step: HostedTerminalStep) -> (HostedNativeContinuation, TerminalResult) {
+    with_hosted_terminal(step, |continuation, payload| {
+        (*continuation, TerminalResult { returned: payload.returned, status: payload.status })
+    })
+}
+
+/// A hosted recipient never receives a kernel return.
+unsafe fn hosted_terminal_admissible(step: HostedTerminalStep) {
+    with_hosted_terminal(step, |_, payload| assert!(
+        !matches!(payload.returned, NativeReturn::Kernel { .. }),
+        "kernel return cannot be delivered to a hosted recipient"
+    ));
+}
+
+/// Enter one callback stage. Returns whether the drain must step past this terminal.
+#[inline(never)]
+unsafe fn deliver_callback_stage(
+    step: HostedTerminalStep,
+    mut attempt: nt_component_suspension::TerminalAttempt,
+    stage: TerminalStage,
+) -> bool {
+    let HostedTerminalStep { identity, reply_object, phase, .. } = step;
+    let continuation = with_hosted_terminal(step, |continuation, _| *continuation);
+    let mut callback = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .with_terminal_payload(&attempt, reply_object, |payload| payload.callback.take())
+        .expect("callback stage lost its owner")
+        .expect("callback stage lost its owned payload");
+    // Only local payload ownership crosses IPC; the coordinator's Invoking
+    // phase fences new execution and teardown without retaining a global borrow.
+    let result = if continuation.return_target.is_abandoned() {
+        // Logical cancellation is not proof that the parked callback completed.
+        // Retain it for acknowledged cancellation/quiescence, never fake a Reply.
+        Err(0xC000_0120)
+    } else {
+        let reply = continuation.return_target.delivery()
+            .expect("retiring target cannot transfer a callback");
+        match stage {
+            TerminalStage::LocalDelivery => unreachable!("hosted callback cannot use kernel-local delivery"),
+            TerminalStage::Output => callback.prepare(),
+            TerminalStage::Context => callback.install(),
+            TerminalStage::Publication => callback.publish(),
+            TerminalStage::Reply => {
+                if callback.phase() != component_callback_transfer::TransferPhase::Published {
+                    Err(0xC000_000D)
+                } else if callback.restart(reply.reply_cap()) {
+                    Ok(())
+                } else {
+                    Err(0xC000_0001)
+                }
+            }
+        }
+    };
+    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .with_terminal_payload(&attempt, reply_object, |payload| {
+            assert!(payload.callback.is_none());
+            payload.callback = Some(callback);
+        })
+        .expect("callback stage could not retain its entered outcome");
+    let outcome = match result {
+        Ok(()) => TerminalStageOutcome::Acknowledged,
+        Err(status) => TerminalStageOutcome::Indeterminate(status),
+    };
+    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .record_terminal_stage(&mut attempt, reply_object, outcome)
+        .expect("callback stage ACK lost its original suspension");
+    if result.is_err() {
+        report_retained_failure(
+            identity.lane(), b"callback-stage", Some(stage), Some(phase), true,
+        );
+    }
+    result.is_err()
+}
+
+/// Copy one terminal's output to its client. Returns whether the drain must step past it.
+#[inline(never)]
+unsafe fn deliver_output_stage(
+    nt_handler: &mut ExecNtHandler,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    step: HostedTerminalStep,
+    mut attempt: nt_component_suspension::TerminalAttempt,
+    stage: TerminalStage,
+) -> bool {
+    let HostedTerminalStep { identity, reply_object, phase, callback_owned } = step;
+    let (continuation, mut payload) =
+        with_hosted_terminal(step, |continuation, payload| (*continuation, payload.metadata()));
+    let mut completion_effect = None;
+    let result = process_output(nt_handler, continuation, &mut payload,
+        procs, pfilled, &mut completion_effect);
+    if let Err(status) = result {
+        let trace = HOSTED_OUTPUT_FAILURE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+        if trace <= 16 || trace.is_power_of_two() {
+            let mut record = nt_printf::record::RecordBuffer::<512>::new();
+            let client = continuation.pending.client();
+            let (dispatch_id, ssn, provider_status, returned, arg_lease) =
+                match payload.returned {
+                    NativeReturn::Hosted(dispatch) => (
+                        dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+                        dispatch.ssn, dispatch.status,
+                        dispatch.dispatch_return.and_then(nt_user_callback::DispatchReturn::handler_value),
+                        dispatch.arg_lease().is_some(),
+                    ),
+                    _ => (0, 0, 0, None, false),
+                };
+            let _ = writeln!(record,
+                "[component-terminal-output-refused] sample={} lane/gen={}/{} dispatch={} ssn=0x{:x} pi/tid/tcb={}/{}/{} lane-reply={} client-reply={} status=0x{:x} provider-status=0x{:x} returned={:?} effect={:?} arg-lease={}",
+                trace, identity.lane().index, identity.lane().generation,
+                dispatch_id, ssn, client.pi, client.tid, client.tcb,
+                reply_object,
+                continuation.return_target.delivery().map_or(0, |reply| reply.reply_cap()),
+                status, provider_status, returned, completion_effect, arg_lease,
+            );
+            sel4_rt::print_record(record.bytes());
+        }
+        let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
+        lanes.with_terminal_payload(&attempt, reply_object, |retained| *retained = payload)
+            .expect("terminal output lost its retained payload");
+        lanes.record_terminal_stage(&mut attempt, reply_object,
+            TerminalStageOutcome::Indeterminate(status))
+            .expect("uncertain initial-thread completion lost its owner");
+        report_retained_failure(identity.lane(), b"initial-output",
+            Some(stage), Some(phase), callback_owned);
+        true
+    } else {
+        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+            .record_terminal_stage_with_payload(&mut attempt, reply_object, payload)
+            .expect("terminal output ACK lost its owner");
+        false
+    }
+}
+
+/// Enter one context, Reply or publication stage. Returns whether the drain must step past it.
+#[inline(never)]
+unsafe fn deliver_mechanism_stage(
+    step: HostedTerminalStep,
+    mut attempt: nt_component_suspension::TerminalAttempt,
+    stage: TerminalStage,
+) -> bool {
+    let HostedTerminalStep { identity, reply_object, phase, callback_owned } = step;
+    let (continuation, payload) = hosted_terminal_result(step);
+    let accepted = if continuation.return_target.is_abandoned() {
+        true
+    } else {
+        let reply = continuation.return_target.delivery()
+            .expect("retiring target cannot deliver a terminal result");
+        match stage {
+            TerminalStage::LocalDelivery => unreachable!("hosted return cannot use kernel-local delivery"),
+            TerminalStage::Context => match reply {
+                HostedReply::Syscall { .. } => true,
+                HostedReply::Callback { context, .. } => {
+                    win32k_glue::complete_staged_user_callback_context(
+                        context,
+                        payload.status,
+                    )
+                }
+            },
+            TerminalStage::Reply => match reply {
+                HostedReply::Callback { reply_cap, context } => {
+                    win32k_glue::restart_staged_user_callback_context(context, reply_cap)
+                }
+                HostedReply::Syscall { reply_cap } => {
+                    reply_parked_syscall(reply_cap, payload.status)
+                }
+            },
+            TerminalStage::Publication => true,
+            TerminalStage::Output => unreachable!(),
+        }
+    };
+    // These legacy bool adapters do not distinguish pre-entry rejection from an
+    // uncertain entered operation. Preserve uncertainty rather than retrying effects.
+    let outcome = if accepted {
+        TerminalStageOutcome::Acknowledged
+    } else {
+        TerminalStageOutcome::Indeterminate(0xC000_0001)
+    };
+    (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .record_terminal_stage(&mut attempt, reply_object, outcome)
+        .expect("terminal mechanism outcome lost its owner");
+    if stage == TerminalStage::Reply && accepted
+        && !continuation.return_target.is_abandoned()
+    {
+        if let NativeReturn::Hosted(dispatch) = payload.returned {
+            if let Some(identity) = class_output_receipts::authenticated_class_output(
+                dispatch, continuation.pending.client(), payload.status,
+            ) {
+                class_output_receipt(identity,
+                    ClassOutputReceiptStage::Reply { result: payload.status });
+            }
+        }
+    }
+    if !accepted {
+        report_retained_failure(
+            identity.lane(), b"delivery-stage", Some(stage), Some(phase), callback_owned,
+        );
+    }
+    !accepted
+}
+
+/// Retire one acknowledged terminal. Returns the rows retired, including the shared returns it
+/// published; the drain steps past this terminal either way.
+#[inline(never)]
+unsafe fn retire_acknowledged(
+    step: HostedTerminalStep,
+    exact: Option<(nt_user_callback::SharedPageLeaseIdentity, LaneDispatchIdentity)>,
+) -> u64 {
+    let HostedTerminalStep { identity, reply_object, phase, callback_owned } = step;
+    let (continuation, payload) = hosted_terminal_result(step);
+    let shared = {
+        let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+        lanes.peer_route(identity.lane()).ok().flatten().and_then(|route| {
+            let dispatch = lanes.active_dispatch_identity(identity.lane()).ok().flatten()?;
+            let action = if let Some(token) = identity.external_token() {
+                // A completed nested receive must first return its physical
+                // subcall. A newly yielded callback has no completed subcall here.
+                if matches!(continuation.pending,
+                    PendingComponentDispatch::NestedRestore(_))
+                    && matches!(payload.returned, NativeReturn::Hosted(_))
+                {
+                    SharedReturn::ContinueAndRepark(token)
+                } else {
+                    SharedReturn::Repark(token)
+                }
+            } else if !matches!(payload.returned, NativeReturn::Hosted(_)) {
+                return None;
+            } else if let Some(token) = lanes.external_top(identity.lane()).ok().flatten() {
+                SharedReturn::ContinueAndRepark(token)
+            } else if lanes.suspension_count(identity.lane()) == Ok(1) {
+                SharedReturn::Complete
+            } else {
+                return None;
+            };
+            Some((route, dispatch, action))
+        })
+    };
+    let is_shared = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .peer_route(identity.lane()).ok().flatten().is_some();
+    if is_shared && shared.is_none() {
+        report_retained_failure(
+            identity.lane(), b"shared-action-missing", None, Some(phase), callback_owned,
+        );
+        return 0;
+    }
+    if let Some((route, dispatch, _)) = shared {
+        let index = identity.lane().index as usize;
+        if index >= COMPONENT_EXECUTION_LANE_CAPACITY
+            || (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].is_some()
+            || (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).execution_busy()
+        {
+            report_retained_failure(
+                identity.lane(), b"shared-retirement-busy", None, Some(phase), callback_owned,
+            );
+            return 0;
+        }
+        debug_assert_eq!(route.identity().lane, dispatch.lane());
+    }
+    let local = if shared.is_some() {
+        let index = identity.lane().index as usize;
+        match (&*core::ptr::addr_of!(SHARED_RETIRED_REPLIES))[index] {
+            Some(saved) if saved == identity => Ok(()),
+            Some(_) => {
+                report_retained_failure(
+                    identity.lane(), b"retired-reply-identity", None, Some(phase), callback_owned,
+                );
+                return 0;
+            }
+            None => {
+                let result = retire_reply(continuation);
+                if result.is_ok() {
+                    (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))[index] =
+                        Some(identity);
+                }
+                result
+            }
+        }
+    } else {
+        retire_reply(continuation)
+    };
+    let maintenance_ticket = match continuation.pending {
+        PendingComponentDispatch::RootMaintenance(pending) =>
+            root_maintenance_owner::ticket_for(pending),
+        _ => None,
+    };
+    let nested_ticket = match continuation.pending {
+        PendingComponentDispatch::NestedRestore(pending) => Some(pending.ticket),
+        _ => None,
+    };
+    let gui_ticket = match continuation.pending {
+        PendingComponentDispatch::GuiCopyout(pending) => Some(pending.ticket),
+        _ => None,
+    };
+    if matches!(continuation.pending, PendingComponentDispatch::RootMaintenance(_))
+        && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
+            || !maintenance_ticket.is_some_and(|ticket| root_maintenance_owner::can_retire(ticket)))
+    {
+        report_retained_failure(identity.lane(), b"maintenance-owner-missing",
+            None, Some(phase), callback_owned);
+        return 0;
+    }
+    if let (Some(ticket), Some((route, dispatch, action))) = (maintenance_ticket, shared) {
+        if !reserve_root_maintenance_shared_return(
+            identity, route, dispatch, reply_object, action, ticket,
+        ) {
+            return 0;
+        }
+    }
+    if matches!(continuation.pending, PendingComponentDispatch::NestedRestore(_))
+        && (!matches!(shared, Some((_, _, SharedReturn::Complete
+            | SharedReturn::ContinueAndRepark(_) | SharedReturn::Repark(_))))
+            || !nested_ticket.is_some_and(|ticket| {
+                nested_restore_owner::can_retire_terminal(ticket, identity)
+            }))
+    {
+        report_retained_failure(identity.lane(), b"nested-owner-missing",
+            None, Some(phase), callback_owned);
+        return 0;
+    }
+    if let (Some(ticket), Some((route, dispatch, action))) = (nested_ticket, shared) {
+        if !reserve_nested_restore_shared_return(
+            identity, route, dispatch, reply_object, action, ticket,
+        ) {
+            return 0;
+        }
+    }
+    if matches!(continuation.pending, PendingComponentDispatch::GuiCopyout(_))
+        && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
+            || !gui_ticket.is_some_and(|ticket|
+                win32k_glue::ordinary_gui_copyout_owner::can_retire_terminal(ticket, identity)))
+    {
+        report_retained_failure(identity.lane(), b"ordinary-gui-owner-missing",
+            None, Some(phase), callback_owned);
+        return 0;
+    }
+    if let (Some(ticket), Some((route, dispatch, action))) = (gui_ticket, shared) {
+        if !reserve_ordinary_gui_shared_return(
+            identity, route, dispatch, reply_object, action, ticket,
+        ) {
+            return 0;
+        }
+    }
+    let completed = if let Some((route, dispatch, action)) = shared {
+        if let Some(ticket) = maintenance_ticket {
+            match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .finish_shared_root_maintenance_terminal(
+                    route, dispatch, identity, reply_object, local,
+                ) {
+                Ok(Some(_retired)) => {
+                    let owner_retired = root_maintenance_owner::retire(ticket).is_some();
+                    if owner_retired {
+                        let _ = publish_root_maintenance_shared_return(identity, ticket);
+                    }
+                    (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))
+                        [identity.lane().index as usize] = None;
+                    true
+                }
+                Ok(None) | Err(_) => {
+                    (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))
+                        [identity.lane().index as usize] = None;
+                    false
+                }
+            }
+        } else if let Some(ticket) = nested_ticket {
+            match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .finish_shared_nested_restore_terminal(
+                    route, dispatch, identity, reply_object, local,
+                ) {
+                Ok(Some(_retired)) => {
+                    let owner_retired = nested_restore_owner::retire_terminal(ticket);
+                    if owner_retired {
+                        let index = identity.lane().index as usize;
+                        if let Some(pending) =
+                            (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index]
+                                .as_mut()
+                        {
+                            pending.ready = true;
+                            pending.nested_ticket = None;
+                        }
+                        (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))
+                            [identity.lane().index as usize] = None;
+                    }
+                    owner_retired
+                }
+                Ok(None) | Err(_) => {
+                    (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))
+                        [identity.lane().index as usize] = None;
+                    false
+                }
+            }
+        } else if let Some(ticket) = gui_ticket {
+            match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .finish_shared_gui_copyout_terminal(
+                    route, dispatch, identity, reply_object, local,
+                ) {
+                Ok(Some(_retired)) => {
+                    let owner_retired = win32k_glue::ordinary_gui_copyout_owner::retire_terminal(ticket);
+                    if owner_retired {
+                        let index = identity.lane().index as usize;
+                        if let Some(pending) =
+                            (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index]
+                                .as_mut()
+                        {
+                            pending.ready = true;
+                            pending.gui_ticket = None;
+                        }
+                        (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))
+                            [identity.lane().index as usize] = None;
+                    }
+                    owner_retired
+                }
+                Ok(None) | Err(_) => {
+                    (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))
+                        [identity.lane().index as usize] = None;
+                    false
+                }
+            }
+        } else {
+        if let Some(pending) = PendingSharedReturn::new(
+            route, dispatch, reply_object, action, true, None, None, None,
+        ) {
+            match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+                .finish_shared_terminal(route, dispatch, identity, reply_object, local)
+            {
+                Ok(Some(_retired)) => {
+                    let index = identity.lane().index as usize;
+                    (&mut *core::ptr::addr_of_mut!(PENDING_SHARED_RETURNS))[index] =
+                        Some(pending);
+                    (&mut *core::ptr::addr_of_mut!(SHARED_RETIRED_REPLIES))[index] = None;
+                    true
+                }
+                Ok(None) | Err(_) => false,
+            }
+        } else {
+            false
+        }
+        }
+    } else {
+        (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+            .finish_terminal(identity, reply_object, local)
+            .expect("acknowledged terminal retirement lost its owner").is_some()
+    };
+    if !completed {
+        report_retained_failure(
+            identity.lane(),
+            if local.is_err() { b"reply-retirement" } else { b"semantic-retirement-refused" },
+            None, Some(phase), callback_owned,
+        );
+        return 0;
+    }
+    crate::driver_launch::win32k_device_properties::retire_completed_transfers();
+    if matches!(continuation.pending, PendingComponentDispatch::Provider(_)) {
+        PROVIDER_WAIT_DISPATCH_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    COMPONENT_WAIT_DISPATCH_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+    if identity.external_token().is_some() {
+        CALLBACK_HANDOFFS.fetch_add(1, Ordering::Relaxed);
+    }
+    RETIRED.fetch_add(1, Ordering::Relaxed);
+    let mut retired = 1;
+    if shared.is_some() {
+        // The exact terminal above just published this row. Its physical Reply
+        // and lane dispatch bind the immediate post-publication drain to it.
+        retired += drain_shared_returns_for(
+            exact.map(|(_, dispatch)| (dispatch, reply_object)));
     }
     retired
 }
