@@ -433,7 +433,7 @@ fn queue_user_apc_requires_thread_set_context_access() {
     let current = pm.create_thread(caller, 0x1000, 0, false).unwrap();
     let target = pm.create_thread(caller, 0x2000, 0, false).unwrap();
     let read_only = pm
-        .insert_handle(caller, HandleObject::Thread(target), THREAD_GENERIC_READ)
+        .insert_handle(caller, HandleObject::Thread(target), nt_security::THREAD_GENERIC_MAPPING.generic_read)
         .unwrap();
     let writable = pm
         .insert_handle(caller, HandleObject::Thread(target), THREAD_SET_CONTEXT)
@@ -783,14 +783,14 @@ fn process_generic_access_mapping_matches_nt_object_policy() {
     const PROCESS_TERMINATE: u32 = 0x0000_0001;
 
     assert_eq!(map_process_access(PROCESS_TERMINATE), PROCESS_TERMINATE);
-    assert_eq!(map_process_access(GENERIC_READ), PROCESS_GENERIC_READ);
-    assert_eq!(map_process_access(GENERIC_WRITE), PROCESS_GENERIC_WRITE);
-    assert_eq!(map_process_access(GENERIC_EXECUTE), PROCESS_GENERIC_EXECUTE);
+    assert_eq!(map_process_access(GENERIC_READ), nt_security::PROCESS_GENERIC_MAPPING.generic_read);
+    assert_eq!(map_process_access(GENERIC_WRITE), nt_security::PROCESS_GENERIC_MAPPING.generic_write);
+    assert_eq!(map_process_access(GENERIC_EXECUTE), nt_security::PROCESS_GENERIC_MAPPING.generic_execute);
     assert_eq!(map_process_access(GENERIC_ALL), PROCESS_ALL_ACCESS);
     assert_eq!(map_process_access(MAXIMUM_ALLOWED), PROCESS_ALL_ACCESS);
     assert_eq!(
         map_process_access(GENERIC_READ | GENERIC_WRITE | PROCESS_TERMINATE),
-        PROCESS_GENERIC_READ | PROCESS_GENERIC_WRITE | PROCESS_TERMINATE
+        nt_security::PROCESS_GENERIC_MAPPING.generic_read | nt_security::PROCESS_GENERIC_MAPPING.generic_write | PROCESS_TERMINATE
     );
 }
 
@@ -937,9 +937,9 @@ fn thread_access_and_native_client_id_mapping_match_nt_policy() {
     const GENERIC_ALL: u32 = 0x1000_0000;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
-    assert_eq!(map_thread_access(GENERIC_READ), THREAD_GENERIC_READ);
-    assert_eq!(map_thread_access(GENERIC_WRITE), THREAD_GENERIC_WRITE);
-    assert_eq!(map_thread_access(GENERIC_EXECUTE), THREAD_GENERIC_EXECUTE);
+    assert_eq!(map_thread_access(GENERIC_READ), nt_security::THREAD_GENERIC_MAPPING.generic_read);
+    assert_eq!(map_thread_access(GENERIC_WRITE), nt_security::THREAD_GENERIC_MAPPING.generic_write);
+    assert_eq!(map_thread_access(GENERIC_EXECUTE), nt_security::THREAD_GENERIC_MAPPING.generic_execute);
     assert_eq!(map_thread_access(GENERIC_ALL), THREAD_ALL_ACCESS);
     assert_eq!(map_thread_access(MAXIMUM_ALLOWED), THREAD_ALL_ACCESS);
     assert_eq!(
@@ -1715,7 +1715,6 @@ fn reclaimed_runtime_thread_activation_requires_all_visible_handles_closed() {
     let handle = pm
         .insert_handle(pid, HandleObject::Thread(worker), 0x1f_ffff)
         .unwrap();
-    let security_buffer = pm.thread(worker).unwrap().security_descriptor.as_ptr();
 
     pm.terminate_thread(worker, 0x1234).unwrap();
     assert_eq!(
@@ -1726,6 +1725,8 @@ fn reclaimed_runtime_thread_activation_requires_all_visible_handles_closed() {
     let activation = pm
         .prepare_thread_activation(worker, 0x3000, 0, true, 0x7000, 0, false)
         .unwrap();
+    let assigned = alloc::vec![1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    pm.insert_thread_security(worker, assigned.clone()).unwrap();
     pm.commit_thread_activation(activation).unwrap();
 
     let thread = pm.thread(worker).unwrap();
@@ -1734,11 +1735,8 @@ fn reclaimed_runtime_thread_activation_requires_all_visible_handles_closed() {
     assert_eq!(thread.exit_status, None);
     assert_eq!(thread.suspend_count, 1);
     assert_eq!(thread.teb_base, 0x7000);
-    assert_eq!(thread.security_descriptor.as_ptr(), security_buffer);
-    assert_eq!(
-        thread.security_descriptor,
-        nt_security::DEFAULT_KEY_SECURITY_DESCRIPTOR
-    );
+    // The reused ETHREAD is a new thread object carrying its newly inserted descriptor.
+    assert_eq!(thread.security_descriptor, assigned);
     assert!(!pm.can_reclaim_thread(worker));
 }
 
