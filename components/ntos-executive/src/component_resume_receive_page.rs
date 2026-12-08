@@ -393,26 +393,33 @@ unsafe fn print_receive_page_holder_probe(pass: &ReceivePageHolderPass) {
 
 /// Authenticate the selected Receive frame before its child permit or parent Reply moves.
 /// The returned token is the exclusive physical page claim, not a readiness observation.
+/// Every refusal names its check and underlying error (#696); none has moved any authority.
 pub(crate) unsafe fn claim_receive_page(
     parent: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
     child: nt_component_suspension::ExternalAdmissionKey,
 ) -> Result<crate::win32k_shared_page_authority::ParkedPageClaim,
-            crate::spawn_hosts::shared_ingress::owner::runtime::Error> {
-    use crate::spawn_hosts::shared_ingress::owner::runtime;
-    let (identity, saved) = runtime::nested::with_receive_scope(parent, |scope| {
+            crate::spawn_hosts::shared_ingress::owner::runtime::OuterBoundaryError> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime::{self, OuterBoundaryError};
+    use nt_user_host::receive_boundary_refusal::{
+        ReceiveBoundaryCause as Cause, ReceiveBoundaryCheck as Check,
+    };
+    let scoped = runtime::nested::with_receive_scope(parent, |scope| {
         let dispatch = scope.dispatch();
         let lane = dispatch.lane();
         let key = nt_component_suspension::SuspensionKey::receive(child.admission_sequence());
         let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
-        let frame = lanes
-            .frame(lane, key)
-            .map_err(|_| runtime::Error::Admission)?
-            .ok_or(runtime::Error::Admission)?;
+        let frame = match lanes.frame(lane, key) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(Err(OuterBoundaryError::refused(Check::ReceiveFrame, Cause::None))),
+            Err(error) =>
+                return Ok(Err(OuterBoundaryError::refused(Check::ReceiveFrame, Cause::Lane(error)))),
+        };
+        let identity_refused = OuterBoundaryError::refused(Check::FrameIdentity, Cause::None);
         let ComponentNativeContinuation::Hosted(continuation) = frame.continuation else {
-            return Err(runtime::Error::Admission);
+            return Ok(Err(identity_refused));
         };
         let PendingComponentDispatch::Receive(pending) = continuation.pending else {
-            return Err(runtime::Error::Admission);
+            return Ok(Err(identity_refused));
         };
         if pending.yielded.parent != scope.identity()
             || pending.yielded.child != child
@@ -422,32 +429,40 @@ pub(crate) unsafe fn claim_receive_page(
             || !continuation.return_target.can_resume()
             || !win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
         {
-            return Err(runtime::Error::Admission);
+            return Ok(Err(identity_refused));
         }
         // The same validator runs again at the actual Waiting-to-Resuming transition. This
         // observation only rejects a buried/stale frame before taking the exclusive page.
-        lanes.receive_restore_readiness(scope, key, frame.owner, child)
-            .map_err(|_| runtime::Error::Admission)?;
+        if let Err(error) = lanes.receive_restore_readiness(scope, key, frame.owner, child) {
+            return Ok(Err(OuterBoundaryError::refused(Check::Readiness, Cause::Lane(error))));
+        }
         let identity = nt_user_callback::SharedPageLeaseIdentity {
             dispatch: pending.snapshot.dispatch,
             client: win32k_glue::shared_page_client_identity(pending.snapshot.client),
         };
-        let saved = pending.snapshot.shared_resume.lease_snapshot(pending.snapshot.client)
-            .ok_or(runtime::Error::Admission)?;
+        let Some(saved) = pending.snapshot.shared_resume.lease_snapshot(pending.snapshot.client)
+        else {
+            return Ok(Err(OuterBoundaryError::refused(Check::LeaseSnapshot, Cause::None)));
+        };
         if pending.yielded.shared_resume.lease_snapshot(pending.snapshot.client) != Some(saved) {
-            return Err(runtime::Error::Admission);
+            return Ok(Err(OuterBoundaryError::refused(Check::LeaseSnapshot, Cause::None)));
         }
-        Ok((identity, saved))
-    })?;
+        Ok(Ok((identity, saved)))
+    });
+    let (identity, saved) = match scoped {
+        Ok(Ok(claimable)) => claimable,
+        Ok(Err(refusal)) => return Err(refusal),
+        Err(error) => return Err(OuterBoundaryError::from_ingress(Check::ParentScope, error)),
+    };
     match crate::win32k_shared_page_authority::claim_parked_page(identity, saved) {
         Ok(claim) => Ok(claim),
         Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Busy) =>
-            Err(runtime::Error::PageBusy(runtime::ReceivePageBlocker {
+            Err(OuterBoundaryError::PageBusy(runtime::ReceivePageBlocker {
                 parent: parent.identity(), child,
             })),
-        Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Rejected(_)) =>
-            Err(runtime::Error::Admission),
-        Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Fenced(_)) =>
-            Err(runtime::Error::Retain),
+        Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Rejected(error)) =>
+            Err(OuterBoundaryError::refused(Check::PageRejected, Cause::Page(error))),
+        Err(crate::win32k_shared_page_authority::ParkedPageClaimRefusal::Fenced(error)) =>
+            Err(OuterBoundaryError::refused(Check::PageFenced, Cause::Page(error))),
     }
 }

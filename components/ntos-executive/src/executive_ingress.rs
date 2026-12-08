@@ -83,16 +83,27 @@ pub(crate) unsafe fn retry_page_busy_boundary(
     }
     match runtime::take_outer_boundary() {
         Ok(Some(boundary)) => ReceiveOutcome::OuterBoundary(boundary),
-        Err(runtime::Error::PageBusy(blocker)) => ReceiveOutcome::PageBusy(blocker),
+        Err(runtime::OuterBoundaryError::PageBusy(blocker)) => ReceiveOutcome::PageBusy(blocker),
         Ok(None) => {
             trace_page_busy_retry_refusal(b"no-boundary");
             ReceiveOutcome::RetainedFailure
         }
-        Err(_) => {
-            trace_page_busy_retry_refusal(b"boundary-error");
+        Err(runtime::OuterBoundaryError::Refused(refusal)) => {
+            trace_boundary_refusal("[receive-page-busy-retry] refusal=boundary-error", refusal);
             ReceiveOutcome::RetainedFailure
         }
     }
+}
+
+/// One named boundary refusal (#696): the refusing check and its underlying error.
+fn trace_boundary_refusal(
+    label: &str,
+    refusal: nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal,
+) {
+    use core::fmt::Write as _;
+    let mut record = nt_printf::record::RecordBuffer::<192>::new();
+    let _ = writeln!(record, "{label} check={:?} cause={:?}", refusal.check, refusal.cause);
+    sel4_rt::print_record(record.bytes());
 }
 
 /// Which clause of the parked child's ownership failed (#675 site 39). Read-only.
@@ -348,9 +359,10 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
     match runtime::take_outer_boundary() {
         Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
         Ok(None) => {}
-        Err(runtime::Error::PageBusy(blocker)) => return ReceiveOutcome::PageBusy(blocker),
-        Err(_) => {
-            print_str(b"[ingress-receive-error] child settlement retained\n");
+        Err(runtime::OuterBoundaryError::PageBusy(blocker)) =>
+            return ReceiveOutcome::PageBusy(blocker),
+        Err(runtime::OuterBoundaryError::Refused(refusal)) => {
+            trace_boundary_refusal("[ingress-receive-error] child settlement retained", refusal);
             return ReceiveOutcome::RetainedFailure;
         }
     }
@@ -376,9 +388,11 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
         match runtime::take_outer_boundary() {
             Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
             Ok(None) => {}
-            Err(runtime::Error::PageBusy(blocker)) => return ReceiveOutcome::PageBusy(blocker),
-            Err(_) => {
-                print_str(b"[ingress-receive-error] child settlement retained\n");
+            Err(runtime::OuterBoundaryError::PageBusy(blocker)) =>
+                return ReceiveOutcome::PageBusy(blocker),
+            Err(runtime::OuterBoundaryError::Refused(refusal)) => {
+                trace_boundary_refusal(
+                    "[ingress-receive-error] child settlement retained", refusal);
                 return ReceiveOutcome::RetainedFailure;
             }
         }
