@@ -99,6 +99,38 @@ class SerialTerminalDetectorTests(unittest.TestCase):
             self.assertEqual(detector.poll(), "rootserver-page-fault")
             self.assertIsNone(detector.poll())
 
+    def test_supervised_root_fault_record_is_terminal(self):
+        # #703: with the root fault supervisor installed the kernel no longer logs the root
+        # fault; the supervisor's one record is the terminal line, whatever the fault kind.
+        for record, expected in (
+            (b"[root-fault] kind=vm ip=0x1000085d256 cr2=0x100019b8518 err=0x6 fetch=0 "
+             b"cr2-site=guard stack=0x100019b9000-0x10001ab9000 guard=0x100019b8000 "
+             b"rip=0x1000085d256 rsp=0x100019b8518 rsp-site=guard rbp=0x100019c9040 "
+             b"frames=2 stop=chain-end ret=0x10000812345,0x100009abcde\n",
+             "rootserver-page-fault"),
+            (b"[root-fault] kind=exception vector=13 code=0x0 ip=0x1 sp=0x2 flags=0x3 "
+             b"stack=0x1000-0x2000 guard=0x0 registers=unread frames=0\n",
+             "rootserver-fault"),
+        ):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / "serial.log"
+                log.write_bytes(record[:40])
+                detector = terminal_detector(log)
+                self.assertIsNone(detector.poll(), "a partial record is not yet terminal")
+                with log.open("ab") as stream:
+                    stream.write(record[40:])
+                self.assertEqual(detector.poll(), expected)
+
+    def test_root_fault_supervisor_install_lines_do_not_stop_smoke(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "serial.log"
+            log.write_bytes(
+                b"[root-fault-supervisor] PASS stack=0x100019b9000-0x10001ab9000 "
+                b"guard=0x100019b8000\n"
+                b"[root-fault-supervisor] FAIL stage=supervisor-sc status=0x3\n"
+            )
+            self.assertIsNone(terminal_detector(log).poll())
+
     def test_handled_or_non_root_page_fault_does_not_stop_smoke(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "serial.log"

@@ -256,6 +256,34 @@ pub mod root {
         }
     }
 
+    /// The root boot thread's own fault supervisor (#703): a guard page, its stack, an unmapped
+    /// page, then its IPC page. It reports a root fault from a stack the root cannot exhaust.
+    pub const ROOT_FAULT_SUPERVISOR_CELL: Region = Region::new(
+        "root fault supervisor",
+        DRIVER_TURN_EXECUTORS.end(),
+        0x2_0000,
+    );
+    pub const ROOT_FAULT_SUPERVISOR: ExecutorWorkerSlot = ExecutorWorkerSlot {
+        guard: Region::new(
+            "root fault supervisor guard",
+            ROOT_FAULT_SUPERVISOR_CELL.base,
+            PAGE,
+        ),
+        stack: Region::new(
+            "root fault supervisor stack",
+            ROOT_FAULT_SUPERVISOR_CELL.base + PAGE,
+            EXECUTOR_FAULT_SUPERVISOR.stack.len,
+        ),
+        ipc: Region::new(
+            "root fault supervisor IPC",
+            ROOT_FAULT_SUPERVISOR_CELL.base + 0x1_0000,
+            PAGE,
+        ),
+    };
+    const _: () =
+        assert!(ROOT_FAULT_SUPERVISOR.ipc.base >= ROOT_FAULT_SUPERVISOR.stack.end() + PAGE);
+    const _: () = assert!(ROOT_FAULT_SUPERVISOR.ipc.end() <= ROOT_FAULT_SUPERVISOR_CELL.end());
+
     /// One [`DYNAMIC_RUNTIME_STRIDE`] per dynamically admitted process. Nothing follows it
     /// below [`DISPLAY_WINDOW`], so the process limit can rise to the badge limit in place.
     pub const DYNAMIC_RUNTIME: Region = Region::new(
@@ -297,6 +325,7 @@ pub mod root {
         DMA_GRAPH_SLOTS,
         EXECUTOR_WORKERS,
         DRIVER_TURN_EXECUTORS,
+        ROOT_FAULT_SUPERVISOR_CELL,
         DYNAMIC_RUNTIME,
         DISPLAY_WINDOW,
         DEVICE_MAPPINGS,

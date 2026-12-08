@@ -11,13 +11,12 @@ use alloc::boxed::Box;
 use sel4_rt::reply_binding::{self, Binding};
 
 use super::native_probe_resources::{checked, try_box, ProbeFailure};
-use super::supervisor_thread::SupervisorThread;
+use super::supervisor_thread::{SupervisorThread, ROOT_TCB};
 use super::ExecutorLocal;
 use crate::*;
 
 const SUPERVISOR_SLOT: nt_executive_layout::root::ExecutorWorkerSlot =
     nt_executive_layout::root::EXECUTOR_FAULT_SUPERVISOR;
-const ROOT_TCB: u64 = 1; // Fixed root TCB boot capability, not a process identity.
 const FAULT_INFO: u64 = (3 << 12) | 5; // x86 UserException, five message words.
 const ILLEGAL_INSTRUCTION: u64 = 6; // x86 #UD exception number.
 

@@ -19,6 +19,9 @@ use super::native_probe_resources::{
 use super::ExecutorLocal;
 use crate::*;
 
+/// Fixed root TCB boot capability, not a process identity.
+pub(super) const ROOT_TCB: u64 = 1;
+
 /// Every supervisor stack has the shape of the typed workers' supervisor slot.
 const SUPERVISOR_STACK: nt_executive_layout::Region =
     nt_executive_layout::root::EXECUTOR_FAULT_SUPERVISOR.stack;
