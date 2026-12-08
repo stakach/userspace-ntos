@@ -1767,6 +1767,11 @@ pub(super) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
 
 /// Every occupied row created above a queued callback's File floor, quarantined or not, is
 /// nested above that callback.
+/// Whether a quarantined Hook row is nested above `floor`: work below it waits for good.
+pub(super) fn generic_file_pump_quarantined_after(floor: u64) -> bool {
+    rows().iter().any(|owner| owner.id > floor && pump_quarantined(owner))
+}
+
 pub(super) fn generic_file_pump_fences_after(floor: u64) -> bool {
     newer_pump_fences(floor)
 }

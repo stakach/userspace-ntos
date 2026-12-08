@@ -147,8 +147,9 @@ where
 }
 
 /// Whether any row still owns the root. A quarantined row does not, nor does a parked row
-/// waiting below one: both stay lane-local.
-pub fn queued_callback_rows_unsettled<I>(rows: I) -> bool
+/// waiting below one: both stay lane-local. `waits_elsewhere` names a parked row that waits
+/// on a quarantine another owner holds, such as a File row nested above its floor.
+pub fn queued_callback_rows_unsettled<I>(rows: I, waits_elsewhere: impl Fn(u64) -> bool) -> bool
 where
     I: IntoIterator<Item = (u64, QueuedCallbackOccupancy)>,
     I::IntoIter: Clone,
@@ -156,7 +157,8 @@ where
     let rows = rows.into_iter();
     rows.clone().any(|(sequence, occupancy)| occupancy.owns_root()
         && !(occupancy == QueuedCallbackOccupancy::Parked
-            && queued_callback_row_waits_on_quarantined(rows.clone(), sequence)))
+            && (queued_callback_row_waits_on_quarantined(rows.clone(), sequence)
+                || waits_elsewhere(sequence))))
 }
 
 /// Whether the root may claim a new queue entry for one provider lane.

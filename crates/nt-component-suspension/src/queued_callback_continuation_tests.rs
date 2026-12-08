@@ -125,12 +125,12 @@ fn quarantined_row_fences_only_older_rows() {
 
 #[test]
 fn quarantined_row_is_excluded_from_the_unsettled_predicate() {
-    assert!(!queued_callback_rows_unsettled([(5, Quarantined), (3, Absent)]),
+    assert!(!queued_callback_rows_unsettled([(5, Quarantined), (3, Absent)], |_| false),
         "a quarantined row no longer owns the root");
-    assert!(queued_callback_rows_unsettled([(3, Quarantined), (5, Parked)]),
+    assert!(queued_callback_rows_unsettled([(3, Quarantined), (5, Parked)], |_| false),
         "a parked row above a quarantined one still owns the root");
-    assert!(queued_callback_rows_unsettled([(1, Resuming)]));
-    assert!(!queued_callback_rows_unsettled([(1, Absent)]));
+    assert!(queued_callback_rows_unsettled([(1, Resuming)], |_| false));
+    assert!(!queued_callback_rows_unsettled([(1, Absent)], |_| false));
 }
 
 #[test]
@@ -138,12 +138,16 @@ fn a_parked_row_below_a_quarantined_row_waits_lane_local() {
     let rows = [(3, Parked), (5, Quarantined)];
     assert!(queued_callback_row_waits_on_quarantined(rows, 3));
     assert!(!queued_callback_row_waits_on_quarantined(rows, 5));
-    assert!(!queued_callback_rows_unsettled(rows),
+    assert!(!queued_callback_rows_unsettled(rows, |_| false),
         "a parent waiting on a child that can never finish does not own the root");
-    assert!(queued_callback_rows_unsettled([(3, Parked), (5, Quarantined), (9, Parked)]),
+    assert!(queued_callback_rows_unsettled([(3, Parked), (5, Quarantined), (9, Parked)], |_| false),
         "a live row above the quarantine still owns the root");
     assert!(!queued_callback_row_waits_on_quarantined([(3, Parked), (5, Parked)], 3),
         "a live newer row is not a quarantine");
+    assert!(!queued_callback_rows_unsettled([(3, Parked)], |sequence| sequence == 3),
+        "a parked row waiting on another owner's quarantine does not own the root");
+    assert!(queued_callback_rows_unsettled([(3, Resuming)], |_| true),
+        "only a parked row waits");
     assert_eq!(queued_callback_lane_admission(Some(Parked), true),
         QueuedCallbackLaneAdmission::Fenced);
     assert_eq!(queued_callback_lane_admission(Some(Resuming), true),
