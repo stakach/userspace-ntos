@@ -637,9 +637,21 @@ pub(super) unsafe fn syscall(
                         print_str(
                             b"[win32k-context] ERROR: callback completion could not publish Ps identity\n",
                         );
+                        if let win32k_glue::CompletedUserCallback::Completed { .. } = completion {
+                            // The provider dispatch finished; only this caller's Ps identity
+                            // is uncertain. Its thread stays blocked like a hung NT thread.
+                            let ssn = lp.msg.m0;
+                            return ControlFlow::Break(contain_fenced_caller(
+                                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                                procs, pfilled, filled_pages, fenced_caller, ssn,
+                                b"callback-context-publication-uncertain",
+                            ));
+                        }
+                        // A suspended provider wait has a pending continuation that no owner
+                        // would retain on this path.
                         return fence_uncertain_callback_completion(
                             &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
-                            lp.msg.m0, b"callback-context-publication-uncertain",
+                            lp.msg.m0, b"callback-context-publication-uncertain-wait",
                         );
                     }
                     let staged_context = match completion {
