@@ -857,6 +857,49 @@ fn receive_restore_readiness_refuses_newer_nested_execution_without_mutation() {
 }
 
 #[test]
+fn receive_restore_fence_held_only_by_page_holder_lane_is_a_no_effect_wait() {
+    // #696: the Receive child was refused PageBusy, then the page holder's lane ran. Its
+    // execution fence must read as a wait on that exact lane, never as a terminal refusal.
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let owner = receive_owner(dispatch);
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    f.lanes.reserve_receive_capacity(dispatch.lane(), reply, owner).unwrap();
+    let scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let child = child_settlement().admission_key();
+    let key = crate::SuspensionKey::receive(child.admission_sequence());
+    f.lanes.admit_receive_owned(&scope, key, 1, owner, child, 123).unwrap();
+    let original = f.lanes.frame(dispatch.lane(), key).unwrap().unwrap().clone();
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child), Ok(()));
+    assert!(!f.lanes.receive_restore_fenced_only_by(&scope, key, owner, child, dispatch.lane()),
+        "an unfenced ready child is not a wait");
+
+    // The holder's lane is now running: readiness refuses with the execution fence.
+    let (holder_route, holder) = f.parent(2);
+    assert_eq!(f.lanes.running(), Some(holder.lane()));
+    assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child),
+        Err(crate::LaneError::Busy));
+    assert!(f.lanes.receive_restore_fenced_only_by(&scope, key, owner, child, holder.lane()));
+    assert!(!f.lanes.receive_restore_fenced_only_by(&scope, key, owner, child, dispatch.lane()),
+        "a fence held by another lane is not this holder's progress");
+    let foreign_child = child_settlement().admission_key();
+    assert!(!f.lanes.receive_restore_fenced_only_by(
+        &scope, key, owner, foreign_child, holder.lane()),
+        "identity refusals stay refusals while fenced");
+    assert_eq!(f.lanes.frame(dispatch.lane(), key).unwrap().unwrap(), &original,
+        "the wait observation has no effect on the Waiting child");
+
+    // A newer nested execution is a different ordering obligation, not the holder's progress.
+    let _nested = f.receiver.suspend_for_nested_execution(
+        holder_route, holder, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    assert!(!f.lanes.receive_restore_fenced_only_by(&scope, key, owner, child, holder.lane()));
+    assert_eq!(f.lanes.frame(dispatch.lane(), key).unwrap().unwrap(), &original);
+}
+
+#[test]
 fn receive_admission_is_capacity_scoped_and_preserves_rejected_continuation() {
     let mut f = Fixture::new();
     let (route, dispatch) = f.parent(1);

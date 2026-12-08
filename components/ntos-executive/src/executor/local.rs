@@ -97,6 +97,11 @@ pub(crate) struct ExecutorLocal {
     /// Where root's signals live, so the executive keeps one static. Every block has the slot;
     /// only root's is ever named, and only through `parked_turns` and the publisher.
     parked_turn_storage: ParkedTurnSignals,
+    /// The root turn this executor runs and may park, set by a pool member's worker loop for
+    /// the turn's duration (#382 step 2c). Root's stays null: root never parks. Opaque here
+    /// because the block is also built by host tests without the native turn types; the
+    /// native connect turn alone stores and reads it.
+    pub(crate) turn_park: AtomicPtr<()>,
     /// Built only in this module.
     _sealed: Sealed,
 }
@@ -430,6 +435,7 @@ impl ExecutorLocal {
             transient,
             parked_turns: &ROOT_EXECUTOR_LOCAL.parked_turn_storage,
             parked_turn_storage: ParkedTurnSignals::new(),
+            turn_park: AtomicPtr::new(core::ptr::null_mut()),
             _sealed: Sealed,
         }
     }

@@ -77,6 +77,7 @@ pub(crate) use hosted::{
     take_selected_root_hosted_with, reconcile_root_ingress_import_no_effect,
     reconcile_root_ingress_settlement_before_restore,
     bind_receive_settlement, prepare_receive_settlement, take_outer_boundary, outer_boundary_ready,
+    OuterBoundaryError,
     bind_root_ingress_pass, prepare_root_ingress_pass,
     begin_undelivered_root_unwind, cancel_restored_undelivered_root_pass,
     prepared_root_ingress_snapshot, selected_root_read_request,

@@ -6,7 +6,8 @@
 //! newer than every quarantined row. Newer callbacks are physically nested beneath older work,
 //! so the root drives only the newest occupied row, and any occupied row fences every older one.
 //!
-//! A quarantined row's child had an uncertain effect. It keeps its pump (with the physical Reply
+//! A quarantined row's resume cannot settle: its child had an uncertain effect, or the callback
+//! returned and its terminal ACK was refused (#652). It keeps its pump (with the physical Reply
 //! and parked parents) and the last authenticated witness for good: no transition leaves the
 //! phase, so nothing can resume, retry, acknowledge or release it. It no longer owns the root:
 //! it is never selected and does not count as unsettled, so root gates on unrelated work reopen.
@@ -22,7 +23,7 @@ pub enum QueuedCallbackContinuation<P, W> {
     Parked(P),
     /// The root's resume holds the pump; only that resume's own result comes back.
     Resuming,
-    /// The resumed child's effect is uncertain. Retained permanently; see the module docs.
+    /// The resume cannot settle. Retained permanently; see the module docs.
     Quarantined { pump: P, witness: W },
 }
 
@@ -99,8 +100,8 @@ impl<P, W> QueuedCallbackContinuation<P, W> {
         Ok(())
     }
 
-    /// The resume's child had an uncertain effect. Only a resuming row takes the pump, and
-    /// it is never handed out again.
+    /// The resume cannot settle: an uncertain child effect or a refused terminal. Only a
+    /// resuming row takes the pump, and it is never handed out again.
     pub fn quarantine_resume(&mut self, pump: P, witness: W) -> Result<(), P> {
         if !self.is_resuming() { return Err(pump); }
         *self = Self::Quarantined { pump, witness };

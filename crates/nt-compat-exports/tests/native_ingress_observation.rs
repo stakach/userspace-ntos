@@ -117,12 +117,15 @@ fn pump_heartbeat_observes_only_after_runtime_receive_releases_its_borrow() {
         fn visit_block(&mut self, block: &'ast syn::Block) {
             for (index, statement) in block.stmts.iter().enumerate() {
                 let syn::Stmt::Local(local) = statement else { continue; };
-                let syn::Pat::Ident(binding) = &local.pat else { continue; };
+                // The physical receive binds its arrival first, beside any root-handled
+                // executive remainder (#382 step 2c).
+                let syn::Pat::Tuple(bound) = &local.pat else { continue; };
+                let Some(syn::Pat::Ident(binding)) = bound.elems.first() else { continue; };
                 let Some(init) = &local.init else { continue; };
                 let syn::Expr::Call(call) = init.expr.as_ref() else { continue; };
                 if !matches!(&*call.func, syn::Expr::Path(path)
                     if path.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>()
-                        == ["runtime", "receive"]) { continue; }
+                        == ["receive_or_park"]) { continue; }
                 let Some((distance, syn::Stmt::Expr(syn::Expr::Match(expression), _))) =
                     block.stmts[index + 1..].iter().take(3).enumerate().find(|(_, statement)| {
                         matches!(statement, syn::Stmt::Expr(syn::Expr::Match(_), _))

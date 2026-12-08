@@ -23,7 +23,7 @@ fn enclosed_wait_separates_owner_admission_from_receive_return() {
         .find("trace_enclosed_physical_receive(b\"owner-admitted\"")
         .expect("exact retained wait admitted before physical receive");
     let physical = receive
-        .find("runtime::receive(execution, ch.tcb, blocking, trace_enclosed)")
+        .find("receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed)")
         .expect("the exact diagnostic selector reaches the native receiver");
     let returned = receive
         .find("trace_enclosed_physical_receive(b\"runtime-return\"")

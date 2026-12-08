@@ -124,6 +124,42 @@ struct RootIngressOwner {
     unconsumed_settlement: Option<nt_component_suspension::ExternalSettlement>,
 }
 
+/// Why `take_outer_boundary` could not hand over an acknowledged child's boundary. Every
+/// refusal keeps the child, parent, page and Reply with their owners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OuterBoundaryError {
+    /// The selected Receive owns its child, but another exact dispatch holds the page.
+    PageBusy(super::ReceivePageBlocker),
+    /// Only the Active page holder's own execution fence refused, with no effect (#696). The
+    /// caller waits exactly as for PageBusy, in the bounded page-busy turn.
+    Deferred(super::ReceivePageBlocker),
+    /// A named check refused (#696); the caller retains the child.
+    Refused(nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal),
+}
+
+impl OuterBoundaryError {
+    /// Name the refusing check, keeping page contention as contention.
+    pub(crate) fn from_ingress(
+        check: nt_user_host::receive_boundary_refusal::ReceiveBoundaryCheck,
+        error: Error,
+    ) -> Self {
+        use nt_user_host::receive_boundary_refusal::{ReceiveBoundaryCause, ReceiveBoundaryRefusal};
+        match error {
+            Error::PageBusy(blocker) => Self::PageBusy(blocker),
+            error => Self::Refused(ReceiveBoundaryRefusal::new(
+                check, ReceiveBoundaryCause::Ingress(error.diagnostic_code()))),
+        }
+    }
+
+    pub(crate) const fn refused(
+        check: nt_user_host::receive_boundary_refusal::ReceiveBoundaryCheck,
+        cause: nt_user_host::receive_boundary_refusal::ReceiveBoundaryCause,
+    ) -> Self {
+        Self::Refused(nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal::new(
+            check, cause))
+    }
+}
+
 /// Single-use outer-loop delivery. The parent row already retains the sealed settlement permit.
 pub(crate) struct ReceiveSettlementBoundary {
     pub(crate) parent: Option<super::nested::ParkedParentHandle>,
@@ -3624,7 +3660,12 @@ pub(crate) unsafe fn outer_boundary_ready() -> bool {
         && row.completion == Some(Completion::Acknowledged))
 }
 
-pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBoundary>, Error> {
+pub(crate) unsafe fn take_outer_boundary()
+    -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError>
+{
+    use nt_user_host::receive_boundary_refusal::{
+        ReceiveBoundaryCause as Cause, ReceiveBoundaryCheck as Check,
+    };
     for row in (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten() {
         let Some(receive) = row.receive_settlement.as_mut() else {
             continue;
@@ -3633,13 +3674,14 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
             continue;
         }
         if receive.rejected.is_some() {
-            return Err(Error::Admission);
+            return Err(OuterBoundaryError::refused(Check::SettlementRejected, Cause::None));
         }
-        let parent = receive.parent.as_ref().ok_or(Error::Admission)?;
+        let parent = receive.parent.as_ref()
+            .ok_or(OuterBoundaryError::refused(Check::ParentMissing, Cause::None))?;
         // Reserve the storage needed after physical restoration while no one-shot child or
         // page authority has moved. An allocation refusal cannot strand the page claim.
         let callback_transfer = crate::service_sec_image::GuiCallbackTransfer::reserve()
-            .map_err(|_| Error::Retain)?;
+            .map_err(|_| OuterBoundaryError::refused(Check::CallbackStorage, Cause::None))?;
         let key = nt_user_host::receive_page_progress::ReceivePageProgressKey {
             parent: parent.identity(), child: receive.barrier.admission_key(),
         };
@@ -3652,8 +3694,8 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
         if let Err((error, resources)) = super::nested::install_receive_resources(parent, key, resources) {
             let super::nested::ReceiveResources { page_claim, callback_transfer } = resources;
             return match page_claim.return_no_effect() {
-                Ok(()) => Err(error),
-                Err((_rollback, page_claim)) => {
+                Ok(()) => Err(OuterBoundaryError::from_ingress(Check::Install, error)),
+                Err((rollback, page_claim)) => {
                     // Keep the exact move-only claim even when its parent rejected
                     // installation and no-effect rollback could not be certified.
                     let resources = super::nested::ReceiveResources {
@@ -3662,7 +3704,7 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
                     let _ = super::nested::quarantine_uninstalled_receive_resources(
                         parent, key, resources,
                     );
-                    Err(Error::Retain)
+                    Err(OuterBoundaryError::refused(Check::PageFenced, Cause::Page(rollback)))
                 }
             };
         }
@@ -3670,8 +3712,9 @@ pub(crate) unsafe fn take_outer_boundary() -> Result<Option<ReceiveSettlementBou
             // begin_restore validates before consuming its permit. No parent or page effect
             // occurred, so only the installed exact owner can return its parked authority.
             return match super::nested::rollback_unsettled_receive_resources(parent, key) {
-                Ok(()) => Err(error),
-                Err(_) => Err(Error::Retain),
+                Ok(()) => Err(OuterBoundaryError::from_ingress(Check::Consume, error)),
+                Err(rollback) => Err(OuterBoundaryError::refused(
+                    Check::PageFenced, Cause::Ingress(rollback.diagnostic_code()))),
             };
         }
         receive.transferred = true;

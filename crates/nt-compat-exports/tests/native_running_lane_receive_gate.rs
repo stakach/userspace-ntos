@@ -75,7 +75,11 @@ fn the_gate_drives_owners_and_never_waits_on_a_running_lane() {
             "{entry}: every receive must share the running-lane preparation");
     }
     shared_prepare_gates_before_receive(receive);
-    assert!(receive.contains("exit.record(b\"idle-receive-running-lane\")"));
+    let entry = function_body(receive, "pub(super) unsafe fn drive_running_lane(");
+    assert!(entry.contains("=> {\n            b\"idle-receive-running-lane\"\n        }")
+        && entry.contains("ControlFlow::Break(reason) => reason,")
+        && entry.contains("exit.record(reason);"),
+        "an undriven lane, or a stop a gate pass proved, ends the root with its own reason");
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let gate = service.split("unsafe fn running_lane_gate(").nth(1).unwrap()
         .split("\nfn trace_running_lane_gate(").next().unwrap();
