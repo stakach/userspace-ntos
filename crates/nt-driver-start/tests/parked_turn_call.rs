@@ -85,3 +85,16 @@ fn a_held_settlement_returns_its_selected_receive_child_to_its_row() {
         ParkedTurnCall::Admit
     );
 }
+
+/// #382 S3d: only a File or CONNECT pump parks its own awaited child or restore as a held
+/// owner. A queued callback needs its exact selector permit; an AddDevice parks as its turn.
+#[test]
+fn only_a_pump_parks_its_own_child_as_a_held_owner() {
+    for owner in ALL {
+        assert_eq!(
+            owner.parks_own_child(),
+            matches!(owner, ParkedTurn::FilePump | ParkedTurn::ConnectPump),
+            "{owner:?}"
+        );
+    }
+}
