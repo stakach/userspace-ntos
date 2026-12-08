@@ -1190,7 +1190,20 @@ fn returned_hook_state(
         .ok().or(Some(hosted_file_owners::HookPumpState::Blocked))
 }
 
-/// Only a returned or lost exact Hook terminal fences the outer CONNECT here. A real
+/// A returned exact Hook terminal is ready for its redrive, and a lost one fences the outer
+/// CONNECT. A blocked row's pump is quarantined (#382 S3b): no redrive can advance it, so it is
+/// not ready, and the root does not wait on it.
+fn returned_hook_pump_ready_for(
+    irp_id: Option<IrpId>, key: Option<ExternalFileIrpPumpKey>, owner_id: u64,
+    device: nt_io_manager::DeviceId,
+) -> bool {
+    let (Some(irp_id), Some(key)) = (irp_id, key) else { return false; };
+    matches!(hosted_file_owners::hook_pump_state(irp_id, key, owner_id, device),
+        Ok(hosted_file_owners::HookPumpState::Returned) | Err(_))
+}
+
+/// Only a returned or lost exact Hook terminal fences the outer CONNECT here; a quarantined one
+/// does not (#382 S3b). A real
 /// provider Pending is handled by the ordinary completion path after the pump has returned.
 pub(super) fn returned_hook_pump_ready() -> bool {
     returned_hook_pump_ready_after(0)
@@ -1202,17 +1215,13 @@ pub(super) fn returned_hook_pump_ready_after(floor: u64) -> bool {
     class_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
         && (row.unowned_yield.is_some()
             || row.pump_return_consumed && !row.published
-            || matches!(returned_hook_state(row.pending, row.pump_key, row.owner_id,
-                row.port_device.device_id()),
-                Some(hosted_file_owners::HookPumpState::Returned
-                    | hosted_file_owners::HookPumpState::Blocked))))
+            || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
+                row.port_device.device_id())))
     || port_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
         && (row.unowned_yield.is_some()
             || row.pump_return_consumed && !row.published
-            || matches!(returned_hook_state(row.pending, row.pump_key, row.owner_id,
-                row.source.class_target_registration().device_id()),
-                Some(hosted_file_owners::HookPumpState::Returned
-                    | hosted_file_owners::HookPumpState::Blocked))))
+            || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
+                row.source.class_target_registration().device_id())))
 }
 
 fn source_after_floor(file_owner_row_id: Option<u64>, floor: u64) -> bool {

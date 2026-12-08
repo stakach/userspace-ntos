@@ -13,6 +13,7 @@ use std::process::Command;
 const QUEUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const FAULT: &str = include_str!("../../../components/ntos-executive/src/settlement_fault.rs");
 const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
@@ -128,7 +129,13 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn retain_result(",
     "unsafe fn quarantine(",
     "fn trace_queued_callback_quarantine(",
-    "fn retain_orphan<",
+    "fn row_occupancies(",
+    "fn waits_on_quarantined(",
+    "fn waits_on_quarantined_file(",
+    "fn row_waits(",
+    "unsafe fn note_quarantined_file_wait(",
+    "unsafe fn note_row_quarantined(",
+    "fn trace_queued_callback_waits(",
     "fn orphaned<",
     "fn trace_queued_callback_orphan(",
     "pub(crate) unsafe fn queued_callback_claim_quarantined(",
@@ -172,9 +179,10 @@ const PARKED_ITEMS: &[&str] = &[
 fn no_queued_callback_orphan_list_exists() {
     assert!(!QUEUE.contains("ORPHANED_PUMPS") && !QUEUE.contains("ORPHANED_STEPS"),
         "the queue owner keeps no orphan list");
-    assert_eq!(QUEUE.matches("core::mem::forget(").count(), 1,
+    assert!(!QUEUE.contains("core::mem::forget("), "the queue owner forgets nothing itself");
+    assert_eq!(FAULT.matches("core::mem::forget(").count(), 1,
         "only retain_orphan forgets a value");
-    let helper = item(QUEUE, "fn retain_orphan<");
+    let helper = item(FAULT, "pub(crate) fn retain_orphan<");
     assert!(helper.contains("core::mem::forget(orphan)"), "{helper}");
     let unsettled = item(QUEUE, "pub(crate) unsafe fn unsettled_queued_callback(");
     assert!(!unsettled.contains("ORPHAN"), "the unsettled census reads only the rows");
@@ -199,6 +207,13 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     }
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
+        fixture.push('\n');
+    }
+    for declaration in [
+        "pub(crate) enum SettlementFault", "impl SettlementFault", "impl From<QueueFault>",
+        "impl From<FilePumpFault>", "pub(crate) fn retain_orphan<",
+    ] {
+        fixture.push_str(&item(FAULT, declaration));
         fixture.push('\n');
     }
     for declaration in LOCAL_ITEMS {
@@ -234,7 +249,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 14 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -243,6 +258,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::ptr::{read_volatile, write_volatile};
 use nt_component_suspension::*;
+
+/// This fixture drives no generic File pump, so no File pump fault arises.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FilePumpFault {}
+impl FilePumpFault {
+    pub(crate) const fn reason(self) -> &'static [u8] { match self {} }
+}
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -413,7 +435,19 @@ unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
 
 pub mod driver_launch {
     pub(crate) use super::*;
-    pub(crate) unsafe fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
+    /// The one File row a case quarantines above callback floors, if any.
+    pub(crate) static FILE_QUARANTINED: std::sync::Mutex<Option<u64>> =
+        std::sync::Mutex::new(None);
+    pub(crate) unsafe fn generic_file_pump_fences_after(floor: u64) -> bool {
+        generic_file_pump_quarantined_after(floor)
+    }
+    pub(crate) fn generic_file_pump_quarantined_after(floor: u64) -> bool {
+        FILE_QUARANTINED.lock().unwrap().is_some_and(|row| row > floor)
+    }
+    /// No live File row: the only File row a case holds is quarantined.
+    pub(crate) fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
+    /// This fixture holds no File row, so none ever blocks.
+    pub(crate) fn file_row_block_epoch() -> u64 { 0 }
     pub(crate) struct IoManager;
     impl IoManager {
         pub(crate) fn completion_sequence(&self) -> u64 { 0 }
@@ -509,6 +543,7 @@ fn reset() {
     unsafe { *core::ptr::addr_of_mut!(SHARED) = [[0; 2]; 8]; }
     PHYSICAL_BOUND.store(true, Ordering::Relaxed);
     *IDENTITY_FAILS.lock().unwrap() = None;
+    *driver_launch::FILE_QUARANTINED.lock().unwrap() = None;
     local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
@@ -645,6 +680,82 @@ fn unrelated_lane_callback_still_runs_behind_a_quarantined_row() {
         assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().unwrap().continuation,
             QueuedCallbackContinuation::Quarantined { .. }), "the quarantined row is untouched");
         assert!(!unsettled_queued_callback());
+    }
+}
+
+/// #382 S3b: a parked row below a quarantined row waits on a child that can never finish. Its
+/// work item stays pending, as under a hung driver, while the rest of the system runs: it no
+/// longer owns the root, its lane alone is fenced, and an unrelated lane's callback drains.
+#[test]
+fn an_unrelated_lane_drains_while_a_parent_waits_below_a_quarantined_row() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        const P: usize = 1;
+        let parent = park(P, 71);
+        let child = park(Q, 79);
+        assert!(child.claim.sequence > parent.claim.sequence);
+        NEXT_STEP_INDETERMINATE.store(true, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "settled",
+            "the parent waiting below the quarantined row must not park the root on it");
+        NEXT_STEP_INDETERMINATE.store(false, Ordering::Relaxed);
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[P].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Parked(_)), "the parent keeps its pump and Reply");
+        assert!(!unsettled_queued_callback(), "a waiting parent is lane-local");
+        assert_eq!(lane_admission(P), QueuedCallbackLaneAdmission::Fenced,
+            "only the parent's own lane is fenced; the drain continues to other lanes");
+        assert_eq!(lane_admission(N), QueuedCallbackLaneAdmission::Admit);
+        park(N, 91);
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        assert!((&*core::ptr::addr_of!(CLAIMS))[N].is_none(), "the unrelated callback returned");
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[P].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Parked(_)), "the waiting parent is untouched");
+        let out = OUT.lock().unwrap().clone();
+        let expected = format!("[queued-callback-waits-on-quarantined] claim={P} seq={} below={}\n",
+            parent.claim.sequence, child.claim.sequence);
+        assert!(out.contains(&expected), "{out}");
+    }
+}
+
+/// #382 S3b: a parked callback whose own child left a File row nested above its floor, and that
+/// row quarantined, can never resume. It waits lane-local, as under a hung driver: it does not
+/// own the root, its lane alone is fenced, and an unrelated lane's callback drains.
+#[test]
+fn an_unrelated_lane_drains_while_a_callback_waits_below_a_quarantined_file_row() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        const P: usize = 1;
+        let parent = park(P, 71);
+        *driver_launch::FILE_QUARANTINED.lock().unwrap() = Some(5);
+        assert_eq!(settled(settle_queued_callbacks()), "settled",
+            "a callback waiting below a quarantined File row must not park the root on it");
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[P].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Parked(_)), "the callback keeps its pump and Reply");
+        assert!(!unsettled_queued_callback(), "a waiting callback is lane-local");
+        assert_eq!(lane_admission(P), QueuedCallbackLaneAdmission::Fenced);
+        assert_eq!(lane_admission(N), QueuedCallbackLaneAdmission::Admit);
+        // The unrelated callback's floor is above the quarantined File row.
+        let ring = hosted_work_queue_admission(driver(N).exec_shared_va);
+        ring.publish(ring.reserve().unwrap()).unwrap();
+        let ready = ring.claim_ready().expect("one published entry");
+        let other = key(N, ready.sequence());
+        let entry = QueueEntry { kind: 1, work_item: 0x77, routine: 0x1000, arg0: 0, arg1: 0 };
+        assert!(claim(N, other, entry, 5));
+        assert!(record_admission(N, other, ready));
+        assert!(enter(N, other).is_some());
+        assert_eq!(retain_pump(N, other, component_scheduler::HostedPumpRestore::ChildWorkReady {
+            identity: identity(N, 91), parent: Box::new(1091),
+        }), Some(RetainedCallback::Parked));
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        assert!((&*core::ptr::addr_of!(CLAIMS))[N].is_none(), "the unrelated callback returned");
+        assert!(matches!((&*core::ptr::addr_of!(CLAIMS))[P].as_ref().unwrap().continuation,
+            QueuedCallbackContinuation::Parked(_)), "the waiting callback is untouched");
+        let out = OUT.lock().unwrap().clone();
+        let expected = format!(
+            "[queued-callback-waits-on-quarantined-file] claim={P} seq={} floor=0\n",
+            parent.claim.sequence);
+        assert_eq!(out.matches(&expected).count(), 1, "{out}");
     }
 }
 
