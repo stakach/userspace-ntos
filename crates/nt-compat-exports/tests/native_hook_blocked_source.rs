@@ -218,6 +218,28 @@ fn a_lost_unconsumed_hook_pump_row_is_a_named_stop_above_its_floor_only() {
 }
 
 #[test]
+fn a_source_holding_an_unowned_yield_is_never_a_ready_pump() {
+    // An unowned yield never suspended into a File row: the source has no pump key, so the
+    // returned redrive can never select it and a ready report is Retained for good.
+    with_state(Ok(HookPumpState::Suspended));
+    let mut class_source = class(27);
+    class_source.pump_key = None;
+    class_source.unowned_yield = Some(());
+    let mut port_source = port(28);
+    port_source.pump_key = None;
+    port_source.unowned_yield = Some(());
+    assert_eq!(returned_hook_state(class_source.pending, class_source.pump_key,
+        class_source.owner_id, class_source.port_device.device_id()), None,
+        "no redrive can select a source without a pump key");
+    *class_sources() = vec![class_source];
+    *port_sources() = vec![port_source];
+    assert!(!returned_hook_pump_ready_after(0),
+        "an unowned yield is quarantined on its source, never a ready pump the root waits on");
+    assert!(!hook_source_unsettled_after(0));
+    assert_eq!(lost_hook_pump_after(0), None, "the source owns its yield: it is not lost");
+}
+
+#[test]
 fn a_quarantined_consumed_source_is_neither_ready_nor_unsettled() {
     with_state(Err(nt_status::NtStatus::INVALID_HANDLE));
     let mut class_source = class(27);
@@ -267,4 +289,18 @@ fn a_taken_hook_return_is_owned_by_its_source_before_any_check() {
         .find("lost_hook_pump_after(floor)")
         .expect("a lost Hook pump row is a named stop");
     assert!(lost < settle.find("returned_hook_pump_ready_after(floor)").unwrap());
+}
+
+#[test]
+fn an_unowned_hook_yield_quarantines_its_source() {
+    let sites = HOOK.matches("work.unowned_yield = Some(failure);").count();
+    assert_eq!(sites, 2, "the class and port dispatch sites");
+    for (start, _) in HOOK.match_indices("work.unowned_yield = Some(failure);") {
+        let tail = &HOOK[start..];
+        let tail = &tail[..tail.find("return;").expect("the site returns")];
+        assert!(
+            tail.contains("HookSourceCause::UnownedYield"),
+            "an unowned yield is quarantined on the exact source that owns it"
+        );
+    }
 }

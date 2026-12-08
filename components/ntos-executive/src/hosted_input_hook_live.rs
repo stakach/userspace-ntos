@@ -56,6 +56,8 @@ enum HookSourceCause {
     ReturnMismatch,
     /// The source terminal's publication had an uncertain native effect.
     PublishUncertain,
+    /// The dispatch yielded with no File row to hold it; `unowned_yield` keeps its owners.
+    UnownedYield,
 }
 
 impl HookSourceCause {
@@ -64,6 +66,7 @@ impl HookSourceCause {
             Self::RetirementUnrecorded => b"retirement-unrecorded",
             Self::ReturnMismatch => b"return-mismatch",
             Self::PublishUncertain => b"publish-uncertain",
+            Self::UnownedYield => b"unowned-yield",
         }
     }
 }
@@ -778,6 +781,9 @@ unsafe fn advance_class_source(work: &mut ClassSource) {
             }
             Err(failure @ hosted_file_owners::HookDispatchFailure::UnownedYield { .. }) => {
                 work.unowned_yield = Some(failure);
+                // No pump key: nothing can redrive it, so it holds only this source.
+                quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                    HookSourceCause::UnownedYield, None);
                 return;
             }
             Ok(_) => return,
@@ -1060,6 +1066,9 @@ unsafe fn advance_port_source(work: &mut PortSource) {
                     status.raw() as u32 as u64, 0);
                 work.unowned_yield = Some(failure);
                 work.blocked = true;
+                // No pump key: nothing can redrive it, so it holds only this source.
+                quarantine_hook_source(&mut work.quarantine, work.owner_id, work.irp,
+                    HookSourceCause::UnownedYield, None);
                 return;
             }
             Ok(hosted_file_owners::HookDispatchResult::Returned(
@@ -1275,9 +1284,9 @@ fn returned_hook_state(
         .ok().or(Some(hosted_file_owners::HookPumpState::Blocked))
 }
 
-/// A returned exact Hook terminal is ready for its redrive, and a lost one fences the outer
-/// CONNECT. A blocked row's pump is quarantined (#382 S3b): no redrive can advance it, so it is
-/// not ready, and the root does not wait on it.
+/// A returned exact Hook terminal is ready for its redrive. A blocked row's pump is quarantined
+/// (#382 S3b) and a lost row is a named stop (#382 S3c): no redrive can advance either, so
+/// neither is ready, and the root does not wait on it.
 fn returned_hook_pump_ready_for(
     irp_id: Option<IrpId>, key: Option<ExternalFileIrpPumpKey>, owner_id: u64,
     device: nt_io_manager::DeviceId,
@@ -1332,8 +1341,9 @@ fn lost_hook_pump_source_after(floor: u64) -> Option<(u64, u64, u64)> {
         .map(|row| (row.owner_id, row.irp, row.file_owner_row_id.unwrap_or(0))))
 }
 
-/// Only a returned or lost exact Hook terminal fences the outer CONNECT here; a quarantined one
-/// does not (#382 S3b). A real
+/// Only a returned exact Hook terminal, or a consumed one not yet published, fences the outer
+/// CONNECT here. A quarantined source does not (#382 S3b, S3c), nor does an unowned yield,
+/// which quarantines its source. A real
 /// provider Pending is handled by the ordinary completion path after the pump has returned.
 pub(super) fn returned_hook_pump_ready() -> bool {
     returned_hook_pump_ready_after(0)
@@ -1344,14 +1354,12 @@ pub(super) fn returned_hook_pump_ready() -> bool {
 pub(super) fn returned_hook_pump_ready_after(floor: u64) -> bool {
     class_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
         && row.quarantine.is_none()
-        && (row.unowned_yield.is_some()
-            || row.pump_return_consumed && !row.published
+        && (row.pump_return_consumed && !row.published
             || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
                 row.port_device.device_id())))
     || port_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
         && row.quarantine.is_none()
-        && (row.unowned_yield.is_some()
-            || row.pump_return_consumed && !row.published
+        && (row.pump_return_consumed && !row.published
             || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
                 row.source.class_target_registration().device_id())))
 }
