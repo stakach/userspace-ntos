@@ -12,6 +12,8 @@ const RETRY_100NS: u64 = 1_000_000;
 const REPLY_ACK_RETRY_100NS: u64 = 10_000_000;
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
 const MAX_PENDING_NATIVE_DIRECTORY_OPEN: usize = 64;
+/// #744: about 75 directory operations run per boot; past the cap only power-of-two samples.
+const TRACE_SAMPLE_CAP: u64 = 512;
 
 enum Phase {
     Start,
@@ -28,6 +30,32 @@ enum Phase {
     Done,
 }
 
+impl Phase {
+    const fn code(&self) -> u64 {
+        match self {
+            Phase::Start => 0,
+            Phase::CanonicalPending => 1,
+            Phase::LocalCommit => 2,
+            Phase::Copyout => 3,
+            Phase::Publish => 4,
+            Phase::InvalidateOutput { .. } => 5,
+            Phase::Rollback => 6,
+            Phase::QuarantinedRollback => 7,
+            Phase::ReplyReady(_) => 8,
+            Phase::ReplyIndeterminate => 9,
+            Phase::Quarantined => 10,
+            Phase::Done => 11,
+        }
+    }
+
+    const fn status(&self) -> u32 {
+        match self {
+            Phase::ReplyReady(status) | Phase::InvalidateOutput { status, .. } => *status,
+            _ => 0,
+        }
+    }
+}
+
 /// The native syscall has no visible handle until its checked output copy succeeds.
 /// Its original Reply and process/thread generation remain owned across every wait.
 pub(crate) struct PendingNativeDirectoryOpen {
@@ -41,6 +69,8 @@ pub(crate) struct PendingNativeDirectoryOpen {
     reply: u64,
     abandoned: bool,
     phase: Phase,
+    /// Redrive passes that left the phase unchanged; sampled by the #744 receipt.
+    stalls: u64,
 }
 
 impl PendingNativeDirectoryOpen {
@@ -54,7 +84,7 @@ impl PendingNativeDirectoryOpen {
         output: u64,
     ) -> Self {
         Self { reserved, reference, caller, pi, tid, badge, output, reply: 0,
-            abandoned: false, phase: Phase::Start }
+            abandoned: false, phase: Phase::Start, stalls: 0 }
     }
 }
 
@@ -63,6 +93,46 @@ static mut SELECTED: *mut PendingNativeDirectoryOpen = core::ptr::null_mut();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 static CURSOR: AtomicU64 = AtomicU64::new(0);
+static TRACE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// #744: where a retained open finished, was quarantined or delivered its Reply. Codes:
+/// 0 start, 1 canonical-pending, 2 local-commit, 3 copyout, 4 publish, 5 invalidate-output,
+/// 6 rollback, 7 quarantined-rollback, 8 reply-ready, 9 reply-indeterminate, 10 quarantined,
+/// 11 done. ReplyReady to Done is a delivered Reply; to Quarantined, an undelivered one.
+unsafe fn print_outcome(work: &PendingNativeDirectoryOpen, site: &[u8], from: u64) {
+    let sample = TRACE_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > TRACE_SAMPLE_CAP && !sample.is_power_of_two() {
+        return;
+    }
+    print_str(b"[native-directory-open] site=");
+    print_str(site);
+    print_str(b" sample/pi/tid/wait-owner-badge/reply/handle/abandoned/from/to/status/hosted-reply/stalls=");
+    for value in [sample, work.pi as u64, work.tid, work.badge, work.reply,
+        work.reserved.value(), u64::from(work.abandoned), from, work.phase.code(),
+        u64::from(work.phase.status()),
+        u64::from(work.reply != 0
+            && spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(work.reply)),
+        work.stalls]
+    {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
+unsafe fn trace_phase_change(work: &PendingNativeDirectoryOpen, from: u64) {
+    if work.phase.code() != from {
+        print_outcome(work, b"step", from);
+    }
+}
+
+/// A retained open that stops progressing (a Copyout retry, a pending canonical poll or an
+/// unacknowledged Reply) is sampled at power-of-two stall counts.
+unsafe fn trace_stalled_step(work: &PendingNativeDirectoryOpen) {
+    if work.stalls.is_power_of_two() {
+        print_outcome(work, b"stalled", work.phase.code());
+    }
+}
 
 pub(crate) fn occupied() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -88,6 +158,7 @@ unsafe fn abandon_one(work: &mut PendingNativeDirectoryOpen) {
         release_reply_pool_cap(work.reply);
         work.reply = 0;
     }
+    print_outcome(work, b"abandon", work.phase.code());
     NEXT_RETRY.store(monotonic_time_100ns(), Ordering::Release);
 }
 
@@ -117,6 +188,7 @@ pub(crate) unsafe fn park(
     let reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     assert_ne!(reply, 0);
     work.reply = reply;
+    print_outcome(&work, b"park", work.phase.code());
     (&mut *core::ptr::addr_of_mut!(PENDING)).push(work);
     reply_park.commit();
     thread_wait_state_park_badge_waiting(handler, (&*core::ptr::addr_of!(PENDING))
@@ -422,11 +494,17 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> bool {
     *core::ptr::addr_of_mut!(SELECTED) = &mut work;
     let mut progressed = false;
     for _ in 0..8 {
+        let from = work.phase.code();
         let step_progressed = step(handler, &mut work);
+        trace_phase_change(&work, from);
         progressed |= step_progressed;
         if !step_progressed || matches!(work.phase, Phase::Quarantined | Phase::Done) {
             break;
         }
+    }
+    if !progressed {
+        work.stalls = work.stalls.saturating_add(1);
+        trace_stalled_step(&work);
     }
     *core::ptr::addr_of_mut!(SELECTED) = core::ptr::null_mut();
     let done = matches!(work.phase, Phase::Done);
