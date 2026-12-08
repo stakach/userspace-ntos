@@ -79522,6 +79522,7 @@ fn print_scsi_srb_pump_timing() {
 
 /// Root's outer loop drives selected connect work without borrowing a File invocation.
 pub(crate) use hosted_connect_live::{PortConnectPumpProgress, PortConnectPumpSelector};
+pub(crate) use hosted_input_connect_dispatch::print_connect_dispatch_census;
 
 pub(crate) fn claim_suspended_port_connect_pump(
 ) -> Option<hosted_connect_live::PortConnectPumpSelector> {

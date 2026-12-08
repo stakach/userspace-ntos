@@ -191,3 +191,47 @@ fn the_service_loop_runs_each_recorded_connect_pump_step_as_a_member_turn() {
     assert!(turn.contains("[executor-turn] connect-refused"));
     assert!(turn.contains("Progress::Blocked"));
 }
+
+const DISPATCH: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_input_connect_dispatch.rs");
+const BOOT_PROGRESS: &str = include_str!("../../../components/ntos-executive/src/boot_progress.rs");
+
+/// #697: a member CONNECT turn runs only after a provider's CONNECT dispatch suspends. A
+/// bounded census says how often that happened: one line, printed once at the seal.
+#[test]
+fn connect_dispatches_are_counted_suspended_versus_returned_and_printed_once_at_seal() {
+    let dispatch = body_of(DISPATCH, "    pub(super) unsafe fn dispatch(");
+    let suspended = dispatch
+        .find("PortConnectDispatchResult::PumpSuspended { irp_id, key }")
+        .expect("suspended arm");
+    let census = |what: &str| {
+        dispatch
+            .match_indices(&format!("CONNECT_DISPATCH_CENSUS.{what}()"))
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>()
+    };
+    let returned = census("returned");
+    assert_eq!(returned.len(), 2, "a completed and a pending return");
+    assert!(returned.iter().all(|at| *at < suspended));
+    let suspensions = census("suspended");
+    assert_eq!(suspensions.len(), 1);
+    assert!(suspensions[0] > suspended);
+    let print = body_of(DISPATCH, "pub(crate) fn print_connect_dispatch_census(");
+    ordered(
+        print,
+        &[
+            "[connect-census] dispatches suspended=",
+            " returned=",
+            "\\n",
+        ],
+    );
+    assert_eq!(print.matches("print_str(").count(), 3, "one bounded line");
+    // The seal transition happens once: `note` answers true only for its first acknowledgement.
+    let note = body_of(BOOT_PROGRESS, "pub(crate) fn note_boot_progress(");
+    let seal = note.find("boot-progress epoch sealed").expect("seal line");
+    let printed = note
+        .find("crate::driver_launch::print_connect_dispatch_census();")
+        .expect("the census prints at the seal");
+    assert!(printed > seal);
+    assert_eq!(note.matches("print_connect_dispatch_census").count(), 1);
+}

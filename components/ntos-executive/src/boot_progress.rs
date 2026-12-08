@@ -94,6 +94,7 @@ pub(crate) fn note_boot_progress(progress: BootProgress) {
         crate::print_str(
             b"[quiesce] Explorer runtime paint milestones complete; boot-progress epoch sealed\n",
         );
+        crate::driver_launch::print_connect_dispatch_census();
     }
 }
 

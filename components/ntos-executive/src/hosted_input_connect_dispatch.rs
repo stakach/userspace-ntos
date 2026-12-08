@@ -7,11 +7,44 @@
 
 use super::*;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nt_io_abi::major;
 use nt_io_manager::detached_file_irp::{ExternalFileIrpPumpKey, ExternalFileIrpRequest};
 use nt_io_manager::retained_connect_forward::ConnectPayloadIdentity;
 use nt_io_manager::{DeviceControlParameters, HostedDevicePointerRegistration, IoParameters};
 use nt_types::ClientId;
+
+/// How each provider CONNECT dispatch left the provider (#697): returned (completed or
+/// pending), or suspended mid-dispatch. Only a suspended dispatch is redriven as a member
+/// CONNECT turn, so this says whether a boot exercised that turn at all.
+struct ConnectDispatchCensus {
+    suspended: AtomicU64,
+    returned: AtomicU64,
+}
+
+impl ConnectDispatchCensus {
+    fn suspended(&self) {
+        self.suspended.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn returned(&self) {
+        self.returned.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+static CONNECT_DISPATCH_CENSUS: ConnectDispatchCensus = ConnectDispatchCensus {
+    suspended: AtomicU64::new(0),
+    returned: AtomicU64::new(0),
+};
+
+/// One line, printed once when the boot-progress epoch seals.
+pub(crate) fn print_connect_dispatch_census() {
+    print_str(b"[connect-census] dispatches suspended=");
+    print_u64(CONNECT_DISPATCH_CENSUS.suspended.load(Ordering::Relaxed));
+    print_str(b" returned=");
+    print_u64(CONNECT_DISPATCH_CENSUS.returned.load(Ordering::Relaxed));
+    print_str(b"\n");
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PortConnectPhase {
@@ -291,6 +324,7 @@ impl PortLocalConnect {
             Ok(hosted_file_owners::PortConnectDispatchResult::Returned(
                 hosted_file_owners::DispatchResult::Returned { status, buffers, .. }
             )) => {
+                CONNECT_DISPATCH_CENSUS.returned();
                 if status == nt_status::NtStatus::PENDING {
                     return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
                 }
@@ -307,10 +341,12 @@ impl PortLocalConnect {
             Ok(hosted_file_owners::PortConnectDispatchResult::Returned(
                 hosted_file_owners::DispatchResult::Outstanding { irp_id }
             )) => {
+                CONNECT_DISPATCH_CENSUS.returned();
                 self.pending_irp = Some(irp_id);
                 self.phase = PortConnectPhase::AwaitingCompletion(irp_id);
             }
             Ok(hosted_file_owners::PortConnectDispatchResult::PumpSuspended { irp_id, key }) => {
+                CONNECT_DISPATCH_CENSUS.suspended();
                 self.pending_irp = Some(irp_id);
                 self.phase = PortConnectPhase::PumpSuspended(irp_id, key);
             }
