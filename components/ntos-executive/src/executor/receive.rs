@@ -9,6 +9,7 @@
 //! prepare step, and that step may run retained work.
 
 use super::*;
+use super::loop_flow::queued_child_yield_owns_dispatch;
 
 /// The badge and message registers of one received event.
 pub(super) type Received = (u64, u64, u64, u64, u64, u64);
@@ -224,9 +225,21 @@ pub(super) unsafe fn settle_queued_fence_before_receive(
     if queued_callback_turn_wait(&ingress.parked_turns)
         != Some(nt_driver_start::ParkedWait::ChildCall)
     {
-        let settlement = {
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            settle_queued_callbacks()
+        // A retried restore whose child yielded with its lane running gets that child's next
+        // turn here, as maintenance's settlement loop gives it: the receive below never runs
+        // beside a running lane.
+        let settlement = loop {
+            let settlement = {
+                let _message = crate::ipc_message::SavedMessageBuffer::capture();
+                settle_queued_callbacks()
+            };
+            if matches!(settlement, ConnectPumpSettlement::RetryableRestore)
+                && ParkedRootQueuedCallbackPermit::retained()
+                    .is_some_and(|permit| queued_child_yield_owns_dispatch(&permit))
+            {
+                continue;
+            }
+            break settlement;
         };
         match settlement {
             ConnectPumpSettlement::Blocked => return Err(b"queued-callback-blocked"),

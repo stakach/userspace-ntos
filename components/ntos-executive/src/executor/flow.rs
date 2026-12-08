@@ -470,21 +470,10 @@ pub(super) unsafe fn park_queued_callback_root_receive(
         }
         *root_event_consumed = true;
     }
-    if retry {
-        // This retry remains inside the same root-event settlement loop. The
-        // consumed marker must survive until a different ingress is received.
-        if let Some(crate::driver_launch::QueuedCallbackRootAction::RetryRestore(selector)) =
-            crate::driver_launch::queued_callback_root_action()
-        {
-            if selector == permit.0 {
-                let (dispatch, reply) = selector.dispatch_reply();
-                if crate::spawn_hosts::shared_ingress::owner::runtime::
-                    root_idle_receive_after_child_yield(dispatch, reply)
-                {
-                    return QueuedCallbackPark::Retry;
-                }
-            }
-        }
+    // This retry remains inside the same root-event settlement loop. The
+    // consumed marker must survive until a different ingress is received.
+    if retry && queued_child_yield_owns_dispatch(&permit) {
+        return QueuedCallbackPark::Retry;
     }
     if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns, nt_handler) {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -501,6 +490,26 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     };
     (msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3) = received;
     QueuedCallbackPark::Turn(Turn::Next)
+}
+
+/// The parked turn's retried restore resumed its child, which took a scheduler yield and still
+/// owns the running dispatch with its exact Reply. The root owes that child its next turn in
+/// the same settlement: an idle receive while its lane runs is refused (#382).
+pub(super) unsafe fn queued_child_yield_owns_dispatch(
+    permit: &ParkedRootQueuedCallbackPermit,
+) -> bool {
+    let Some(crate::driver_launch::QueuedCallbackRootAction::RetryRestore(selector)) =
+        crate::driver_launch::queued_callback_root_action()
+    else {
+        return false;
+    };
+    if selector != permit.0 {
+        return false;
+    }
+    let (dispatch, reply) = selector.dispatch_reply();
+    crate::spawn_hosts::shared_ingress::owner::runtime::root_idle_receive_after_child_yield(
+        dispatch, reply,
+    )
 }
 
 /// A `Retained` settlement is an owner waiting on its own native completion (for example a hook
