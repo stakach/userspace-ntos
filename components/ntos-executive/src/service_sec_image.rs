@@ -3121,6 +3121,20 @@ unsafe fn ordinary_gui_copyout_is_running(
             .is_some_and(|binding| binding.reply_object == snapshot.pump.reply_cap)
 }
 
+static GUI_COPYOUT_NESTED_ADMIT_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: KVM receipt for a GUI copyout admitted to the root inside a user callback.
+unsafe fn trace_gui_copyout_nested_admit(pending: &win32k_glue::SuspendedPumpSnapshot) {
+    let Some(token) = pending.callback_token else { return; };
+    if GUI_COPYOUT_NESTED_ADMIT_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[gui-copyout-nested-admit] lane=");
+    print_u64(u64::from(pending.dispatch.lane.index)); print_str(b"/");
+    print_u64(pending.dispatch.lane.generation);
+    print_str(b" token="); print_hex_u64(token);
+    print_str(b" dispatch="); print_u64(pending.dispatch.dispatch_id);
+    print_str(b"\n");
+}
+
 /// #671: the exact outer user callback a GUI copyout row's dispatch runs inside, as the wait
 /// transfer its Root admission and service repark must prove current.
 fn gui_callback_transfer(snapshot: &win32k_glue::SuspendedPumpSnapshot) -> NestedWaitTransfer {
@@ -3372,6 +3386,7 @@ unsafe fn admit_pending_win32k_dispatch(
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
+        trace_gui_copyout_nested_admit(&pending);
         return PendingWin32kHandoff {
             callback_suspended: false, admitted_dispatch_id, parked: true,
             provider_wait_admitted, maintenance_ticket, retained_failure, fenced: false,

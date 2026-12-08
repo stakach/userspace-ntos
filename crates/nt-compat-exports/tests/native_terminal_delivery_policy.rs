@@ -30,3 +30,19 @@ fn retirement_takes_its_external_return_from_the_policy() {
     assert!(retire.contains("let action = if let Some(external) = external_return(shape) {"));
     assert!(!retire.contains("if let Some(token) = identity.external_token() {"));
 }
+
+/// KVM evidence: a terminal that names an external token reports the retire action it took.
+#[test]
+fn a_tokened_terminal_reports_its_retire_action() {
+    let retire = body(TERMINAL, "unsafe fn retire_acknowledged(");
+    let shared = retire.find("let is_shared =").expect("shared check");
+    let receipt = retire.find("trace_external_retire(identity, &continuation.pending, shared.map(|(_, _, action)| action));")
+        .expect("retire receipt");
+    assert!(receipt < shared, "the receipt precedes every refusal");
+    let trace = body(TERMINAL, "fn trace_external_retire(");
+    assert!(trace.contains("let Some(token) = identity.external_token() else { return; };"));
+    assert!(trace.contains("EXTERNAL_RETIRE_TRACES.fetch_add(1, Ordering::Relaxed) >= 64"));
+    for action in ["b\"repark\"", "b\"continue-repark\"", "b\"complete\"", "b\"none\""] {
+        assert!(trace.contains(action), "{action}");
+    }
+}
