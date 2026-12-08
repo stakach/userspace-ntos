@@ -7,6 +7,7 @@
 //! `Break(Turn::Exit)`, the end of a turn a `Break(Turn::Next)`, and the flow macros are
 //! direct calls.
 
+use super::loop_flow::contain_fenced_caller;
 use super::loop_receive::receive;
 use super::*;
 use crate::executor::local;
@@ -4017,18 +4018,14 @@ pub(super) unsafe fn syscall_win32k_route(
                 (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
                 return ControlFlow::Break(Turn::Next);
             }
-            // Any uncertain scope or stale physical ticket retains the Reply.
-            let _ = fence_win32k_handoff_caller(
-                b"preentry-busy-handoff-refused", pi, current_tid, lp.msg.m0,
-            );
-            procs[pi].faults = lp.exit.faults;
-            procs[pi].first = lp.exit.first;
-            procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = lp.msg.m0;
-            lp.exit.record(b"win32k-preentry-busy-retained");
-            return ControlFlow::Break(Turn::Exit);
+            // Any uncertain scope or stale physical ticket retains the Reply: the provider
+            // never saw the request, and the caller is contained with those scopes held.
+            let ssn = lp.msg.m0;
+            return ControlFlow::Break(contain_fenced_caller(
+                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                procs, pfilled, filled_pages, pi, current_tid, ssn,
+                b"win32k-preentry-busy-retained",
+            ));
         }
         authenticated_handler_result = dispatch_return
             .and_then(nt_user_callback::DispatchReturn::handler_value);
@@ -4899,15 +4896,13 @@ pub(super) unsafe fn syscall_win32k_route(
         }
     }
     if uncertain_immediate_class_output.is_some() {
-        let _ = fence_win32k_handoff_caller(b"class-copyback-uncertain", pi, current_tid, lp.msg.m0);
-        procs[pi].faults = lp.exit.faults;
-        procs[pi].first = lp.exit.first;
-        procs[pi].ntfaults = lp.exit.ntfaults;
-        pfilled[pi] = *filled_pages;
-        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-        lp.exit.stop_ssn = lp.msg.m0;
-        lp.exit.record(b"win32k-class-output-retained");
-        return ControlFlow::Break(Turn::Exit);
+        // The dispatch returned; only its class copy-back is uncertain. The caller is
+        // contained with the uncertain output scope held.
+        let ssn = lp.msg.m0;
+        return ControlFlow::Break(contain_fenced_caller(
+            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+            procs, pfilled, filled_pages, pi, current_tid, ssn, b"win32k-class-output-retained",
+        ));
     }
     if sc.redirected_user_callback {
         sc.result = nt_user_callback::STATUS_PENDING as u32 as u64;
@@ -4975,17 +4970,14 @@ pub(super) unsafe fn syscall_win32k_route(
             print_str(b"/");
             print_u64(error as u64);
             print_str(b"\n");
-            // The provider may still own a captured input or an output write.
-            // Keep this caller and its Reply fenced rather than report success.
-            let _ = fence_win32k_handoff_caller(b"arg-capture-unsettled", pi, current_tid, lp.msg.m0);
-            procs[pi].faults = lp.exit.faults;
-            procs[pi].first = lp.exit.first;
-            procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = lp.msg.m0;
-            lp.exit.record(b"win32k-arg-capture-retained");
-            return ControlFlow::Break(Turn::Exit);
+            // The provider may still own a captured input or an output write. Keep the
+            // capture row and contain this caller rather than report success.
+            let ssn = lp.msg.m0;
+            return ControlFlow::Break(contain_fenced_caller(
+                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                procs, pfilled, filled_pages, pi, current_tid, ssn,
+                b"win32k-arg-capture-retained",
+            ));
         }
     }
     // A candidate becomes an epoch only after the exact 48-byte client copyout and

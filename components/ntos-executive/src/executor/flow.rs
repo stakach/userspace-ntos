@@ -164,6 +164,58 @@ impl LoopState<'_> {
     }
 }
 
+/// An uncertain root-side effect leaves this caller with no answer NT could give (#382 S1).
+/// Fence its exact Reply into the handoff table and contain the caller: its thread stays
+/// blocked for good, like a hung NT thread, with the uncertain scope retained and never
+/// reused, while every other owner keeps being served. Only a refused fence, which leaves the
+/// Reply in root's slot, stops the loop, under the site's `reason`.
+#[track_caller]
+pub(super) unsafe fn contain_fenced_caller(
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    msg: &mut Message,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    filled_pages: &[u64; 512],
+    pi: usize,
+    tid: u64,
+    ssn: u64,
+    reason: &'static [u8],
+) -> Turn {
+    let fenced = fence_win32k_handoff_caller(reason, pi, tid, ssn);
+    procs[pi].faults = exit.faults;
+    procs[pi].first = exit.first;
+    procs[pi].ntfaults = exit.ntfaults;
+    pfilled[pi] = *filled_pages;
+    if !fenced {
+        exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        exit.stop_ssn = ssn;
+        exit.record(reason);
+        return Turn::Exit;
+    }
+    // Bounded by the fence table: each contained caller holds one of its slots for good.
+    print_str(b"[caller-contained] reason=");
+    print_str(reason);
+    print_str(b" pi/tid/ssn=");
+    print_u64(pi as u64);
+    print_str(b"/");
+    print_u64(tid);
+    print_str(b"/");
+    print_hex_u64(ssn);
+    print_str(b"\n");
+    let fault_ep = ingress.fault_ep;
+    let received = match receive(
+        ingress, nt_handler, exit, fault_ep,
+        || local().reply_main_slot.load(Ordering::Relaxed),
+    ) {
+        ControlFlow::Continue(message) => message,
+        ControlFlow::Break(turn) => return turn,
+    };
+    (msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3) = received;
+    Turn::Next
+}
+
 // ★ dbgk_forward_exception!(pi, record) — `DbgkForwardException` on the REAL fault path.
 //
 // Invoked at each site where this loop has CLASSIFIED an unrecoverable USER exception
