@@ -70,12 +70,13 @@ thread_local! {
     static COMPLETIONS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
-thread_local! {
-    static PNP_FROZEN: Cell<bool> = const { Cell::new(false) };
-}
 mod hosted_pnp_start {
-    pub fn pnp_device_actions_frozen() -> bool { super::PNP_FROZEN.with(|frozen| frozen.get()) }
+    #[derive(Clone, Copy)]
+    pub struct PnpDeviceActions { pub held: bool }
+    impl PnpDeviceActions { pub fn held(self) -> bool { self.held } }
 }
+const RUNNING: hosted_pnp_start::PnpDeviceActions = hosted_pnp_start::PnpDeviceActions { held: false };
+const HELD: hosted_pnp_start::PnpDeviceActions = hosted_pnp_start::PnpDeviceActions { held: true };
 
 mod driver_launch {
     use super::*;
@@ -159,7 +160,6 @@ fn reset() {
     ABORTS.with(|log| log.borrow_mut().clear());
     COMPLETIONS.with(|log| log.borrow_mut().clear());
     ABORT_FAIL.with(|flag| flag.set(false));
-    PNP_FROZEN.with(|frozen| frozen.set(false));
 }
 
 /// A hung AddDevice holds every PnP device action (#382 S4f): a frozen drive has no effect
@@ -170,12 +170,10 @@ fn a_frozen_pnp_queue_leaves_the_start_owned_and_unadvanced() {
     let mut start = OwnedHostedRawPdoStart::new(
         17, owner(&[Step::Ready], 0), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
-    PNP_FROZEN.with(|frozen| frozen.set(true));
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Awaiting));
+    assert!(matches!(unsafe { start.drive(HELD) }, RawPdoStartProgress::Awaiting));
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
     ABORTS.with(|log| assert!(log.borrow().is_empty()));
-    PNP_FROZEN.with(|frozen| frozen.set(false));
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Complete {
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Complete {
         request: Some(StartDeviceRequestIdentity(9)), status: 0, ..
     }), "the exact owner stayed for the next drive");
     COMPLETIONS.with(|log| assert_eq!(&*log.borrow(), &[(41, 17)]));
@@ -188,7 +186,7 @@ fn synchronous_terminal_commits_exact_token_and_pdo_before_success() {
         17, owner(&[Step::Ready], 0), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
     assert_eq!(start.provider_irp(), 61);
-    match unsafe { start.drive() } {
+    match unsafe { start.drive(RUNNING) } {
         RawPdoStartProgress::Complete { request, receipt, status } => {
             assert_eq!(request, Some(StartDeviceRequestIdentity(9)));
             assert_eq!(receipt, StartDeviceLifecycleReceipt(41));
@@ -208,10 +206,10 @@ fn pending_provider_retains_owner_until_terminal() {
         17, owner(&[Step::Awaiting, Step::Ready], 0),
         PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Awaiting));
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Awaiting));
     assert!(start.needs_completion_redrive());
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Complete {
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Complete {
         request: Some(StartDeviceRequestIdentity(9)), status: 0, ..
     }));
     COMPLETIONS.with(|log| assert_eq!(&*log.borrow(), &[(41, 17)]));
@@ -224,7 +222,7 @@ fn proven_no_entry_aborts_exact_token_before_no_irp_failure() {
         17, owner(&[Step::NotEntered], 0),
         PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::NotEntered {
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::NotEntered {
         request: Some(StartDeviceRequestIdentity(9)), status: 0xc0000034,
     }));
     assert!(!start.needs_completion_redrive());
@@ -239,15 +237,15 @@ fn uncertain_provider_and_rejected_ack_keep_owner_after_reply_is_consumed() {
         17, owner(&[Step::Indeterminate, Step::Ready], 1),
         PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::OwnershipLost {
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::OwnershipLost {
         request: StartDeviceRequestIdentity(9), irp_id: 61, status: 0xc0000001,
     }));
     assert!(start.needs_completion_redrive());
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Awaiting));
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Awaiting));
     assert!(start.needs_completion_redrive());
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Complete {
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Complete {
         request: None, status: 0, ..
     }));
     COMPLETIONS.with(|log| assert_eq!(&*log.borrow(), &[(41, 17)]));
@@ -262,12 +260,12 @@ fn abort_rejection_retains_exact_token_without_second_caller_reply() {
         17, owner(&[Step::NotEntered, Step::NotEntered], 0),
         PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::OwnershipLost {
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::OwnershipLost {
         request: StartDeviceRequestIdentity(9), irp_id: 61, status: 0xc0000034,
     }));
     assert!(start.needs_completion_redrive());
     ABORT_FAIL.with(|flag| flag.set(false));
-    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::NotEntered {
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::NotEntered {
         request: None, status: 0xc0000034,
     }));
     ABORTS.with(|log| assert_eq!(&*log.borrow(), &[(41, 61), (41, 61)]));

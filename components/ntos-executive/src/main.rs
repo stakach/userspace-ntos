@@ -24875,6 +24875,9 @@ struct ExecNtHandler {
     native_driver_load_report: NativeDriverLoadReport,
     pending_driver_start_transfer: Option<PendingDriverStartTransfer>,
     pending_pnp_operations: nt_driver_start::PendingOperationTable<PendingPnpOperation>,
+    /// The hung AddDevice that holds the PnP device-action worker for good (#382 S4f). Every
+    /// START, rebalance, removal and raw START drive reads it as `PnpDeviceActions`.
+    pnp_freeze: Option<HungAddDevice>,
     pending_pnp_operation_transfer: Option<PendingPnpOperationTransfer>,
     /// Contended synchronous File acquisition transferred into the FIFO owner at the reply site.
     pending_synchronous_file_wait: Option<(
@@ -25044,6 +25047,8 @@ impl BootDriverStartReports {
 struct DriverStartBootstrap {
     pending: nt_driver_start::PendingOperationTable<PendingDriverStart>,
     reports: BootDriverStartReports,
+    /// The PnP device-action worker of these batches; it moves with them into the handler.
+    pnp_freeze: Option<HungAddDevice>,
 }
 
 impl DriverStartBootstrap {
@@ -25051,6 +25056,7 @@ impl DriverStartBootstrap {
         Self {
             pending: nt_driver_start::PendingOperationTable::with_capacity(capacity),
             reports: BootDriverStartReports::default(),
+            pnp_freeze: None,
         }
     }
 }
@@ -25144,12 +25150,13 @@ unsafe fn drive_boot_driver_start(
     dc: &driver_launch::DriverComponent,
     prepared: PreparedBootDriverStart,
     options: HostedPnpStartOptions,
+    actions: PnpDeviceActions,
 ) -> DrivenBootDriverStart {
     let PreparedBootDriverStart { owned, reservation, predecessors, dependent_devnodes } = prepared;
     let mut batch = OwnedHostedPnpStartBatch::new(dc, owned, options);
     batch.require_bootstrap_bus_pdos(dependent_devnodes);
     let progress = if predecessors.is_empty() {
-        batch.drive()
+        batch.drive(actions)
     } else {
         OwnedHostedPnpStartProgress::AwaitingCompletion
     };
@@ -25224,7 +25231,8 @@ unsafe fn launch_boot_driver_service(
     let Some(prepared) = prepared_start else {
         return Some((dc, HostedPnpStartReport::default()));
     };
-    let driven = drive_boot_driver_start(&dc, prepared, options);
+    let actions = PnpDeviceActions::of(&driver_starts.pnp_freeze);
+    let driven = drive_boot_driver_start(&dc, prepared, options, actions);
     let report = publish_boot_driver_start(driven, target,
         &mut driver_starts.pending, &mut driver_starts.reports);
     Some((dc, report))
@@ -25281,7 +25289,8 @@ unsafe fn launch_live_pnp_plans(
                 continue;
             };
             let Some(prepared) = prepared else { continue; };
-            let driven = drive_boot_driver_start(&dc, prepared, options);
+            let actions = PnpDeviceActions::of(&(*handler).pnp_freeze);
+            let driven = drive_boot_driver_start(&dc, prepared, options, actions);
             let report = publish_boot_driver_start(
                 driven, target,
                 &mut (*handler).pending_driver_starts,
@@ -25595,9 +25604,10 @@ enum OwnedPendingPnpOperationProgress {
 }
 
 impl OwnedPendingPnpOperation {
-    unsafe fn drive_after_completion_pump(&mut self) -> OwnedPendingPnpOperationProgress {
+    unsafe fn drive_after_completion_pump(&mut self, actions: PnpDeviceActions)
+        -> OwnedPendingPnpOperationProgress {
         match self {
-            Self::Rebalance(batch) => match batch.drive_after_completion_pump() {
+            Self::Rebalance(batch) => match batch.drive_after_completion_pump(actions) {
                 OwnedHostedPnpRebalanceProgress::AwaitingCompletion => {
                     OwnedPendingPnpOperationProgress::AwaitingCompletion
                 }
@@ -25611,7 +25621,7 @@ impl OwnedPendingPnpOperation {
                     OwnedPendingPnpOperationProgress::OwnershipLost(failure.status.raw() as u32)
                 }
             },
-            Self::Removal(batch) => match batch.drive_after_completion_pump() {
+            Self::Removal(batch) => match batch.drive_after_completion_pump(actions) {
                 OwnedHostedPnpRemovalProgress::AwaitingCompletion => {
                     OwnedPendingPnpOperationProgress::AwaitingCompletion
                 }
@@ -25626,7 +25636,7 @@ impl OwnedPendingPnpOperation {
                 }
             },
             Self::RawStart(start) => {
-                OwnedPendingPnpOperationProgress::RawStart(unsafe { start.drive() })
+                OwnedPendingPnpOperationProgress::RawStart(unsafe { start.drive(actions) })
             }
         }
     }

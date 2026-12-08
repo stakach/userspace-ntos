@@ -8,7 +8,8 @@
 //! parked with its Reply and its devnode as it is, and only PnP progress is frozen.
 //!
 //! The drain gates are compiled from maintenance against a parked-turn stub; the freeze and
-//! release paths are pinned in source.
+//! release paths are pinned in source. The freeze is owned state on the batches' owner
+//! (`pnp_freeze`), recorded once and read by every drive; there is no free global.
 
 use std::process::Command;
 
@@ -17,6 +18,8 @@ const MAINTENANCE: &str =
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const PNP: &str = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
 const RAW: &str = include_str!("../../../components/ntos-executive/src/hosted_raw_pdo_start.rs");
+const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     let tail = source.split_once(start).unwrap_or_else(|| panic!("missing {start}")).1;
@@ -113,10 +116,20 @@ fn a_hung_parent_is_recorded_then_its_turn_released() {
         assert!(!hang.contains(absent), "a hung AddDevice does not fail its devnode: {absent}");
     }
     assert!(hang.contains("[pnp-add-device-awaits-connect] devnode="));
+    assert!(hang.contains("    if handler.pnp_freeze.is_some() {\n        return Ok(false);\n    }"),
+        "the worker is held once: a second hang is not recorded over the first");
+    let recorded = between(hang, "let Some((service, devnode, connect)) = hung else { return Ok(false) };",
+        "release_root_add_device_turn(");
+    assert!(recorded.starts_with("\n    let freeze = handler.pnp_freeze\n        .insert(hosted_pnp_start::HungAddDevice { devnode, row: connect.row });"),
+        "the owner records the hang before its receipt");
+    assert!(recorded.contains("print_str(freeze.devnode.as_bytes());"),
+        "the receipt names the devnode from the owner");
+    assert!(recorded.contains("print_u64(freeze.row as u64);"));
     let record = between(PNP, "pub(crate) fn hang_add_device_on_quarantined_connect(\n        &mut self,\n    ) -> Option<(&str, driver_launch::QuarantinedConnect)> {\n        if self.fenced_add_device",
         "\n    }\n");
     assert!(!record.contains(".take()"), "the hung parent stays in its batch with its Reply");
-    assert!(record.contains("self.connect_hung = Some(connect);\n        freeze_pnp_device_actions();"));
+    assert!(record.contains("self.connect_hung = Some(connect);\n        Some((&self.spec.devnodes[devnode_index].instance_id, connect))"),
+        "the batch records its own hang and hands the devnode to the owner");
 }
 
 /// Every PnP batch drive stops first while frozen, and the root admits no AddDevice.
@@ -127,21 +140,46 @@ fn a_frozen_pnp_queue_runs_no_device_action() {
             "OwnedHostedPnpStartProgress::AwaitingCompletion"),
         ("rebalance", "flat_root_add_device_permit: bool) -> OwnedHostedPnpRebalanceProgress {",
             "OwnedHostedPnpRebalanceProgress::AwaitingCompletion"),
-        ("removal", "unsafe fn drive_inner(&mut self, pump_before_observe: bool) -> OwnedHostedPnpRemovalProgress {",
+        ("removal", "unsafe fn drive_inner(&mut self, actions: PnpDeviceActions, pump_before_observe: bool)\n        -> OwnedHostedPnpRemovalProgress {",
             "OwnedHostedPnpRemovalProgress::AwaitingCompletion"),
     ] {
         let body = between(PNP, start, "loop {");
-        assert!(body.contains(&format!("if pnp_device_actions_frozen() {{\n            return {frozen};")),
+        assert!(body.contains(&format!("if actions.held() {{\n            return {frozen};")),
             "{name} drive checks the freeze before any effect");
     }
-    let raw = between(RAW, "pub(crate) unsafe fn drive(&mut self) -> RawPdoStartProgress {",
+    let raw = between(RAW, "pub(crate) unsafe fn drive(\n        &mut self,\n        actions: crate::hosted_pnp_start::PnpDeviceActions,\n    ) -> RawPdoStartProgress {",
         "let Some(stage) = self.stage.take()");
-    assert!(raw.contains("pnp_device_actions_frozen() && self.stage.is_some()"));
+    assert!(raw.contains("if actions.held() && self.stage.is_some() {"));
     assert!(raw.contains("return RawPdoStartProgress::Awaiting;"));
-    let phase = between(MAINTENANCE, "if crate::hosted_pnp_start::pnp_device_actions_frozen() {",
+    let phase = between(MAINTENANCE, "if nt_handler.pnp_freeze.is_some() {",
         "run_one_pending_add_device_child_step(nt_handler as *mut _)");
     assert!(phase.starts_with("\n            break 'queued_callback_settlement;\n        }"),
         "no AddDevice child step or new AddDevice while frozen");
-    assert_eq!(PNP.matches("freeze_pnp_device_actions()").count(), 2,
-        "declared once and called only where a hang is recorded");
+}
+
+/// One authority: the batches' owner holds the hang, it moves with the bootstrap batches into
+/// the handler, the only write is where the hang is recorded, and a drive's view of it can be
+/// made only from that owned state.
+#[test]
+fn the_pnp_freeze_is_owned_by_the_batches_owner() {
+    assert!(!PNP.contains("static PNP_") && !PNP.contains("AtomicBool"),
+        "no free global freezes PnP");
+    assert!(PNP.contains("pub(crate) struct HungAddDevice {\n    pub(crate) devnode: alloc::string::String,\n    pub(crate) row: usize,\n}"));
+    assert!(PNP.contains("pub(crate) struct PnpDeviceActions {\n    held: bool,\n}"),
+        "the drive view has a private field");
+    assert!(PNP.contains("pub(crate) fn of(pnp_freeze: &Option<HungAddDevice>) -> Self {\n        Self { held: pnp_freeze.is_some() }"),
+        "and is made only from the owner's state");
+    let handler = between(MAIN, "\nstruct ExecNtHandler {", "\n}\n");
+    assert!(handler.contains("    pending_pnp_operations: nt_driver_start::PendingOperationTable<PendingPnpOperation>,\n"));
+    assert!(handler.contains("    pnp_freeze: Option<HungAddDevice>,\n"));
+    assert!(between(MAIN, "struct DriverStartBootstrap {", "\n}\n").contains("    pnp_freeze: Option<HungAddDevice>,"));
+    assert!(HANDLER.contains("write_field!(pnp_freeze, driver_starts.pnp_freeze);"),
+        "the bootstrap batches' freeze moves with them into the handler");
+    for (name, source) in [("maintenance", MAINTENANCE), ("service", SERVICE), ("pnp", PNP),
+        ("raw", RAW), ("main", MAIN), ("handler", HANDLER)]
+    {
+        assert!(!source.contains("pnp_freeze = "), "{name} assigns the freeze outside the record");
+        let writes = source.matches(".pnp_freeze\n        .insert(").count();
+        assert_eq!(writes, usize::from(name == "service"), "{name} writes the freeze");
+    }
 }

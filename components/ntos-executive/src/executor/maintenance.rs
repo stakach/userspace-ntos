@@ -760,7 +760,7 @@ pub(super) unsafe fn maintain(
         }
         // A hung AddDevice holds every PnP device action (#382 S4f): no AddDevice child
         // step and no new AddDevice. Non-PnP maintenance continues below.
-        if crate::hosted_pnp_start::pnp_device_actions_frozen() {
+        if nt_handler.pnp_freeze.is_some() {
             break 'queued_callback_settlement;
         }
         let selected = {

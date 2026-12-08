@@ -15194,6 +15194,10 @@ unsafe fn hang_parked_root_add_device(
     current: &mut ParkedTurns,
     owner: RootAddDeviceOwner,
 ) -> Result<bool, &'static [u8]> {
+    // The worker is held once, for good: a second hang cannot be recorded over the first.
+    if handler.pnp_freeze.is_some() {
+        return Ok(false);
+    }
     let hung = match owner {
         RootAddDeviceOwner::DriverStart(reservation) => handler.pending_driver_starts
             .get_mut(reservation.slot()).filter(|pending| pending.reservation == reservation)
@@ -15213,12 +15217,14 @@ unsafe fn hang_parked_root_add_device(
             }),
     };
     let Some((service, devnode, connect)) = hung else { return Ok(false) };
+    let freeze = handler.pnp_freeze
+        .insert(hosted_pnp_start::HungAddDevice { devnode, row: connect.row });
     print_str(b"[pnp-add-device-awaits-connect] devnode=");
-    print_str(devnode.as_bytes());
+    print_str(freeze.devnode.as_bytes());
     print_str(b" service=");
     print_str(service.as_bytes());
     print_str(b" row=");
-    print_u64(connect.row as u64);
+    print_u64(freeze.row as u64);
     print_str(b" cause=");
     print_str(connect.cause);
     print_str(if connect.exact { b" join=exact" } else { b" join=any" });
@@ -16685,6 +16691,7 @@ unsafe fn pending_driver_start_redrive_selected(
             continue;
         }
         let progress = {
+            let actions = PnpDeviceActions::of(&nt_handler.pnp_freeze);
             let Some(pending) = nt_handler.pending_driver_starts.get_mut(slot) else {
                 continue;
             };
@@ -16694,9 +16701,9 @@ unsafe fn pending_driver_start_redrive_selected(
                 )
             } else {
                 if flat_root_add_device_permit {
-                    pending.batch.drive_flat_root_add_device()
+                    pending.batch.drive_flat_root_add_device(actions)
                 } else {
-                    pending.batch.drive_after_completion_pump()
+                    pending.batch.drive_after_completion_pump(actions)
                 }
             }
         };
@@ -16926,13 +16933,14 @@ unsafe fn pending_pnp_operation_redrive_selected(
             continue;
         }
         let progress = {
+            let actions = PnpDeviceActions::of(&nt_handler.pnp_freeze);
             let Some(pending) = nt_handler.pending_pnp_operations.get_mut(slot) else {
                 continue;
             };
             if flat_root_add_device_permit {
                 match &mut pending.operation {
                     OwnedPendingPnpOperation::Rebalance(batch) =>
-                        match batch.drive_flat_root_add_device() {
+                        match batch.drive_flat_root_add_device(actions) {
                             OwnedHostedPnpRebalanceProgress::AwaitingCompletion =>
                                 OwnedPendingPnpOperationProgress::AwaitingCompletion,
                             OwnedHostedPnpRebalanceProgress::Complete(result) =>
@@ -16948,7 +16956,7 @@ unsafe fn pending_pnp_operation_redrive_selected(
                         unreachable!("flat root AddDevice selected removal"),
                 }
             } else {
-                pending.operation.drive_after_completion_pump()
+                pending.operation.drive_after_completion_pump(actions)
             }
         };
         match progress {
@@ -17121,7 +17129,7 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
             spec,
             HostedPnpStartOptions::demand_start(),
         );
-        match batch.drive() {
+        match batch.drive(PnpDeviceActions::of(&nt_handler.pnp_freeze)) {
             OwnedHostedPnpStartProgress::Complete(result) => {
                 nt_handler.pending_driver_starts.cancel(reservation)
                     .expect("completed critical START lost its continuation reservation");
