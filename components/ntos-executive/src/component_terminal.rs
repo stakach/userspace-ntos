@@ -1025,12 +1025,12 @@ unsafe fn drain_for(
                 let attempt = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
                     .begin_terminal_stage(identity, reply_object, stage)
                     .expect("terminal stage changed before entry");
-                if identity.external_token().is_some() {
-                    deliver_callback_stage(step, attempt, stage)
-                } else if stage == TerminalStage::Output {
-                    deliver_output_stage(nt_handler, procs, pfilled, step, attempt, stage)
-                } else {
-                    deliver_mechanism_stage(step, attempt, stage)
+                use nt_user_host::terminal_delivery::{stage_route, StageRoute};
+                match stage_route(hosted_terminal_shape(step), stage == TerminalStage::Output) {
+                    StageRoute::Callback => deliver_callback_stage(step, attempt, stage),
+                    StageRoute::Output =>
+                        deliver_output_stage(nt_handler, procs, pfilled, step, attempt, stage),
+                    StageRoute::Mechanism => deliver_mechanism_stage(step, attempt, stage),
                 }
             }
             TerminalPhase::Acknowledged { .. } => {
@@ -1081,6 +1081,15 @@ struct TerminalResult {
 unsafe fn hosted_terminal_result(step: HostedTerminalStep) -> (HostedNativeContinuation, TerminalResult) {
     with_hosted_terminal(step, |continuation, payload| {
         (*continuation, TerminalResult { returned: payload.returned, status: payload.status })
+    })
+}
+
+/// What this terminal holds, for the one delivery and retirement policy.
+unsafe fn hosted_terminal_shape(step: HostedTerminalStep) -> nt_user_host::terminal_delivery::TerminalShape {
+    with_hosted_terminal(step, |_, payload| nt_user_host::terminal_delivery::TerminalShape {
+        external_token: step.identity.external_token(),
+        callback_attached: payload.callback.is_some(),
+        hosted_return: matches!(payload.returned, NativeReturn::Hosted(_)),
     })
 }
 
@@ -1281,6 +1290,37 @@ unsafe fn deliver_mechanism_stage(
     !accepted
 }
 
+static EXTERNAL_RETIRE_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: KVM receipt for the shared action a terminal naming an external token retires with.
+fn trace_external_retire(
+    identity: TerminalIdentity,
+    pending: &PendingComponentDispatch,
+    action: Option<SharedReturn>,
+) {
+    let Some(token) = identity.external_token() else { return; };
+    if EXTERNAL_RETIRE_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[terminal-external-retire] lane=");
+    print_u64(u64::from(identity.lane().index)); print_str(b"/");
+    print_u64(identity.lane().generation);
+    print_str(b" token="); print_hex_u64(token);
+    print_str(b" pending=");
+    print_str(match pending {
+        PendingComponentDispatch::NestedRestore(_) => b"nested-restore",
+        PendingComponentDispatch::GuiCopyout(_) => b"gui-copyout",
+        PendingComponentDispatch::RootMaintenance(_) => b"root-maintenance",
+        _ => b"other",
+    });
+    print_str(b" action=");
+    print_str(match action {
+        Some(SharedReturn::Repark(_)) => b"repark",
+        Some(SharedReturn::ContinueAndRepark(_)) => b"continue-repark",
+        Some(SharedReturn::Complete) => b"complete",
+        None => b"none",
+    });
+    print_str(b"\n");
+}
+
 /// Retire one acknowledged terminal. Returns the rows retired, including the shared returns it
 /// published; the drain steps past this terminal either way.
 #[inline(never)]
@@ -1290,20 +1330,17 @@ unsafe fn retire_acknowledged(
 ) -> u64 {
     let HostedTerminalStep { identity, reply_object, phase, callback_owned } = step;
     let (continuation, payload) = hosted_terminal_result(step);
+    let shape = hosted_terminal_shape(step);
     let shared = {
         let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
         lanes.peer_route(identity.lane()).ok().flatten().and_then(|route| {
             let dispatch = lanes.active_dispatch_identity(identity.lane()).ok().flatten()?;
-            let action = if let Some(token) = identity.external_token() {
-                // A completed nested receive must first return its physical
-                // subcall. A newly yielded callback has no completed subcall here.
-                if matches!(continuation.pending,
-                    PendingComponentDispatch::NestedRestore(_))
-                    && matches!(payload.returned, NativeReturn::Hosted(_))
-                {
-                    SharedReturn::ContinueAndRepark(token)
-                } else {
-                    SharedReturn::Repark(token)
+            use nt_user_host::terminal_delivery::{external_return, ExternalReturn};
+            let action = if let Some(external) = external_return(shape) {
+                match external {
+                    ExternalReturn::Repark(token) => SharedReturn::Repark(token),
+                    ExternalReturn::ContinueAndRepark(token) =>
+                        SharedReturn::ContinueAndRepark(token),
                 }
             } else if !matches!(payload.returned, NativeReturn::Hosted(_)) {
                 return None;
@@ -1317,6 +1354,7 @@ unsafe fn retire_acknowledged(
             Some((route, dispatch, action))
         })
     };
+    trace_external_retire(identity, &continuation.pending, shared.map(|(_, _, action)| action));
     let is_shared = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .peer_route(identity.lane()).ok().flatten().is_some();
     if is_shared && shared.is_none() {
@@ -1406,8 +1444,10 @@ unsafe fn retire_acknowledged(
             return 0;
         }
     }
+    // #671: a GUI copyout completed inside a callback continues its subcall, then reparks.
     if matches!(continuation.pending, PendingComponentDispatch::GuiCopyout(_))
-        && (!matches!(shared, Some((_, _, SharedReturn::Complete | SharedReturn::Repark(_))))
+        && (!matches!(shared, Some((_, _, SharedReturn::Complete
+            | SharedReturn::ContinueAndRepark(_) | SharedReturn::Repark(_))))
             || !gui_ticket.is_some_and(|ticket|
                 win32k_glue::ordinary_gui_copyout_owner::can_retire_terminal(ticket, identity)))
     {
