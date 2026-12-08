@@ -605,8 +605,8 @@ impl NativeWorkerProbe {
         self.quarantined_connect_members.push(QuarantinedConnectMember {
             slot: member.index, job, wait, unposted,
         });
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        if COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
+        self.connect_quarantine_receipts += 1;
+        if self.connect_quarantine_receipts <= 8 {
             crate::print_str(b"[executor-turn-quarantine] slot=");
             crate::print_u64(member.index as u64);
             crate::print_str(b" turn=connect job=");
