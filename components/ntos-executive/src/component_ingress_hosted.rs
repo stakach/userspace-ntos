@@ -126,6 +126,7 @@ struct RootIngressOwner {
 
 /// Why `take_outer_boundary` could not hand over an acknowledged child's boundary. Every
 /// refusal keeps the child, parent, page and Reply with their owners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OuterBoundaryError {
     /// The selected Receive owns its child, but another exact dispatch holds the page.
     PageBusy(super::ReceivePageBlocker),
