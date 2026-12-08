@@ -41,6 +41,42 @@ unsafe fn admit_parked_turn_call(
     ControlFlow::Continue((ingress, request))
 }
 
+/// A root settlement that did not settle (#382 S2). A retained owner, an awaited local child
+/// or a retryable restore still holds its Reply and waits for its next root event, so the pass
+/// parks on that event and lets through only a Call the parked turn admits. No later provider
+/// enters in this pass. Blocked alone is a refusal: it stops the loop under `blocked`.
+#[track_caller]
+unsafe fn park_unsettled(
+    lp: &mut LoopState<'_>,
+    root_event_consumed: &mut bool,
+    request: Option<nt_syscall_abi::NativeSyscallRequest>,
+    settlement: ConnectPumpSettlement,
+    blocked: &'static [u8],
+) -> ControlFlow<Turn, Maintained> {
+    let nt_handler = &mut *lp.handler;
+    let park = match settlement {
+        ConnectPumpSettlement::Settled => unreachable!("a settled pass never parks"),
+        ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore =>
+            park_queued_callback_root_receive(
+                &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
+            ),
+        ConnectPumpSettlement::Retained => wait_retained_settlement(
+            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
+        ),
+        ConnectPumpSettlement::Blocked => {
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(blocked);
+            return ControlFlow::Break(Turn::Exit);
+        }
+    };
+    match park {
+        QueuedCallbackPark::Retry => unreachable!("a pass-level park never retries"),
+        QueuedCallbackPark::Turn(turn) => ControlFlow::Break(turn),
+        QueuedCallbackPark::Admit(turn) => admit_parked_turn_call(lp, request, turn),
+    }
+}
+
 /// `rescan` is a no-message selection pass for a parked turn whose poll found nothing (#382):
 /// `lp.msg` still holds the previous turn's event, which is treated as consumed throughout.
 #[inline(never)]
@@ -1078,13 +1114,14 @@ pub(super) unsafe fn maintain(
         // then resume only that exact retained pump before another provider can enter.
         let connect_settlement = settle_suspended_connect_pumps();
         trace_connect_root_checkpoint(2, Some(&connect_settlement));
-        if !matches!(connect_settlement, ConnectPumpSettlement::Settled) {
-            // A nonretryable restore or a claimed, orphaned, or blocked port parent still
-            // owns its Reply. No later provider may enter while that physical owner is held.
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"connect-pump-unsettled");
-            return ControlFlow::Break(Turn::Exit);
+        // A retained, awaited or retrying port parent still owns its Reply: no later provider
+        // enters while it is held, and the pass parks on its next event. Only Blocked stops.
+        match connect_settlement {
+            ConnectPumpSettlement::Settled => {}
+            other => return park_unsettled(
+                lp, &mut root_event_consumed, native_ingress_request, other,
+                b"connect-pump-unsettled",
+            ),
         }
         // A work-queue callback can outlive its invoking provider frame. Reconcile
         // its exact Reply before a fresh Hook source may enter native code.
@@ -1099,43 +1136,10 @@ pub(super) unsafe fn maintain(
                     return ControlFlow::Break(Turn::Exit);
                 }
             }
-            ConnectPumpSettlement::AwaitingLocalChild => {
-                match park_queued_callback_root_receive(
-                    &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, false,
-                ) {
-                    QueuedCallbackPark::Retry => unreachable!(),
-                    QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                        lp, native_ingress_request, turn),
-                };
-            }
-            ConnectPumpSettlement::RetryableRestore => {
-                match park_queued_callback_root_receive(
-                    &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, false,
-                ) {
-                    QueuedCallbackPark::Retry => unreachable!(),
-                    QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                        lp, native_ingress_request, turn),
-                };
-            }
-            // Retained waits for the next root event; only Blocked exits.
-            ConnectPumpSettlement::Retained => {
-                match wait_retained_settlement(
-                    &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, false,
-                ) {
-                    QueuedCallbackPark::Retry => unreachable!(),
-                    QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                        lp, native_ingress_request, turn),
-                };
-            }
-            ConnectPumpSettlement::Blocked => {
-                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                lp.exit.stop_ssn = 0;
-                lp.exit.record(b"queued-callback-unsettled");
-                return ControlFlow::Break(Turn::Exit);
-            }
+            other => return park_unsettled(
+                lp, &mut root_event_consumed, native_ingress_request, other,
+                b"queued-callback-unsettled",
+            ),
         }
         trace_connect_root_checkpoint(4, None);
         crate::driver_launch::redrive_hosted_hook_forward();
@@ -1154,13 +1158,14 @@ pub(super) unsafe fn maintain(
             }
             settle_suspended_file_pumps()
         };
-        if !matches!(hook_pump_settlement, ConnectPumpSettlement::Settled) {
-            // The exact Hook File owner still holds a physical Reply. Do not enter the
-            // next unrelated provider or publish a synthetic Hook completion.
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"file-pump-unsettled");
-            return ControlFlow::Break(Turn::Exit);
+        // The exact Hook File owner still holds a physical Reply. Do not enter the next
+        // unrelated provider or publish a synthetic Hook completion: park on its next event.
+        match hook_pump_settlement {
+            ConnectPumpSettlement::Settled => {}
+            other => return park_unsettled(
+                lp, &mut root_event_consumed, native_ingress_request, other,
+                b"file-pump-unsettled",
+            ),
         }
         crate::driver_launch::redrive_hosted_lower_pnp_forward(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_lower_file_forward(nt_handler as *mut _);
