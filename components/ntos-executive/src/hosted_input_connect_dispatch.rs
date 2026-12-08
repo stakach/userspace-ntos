@@ -64,6 +64,21 @@ pub(super) enum PortConnectPhase {
     Acknowledged,
 }
 
+impl PortConnectPhase {
+    /// The one map from a phase to the row's pump occupancy.
+    pub(super) const fn occupancy(self) -> hosted_connect_occupancy::ConnectPumpOccupancy {
+        use hosted_connect_occupancy::ConnectPumpOccupancy as Occupancy;
+        match self {
+            Self::PumpSuspended(_, _) => Occupancy::Suspended,
+            Self::PumpStepClaimed(_, _) => Occupancy::Claimed,
+            Self::PumpRestoreRetry(_, _) => Occupancy::RestoreRetry,
+            Self::PumpBlocked => Occupancy::Quarantined,
+            Self::Prepared | Self::Entered | Self::Rejected(_) | Self::AwaitingCompletion(_)
+            | Self::Terminal(_) | Self::Acknowledged => Occupancy::Absent,
+        }
+    }
+}
+
 /// The matching source `RetainedConnectWork`, reverse aliases, and callback thunk must remain
 /// owned by the caller throughout this object's lifetime. Dropping an outstanding packet never
 /// authorizes a second dispatch or frees the detached IRP's physical graph.

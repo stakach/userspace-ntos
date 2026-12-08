@@ -5,6 +5,7 @@
 //! return is never treated as completion, and neither the source nor port IRP can be replayed.
 
 use super::*;
+use super::hosted_connect_occupancy::ConnectPumpOccupancy;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -689,11 +690,7 @@ pub(super) fn unsettled_suspended_connect_pump() -> bool {
     if unsafe { !(*core::ptr::addr_of!(ORPHANED_CONNECT_PUMP_STEPS)).is_empty() } {
         return true;
     }
-    rows().iter().flatten().any(|work| matches!(work.port.phase(),
-        hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked))
+    rows().iter().flatten().any(|work| work.port.phase().occupancy().owns_root())
 }
 
 pub(crate) enum PortConnectPumpProgress {
@@ -801,14 +798,15 @@ unsafe fn observe_port_dispatch_result(
     work: &mut Work,
     phase: Result<hosted_input_connect_dispatch::PortConnectPhase, nt_status::NtStatus>,
 ) -> bool {
-    if matches!(phase, Ok(hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _)
-        | hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _))) {
-        return false;
-    }
-    if matches!(phase, Ok(hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked)) {
-        work.blocked = true;
-        return false;
+    // A row still holding its pump has not returned: its source Reply stays unissued.
+    match phase.map(hosted_input_connect_dispatch::PortConnectPhase::occupancy) {
+        Ok(ConnectPumpOccupancy::Suspended | ConnectPumpOccupancy::Claimed
+            | ConnectPumpOccupancy::RestoreRetry) => return false,
+        Ok(ConnectPumpOccupancy::Quarantined) => {
+            work.blocked = true;
+            return false;
+        }
+        Ok(ConnectPumpOccupancy::Absent) | Err(_) => {}
     }
     let (phase_kind, phase_detail) = match phase {
         Ok(hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(irp)) => (1, irp.0),
@@ -1110,12 +1108,7 @@ impl Work {
     fn nested_ready(&self) -> bool {
         // A parked provider parent cannot be its own child. Its source Reply is still held,
         // and redriving this Work before native receive resumes makes no progress.
-        if matches!(self.port.phase(),
-            hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _)
-            | hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _)
-            | hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _)
-            | hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked)
-        {
+        if self.port.phase().occupancy().occupies_lane() {
             return false;
         }
         let active = !self.blocked && !self.port_acknowledged;

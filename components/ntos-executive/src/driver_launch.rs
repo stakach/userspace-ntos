@@ -86,6 +86,8 @@ mod hosted_connect_capture;
 mod hosted_connect_work;
 #[path = "hosted_connect_live.rs"]
 mod hosted_connect_live;
+#[path = "hosted_connect_occupancy.rs"]
+mod hosted_connect_occupancy;
 pub(crate) use hosted_connect_live::{ParkedConnect, PendingConnectSubmit, SubmitRun};
 #[path = "hosted_class_callback_lane.rs"]
 mod hosted_class_callback_lane;
