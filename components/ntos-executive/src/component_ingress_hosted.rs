@@ -2163,6 +2163,11 @@ pub(crate) unsafe fn witness_delivered_call(caller: Binding) -> Option<Delivered
     })
 }
 
+/// Witness the delivered Call of the thread `badge` admits, before a handback of it.
+pub(crate) unsafe fn witness_delivered_badge(badge: u64) -> Option<DeliveredCallWitness> {
+    witness_delivered_call(crate::service_sec_image::hosted_ingress_binding(badge)?)
+}
+
 /// After a refused action: true only if root still holds the same Reply object, in use, and
 /// the witnessed Call's row is untouched. The refusal's error kind is not evidence.
 pub(crate) unsafe fn delivered_call_left_untouched(witness: &DeliveredCallWitness) -> bool {

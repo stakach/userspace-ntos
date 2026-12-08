@@ -147,7 +147,16 @@ impl LoopState<'_> {
                 let _ = crate::spawn_hosts::pump_handle_executive_event_badge(lp.msg.badge);
             }
             PendingChildArrival::ReturnUnrelated => {
+                let witness = runtime::witness_delivered_badge(lp.msg.badge);
                 if runtime::defer_hosted_delivery(reply, lp.msg.badge).is_err() {
+                    // #382 S4e: only a Call the refusal provably left untouched is rejected.
+                    let untouched = witness.is_some_and(|witness|
+                        runtime::delivered_call_left_untouched(&witness));
+                    trace_handback_refusal(b"receive-child-unrelated-defer", lp.msg.badge,
+                        untouched);
+                    if untouched {
+                        return ControlFlow::Break(lp.reject_hosted_ingress());
+                    }
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"receive-child-unrelated-defer");
@@ -176,6 +185,24 @@ impl LoopState<'_> {
         let lp = self;
         reject_hosted_ingress(&mut lp.ingress, &mut *lp.handler, &mut lp.exit, &mut lp.msg)
     }
+}
+
+/// Bounded by the Calls refused: an untouched Call is rejected once, and any other refusal
+/// stops the loop.
+fn trace_handback_refusal(reason: &[u8], badge: u64, untouched: bool) {
+    print_str(b"[ingress-handback-refused] reason=");
+    print_str(reason);
+    print_str(b" badge=");
+    print_u64(badge);
+    print_str(if untouched { b" call=untouched action=reject\n" }
+        else { b" call=partial action=stop\n" });
+}
+
+/// Name why a held owner's current delivery cannot be returned; the loop stops after it.
+fn trace_ingress_owner_refusal(cause: &[u8]) {
+    print_str(b"[retained-settlement-ingress-owner] cause=");
+    print_str(cause);
+    print_str(b"\n");
 }
 
 /// Reject the current hosted Call: stop and cancel its caller, then receive the next message.
@@ -708,6 +735,7 @@ pub(super) unsafe fn wait_retained_settlement(
         // receive over it would replace that physical delivery.
         use crate::spawn_hosts::shared_ingress::owner::runtime::{
             current_unexecuted_hosted_delivery, defer_hosted_delivery_for_held_owner,
+            delivered_call_left_untouched, witness_delivered_badge,
             CurrentUnexecutedHostedDelivery as Delivery,
         };
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
@@ -727,7 +755,18 @@ pub(super) unsafe fn wait_retained_settlement(
                     nt_driver_start::ParkedTurnCall::Admit =>
                         return QueuedCallbackPark::Admit(permit.owner()),
                     nt_driver_start::ParkedTurnCall::Defer => {
+                        let witness = witness_delivered_badge(msg.badge);
                         if defer_hosted_delivery_for_held_owner(reply, msg.badge, &permit).is_err() {
+                            // #382 S4e: only a Call the refusal provably left untouched is
+                            // rejected; the held owner keeps settling.
+                            let untouched = witness.is_some_and(|witness|
+                                delivered_call_left_untouched(&witness));
+                            trace_handback_refusal(b"retained-settlement-ingress-defer",
+                                msg.badge, untouched);
+                            if untouched {
+                                return QueuedCallbackPark::Turn(
+                                    reject_hosted_ingress(ingress, nt_handler, exit, msg));
+                            }
                             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                             exit.stop_ssn = 0;
                             exit.record(b"retained-settlement-ingress-defer");
@@ -739,6 +778,12 @@ pub(super) unsafe fn wait_retained_settlement(
             }
             Delivery::None => {}
             Delivery::ChangedReply | Delivery::Refused => {
+                // No handback was tried, so no untouched-Call proof exists: a missing,
+                // unparkable, rebound or duplicated Call stays with its owner (#382 S4e).
+                trace_ingress_owner_refusal(match delivery {
+                    Delivery::ChangedReply => b"changed-reply",
+                    _ => b"refused",
+                });
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 exit.stop_ssn = 0;
                 exit.record(b"retained-settlement-ingress-owner");
