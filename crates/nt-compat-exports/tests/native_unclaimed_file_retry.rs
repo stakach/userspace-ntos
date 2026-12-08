@@ -31,10 +31,18 @@ fn unclaimed_retryable_file_pump_is_driven_without_a_new_child() {
         .split_once("\n}\n\n/// Counts dispatches")
         .expect("File row authority boundary")
         .0;
+    let fences = OWNERS
+        .split_once("\nfn pump_occupies(")
+        .expect("native Hook row occupancy")
+        .1
+        .split_once("\npub(super) fn generic_file_pump_unsettled_after(")
+        .expect("Hook row fence boundary")
+        .0;
     assert!(!selector.contains("drive_one_nested_file_child_step"),
         "a no-child retry must not select or replay a nested child");
     let source = format!(
-        "{SUPPORT}\nimpl Row {{{row_authority}\n}}\nmod native {{\nuse super::*;\n\
+        "{SUPPORT}\nimpl Row {{{row_authority}\n}}\nfn pump_occupies({fences}\n\
+         mod native {{\nuse super::*;\n\
          pub(super) unsafe fn redrive_retryable_generic_file_pump_after({selector}\n}}\n{CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(

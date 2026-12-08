@@ -1509,12 +1509,20 @@ pub(super) fn generic_file_owner_high_water() -> u64 {
     unsafe { NEXT_ID.saturating_sub(1) }
 }
 
+/// A Hook File row that holds its place in the root's pump stack: its pump is suspended, its
+/// terminal returned unobserved, or it is blocked. Every older row is nested below it.
+fn pump_occupies(owner: &Row) -> bool {
+    owner.hook_pump.is_some()
+        && matches!(owner.flight, Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked)
+}
+
+/// A newer occupied Hook File row, or a pump orphaned above it, is nested above row `id`.
+fn newer_pump_fences(id: u64) -> bool {
+    generic_orphan_after(id) || rows().iter().any(|inner| inner.id > id && pump_occupies(inner))
+}
+
 pub(super) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
-    generic_orphan_after(floor) || rows().iter().any(|owner| {
-        owner.id > floor && owner.hook_pump.is_some()
-            && matches!(owner.flight,
-                Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked)
-    })
+    newer_pump_fences(floor)
 }
 
 pub(super) fn generic_file_pump_unsettled() -> bool {
@@ -1533,9 +1541,7 @@ pub(super) fn claim_suspended_generic_file_pump_after(
     let orphaned = generic_orphan_after(floor);
     let reserved = !orphaned && generic_orphans().try_reserve(1).is_ok();
     let index = rows().iter().enumerate()
-        .filter(|(_, owner)| owner.id > floor && owner.hook_pump.is_some()
-            && matches!(owner.flight,
-                Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked))
+        .filter(|(_, owner)| owner.id > floor && pump_occupies(owner))
         .max_by_key(|(_, owner)| owner.id).map(|(index, _)| index);
     let Some(index) = index else {
         trace_generic_file_no_candidate();
@@ -1746,12 +1752,7 @@ pub(super) unsafe fn redrive_recorded_generic_file_pump(
             if pump.invocation.key() == selector.key
                 && pump.continuation.retry_without_new_child()));
     if !recorded { return GenericFilePumpDrive::Blocked; }
-    if generic_orphan_after(selector.row_id)
-        || rows().iter().any(|owner| owner.id > selector.row_id
-        && owner.hook_pump.is_some()
-        && matches!(owner.flight,
-            Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked))
-    {
+    if newer_pump_fences(selector.row_id) {
         return GenericFilePumpDrive::Yielded;
     }
     trace_generic_file_resume(2, selector);
@@ -1785,11 +1786,7 @@ pub(super) fn recorded_suspended_generic_file_pump_after(
         if owner.id <= floor || owner.flight != Flight::PumpSuspended
             || !owner.hook_pump_claimed || owner.recorded_generic_child_ran.is_none()
             || !owner.authorities.iter().all(|authority| authority.live())
-            || generic_orphan_after(owner.id)
-            || rows().iter().any(|inner| inner.id > owner.id
-                && inner.hook_pump.is_some()
-                && matches!(inner.flight,
-                    Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked))
+            || newer_pump_fences(owner.id)
             || !matches!(owner.payload.as_ref(), Some(Payload::PumpSuspended(pump))
                 if pump.invocation.key() == identity.current_key
                     && pump.continuation.retry_without_new_child()
@@ -1815,11 +1812,7 @@ pub(super) unsafe fn redrive_retryable_generic_file_pump_after(
         if owner.id <= floor || owner.flight != Flight::PumpSuspended
             || owner.primary_device != Some(identity.device)
             || !owner.live_route()
-            || generic_orphan_after(owner.id)
-            || rows().iter().any(|inner| inner.id > owner.id
-                && inner.hook_pump.is_some()
-                && matches!(inner.flight,
-                    Flight::PumpSuspended | Flight::PumpReturned | Flight::Blocked))
+            || newer_pump_fences(owner.id)
             || !matches!(owner.payload.as_ref(), Some(Payload::PumpSuspended(pump))
                 if pump.invocation.key() == identity.current_key
                     && pump.continuation.retry_without_new_child()
