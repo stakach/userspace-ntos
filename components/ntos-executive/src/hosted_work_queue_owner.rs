@@ -60,6 +60,13 @@ enum QuarantineCause {
     ChildIndeterminate,
     /// The returned callback's terminal was refused (#652).
     Terminal(TerminalRefusal),
+    /// The callback stopped on a live wait of its own (a service wait parked inside a File
+    /// dispatch it issued) that the queue owner cannot follow: it has no child identity to be
+    /// selected by (#382 S3a; resuming it is #714).
+    AwaitingOwnWake,
+    /// The callback stopped on a continuation the queue owner can never drive again: no child
+    /// to run, no retry to take, or no child identity to select it by (#382 S3a).
+    Unresumable,
 }
 
 /// The local checks a returned callback's terminal must pass before its queue claim retires.
@@ -92,11 +99,26 @@ enum TerminalRefusal {
 }
 
 impl QuarantineCause {
+    /// Why the root can never drive `pump` again, or `None` while it can (#382 S3a). The root
+    /// selects a parked pump only by its child identity, then runs its child or retries it.
+    fn undrivable(pump: &component_scheduler::HostedPumpRestore) -> Option<Self> {
+        let child = matches!(pump, component_scheduler::HostedPumpRestore::ChildWorkReady { .. });
+        if pump.child_work_identity().is_some() && (child || pump.retryable_continuation()) {
+            None
+        } else if pump.awaiting_own_wake() || pump.retryable_continuation() {
+            Some(Self::AwaitingOwnWake)
+        } else {
+            Some(Self::Unresumable)
+        }
+    }
+
     /// Exhaustive, with no default arm: a new refusal must be named before it can be built.
     fn name(self) -> &'static [u8] {
         use HostedWorkQueueAdmissionError as Ring;
         match self {
             Self::ChildIndeterminate => b"child-indeterminate",
+            Self::AwaitingOwnWake => b"awaiting-own-wake",
+            Self::Unresumable => b"unresumable",
             Self::Terminal(refusal) => match refusal {
                 TerminalRefusal::InstanceGone => b"instance-gone",
                 TerminalRefusal::PhysicalUnbound => b"physical-unbound",
@@ -644,6 +666,10 @@ unsafe fn retain_result(
     if matches!(pump, component_scheduler::HostedPumpRestore::ChildWorkQuarantined { .. }) {
         return quarantine(selector, pump, QuarantineCause::ChildIndeterminate);
     }
+    // Put back Parked, a pump the root can never select or drive would own the root for good.
+    if let Some(cause) = QuarantineCause::undrivable(&pump) {
+        return quarantine(selector, pump, cause);
+    }
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
         .get_mut(selector.claim.index).and_then(Option::as_mut)
     {
@@ -651,8 +677,7 @@ unsafe fn retain_result(
             let progress = match &pump {
                 component_scheduler::HostedPumpRestore::ChildWorkReady { .. } =>
                     QueuedCallbackProgress::NeedsChild,
-                pump if pump.retryable_continuation() => QueuedCallbackProgress::PendingRestore,
-                _ => QueuedCallbackProgress::Blocked,
+                _ => QueuedCallbackProgress::PendingRestore,
             };
             match row.continuation.settle_resume(pump) {
                 Ok(()) => return progress,

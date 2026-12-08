@@ -211,7 +211,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 5 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 7 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -289,13 +289,28 @@ pub mod component_scheduler {
         Restored(PumpResult),
         ChildWorkReady { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
         ChildWorkQuarantined { reply: u64, parent: Box<u64> },
+        /// A File dispatch the callback issued parked a service wait (#420): no child identity.
+        ParkedDispatchWait { ready: bool, reply: u64, parent: Box<u64> },
+        /// A child continuation whose retry is fenced for good: an identity, never retryable.
+        ChildWorkUnretryable { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
     }
     impl HostedPumpRestore {
         pub fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
-            match self { Self::ChildWorkReady { identity, .. } => Some(*identity), _ => None }
+            match self {
+                Self::ChildWorkReady { identity, .. }
+                | Self::ChildWorkUnretryable { identity, .. } => Some(*identity),
+                _ => None,
+            }
         }
-        pub fn retryable_continuation(&self) -> bool { false }
+        pub fn retryable_continuation(&self) -> bool {
+            matches!(self, Self::ParkedDispatchWait { ready: true, .. })
+        }
+        pub fn awaiting_own_wake(&self) -> bool {
+            matches!(self, Self::ParkedDispatchWait { ready: false, .. })
+        }
     }
+    /// What the next resume stops with instead of returning, when a case scripts it.
+    pub static NEXT_STOP: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
     pub static RESUMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// The production decision: an Indeterminate step quarantines the CONNECT parent and
@@ -310,6 +325,18 @@ pub mod component_scheduler {
         if step.indeterminate {
             crate::log("connect-parent-quarantined");
             return Ok(HostedPumpRestore::ChildWorkQuarantined { reply: identity.reply_cap, parent });
+        }
+        match NEXT_STOP.lock().unwrap().take() {
+            Some("dispatch-wait") => return Ok(HostedPumpRestore::ParkedDispatchWait {
+                ready: false, reply: identity.reply_cap, parent,
+            }),
+            Some("woken-dispatch-wait") => return Ok(HostedPumpRestore::ParkedDispatchWait {
+                ready: true, reply: identity.reply_cap, parent,
+            }),
+            Some("unretryable") =>
+                return Ok(HostedPumpRestore::ChildWorkUnretryable { identity, parent }),
+            Some(other) => panic!("unscripted stop {other}"),
+            None => {}
         }
         Ok(HostedPumpRestore::Restored(PumpResult { reply_cap: identity.reply_cap, completed: true }))
     }
@@ -464,6 +491,7 @@ fn reset() {
     local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
+    *component_scheduler::NEXT_STOP.lock().unwrap() = None;
 }
 
 fn settled(settlement: ConnectPumpSettlement) -> &'static str {
@@ -668,6 +696,44 @@ fn an_unbound_terminal_quarantines_before_any_ack() {
         refused_terminal_quarantines("physical-unbound",
             || PHYSICAL_BOUND.store(false, Ordering::Relaxed));
     }
+}
+
+/// #382 S3a: a resumed callback that stops on a pump the queue owner can never drive again
+/// (no child to run and no retry to take, or no child identity to select it by) used to be put
+/// back Parked and reported Blocked, which stopped the service loop. It is quarantined in its
+/// row, named, and the root keeps serving.
+unsafe fn undrivable_resume_quarantines(stop: &'static str, cause: &str) {
+    let selector = park(Q, 79);
+    *component_scheduler::NEXT_STOP.lock().unwrap() = Some(stop);
+    assert_eq!(settled(settle_queued_callbacks()), "settled", "{stop}: the row is local");
+    let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+    assert!(selector.claim.owns(row) && row.claim.entered(), "{stop}: never ACKed");
+    match &row.continuation {
+        QueuedCallbackContinuation::Quarantined { witness, .. } =>
+            assert_eq!(*witness, selector.physical, "{stop}"),
+        other => panic!("{stop}: row not quarantined: {other:?}"),
+    }
+    assert!(!unsettled_queued_callback(), "{stop}: the row no longer owns the root");
+    assert!(queued_callback_root_action().is_none(), "{stop}");
+    let out = OUT.lock().unwrap().clone();
+    assert!(out.contains(&format!(" cause={cause}\n")), "{stop}: {out}");
+    assert_eq!(out.matches("[queued-callback-quarantine]").count(), 1, "{out}");
+}
+
+#[test]
+fn a_callback_stopped_on_its_own_service_wait_quarantines_as_awaiting_own_wake() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for stop in ["dispatch-wait", "woken-dispatch-wait"] {
+        reset();
+        unsafe { undrivable_resume_quarantines(stop, "awaiting-own-wake"); }
+    }
+}
+
+#[test]
+fn a_callback_stopped_on_an_unretryable_continuation_quarantines_as_unresumable() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe { undrivable_resume_quarantines("unretryable", "unresumable"); }
 }
 
 unsafe fn queued_callback_root_watch_present_for(selector: QueuedCallbackSelector) -> bool {
