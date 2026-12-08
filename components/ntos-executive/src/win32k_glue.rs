@@ -50,9 +50,11 @@ pub(crate) use pending_dispatch::{
     SuspendedPumpSnapshot,
     restore_shared_resume_snapshot_effect, SharedResumeRestoreEffect, SharedResumeSnapshot,
     take_pending_lpc_wait_dispatch, take_pending_provider_wait_dispatch,
-    pending_yield_observation, fence_pending_yield,
+    pending_yield_observation, fence_pending_yield, peek_pending_yield_client,
+    pending_owner_epoch, advance_pending_owner_epoch,
     restore_pending_lpc_wait_dispatch, restore_pending_provider_wait_dispatch,
     LpcWaitPumpCompletion,
+    GuiCopyoutResult,
     PendingLpcWaitDispatch, PendingProviderWaitDispatch, ProviderWaitPumpCompletion, ProviderWaitResume,
     PendingReceiveDispatch, ReceiveYield, take_pending_receive_dispatch,
     restore_pending_receive_dispatch,
@@ -5213,9 +5215,10 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
     let mut pump = crate::spawn_hosts::component_pump_resume_provider_wait(&channel);
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
-    // #671: an ordinary GUI copyout keeps its exact page until the GUI copyout owner has
-    // captured it, as the initial dispatch does; the owner then parks the page.
-    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending && !pending.nested_user_callback;
+    // #671: a GUI copyout keeps its exact page until the GUI copyout owner has captured it,
+    // as the initial dispatch does; the owner then parks the page. A nested frame keeps its
+    // callback context through the owner's resumed origin.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;
     if !gui_owned {
         settle_pump_page(pending.dispatch, pending.client, &pump, b"provider-wait-resume");
     }
@@ -5335,17 +5338,15 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         ResumePumpPause::Completed => complete_resumed_dispatch(pending.dispatch, client,
             pending.nested_user_callback, pending.arg_snapshot_len, pending.arg_snapshot, pump),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
         retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined
-            | ResumePumpPause::GuiCopyoutPending) => {
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ProviderWaitResume::PauseRetained(retained, pump, channel);
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
         // pump and Reply stay retained for good. This is the wall's owner.
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::GuiCopyoutPending =>
             unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ProviderWaitResume::PauseRetained(wall, pump, channel);
@@ -5420,12 +5421,14 @@ unsafe fn complete_resumed_dispatch(
 
 /// Classify a genuine ordinary GUI copyout receive-half return using the same typed wait and
 /// terminal owners as provider resumes. The caller retains the returned pump until one of those
-/// owners accepts it; a shape without an existing transfer remains fenced in its GUI row.
+/// owners accepts it; a pause with no wait owner stays in its GUI row, raw (#671).
 pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
     snapshot: SuspendedPumpSnapshot,
     mut pump: crate::spawn_hosts::PumpResult,
     service_wait: bool,
-) -> ProviderWaitPumpCompletion {
+    nested_user_callback: bool,
+) -> GuiCopyoutResult {
+    use nt_user_host::pump_pause::PumpPause;
     let dispatch = snapshot.dispatch;
     let client = snapshot.client;
     pump.dispatch_return = capture_win32k_dispatch_return(
@@ -5438,56 +5441,87 @@ pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
         settle_pump_page(dispatch, client, &pump, b"ordinary-gui-copyout");
     }
     retire_win32k_on_wall(&pump);
-    if let Some(yielded) = pump.receive_yield() {
-        return ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, shared_resume: yielded.shared_resume, ..snapshot
-            },
-        });
-    }
-    if let Some(yielded) = pump.service_wait_yield {
-        return ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
-            direct_page_restore: DirectSourcePageRestore::None,
-            yielded,
-            snapshot: SuspendedPumpSnapshot {
-                pump, shared_resume: capture_shared_resume_snapshot(dispatch, client), ..snapshot
-            },
-        });
-    }
-    if pump.provider_wait_suspended() {
-        let Some(request) = pump.provider_wait_request else {
-            return ProviderWaitPumpCompletion::Failed(nt_process::STATUS_UNSUCCESSFUL as i32);
-        };
-        return ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
-            request, dispatch, client,
-            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
-            nested_user_callback: false,
-            arg_snapshot_len: snapshot.arg_snapshot_len,
-            arg_snapshot: snapshot.arg_snapshot,
-        });
-    }
-    if pump.lpc_wait_suspended {
-        let Some(request) = win32k_subsystem::capture_lpc_wait_request() else {
-            return ProviderWaitPumpCompletion::Failed(nt_process::STATUS_INVALID_PARAMETER as i32);
-        };
-        return ProviderWaitPumpCompletion::LpcReparked(PendingLpcWaitDispatch {
-            request, dispatch, client,
-            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
-            nested_user_callback: false,
-            arg_snapshot_len: snapshot.arg_snapshot_len,
-            arg_snapshot: snapshot.arg_snapshot,
-        });
-    }
-    if pump.callback_suspended {
-        return ProviderWaitPumpCompletion::UserCallbackSuspended;
-    }
-    if !pump.completed {
-        return ProviderWaitPumpCompletion::Failed(pump.status);
-    }
-    complete_resumed_dispatch(
-        dispatch, client, false, snapshot.arg_snapshot_len, snapshot.arg_snapshot, pump,
-    )
+    let completion = match pump.pause() {
+        PumpPause::Receive => {
+            let yielded = pump.receive_yield().expect("classified Receive");
+            ProviderWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, shared_resume: yielded.shared_resume, ..snapshot
+                },
+            })
+        }
+        PumpPause::ServiceWait => {
+            let yielded = pump.service_wait_yield.expect("classified service wait");
+            ProviderWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+                direct_page_restore: DirectSourcePageRestore::None,
+                yielded,
+                snapshot: SuspendedPumpSnapshot {
+                    pump, shared_resume: capture_shared_resume_snapshot(dispatch, client),
+                    ..snapshot
+                },
+            })
+        }
+        PumpPause::ProviderWait => {
+            let request = pump.provider_wait_request.expect("classified provider wait");
+            ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
+                request, dispatch, client,
+                shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+                nested_user_callback,
+                arg_snapshot_len: snapshot.arg_snapshot_len,
+                arg_snapshot: snapshot.arg_snapshot,
+            })
+        }
+        PumpPause::LpcWait => match win32k_subsystem::capture_lpc_wait_request() {
+            Some(request) => ProviderWaitPumpCompletion::LpcReparked(PendingLpcWaitDispatch {
+                request, dispatch, client,
+                shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+                nested_user_callback,
+                arg_snapshot_len: snapshot.arg_snapshot_len,
+                arg_snapshot: snapshot.arg_snapshot,
+            }),
+            None => ProviderWaitPumpCompletion::Failed(
+                nt_process::STATUS_INVALID_PARAMETER as i32,
+            ),
+        },
+        PumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
+        PumpPause::Completed => complete_resumed_dispatch(
+            dispatch, client, nested_user_callback, snapshot.arg_snapshot_len,
+            snapshot.arg_snapshot, pump,
+        ),
+        // No wait owner exists here for these: root ingress (#676), the nested kinds (#628),
+        // a deferred service or refused capture with no request to repark, and a wall whose
+        // Reply delivery is unknown. A further GUI copyout is continued by the owner before
+        // classification, and a Win32k channel never yields to the scheduler.
+        retained @ (PumpPause::CaptureRefused | PumpPause::RootIngress
+            | PumpPause::RootMaintenance | PumpPause::NestedRestore
+            | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
+            | PumpPause::NestedRestoreQuarantined | PumpPause::Scheduler
+            | PumpPause::ServiceDeferred | PumpPause::GuiCopyoutReply
+            | PumpPause::GuiCopyoutPending | PumpPause::Wall) => {
+            trace_gui_copyout_result_pause(retained, dispatch, service_wait, nested_user_callback);
+            return GuiCopyoutResult::PauseRetained(retained);
+        }
+    };
+    GuiCopyoutResult::Pump(completion)
+}
+
+static GUI_COPYOUT_RESULT_PAUSE_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: KVM receipt naming the pause a GUI copyout's returned pump retained; bounded.
+fn trace_gui_copyout_result_pause(
+    pause: nt_user_host::pump_pause::PumpPause, dispatch: UserCallbackDispatchContext,
+    service_wait: bool, nested_user_callback: bool,
+) {
+    if GUI_COPYOUT_RESULT_PAUSE_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[gui-copyout-result-pause] kind=");
+    print_str(pause.name().as_bytes());
+    print_str(b" lane="); print_u64(u64::from(dispatch.lane.index));
+    print_str(b"/"); print_u64(dispatch.lane.generation);
+    print_str(b" dispatch="); print_u64(dispatch.dispatch_id);
+    print_str(b" service-wait="); print_u64(service_wait as u64);
+    print_str(b" nested="); print_u64(nested_user_callback as u64);
+    print_str(b"\n");
 }
 
 /// #671: a resumed frame's ordinary GUI copyout. As the initial dispatch does, the owner
@@ -5498,12 +5532,14 @@ pub(crate) unsafe fn retain_resumed_gui_copyout(
     channel: crate::spawn_hosts::PumpChannel,
     dispatch: UserCallbackDispatchContext,
     client: Win32kClientContext,
+    callback_token: Option<u64>,
     arg_snapshot_len: u32,
     arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
     origin: ordinary_gui_copyout_owner::ResumedOrigin,
 ) -> bool {
     let retained = ordinary_gui_copyout_owner::retain_resumed(
-        ticket, pump, channel, dispatch, client, arg_snapshot_len, arg_snapshot, origin,
+        ticket, pump, channel, dispatch, client, callback_token, arg_snapshot_len, arg_snapshot,
+        origin,
     );
     settle_pump_page(dispatch, client, &pump, b"resumed-gui-copyout");
     retained
@@ -5607,9 +5643,10 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
     let mut pump = crate::spawn_hosts::component_pump_resume_lpc_wait(&channel);
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
-    // #671: an ordinary GUI copyout keeps its exact page until the GUI copyout owner has
-    // captured it, as the initial dispatch does; the owner then parks the page.
-    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending && !pending.nested_user_callback;
+    // #671: a GUI copyout keeps its exact page until the GUI copyout owner has captured it,
+    // as the initial dispatch does; the owner then parks the page. A nested frame keeps its
+    // callback context through the owner's resumed origin.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;
     if !gui_owned {
         settle_pump_page(pending.dispatch, pending.client, &pump, b"lpc-wait-resume");
     }
@@ -5697,17 +5734,15 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
         ResumePumpPause::Callback => return LpcWaitPumpCompletion::UserCallbackSuspended,
         ResumePumpPause::Completed => {}
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
         retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined
-            | ResumePumpPause::GuiCopyoutPending) => {
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return LpcWaitPumpCompletion::PauseRetained(retained, pump, channel);
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
         // pump and Reply stay retained for good. This is the wall's owner.
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::GuiCopyoutPending =>
             unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return LpcWaitPumpCompletion::PauseRetained(wall, pump, channel);
@@ -8303,6 +8338,7 @@ unsafe fn publish_initial_receive(
             client, callback_token: None, arg_snapshot_len, arg_snapshot,
         },
     }));
+    advance_pending_owner_epoch();
 }
 
 #[inline(never)]
@@ -8352,6 +8388,7 @@ unsafe fn publish_initial_service_wait(
                 client, callback_token, arg_snapshot_len, arg_snapshot,
             },
         }));
+    advance_pending_owner_epoch();
 }
 
 #[inline(never)]
@@ -9042,6 +9079,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
                 }),
             );
             PROVIDER_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+            advance_pending_owner_epoch();
         }
         PumpPause::LpcWait => {
             let Some(request) = win32k_subsystem::capture_lpc_wait_request() else {
@@ -9074,6 +9112,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
                 }),
             );
             LPC_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+            advance_pending_owner_epoch();
         }
         // GUI copyout owners are published by the copyout path itself; the rest publish nothing.
         PumpPause::Completed | PumpPause::CaptureRefused | PumpPause::ServiceDeferred

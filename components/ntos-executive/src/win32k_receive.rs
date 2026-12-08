@@ -118,6 +118,9 @@ pub(crate) enum ReceivePumpCompletion {
     /// A pause whose owner is not implemented yet (#676, #628), retained raw.
     PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel, crate::service_sec_image::GuiCallbackTransfer),
+    /// #671: an ordinary GUI copyout whose page is still unsettled; the GUI owner captures it.
+    GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
+        crate::service_sec_image::GuiCallbackTransfer),
     Deferred(runtime::ReceiveSettlementBoundary),
     /// Physical parent or page restoration has an uncertain effect; exact owners remain fenced.
     Fenced,
@@ -1725,10 +1728,18 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             ), callback_transfer)
         }
     };
-    settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
-        b"receive-resume");
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
+    // #671: the receive parent row was taken before this pump, so the frame is a plain
+    // Resuming frame. Its GUI copyout keeps the exact page until the GUI owner captures it.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;
+    if !gui_owned {
+        settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
+            b"receive-resume");
+    }
+    if gui_owned {
+        return ReceivePumpCompletion::GuiCopyoutPending(pump, channel, callback_transfer);
+    }
     match pause {
         ResumePumpPause::CaptureRefused => {
             return ReceivePumpCompletion::CaptureRefused(*pending, pump, channel, callback_transfer);
@@ -1802,23 +1813,22 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             pump,
         ),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
         retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined
-            | ResumePumpPause::GuiCopyoutPending) => {
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ReceivePumpCompletion::PauseRetained(retained, pump, channel, callback_transfer);
         }
-        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
-        // pump and Reply stay retained for good. This is the wall's owner.
         // A deferred service has no labelled request to repark; its raw pump and Reply stay
         // retained for good.
         deferred @ ResumePumpPause::ServiceDeferred => {
             return ReceivePumpCompletion::PauseRetained(deferred, pump, channel, callback_transfer);
         }
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive
+            | ResumePumpPause::GuiCopyoutPending =>
             unreachable!("an early resumed pause reached the classified match"),
+        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
+        // pump and Reply stay retained for good. This is the wall's owner.
         wall @ ResumePumpPause::Wall => {
             return ReceivePumpCompletion::PauseRetained(wall, pump, channel, callback_transfer);
         }
@@ -1963,10 +1973,10 @@ unsafe fn classify_resumed_service_wait(
 ) -> ServiceWaitPumpCompletion {
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
-    // #671: an ordinary GUI copyout keeps its exact page until the GUI copyout owner has
-    // captured it, as the initial dispatch does; the owner then parks the page.
-    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending
-        && pending.snapshot.callback_token.is_none();
+    // #671: a GUI copyout keeps its exact page until the GUI copyout owner has captured it,
+    // as the initial dispatch does; the owner then parks the page. A nested frame keeps its
+    // callback context through the owner's resumed origin.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;
     if !gui_owned {
         settle_service_wait_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
             b"service-wait-resume");
@@ -2057,11 +2067,9 @@ unsafe fn classify_resumed_service_wait(
             pump,
         ),
         // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
         retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined
-            | ResumePumpPause::GuiCopyoutPending) => {
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ServiceWaitPumpCompletion::PauseRetained(retained, pump, channel);
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
@@ -2072,7 +2080,8 @@ unsafe fn classify_resumed_service_wait(
             return ServiceWaitPumpCompletion::PauseRetained(deferred, pump, channel);
         }
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive
+            | ResumePumpPause::GuiCopyoutPending =>
             unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ServiceWaitPumpCompletion::PauseRetained(wall, pump, channel);

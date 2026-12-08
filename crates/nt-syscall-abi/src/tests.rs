@@ -1,6 +1,8 @@
 //! Host tests for the shared SSN ABI table.
 
 use super::*;
+extern crate std;
+use std::{vec, vec::Vec};
 
 #[test]
 fn native_request_preserves_full_wire_info_across_unknown_syscall_relabel() {
@@ -712,4 +714,60 @@ fn native_alpc_impersonation_routes_from_its_released_number() {
         exact_argc_of("NtAlpcImpersonateClientOfPort").map(usize::from)
     );
     assert_eq!(ssn_of("ZwAlpcImpersonateClientOfPort").map(u64::from), Some(ssn));
+}
+
+/// A delivered Call as its ingress row holds it: wire info and every word.
+struct DeliveredCall {
+    info: u64,
+    words: Vec<u64>,
+}
+
+impl DeliveredCall {
+    fn new(args: &[u64]) -> Self {
+        let ssn = ssn_of("NtCreateSymbolicLinkObject").unwrap() as u64;
+        let mut words = vec![ssn, 0x7000];
+        words.extend_from_slice(args);
+        Self { info: native_syscall_message_info(args.len() as u8), words }
+    }
+
+    fn request(&self) -> NativeSyscallRequest {
+        let registers = core::array::from_fn(|index| self.words.get(index).copied().unwrap_or(0));
+        NativeSyscallRequest::capture(self.info, registers, |index| self.words[index]).unwrap()
+    }
+
+    fn admits(&self, request: &NativeSyscallRequest) -> bool {
+        native_call_request_admitted(Some(request), self.info, |index| self.words.get(index).copied())
+    }
+}
+
+#[test]
+fn a_native_request_dispatches_only_as_the_exact_call_it_was_captured_from() {
+    // Two back-to-back NtCreateSymbolicLinkObject Calls share their SSN (#731). The second
+    // may not run on the first one's argument words: message shape is not authority.
+    let mailslot = DeliveredCall::new(&[0x18, 0xf000f, 0x1000_0040, 0x1000_0080]);
+    let nul = DeliveredCall::new(&[0x18, 0xf000f, 0x1000_0140, 0x1000_0180]);
+    assert!(mailslot.admits(&mailslot.request()));
+    assert!(nul.admits(&nul.request()));
+    assert!(!nul.admits(&mailslot.request()), "a request captured from another Call is refused");
+    assert!(!mailslot.admits(&nul.request()));
+}
+
+#[test]
+fn a_native_request_must_match_the_calls_wire_info_and_length() {
+    let call = DeliveredCall::new(&[1, 2, 3, 4]);
+    let shorter = DeliveredCall { info: native_syscall_message_info(3), words: call.words[..5].to_vec() };
+    assert!(!call.admits(&shorter.request()), "a truncated request is not the Call");
+    assert!(!shorter.admits(&call.request()), "a longer request is not the Call");
+    let relabeled = DeliveredCall { info: call.info | 1 << 9, words: call.words.clone() };
+    assert!(!call.admits(&relabeled.request()), "other wire info is not the Call");
+    assert!(!native_call_request_admitted(None, call.info, |index| call.words.get(index).copied()));
+}
+
+#[test]
+fn a_native_request_still_needs_both_prefix_words() {
+    let ssn = ssn_of("NtGetCurrentProcessorNumber").unwrap() as u64;
+    let info = (NT_NATIVE_SYSCALL_LABEL << 12) | 1;
+    let words = [ssn];
+    let request = NativeSyscallRequest::capture(info, [ssn, 0, 0, 0], |_| unreachable!()).unwrap();
+    assert!(!native_call_request_admitted(Some(&request), info, |index| words.get(index).copied()));
 }

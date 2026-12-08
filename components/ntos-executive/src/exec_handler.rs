@@ -176,6 +176,8 @@ mod named_sections;
 mod named_directories;
 #[path = "exec_named_symbolic_links.rs"]
 mod named_symbolic_links;
+#[path = "exec_named_object_refusal.rs"]
+pub(crate) mod named_object_refusal;
 #[path = "exec_named_events.rs"]
 mod named_events;
 #[path = "exec_event_terminal_receipt.rs"]
@@ -24811,12 +24813,14 @@ impl ExecNtHandler {
         const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 
         if oa_va == 0 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal::new(b"oa-null", STATUS_INVALID_PARAMETER, self.pi)));
         }
         let mut oa = [0u8; 0x30];
         self.process_memory_read_status(self.pi, oa_va, &mut oa)?;
         if u32::from_le_bytes(oa[0..4].try_into().unwrap()) < 0x30 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal::new(b"oa-length", STATUS_INVALID_PARAMETER, self.pi)));
         }
         let root = u64::from_le_bytes(oa[8..16].try_into().unwrap());
         let object_name = u64::from_le_bytes(oa[16..24].try_into().unwrap());
@@ -24844,7 +24848,12 @@ impl ExecNtHandler {
             || length > NAMED_OBJECT_PATH_CAP * 2
             || buffer == 0
         {
-            return Err(STATUS_OBJECT_NAME_INVALID);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal {
+                    root, name_length: length as u64, name_maximum: maximum as u64,
+                    name_buffer: buffer,
+                    ..named_object_refusal::Refusal::new(b"name-shape", STATUS_OBJECT_NAME_INVALID, self.pi)
+                }));
         }
         let mut bytes = [0u8; NAMED_OBJECT_PATH_CAP * 2];
         self.process_memory_read_status(self.pi, buffer, &mut bytes[..length])?;
@@ -24854,7 +24863,12 @@ impl ExecNtHandler {
         for (index, word) in bytes[..length].chunks_exact(2).enumerate() {
             let unit = u16::from_le_bytes([word[0], word[1]]);
             if unit > 0x7f {
-                return Err(STATUS_OBJECT_NAME_INVALID);
+                return Err(named_object_refusal::named_object_capture_refused(
+                    named_object_refusal::Refusal {
+                        root, name_length: length as u64, name_maximum: maximum as u64,
+                        name_buffer: buffer, bad_unit: u64::from(unit) | (index as u64) << 16,
+                        ..named_object_refusal::Refusal::new(b"name-unit", STATUS_OBJECT_NAME_INVALID, self.pi)
+                    }));
             }
             original_path[index] = unit as u8;
             path[index] = (unit as u8).to_ascii_lowercase();
@@ -24864,7 +24878,12 @@ impl ExecNtHandler {
             components.next();
         }
         if components.any(|component| component.is_empty() || component.len() > OBJ_NAME_CAP) {
-            return Err(STATUS_OBJECT_NAME_INVALID);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal {
+                    root, name_length: length as u64, name_maximum: maximum as u64,
+                    name_buffer: buffer,
+                    ..named_object_refusal::Refusal::new(b"name-component", STATUS_OBJECT_NAME_INVALID, self.pi)
+                }));
         }
         Ok(CapturedNamedObjectAttributes {
             root,
