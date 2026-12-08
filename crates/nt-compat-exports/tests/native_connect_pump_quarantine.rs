@@ -131,3 +131,80 @@ fn a_quarantined_pump_occupies_its_lane() {
     assert!(occupancy.owns_root());
 }
 "#;
+
+const LIVE: &str = include_str!("../../../components/ntos-executive/src/hosted_connect_live.rs");
+
+/// The production Work block causes and their one transition, against a stub row.
+fn block_source() -> String {
+    let block = between(LIVE, "\nenum WorkBlock {", "\nfn trace_work_blocked(");
+    format!(
+        "fn print_str(_: &[u8]) {{}}\nfn print_u64(_: u64) {{}}\nfn print_hex64(_: u64) {{}}\n\
+         struct Source;\nimpl Source {{ fn source_irp_address(&self) -> u64 {{ 0x40 }} }}\n\
+         struct Work {{ block: Option<WorkBlock>, source: Source, reverse_owner_id: u64 }}\n\
+         fn trace_work_blocked(_: &Work, _: WorkBlock) {{}}\n\
+         #[derive(Clone, Copy, Debug, Eq, PartialEq)]\nenum WorkBlock {{{block}\n"
+    )
+}
+
+#[test]
+fn a_source_arm_reconciles_only_an_unconfirmed_reply() {
+    let tail = between(
+        LIVE,
+        "trace_connect_live(5, source_irp, token, status as u32 as u64);",
+        "\n    Some((status, false))",
+    );
+    run_fixture(
+        "connect-arm",
+        format!(
+            "{}\nfn arm_tail(work: &mut Work, status: i32) {{{tail}}}\n{ARM_CASES}",
+            block_source()
+        ),
+    );
+}
+
+const ARM_CASES: &str = r#"
+fn work(block: Option<WorkBlock>) -> Work {
+    Work { block, source: Source, reverse_owner_id: 3 }
+}
+
+#[test]
+fn an_armed_source_clears_its_unconfirmed_reply() {
+    let mut row = work(Some(WorkBlock::ReplyUnconfirmed));
+    arm_tail(&mut row, 0);
+    assert_eq!(row.block, None);
+}
+
+#[test]
+fn an_armed_source_never_clears_a_permanent_block() {
+    for cause in [
+        WorkBlock::PumpQuarantined,
+        WorkBlock::SourceInvalid,
+        WorkBlock::EntryRefused,
+        WorkBlock::ProviderEntryRefused,
+        WorkBlock::PreparationUncertain,
+    ] {
+        let mut row = work(Some(cause));
+        arm_tail(&mut row, 0);
+        assert_eq!(row.block, Some(cause), "a source arm must not resume a {cause:?} row");
+    }
+}
+
+#[test]
+fn a_refused_arm_leaves_the_block() {
+    let mut row = work(Some(WorkBlock::ReplyUnconfirmed));
+    arm_tail(&mut row, -1);
+    assert_eq!(row.block, Some(WorkBlock::ReplyUnconfirmed));
+}
+
+#[test]
+fn a_reply_unconfirmed_block_never_replaces_a_permanent_one() {
+    let mut row = work(None);
+    block_work(&mut row, WorkBlock::SourceInvalid);
+    block_work(&mut row, WorkBlock::ReplyUnconfirmed);
+    assert_eq!(row.block, Some(WorkBlock::SourceInvalid));
+    let mut row = work(None);
+    block_work(&mut row, WorkBlock::ReplyUnconfirmed);
+    block_work(&mut row, WorkBlock::PumpQuarantined);
+    assert_eq!(row.block, Some(WorkBlock::PumpQuarantined));
+}
+"#;

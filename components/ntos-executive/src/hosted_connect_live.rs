@@ -644,9 +644,10 @@ unsafe fn arm(
     }
     let status = work.source.origin_mut().arm(token).map_or_else(|status| status, |_| 0);
     trace_connect_live(5, source_irp, token, status as u32 as u64);
-    if status == 0 {
+    if status == 0 && work.block == Some(WorkBlock::ReplyUnconfirmed) {
         // A failed wake can still consume the Reply. This exact source arm reconciles its
-        // acknowledgement without a second wake or provider dispatch.
+        // acknowledgement without a second wake or provider dispatch. It never resumes a
+        // row blocked for any other cause: that row keeps its owners for good.
         work.block = None;
     }
     Some((status, false))
