@@ -18,6 +18,9 @@ impl Ticket {
 struct Row {
     generation: u64,
     snapshot: SuspendedPumpSnapshot,
+    /// The exact lane dispatch running when the row was retained. Every retry fences on it;
+    /// the Win32k dispatch id in `snapshot.dispatch` is a different counter.
+    lane_dispatch: nt_component_suspension::LaneDispatchIdentity,
     effect_entered: bool,
     /// A native capture, page write, or Reply can reenter this owner and grow ROWS. Fence the
     /// exact ticket before releasing its row borrow; reentry may not repeat that effect.
@@ -176,6 +179,12 @@ unsafe fn retain(
     if pump.gui_copyout_pending.is_none() && pump.gui_copyout_reply.is_none() {
         return false;
     }
+    let Some(lane_dispatch) = (&*core::ptr::addr_of!(
+        crate::service_sec_image::COMPONENT_SUSPENSIONS
+    )).active_dispatch_identity(dispatch.lane).ok().flatten() else { return false; };
+    if matches!(origin, Origin::Resumed(resumed) if resumed.dispatch != lane_dispatch) {
+        return false;
+    }
     let Some(shared_resume) = try_capture_exact_shared_resume_snapshot(dispatch, client) else {
         // The reserved slot still owns the returned pump only through this stack. A missing
         // snapshot is an indeterminate publication and cannot be safely resumed.
@@ -185,7 +194,7 @@ unsafe fn retain(
         pending.capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect
             || !pending.matches_channel(&channel)
             || pending.reply_cap != pump.reply_cap
-            || pending.dispatch.lane() != dispatch.lane)
+            || pending.dispatch != lane_dispatch)
         || pump.gui_copyout_reply.is_some_and(|reply|
             !reply.matches_channel(&channel) || reply.reply_cap() != pump.reply_cap);
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
@@ -199,6 +208,7 @@ unsafe fn retain(
             pump, channel, dispatch, client, shared_resume, callback_token,
             arg_snapshot_len, arg_snapshot,
         },
+        lane_dispatch,
         effect_entered: quarantined || pump.gui_copyout_reply.is_some(),
         native_in_flight: false,
         origin,
@@ -227,6 +237,14 @@ pub(crate) unsafe fn pending_dispatch() -> Option<u64> {
         let Slot::Retained(row) = slot else { return None; };
         (row.origin == Origin::Unattached).then_some(row.snapshot.dispatch.dispatch_id)
     })
+}
+
+pub(crate) unsafe fn lane_dispatch(
+    ticket: Ticket,
+) -> Option<nt_component_suspension::LaneDispatchIdentity> {
+    let Some(Slot::Retained(row)) = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref) else { return None; };
+    exact(row, ticket).then_some(row.lane_dispatch)
 }
 
 pub(crate) unsafe fn pending(ticket: Ticket) -> Option<SuspendedPumpSnapshot> {
@@ -465,7 +483,7 @@ pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<c
     // No reference into ROWS survives a native call: reentrant dispatch can reserve a GUI
     // owner and reallocate the Vec. The in-flight fence also forbids an inner turn replaying
     // this ticket before the outer turn has recorded the returned effect.
-    let (mut snapshot, mut pump, mut effect_entered, page_restored) = {
+    let (mut snapshot, mut pump, mut effect_entered, page_restored, lane_dispatch) = {
         let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut) else {
                 return Err(nt_process::STATUS_INVALID_PARAMETER);
@@ -477,7 +495,7 @@ pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<c
         if row.reply_gate.entered() { return Ok(Some(row.snapshot.pump)); }
         row.native_in_flight = true;
         let pump = row.snapshot.pump;
-        (row.snapshot, pump, row.effect_entered, row.page_restored)
+        (row.snapshot, pump, row.effect_entered, row.page_restored, row.lane_dispatch)
     };
     if pump.gui_copyout_pending.is_some() {
         let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
@@ -570,14 +588,9 @@ pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<c
         row.due_at = monotonic_time_100ns().saturating_add(1_600_000);
         return Ok(None);
     }
-    let Some(expected_dispatch) = (&*core::ptr::addr_of!(
-        crate::service_sec_image::COMPONENT_SUSPENSIONS
-    )).active_dispatch_identity(snapshot.dispatch.lane).ok().flatten() else {
-        quarantine(ticket);
-        clear_native_in_flight(ticket);
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
-    };
-    if expected_dispatch.epoch() != snapshot.dispatch.dispatch_id {
+    if !(&*core::ptr::addr_of!(crate::service_sec_image::COMPONENT_SUSPENSIONS))
+        .is_dispatch_identity_active(lane_dispatch)
+    {
         quarantine(ticket);
         clear_native_in_flight(ticket);
         return Err(nt_process::STATUS_INVALID_PARAMETER);
@@ -586,7 +599,7 @@ pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<c
     // while the exact page is admitted, so a certified refusal can park this publication and
     // retry the original Ready Reply without consuming its one-use gate.
     let claim = match crate::spawn_hosts::claim_gui_copyout_reply(
-        &snapshot.channel, &pump, expected_dispatch,
+        &snapshot.channel, &pump, lane_dispatch,
     ) {
         Ok(claim) => claim,
         Err(crate::spawn_hosts::GuiCopyoutClaimError::BusyNoEffect) => {

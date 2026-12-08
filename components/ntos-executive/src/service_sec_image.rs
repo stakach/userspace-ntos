@@ -3005,10 +3005,12 @@ unsafe fn run_ordinary_gui_copyout(
     let Some(snapshot) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
         return false;
     };
+    let Some(lane_dispatch) = win32k_glue::ordinary_gui_copyout_owner::lane_dispatch(ticket) else {
+        return false;
+    };
     let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
     if !(lanes.running() == Some(snapshot.dispatch.lane))
-        || lanes.active_dispatch_identity(snapshot.dispatch.lane).ok().flatten()
-            .is_none_or(|identity| identity.epoch() != snapshot.dispatch.dispatch_id)
+        || !lanes.is_dispatch_identity_active(lane_dispatch)
         || lanes.binding(snapshot.dispatch.lane).ok()
             .is_none_or(|binding| binding.reply_object != snapshot.pump.reply_cap)
     {
