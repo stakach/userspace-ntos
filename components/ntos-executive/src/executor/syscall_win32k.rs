@@ -141,7 +141,7 @@ pub(super) unsafe fn syscall_win32k_route(
     let filled_pages = &mut *lp.procs.filled_pages;
     let dll_pe_store = &mut *lp.images.dll_pe_store;
     let reg = &mut *lp.images.reg;
-    let Event { pi, scratch_base, pml4, .. } = *ev;
+    let Event { event_runtime, pi, scratch_base, pml4, .. } = *ev;
     let Syscall { current_tid, sp, syscall_reply_context, .. } = *call;
     // The argument words belong to this syscall's ingress capture. The root IPC buffer is
     // reused by every kernel query this route makes before dispatch (a periodic census, for
@@ -4023,7 +4023,7 @@ pub(super) unsafe fn syscall_win32k_route(
             let ssn = lp.msg.m0;
             return ControlFlow::Break(contain_fenced_caller(
                 &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                procs, pfilled, filled_pages, pi, current_tid, ssn,
+                procs, pfilled, filled_pages, event_runtime.fenced_caller(), ssn,
                 b"win32k-preentry-busy-retained",
             ));
         }
@@ -4318,7 +4318,7 @@ pub(super) unsafe fn syscall_win32k_route(
         // This dispatch has neither a result nor an admitted continuation. Its caller's
         // Reply leaves the root slot unanswered and the turn ends like a park; every other
         // process keeps being served.
-        if fence_win32k_handoff_caller(b"win32k-syscall", pi, current_tid, lp.msg.m0) {
+        if fence_win32k_handoff_caller(b"win32k-syscall", event_runtime.fenced_caller(), lp.msg.m0) {
             drop(bulk_stage.take());
             handoff.parked = true;
         } else {
@@ -4901,7 +4901,7 @@ pub(super) unsafe fn syscall_win32k_route(
         let ssn = lp.msg.m0;
         return ControlFlow::Break(contain_fenced_caller(
             &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-            procs, pfilled, filled_pages, pi, current_tid, ssn, b"win32k-class-output-retained",
+            procs, pfilled, filled_pages, event_runtime.fenced_caller(), ssn, b"win32k-class-output-retained",
         ));
     }
     if sc.redirected_user_callback {
@@ -4975,7 +4975,7 @@ pub(super) unsafe fn syscall_win32k_route(
             let ssn = lp.msg.m0;
             return ControlFlow::Break(contain_fenced_caller(
                 &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                procs, pfilled, filled_pages, pi, current_tid, ssn,
+                procs, pfilled, filled_pages, event_runtime.fenced_caller(), ssn,
                 b"win32k-arg-capture-retained",
             ));
         }
