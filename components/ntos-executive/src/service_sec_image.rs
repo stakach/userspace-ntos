@@ -2721,8 +2721,9 @@ fn trace_win32k_handoff_refusal(stage: &[u8]) {
 
 const WIN32K_HANDOFF_FENCE_CAP: usize = 16;
 static WIN32K_HANDOFF_FENCE_RECEIPTS: AtomicU64 = AtomicU64::new(0);
-static mut WIN32K_HANDOFF_FENCED_REPLIES: [u64; WIN32K_HANDOFF_FENCE_CAP] =
-    [0; WIN32K_HANDOFF_FENCE_CAP];
+static mut WIN32K_HANDOFF_FENCED_REPLIES:
+    nt_user_host::fenced_reply::FencedReplyTable<WIN32K_HANDOFF_FENCE_CAP> =
+    nt_user_host::fenced_reply::FencedReplyTable::new();
 
 /// A bounded receipt for one fenced yield record or dispatch: which invariant, which record
 /// kind, the dispatch that published it and the dispatch whose handoff found it.
@@ -2757,30 +2758,53 @@ fn trace_win32k_handoff_fence(
 }
 
 /// Fence the caller of a dispatch whose handoff violated an invariant. Its Reply leaves the
-/// root slot and is recorded here, so it is never answered with a result the dispatch did not
-/// produce and never reused for another receive. `false` means the Reply is still in the slot.
+/// root slot and is recorded under the caller's exact identity, so it is never answered with a
+/// result the dispatch did not produce and never reused for another receive. `false` means the
+/// Reply is still in the slot.
 pub(crate) unsafe fn fence_win32k_handoff_caller(
     reason: &[u8],
-    pi: usize,
-    tid: u64,
+    caller: nt_user_host::fenced_reply::FencedCaller,
     ssn: u64,
 ) -> bool {
+    use nt_user_host::fenced_reply::FenceRefusal;
     let fenced = &mut *core::ptr::addr_of_mut!(WIN32K_HANDOFF_FENCED_REPLIES);
-    let Some(slot) = fenced.iter().position(|reply| *reply == 0) else {
-        trace_win32k_handoff_refusal(b"fence-capacity");
-        return false;
+    let reservation = match fenced.reserve(caller) {
+        Ok(reservation) => reservation,
+        Err(FenceRefusal::Capacity) => {
+            trace_win32k_handoff_refusal(b"fence-capacity");
+            return false;
+        }
+        Err(FenceRefusal::CallerAlreadyFenced) => {
+            trace_win32k_handoff_refusal(b"fence-caller-already-fenced");
+            return false;
+        }
     };
     let Some(reply) = steal_main_reply() else {
         trace_win32k_handoff_refusal(b"fence-reply-rotation");
         return false;
     };
-    fenced[slot] = reply;
+    // The reservation names a free slot and the stolen Reply is nonzero. The Reply has left
+    // root's slot, so a refusal here could neither return it nor answer it.
+    let slot = fenced.commit(reservation, reply)
+        .expect("fenced Reply lost its reserved slot");
     print_str(b"[win32k-handoff-fence] caller fenced reason=");
     print_str(reason);
     print_str(b" pi/tid=");
-    print_u64(pi as u64);
+    print_u64(caller.pi as u64);
     print_str(b"/");
-    print_u64(tid);
+    print_u64(caller.tid);
+    print_str(b" pid=");
+    print_u64(u64::from(caller.process.pid));
+    print_str(match caller.process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(_) => b" gen=h:",
+        nt_user_host::process_identity::ProcessGeneration::Temporary(_) => b" gen=t:",
+    });
+    print_u64(match caller.process.generation {
+        nt_user_host::process_identity::ProcessGeneration::Hosted(value)
+        | nt_user_host::process_identity::ProcessGeneration::Temporary(value) => value,
+    });
+    print_str(b" tcb=0x");
+    print_hex_u64(caller.tcb);
     print_str(b" ssn=0x");
     print_hex_u64(ssn);
     print_str(b" reply=0x");
@@ -3121,6 +3145,29 @@ unsafe fn ordinary_gui_copyout_is_running(
             .is_some_and(|binding| binding.reply_object == snapshot.pump.reply_cap)
 }
 
+static GUI_COPYOUT_NESTED_ADMIT_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #671: KVM receipt for a GUI copyout admitted to the root inside a user callback.
+unsafe fn trace_gui_copyout_nested_admit(pending: &win32k_glue::SuspendedPumpSnapshot) {
+    let Some(token) = pending.callback_token else { return; };
+    if GUI_COPYOUT_NESTED_ADMIT_TRACES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[gui-copyout-nested-admit] lane=");
+    print_u64(u64::from(pending.dispatch.lane.index)); print_str(b"/");
+    print_u64(pending.dispatch.lane.generation);
+    print_str(b" token="); print_hex_u64(token);
+    print_str(b" dispatch="); print_u64(pending.dispatch.dispatch_id);
+    print_str(b"\n");
+}
+
+/// #671: the exact outer user callback a GUI copyout row's dispatch runs inside, as the wait
+/// transfer its Root admission and service repark must prove current.
+fn gui_callback_transfer(snapshot: &win32k_glue::SuspendedPumpSnapshot) -> NestedWaitTransfer {
+    match snapshot.callback_token {
+        Some(token) => NestedWaitTransfer::InCallback { lane: snapshot.dispatch.lane, token },
+        None => NestedWaitTransfer::None,
+    }
+}
+
 /// A nested restore yielded inside the copyout: transfer its exact page to the nested owner.
 #[inline(never)]
 unsafe fn transfer_gui_nested_restore(
@@ -3140,8 +3187,8 @@ unsafe fn transfer_gui_nested_restore(
     let pending = win32k_glue::PendingNestedRestoreDispatch {
         snapshot: nested_snapshot,
         origin: win32k_glue::NestedRestoreOrigin {
-            nested_user_callback: false,
-            outer_callback: None,
+            nested_user_callback: snapshot.callback_token.is_some(),
+            outer_callback: snapshot.callback_token.map(|token| (snapshot.dispatch.lane, token)),
             registered_client: true,
             owner: Some(owner),
         },
@@ -3176,14 +3223,14 @@ unsafe fn admit_gui_classified(
                     handler, next, gui.root_reply, NestedWaitTransfer::None, gui.destination,
                 ),
         ProviderWaitPumpCompletion::ReceiveReparked(next)
-            if next.yielded.owner == gui.owner =>
+            if next.yielded.owner == gui.owner && snapshot.callback_token.is_none() =>
                 receive_admit_with_transfer(
                     next, gui.root_reply, NestedWaitTransfer::None, gui.destination,
                 ),
         ProviderWaitPumpCompletion::ServiceReparked(next)
             if service_wait_expected_owner(next) == Some(gui.owner) =>
                 service_wait_admit_with_transfer(
-                    next, gui.root_reply, NestedWaitTransfer::None, gui.destination,
+                    next, gui.root_reply, gui_callback_transfer(snapshot), gui.destination,
                 ),
         ProviderWaitPumpCompletion::Completed(completed) =>
             return retain_gui_completed_terminal(gui, snapshot, completed),
@@ -3226,7 +3273,7 @@ unsafe fn retain_gui_completed_terminal(
     let reply = snapshot.pump.reply_cap;
     let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
         .retain_gui_copyout_terminal_owned(
-            route, dispatch, reply, owner, ticket.generation(),
+            route, dispatch, reply, owner, ticket.generation(), snapshot.callback_token,
             next_dispatcher_wait_sequence(), continuation,
             component_terminal::NativeTerminal::completed(completed),
         );
@@ -3264,7 +3311,7 @@ unsafe fn retain_gui_callback_terminal(
     });
     let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
         .retain_gui_copyout_callback_terminal_owned(
-            route, dispatch, snapshot.pump.reply_cap, owner, ticket.generation(),
+            route, dispatch, snapshot.pump.reply_cap, owner, ticket.generation(), snapshot.callback_token,
             token, next_dispatcher_wait_sequence(), continuation,
             component_terminal::NativeTerminal::nested_callback(transfer),
         );
@@ -3327,7 +3374,8 @@ unsafe fn admit_pending_win32k_dispatch(
         admitted_dispatch_id = pending.dispatch.dispatch_id;
         if destination != HostedContinuationDestination::Win32k || callback_suspended
             || current_dispatch != Some(admitted_dispatch_id)
-            || pending.callback_token.is_some()
+            // Inside a callback, only that callback's exact live token may carry the row.
+            || !gui_callback_transfer(&pending).admits(pending.client, pending.dispatch.lane)
             || pending.pump.reply_cap == 0
             || !win32k_glue::win32k_client_context_is_admitted(pending.client)
         {
@@ -3338,7 +3386,14 @@ unsafe fn admit_pending_win32k_dispatch(
             };
         }
         let root_reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
-        let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+        // As a service wait inside a callback: park the exact hosted Reply, publishing no
+        // pool replacement for the callback's still-live ingress.
+        let reply_park = if pending.callback_token.is_some() {
+            root_reply_park::RootReplyPark::prepare_exact_hosted(root_reply)
+        } else {
+            root_reply_park::RootReplyPark::prepare()
+        };
+        let Some(reply_park) = reply_park else {
             trace_win32k_handoff_refusal(b"ordinary-gui-root-prepare");
             return PendingWin32kHandoff {
                 callback_suspended: false, admitted_dispatch_id, parked, provider_wait_admitted,
@@ -3355,6 +3410,7 @@ unsafe fn admit_pending_win32k_dispatch(
                 maintenance_ticket, retained_failure: true, fenced: false,
             };
         }
+        trace_gui_copyout_nested_admit(&pending);
         return PendingWin32kHandoff {
             callback_suspended: false, admitted_dispatch_id, parked: true,
             provider_wait_admitted, maintenance_ticket, retained_failure, fenced: false,
