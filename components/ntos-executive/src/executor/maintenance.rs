@@ -939,8 +939,11 @@ pub(super) unsafe fn maintain(
                 add_device_decision, lp.msg.badge,
                 root_event_consumed, crate::driver_launch::hosted_connect_root_probe_origin_bits());
         }
-        if !awaiting_connect_child && !ran_child && matches!(add_device_decision,
-            None | Some((nt_driver_start::ParkedAddDeviceDisposition::Uncertain, _))) {
+        let turn_action = nt_driver_start::parked_add_device_turn_action(
+            add_device_decision.map(|(disposition, _)| disposition));
+        if !awaiting_connect_child && !ran_child
+            && turn_action == nt_driver_start::ParkedAddDeviceTurnAction::FailDevnode
+        {
             // The exact parent has an indeterminate or quarantined outcome. NT fails that
             // devnode and keeps enumerating (#420): its Reply, banks and its driver's rows stay
             // fenced in the batch, and the released turn lets the rest of boot proceed.

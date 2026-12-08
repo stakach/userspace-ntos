@@ -66,6 +66,31 @@ pub const fn parked_add_device_disposition(
     }
 }
 
+/// What the root does with its parked AddDevice turn after a pass that ran no child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedAddDeviceTurnAction {
+    /// Keep the turn parked: an input of the parent's decision can still change.
+    Park,
+    /// The parent's effect is uncertain: fail its devnode and release the turn (#420).
+    FailDevnode,
+    /// The parent is hung on a CONNECT that never settles: keep it and its devnode as they
+    /// are, release the turn, and stop every PnP device action (#382 S4f).
+    ReleaseHung,
+}
+
+/// The turn's action for the parked parent's decision; `None` is a parent the root can no
+/// longer observe, which is as uncertain as a refused one.
+pub const fn parked_add_device_turn_action(
+    decision: Option<ParkedAddDeviceDisposition>,
+) -> ParkedAddDeviceTurnAction {
+    match decision {
+        None | Some(ParkedAddDeviceDisposition::Uncertain) => {
+            ParkedAddDeviceTurnAction::FailDevnode
+        }
+        Some(_) => ParkedAddDeviceTurnAction::Park,
+    }
+}
+
 /// Why the parked AddDevice turn stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootAddDeviceStop {
