@@ -65,6 +65,7 @@ nt-memory-manager = { path = "../../crates/nt-memory-manager" }
 nt-syscall-abi = { path = "../../crates/nt-syscall-abi" }
 nt-ntdll-layout = { path = "../../crates/nt-ntdll-layout" }
 nt-executive-layout = { path = "../../crates/nt-executive-layout" }
+nt-stack-diagnostics = { path = "../../crates/nt-stack-diagnostics" }
 nt-printf = { path = "../../crates/nt-printf" }
 nt-config-abi = { path = "../../crates/nt-config-abi" }
 nt-config-manager = { path = "../../crates/nt-config-manager" }

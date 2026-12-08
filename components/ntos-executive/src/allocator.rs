@@ -422,8 +422,7 @@ fn capture_frames() -> Frames {
             sites::walk_frames(
                 frame,
                 stack_pointer..stack_end,
-                core::ptr::addr_of!(__executive_text_start) as usize
-                    ..core::ptr::addr_of!(__executive_text_end) as usize,
+                executive_text(),
             )
         };
     }
@@ -433,6 +432,18 @@ fn capture_frames() -> Frames {
 unsafe extern "C" {
     static __executive_text_start: u8;
     static __executive_text_end: u8;
+    static __executive_image_end: u8;
+}
+
+/// The image's executable text, from the linker script's bounds.
+pub(crate) fn executive_text() -> core::ops::Range<usize> {
+    core::ptr::addr_of!(__executive_text_start) as usize
+        ..core::ptr::addr_of!(__executive_text_end) as usize
+}
+
+/// The end of the image's last loaded segment; the kernel's boot stack guard page follows it.
+pub(crate) fn executive_image_end() -> u64 {
+    core::ptr::addr_of!(__executive_image_end) as u64
 }
 
 /// Publish where the root executive's boot stack ends. `within_outermost_frame` is any address

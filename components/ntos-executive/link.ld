@@ -49,6 +49,9 @@ SECTIONS {
          * the zeroed, mapped .bss segment. */
         *(.lbss .lbss.*)
         *(COMMON)
+        /* End of the last loaded segment. The kernel places the boot stack's guard page at
+         * the next page boundary; the root fault supervisor classifies faults against it. */
+        __executive_image_end = .;
     }
 
     /DISCARD/ : {

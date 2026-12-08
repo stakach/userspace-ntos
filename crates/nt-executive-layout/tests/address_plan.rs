@@ -146,6 +146,11 @@ fn every_root_band_is_where_the_plan_says() {
             0x0106_1020_0000,
             0x0106_1060_0000,
         ),
+        (
+            &root::ROOT_FAULT_SUPERVISOR_CELL,
+            0x0106_1060_0000,
+            0x0106_1062_0000,
+        ),
         (&root::DYNAMIC_RUNTIME, 0x0107_0000_0000, 0x0107_c800_0000),
         (&root::DISPLAY_WINDOW, 0x0200_0000_0000, 0x0280_0000_0000),
         (&root::DEVICE_MAPPINGS, 0x4000_0000_0000, 0x4001_0000_0000),
@@ -356,4 +361,19 @@ fn every_driver_turn_executor_cell_keeps_guarded_private_parts() {
     assert!(!root::in_driver_turn_transient_lane(
         root::EXECUTOR_WORKERS.end() - 1
     ));
+}
+
+#[test]
+fn the_root_fault_supervisor_has_guarded_private_pages() {
+    let slot = root::ROOT_FAULT_SUPERVISOR;
+    let cell = root::ROOT_FAULT_SUPERVISOR_CELL;
+    assert_eq!(slot.guard.base, cell.base);
+    assert_eq!(slot.stack.base, slot.guard.end());
+    assert_eq!(slot.stack.len, root::EXECUTOR_FAULT_SUPERVISOR.stack.len);
+    assert!(
+        slot.ipc.base > slot.stack.end(),
+        "an unmapped page separates stack and IPC"
+    );
+    assert!(slot.ipc.end() <= cell.end());
+    assert_disjoint("root fault supervisor", &[slot.guard, slot.stack, slot.ipc]);
 }

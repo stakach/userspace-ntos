@@ -29675,6 +29675,64 @@ static NATIVE_WORKER_PROBE_OWNER: core::sync::atomic::AtomicPtr<executor::Native
 #[cfg(feature = "executor-local-fs-probe")]
 static PROBE_EXECUTOR_LOCAL: executor::ExecutorLocal = executor::ExecutorLocal::fs_probe();
 
+/// The root's fault handler (#703), retained for the executive's life once installed.
+#[cfg(feature = "executor-fault-supervisor-probe")]
+static ROOT_FAULT_SUPERVISOR_OWNER: core::sync::atomic::AtomicPtr<executor::RootFaultSupervisor> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Make an independent supervisor the root TCB's fault handler, so a root fault prints its
+/// call chain before the executive halts. A refusal is reported and the root keeps the
+/// kernel's own fault log; nothing else depends on the supervisor.
+#[cfg(feature = "executor-fault-supervisor-probe")]
+unsafe fn install_root_fault_supervisor(ipc_buffer: u64, within_root_stack: u64) {
+    let image_end = allocator::executive_image_end();
+    let Some(stack) = nt_stack_diagnostics::root_stack::RootStack::from_boot(image_end, ipc_buffer)
+    else {
+        print_str(b"[root-fault-supervisor] FAIL stage=boot-stack-layout\n");
+        return;
+    };
+    if !stack.stack().contains(&within_root_stack) {
+        print_str(b"[root-fault-supervisor] FAIL stage=boot-stack-mismatch\n");
+        return;
+    }
+    let owner = match executor::RootFaultSupervisor::try_new_boxed() {
+        Ok(owner) => Box::into_raw(owner),
+        Err(error) => {
+            print_str(b"[root-fault-supervisor] FAIL stage=");
+            print_str(error.stage);
+            print_str(b"\n");
+            return;
+        }
+    };
+    // Publish the one durable owner before any capability is acquired; it is never freed.
+    if ROOT_FAULT_SUPERVISOR_OWNER
+        .compare_exchange(core::ptr::null_mut(), owner, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        print_str(b"[root-fault-supervisor] FAIL stage=already-installed\n");
+        return;
+    }
+    match unsafe { (*owner).install(stack, allocator::executive_text()) } {
+        Ok(()) => {
+            let range = stack.stack();
+            print_str(b"[root-fault-supervisor] PASS stack=0x");
+            print_hex_u64(range.start);
+            print_str(b"-0x");
+            print_hex_u64(range.end);
+            print_str(b" guard=0x");
+            print_hex_u64(stack.guard().start);
+            print_str(b"\n");
+        }
+        Err(error) => {
+            print_str(b"[root-fault-supervisor] FAIL stage=");
+            print_str(error.stage);
+            print_str(b" status=");
+            print_hex_u64(error.status);
+            print_str(b"\n");
+        }
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text._start"]
 unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
@@ -29838,6 +29896,8 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     map_own_heap();
     // `_start` never returns, so its frame is the outermost on this stack.
     allocator::publish_root_stack(core::ptr::addr_of!(bi) as usize);
+    #[cfg(feature = "executor-fault-supervisor-probe")]
+    install_root_fault_supervisor(bi.ipc_buffer as u64, core::ptr::addr_of!(bi) as u64);
     ps_bootstrap::initialize(_start as *const () as u64, bootinfo as u64)
         .expect("initialize canonical Ps and token ownership before provider activation");
     atom_bootstrap::initialize()

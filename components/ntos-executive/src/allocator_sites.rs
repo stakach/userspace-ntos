@@ -266,44 +266,23 @@ impl SiteLedger {
     }
 }
 
-/// Follow a frame-pointer chain and collect return addresses, innermost first.
-///
-/// `frame` is the address of a frame record (`[saved frame pointer, return address]`). Every
-/// read is confined to `stack`, and each record must lie above the one before it, so a chain
-/// that leaves the stack, or a register that never held a frame pointer, ends the walk and
-/// cannot fault. A return address outside `text` ends it too.
+/// Follow a frame-pointer chain and collect return addresses, innermost first; unused slots
+/// stay zero. This is `nt_stack_diagnostics`' bounded walk: every read is confined to `stack`
+/// and each record must lie above the one before it, so a chain that leaves the stack, or a
+/// register that never held a frame pointer, ends the walk and cannot fault. A return address
+/// outside `text` ends it too.
 ///
 /// # Safety
 /// Every word in `stack` must be readable.
 pub unsafe fn walk_frames(
-    mut frame: usize,
+    frame: usize,
     stack: core::ops::Range<usize>,
     text: core::ops::Range<usize>,
 ) -> Frames {
-    const RECORD: usize = 2 * core::mem::size_of::<usize>();
     let mut frames = [0usize; SITE_FRAMES];
-    let mut filled = 0;
-    while filled < SITE_FRAMES {
-        if frame < stack.start
-            || frame % core::mem::align_of::<usize>() != 0
-            || frame.checked_add(RECORD).is_none_or(|end| end > stack.end)
-        {
-            break;
-        }
-        // SAFETY: the record lies inside `stack`, checked above.
-        let (next, ret) = unsafe {
-            let record = frame as *const usize;
-            (record.read_volatile(), record.add(1).read_volatile())
-        };
-        if !text.contains(&ret) {
-            break;
-        }
-        frames[filled] = ret;
-        filled += 1;
-        if next <= frame {
-            break;
-        }
-        frame = next;
-    }
+    // SAFETY: the caller makes every word of `stack` readable.
+    let _ = unsafe {
+        nt_stack_diagnostics::frame_walk::walk_frame_pointers(frame, stack, text, &mut frames)
+    };
     frames
 }

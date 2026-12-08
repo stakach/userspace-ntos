@@ -19,6 +19,10 @@ mod native_probe_resources;
 mod native_worker;
 #[cfg(feature = "executor-fault-supervisor-probe")]
 mod native_supervisor;
+#[cfg(feature = "executor-fault-supervisor-probe")]
+mod supervisor_thread;
+#[cfg(feature = "executor-fault-supervisor-probe")]
+mod root_fault_supervisor;
 
 pub(crate) use local::{
     local, publish_root_ipc_buffer, root_scheduling_witness, ParkedTurnPublisher,
@@ -29,6 +33,8 @@ pub(crate) use local::{
 pub(crate) use local::{install_root, probe_fs_selection, ExecutorLocal};
 #[cfg(feature = "executor-passive-worker-probe")]
 pub(crate) use native_worker::NativeWorkerProbe;
+#[cfg(feature = "executor-fault-supervisor-probe")]
+pub(crate) use root_fault_supervisor::RootFaultSupervisor;
 #[cfg(feature = "executor-processor-number-route")]
 pub(crate) use native_worker::{park_current_processor_number, ProcessorDispatch};
 #[cfg(feature = "executor-processor-number-route")]

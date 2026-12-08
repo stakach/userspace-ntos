@@ -255,6 +255,7 @@ dependencies = [
  "nt-printf",
  "nt-process",
  "nt-security",
+ "nt-stack-diagnostics",
  "nt-status",
  "nt-syscall",
  "nt-types",
@@ -808,6 +809,10 @@ version = "0.1.0"
 dependencies = [
  "nt-lpc-abi",
 ]
+
+[[package]]
+name = "nt-stack-diagnostics"
+version = "0.1.0"
 
 [[package]]
 name = "nt-status"

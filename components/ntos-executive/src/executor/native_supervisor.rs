@@ -10,16 +10,13 @@ use alloc::boxed::Box;
 
 use sel4_rt::reply_binding::{self, Binding};
 
-use super::native_probe_resources::{
-    checked, resume_owned_tcb, retype_owned, try_box, OwnedCap, ProbeFailure,
-};
+use super::native_probe_resources::{checked, try_box, ProbeFailure};
+use super::supervisor_thread::{SupervisorThread, ROOT_TCB};
 use super::ExecutorLocal;
 use crate::*;
 
 const SUPERVISOR_SLOT: nt_executive_layout::root::ExecutorWorkerSlot =
     nt_executive_layout::root::EXECUTOR_FAULT_SUPERVISOR;
-const STACK_PAGES: usize = (SUPERVISOR_SLOT.stack.len / nt_executive_layout::PAGE) as usize;
-const ROOT_TCB: u64 = 1; // Fixed root TCB boot capability, not a process identity.
 const FAULT_INFO: u64 = (3 << 12) | 5; // x86 UserException, five message words.
 const ILLEGAL_INSTRUCTION: u64 = 6; // x86 #UD exception number.
 
@@ -46,16 +43,9 @@ struct SupervisorEntryArgs {
 /// `prepare`; the supervisor never dereferences that owner after root enters the blocking Call.
 #[must_use = "retain supervisor capabilities and Reply aliases until exact native retirement"]
 pub(crate) struct NativeSupervisorProbe {
-    slot: nt_executive_layout::root::ExecutorWorkerSlot,
     attempted: bool,
-    tcb: Option<OwnedCap>,
-    fault_endpoint: Option<OwnedCap>,
-    fault_reply: Option<OwnedCap>,
+    thread: SupervisorThread,
     root_reply_alias: Option<u64>,
-    ipc_frame: Option<OwnedCap>,
-    stack_frames: [Option<OwnedCap>; STACK_PAGES],
-    sched_context: Option<u64>,
-    local: Option<Box<ExecutorLocal>>,
     entry_args: Option<Box<SupervisorEntryArgs>>,
 }
 
@@ -75,22 +65,13 @@ impl NativeSupervisorProbe {
     pub(crate) fn try_new_boxed_for_slot(
         slot: nt_executive_layout::root::ExecutorWorkerSlot,
     ) -> Result<Box<Self>, ProbeFailure> {
-        if slot.stack.len != SUPERVISOR_SLOT.stack.len || slot.stack.base != slot.guard.end() {
-            return Err(ProbeFailure::at(b"supervisor-slot-shape", slot.stack.len));
-        }
+        let thread = SupervisorThread::new(slot)?;
         let _durable = allocator::enter_durable();
         try_box(
             Self {
-                slot,
                 attempted: false,
-                tcb: None,
-                fault_endpoint: None,
-                fault_reply: None,
+                thread,
                 root_reply_alias: None,
-                ipc_frame: None,
-                stack_frames: [const { None }; STACK_PAGES],
-                sched_context: None,
-                local: None,
                 entry_args: None,
             },
             b"supervisor-owner-alloc",
@@ -116,25 +97,7 @@ impl NativeSupervisorProbe {
             return Err(ProbeFailure::at(b"supervisor-worker-owner", 0));
         }
         let _durable = allocator::enter_durable();
-        let tcb = unsafe { retype_owned(&mut self.tcb, OBJ_TCB, 0, true, b"supervisor-tcb")? };
-        let fault_endpoint = unsafe {
-            retype_owned(
-                &mut self.fault_endpoint,
-                OBJ_ENDPOINT,
-                0,
-                false,
-                b"supervisor-fault-endpoint",
-            )?
-        };
-        let fault_reply = unsafe {
-            retype_owned(
-                &mut self.fault_reply,
-                OBJ_REPLY,
-                0,
-                false,
-                b"supervisor-fault-reply",
-            )?
-        };
+        let fault_endpoint = unsafe { self.thread.create_fault_objects()? };
         // Record the alias slot before CNodeCopy; an uncertain copy is never replayed and the
         // slot stays with this owner even if the checked result is a refusal.
         let alias =
@@ -143,75 +106,16 @@ impl NativeSupervisorProbe {
         checked(b"supervisor-reply-alias-copy", unsafe {
             copy_cap_into_r(worker_reply, alias)
         })?;
+        unsafe { self.thread.prepare_thread()? };
 
-        let ipc_frame = unsafe {
-            retype_owned(
-                &mut self.ipc_frame,
-                OBJ_X86_4K_PAGE,
-                PAGING_BITS,
-                false,
-                b"supervisor-ipc-frame",
-            )?
-        };
-        for (index, slot) in self.stack_frames.iter_mut().enumerate() {
-            let frame = unsafe {
-                retype_owned(
-                    slot,
-                    OBJ_X86_4K_PAGE,
-                    PAGING_BITS,
-                    false,
-                    b"supervisor-stack-frame",
-                )?
-            };
-            let va = self.slot.stack.base + index as u64 * 0x1000;
-            if !unsafe { ensure_executive_paging(va) } {
-                return Err(ProbeFailure::at(b"supervisor-stack-paging", va));
-            }
-            checked(b"supervisor-stack-map", unsafe {
-                page_map_r(frame, va, RW_NX, CAP_INIT_THREAD_VSPACE)
-            })?;
-        }
-        if !unsafe { ensure_executive_paging(self.slot.ipc.base) } {
-            return Err(ProbeFailure::at(b"supervisor-ipc-paging", self.slot.ipc.base));
-        }
-        checked(b"supervisor-ipc-map", unsafe {
-            page_map_r(ipc_frame, self.slot.ipc.base, RW_NX, CAP_INIT_THREAD_VSPACE)
-        })?;
-
-        checked(b"supervisor-tcb-space", unsafe {
-            tcb_set_space_r(tcb, 0, CAP_INIT_THREAD_CNODE, CAP_INIT_THREAD_VSPACE)
-        })?;
-        checked(b"supervisor-tcb-ipc", unsafe {
-            tcb_set_ipc_buffer_r(tcb, self.slot.ipc.base, ipc_frame)
-        })?;
-        checked(b"supervisor-tcb-priority", unsafe {
-            tcb_set_priority_r(tcb, 100)
-        })?;
-        self.sched_context = Some(
-            unsafe { thread_sched_context::attach_sched_context(tcb) }
-                .map_err(|status| ProbeFailure::at(b"supervisor-sc", status))?,
-        );
-
-        let seed = super::MemberSeed {
-            ipc_buffer: core::num::NonZeroU64::new(self.slot.ipc.base)
-                .ok_or(ProbeFailure::at(b"supervisor-ipc-va", 0))?,
-            // A supervisor runs no transient scope; it keeps the typed workers' lane choice.
-            transient: super::TransientLane::root(),
-            client: super::ClientContext::BOOT,
-        };
-        let local = try_box(ExecutorLocal::member(seed), b"supervisor-local-alloc")?;
-        unsafe { local.initialize_self_anchor() };
-        self.local = Some(local);
+        let fault_reply = self
+            .thread
+            .fault_reply()
+            .ok_or(ProbeFailure::at(b"supervisor-fault-reply", 0))?;
         let base = self
-            .local
-            .as_deref()
-            .ok_or(ProbeFailure::at(b"supervisor-local-owner", 0))?
-            as *const ExecutorLocal;
-        let fs_result = unsafe { super::local::set_owned_tcb_fs_base(tcb, base) };
-        if fs_result != 0 {
-            return Err(ProbeFailure::at(b"supervisor-fs-install", fs_result));
-        }
-
+            .thread
+            .local_base()
+            .ok_or(ProbeFailure::at(b"supervisor-local-owner", 0))?;
         self.entry_args = Some(try_box(
             SupervisorEntryArgs {
                 fault_endpoint,
@@ -227,21 +131,7 @@ impl NativeSupervisorProbe {
             .as_deref()
             .ok_or(ProbeFailure::at(b"supervisor-entry-owner", 0))?
             as *const SupervisorEntryArgs as u64;
-        checked(b"supervisor-registers", unsafe {
-            tcb_write_registers_r(
-                tcb,
-                supervisor_entry as *const () as u64,
-                self.slot.stack.end() - 8,
-                args,
-            )
-        })?;
-        checked(b"supervisor-resume", unsafe { resume_owned_tcb(tcb) })?;
-        // YieldTo is advisory: a blocked Recv may already make it report IllegalOperation.
-        // The offered Reply, retained by this owner, is the checked readiness observation.
-        let _ = sel4_rt::tcb_yield_to(tcb);
-        if unsafe { reply_binding::query(tcb, fault_reply) } != Ok(Binding::Offered) {
-            return Err(ProbeFailure::at(b"supervisor-not-receiving", u64::MAX));
-        }
+        unsafe { self.thread.start(supervisor_entry as *const () as u64, args)? };
         Ok(fault_endpoint)
     }
 
@@ -250,11 +140,11 @@ impl NativeSupervisorProbe {
     }
 
     pub(crate) fn fault_reply(&self) -> Option<u64> {
-        self.fault_reply.as_ref().map(OwnedCap::value)
+        self.thread.fault_reply()
     }
 
     pub(crate) fn tcb(&self) -> Option<u64> {
-        self.tcb.as_ref().map(OwnedCap::value)
+        self.thread.tcb()
     }
 }
 
