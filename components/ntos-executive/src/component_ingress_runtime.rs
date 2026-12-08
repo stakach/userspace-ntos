@@ -103,7 +103,7 @@ pub(crate) use hosted::{
 };
 pub(crate) use hosted::{
     ProcessorDeferredTicket, park_processor_query, next_deferred_processor_query,
-    ProcessorIngressWitness, witness_processor_ingress, processor_park_left_no_effect,
+    DeliveredCallWitness, witness_delivered_call, delivered_call_left_untouched,
     next_deferred_processor_query_after,
     reconcile_prepared_processor_query,
     take_deferred_processor_query, restore_deferred_processor_query,

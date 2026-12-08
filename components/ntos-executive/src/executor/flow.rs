@@ -174,43 +174,48 @@ impl LoopState<'_> {
     #[track_caller]
     pub(super) unsafe fn reject_hosted_ingress(&mut self) -> Turn {
         let lp = self;
-        let nt_handler = &mut *lp.handler;
-        let fault_ep = lp.ingress.fault_ep;
-        print_str(b"[service-loop] rejected hosted ingress badge=");
-        print_u64(lp.msg.badge);
-        print_str(b" label=");
-        print_u64(lp.msg.mi >> 12);
-        print_str(b"\n");
-        if !drop_current_hosted_reply()
-            && !crate::root_reply_park::quarantine_current_hosted_reply()
-        {
-            // Stop is uncertain. Keep the original Reply and its Call owned; another
-            // receive would reuse that Reply and could complete the wrong caller.
-            print_str(b"[service-loop] rejected ingress Reply retained badge=");
-            print_u64(lp.msg.badge);
-            print_str(b" reply=");
-            print_u64(local().reply_main_slot.load(Ordering::Relaxed));
-            print_str(b"\n");
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"rejected-reply-retained");
-            return Turn::Exit;
-        }
-        let received = match receive(
-            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
-            || local().reply_main_slot.load(Ordering::Relaxed),
-        ) {
-            ControlFlow::Continue(message) => message,
-            ControlFlow::Break(turn) => return turn,
-        };
-        lp.msg.badge = received.0;
-        lp.msg.mi = received.1;
-        lp.msg.m0 = received.2;
-        lp.msg.m1 = received.3;
-        lp.msg.m2 = received.4;
-        lp.msg.m3 = received.5;
-        Turn::Next
+        reject_hosted_ingress(&mut lp.ingress, &mut *lp.handler, &mut lp.exit, &mut lp.msg)
     }
+}
+
+/// Reject the current hosted Call: stop and cancel its caller, then receive the next message.
+/// Only an uncertain stop keeps the Reply and stops the loop.
+pub(super) unsafe fn reject_hosted_ingress(
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    msg: &mut Message,
+) -> Turn {
+    let fault_ep = ingress.fault_ep;
+    print_str(b"[service-loop] rejected hosted ingress badge=");
+    print_u64(msg.badge);
+    print_str(b" label=");
+    print_u64(msg.mi >> 12);
+    print_str(b"\n");
+    if !drop_current_hosted_reply()
+        && !crate::root_reply_park::quarantine_current_hosted_reply()
+    {
+        // Stop is uncertain. Keep the original Reply and its Call owned; another
+        // receive would reuse that Reply and could complete the wrong caller.
+        print_str(b"[service-loop] rejected ingress Reply retained badge=");
+        print_u64(msg.badge);
+        print_str(b" reply=");
+        print_u64(local().reply_main_slot.load(Ordering::Relaxed));
+        print_str(b"\n");
+        exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        exit.stop_ssn = 0;
+        exit.record(b"rejected-reply-retained");
+        return Turn::Exit;
+    }
+    let received = match receive(
+        ingress, nt_handler, exit, fault_ep,
+        || local().reply_main_slot.load(Ordering::Relaxed),
+    ) {
+        ControlFlow::Continue(message) => message,
+        ControlFlow::Break(turn) => return turn,
+    };
+    (msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3) = received;
+    Turn::Next
 }
 
 /// An uncertain root-side effect leaves this caller with no answer NT could give (#382 S1).
