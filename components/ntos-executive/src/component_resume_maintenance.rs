@@ -302,285 +302,239 @@ pub(crate) unsafe fn run_root_maintenance(
     outcome
 }
 
-unsafe fn run_root_maintenance_inner(
-    nt_handler: *mut ExecNtHandler,
-    mut ticket: root_maintenance_owner::RootMaintenanceTicket,
-) -> RootMaintenanceResumeOutcome {
+/// The exact identity one resume acts on, validated before any native effect. It is built
+/// once in its own frame and then lent to each stage, so the receive half's nested resume does
+/// not hold duplicate by-value copies of the pending dispatch or continuation (#703).
+struct AdmittedResume {
+    pending: win32k_glue::PendingRootMaintenanceDispatch,
+    key: nt_component_suspension::SuspensionKey,
+    continuation: HostedNativeContinuation,
+}
+
+#[inline(never)]
+unsafe fn admit_resume(
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+) -> Result<AdmittedResume, RootMaintenanceResumeOutcome> {
     if root_maintenance_owner::is_quarantined(ticket) {
         trace_root_refusal(ticket, b"quarantined-return", 0);
-        return RootMaintenanceResumeOutcome::RetainedFailure;
+        return Err(RootMaintenanceResumeOutcome::RetainedFailure);
     }
     if runtime::nested::source_ioctl_parent_blocks_provider_resume(ticket.owner.dispatch_id) {
-        return RootMaintenanceResumeOutcome::DeferredRetry;
+        return Err(RootMaintenanceResumeOutcome::DeferredRetry);
     }
     let Some(pending) = root_maintenance_owner::pending(ticket) else {
         trace_root_refusal(ticket, b"pending-owner", 0);
-        return RootMaintenanceResumeOutcome::RetainedFailure;
+        return Err(RootMaintenanceResumeOutcome::RetainedFailure);
     };
     let Some(key) = root_maintenance_owner::key(ticket) else {
         trace_root_refusal(ticket, b"pending-key", 0);
-        return RootMaintenanceResumeOutcome::RetainedFailure;
+        return Err(RootMaintenanceResumeOutcome::RetainedFailure);
     };
     let continuation = match root_maintenance_owner::transfer_phase(ticket) {
         Some(TransferPhase::Transferred { accepted: AcceptedTransfer::Frame(next_key), .. }) =>
             transferred_hosted(ticket, next_key),
         _ => exact_hosted(ticket, pending, key),
     };
-    let Some(continuation) = continuation else {
-        // exact_hosted/transferred_hosted emitted a reason mask at the failed predicate.
-        return RootMaintenanceResumeOutcome::RetainedFailure;
+    // exact_hosted/transferred_hosted emitted a reason mask at the failed predicate.
+    let continuation = continuation.ok_or(RootMaintenanceResumeOutcome::RetainedFailure)?;
+    Ok(AdmittedResume { pending, key, continuation })
+}
+
+unsafe fn run_root_maintenance_inner(
+    nt_handler: *mut ExecNtHandler,
+    mut ticket: root_maintenance_owner::RootMaintenanceTicket,
+) -> RootMaintenanceResumeOutcome {
+    // Both stage results are matched in place: moving them out would copy their large payloads
+    // into a second slot of this frame, which stays live across the nested resume (#703).
+    let admitted = admit_resume(ticket);
+    let admitted = match &admitted {
+        Ok(admitted) => admitted,
+        Err(outcome) => return *outcome,
     };
+    let (pending, key) = (&admitted.pending, admitted.key);
     if root_maintenance_owner::nested_pending(ticket) {
         return redrive_nested_service(nt_handler, ticket, pending);
     }
-    let pump = if let Some(returned) = root_maintenance_owner::result(ticket) {
-        // The physical receive half already returned. Its result is the sole authority for a
-        // terminal or repark retry; repeating that native receive would duplicate effects.
-        returned
-    } else {
-        let was_resuming = root_maintenance_owner::is_resuming(ticket);
-        // Capacity is a no-effect preflight. Own it while the pure frame is still Ready.
-        if root_maintenance_owner::with_callback(ticket, |_| ()).is_none() {
-            let Ok(callback_transfer) = component_callback_transfer::CallbackTransfer::reserve() else {
-                if was_resuming { trace_root_refusal(ticket, b"callback-reserve", 0); }
-                return if was_resuming { RootMaintenanceResumeOutcome::RetainedFailure }
-                    else { RootMaintenanceResumeOutcome::DeferredRetry };
-            };
-            if root_maintenance_owner::store_callback(ticket, callback_transfer).is_err() {
-                trace_root_refusal(ticket, b"callback-reserve-store", 0);
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            }
+    let returned = returned_pump(ticket, pending, key);
+    let pump = match &returned {
+        Ok((rebased, pump)) => {
+            ticket = *rebased;
+            pump
         }
-        if !was_resuming {
-            if !root_maintenance_owner::is_admitted(ticket) {
-                trace_root_refusal(ticket, b"owner-not-admitted", 0);
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            }
-            match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .begin_root_maintenance_resume(
-                    ticket.dispatch.lane(), ticket.reply, ticket.dispatch, key, ticket.owner,
-                ) {
-                Ok(_) => {}
-                Err(nt_component_suspension::LaneError::Busy) =>
-                    return RootMaintenanceResumeOutcome::DeferredRetry,
-                Err(error) => {
-                    trace_root_refusal(ticket, b"begin-resume", lane_error_code(error));
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-            }
-            if !root_maintenance_owner::mark_resuming(ticket) {
-                trace_root_refusal(ticket, b"mark-resuming", 0);
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            }
-        }
-        match restore_physical(ticket) {
-            Some(Ok(())) => {}
-            result => {
-                let error = match result {
-                    Some(Err(error)) => physical_error_code(error),
-                    _ => 0,
-                };
-                let step = root_maintenance_owner::with_physical(ticket, |physical| {
-                    physical.restore_step()
-                });
-                trace_root_refusal(ticket, b"physical-restore",
-                    (error << 8) | restore_step_code(step));
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            }
-        }
-        let returned = win32k_glue::resume_suspended_root_maintenance_component(pending);
-        ticket = match root_maintenance_owner::store_result(ticket, returned) {
-            Ok(rebased) => rebased,
-            Err(returned) => {
-                let retained = root_maintenance_owner::retain_refused_result(ticket, returned);
-                trace_root_refusal(ticket, if retained { b"store-pump-result" }
-                    else { b"store-result-owner-lost" }, returned.reply_cap);
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            }
-        };
-        returned.completion
+        Err(outcome) => return *outcome,
     };
-    if matches!(&pump, win32k_glue::RootMaintenancePumpCompletion::Restored(
+    if matches!(pump, win32k_glue::RootMaintenancePumpCompletion::Restored(
         win32k_glue::ProviderWaitPumpCompletion::UserCallbackSuspended,
     )) {
-        if matches!(root_maintenance_owner::transfer_phase(ticket),
-            Some(TransferPhase::Transferred {
-                kind: TransferKind::CallbackTerminal,
-                accepted: AcceptedTransfer::Terminal(_),
-            }))
-        {
-            return RootMaintenanceResumeOutcome::Terminal;
-        }
-        if root_maintenance_owner::transfer_phase(ticket) != Some(TransferPhase::Returned) {
-            trace_root_refusal(ticket, b"callback-phase", 0);
-            return RootMaintenanceResumeOutcome::RetainedFailure;
-        }
-        let token = if let Some(token) = root_maintenance_owner::callback_token(ticket) {
-            token
-        } else {
-            let captured = root_maintenance_owner::with_callback(ticket, |callback_transfer| {
-                callback_transfer.capture(
-                    pending.snapshot.client, ticket.dispatch.lane(), ticket.owner.dispatch_id,
-                )
-            });
-            let token = match captured {
-                Some(Ok(token)) => token,
-                Some(Err(status)) => {
-                    trace_root_refusal(ticket, b"callback-capture", status as u64);
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-                None => {
-                    trace_root_refusal(ticket, b"callback-owner", 0);
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-            };
-            if !root_maintenance_owner::store_callback_token(ticket, token) {
-                trace_root_refusal(ticket, b"callback-token-store", token);
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            }
-            token
-        };
-        if !root_maintenance_owner::begin_result_transfer(
-            ticket, TransferKind::CallbackTerminal, key,
-        ) {
-            trace_root_refusal(ticket, b"callback-transfer-begin", 0);
-            return RootMaintenanceResumeOutcome::RetainedFailure;
-        }
-        return match component_terminal::retain_maintenance_callback_transfer(ticket, key, token) {
-            Ok(identity) => {
-                if root_maintenance_owner::accept_result_transfer(
-                    ticket, AcceptedTransfer::Terminal(identity),
-                ) { RootMaintenanceResumeOutcome::Terminal }
-                else {
-                    trace_root_refusal(ticket, b"callback-transfer-accept", 0);
-                    let _ = root_maintenance_owner::mark_result_transfer_indeterminate(ticket);
-                    RootMaintenanceResumeOutcome::RetainedFailure
-                }
-            }
-            Err(error) => pure_transfer_refused(ticket, error),
-        };
+        return transfer_callback_terminal(ticket, pending, key);
     }
     // No callback was yielded. The reserved payload has no native effect to retain.
     let _ = root_maintenance_owner::take_callback(ticket);
-    match pump {
-        win32k_glue::RootMaintenancePumpCompletion::GuiCopyoutPending(_) => {
-            let Some(snapshot) = root_maintenance_owner::begin_gui_capture(ticket) else {
-                let _ = root_maintenance_owner::quarantine_gui_result(ticket);
-                trace_root_refusal(ticket, b"gui-capture-owner", 0);
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            };
-            let pump = match win32k_glue::resume_root_maintenance_gui_copyout_capture(snapshot) {
-                Ok(None) => {
-                    let _ = root_maintenance_owner::return_gui_capture_no_effect(ticket);
-                    return RootMaintenanceResumeOutcome::DeferredRetry;
-                }
-                Ok(Some(pump)) => pump,
-                Err(win32k_glue::RootGuiCaptureError::ForeignPage) => {
-                    let _ = root_maintenance_owner::fence_gui_capture(ticket);
-                    trace_root_refusal(ticket, b"gui-capture-foreign-page", 0);
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-                Err(win32k_glue::RootGuiCaptureError::Uncertain) => {
-                    let _ = root_maintenance_owner::fence_gui_capture(ticket);
-                    trace_root_refusal(ticket, b"gui-capture-uncertain", 0);
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-            };
-            let returned = win32k_glue::classify_root_maintenance_returned_pump(
-                pending, pump, snapshot.channel, win32k_glue::RootMaintenancePagePhase::Active,
-            );
-            match root_maintenance_owner::finish_gui_capture(ticket, returned) {
-                Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
-                Err(returned) => {
-                    let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
-                    RootMaintenanceResumeOutcome::RetainedFailure
-                }
+    finish_returned_pump(nt_handler, ticket, admitted, pump)
+}
+
+/// The receive half's pump: the stored result when it already returned, otherwise its first
+/// resume. Its restore temporaries live in this frame only while it runs (#703).
+#[inline(never)]
+unsafe fn returned_pump(
+    mut ticket: root_maintenance_owner::RootMaintenanceTicket,
+    pending: &win32k_glue::PendingRootMaintenanceDispatch,
+    key: nt_component_suspension::SuspensionKey,
+) -> Result<
+    (root_maintenance_owner::RootMaintenanceTicket, win32k_glue::RootMaintenancePumpCompletion),
+    RootMaintenanceResumeOutcome,
+> {
+    if let Some(returned) = root_maintenance_owner::result(ticket) {
+        // The physical receive half already returned. Its result is the sole authority for a
+        // terminal or repark retry; repeating that native receive would duplicate effects.
+        return Ok((ticket, returned));
+    }
+    let was_resuming = root_maintenance_owner::is_resuming(ticket);
+    // Capacity is a no-effect preflight. Own it while the pure frame is still Ready.
+    if root_maintenance_owner::with_callback(ticket, |_| ()).is_none() {
+        let Ok(callback_transfer) = component_callback_transfer::CallbackTransfer::reserve() else {
+            if was_resuming { trace_root_refusal(ticket, b"callback-reserve", 0); }
+            return Err(if was_resuming { RootMaintenanceResumeOutcome::RetainedFailure }
+                else { RootMaintenanceResumeOutcome::DeferredRetry });
+        };
+        if root_maintenance_owner::store_callback(ticket, callback_transfer).is_err() {
+            trace_root_refusal(ticket, b"callback-reserve-store", 0);
+            return Err(RootMaintenanceResumeOutcome::RetainedFailure);
+        }
+    }
+    if !was_resuming {
+        if !root_maintenance_owner::is_admitted(ticket) {
+            trace_root_refusal(ticket, b"owner-not-admitted", 0);
+            return Err(RootMaintenanceResumeOutcome::RetainedFailure);
+        }
+        match (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+            .begin_root_maintenance_resume(
+                ticket.dispatch.lane(), ticket.reply, ticket.dispatch, key, ticket.owner,
+            ) {
+            Ok(_) => {}
+            Err(nt_component_suspension::LaneError::Busy) =>
+                return Err(RootMaintenanceResumeOutcome::DeferredRetry),
+            Err(error) => {
+                trace_root_refusal(ticket, b"begin-resume", lane_error_code(error));
+                return Err(RootMaintenanceResumeOutcome::RetainedFailure);
             }
         }
-        win32k_glue::RootMaintenancePumpCompletion::GuiCopyoutReply(_) => {
-            let Some(snapshot) = root_maintenance_owner::begin_gui_reply(ticket) else {
-                let _ = root_maintenance_owner::quarantine_gui_result(ticket);
-                trace_root_refusal(ticket, b"gui-reply-owner", 0);
+        if !root_maintenance_owner::mark_resuming(ticket) {
+            trace_root_refusal(ticket, b"mark-resuming", 0);
+            return Err(RootMaintenanceResumeOutcome::RetainedFailure);
+        }
+    }
+    match restore_physical(ticket) {
+        Some(Ok(())) => {}
+        result => {
+            let error = match result {
+                Some(Err(error)) => physical_error_code(error),
+                _ => 0,
+            };
+            let step = root_maintenance_owner::with_physical(ticket, |physical| {
+                physical.restore_step()
+            });
+            trace_root_refusal(ticket, b"physical-restore",
+                (error << 8) | restore_step_code(step));
+            return Err(RootMaintenanceResumeOutcome::RetainedFailure);
+        }
+    }
+    let returned = win32k_glue::resume_suspended_root_maintenance_component(*pending);
+    ticket = match root_maintenance_owner::store_result(ticket, returned) {
+        Ok(rebased) => rebased,
+        Err(returned) => {
+            let retained = root_maintenance_owner::retain_refused_result(ticket, returned);
+            trace_root_refusal(ticket, if retained { b"store-pump-result" }
+                else { b"store-result-owner-lost" }, returned.reply_cap);
+            return Err(RootMaintenanceResumeOutcome::RetainedFailure);
+        }
+    };
+    Ok((ticket, returned.completion))
+}
+
+/// A yielded callback transfers the pure frame to a callback terminal (#703: own frame).
+#[inline(never)]
+unsafe fn transfer_callback_terminal(
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    pending: &win32k_glue::PendingRootMaintenanceDispatch,
+    key: nt_component_suspension::SuspensionKey,
+) -> RootMaintenanceResumeOutcome {
+    if matches!(root_maintenance_owner::transfer_phase(ticket),
+        Some(TransferPhase::Transferred {
+            kind: TransferKind::CallbackTerminal,
+            accepted: AcceptedTransfer::Terminal(_),
+        }))
+    {
+        return RootMaintenanceResumeOutcome::Terminal;
+    }
+    if root_maintenance_owner::transfer_phase(ticket) != Some(TransferPhase::Returned) {
+        trace_root_refusal(ticket, b"callback-phase", 0);
+        return RootMaintenanceResumeOutcome::RetainedFailure;
+    }
+    let token = if let Some(token) = root_maintenance_owner::callback_token(ticket) {
+        token
+    } else {
+        let captured = root_maintenance_owner::with_callback(ticket, |callback_transfer| {
+            callback_transfer.capture(
+                pending.snapshot.client, ticket.dispatch.lane(), ticket.owner.dispatch_id,
+            )
+        });
+        let token = match captured {
+            Some(Ok(token)) => token,
+            Some(Err(status)) => {
+                trace_root_refusal(ticket, b"callback-capture", status as u64);
                 return RootMaintenanceResumeOutcome::RetainedFailure;
-            };
-            let claim = match crate::spawn_hosts::claim_gui_copyout_reply(
-                &snapshot.channel, &snapshot.pump, ticket.dispatch,
-            ) {
-                Ok(claim) => claim,
-                Err(crate::spawn_hosts::GuiCopyoutClaimError::BusyNoEffect) => {
-                    let _ = root_maintenance_owner::return_gui_reply_no_effect(ticket);
-                    return RootMaintenanceResumeOutcome::DeferredRetry;
-                }
-                Err(crate::spawn_hosts::GuiCopyoutClaimError::InvalidIdentity) => {
-                    let _ = root_maintenance_owner::fence_gui_reply(ticket);
-                    trace_root_refusal(ticket, b"gui-reply-identity", 0);
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-            };
-            let next = match win32k_glue::resume_root_maintenance_gui_copyout_reply(
-                snapshot, claim,
-            ) {
-                Ok(next) => next,
-                Err(win32k_glue::RootGuiReplyError::ForeignPage) => {
-                    let _ = root_maintenance_owner::fence_gui_reply(ticket);
-                    trace_root_refusal(ticket, b"gui-reply-foreign-page", 0);
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-                Err(win32k_glue::RootGuiReplyError::Uncertain) => {
-                    let _ = root_maintenance_owner::fence_gui_reply(ticket);
-                    trace_root_refusal(ticket, b"gui-reply-uncertain", 0);
-                    return RootMaintenanceResumeOutcome::RetainedFailure;
-                }
-            };
-            let mut channel = snapshot.channel;
-            channel.reply_cap = next.reply_cap;
-            let returned = win32k_glue::classify_root_maintenance_returned_pump(
-                pending, next, channel, win32k_glue::RootMaintenancePagePhase::Active,
-            );
-            match root_maintenance_owner::finish_gui_reply(ticket, returned) {
-                Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
-                Err(returned) => {
-                    let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
-                    RootMaintenanceResumeOutcome::RetainedFailure
-                }
+            }
+            None => {
+                trace_root_refusal(ticket, b"callback-owner", 0);
+                return RootMaintenanceResumeOutcome::RetainedFailure;
+            }
+        };
+        if !root_maintenance_owner::store_callback_token(ticket, token) {
+            trace_root_refusal(ticket, b"callback-token-store", token);
+            return RootMaintenanceResumeOutcome::RetainedFailure;
+        }
+        token
+    };
+    if !root_maintenance_owner::begin_result_transfer(
+        ticket, TransferKind::CallbackTerminal, key,
+    ) {
+        trace_root_refusal(ticket, b"callback-transfer-begin", 0);
+        return RootMaintenanceResumeOutcome::RetainedFailure;
+    }
+    return match component_terminal::retain_maintenance_callback_transfer(ticket, key, token) {
+        Ok(identity) => {
+            if root_maintenance_owner::accept_result_transfer(
+                ticket, AcceptedTransfer::Terminal(identity),
+            ) { RootMaintenanceResumeOutcome::Terminal }
+            else {
+                trace_root_refusal(ticket, b"callback-transfer-accept", 0);
+                let _ = root_maintenance_owner::mark_result_transfer_indeterminate(ticket);
+                RootMaintenanceResumeOutcome::RetainedFailure
             }
         }
+        Err(error) => pure_transfer_refused(ticket, error),
+    };
+}
+
+/// Route one returned pump to its terminal or repark owner. Each arm's moved values occupy
+/// this frame only after the receive half returned, never across its nested resume (#703).
+#[inline(never)]
+unsafe fn finish_returned_pump(
+    nt_handler: *mut ExecNtHandler,
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    admitted: &AdmittedResume,
+    pump: &win32k_glue::RootMaintenancePumpCompletion,
+) -> RootMaintenanceResumeOutcome {
+    let (pending, key, continuation) = (&admitted.pending, admitted.key, admitted.continuation);
+    match *pump {
+        win32k_glue::RootMaintenancePumpCompletion::GuiCopyoutPending(_) =>
+            resume_gui_capture(ticket, pending),
+        win32k_glue::RootMaintenancePumpCompletion::GuiCopyoutReply(_) =>
+            resume_gui_reply(ticket, pending),
         win32k_glue::RootMaintenancePumpCompletion::Restored(
             win32k_glue::ProviderWaitPumpCompletion::Completed(dispatch),
-        ) => {
-            if matches!(root_maintenance_owner::transfer_phase(ticket),
-                Some(TransferPhase::Transferred {
-                    kind: TransferKind::Terminal,
-                    accepted: AcceptedTransfer::Terminal(_),
-                }))
-            {
-                return RootMaintenanceResumeOutcome::Terminal;
-            }
-            if !root_maintenance_owner::begin_result_transfer(
-                ticket, TransferKind::Terminal, key,
-            ) {
-                trace_root_refusal(ticket, b"terminal-transfer-begin", key.id);
-                return RootMaintenanceResumeOutcome::RetainedFailure;
-            }
-            let retained = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .retain_shared_root_maintenance_terminal_running(
-                    ticket.route, ticket.dispatch, ticket.dispatch.lane(), ticket.reply,
-                    key, ticket.owner, component_terminal::NativeTerminal::completed(dispatch),
-                );
-            match retained {
-                Ok(identity) => {
-                    if root_maintenance_owner::accept_result_transfer(
-                        ticket, AcceptedTransfer::Terminal(identity),
-                    ) { RootMaintenanceResumeOutcome::Terminal }
-                    else {
-                        trace_root_refusal(ticket, b"terminal-transfer-accept", key.id);
-                        let _ = root_maintenance_owner::mark_result_transfer_indeterminate(ticket);
-                        RootMaintenanceResumeOutcome::RetainedFailure
-                    }
-                }
-                Err((error, _payload)) => pure_transfer_refused(ticket, error),
-            }
-        }
+        ) => transfer_completed_terminal(ticket, key, dispatch),
         win32k_glue::RootMaintenancePumpCompletion::Restored(
             win32k_glue::ProviderWaitPumpCompletion::Reparked(next),
         ) => {
@@ -662,14 +616,152 @@ unsafe fn run_root_maintenance_inner(
     }
 }
 
+/// Capture a pending GUI copyout. Its pump temporaries are paid only on this arm (#703).
+#[inline(never)]
+unsafe fn resume_gui_capture(
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    pending: &win32k_glue::PendingRootMaintenanceDispatch,
+) -> RootMaintenanceResumeOutcome {
+    let Some(snapshot) = root_maintenance_owner::begin_gui_capture(ticket) else {
+        let _ = root_maintenance_owner::quarantine_gui_result(ticket);
+        trace_root_refusal(ticket, b"gui-capture-owner", 0);
+        return RootMaintenanceResumeOutcome::RetainedFailure;
+    };
+    let pump = match win32k_glue::resume_root_maintenance_gui_copyout_capture(snapshot) {
+        Ok(None) => {
+            let _ = root_maintenance_owner::return_gui_capture_no_effect(ticket);
+            return RootMaintenanceResumeOutcome::DeferredRetry;
+        }
+        Ok(Some(pump)) => pump,
+        Err(win32k_glue::RootGuiCaptureError::ForeignPage) => {
+            let _ = root_maintenance_owner::fence_gui_capture(ticket);
+            trace_root_refusal(ticket, b"gui-capture-foreign-page", 0);
+            return RootMaintenanceResumeOutcome::RetainedFailure;
+        }
+        Err(win32k_glue::RootGuiCaptureError::Uncertain) => {
+            let _ = root_maintenance_owner::fence_gui_capture(ticket);
+            trace_root_refusal(ticket, b"gui-capture-uncertain", 0);
+            return RootMaintenanceResumeOutcome::RetainedFailure;
+        }
+    };
+    let returned = win32k_glue::classify_root_maintenance_returned_pump(
+        *pending, pump, snapshot.channel, win32k_glue::RootMaintenancePagePhase::Active,
+    );
+    match root_maintenance_owner::finish_gui_capture(ticket, returned) {
+        Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
+        Err(returned) => {
+            let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
+            RootMaintenanceResumeOutcome::RetainedFailure
+        }
+    }
+}
+
+/// Claim and continue a GUI copyout Reply. Its pump temporaries are paid only here (#703).
+#[inline(never)]
+unsafe fn resume_gui_reply(
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    pending: &win32k_glue::PendingRootMaintenanceDispatch,
+) -> RootMaintenanceResumeOutcome {
+    let Some(snapshot) = root_maintenance_owner::begin_gui_reply(ticket) else {
+        let _ = root_maintenance_owner::quarantine_gui_result(ticket);
+        trace_root_refusal(ticket, b"gui-reply-owner", 0);
+        return RootMaintenanceResumeOutcome::RetainedFailure;
+    };
+    let claim = match crate::spawn_hosts::claim_gui_copyout_reply(
+        &snapshot.channel, &snapshot.pump, ticket.dispatch,
+    ) {
+        Ok(claim) => claim,
+        Err(crate::spawn_hosts::GuiCopyoutClaimError::BusyNoEffect) => {
+            let _ = root_maintenance_owner::return_gui_reply_no_effect(ticket);
+            return RootMaintenanceResumeOutcome::DeferredRetry;
+        }
+        Err(crate::spawn_hosts::GuiCopyoutClaimError::InvalidIdentity) => {
+            let _ = root_maintenance_owner::fence_gui_reply(ticket);
+            trace_root_refusal(ticket, b"gui-reply-identity", 0);
+            return RootMaintenanceResumeOutcome::RetainedFailure;
+        }
+    };
+    let next = match win32k_glue::resume_root_maintenance_gui_copyout_reply(
+        snapshot, claim,
+    ) {
+        Ok(next) => next,
+        Err(win32k_glue::RootGuiReplyError::ForeignPage) => {
+            let _ = root_maintenance_owner::fence_gui_reply(ticket);
+            trace_root_refusal(ticket, b"gui-reply-foreign-page", 0);
+            return RootMaintenanceResumeOutcome::RetainedFailure;
+        }
+        Err(win32k_glue::RootGuiReplyError::Uncertain) => {
+            let _ = root_maintenance_owner::fence_gui_reply(ticket);
+            trace_root_refusal(ticket, b"gui-reply-uncertain", 0);
+            return RootMaintenanceResumeOutcome::RetainedFailure;
+        }
+    };
+    let mut channel = snapshot.channel;
+    channel.reply_cap = next.reply_cap;
+    let returned = win32k_glue::classify_root_maintenance_returned_pump(
+        *pending, next, channel, win32k_glue::RootMaintenancePagePhase::Active,
+    );
+    match root_maintenance_owner::finish_gui_reply(ticket, returned) {
+        Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
+        Err(returned) => {
+            let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
+            RootMaintenanceResumeOutcome::RetainedFailure
+        }
+    }
+}
+
+/// Transfer a completed provider dispatch to its terminal. The terminal value is built in this
+/// frame only (#703).
+#[inline(never)]
+unsafe fn transfer_completed_terminal(
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    key: nt_component_suspension::SuspensionKey,
+    dispatch: win32k_glue::CompletedWin32kDispatch,
+) -> RootMaintenanceResumeOutcome {
+    if matches!(root_maintenance_owner::transfer_phase(ticket),
+        Some(TransferPhase::Transferred {
+            kind: TransferKind::Terminal,
+            accepted: AcceptedTransfer::Terminal(_),
+        }))
+    {
+        return RootMaintenanceResumeOutcome::Terminal;
+    }
+    if !root_maintenance_owner::begin_result_transfer(
+        ticket, TransferKind::Terminal, key,
+    ) {
+        trace_root_refusal(ticket, b"terminal-transfer-begin", key.id);
+        return RootMaintenanceResumeOutcome::RetainedFailure;
+    }
+    let retained = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .retain_shared_root_maintenance_terminal_running(
+            ticket.route, ticket.dispatch, ticket.dispatch.lane(), ticket.reply,
+            key, ticket.owner, component_terminal::NativeTerminal::completed(dispatch),
+        );
+    match retained {
+        Ok(identity) => {
+            if root_maintenance_owner::accept_result_transfer(
+                ticket, AcceptedTransfer::Terminal(identity),
+            ) { RootMaintenanceResumeOutcome::Terminal }
+            else {
+                trace_root_refusal(ticket, b"terminal-transfer-accept", key.id);
+                let _ = root_maintenance_owner::mark_result_transfer_indeterminate(ticket);
+                RootMaintenanceResumeOutcome::RetainedFailure
+            }
+        }
+        Err((error, _payload)) => pure_transfer_refused(ticket, error),
+    }
+}
+
 /// Continue the already returned receive only after its intercepted service settled. The
 /// scheduler's retained nested-restore path owns the parent release and the subsequent receive;
 /// the original maintenance receive entry is never repeated.
+#[inline(never)]
 unsafe fn redrive_nested_service(
     nt_handler: *mut ExecNtHandler,
     ticket: root_maintenance_owner::RootMaintenanceTicket,
-    mut pending: win32k_glue::PendingRootMaintenanceDispatch,
+    pending: &win32k_glue::PendingRootMaintenanceDispatch,
 ) -> RootMaintenanceResumeOutcome {
+    let mut pending = *pending;
     let Some(held) = root_maintenance_owner::take_nested(ticket) else {
         return RootMaintenanceResumeOutcome::DeferredRetry;
     };
