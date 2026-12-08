@@ -120,6 +120,11 @@ fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> 
 mod driver_launch {
     pub(crate) unsafe fn unsettled_queued_callback() -> bool { panic!("AddDevice owns this wait") }
 }
+struct ParkedRootHeldOwnerPermit;
+impl ParkedRootHeldOwnerPermit {
+    unsafe fn retained() -> Option<Self> { panic!("AddDevice owns this wait") }
+    fn owner(&self) -> nt_driver_start::ParkedTurn { panic!("AddDevice owns this wait") }
+}
 mod nt_driver_start {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum ParkedTurn { AddDevice, QueuedCallback }
@@ -136,6 +141,9 @@ unsafe fn parked_turn_call(_: &Message, turn: nt_driver_start::ParkedTurn) -> nt
 }
 
 pub(crate) mod runtime {
+    pub(crate) unsafe fn defer_hosted_delivery_for_held_owner(
+        _: u64, _: u64, _: &crate::ParkedRootHeldOwnerPermit,
+    ) -> Result<(), ()> { panic!("AddDevice owns this wait") }
     pub(crate) unsafe fn defer_hosted_delivery(reply: u64, badge: u64) -> Result<(), ()> {
         let mut state = crate::state().lock().unwrap();
         if !state.delivered_unexecuted || state.acknowledged

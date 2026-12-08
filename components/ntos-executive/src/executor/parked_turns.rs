@@ -66,6 +66,12 @@ unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
     }
 }
 
+/// The root's progress identity, for an ingress row that withholds a held parent's deferred
+/// Receive child until it moves (#382 S2).
+pub(crate) unsafe fn root_wake_epochs() -> nt_driver_start::WakeEpochs {
+    wake_epochs()
+}
+
 /// One batch drive's standing toward the parked AddDevice turn (#658). Every batch drive
 /// enters one; `turn_owner` is true only for the flat-root AddDevice phase's drive, which
 /// drives only the turn owner's batch. Dropping it restores the enclosing drive's standing,

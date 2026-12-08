@@ -15504,6 +15504,42 @@ unsafe fn service_parked_add_device_notification(
     Ok(())
 }
 
+/// The innermost settlement owner that still holds a physical parent and its Reply (#382 S2):
+/// a queued callback, then a Hook or generic File pump, then a port CONNECT pump. Each is the
+/// child of the next, so the first one found is the owner the root's progress waits on.
+pub(crate) unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
+    use nt_driver_start::ParkedTurn as Owner;
+    if crate::driver_launch::unsettled_queued_callback() {
+        Some(Owner::QueuedCallback)
+    } else if crate::driver_launch::generic_file_pump_unsettled()
+        || crate::driver_launch::hook_source_unsettled()
+    {
+        Some(Owner::FilePump)
+    } else if crate::driver_launch::unsettled_suspended_connect_pump() {
+        Some(Owner::ConnectPump)
+    } else {
+        None
+    }
+}
+
+/// Proof that a held settlement owner of one kind still holds the root (#382 S2). It is checked
+/// again at the deferral, so a Call returns to its row only while that owner is held.
+pub(crate) struct ParkedRootHeldOwnerPermit(nt_driver_start::ParkedTurn);
+
+impl ParkedRootHeldOwnerPermit {
+    pub(crate) unsafe fn retained() -> Option<Self> {
+        held_settlement_owner().map(Self)
+    }
+
+    pub(crate) fn owner(&self) -> nt_driver_start::ParkedTurn {
+        self.0
+    }
+
+    pub(crate) unsafe fn is_exact(&self) -> bool {
+        held_settlement_owner() == Some(self.0)
+    }
+}
+
 /// Proof that the newest physical queue callback still needs a local child or a certified
 /// no-effects restore retry. The selector includes queue generation and physical Reply identity;
 /// it is reselected at every park because the Reply can be refreshed within one generation.

@@ -8,6 +8,11 @@
 //! a `Retained` settlement under a parked AddDevice turn: a Call it returned to its row would be
 //! delivered again by the very next receive, and the root would spin without blocking.
 //!
+//! #382 S2: a `Retained` CONNECT or File pump holds the root the same way. Its Call delivered
+//! meanwhile runs, or returns to its row under the held owner's permit when it is that owner's
+//! own selected Receive child. The root received over it instead, which quarantined the
+//! unrelated Call's Reply. A Retained wait that names no held owner is a refusal, not a receive.
+//!
 //! Compile the production `park_queued_callback_root_receive`, `wait_retained_settlement` and
 //! their Call policy helper with only the physical receive, ingress-owner and turn-owner
 //! effects mocked.
@@ -59,7 +64,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 15 passed"), "every case ran:\n{stdout}");
 }
 
 
@@ -104,6 +109,15 @@ struct ParkedRootQueuedCallbackPermit(u64);
 impl ParkedRootQueuedCallbackPermit {
     fn retained() -> Option<Self> { Some(Self(CALLBACK)) }
 }
+/// The innermost held settlement owner: a queued callback while one is unsettled, else `held`.
+struct ParkedRootHeldOwnerPermit(ParkedTurn);
+impl ParkedRootHeldOwnerPermit {
+    unsafe fn retained() -> Option<Self> {
+        let state = state();
+        if state.unsettled { Some(Self(ParkedTurn::QueuedCallback)) } else { state.held.map(Self) }
+    }
+    fn owner(&self) -> ParkedTurn { self.0 }
+}
 
 #[derive(Default)]
 struct State {
@@ -116,10 +130,11 @@ struct State {
     delivery: u8,
     add_device: bool,
     parks: u32,
+    held: Option<ParkedTurn>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     effects: Vec::new(), win32k_busy: false, owns_volume: false, child_selected: false,
-    can_park: true, unsettled: true, delivery: 1, add_device: false, parks: 0,
+    can_park: true, unsettled: true, delivery: 1, add_device: false, parks: 0, held: None,
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -194,7 +209,19 @@ pub(crate) mod runtime {
         reply: u64, _: u64, permit: &crate::ParkedRootQueuedCallbackPermit,
     ) -> Result<(), ()> {
         assert_eq!((reply, permit.0), (crate::CALL_REPLY, crate::CALLBACK));
-        crate::effect("defer-child"); Ok(())
+        crate::effect("defer-queued"); Ok(())
+    }
+    pub(crate) unsafe fn defer_hosted_delivery_for_held_owner(
+        reply: u64, _: u64, permit: &crate::ParkedRootHeldOwnerPermit,
+    ) -> Result<(), ()> {
+        assert_eq!(reply, crate::CALL_REPLY);
+        crate::effect(match permit.owner() {
+            crate::ParkedTurn::QueuedCallback => "defer-held-queued",
+            crate::ParkedTurn::ConnectPump => "defer-held-connect",
+            crate::ParkedTurn::FilePump => "defer-held-file",
+            crate::ParkedTurn::AddDevice => unreachable!("an AddDevice turn parks on its own"),
+        });
+        Ok(())
     }
 }
 mod spawn_hosts {
@@ -234,6 +261,7 @@ fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
     state.unsettled = true;
     state.delivery = 1;
     state.add_device = false;
+    state.held = None;
 }
 /// A `Retained` settlement: the callback is unsettled but has no parkable root action.
 fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>) {
@@ -276,7 +304,7 @@ fn an_unrelated_call_is_admitted_without_a_retained_ticket_or_receive() {
 fn a_win32k_call_with_a_busy_publication_is_deferred_to_ingress() {
     reset(true, false, false);
     let (result, consumed, effects) = park(CALL_BADGE, NATIVE, WIN32K_BASE + 1);
-    assert_eq!(effects, ["defer", "receive"]);
+    assert_eq!(effects, ["defer-queued", "receive"]);
     assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
     assert!(consumed);
     // An ordinary Call still runs while the publication is busy.
@@ -288,7 +316,7 @@ fn a_win32k_call_with_a_busy_publication_is_deferred_to_ingress() {
 fn a_call_while_the_journal_owns_the_volume_is_deferred_to_ingress() {
     reset(false, true, false);
     let (result, consumed, effects) = park(CALL_BADGE, NATIVE, 4);
-    assert_eq!(effects, ["defer", "receive"]);
+    assert_eq!(effects, ["defer-queued", "receive"]);
     assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
     assert!(consumed);
 }
@@ -297,7 +325,7 @@ fn a_call_while_the_journal_owns_the_volume_is_deferred_to_ingress() {
 fn the_selected_receive_child_returns_under_the_callback_permit() {
     reset(false, false, true);
     let (result, consumed, effects) = park(CHILD_BADGE, NATIVE, 4);
-    assert_eq!(effects, ["defer-child", "receive"]);
+    assert_eq!(effects, ["defer-queued", "receive"]);
     assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
     assert!(consumed);
 }
@@ -324,7 +352,7 @@ fn a_retained_callback_returns_a_deferred_call_before_receiving() {
     reset(false, true, false);
     let (result, consumed, reason, effects) = wait(1, true);
     assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
-    assert_eq!(effects, ["defer", "receive"]);
+    assert_eq!(effects, ["defer-held-queued", "receive"]);
 }
 
 #[test]
@@ -333,12 +361,68 @@ fn a_retained_callback_cannot_receive_over_an_inexact_delivery() {
     for delivery in [2, 3] {
         let (result, _, reason, effects) = wait(delivery, true);
         assert_eq!(result, QueuedCallbackPark::Turn(Turn::Exit));
-        assert_eq!(reason, Some(&b"retained-queued-callback-ingress-owner"[..]));
+        assert_eq!(reason, Some(&b"retained-settlement-ingress-owner"[..]));
         assert!(effects.is_empty());
     }
-    // With nothing delivered, or no callback unsettled, the wait is the plain receive.
+    // With nothing delivered, the wait is the plain receive.
     assert_eq!(wait(0, true).3, ["receive"]);
-    assert_eq!(wait(1, false).3, ["receive"]);
+    assert_eq!(wait(0, false).3, ["receive"]);
+}
+
+/// A Retained wait over a delivered Call with no held owner to answer for it is a refusal: a
+/// receive there would replace the delivered Call and quarantine its Reply.
+#[test]
+fn a_retained_wait_with_no_held_owner_never_receives_over_a_delivered_call() {
+    reset(false, false, false);
+    let (result, consumed, reason, effects) = wait(1, false);
+    assert_eq!(effects, Vec::<&str>::new(), "the root received over the delivered Call");
+    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Exit));
+    assert_eq!((consumed, reason), (false, Some(&b"retained-settlement-owner"[..])));
+}
+
+/// Wait on a Retained CONNECT or File pump with no queued callback or AddDevice turn (#382 S2).
+fn wait_held(held: ParkedTurn, badge: u64, child_selected: bool)
+    -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>)
+{
+    reset(false, false, child_selected);
+    {
+        let mut state = state();
+        state.effects.clear();
+        state.can_park = false;
+        state.unsettled = false;
+        state.held = Some(held);
+    }
+    let mut msg = Message { badge, mi: NATIVE, m0: 4, m1: 0, m2: 0, m3: 0 };
+    let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
+    let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
+    let mut consumed = false;
+    let result = unsafe { wait_retained_settlement(
+        &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, false,
+    ) };
+    (result, consumed, exit.reason, effects())
+}
+
+#[test]
+fn a_held_connect_or_file_pump_admits_an_unrelated_call_delivered_meanwhile() {
+    for held in [ParkedTurn::ConnectPump, ParkedTurn::FilePump] {
+        let (result, consumed, reason, effects) = wait_held(held, CALL_BADGE, false);
+        assert_eq!(effects, Vec::<&str>::new(),
+            "{held:?}: the root received over the unrelated Call instead of running it");
+        assert_eq!((result, consumed, reason), (QueuedCallbackPark::Admit(held), false, None));
+    }
+}
+
+#[test]
+fn a_held_connect_or_file_pump_returns_its_own_receive_child_to_its_row() {
+    for (held, defer) in [
+        (ParkedTurn::ConnectPump, "defer-held-connect"),
+        (ParkedTurn::FilePump, "defer-held-file"),
+    ] {
+        let (result, consumed, reason, effects) = wait_held(held, CHILD_BADGE, true);
+        assert_eq!(effects, [defer, "receive"],
+            "{held:?}: its settlement's own Receive child was admitted as a fresh Call");
+        assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
+    }
 }
 
 #[test]

@@ -62,7 +62,7 @@ pub(crate) use hosted::{
     can_park_hosted_reply, cancel_hosted, cancel_hosted_caller, defer_hosted_delivery,
     defer_hosted_win32k_delivery,
     current_unexecuted_hosted_delivery, CurrentUnexecutedHostedDelivery,
-    defer_hosted_delivery_for_queued_callback,
+    defer_hosted_delivery_for_queued_callback, defer_hosted_delivery_for_held_owner,
     mint_hosted_win32k_preentry_ticket, revalidate_hosted_win32k_preentry_ticket,
     trace_win32k_preentry_refusal,
     is_win32k_native_call,
@@ -89,6 +89,7 @@ pub(crate) use hosted::{
     ReceiveSettlementBoundary, ReceiveChildObservation, RootReplyImportOutcome,
     SelectedRootImportFailure,
     receive_child_pending, receive_child_pending_exact, receive_child_is_current, receive_child_observation,
+    receive_child_withheld,
     receive_child_delivery_allowed, with_bound_receive_scope,
 };
 pub(crate) use hosted::PendingSnapshot;

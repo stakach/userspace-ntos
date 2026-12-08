@@ -439,18 +439,21 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
         }
         // A page-in row owning the delivered child's Reply waits here for notifications only;
         // every hosted or component arrival stays retained in its own row until settlement.
+        // A child its held parent returned waits for the root's progress, as a notification.
         assert!(
-            !runtime::receive_child_pending() || crate::native_image_pagein_work::owns_receive_child(),
+            !runtime::receive_child_pending() || crate::native_image_pagein_work::owns_receive_child()
+                || runtime::receive_child_withheld(),
             "Receive child cannot be replaced by another ingress before its exact settlement"
         );
         // The snapshot journal owns the mounted volume through COMMIT and its terminal ACK.
-        // Autonomous Calls stay retained and unadmitted while that ownership is live, and
-        // while a held Receive parent awaits its child.
+        // Autonomous Calls stay retained and unadmitted while that ownership is live, while a
+        // held Receive parent awaits its child, and while a held settlement owner (a queued
+        // callback, a File pump or a CONNECT pump) holds a provider parent (#382 S2, #709).
         if !runtime::receive_child_pending()
             && !crate::writable_fs::volume_owner::owns_volume()
             && !crate::service_sec_image::parked_turn_snapshot().add_device_exclusive
             && !crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
-            && !crate::driver_launch::unsettled_queued_callback()
+            && crate::service_sec_image::held_settlement_owner().is_none()
         {
             if runtime::service_autonomous()
                 .expect("autonomous ingress remains retained on failure")

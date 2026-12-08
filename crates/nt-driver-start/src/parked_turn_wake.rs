@@ -145,6 +145,39 @@ impl ReadyNow {
     }
 }
 
+/// A selected Receive child its held parent returned to its row (#382 S2). Its row offers it
+/// to the root once for each identity of the root's progress: the same child under the same
+/// [`WakeEpochs`] is the refusal it already had, so offering it again would only spin. Any
+/// epoch that moves, or its delivery, offers it again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HeldChildOffer {
+    withheld_at: Option<WakeEpochs>,
+}
+
+impl HeldChildOffer {
+    pub const fn new() -> Self {
+        Self { withheld_at: None }
+    }
+
+    /// The held parent deferred the child; `now` is the progress identity it was refused at.
+    pub fn defer(&mut self, now: WakeEpochs) {
+        self.withheld_at = Some(now);
+    }
+
+    /// Whether the root may offer the child at progress `now`.
+    pub fn offers(&self, now: WakeEpochs) -> bool {
+        match self.withheld_at {
+            Some(seen) => seen != now,
+            None => true,
+        }
+    }
+
+    /// The child was delivered: its next deferral is a new refusal.
+    pub fn deliver(&mut self) {
+        self.withheld_at = None;
+    }
+}
+
 /// How a parked turn receives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParkedReceive {
