@@ -180,9 +180,12 @@ impl ParkedTurns {
 
     /// Whether the root's next receive may block. A parked turn polls instead when an epoch
     /// advanced since its pass began, its budget left work, or `ready` holds work it has not
-    /// polled for (#656); each poll consumes its cause.
+    /// polled for (#656); each poll consumes its cause. With no turn parked, only a spent
+    /// queued-callback settlement budget polls: that work belongs to no turn (#700).
     pub(super) unsafe fn receive_blocks(&mut self, ready: nt_driver_start::ReadyNow) -> bool {
-        if self.add_device.is_none() && self.queued_callbacks.is_empty() { return true; }
+        if self.add_device.is_none() && self.queued_callbacks.is_empty()
+            && ready.queued_settlement.is_none()
+        { return true; }
         match self.wake.before_receive(wake_epochs(), ready) {
             nt_driver_start::ParkedReceive::Block => true,
             nt_driver_start::ParkedReceive::Poll(source) => {

@@ -85,6 +85,8 @@ pub enum WakeSource {
     DeferredStart,
     /// An input of a CONNECT pump's empty child decision changed.
     LocalChild,
+    /// The queued-callback settlement spent its budget on progress with work left (#700).
+    QueuedSettlement,
 }
 
 impl WakeSource {
@@ -101,6 +103,7 @@ impl WakeSource {
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
             Self::LocalChild => b"local-child",
+            Self::QueuedSettlement => b"queued-settlement",
         }
     }
 }
@@ -118,6 +121,9 @@ pub struct ReadyNow {
     pub add_device_child: Option<u64>,
     /// A START deferred behind a released AddDevice turn.
     pub deferred_start: Option<u64>,
+    /// The queued-callback settlement spent its budget with work left: the count of spent
+    /// budgets. Each needs a full budget of progress, so a refusal never changes it (#700).
+    pub queued_settlement: Option<u64>,
 }
 
 impl ReadyNow {
@@ -127,6 +133,7 @@ impl ReadyNow {
         nested_runner: None,
         add_device_child: None,
         deferred_start: None,
+        queued_settlement: None,
     };
 
     /// The first kind of ready work, if any.
@@ -139,6 +146,8 @@ impl ReadyNow {
             Some(WakeSource::AddDeviceChild)
         } else if self.deferred_start.is_some() {
             Some(WakeSource::DeferredStart)
+        } else if self.queued_settlement.is_some() {
+            Some(WakeSource::QueuedSettlement)
         } else {
             None
         }
