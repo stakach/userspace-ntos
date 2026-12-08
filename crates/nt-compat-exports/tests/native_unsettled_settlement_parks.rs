@@ -16,6 +16,8 @@ use std::process::Command;
 
 const MAINTENANCE: &str =
     include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
+/// The owner kinds and their per-kind rules, compiled into the fixture as they are.
+const PARKED_TURN_CALL: &str = include_str!("../../nt-driver-start/src/parked_turn_call.rs");
 
 /// Each settlement in the maintenance pass, with the owner it names.
 const SETTLEMENTS: [(&str, &str); 3] = [
@@ -226,7 +228,8 @@ fn every_maintenance_settlement_parks_unless_blocked() {
 fn an_unsettled_owner_parks_on_its_next_event_and_only_blocked_stops() {
     let stop = item(MAINTENANCE, "fn unsettled_stop(");
     let helper = item(MAINTENANCE, "unsafe fn park_unsettled(");
-    let fixture = format!("{SUPPORT}\n{stop}\n{helper}\n{CASES}");
+    let support = SUPPORT.replace("PARKED_TURN_CALL", &PARKED_TURN_CALL.replace("//!", "//"));
+    let fixture = format!("{support}\n{stop}\n{helper}\n{CASES}");
     let directory = std::env::temp_dir().join(format!(
         "nt-unsettled-settlement-parks-{}-{}",
         std::process::id(),
@@ -270,7 +273,7 @@ fn an_unsettled_owner_parks_on_its_next_event_and_only_blocked_stops() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 6 passed"),
+        stdout.contains("test result: ok. 7 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -293,13 +296,7 @@ pub enum ConnectPumpSettlement {
     Blocked,
 }
 pub mod nt_driver_start {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ParkedTurn {
-        AddDevice,
-        QueuedCallback,
-        ConnectPump,
-        FilePump,
-    }
+    PARKED_TURN_CALL
 }
 pub mod nt_syscall_abi {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

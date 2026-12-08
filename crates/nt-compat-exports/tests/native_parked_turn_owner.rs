@@ -884,7 +884,10 @@ fn a_held_pump_with_no_turn_parked_wakes_on_its_child_decisions_inputs() {
     ];
     unsafe {
         for owner in [nt_driver_start::ParkedTurn::FilePump, nt_driver_start::ParkedTurn::ConnectPump] {
+            // A fresh owner per pump: its poll receipt is bounded to the first eight wakes.
+            p = parked();
             *HELD.lock().unwrap() = Some(owner);
+            *LOCAL_CHILD.lock().unwrap() = nt_driver_start::LocalChildInputs::default();
             park(&mut p);
             assert!(blocks(&mut p), "{owner:?}: an unchanged decision blocks");
             for (transition, change) in transitions {

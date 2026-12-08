@@ -341,11 +341,13 @@ pub enum RootHold {
     Owner(super::ParkedTurn),
 }
 
-/// Whether the root's next receive consults the parked-turn wake record. A parked turn's does.
-/// With nothing held, only a spent queued-callback settlement budget polls: that work belongs
-/// to no turn (#700).
+/// Whether the root's next receive consults the parked-turn wake record. Whatever holds the
+/// root does: a parked turn, or a held settlement owner with no turn parked, whose wait can be
+/// an epoch too (a pump's empty child observation, [`ParkedWait::PumpChild`]; #382 S3d). With
+/// nothing held, only a spent queued-callback settlement budget polls: that work belongs to no
+/// turn (#700).
 pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> bool {
-    matches!(hold, Some(RootHold::Turn)) || ready.queued_settlement.is_some()
+    hold.is_some() || ready.queued_settlement.is_some()
 }
 
 /// Whether the root honours `wake` while `hold` holds it. An epoch is compared only by the wake
