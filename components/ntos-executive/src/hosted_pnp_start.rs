@@ -550,7 +550,8 @@ impl OwnedHostedPnpStartBatch {
     }
 
     /// Observe one exact retained parent. The low census bits retain their earlier meaning;
-    /// bit 7 is its own physical wake, 8 a CONNECT child, and 9 the upper-filter owner.
+    /// bit 7 is its own physical wake, 8 a CONNECT child, 9 the upper-filter owner and 10 a
+    /// CONNECT whose every pump is quarantined.
     pub(crate) fn root_add_device_observation(&self)
         -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
     {
@@ -558,6 +559,7 @@ impl OwnedHostedPnpStartBatch {
         let cursor = self.coordinator.next_devnode();
         let (facts, at_cursor, upper) =
             if let Some(pending) = self.pending_upper_filter.as_ref() {
+                let connect = pending.continuation.connect_occupancy();
                 (ParkedAddDeviceReadiness {
                     blocked: pending.blocked,
                     quarantined: pending.quarantined_child_step.is_some(),
@@ -565,11 +567,12 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
-                    awaiting_connect: pending.continuation.connect_occupancy()
-                        != driver_launch::ConnectOccupancy::Vacant,
+                    awaiting_connect: connect != driver_launch::ConnectOccupancy::Vacant,
+                    connect_hung: matches!(connect, driver_launch::ConnectOccupancy::Quarantined(_)),
                 }, pending.devnode_index == cursor, true)
             } else {
                 let pending = self.pending_add_device.as_ref()?;
+                let connect = pending.continuation.connect_occupancy();
                 (ParkedAddDeviceReadiness {
                     blocked: pending.blocked,
                     quarantined: pending.quarantined_child_step.is_some(),
@@ -577,8 +580,8 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
-                    awaiting_connect: pending.continuation.connect_occupancy()
-                        != driver_launch::ConnectOccupancy::Vacant,
+                    awaiting_connect: connect != driver_launch::ConnectOccupancy::Vacant,
+                    connect_hung: matches!(connect, driver_launch::ConnectOccupancy::Quarantined(_)),
                 }, pending.devnode_index == cursor, false)
             };
         let bits = 1 | (u64::from(facts.blocked) << 1)
@@ -589,7 +592,8 @@ impl OwnedHostedPnpStartBatch {
             | (u64::from(at_cursor) << 6)
             | (u64::from(facts.awaiting_own_wake) << 7)
             | (u64::from(facts.awaiting_connect) << 8)
-            | (u64::from(upper) << 9);
+            | (u64::from(upper) << 9)
+            | (u64::from(facts.connect_hung) << 10);
         let disposition = if at_cursor {
             parked_add_device_disposition(ParkedAddDeviceReadiness {
                 child_ready: !facts.child_recorded && facts.child_ready,

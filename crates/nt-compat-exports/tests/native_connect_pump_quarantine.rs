@@ -638,8 +638,7 @@ fn a_quarantined_connect_row_is_progress_and_fences_only_its_port_lane() {
 
     const PNP: &str = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
     assert_eq!(
-        PNP.matches(".connect_occupancy()\n                        != driver_launch::ConnectOccupancy::Vacant")
-            .count(),
+        PNP.matches("pending.continuation.connect_occupancy()").count(),
         4,
         "AddDevice keeps waiting on every occupied CONNECT row, quarantined or not"
     );

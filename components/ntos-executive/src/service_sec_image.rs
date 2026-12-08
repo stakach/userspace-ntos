@@ -15873,7 +15873,7 @@ fn trace_add_device_child_wait(stage: &[u8], epoch: u64) {
 }
 
 /// Bounded receipt at the exact root failure decision. Codes: 0 missing exact owner,
-/// 1 child, 2 retry, 3 physical own-wake, 4 CONNECT wait, 5 uncertain. The census
+/// 1 child, 2 retry, 3 physical own-wake, 4 CONNECT wait, 5 uncertain, 6 quarantined CONNECT. The census
 /// includes the exact Ready cursor and owner kind. Badge/consumed and CONNECT origin
 /// correlate the decision with physical root events and child progress probes.
 fn trace_add_device_failure_decision(
@@ -15892,6 +15892,7 @@ fn trace_add_device_failure_decision(
         Some((Disposition::AwaitOwnWake, bits)) => (3, bits),
         Some((Disposition::AwaitConnect, bits)) => (4, bits),
         Some((Disposition::Uncertain, bits)) => (5, bits),
+        Some((Disposition::AwaitQuarantinedConnect, bits)) => (6, bits),
     };
     print_str(b"[add-device-decision] owner=");
     print_root_add_device_owner(handler, owner);
