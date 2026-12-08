@@ -466,9 +466,18 @@ unsafe fn finish_gui_copyout(
 ) -> Option<ComponentSuspensionRuntimeOutcome> {
     let classified = win32k_glue::ordinary_gui_copyout_owner::classify_once(ticket);
     let Some(classified) = &classified else { return None; };
-    let completion = component_completion(
-        classified, &continuation.pending, origin.lane, origin.key, origin.owner,
-    );
+    let completion = match *classified {
+        win32k_glue::GuiCopyoutResult::Pump(restored) => component_completion(
+            &restored, &continuation.pending, origin.lane, origin.key, origin.owner,
+        ),
+        // #671: the frame stays on its lane's stack while Resuming, so its pause narrows as
+        // every resumed pump's does. The raw pump stays retained with the frame's prior owner.
+        win32k_glue::GuiCopyoutResult::PauseRetained(pause) => {
+            let pump = win32k_glue::ordinary_gui_copyout_owner::pending(ticket)?;
+            Some(ComponentPumpCompletion::PauseRetained(continuation.pending, pump.pump, pump.channel,
+                pause.resumed()))
+        }
+    };
     let Some(completion) = &completion else { return None; };
     finish_hosted_resume(
         nt_handler, origin.lane, origin.binding, origin.dispatch, resume, frame, continuation,
