@@ -556,7 +556,6 @@ impl OwnedHostedPnpStartBatch {
     {
         use nt_driver_start::{parked_add_device_disposition, ParkedAddDeviceReadiness};
         let cursor = self.coordinator.next_devnode();
-        let connect = driver_launch::connect_pump_occupies();
         let (facts, at_cursor, upper) =
             if let Some(pending) = self.pending_upper_filter.as_ref() {
                 (ParkedAddDeviceReadiness {
@@ -566,7 +565,8 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
-                    awaiting_connect: connect,
+                    awaiting_connect: pending.continuation.connect_occupancy()
+                        != driver_launch::ConnectOccupancy::Vacant,
                 }, pending.devnode_index == cursor, true)
             } else {
                 let pending = self.pending_add_device.as_ref()?;
@@ -577,7 +577,8 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
-                    awaiting_connect: connect,
+                    awaiting_connect: pending.continuation.connect_occupancy()
+                        != driver_launch::ConnectOccupancy::Vacant,
                 }, pending.devnode_index == cursor, false)
             };
         let bits = 1 | (u64::from(facts.blocked) << 1)
@@ -1018,7 +1019,8 @@ impl OwnedHostedPnpStartBatch {
                 // before this AddDevice parent resumes; neither path may replay AddDevice.
                 if pending.blocked || pending.quarantined_child_step.is_some()
                     || pending.continuation.awaiting_own_wake()
-                    || driver_launch::connect_pump_occupies()
+                    || pending.continuation.connect_occupancy()
+                        != driver_launch::ConnectOccupancy::Vacant
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()
                 {
@@ -1059,7 +1061,8 @@ impl OwnedHostedPnpStartBatch {
                 }
                 if pending.blocked || pending.quarantined_child_step.is_some()
                     || pending.continuation.awaiting_own_wake()
-                    || driver_launch::connect_pump_occupies()
+                    || pending.continuation.connect_occupancy()
+                        != driver_launch::ConnectOccupancy::Vacant
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()
                 {
