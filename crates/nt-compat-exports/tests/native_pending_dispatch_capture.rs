@@ -16,6 +16,16 @@ struct Capture {
     constructor: Option<String>,
     fields: Vec<(String, bool)>,
     gui_retained: bool,
+    /// #703: an arm may hand its canonical capture to a `publish_initial_*` helper, which
+    /// builds the pending record in its own frame. Records the helper and whether the arm
+    /// passed both snapshot fields unchanged as its last arguments.
+    publish: Option<(String, bool)>,
+}
+
+impl Capture {
+    fn new() -> Self {
+        Self { calls: 0, constructor: None, fields: Vec::new(), gui_retained: false, publish: None }
+    }
 }
 impl<'ast> Visit<'ast> for Capture {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
@@ -28,6 +38,18 @@ impl<'ast> Visit<'ast> for Capture {
                     "initial capture must use the original syscall and completion arguments");
             }
             self.calls += 1;
+        }
+        if let syn::Expr::Path(path) = call.func.as_ref() {
+            if let Some(helper) = path.path.get_ident()
+                .filter(|ident| ident.to_string().starts_with("publish_initial_"))
+            {
+                let canonical = call.args.len() >= 2
+                    && ["arg_snapshot_len", "arg_snapshot"].iter()
+                        .zip(call.args.iter().skip(call.args.len() - 2))
+                        .all(|(expected, argument)| matches!(argument,
+                            syn::Expr::Path(path) if path.path.is_ident(expected)));
+                self.publish = Some((helper.to_string(), canonical));
+            }
         }
         if matches!(call.func.as_ref(), syn::Expr::Path(path)
             if path.path.segments.last().is_some_and(|part|
@@ -73,12 +95,25 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
     let bridge = syn::parse_file(include_str!(
         "../../../components/ntos-executive/src/win32k_glue.rs"
     )).unwrap();
-    struct InitialBranches(Vec<String>);
-    impl InitialBranches {
+    struct InitialBranches<'f>(Vec<String>, &'f syn::File);
+    impl InitialBranches<'_> {
         /// One initial suspension arm of the shared pump-pause classification (#671).
-        fn check(&mut self, capture: Capture, condition: Vec<String>) {
+        fn check(&mut self, mut capture: Capture, condition: Vec<String>) {
             if capture.calls != 0 {
                 assert_eq!(capture.calls, 1, "one canonical capture per initial suspension branch");
+                if let Some((helper, canonical)) = capture.publish.take() {
+                    assert!(capture.constructor.is_none(), "{helper} owns the pending record");
+                    assert!(canonical, "{helper} must receive the canonical capture unchanged");
+                    let body = self.1.items.iter().find_map(|item| match item {
+                        Item::Fn(function) if function.sig.ident == helper => Some(function),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{helper} exists"));
+                    let mut published = Capture::new();
+                    published.visit_block(&body.block);
+                    assert_eq!(published.calls, 0, "{helper} must not capture again");
+                    capture.constructor = published.constructor;
+                    capture.fields = published.fields;
+                }
                 if capture.gui_retained {
                     assert!(capture.constructor.is_none(),
                         "ordinary GUI snapshot must be retained by its dedicated owner");
@@ -104,11 +139,11 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
             }
         }
     }
-    impl<'ast> Visit<'ast> for InitialBranches {
+    impl<'ast> Visit<'ast> for InitialBranches<'_> {
         /// Only the ordinary GUI copyout owner captures in an `if`; a typed pending dispatch
         /// captured there has no classified pause and fails `check`.
         fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
-            let mut capture = Capture { calls: 0, constructor: None, fields: Vec::new(), gui_retained: false };
+            let mut capture = Capture::new();
             capture.visit_block(&branch.then_branch);
             self.check(capture, Vec::new());
             syn::visit::visit_expr_if(self, branch);
@@ -127,14 +162,14 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
             let mut pauses = Pauses(Vec::new());
             pauses.visit_pat(&arm.pat);
             if !pauses.0.is_empty() {
-                let mut capture = Capture { calls: 0, constructor: None, fields: Vec::new(), gui_retained: false };
+                let mut capture = Capture::new();
                 capture.visit_expr(&arm.body);
                 self.check(capture, pauses.0);
             }
             syn::visit::visit_arm(self, arm);
         }
     }
-    let mut initial = InitialBranches(Vec::new());
+    let mut initial = InitialBranches(Vec::new(), &bridge);
     initial.visit_file(&bridge);
     initial.0.sort();
     assert_eq!(initial.0, ["PendingLpcWaitDispatch", "PendingNestedRestoreDispatch", "PendingProviderWaitDispatch", "PendingReceiveDispatch", "PendingRootIngressDispatch", "PendingRootMaintenanceDispatch", "PendingServiceWaitDispatch"],

@@ -2332,7 +2332,11 @@ pub(crate) struct PreparedProcessCommitCharge {
 
 pub(crate) struct PreparedHostedThreadCommitment {
     charge: PreparedProcessCommitCharge,
-    mappings: nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
+    /// The prepared replacement table. It moves with the spawn through several frames, so it
+    /// lives on the heap rather than in each of them (#703).
+    mappings: alloc::boxed::Box<
+        nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
+    >,
 }
 
 fn allocate_vad_between(
@@ -17103,8 +17107,7 @@ impl ExecNtHandler {
         let pid = self
             .pm_pid_for_pi(pi)
             .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
-        let mut mappings = process_committed_mapping_snapshot(pi as u64)
-            .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+        let mut mappings = process_committed_mapping_prepared_copy(pi as u64)?;
         // Transport geometry must not replace any caller VAD, including reserved pages.
         let vad = process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
         for range in layout.ranges() {
@@ -17141,7 +17144,7 @@ impl ExecNtHandler {
     ) {
         assert!(process_committed_mapping_replace(
             pi as u64,
-            prepared.mappings
+            &prepared.mappings
         ));
         self.commit_process_commit_charge(prepared.charge);
     }
@@ -17175,7 +17178,7 @@ impl ExecNtHandler {
             .saturating_sub(after.process_commit_bytes());
         assert!(process_committed_mapping_replace(
             resources.client_pi as u64,
-            after
+            &after
         ));
         self.release_process_commit(pid, released);
     }

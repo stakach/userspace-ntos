@@ -29,7 +29,9 @@ MAX_FRAME_BYTES = 8192
 # Step 2 moved the service-loop arm payloads into callee frames: largest 233,544 bytes
 # (run_ordinary_gui_copyout), top 16 together 2,603,072 bytes. Step 3 moved the terminal's
 # cold quarantine evidence into its own reserved heap owner and split the remaining in-loop
-# frames: largest 98,376 bytes (nt_privilege_check), top 16 together 1,304,800 bytes.
+# frames: largest 98,376 bytes (nt_privilege_check), top 16 together 1,304,800 bytes. Step 4
+# moved a prepared thread spawn's committed-range table to the heap and stopped moving the
+# acknowledged kernel job recipient through its readiness result: top 16 together 1,209,408.
 #
 # The ratchet is "measured + margin": each budget is the last measured value plus a fixed
 # margin for compiler drift across the nightly toolchains we track, not for new stack
@@ -37,7 +39,7 @@ MAX_FRAME_BYTES = 8192
 # step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
 MEASURED_LARGEST_FRAME_BYTES = 98_376
-MEASURED_TOP_FRAMES_SUM_BYTES = 1_304_800
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_209_408
 LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
 TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
 MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
@@ -50,7 +52,11 @@ TOP_FRAMES_SUM_BYTES = MEASURED_TOP_FRAMES_SUM_BYTES + TOP_FRAMES_SUM_MARGIN_BYT
 # retire_acknowledged 54,072 (136,744), deliver_output_stage 38,648 (122,936),
 # rearm_reparked 51,976 (86,296), run_hosted 38,984 (146,744), resume_gui_copyout 38,408
 # (119,880), nested restore run_one 39,928 (103,704), retain 440 (219,064) and
-# transfer_nested_repark 13,608 (232,072) bytes.
+# transfer_nested_repark 13,608 (232,072) bytes. Step 4 measured CompletionDeliveryPass::deliver
+# 24 (86,120), initialize_accepted_completion 43,144 (new), spawn_requested_tp_worker 3,096
+# (76,808), spawn_hosted_thread 3,672 (75,640), spawn_hosted_thread_mechanism 44,936 (69,496),
+# win32k_dispatch_wide_observed_inner 54,552 (66,920) and redrive_ready_completions_inner
+# 2,376 (66,296) bytes.
 SERVICE_LOOP_FRAME_BYTES = 64 * 1024
 SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::component_resume::maintenance::run_root_maintenance",
@@ -68,6 +74,15 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::nested_restore_owner::run_one",
     "ntos_executive::service_sec_image::nested_restore_owner::retain",
     "ntos_executive::service_sec_image::nested_restore_owner::transfer_nested_repark",
+    "<ntos_executive::service_sec_image::kernel_provider_activation::CompletionDeliveryPass>::deliver",
+    "ntos_executive::service_sec_image::kernel_provider_activation::initialize_accepted_completion",
+    "ntos_executive::service_sec_image::spawn_requested_tp_worker",
+    "ntos_executive::spawn_hosted_thread",
+    "ntos_executive::spawn_hosted_thread_mechanism",
+    "ntos_executive::win32k_glue::win32k_dispatch_wide_observed_inner",
+    "ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions_inner"
+    "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
+    "::{closure#0}>",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40
