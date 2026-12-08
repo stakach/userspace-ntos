@@ -198,7 +198,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 14 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 15 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -242,6 +242,10 @@ static LOCAL_CHILD: Mutex<nt_driver_start::LocalChildInputs> = Mutex::new(
         ready: 0, nested_parked: 0, admission: 0, execution_busy: false, fresh_dispatch_busy: false,
     });
 unsafe fn local_child_inputs() -> nt_driver_start::LocalChildInputs { *LOCAL_CHILD.lock().unwrap() }
+/// The settlement owner `held_settlement_owner` reports: one that holds a physical parent and
+/// its Reply with no turn parked on it (#382 S2).
+static HELD: Mutex<Option<nt_driver_start::ParkedTurn>> = Mutex::new(None);
+unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> { *HELD.lock().unwrap() }
 /// What `root_work_ready_now` would report (#656).
 static READY: Mutex<nt_driver_start::ReadyNow> = Mutex::new(nt_driver_start::ReadyNow::NONE);
 /// The root's handler: the parked receive reads its owners only through the registry stub.
@@ -403,6 +407,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     OWNERS.lock().unwrap().clear();
     *READY.lock().unwrap() = nt_driver_start::ReadyNow::NONE;
     *LOCAL_CHILD.lock().unwrap() = nt_driver_start::LocalChildInputs::default();
+    *HELD.lock().unwrap() = None;
     PROGRESSED_TURNS.store(0, Ordering::Relaxed);
     guard
 }
@@ -857,6 +862,45 @@ fn a_spent_queued_settlement_budget_never_blocks_an_unparked_receive() {
         let _ = settle_queued_callbacks();
         assert!(!blocks_now(&mut p), "a spent budget is ready now with no turn parked");
         assert!(blocks_now(&mut p), "one poll per spent budget, no spin");
+    }
+}
+
+/// #382 S3d: a File or CONNECT pump whose child step found nothing holds the root with no turn
+/// parked: the settlement parks it through the retained-owner wait, and a START child's File
+/// pump parks there too. Its child becomes runnable by the root's own progress (a lane going
+/// idle, a nested child parking), which raises no endpoint event. The receive compares that
+/// child decision's inputs while such an owner is held, as a parked turn's does.
+#[test]
+fn a_held_pump_with_no_turn_parked_wakes_on_its_child_decisions_inputs() {
+    let _guard = begin();
+    let mut p = parked();
+    let polls = |log: &[String]| log.iter().filter(|event| *event == "print:local-child").count();
+    let transitions: [(&str, fn(&mut nt_driver_start::LocalChildInputs)); 5] = [
+        ("ready", |inputs| inputs.ready |= 1 << 2),
+        ("nested-parked", |inputs| inputs.nested_parked += 1),
+        ("admission", |inputs| inputs.admission += 1),
+        ("execution", |inputs| inputs.execution_busy = !inputs.execution_busy),
+        ("fresh-dispatch", |inputs| inputs.fresh_dispatch_busy = !inputs.fresh_dispatch_busy),
+    ];
+    unsafe {
+        for owner in [nt_driver_start::ParkedTurn::FilePump, nt_driver_start::ParkedTurn::ConnectPump] {
+            *HELD.lock().unwrap() = Some(owner);
+            park(&mut p);
+            assert!(blocks(&mut p), "{owner:?}: an unchanged decision blocks");
+            for (transition, change) in transitions {
+                park(&mut p);
+                change(&mut LOCAL_CHILD.lock().unwrap());
+                assert!(!blocks(&mut p), "{owner:?} {transition}: the held pump's child stranded");
+                assert!(blocks(&mut p), "{owner:?} {transition}: the poll consumed its change");
+                assert_eq!(polls(&take_log()), 1, "{owner:?} {transition}");
+            }
+        }
+        assert_eq!(observed(), (false, false), "no turn was parked");
+        // Once nothing is held, the root's receive waits for its next event again.
+        *HELD.lock().unwrap() = None;
+        park(&mut p);
+        LOCAL_CHILD.lock().unwrap().admission += 1;
+        assert!(blocks(&mut p), "nothing held: the receive blocks");
     }
 }
 "#;

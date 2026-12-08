@@ -3,8 +3,9 @@
 //! owner's own deadline, where no root event follows.
 
 use nt_driver_start::{
-    local_child_identity, parked_turn_wake, DueOwnerGuard, LocalChildInputs, ParkedReceive,
-    ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow, TurnWake, WakeEpochs, WakeSource,
+    local_child_identity, parked_turn_wake, turn_wake_honoured, wake_record_consulted,
+    DueOwnerGuard, LocalChildInputs, ParkedReceive, ParkedTurn, ParkedTurnState, ParkedTurnWake,
+    ParkedWait, ReadyNow, RootHold, TurnWake, WakeEpochs, WakeSource,
 };
 
 const WAITS: [ParkedWait; 14] = [
@@ -58,6 +59,62 @@ fn no_parked_turn_state_is_strandable() {
             _ => assert!(!matches!(wake, Some(TurnWake::OwnerDeadline)), "{state:?}"),
         }
     }
+}
+
+/// Everything that can hold the root at a receive: a parked turn, or a settlement owner that
+/// holds a physical parent and its Reply with no turn parked on it (#382 S2).
+const HOLDS: [RootHold; 4] = [
+    RootHold::Turn,
+    RootHold::Owner(ParkedTurn::QueuedCallback),
+    RootHold::Owner(ParkedTurn::FilePump),
+    RootHold::Owner(ParkedTurn::ConnectPump),
+];
+
+/// #382 S3d: a state's wake strands it unless the root honours that wake under whatever holds
+/// it. A held File or CONNECT pump whose child step found nothing waits on the identity of its
+/// child decision's inputs, an epoch. The root compared epochs only for a parked turn, so with
+/// no turn parked it blocked on its endpoint while the child became ready by the root's own
+/// progress (a lane going idle, a nested child parking).
+#[test]
+fn no_parked_state_is_strandable_under_any_hold() {
+    for hold in HOLDS {
+        for state in states() {
+            let wake = parked_turn_wake(state).expect("every state has a wake");
+            assert!(
+                turn_wake_honoured(hold, wake),
+                "{state:?} under {hold:?}: {wake:?} is never compared, so it strands"
+            );
+        }
+    }
+}
+
+/// #382 S3d: a START child runs only with no AddDevice and no queued-callback turn parked. A
+/// File pump it leaves awaiting its own child parks the root through the retained-owner wait
+/// (maintenance.rs START arms), held by that pump alone, with no turn parked.
+#[test]
+fn a_start_childs_file_pump_awaiting_its_child_wakes_with_no_turn_parked() {
+    assert!(turn_wake_honoured(
+        RootHold::Owner(ParkedTurn::FilePump),
+        TurnWake::Epoch(WakeSource::LocalChild),
+    ));
+    assert!(wake_record_consulted(
+        Some(RootHold::Owner(ParkedTurn::FilePump)),
+        ReadyNow::NONE
+    ));
+}
+
+/// Nothing held: the root's receive blocks unless a spent queued-callback settlement budget
+/// left work (#700).
+#[test]
+fn with_nothing_held_only_a_spent_settlement_budget_consults_the_record() {
+    assert!(!wake_record_consulted(None, ReadyNow::NONE));
+    assert!(wake_record_consulted(
+        None,
+        ReadyNow {
+            queued_settlement: Some(1),
+            ..ReadyNow::NONE
+        }
+    ));
 }
 
 /// KVM 47788636284: a turn parked on a refused restore retry had no wake. Its refusals are
