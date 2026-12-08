@@ -102,6 +102,7 @@ pub mod provider_kernel_yield;
 pub mod provider_local_event_request;
 pub mod component_pump;
 pub mod pump_pause;
+pub mod terminal_delivery;
 pub mod yield_handoff;
 #[cfg(test)]
 #[path = "yield_handoff_tests.rs"]
