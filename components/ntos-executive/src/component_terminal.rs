@@ -238,7 +238,8 @@ pub(super) unsafe fn retain_capture_refused(
 
 /// #671: a resumed pump whose raw pump and Reply stay in the same indeterminate terminal row
 /// as a refused capture: no delivery, replay or reuse. A Wall is retained for good, because
-/// whether its Reply was delivered is unknown. The other pauses here wait for their owners:
+/// whether its Reply was delivered is unknown, and so is a deferred service with no request
+/// to repark. The other pauses here wait for their owners:
 /// root ingress (#676), and nested restore and child work (#628).
 pub(super) unsafe fn retain_paused_pump(
     lane: nt_component_suspension::LaneHandle,
@@ -255,6 +256,7 @@ pub(super) unsafe fn retain_paused_pump(
     assert!(pump.pause() == pause.pause(), "a retained pause keeps its exact returned pump");
     let reason: &[u8] = match pause {
         ResumePumpPause::Wall => b"pump-wall",
+        ResumePumpPause::ServiceDeferred => b"pump-service-deferred",
         _ => b"pump-pause-retained",
     };
     let status = pump.status as u32;

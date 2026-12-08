@@ -1811,13 +1811,16 @@ pub(crate) unsafe fn resume_suspended_receive_component(
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
         // pump and Reply stay retained for good. This is the wall's owner.
+        // A deferred service has no labelled request to repark; its raw pump and Reply stay
+        // retained for good.
+        deferred @ ResumePumpPause::ServiceDeferred => {
+            return ReceivePumpCompletion::PauseRetained(deferred, pump, channel, callback_transfer);
+        }
+        // Returned above, before the dispatch return was captured.
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
+            unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ReceivePumpCompletion::PauseRetained(wall, pump, channel, callback_transfer);
-        }
-        unowned => {
-            trace_unowned_pump_pause(b"receive", unowned.into(), pending.snapshot.dispatch,
-                pending.snapshot.client, pump.status);
-            ProviderWaitPumpCompletion::Failed(pump.status)
         }
     };
     ReceivePumpCompletion::Restored(completion, callback_transfer)
@@ -2063,13 +2066,16 @@ unsafe fn classify_resumed_service_wait(
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
         // pump and Reply stay retained for good. This is the wall's owner.
+        // A deferred service has no labelled request to repark; its raw pump and Reply stay
+        // retained for good.
+        deferred @ ResumePumpPause::ServiceDeferred => {
+            return ServiceWaitPumpCompletion::PauseRetained(deferred, pump, channel);
+        }
+        // Returned above, before the dispatch return was captured.
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
+            unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ServiceWaitPumpCompletion::PauseRetained(wall, pump, channel);
-        }
-        unowned => {
-            trace_unowned_pump_pause(b"service-wait", unowned.into(), pending.snapshot.dispatch,
-                pending.snapshot.client, pump.status);
-            ProviderWaitPumpCompletion::Failed(pump.status)
         }
     };
     ServiceWaitPumpCompletion::Restored(completion)

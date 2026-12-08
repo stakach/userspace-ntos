@@ -461,7 +461,7 @@ impl ExecNtHandler {
                 )?;
             }
             assert!(
-                process_committed_mapping_replace(pi as u64, *after),
+                process_committed_mapping_replace(pi as u64, after),
                 "guard consumption retains its committed mapping owner"
             );
         } else {

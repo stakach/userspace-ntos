@@ -90,7 +90,10 @@ fn trace_codes_and_names_are_distinct() {
 #[test]
 fn a_resumed_pump_keeps_every_possible_pause_exactly() {
     for pause in PumpPause::ALL {
-        if matches!(pause, PumpPause::Scheduler | PumpPause::GuiCopyoutReply) {
+        if matches!(
+            pause,
+            PumpPause::Scheduler | PumpPause::GuiCopyoutReply | PumpPause::RootMaintenance
+        ) {
             continue;
         }
         let resumed = pause.resumed();
@@ -101,7 +104,11 @@ fn a_resumed_pump_keeps_every_possible_pause_exactly() {
 
 #[test]
 fn a_resumed_pump_cannot_yield_to_the_scheduler_or_retain_a_gui_reply() {
-    for pause in [PumpPause::Scheduler, PumpPause::GuiCopyoutReply] {
+    for pause in [
+        PumpPause::Scheduler,
+        PumpPause::GuiCopyoutReply,
+        PumpPause::RootMaintenance,
+    ] {
         assert_eq!(ResumePumpPause::try_from(pause), Err(pause));
     }
 }
@@ -116,4 +123,10 @@ fn a_resumed_scheduler_yield_fails_fast() {
 #[should_panic(expected = "resumed Win32k pump returned impossible pause gui-copyout-reply")]
 fn a_resumed_gui_reply_fails_fast() {
     PumpPause::GuiCopyoutReply.resumed();
+}
+
+#[test]
+#[should_panic(expected = "resumed Win32k pump returned impossible pause root-maintenance")]
+fn a_resumed_root_maintenance_yield_fails_fast() {
+    PumpPause::RootMaintenance.resumed();
 }

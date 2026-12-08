@@ -304,3 +304,21 @@ fn an_unowned_hook_yield_quarantines_its_source() {
         );
     }
 }
+
+/// S3b dropped only `HookPumpState::Blocked` from Hook readiness, and the File owner reports
+/// that state only for a row in `Flight::Blocked`. With no Blocked row, readiness is unchanged
+/// from before S3b (#382 S3b).
+#[test]
+fn only_a_blocked_file_row_reports_a_blocked_hook_pump() {
+    const OWNERS: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
+    let state = OWNERS
+        .split_once("pub(super) fn hook_pump_state(")
+        .expect("Hook pump state")
+        .1
+        .split_once("\n}\n")
+        .expect("end of Hook pump state")
+        .0;
+    assert_eq!(state.matches("HookPumpState::Blocked").count(), 1, "{state}");
+    assert!(state.contains("Flight::Blocked => HookPumpState::Blocked,"), "{state}");
+}
