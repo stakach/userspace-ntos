@@ -595,3 +595,138 @@ fn a_quarantined_connect_row_is_progress_and_fences_only_its_port_lane() {
         "a quarantined CONNECT fences its exact port lane's work queue"
     );
 }
+
+/// Stub class IRP lanes for the production `worker_decision` and the real worker selector.
+const LANE_ROWS: &str = r#"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Raw(pub u64);
+impl Raw { pub fn raw(self) -> u64 { self.0 } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedDomainIdentity { pub domain_id: Raw, pub cookie: u64 }
+#[derive(Clone, Copy)]
+pub struct DriverInstance { pub pml4: u64, pub domain: HostedDomainIdentity }
+pub static mut INSTANCES: Vec<DriverInstance> = Vec::new();
+unsafe fn instance(index: usize) -> Option<DriverInstance> {
+    (&*std::ptr::addr_of!(INSTANCES)).get(index).copied()
+}
+fn instance_domain_identity(inst: DriverInstance) -> Option<HostedDomainIdentity> {
+    Some(inst.domain)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerRoute(pub u64);
+pub struct Lane {
+    pub instance: usize, pub domain: HostedDomainIdentity, pub pml4: u64, pub ordinal: u64,
+    pub route: Option<PeerRoute>, pub phase: Phase, pub current_irp: nt_hosted_runtime::WorkerIrpClaim,
+}
+pub static mut LANES: Vec<Lane> = Vec::new();
+unsafe fn worker(_: usize, _: u64) -> Option<()> { Some(()) }
+mod runtime {
+    pub unsafe fn ready_for_admission(_: super::PeerRoute) -> Result<bool, ()> { Ok(true) }
+}
+pub static mut QUARANTINED: Option<(usize, HostedDomainIdentity)> = None;
+mod driver_launch {
+    pub fn connect_port_lane_quarantined(instance: usize, domain: super::HostedDomainIdentity)
+        -> bool
+    {
+        unsafe { *std::ptr::addr_of!(super::QUARANTINED) == Some((instance, domain)) }
+    }
+}
+"#;
+
+const LANE_CASES: &str = r#"
+use nt_hosted_runtime::{WorkerIrpClaim, WorkerLaneDecision, WorkerLaneRequest};
+fn domain(id: u64, cookie: u64) -> HostedDomainIdentity {
+    HostedDomainIdentity { domain_id: Raw(id), cookie }
+}
+/// Port lane 1 holds IRP 0x77 on a ready worker; lane 2 is another port instance.
+unsafe fn reset() {
+    *std::ptr::addr_of_mut!(INSTANCES) = vec![
+        DriverInstance { pml4: 0x10, domain: domain(10, 1) },
+        DriverInstance { pml4: 0x11, domain: domain(11, 1) },
+        DriverInstance { pml4: 0x12, domain: domain(12, 1) },
+    ];
+    let mut claimed = WorkerIrpClaim::idle();
+    assert!(claimed.enter(0x77));
+    *std::ptr::addr_of_mut!(LANES) = vec![
+        Lane { instance: 1, domain: domain(11, 1), pml4: 0x11, ordinal: 1,
+            route: Some(PeerRoute(1)), phase: Phase::Ready, current_irp: claimed },
+        Lane { instance: 1, domain: domain(11, 1), pml4: 0x11, ordinal: 2,
+            route: Some(PeerRoute(2)), phase: Phase::Ready, current_irp: WorkerIrpClaim::idle() },
+        Lane { instance: 2, domain: domain(12, 1), pml4: 0x12, ordinal: 3,
+            route: Some(PeerRoute(3)), phase: Phase::Ready, current_irp: WorkerIrpClaim::idle() },
+    ];
+    *std::ptr::addr_of_mut!(QUARANTINED) = None;
+}
+const REQUESTS: [WorkerLaneRequest; 3] = [
+    WorkerLaneRequest::NewIrp, WorkerLaneRequest::Control(0x77), WorkerLaneRequest::ForeignControl,
+];
+
+#[test]
+fn an_unfenced_port_lane_admits_every_kind_of_entry() {
+    unsafe {
+        reset();
+        assert_eq!(worker_decision(1, WorkerLaneRequest::NewIrp), WorkerLaneDecision::Existing(2));
+        assert_eq!(worker_decision(1, WorkerLaneRequest::Control(0x77)),
+            WorkerLaneDecision::Existing(1));
+        assert_eq!(worker_decision(1, WorkerLaneRequest::ForeignControl),
+            WorkerLaneDecision::Existing(2));
+    }
+}
+
+#[test]
+fn a_quarantined_port_lane_refuses_every_kind_of_entry() {
+    unsafe {
+        reset();
+        *std::ptr::addr_of_mut!(QUARANTINED) = Some((1, domain(11, 1)));
+        for request in REQUESTS {
+            assert_eq!(worker_decision(1, request), WorkerLaneDecision::Busy,
+                "{request:?} must not put a worker onto a quarantined CONNECT's port lane");
+        }
+        assert_eq!(worker_decision(2, WorkerLaneRequest::NewIrp), WorkerLaneDecision::Existing(3),
+            "another port instance keeps running");
+    }
+}
+
+#[test]
+fn only_the_exact_domain_generation_is_fenced() {
+    unsafe {
+        reset();
+        *std::ptr::addr_of_mut!(QUARANTINED) = Some((1, domain(11, 2)));
+        assert_eq!(worker_decision(1, WorkerLaneRequest::NewIrp), WorkerLaneDecision::Existing(2));
+        assert_eq!(worker_decision(1, WorkerLaneRequest::ForeignControl),
+            WorkerLaneDecision::Existing(2));
+    }
+}
+"#;
+
+#[test]
+fn a_quarantined_port_lane_is_fenced_against_every_worker_entry() {
+    const RUNTIME: &str =
+        include_str!("../../../crates/nt-hosted-runtime/src/ordinary_irp_lane.rs");
+    const LANE: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_class_irp_lane.rs");
+    let selector = between(
+        RUNTIME,
+        "this lane, whose bank holds it, so the lane admits no other IRP until the claim is released:",
+        "\n/// An ordinary IRP that no lane admitted",
+    );
+    let phase = between(
+        LANE,
+        "\nenum Phase {",
+        "\n#[derive(Clone, Copy, Eq, PartialEq)]",
+    );
+    let decision = between(
+        LANE,
+        "\nfn worker_domain(",
+        "\npub(super) unsafe fn worker(",
+    );
+    run_fixture(
+        "connect-port-lane",
+        format!(
+            "mod nt_hosted_runtime {{\n//{selector}\n}}\n{LANE_ROWS}\n\
+             #[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum Phase {{{phase}\n\
+             fn worker_domain({decision}\n{LANE_CASES}"
+        )
+        .replace("crate::driver_launch::", "driver_launch::"),
+    );
+}

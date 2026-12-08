@@ -234,11 +234,10 @@ unsafe fn worker_decision(instance_index: usize,
     let Some(domain) = instance_domain_identity(inst) else {
         return nt_hosted_runtime::WorkerLaneDecision::Busy;
     };
-    // A quarantined CONNECT pump holds this exact port lane for good (#382 S3c): no new IRP
-    // enters a driver whose CONNECT dispatch stopped at an uncertain effect.
-    if matches!(request, nt_hosted_runtime::WorkerLaneRequest::NewIrp)
-        && crate::driver_launch::connect_port_lane_quarantined(instance_index, domain)
-    {
+    // A quarantined CONNECT pump holds this exact port lane for good (#382 S3c): no worker
+    // enters a driver whose CONNECT dispatch stopped at an uncertain effect, whether for a new
+    // IRP, a claimed IRP's control or another lane's control.
+    if crate::driver_launch::connect_port_lane_quarantined(instance_index, domain) {
         return nt_hosted_runtime::WorkerLaneDecision::Busy;
     }
     let target = WorkerDomain { id: domain.domain_id.raw(), cookie: domain.cookie, pml4: inst.pml4 };
