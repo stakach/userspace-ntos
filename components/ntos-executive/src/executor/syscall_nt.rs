@@ -114,6 +114,21 @@ pub(super) unsafe fn syscall_nt_route(
             }
         }
     }
+    {
+        use crate::exec_handler::named_object_refusal::{record_dispatch, ArgumentSource, DispatchWitness};
+        record_dispatch(DispatchWitness {
+            source: if retained_arguments.is_some() { ArgumentSource::RetainedTransfer }
+                else if native_call_transport { ArgumentSource::NativeRequest }
+                else { ArgumentSource::Registers },
+            tid: current_tid as u64,
+            badge: lp.msg.badge,
+            message: [lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3],
+            request: native_ingress_request.as_ref(),
+            arguments: &argv[..n.min(4)],
+            add_device_turn: lp.ingress.parked_turns.add_device().is_some(),
+            queued_turn: !lp.ingress.parked_turns.queued_callbacks().is_empty(),
+        });
+    }
     // Refresh the handler's per-call executive context, then clear the stop side-signal
     // + out-write queue so a migrated handler can raise them (group A/B signals).
     nt_handler.post_action = ExecPostAction::None;

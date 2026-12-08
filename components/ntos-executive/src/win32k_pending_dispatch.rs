@@ -84,6 +84,16 @@ pub(crate) struct PendingServiceWaitDispatch {
 
 pub(super) static mut SERVICE_WAIT_PENDING_DISPATCH: Option<PendingServiceWaitDispatch> = None;
 
+/// Advances whenever a pending wait slot or GUI copyout row is published or settled. A
+/// suspended initial callout whose own dispatch is absent waits on it, never spinning.
+static PENDING_OWNER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pending_owner_epoch() -> u64 { PENDING_OWNER_EPOCH.load(Ordering::Relaxed) }
+
+pub(crate) fn advance_pending_owner_epoch() {
+    PENDING_OWNER_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) unsafe fn take_pending_service_wait_dispatch() -> Option<PendingServiceWaitDispatch> {
     core::ptr::replace(core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH), None)
 }
@@ -94,6 +104,7 @@ pub(crate) unsafe fn restore_pending_service_wait_dispatch(
     let slot = &mut *core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH);
     if slot.is_some() { return false; }
     *slot = Some(pending);
+    advance_pending_owner_epoch();
     true
 }
 
@@ -1110,6 +1121,7 @@ pub(crate) unsafe fn restore_pending_receive_dispatch(pending: PendingReceiveDis
     let slot = &mut *core::ptr::addr_of_mut!(RECEIVE_PENDING_DISPATCH);
     if slot.is_some() { return false; }
     *slot = Some(pending);
+    advance_pending_owner_epoch();
     true
 }
 
@@ -1196,6 +1208,15 @@ pub(crate) enum ProviderWaitResume {
         crate::spawn_hosts::PumpChannel),
 }
 
+/// #671: an ordinary GUI copyout's returned pump, classified once and cached in its row.
+#[derive(Clone, Copy)]
+pub(crate) enum GuiCopyoutResult {
+    Pump(ProviderWaitPumpCompletion),
+    /// A pause with no wait owner here. The GUI row keeps the raw pump: a Root row is
+    /// quarantined, a Resumed frame retains it in its terminal. Never a status.
+    PauseRetained(nt_user_host::pump_pause::PumpPause),
+}
+
 impl From<ProviderWaitPumpCompletion> for ProviderWaitResume {
     fn from(completion: ProviderWaitPumpCompletion) -> Self {
         Self::Pump(completion)
@@ -1246,6 +1267,26 @@ pub(crate) unsafe fn pending_yield_observation(
     observation
 }
 
+/// The client a pending wait slot holds, without taking it. Provider and LPC slots count only
+/// while their pump's suspension marker is set, exactly as their take functions do.
+pub(crate) unsafe fn peek_pending_yield_client(
+    kind: nt_user_host::yield_handoff::YieldKind,
+) -> Option<Win32kClientContext> {
+    use nt_user_host::yield_handoff::YieldKind;
+    match kind {
+        YieldKind::Receive => (*core::ptr::addr_of!(RECEIVE_PENDING_DISPATCH))
+            .as_ref().map(|pending| pending.snapshot.client),
+        YieldKind::ServiceWait => (*core::ptr::addr_of!(SERVICE_WAIT_PENDING_DISPATCH))
+            .as_ref().map(|pending| pending.snapshot.client),
+        YieldKind::ProviderWait => (PROVIDER_WAIT_LAST_PUMP_SUSPENDED.load(Ordering::Acquire) != 0)
+            .then(|| (*core::ptr::addr_of!(PROVIDER_WAIT_PENDING_DISPATCH))
+                .as_ref().map(|pending| pending.client)).flatten(),
+        YieldKind::LpcWait => (LPC_WAIT_LAST_PUMP_SUSPENDED.load(Ordering::Acquire) != 0)
+            .then(|| (*core::ptr::addr_of!(LPC_WAIT_PENDING_DISPATCH))
+                .as_ref().map(|pending| pending.client)).flatten(),
+    }
+}
+
 /// Take a record out of the pending set without admitting it, naming the client it carried.
 /// Its lane keeps the Call and Reply it yielded with; nothing here resumes or answers them.
 pub(crate) unsafe fn fence_pending_yield(
@@ -1279,6 +1320,7 @@ pub(crate) unsafe fn restore_pending_provider_wait_dispatch(
     if slot.is_some() { return false; }
     *slot = Some(pending);
     PROVIDER_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+    advance_pending_owner_epoch();
     true
 }
 
@@ -1294,6 +1336,7 @@ pub(crate) unsafe fn restore_pending_lpc_wait_dispatch(pending: PendingLpcWaitDi
     if slot.is_some() { return false; }
     *slot = Some(pending);
     LPC_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+    advance_pending_owner_epoch();
     true
 }
 

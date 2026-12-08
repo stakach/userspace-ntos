@@ -466,9 +466,18 @@ unsafe fn finish_gui_copyout(
 ) -> Option<ComponentSuspensionRuntimeOutcome> {
     let classified = win32k_glue::ordinary_gui_copyout_owner::classify_once(ticket);
     let Some(classified) = &classified else { return None; };
-    let completion = component_completion(
-        classified, &continuation.pending, origin.lane, origin.key, origin.owner,
-    );
+    let completion = match *classified {
+        win32k_glue::GuiCopyoutResult::Pump(restored) => component_completion(
+            &restored, &continuation.pending, origin.lane, origin.key, origin.owner,
+        ),
+        // #671: the frame stays on its lane's stack while Resuming, so its pause narrows as
+        // every resumed pump's does. The raw pump stays retained with the frame's prior owner.
+        win32k_glue::GuiCopyoutResult::PauseRetained(pause) => {
+            let pump = win32k_glue::ordinary_gui_copyout_owner::pending(ticket)?;
+            Some(ComponentPumpCompletion::PauseRetained(continuation.pending, pump.pump, pump.channel,
+                pause.resumed()))
+        }
+    };
     let Some(completion) = &completion else { return None; };
     finish_hosted_resume(
         nt_handler, origin.lane, origin.binding, origin.dispatch, resume, frame, continuation,
@@ -489,6 +498,11 @@ pub(crate) unsafe fn run_receive(
     let Some(evidence) = component_terminal::EvidenceReservation::reserve() else {
         return Ok(Some(boundary));
     };
+    // #671: reserve the GUI copyout owner before the restore begins. Refusal has no effect;
+    // the same settled boundary is retried later.
+    let Some(gui_reservation) = win32k_glue::ordinary_gui_copyout_owner::Reservation::new() else {
+        return Ok(Some(boundary));
+    };
     let mut frame_begun = false;
     // Matched in place: moving the prepared frame out would copy it into a second slot that
     // stays live across the Receive pump (#703).
@@ -503,7 +517,7 @@ pub(crate) unsafe fn run_receive(
         return Ok(Some(boundary));
     };
     let pumped = win32k_glue::resume_suspended_receive_component(prepared.pending(), boundary);
-    finish_receive(nt_handler, prepared, pumped, evidence)
+    finish_receive(nt_handler, prepared, pumped, gui_reservation.ticket(), evidence)
 }
 
 /// Retire or rearm the exact Receive frame from its returned pump. It runs after the pump
@@ -513,6 +527,7 @@ unsafe fn finish_receive(
     nt_handler: *mut ExecNtHandler,
     prepared: &PreparedReceive,
     pumped: win32k_glue::ReceivePumpCompletion,
+    gui_ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
     evidence: component_terminal::EvidenceReservation,
 ) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>, ()> {
     let (lane, frame, continuation) = (prepared.lane, &prepared.frame, prepared.continuation());
@@ -530,6 +545,9 @@ unsafe fn finish_receive(
         win32k_glue::ReceivePumpCompletion::PauseRetained(pause, pump, channel, transfer) =>
             (ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel,
                 pause), transfer),
+        win32k_glue::ReceivePumpCompletion::GuiCopyoutPending(pump, channel, transfer) =>
+            (ComponentPumpCompletion::GuiCopyoutPending(gui_ticket, continuation.pending, pump,
+                channel), transfer),
         win32k_glue::ReceivePumpCompletion::Reparked(next) => {
             rearm_receive_reparked(prepared, &next);
             return Ok(None);
@@ -855,10 +873,24 @@ unsafe fn finish_hosted_resume(
             Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::GuiCopyoutPending(ticket, previous, pump, channel) => {
+            // A nested frame completes against its callback continuation, as its own resume
+            // would; a Receive frame's parent row is already gone.
+            let nested_user_callback = match previous {
+                PendingComponentDispatch::Provider(pending) => pending.nested_user_callback,
+                PendingComponentDispatch::Lpc(pending) => pending.nested_user_callback,
+                PendingComponentDispatch::ServiceWait(pending) =>
+                    pending.snapshot.callback_token.is_some(),
+                PendingComponentDispatch::Receive(_) => false,
+                // No resume of these returns a GUI copyout; retain_gui_copyout refuses them.
+                PendingComponentDispatch::RootMaintenance(_)
+                | PendingComponentDispatch::NestedRestore(_)
+                | PendingComponentDispatch::GuiCopyout(_) => false,
+            };
             let origin = win32k_glue::ordinary_gui_copyout_owner::ResumedOrigin {
                 lane, binding: original_binding, dispatch: admitted_dispatch, key: resume.key,
                 owner: frame.owner, admission_sequence: frame.admission_sequence,
                 service_wait: matches!(previous, PendingComponentDispatch::ServiceWait(_)),
+                nested_user_callback,
             };
             Some(retain_gui_copyout(row, origin, ticket, previous, pump, channel, evidence))
         }
@@ -928,18 +960,27 @@ unsafe fn retain_gui_copyout(
     channel: &spawn_hosts::PumpChannel,
     evidence: component_terminal::EvidenceReservation,
 ) -> ComponentSuspensionRuntimeOutcome {
-        let (dispatch, client, arg_snapshot_len, arg_snapshot) = match *previous {
+        // Only a service wait reparks with its parent callback token; provider, LPC and
+        // Receive reparks carry none, as their own resumes build them.
+        let (dispatch, client, callback_token, arg_snapshot_len, arg_snapshot) = match *previous {
             PendingComponentDispatch::Provider(pending) => (pending.dispatch, pending.client,
-                pending.arg_snapshot_len, pending.arg_snapshot),
+                None, pending.arg_snapshot_len, pending.arg_snapshot),
             PendingComponentDispatch::Lpc(pending) => (pending.dispatch, pending.client,
-                pending.arg_snapshot_len, pending.arg_snapshot),
+                None, pending.arg_snapshot_len, pending.arg_snapshot),
             PendingComponentDispatch::ServiceWait(pending) => (pending.snapshot.dispatch,
-                pending.snapshot.client, pending.snapshot.arg_snapshot_len,
+                pending.snapshot.client, pending.snapshot.callback_token,
+                pending.snapshot.arg_snapshot_len, pending.snapshot.arg_snapshot),
+            PendingComponentDispatch::Receive(pending) => (pending.snapshot.dispatch,
+                pending.snapshot.client, None, pending.snapshot.arg_snapshot_len,
                 pending.snapshot.arg_snapshot),
-            _ => panic!("only provider, LPC and service-wait resumes own a GUI copyout"),
+            PendingComponentDispatch::RootMaintenance(_)
+            | PendingComponentDispatch::NestedRestore(_)
+            | PendingComponentDispatch::GuiCopyout(_) =>
+                panic!("only provider, LPC, service-wait and receive resumes own a GUI copyout"),
         };
         if win32k_glue::retain_resumed_gui_copyout(
-            *ticket, *pump, *channel, dispatch, client, arg_snapshot_len, arg_snapshot, origin,
+            *ticket, *pump, *channel, dispatch, client, callback_token, arg_snapshot_len,
+            arg_snapshot, origin,
         ) {
             return ComponentSuspensionRuntimeOutcome::Parked;
         }

@@ -91,7 +91,8 @@ fn retained_dpi_output_refusal_names_exact_first_stage_and_return_error() {
         && returned.contains("dispatch_id, ssn, result, completed"),
         "the physical return refusal must retain its raw receipt and authentication error");
 
-    let terminal = between(TERMINAL, "if stage == TerminalStage::Output {",
+    // The Output stage is delivered by its own function (#671 terminal delivery policy).
+    let terminal = between(TERMINAL, "unsafe fn deliver_output_stage(",
         "if let Err(status) = result {");
     assert!(terminal.contains("process_output(")
         && terminal.contains("completion_effect"),
