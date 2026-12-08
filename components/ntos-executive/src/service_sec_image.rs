@@ -15059,7 +15059,6 @@ unsafe fn trace_queued_callback_root_failure(
         Action::NeedsChild(selector) => ("needs-child", selector.diagnostic_identity()),
         Action::ResumeRecordedStep(selector) => ("resume-step", selector.diagnostic_identity()),
         Action::RetryRestore(selector) => ("retry-restore", selector.diagnostic_identity()),
-        Action::RetryTerminalAck(selector) => ("retry-ack", selector.diagnostic_identity()),
     });
     let top = current.last().copied();
     let mut record = nt_printf::record::RecordBuffer::<1536>::new();
@@ -15508,7 +15507,7 @@ impl ParkedRootQueuedCallbackPermit {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         let selector = match crate::driver_launch::queued_callback_root_action()? {
             Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-            | Action::RetryRestore(selector) | Action::RetryTerminalAck(selector) => selector,
+            | Action::RetryRestore(selector) => selector,
         };
         crate::driver_launch::queued_callback_file_floor(selector)?;
         Some(Self(selector))
@@ -15518,7 +15517,7 @@ impl ParkedRootQueuedCallbackPermit {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         matches!(crate::driver_launch::queued_callback_root_action(),
             Some(Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-                | Action::RetryRestore(selector) | Action::RetryTerminalAck(selector))
+                | Action::RetryRestore(selector))
                 if selector == self.0)
             && crate::driver_launch::queued_callback_file_floor(self.0).is_some()
     }
@@ -16283,8 +16282,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
                 _ => FilePumpTurn::Retained,
             };
         }
-        Action::ResumeRecordedStep(selector) | Action::RetryRestore(selector)
-        | Action::RetryTerminalAck(selector) => selector,
+        Action::ResumeRecordedStep(selector) | Action::RetryRestore(selector) => selector,
     };
     let Some(floor) = crate::driver_launch::queued_callback_file_floor(selector) else {
         return FilePumpTurn::Retained;
@@ -16306,7 +16304,6 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::RecordedStep | Progress::InnerFilePending => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
-        Progress::PendingTerminalAck => FilePumpTurn::Retained,
         Progress::Blocked => FilePumpTurn::Blocked,
     }
 }
