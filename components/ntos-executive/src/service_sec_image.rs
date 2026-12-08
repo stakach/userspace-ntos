@@ -16205,11 +16205,14 @@ unsafe fn redrive_recorded_connect_pump_turn(
                 Err(error) => (error.stage, error.status),
             }
         };
-        crate::print_str(b"[executor-turn] connect-refused stage=");
-        crate::print_str(stage);
-        crate::print_str(b" status=");
-        crate::print_hex_u64(status);
-        crate::print_str(b"\n");
+        static REFUSALS: AtomicU64 = AtomicU64::new(0);
+        if REFUSALS.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::print_str(b"[executor-turn] connect-refused stage=");
+            crate::print_str(stage);
+            crate::print_str(b" status=");
+            crate::print_hex_u64(status);
+            crate::print_str(b"\n");
+        }
         Progress::Blocked
     }
     #[cfg(not(feature = "executor-processor-number-route"))]

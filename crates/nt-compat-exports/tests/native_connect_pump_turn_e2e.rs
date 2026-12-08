@@ -134,7 +134,7 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 7 passed"),
+        stdout.contains("test result: ok. 9 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -349,6 +349,11 @@ use peer_registry::PeerRoute;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutorId(pub u64);
+impl ExecutorId {
+    pub fn index(self) -> u32 {
+        self.0 as u32
+    }
+}
 #[derive(Debug)]
 pub struct RunToken;
 #[derive(Debug)]
@@ -492,15 +497,63 @@ pub enum Phase {
     Resumed(TurnJobId),
 }
 
+pub enum ExecutorYield {
+    Idle,
+}
+
 pub struct ExecutorTable {
     pub phase: Phase,
     pub refuse_park: bool,
     pub refuse_resume: bool,
+    /// One-shot refusals of a turn's binding or its Call entry (#382 S3c).
+    pub refuse_bind_job: bool,
+    pub refuse_call_entry: bool,
     pub log: Vec<&'static str>,
 }
 impl ExecutorTable {
     pub fn new(refuse_park: bool) -> Self {
-        Self { phase: Phase::Root, refuse_park, refuse_resume: false, log: Vec::new() }
+        Self {
+            phase: Phase::Root, refuse_park, refuse_resume: false, refuse_bind_job: false,
+            refuse_call_entry: false, log: Vec::new(),
+        }
+    }
+    /// An admitted run with nothing bound goes back Idle.
+    pub fn accept_yield(
+        &mut self,
+        run: ExecutorRun,
+        _yielded: ExecutorYield,
+    ) -> Result<RunToken, ((), ExecutorRun)> {
+        if self.phase != Phase::Admitted {
+            return Err(((), run));
+        }
+        self.phase = Phase::Root;
+        self.log.push("run-unwound");
+        Ok(RunToken)
+    }
+    pub unsafe fn abort_fault_binding_before_native(
+        &mut self,
+        run: ExecutorRun,
+        binding: ExecutorFaultBinding,
+    ) -> Result<RunToken, ((), ExecutorRun, ExecutorFaultBinding)> {
+        if self.phase != Phase::Admitted || !self.log.ends_with(&["bind-fault"]) {
+            return Err(((), run, binding));
+        }
+        self.phase = Phase::Root;
+        self.log.push("fault-unwound");
+        Ok(RunToken)
+    }
+    pub unsafe fn abort_turn_job_before_native(
+        &mut self,
+        run: ExecutorRun,
+        job: TurnJobId,
+        _claim: &PhysicalWorkerEndpointClaim,
+    ) -> Result<RunToken, ((), ExecutorRun)> {
+        if self.phase != Phase::Bound(job) {
+            return Err(((), run));
+        }
+        self.phase = Phase::Root;
+        self.log.push("job-unwound");
+        Ok(RunToken)
     }
     pub fn bind_fault(&mut self, _run: &ExecutorRun, _binding: ExecutorFaultBinding) -> Result<(), ()> {
         self.log.push("bind-fault");
@@ -512,7 +565,7 @@ impl ExecutorTable {
         _claim: &PhysicalWorkerEndpointClaim,
         _turn: RootTurn,
     ) -> Result<TurnJobId, ()> {
-        if self.phase != Phase::Admitted {
+        if self.phase != Phase::Admitted || core::mem::take(&mut self.refuse_bind_job) {
             return Err(());
         }
         let job = TurnJobId(0x10b);
@@ -526,6 +579,9 @@ impl ExecutorTable {
         job: TurnJobId,
         _claim: &PhysicalWorkerEndpointClaim,
     ) -> Result<(), ()> {
+        if core::mem::take(&mut self.refuse_call_entry) {
+            return Err(());
+        }
         match self.phase {
             Phase::Bound(held) | Phase::Resumed(held) if held == job => {
                 self.phase = Phase::Entered(job);
@@ -831,7 +887,7 @@ unsafe fn state_census(_client: ClientContext) -> u32 {
 "##;
 
 const SERVICE_STUBS: &str = r##"
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::executor::NativeWorkerProbe;
 
@@ -1011,7 +1067,9 @@ mod cases {
         // The next settlement finds the run still retained and the step still recorded.
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
         let world = crate::world();
-        assert!(world.out.contains("stage=connect-root-token"), "{}", world.out);
+        assert!(world.out.contains("stage=connect-run-retained"),
+            "the stop names the member that holds the run: {}", world.out);
+        assert!(!world.out.contains("stage=connect-root-token"), "{}", world.out);
         assert_eq!(world.pump_steps, ["member"], "the step never runs twice");
         let probe = unsafe { &*owner };
         assert_eq!(probe.table.log.iter().filter(|step| **step == "admit").count(), 1);
@@ -1090,6 +1148,55 @@ mod cases {
         assert!(world.out.contains("[executor-turn] connect-refused stage=no-pool"), "{}", world.out);
         assert!(world.pump_steps.is_empty() && world.receives.is_empty());
         assert!(world.suspended, "the step stays recorded");
+        drop(world);
+        for _ in 0..40 {
+            assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
+        }
+        // The bound is per boot; earlier cases in this process spent some of it.
+        assert!(crate::world().out.matches("connect-refused").count() <= 16,
+            "the refusal receipt is bounded");
+    }
+
+    /// #382 S3c: a turn refused before its private Call never ran its step. Root unwinds the
+    /// run exactly, takes the run token back, and the step stays recorded: a later turn is
+    /// refused under the same name, never for a missing run token.
+    #[test]
+    fn a_turn_refused_before_its_call_unwinds_exactly_and_returns_the_run_token() {
+        let owner = world(true, false).unwrap();
+        for _ in 0..2 {
+            unsafe { (*(owner as *mut NativeWorkerProbe)).table.refuse_bind_job = true };
+            assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
+        }
+        let probe = unsafe { &*owner };
+        let world = crate::world();
+        assert_eq!(world.out.matches("connect-refused stage=connect-bind-turn").count(), 2,
+            "{}", world.out);
+        assert!(!world.out.contains("connect-root-token"), "{}", world.out);
+        assert_eq!(probe.table.log,
+            ["admit", "bind-fault", "fault-unwound", "admit", "bind-fault", "fault-unwound"]);
+        assert_eq!(probe.table.phase, crate::nt_component_suspension::Phase::Root);
+        assert!(probe.root.is_some() && probe.retained_driver_turn_run.is_none());
+        assert!(world.pump_steps.is_empty(), "the step never ran");
+        assert!(world.suspended, "the step stays recorded");
+    }
+
+    /// A refused Call entry also takes its posted selector back, so the next turn runs the
+    /// recorded step exactly once.
+    #[test]
+    fn a_refused_call_entry_takes_its_selector_back_and_the_next_turn_runs_the_step_once() {
+        let owner = world(true, false).unwrap();
+        unsafe { (*(owner as *mut NativeWorkerProbe)).table.refuse_call_entry = true };
+        assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
+        assert!(crate::world().out.contains("connect-refused stage=connect-call-entry"));
+        assert_eq!(unsafe { &*owner }.table.log, ["admit", "bind-fault", "bind-job", "job-unwound"]);
+        crate::world().arrivals.push_back(Ok(Arrival::Call { badge: 0x54 }));
+        assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Settled);
+        let probe = unsafe { &*owner };
+        let world = crate::world();
+        assert!(!world.member_panicked, "{}", world.out);
+        assert_eq!(world.pump_steps, ["member"], "the step ran once, on the member");
+        assert!(!world.suspended && probe.root.is_some());
+        assert_eq!(probe.table.phase, crate::nt_component_suspension::Phase::Root);
     }
 
     fn retained(probe: &NativeWorkerProbe, stage: &str) {
