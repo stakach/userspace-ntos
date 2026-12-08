@@ -250,6 +250,7 @@ mod nt_status {
 }
 fn print_str(_: &[u8]) {}
 fn print_u64(_: u64) {}
+unsafe fn trace_running_lane_transitions() {}
 
 pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
 fn parked_turn_snapshot() -> Snapshot {
