@@ -91,8 +91,14 @@ enum Action {
     ChildYielded,
 }
 
+/// No queue fault arises in this fixture (#382 S3a).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ConnectPumpSettlement { Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked }
+enum QueueFault {}
+impl QueueFault {
+    const fn reason(self) -> &'static [u8] { match self {} }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectPumpSettlement { Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked, Fault(QueueFault) }
 
 struct State {
     fence: bool,

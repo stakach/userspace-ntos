@@ -183,8 +183,14 @@ pub struct RunningSnapshot {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
+/// No queue fault arises in this fixture (#382 S3a).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ConnectPumpSettlement { Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked }
+enum QueueFault {}
+impl QueueFault {
+    const fn reason(self) -> &'static [u8] { match self {} }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectPumpSettlement { Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked, Fault(QueueFault) }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootAddDeviceOwner { DriverStart(u64) }
 pub struct RootStartPrerequisite;

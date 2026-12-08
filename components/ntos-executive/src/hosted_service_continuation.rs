@@ -766,14 +766,32 @@ pub(crate) unsafe fn drive() -> usize {
     crate::ipc_message::preserving_received(|| drive_unguarded())
 }
 
+/// Each pass drives in its own frame, so no pass's pump or step copies stay live under
+/// another's reentry (#703).
+#[inline(never)]
 unsafe fn drive_unguarded() -> usize {
     // Ordinary File rows own their kept pumps; their callers collect each return (#420).
     let mut finished = crate::driver_launch::redrive_plain_file_pumps();
     if services().has_drivable() {
+        let Some(settled) = drive_kept_pumps() else { return 0; };
+        finished += settled;
+    }
+    if services().drivable_tails().next().is_some() {
+        let Some(settled) = drive_tails() else { return finished; };
+        finished += settled;
+    }
+    finished + retry_fenced()
+}
+
+/// Drive each intercepted service's kept pump once. `None` is a refused snapshot allocation.
+#[inline(never)]
+unsafe fn drive_kept_pumps() -> Option<usize> {
+    let mut finished = 0;
+    {
         // The pump and the step may reenter the registry (a nested service registers, a
         // nested lane replies), so drive from a snapshot and hold no borrow across either.
         let mut keys = Vec::new();
-        if keys.try_reserve(services().drivable().count()).is_err() { return 0; }
+        if keys.try_reserve(services().drivable().count()).is_err() { return None; }
         keys.extend(services().drivable());
         for key in keys {
             let settled = nt_component_suspension::drive_one(
@@ -820,50 +838,21 @@ unsafe fn drive_unguarded() -> usize {
             }
         }
     }
-    if services().drivable_tails().next().is_some() {
+    Some(finished)
+}
+
+/// Drive each fenced service tail once. `None` is a refused snapshot allocation.
+#[inline(never)]
+unsafe fn drive_tails() -> Option<usize> {
+    let mut finished = 0;
+    {
         let mut keys = Vec::new();
-        if keys.try_reserve(services().drivable_tails().count()).is_err() { return finished; }
+        if keys.try_reserve(services().drivable_tails().count()).is_err() { return None; }
         keys.extend(services().drivable_tails());
         for key in keys {
             let settled = nt_component_suspension::drive_tail_one(
                 &mut (), |_| services(), key,
-                |step| {
-                    if let ServiceStep::ProviderExport(step) = step {
-                        let scope = ContinuingScope::enter(key);
-                        let progress = step.drive_without_pump();
-                        drop(scope);
-                        return match progress {
-                            crate::driver_launch::ProviderExportProgress::Reply(value) =>
-                                TailCompletion::Reply(ServiceAnswer::Reply(ServiceReply {
-                                    info: None, words: [value, 0, 0, 0],
-                                })),
-                            crate::driver_launch::ProviderExportProgress::Retry(step) =>
-                                TailCompletion::Retry(ServiceStep::ProviderExport(step)),
-                            crate::driver_launch::ProviderExportProgress::Fence(step) =>
-                                TailCompletion::Fence(ServiceStep::ProviderExport(step)),
-                            crate::driver_launch::ProviderExportProgress::Again(step, pump) =>
-                                TailCompletion::Again(ServiceStep::ProviderExport(step), pump),
-                        };
-                    }
-                    let ServiceStep::WddmBridge(step) = step else {
-                        return TailCompletion::Fence(step);
-                    };
-                    let scope = ContinuingScope::enter(key);
-                    let progress = step.drive_without_pump();
-                    drop(scope);
-                    match progress {
-                        crate::driver_launch::WddmBridgeProgress::Reply((status, value)) =>
-                            TailCompletion::Reply(ServiceAnswer::Reply(ServiceReply {
-                                info: None, words: [status as u32 as u64, value, 0, 0],
-                            })),
-                        crate::driver_launch::WddmBridgeProgress::Retry(step) =>
-                            TailCompletion::Retry(ServiceStep::WddmBridge(step)),
-                        crate::driver_launch::WddmBridgeProgress::Fence(step) =>
-                            TailCompletion::Fence(ServiceStep::WddmBridge(step)),
-                        crate::driver_launch::WddmBridgeProgress::Again(step, pump) =>
-                            TailCompletion::Again(ServiceStep::WddmBridge(step), pump),
-                    }
-                },
+                |step| drive_tail_step(key, step),
             );
             let Some(SettledParent { key, parent }) = settled else { continue };
             finished += 1;
@@ -874,6 +863,72 @@ unsafe fn drive_unguarded() -> usize {
             }
         }
     }
+    Some(finished)
+}
+
+type ServiceTailCompletion = TailCompletion<ServiceStep, HostedPumpRestore, ServiceAnswer>;
+
+/// One fenced tail step, driven in its own frame outside the tail pass (#703).
+#[inline(never)]
+unsafe fn drive_tail_step(
+    key: nested::NestedRestoreTicket,
+    step: ServiceStep,
+) -> ServiceTailCompletion {
+    match step {
+        ServiceStep::ProviderExport(step) => drive_provider_export_tail(key, step),
+        ServiceStep::WddmBridge(step) => drive_wddm_bridge_tail(key, step),
+        step => TailCompletion::Fence(step),
+    }
+}
+
+#[inline(never)]
+unsafe fn drive_provider_export_tail(
+    key: nested::NestedRestoreTicket,
+    step: crate::driver_launch::ProviderExportStep,
+) -> ServiceTailCompletion {
+    let scope = ContinuingScope::enter(key);
+    let progress = step.drive_without_pump();
+    drop(scope);
+    match progress {
+        crate::driver_launch::ProviderExportProgress::Reply(value) =>
+            TailCompletion::Reply(ServiceAnswer::Reply(ServiceReply {
+                info: None, words: [value, 0, 0, 0],
+            })),
+        crate::driver_launch::ProviderExportProgress::Retry(step) =>
+            TailCompletion::Retry(ServiceStep::ProviderExport(step)),
+        crate::driver_launch::ProviderExportProgress::Fence(step) =>
+            TailCompletion::Fence(ServiceStep::ProviderExport(step)),
+        crate::driver_launch::ProviderExportProgress::Again(step, pump) =>
+            TailCompletion::Again(ServiceStep::ProviderExport(step), pump),
+    }
+}
+
+#[inline(never)]
+unsafe fn drive_wddm_bridge_tail(
+    key: nested::NestedRestoreTicket,
+    step: crate::driver_launch::WddmBridgeStep,
+) -> ServiceTailCompletion {
+    let scope = ContinuingScope::enter(key);
+    let progress = step.drive_without_pump();
+    drop(scope);
+    match progress {
+        crate::driver_launch::WddmBridgeProgress::Reply((status, value)) =>
+            TailCompletion::Reply(ServiceAnswer::Reply(ServiceReply {
+                info: None, words: [status as u32 as u64, value, 0, 0],
+            })),
+        crate::driver_launch::WddmBridgeProgress::Retry(step) =>
+            TailCompletion::Retry(ServiceStep::WddmBridge(step)),
+        crate::driver_launch::WddmBridgeProgress::Fence(step) =>
+            TailCompletion::Fence(ServiceStep::WddmBridge(step)),
+        crate::driver_launch::WddmBridgeProgress::Again(step, pump) =>
+            TailCompletion::Again(ServiceStep::WddmBridge(step), pump),
+    }
+}
+
+/// Retry each fenced pump whose continuation became retryable.
+#[inline(never)]
+unsafe fn retry_fenced() -> usize {
+    let mut finished = 0;
     let fenced = &mut *core::ptr::addr_of_mut!(FENCED);
     if fenced.iter().any(HostedPumpRestore::retryable_continuation) {
         for pump in core::mem::take(fenced) {

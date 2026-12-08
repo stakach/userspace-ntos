@@ -502,7 +502,8 @@ pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
 #[path = "hosted_work_queue_owner.rs"]
 mod hosted_work_queue_owner;
 pub(crate) use hosted_work_queue_owner::{
-    QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
+    QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector, QueueFault,
+    UnselectableRow, settle_unselectable_queued_callback,
     queued_callback_file_floor, queued_callback_root_action,
     watch_queued_callback_root_retirement, queued_callback_root_retired,
     queued_callback_root_watch_present, queued_callback_refreshed_selector,
@@ -36622,11 +36623,10 @@ unsafe fn drain_hosted_work_queue_for_instance(
                 return Err(STATUS_UNSUCCESSFUL);
             }
             QueuedComponentTargetProgress::Suspended(pump) => {
-                let actionable = pump.child_work_identity().is_some();
                 let retained = hosted_work_queue_owner::retain_pump(
                     instance_index, claim_key, pump);
                 write_volatile((shared + SH_HOSTED_CURRENT_IRQL) as *mut u8, saved_irql);
-                if !retained || !actionable {
+                if retained != Some(hosted_work_queue_owner::RetainedCallback::Parked) {
                     register_instance_ready(instance_index, false);
                     return Err(STATUS_DEVICE_NOT_READY);
                 }

@@ -5,6 +5,7 @@ use core::fmt::Write;
 use nt_component_suspension::{LaneDispatchIdentity, TerminalIdentity, TerminalPhase, TerminalStage, TerminalStageOutcome};
 use nt_component_suspension::peer_registry::PeerRoute;
 use nt_user_host::hosted_return_target::HostedReply;
+use alloc::boxed::Box;
 
 #[derive(Clone, Copy)]
 enum NativeReturn {
@@ -16,9 +17,42 @@ enum NativeReturn {
 pub(crate) struct NativeTerminal {
     returned: NativeReturn,
     status: u64,
-    rejected_repark: Option<PendingComponentDispatch>,
-    retained_pump: Option<RetainedPump>,
+    /// Cold quarantine evidence lives in its own heap owner, so every terminal move along
+    /// the delivery path copies a handle, not the retained pump (#703).
+    evidence: Option<Box<RetainedEvidence>>,
     callback: Option<component_callback_transfer::CallbackTransfer>,
+}
+
+/// The native authority a blocked terminal keeps instead of a provider result. A terminal
+/// holds at most one: the rejected new wait or the returned pump. Neither is delivered,
+/// replayed or reused, and the Indeterminate terminal that owns it never retires.
+#[allow(dead_code)] // Retained for exact-owner diagnostics; never executed again.
+#[derive(Clone, Copy)]
+enum RetainedEvidence {
+    RejectedRepark(PendingComponentDispatch),
+    Pump(RetainedPump),
+}
+
+/// Durable storage for the evidence one resume may have to retain, reserved before its pump
+/// enters the provider. Heap exhaustion is then a no-effect refusal, never a panic after the
+/// pump's effects; an unused reservation is released when dropped.
+pub(super) struct EvidenceReservation(Box<core::mem::MaybeUninit<RetainedEvidence>>);
+
+impl EvidenceReservation {
+    pub(super) fn reserve() -> Option<Self> {
+        // The terminal that keeps this evidence never retires; it outlives transient scopes.
+        let _durable = allocator::enter_durable();
+        let layout = core::alloc::Layout::new::<RetainedEvidence>();
+        let pointer = unsafe { alloc::alloc::alloc(layout) };
+        if pointer.is_null() { return None; }
+        Some(Self(unsafe {
+            Box::from_raw(pointer.cast::<core::mem::MaybeUninit<RetainedEvidence>>())
+        }))
+    }
+
+    fn retain(self, evidence: RetainedEvidence) -> Box<RetainedEvidence> {
+        Box::write(self.0, evidence)
+    }
 }
 
 /// The old suspension and the returned pump stay under one terminal owner: a refused
@@ -50,8 +84,7 @@ impl NativeTerminal {
         Self {
             returned: NativeReturn::Hosted(dispatch),
             status: dispatch.status,
-            rejected_repark: None,
-            retained_pump: None,
+            evidence: None,
             callback: None,
         }
     }
@@ -60,8 +93,7 @@ impl NativeTerminal {
         Self {
             returned: NativeReturn::Incomplete,
             status: status as u64,
-            rejected_repark: None,
-            retained_pump: None,
+            evidence: None,
             callback: None,
         }
     }
@@ -81,22 +113,12 @@ impl NativeTerminal {
         match self.returned {
             NativeReturn::Kernel { caller, status }
                 if self.status == status as u64
-                    && self.rejected_repark.is_none()
-                    && self.retained_pump.is_none()
+                    && self.evidence.is_none()
                     && self.callback.is_none() => Some((caller, status)),
             _ => None,
         }
     }
 
-    fn metadata(&self) -> Self {
-        Self {
-            returned: self.returned,
-            status: self.status,
-            rejected_repark: self.rejected_repark,
-            retained_pump: self.retained_pump,
-            callback: None,
-        }
-    }
 }
 
 #[inline(never)]
@@ -171,11 +193,12 @@ pub(super) unsafe fn retain_incomplete_provider(
     owner: nt_component_suspension::SuspensionOwner,
     next: Option<PendingComponentDispatch>,
     status: u32,
+    evidence: EvidenceReservation,
 ) {
     // A rejected new wait is not a provider return. Keep both the previous native authority and
     // the newly parked physical continuation; neither the lane nor the client reply is reusable.
     let mut payload = NativeTerminal::blocked(status);
-    payload.rejected_repark = next;
+    payload.evidence = next.map(|next| evidence.retain(RetainedEvidence::RejectedRepark(next)));
     let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
     let identity = lanes
         .retain_terminal_running(lane, reply_object, key, owner, payload)
@@ -204,12 +227,13 @@ pub(super) unsafe fn retain_capture_refused(
     pump: spawn_hosts::PumpResult,
     channel: spawn_hosts::PumpChannel,
     status: u32,
+    evidence: EvidenceReservation,
 ) {
     assert!(pump.provider_wait_capture_refusal.is_some(),
         "capture refusal requires the exact observed labelled Call");
     let pause = pump.pause();
     retain_pump(lane, reply_object, key, owner, RetainedPump { previous, pump, channel, pause },
-        status, b"provider-capture-refused");
+        status, b"provider-capture-refused", evidence);
 }
 
 /// #671: a resumed pump whose raw pump and Reply stay in the same indeterminate terminal row
@@ -226,6 +250,7 @@ pub(super) unsafe fn retain_paused_pump(
     pump: spawn_hosts::PumpResult,
     channel: spawn_hosts::PumpChannel,
     pause: nt_user_host::pump_pause::ResumePumpPause,
+    evidence: EvidenceReservation,
 ) {
     use nt_user_host::pump_pause::ResumePumpPause;
     assert!(pump.pause() == pause.pause(), "a retained pause keeps its exact returned pump");
@@ -236,7 +261,7 @@ pub(super) unsafe fn retain_paused_pump(
     };
     let status = pump.status as u32;
     retain_pump(lane, reply_object, key, owner,
-        RetainedPump { previous, pump, channel, pause: pause.pause() }, status, reason);
+        RetainedPump { previous, pump, channel, pause: pause.pause() }, status, reason, evidence);
 }
 
 unsafe fn retain_pump(
@@ -247,9 +272,10 @@ unsafe fn retain_pump(
     retained: RetainedPump,
     status: u32,
     reason: &[u8],
+    evidence: EvidenceReservation,
 ) {
     let mut payload = NativeTerminal::blocked(status);
-    payload.retained_pump = Some(retained);
+    payload.evidence = Some(evidence.retain(RetainedEvidence::Pump(retained)));
     let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
     let identity = lanes
         .retain_terminal_running(lane, reply_object, key, owner, payload)
@@ -631,7 +657,8 @@ pub(super) unsafe fn stats() -> Stats {
             .expect("terminal binding")
             .reply_object;
         let terminal = lanes.terminal(identity, reply).expect("terminal inventory");
-        stats.rejected_reparks += terminal.payload.rejected_repark.is_some() as u64;
+        stats.rejected_reparks += matches!(terminal.payload.evidence.as_deref(),
+            Some(RetainedEvidence::RejectedRepark(_))) as u64;
         stats.callback_transfers += (identity.external_token().is_some()
             || terminal.payload.callback.is_some()) as u64;
         match terminal.phase {
@@ -740,8 +767,7 @@ unsafe fn process_output(
             };
             let exact = dispatch.arg_lease();
             if terminal.status != dispatch.status
-                || terminal.rejected_repark.is_some()
-                || terminal.retained_pump.is_some()
+                || terminal.evidence.is_some()
                 || terminal.callback.is_some()
                 || exact.is_none_or(|identity| identity.client !=
                 win32k_glue::shared_page_client_identity(client))
@@ -1136,8 +1162,13 @@ unsafe fn deliver_output_stage(
     stage: TerminalStage,
 ) -> bool {
     let HostedTerminalStep { identity, reply_object, phase, callback_owned } = step;
-    let (continuation, mut payload) =
-        with_hosted_terminal(step, |continuation, payload| (*continuation, payload.metadata()));
+    let continuation = with_hosted_terminal(step, |continuation, _| *continuation);
+    // The payload leaves its row only under the exact Invoking attempt and always returns:
+    // with the acknowledgement, or as the retained indeterminate result.
+    let mut payload = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .with_terminal_payload(&attempt, reply_object,
+            |payload| core::mem::replace(payload, NativeTerminal::blocked(0)))
+        .expect("terminal output lost its retained payload");
     let mut completion_effect = None;
     let result = process_output(nt_handler, continuation, &mut payload,
         procs, pfilled, &mut completion_effect);
