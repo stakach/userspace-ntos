@@ -303,6 +303,9 @@ pub(crate) mod image_section_create;
 #[path = "exec_image_process_create.rs"]
 pub(crate) mod image_process_create;
 
+#[path = "exec_ps_object_security.rs"]
+mod ps_object_security;
+
 #[path = "exec_native_image_view.rs"]
 pub(crate) mod native_image_view;
 
@@ -10138,6 +10141,8 @@ impl ExecNtHandler {
             }
             return Err(nt_process::STATUS_INVALID_PARAMETER);
         }
+        let (process_security, thread_security) =
+            self.assign_created_process_security(parent)?;
         let parent_token = self
             .pm
             .process_primary_token(parent)
@@ -10185,6 +10190,9 @@ impl ExecNtHandler {
                 return Err(status);
             }
         };
+        self.pm
+            .insert_process_security(pid, process_security)
+            .expect("a newly created process accepts its assigned descriptor");
         if let Err(status) = self.pm.admit_validated_process_image(pid, validated_pe) {
             let _ = self.token_store.release(token);
             self.rollback_hosted_process_creation(child_pi, pid);
@@ -10220,6 +10228,9 @@ impl ExecNtHandler {
                 return Err(status);
             }
         };
+        self.pm
+            .insert_thread_security(main_tid, thread_security)
+            .expect("a newly created thread accepts its assigned descriptor");
         if let Err(status) =
             self.register_hosted_process_identity(
                 child_pi,
@@ -14659,6 +14670,7 @@ impl ExecNtHandler {
         client_id_out: u64,
         kind: HostedThreadPublicationKind,
     ) -> Result<PreparedHostedThreadPublication, u32> {
+        let security = self.assign_created_thread_security()?;
         let pool_slot = match self.claim_pool_usage_slot(owner_pi) {
             Some(slot) => slot,
             None => {
@@ -14703,6 +14715,8 @@ impl ExecNtHandler {
                 return Err(status);
             }
         };
+        self.pm.insert_thread_security(tid, security)
+            .expect("a prepared fresh thread accepts its assigned descriptor");
         if let Err(status) = self.register_hosted_pool_thread_identity(owner_pi, pool_slot, tid) {
             self.pm.cancel_fresh_hosted_thread(&fresh)
                 .expect("failed lease publication retains exact unborn identity");
@@ -14730,7 +14744,7 @@ impl ExecNtHandler {
         if let Err(status) = self.pm.bind_reserved_handle(
             handle,
             nt_process::HandleObject::Thread(activation.thread_id()),
-            desired_access,
+            nt_process::map_thread_access(desired_access),
         ) {
             let _ = self.pm.cancel_reserved_handle(handle);
             self.pm.cancel_fresh_hosted_thread(&fresh)
