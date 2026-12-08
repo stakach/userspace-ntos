@@ -15103,18 +15103,27 @@ unsafe fn fail_parked_root_add_device(
 /// belongs to the pump continuation that resumed it, whichever resume path returned. Drive the
 /// retained owners, in the root's settlement order, until the lane parks or terminates. A
 /// ready outer receive boundary is itself that continuation and is driven by the receive.
+///
+/// The gate captures no parked-turn state: each pass reads the turns as they are now. A pass
+/// may redrive the AddDevice turn's owner to its return, and the START that owner enters next
+/// can take the running lane; a turn named before that pass would keep both the reserved and
+/// the unreserved START drivers from it (KVM 47970263104).
 unsafe fn running_lane_gate(
     handler: &mut ExecNtHandler,
-    add_device: Option<RootAddDeviceOwner>,
+    turns: &mut ParkedTurns,
+    prerequisite: &mut Option<RootStartPrerequisite>,
 ) -> nt_user_host::component_pump::RunningLaneGate {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
-    let add_device_owner = add_device;
+    // The turn the last pass read, for the undriven receipt only.
+    let mut add_device_owner = None;
     let mut passes = 0u64;
     let gate = nt_user_host::component_pump::drive_running_lane_before_idle_receive(
         || if runtime::outer_boundary_ready() { None } else { runtime::hold_snapshot().running },
         runtime::lane_receives,
         |running| {
             passes += 1;
+            let add_device = current_add_device_turn(turns, prerequisite, handler);
+            add_device_owner = add_device;
             trace_running_lane_gate(running, passes, add_device.is_some());
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) {
@@ -15226,7 +15235,7 @@ unsafe fn running_lane_gate(
             if let Some(turn) = add_device {
                 let _ = drive_exact_running_start_parent(running, handler, turn);
             }
-            if let Some(owner) = add_device_owner {
+            if let Some(owner) = add_device {
                 if matches!(root_add_device_disposition(handler, owner),
                     Some((nt_driver_start::ParkedAddDeviceDisposition::RetryParent, _))) {
                     redrive_flat_root_add_device_selected(handler, owner);
@@ -15258,6 +15267,29 @@ unsafe fn running_lane_gate(
         }
     }
     gate
+}
+
+/// The AddDevice turn as it is now. Its owner's turn lasts while that owner is parked in its
+/// AddDevice wait: an exact owner that has left it ends its turn here, as maintenance ends it.
+/// An owner that is gone keeps the turn for maintenance's exact exit.
+unsafe fn current_add_device_turn(
+    turns: &mut ParkedTurns,
+    prerequisite: &mut Option<RootStartPrerequisite>,
+    handler: &ExecNtHandler,
+) -> Option<RootAddDeviceOwner> {
+    let owner = turns.add_device()?;
+    if !root_add_device_owner_exact_present(handler, owner)
+        || root_add_device_still_parked(handler, owner)
+    {
+        return Some(owner);
+    }
+    match release_root_add_device_turn(turns, owner) {
+        Ok(()) => {
+            *prerequisite = None;
+            None
+        }
+        Err(_) => Some(owner),
+    }
 }
 
 /// Bounded root-gate receipt: queued callback refusal (stage 1), or exact START
