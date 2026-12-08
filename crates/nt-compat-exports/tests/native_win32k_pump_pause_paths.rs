@@ -123,7 +123,8 @@ const PATHS: [Path; 8] = [
     },
     Path {
         source: RECEIVE,
-        signature: "pub(crate) unsafe fn resume_suspended_service_wait_component(",
+        // #703: the returned ServiceWait pump is classified in its own frame.
+        signature: "unsafe fn classify_resumed_service_wait(",
         owned: &[
             "Completed",
             "CaptureRefused",
@@ -262,11 +263,17 @@ fn a_resumed_pump_cannot_yield_root_maintenance() {
 }
 
 /// A deferred service has no labelled request to repark: a service-wait or receive resume
-/// keeps its raw pump and Reply for good.
+/// keeps its raw pump and Reply for good. #703 classifies the returned ServiceWait pump in
+/// its own frame, so the service-wait resume must hand every pump to that classifier.
 #[test]
 fn a_resumed_deferred_service_is_retained() {
+    let resume = body(RECEIVE, "pub(crate) unsafe fn resume_suspended_service_wait_component(");
+    assert!(
+        resume.contains("classify_resumed_service_wait(&pending, pump, channel, nested)"),
+        "the service-wait resume classifies its returned pump in the deferred owner's frame"
+    );
     for signature in [
-        "pub(crate) unsafe fn resume_suspended_service_wait_component(",
+        "unsafe fn classify_resumed_service_wait(",
         "pub(crate) unsafe fn resume_suspended_receive_component(",
     ] {
         let body = body(RECEIVE, signature);
@@ -354,10 +361,17 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
             path.signature
         );
     }
+    // #703: each kind's pump runs in its own frame, where `previous` is the claimed
+    // continuation's pending dispatch; dereferences of borrowed completions are elided.
     let execute: String = RESUME_EXECUTE
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+        .replace('*', "");
+    assert!(execute.contains("let (resume, previous) = (claimed.resume, &claimed.continuation.pending);")
+        && execute.contains("let (completion, previous) = (&claimed.resume.completion, claimed.continuation.pending);")
+        && execute.contains("let previous = &claimed.continuation.pending;"),
+        "every pump helper's previous owner is the claimed continuation");
     for completion in [
         "win32k_glue::ProviderWaitResume::PauseRetained(pause, pump, channel)",
         "win32k_glue::LpcWaitPumpCompletion::PauseRetained(pause, pump, channel)",
@@ -368,11 +382,13 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
             .find(completion)
             .unwrap_or_else(|| panic!("{completion}"));
         assert!(
-            execute[at..at + 600].contains(
-                "ComponentPumpCompletion::PauseRetained( continuation.pending, pump, channel, pause"
-            ) || execute[at..at + 600].contains(
-                "ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel, pause"
-            ),
+            ["continuation.pending", "previous"].iter().any(|owner| {
+                execute[at..at + 600].contains(&format!(
+                    "ComponentPumpCompletion::PauseRetained( {owner}, pump, channel, pause"
+                )) || execute[at..at + 600].contains(&format!(
+                    "ComponentPumpCompletion::PauseRetained({owner}, pump, channel, pause"
+                ))
+            }),
             "{completion} keeps the prior owner"
         );
     }
@@ -382,7 +398,7 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
         .expect("finish retains a paused pump")
         .1;
     assert!(arm[..arm.find("Some(").unwrap()]
-        .contains("retain_paused(row, previous, pump, channel, *pause)"));
+        .contains("retain_paused(row, previous, pump, channel, *pause, evidence)"));
     assert!(body(RESUME_EXECUTE, "unsafe fn retain_paused(")
         .contains("component_terminal::retain_paused_pump("));
     let retain = body(TERMINAL, "pub(super) unsafe fn retain_paused_pump(");
@@ -400,7 +416,7 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
     }
     let quarantine = body(TERMINAL, "\nunsafe fn retain_pump(");
     for retained in [
-        "payload.retained_pump = Some(retained)",
+        "payload.evidence = Some(evidence.retain(RetainedEvidence::Pump(retained)))",
         "TerminalStage::Output",
         "TerminalStageOutcome::Indeterminate(status)",
     ] {

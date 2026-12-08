@@ -39,9 +39,10 @@ fn service_wait_to_provider_uses_its_retained_request_without_reading_the_bank()
     let receive = source("win32k_receive.rs");
     let start = receive.find("pub(crate) unsafe fn resume_suspended_service_wait_component(")
         .expect("service wait resume exists");
-    let end = receive[start..].find("\n}\n")
+    // #703: the returned pump is classified in its own frame, after the entry.
+    let end = receive[start..].find("unsafe fn service_wait_reparked(")
         .map(|offset| start + offset)
-        .expect("service wait resume has a bounded body");
+        .expect("service wait resume and its classifier have a bounded body");
     let resumed = &receive[start..end];
     let provider = resumed.split_once("PumpPause::ProviderWait => {")
         .and_then(|(_, rest)| rest.split_once("PumpPause::LpcWait =>")
@@ -86,7 +87,7 @@ fn provider_wait_request_and_result_are_isolated_by_physical_lane() {
         && !labelled.contains("outcome.provider_wait_suspended = true;\n                break;"),
         "a refused capture must return a typed retained observation without freezing the executive");
     let resumed = service.split_once("pub(crate) unsafe fn resume_suspended_service_wait_component(")
-        .and_then(|(_, rest)| rest.split_once("\n}\n").map(|(body, _)| body))
+        .and_then(|(_, rest)| rest.split_once("unsafe fn service_wait_reparked(").map(|(body, _)| body))
         .expect("service-wait return boundary");
     assert!(resumed.contains("request.header.owner()")
         && resumed.contains("pending.snapshot.dispatch"),

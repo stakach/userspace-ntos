@@ -21,10 +21,12 @@ fn body<'a>(source: &'a str, signature: &str) -> &'a str {
 fn no_gui_copyout_fence_compares_a_lane_epoch_with_a_win32k_dispatch_id() {
     for (name, source) in [("owner", OWNER), ("service", SERVICE)] {
         let compact: String = source.split_whitespace().collect();
-        assert!(
-            !compact.contains("epoch()!=snapshot.dispatch.dispatch_id"),
-            "{name} compares a lane epoch with a Win32k dispatch id",
-        );
+        for operator in ["!=", "=="] {
+            assert!(
+                !compact.contains(&format!("epoch(){operator}snapshot.dispatch.dispatch_id")),
+                "{name} compares a lane epoch with a Win32k dispatch id",
+            );
+        }
     }
 }
 
@@ -50,7 +52,7 @@ fn every_retry_fences_on_the_recorded_lane_dispatch() {
     assert!(fence < claim, "the fence must precede the Reply claim");
     assert!(reply.contains("&snapshot.channel, &pump, lane_dispatch,"));
 
-    let root = body(SERVICE, "unsafe fn run_ordinary_gui_copyout(");
+    let root = body(SERVICE, "unsafe fn ordinary_gui_copyout_is_running(");
     assert!(root.contains("ordinary_gui_copyout_owner::lane_dispatch(ticket)"));
     assert!(root.contains(".is_dispatch_identity_active(lane_dispatch)"));
 }

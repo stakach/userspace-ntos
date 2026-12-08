@@ -47,9 +47,11 @@ struct Row {
     admission: Option<HostedWorkQueueReady>,
     ndis: Option<HostedProviderNdisWorkItemDispatch>,
     /// The callback's retained pump. A quarantine witness is the exact physical identity the
-    /// root authenticated for the resume whose child effect became uncertain.
+    /// root authenticated for the resume that could not settle, or none for a first entry the
+    /// root never authenticated (#382 S3a).
     continuation: QueuedCallbackContinuation<
-        component_scheduler::HostedPumpRestore, component_scheduler::ChildWorkPhysicalIdentity>,
+        component_scheduler::HostedPumpRestore,
+        Option<component_scheduler::ChildWorkPhysicalIdentity>>,
     child_step: Option<crate::service_sec_image::NestedChildStep>,
 }
 
@@ -60,6 +62,16 @@ enum QuarantineCause {
     ChildIndeterminate,
     /// The returned callback's terminal was refused (#652).
     Terminal(TerminalRefusal),
+    /// The callback stopped on a live wait of its own (a service wait parked inside a File
+    /// dispatch it issued) that the queue owner cannot follow: it has no child identity to be
+    /// selected by (#382 S3a; resuming it is #714).
+    AwaitingOwnWake,
+    /// The callback stopped on a continuation the queue owner can never drive again: no child
+    /// to run, no retry to take, or no child identity to select it by (#382 S3a).
+    Unresumable,
+    /// A parked row's provider was relaunched or torn down: the named lifecycle check of its
+    /// child identity failed, so the root can never select it again (#382 S3a).
+    Unbound(IdentityCheck),
 }
 
 /// The local checks a returned callback's terminal must pass before its queue claim retires.
@@ -92,11 +104,27 @@ enum TerminalRefusal {
 }
 
 impl QuarantineCause {
+    /// Why the root can never drive `pump` again, or `None` while it can (#382 S3a). The root
+    /// selects a parked pump only by its child identity, then runs its child or retries it.
+    fn undrivable(pump: &component_scheduler::HostedPumpRestore) -> Option<Self> {
+        let child = matches!(pump, component_scheduler::HostedPumpRestore::ChildWorkReady { .. });
+        if pump.child_work_identity().is_some() && (child || pump.retryable_continuation()) {
+            None
+        } else if pump.awaiting_own_wake() || pump.retryable_continuation() {
+            Some(Self::AwaitingOwnWake)
+        } else {
+            Some(Self::Unresumable)
+        }
+    }
+
     /// Exhaustive, with no default arm: a new refusal must be named before it can be built.
     fn name(self) -> &'static [u8] {
         use HostedWorkQueueAdmissionError as Ring;
         match self {
             Self::ChildIndeterminate => b"child-indeterminate",
+            Self::AwaitingOwnWake => b"awaiting-own-wake",
+            Self::Unresumable => b"unresumable",
+            Self::Unbound(_) => b"physical-unbound",
             Self::Terminal(refusal) => match refusal {
                 TerminalRefusal::InstanceGone => b"instance-gone",
                 TerminalRefusal::PhysicalUnbound => b"physical-unbound",
@@ -118,8 +146,6 @@ impl QuarantineCause {
 }
 
 static mut CLAIMS: Vec<Option<Row>> = Vec::new();
-static mut ORPHANED_PUMPS: Vec<component_scheduler::HostedPumpRestore> = Vec::new();
-static mut ORPHANED_STEPS: Vec<crate::service_sec_image::NestedChildStep> = Vec::new();
 /// Root waits register before retrying a retained callback. The one-use queue ACK seals an
 /// exact retirement receipt without allocating after the physical provider effect. A receipt
 /// belongs to the queue claim, so it survives every Reply that claim's resumed parent refreshes.
@@ -211,10 +237,61 @@ pub(crate) enum QueuedCallbackProgress {
     /// selection and fences only its own lane and older rows.
     Quarantined,
     Blocked,
+    /// The root's own queue records disagree: a broken invariant, never local (#382 S3a).
+    Fault(QueueFault),
+}
+
+/// A root bookkeeping invariant the queue owner found broken (#382 S3a). The root's own
+/// records disagree, so no row can be contained: the service loop stops under the fault's own
+/// name, after the site's bounded receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueueFault {
+    /// A retained pump or child step no longer had the row the root selected or claimed for
+    /// it, or that row was in the wrong phase.
+    Orphaned(OrphanStage),
+    /// A parked row's lane dispatch or Reply moved while its pump held that lane's Reply.
+    IdentityDrift(IdentityCheck),
+}
+
+/// Where a retained pump or child step lost its row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OrphanStage {
+    /// A first entry's pump (`retain_pump`).
+    Entry,
+    /// A root-issued child step (`record_queued_callback_child_step`).
+    ChildStep,
+    /// A resume's refused child step and its pump (`resume_child_work`).
+    ResumeStep,
+    /// A resume's stopped pump (`retain_result`).
+    ResumeResult,
+    /// A resume's pump that could not settle (`quarantine`).
+    Quarantine,
+}
+
+impl OrphanStage {
+    pub(crate) const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Entry => b"entry",
+            Self::ChildStep => b"child-step",
+            Self::ResumeStep => b"resume-step",
+            Self::ResumeResult => b"resume-result",
+            Self::Quarantine => b"quarantine",
+        }
+    }
+}
+
+impl QueueFault {
+    /// The loop's stop reason. Exhaustive, with no default arm.
+    pub(crate) const fn reason(self) -> &'static [u8] {
+        match self {
+            Self::Orphaned(_) => b"queued-callback-orphaned",
+            Self::IdentityDrift(_) => b"queued-callback-identity-drift",
+        }
+    }
 }
 
 /// Capped boot probe: 1 exact claim, 2 callback entry, 3 pump retained,
-/// 4 orphaned pump, 5 callback return ACK, 6 root child step recorded.
+/// 5 callback return ACK, 6 root child step recorded.
 fn trace_queued_callback(stage: u64, index: usize, sequence: u64) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if COUNT.fetch_add(1, Ordering::Relaxed) >= 48 { return; }
@@ -228,10 +305,6 @@ fn trace_queued_callback(stage: u64, index: usize, sequence: u64) {
 pub(super) unsafe fn claim(
     index: usize, key: QueueEntryKey, entry: QueueEntry, file_floor: u64,
 ) -> bool {
-    let orphaned = &mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS);
-    if !orphaned.is_empty() || orphaned.try_reserve(1).is_err() { return false; }
-    let orphaned_steps = &mut *core::ptr::addr_of_mut!(ORPHANED_STEPS);
-    if !orphaned_steps.is_empty() || orphaned_steps.try_reserve(1).is_err() { return false; }
     let rows = &mut *core::ptr::addr_of_mut!(CLAIMS);
     if rows.len() <= index {
         let additional = index + 1 - rows.len();
@@ -302,27 +375,52 @@ pub(super) unsafe fn lane_admission(index: usize) -> QueuedCallbackLaneAdmission
         .and_then(Option::as_ref).map(|row| row.continuation.occupancy()))
 }
 
+/// Where a stopped first entry's pump went.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetainedCallback {
+    /// The root drives it from its row.
+    Parked,
+    /// The root can never drive it: its row keeps it for good and fences its lane (#382 S3a).
+    Quarantined,
+}
+
 /// Store the move-only callback result before returning to the root. The orphan reserve was
 /// made before dispatch; an impossible lost queue row still retains the physical pump.
 pub(super) unsafe fn retain_pump(
     index: usize, key: QueueEntryKey, pump: component_scheduler::HostedPumpRestore,
-) -> bool {
+) -> Option<RetainedCallback> {
     let rows = &mut *core::ptr::addr_of_mut!(CLAIMS);
     let mut pump = pump;
     if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
         if row.claim.invocation() == key {
-            match row.continuation.retain(pump) {
-                Ok(()) => {
-                    trace_queued_callback(3, index, row.sequence);
-                    return true;
-                }
-                Err(returned) => pump = returned,
+            let claim = QueuedCallbackClaim::of(index, row);
+            match QuarantineCause::undrivable(&pump) {
+                None => match row.continuation.retain(pump) {
+                    Ok(()) => {
+                        trace_queued_callback(3, index, row.sequence);
+                        return Some(RetainedCallback::Parked);
+                    }
+                    Err(returned) => pump = returned,
+                },
+                // The root never authenticated this pump: no witness.
+                Some(cause) => match row.continuation.quarantine_entry(pump, None) {
+                    Ok(()) => {
+                        ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
+                        trace_queued_callback_quarantine(claim, None, cause);
+                        return Some(RetainedCallback::Quarantined);
+                    }
+                    Err(returned) => pump = returned,
+                },
             }
         }
     }
-    (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-    trace_queued_callback(4, index, 0);
-    false
+    // The drain has no settlement to stop through: the row it reserved for this entry is gone
+    // or already holds a pump, a broken invariant. Fail fast after the receipt (#382 S3a).
+    let sequence = rows.get(index).and_then(Option::as_ref)
+        .filter(|row| row.claim.invocation() == key).map(|row| row.sequence);
+    trace_queued_callback_orphan(index, sequence, OrphanStage::Entry);
+    retain_orphan(pump);
+    panic!("queued-callback-orphaned stage=entry");
 }
 
 /// Return only copied callback arguments; the row keeps the physical queue claim.
@@ -394,40 +492,82 @@ pub(super) unsafe fn abort_before_enter(index: usize, key: QueueEntryKey) -> boo
     true
 }
 
+/// The check a parked row's retained child identity failed (#382 S3a). The first five are its
+/// provider's lifecycle: the instance, its domain, its primary route or thread, or the route's
+/// physical source changed, by relaunch or teardown. The pump holds its lane's Reply while the
+/// row is parked, so neither the lane's active dispatch nor its Reply can move under it: a
+/// `Dispatch` or `Reply` mismatch is a broken invariant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IdentityCheck {
+    /// The row holds no parked pump.
+    NotParked,
+    /// The parked pump has no child-work identity, so the root can never select it.
+    NoChildIdentity,
+    InstanceGone,
+    Domain,
+    Route,
+    Thread,
+    Source,
+    Dispatch,
+    Reply,
+}
+
+impl IdentityCheck {
+    pub(crate) const fn name(self) -> &'static [u8] {
+        match self {
+            Self::NotParked => b"not-parked",
+            Self::NoChildIdentity => b"no-child-identity",
+            Self::InstanceGone => b"instance-gone",
+            Self::Domain => b"domain",
+            Self::Route => b"route",
+            Self::Thread => b"thread",
+            Self::Source => b"source",
+            Self::Dispatch => b"dispatch",
+            Self::Reply => b"reply",
+        }
+    }
+}
+
 unsafe fn exact_physical_identity(
     index: usize, row: &Row,
-) -> Option<component_scheduler::ChildWorkPhysicalIdentity> {
+) -> Result<component_scheduler::ChildWorkPhysicalIdentity, IdentityCheck> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
-    let identity = row.continuation.parked()?.child_work_identity()?;
-    let inst = instance(index)?;
+    let pump = row.continuation.parked().ok_or(IdentityCheck::NotParked)?;
+    let identity = pump.child_work_identity().ok_or(IdentityCheck::NoChildIdentity)?;
+    let inst = instance(index).ok_or(IdentityCheck::InstanceGone)?;
     let key = row.claim.invocation();
-    let domain = instance_domain_identity(inst)?;
-    let source = runtime::physical_source(identity.route).ok()?;
-    if key.domain_id != inst.hosted_domain_id
-        || key.domain_cookie != inst.hosted_domain_cookie
-        || identity.route != hosted_ingress_sources::primary_route(index)?
-        || identity.tcb != inst.tcb || identity.pml4 != inst.pml4
+    let domain = instance_domain_identity(inst).ok_or(IdentityCheck::Domain)?;
+    if key.domain_id != inst.hosted_domain_id || key.domain_cookie != inst.hosted_domain_cookie {
+        return Err(IdentityCheck::Domain);
+    }
+    if Some(identity.route) != hosted_ingress_sources::primary_route(index) {
+        return Err(IdentityCheck::Route);
+    }
+    if identity.tcb != inst.tcb || identity.pml4 != inst.pml4
         || identity.shared_va != inst.exec_shared_va
-        || source.domain != runtime::PhysicalDomain::Hosted(domain)
+    { return Err(IdentityCheck::Thread); }
+    let source = runtime::physical_source(identity.route).map_err(|_| IdentityCheck::Source)?;
+    if source.domain != runtime::PhysicalDomain::Hosted(domain)
         || source.kind != runtime::PhysicalSourceKind::Primary
         || source.tcb != identity.tcb || source.pml4 != identity.pml4
-        || runtime::dispatch(identity.route).ok() != Some(identity.dispatch)
-        || runtime::current_reply(identity.route).ok() != Some(identity.reply_cap)
-    { return None; }
-    Some(identity)
+    { return Err(IdentityCheck::Source); }
+    if runtime::dispatch(identity.route).ok() != Some(identity.dispatch) {
+        return Err(IdentityCheck::Dispatch);
+    }
+    if runtime::current_reply(identity.route).ok() != Some(identity.reply_cap) {
+        return Err(IdentityCheck::Reply);
+    }
+    Ok(identity)
 }
 
 fn selector_for(index: usize, row: &Row) -> Option<QueuedCallbackSelector> {
-    let physical = unsafe { exact_physical_identity(index, row) }?;
+    let physical = unsafe { exact_physical_identity(index, row) }.ok()?;
     Some(QueuedCallbackSelector { claim: QueuedCallbackClaim::of(index, row), physical })
 }
 
 /// Newer claimed callbacks are physically nested beneath older work, including older File
 /// pumps. Select in reverse claim order; a recorded step never authorizes a second child.
 pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> {
-    if !(&*core::ptr::addr_of!(ORPHANED_PUMPS)).is_empty()
-        || !(&*core::ptr::addr_of!(ORPHANED_STEPS)).is_empty()
-    { return None; }
     let rows = &*core::ptr::addr_of!(CLAIMS);
     // Pick the newest retained row first. A blocked or currently resuming inner callback
     // fences every older row; filtering by action before ordering would violate LIFO.
@@ -445,6 +585,65 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
                 Some(QueuedCallbackRootAction::RetryRestore(selector)),
         _ => None,
     }
+}
+
+/// What the root did with a newest Parked row it could not select (#382 S3a).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnselectableRow {
+    /// The row left selection for good: its provider's lifecycle moved, or its pump can never
+    /// be driven. It fences only its own lane and older rows.
+    Quarantined,
+    /// The root's own records disagree.
+    Fault(QueueFault),
+}
+
+/// The newest occupied row is Parked, yet `queued_callback_root_action` selects nothing because
+/// its child identity does not authenticate (#382 S3a). Waiting cannot help: the pump holds its
+/// lane's Reply, so only the provider's lifecycle can move that identity. A lifecycle check
+/// quarantines the row as `physical-unbound`; a pump with no child identity, as undrivable; a
+/// lane dispatch or Reply that moved anyway is a broken invariant. `None` when the newest row
+/// is selectable, resuming or quarantined, or when no row is held.
+pub(crate) unsafe fn settle_unselectable_queued_callback() -> Option<UnselectableRow> {
+    let rows = &mut *core::ptr::addr_of_mut!(CLAIMS);
+    let index = select_queued_callback_row(rows.iter().enumerate().filter_map(|(index, slot)|
+        slot.as_ref().map(|row| (index, row.sequence, row.continuation.occupancy()))))?;
+    let row = rows.get_mut(index)?.as_mut()?;
+    let check = exact_physical_identity(index, row).err()?;
+    let claim = QueuedCallbackClaim::of(index, row);
+    let pump = row.continuation.parked()?;
+    let cause = match check {
+        IdentityCheck::NotParked => return None,
+        IdentityCheck::Dispatch | IdentityCheck::Reply => {
+            trace_queued_callback_identity_drift(claim, check);
+            return Some(UnselectableRow::Fault(QueueFault::IdentityDrift(check)));
+        }
+        IdentityCheck::NoChildIdentity =>
+            QuarantineCause::undrivable(pump).unwrap_or(QuarantineCause::Unresumable),
+        check @ (IdentityCheck::InstanceGone | IdentityCheck::Domain | IdentityCheck::Route
+        | IdentityCheck::Thread | IdentityCheck::Source) => QuarantineCause::Unbound(check),
+    };
+    // The identity its pump last held, which the root authenticated when it parked the row.
+    let witness = pump.child_work_identity();
+    let pump = row.continuation.begin_resume()?;
+    match row.continuation.quarantine_resume(pump, witness) {
+        Ok(()) => {
+            ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
+            trace_queued_callback_quarantine(claim, witness, cause);
+            Some(UnselectableRow::Quarantined)
+        }
+        Err(pump) => Some(UnselectableRow::Fault(orphaned(claim, OrphanStage::Quarantine, pump))),
+    }
+}
+
+/// Bounded receipt for a parked row whose lane dispatch or Reply moved under its pump.
+fn trace_queued_callback_identity_drift(claim: QueuedCallbackClaim, check: IdentityCheck) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    print_str(b"[queued-callback-identity-drift] claim=");
+    print_u64(claim.index as u64);
+    print_str(b" seq="); print_u64(claim.sequence);
+    print_str(b" check="); print_str(check.name());
+    print_str(b"\n");
 }
 
 /// Reserve an exact ACK witness before the callback's next native effect. A reused queue slot
@@ -481,7 +680,7 @@ pub(crate) unsafe fn queued_callback_refreshed_selector(
     let index = owner.claim.index;
     let row = (&*core::ptr::addr_of!(CLAIMS)).get(index)?.as_ref()?;
     if !owner.claim.owns(row) || row.continuation.is_resuming() { return None; }
-    let physical = exact_physical_identity(index, row)?;
+    let physical = exact_physical_identity(index, row).ok()?;
     (physical != owner.physical)
         .then_some(QueuedCallbackSelector { claim: owner.claim, physical })
 }
@@ -543,15 +742,14 @@ pub(crate) unsafe fn record_queued_callback_child_step(
         }
     }
     if step.ran_child() {
-        (&mut *core::ptr::addr_of_mut!(ORPHANED_STEPS)).push(step);
+        return QueuedCallbackProgress::Fault(
+            orphaned(selector.claim, OrphanStage::ChildStep, step));
     }
     QueuedCallbackProgress::Blocked
 }
 
 pub(crate) unsafe fn unsettled_queued_callback() -> bool {
-    !(&*core::ptr::addr_of!(ORPHANED_PUMPS)).is_empty()
-        || !(&*core::ptr::addr_of!(ORPHANED_STEPS)).is_empty()
-        || queued_callback_rows_unsettled((&*core::ptr::addr_of!(CLAIMS)).iter().flatten()
+    queued_callback_rows_unsettled((&*core::ptr::addr_of!(CLAIMS)).iter().flatten()
             .map(|row| row.continuation.occupancy()))
 }
 
@@ -599,6 +797,10 @@ unsafe fn retain_result(
     if matches!(pump, component_scheduler::HostedPumpRestore::ChildWorkQuarantined { .. }) {
         return quarantine(selector, pump, QuarantineCause::ChildIndeterminate);
     }
+    // Put back Parked, a pump the root can never select or drive would own the root for good.
+    if let Some(cause) = QuarantineCause::undrivable(&pump) {
+        return quarantine(selector, pump, cause);
+    }
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
         .get_mut(selector.claim.index).and_then(Option::as_mut)
     {
@@ -606,8 +808,7 @@ unsafe fn retain_result(
             let progress = match &pump {
                 component_scheduler::HostedPumpRestore::ChildWorkReady { .. } =>
                     QueuedCallbackProgress::NeedsChild,
-                pump if pump.retryable_continuation() => QueuedCallbackProgress::PendingRestore,
-                _ => QueuedCallbackProgress::Blocked,
+                _ => QueuedCallbackProgress::PendingRestore,
             };
             match row.continuation.settle_resume(pump) {
                 Ok(()) => return progress,
@@ -615,13 +816,12 @@ unsafe fn retain_result(
             }
         }
     }
-    (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-    QueuedCallbackProgress::Blocked
+    QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::ResumeResult, pump))
 }
 
 /// Retain the resume's own result in its row for good. The selector is the identity the root
 /// authenticated for this resume; it stays with the pump as the row's permanent witness. Only
-/// the claim's resuming row takes it; anything else keeps the pump as an orphan.
+/// the claim's resuming row takes it; anything else is an orphan, a named stop.
 unsafe fn quarantine(
     selector: QueuedCallbackSelector, mut pump: component_scheduler::HostedPumpRestore,
     cause: QuarantineCause,
@@ -630,34 +830,77 @@ unsafe fn quarantine(
         .get_mut(selector.claim.index).and_then(Option::as_mut)
     {
         if selector.claim.owns(row) {
-            match row.continuation.quarantine_resume(pump, selector.physical) {
+            match row.continuation.quarantine_resume(pump, Some(selector.physical)) {
                 Ok(()) => {
                     ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
-                    trace_queued_callback_quarantine(selector, cause);
+                    trace_queued_callback_quarantine(selector.claim, Some(selector.physical), cause);
                     return QueuedCallbackProgress::Quarantined;
                 }
                 Err(returned) => pump = returned,
             }
         }
     }
-    (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-    QueuedCallbackProgress::Blocked
+    QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::Quarantine, pump))
+}
+
+/// Keep an orphaned pump or child step for good (#382 S3a). Its row is gone or in the wrong
+/// phase, so the root's own records disagree and the loop stops right after. It is never
+/// dropped: a dropped `ParkedParentHandle` hands its refused row back to the root for retry
+/// (`component_ingress_nested.rs`), which would replay an owner that no row holds. This is the
+/// only place the queue owner forgets a value.
+fn retain_orphan<T>(orphan: T) {
+    core::mem::forget(orphan)
+}
+
+/// An orphan found at `stage`: its receipt, then the fault that stops the loop.
+fn orphaned<T>(claim: QueuedCallbackClaim, stage: OrphanStage, orphan: T) -> QueueFault {
+    trace_queued_callback_orphan(claim.index, Some(claim.sequence), stage);
+    retain_orphan(orphan);
+    QueueFault::Orphaned(stage)
+}
+
+/// Bounded receipt for a retained pump or child step that lost its row.
+fn trace_queued_callback_orphan(index: usize, sequence: Option<u64>, stage: OrphanStage) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    print_str(b"[queued-callback-orphaned] claim=");
+    print_u64(index as u64);
+    print_str(b" seq=");
+    match sequence {
+        Some(sequence) => print_u64(sequence),
+        None => print_str(b"none"),
+    }
+    print_str(b" stage="); print_str(stage.name());
+    print_str(b"\n");
 }
 
 /// Bounded receipt for each queue row that enters quarantine: its exact claim generation, the
-/// dispatch and Reply its resume was authenticated against, and why it can never retire.
-fn trace_queued_callback_quarantine(selector: QueuedCallbackSelector, cause: QuarantineCause) {
+/// dispatch and Reply its resume was authenticated against (none for a first entry the root
+/// never authenticated), and why it can never retire.
+fn trace_queued_callback_quarantine(
+    claim: QueuedCallbackClaim,
+    physical: Option<component_scheduler::ChildWorkPhysicalIdentity>,
+    cause: QuarantineCause,
+) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
-    let (dispatch, reply) = selector.dispatch_reply();
     print_str(b"[queued-callback-quarantine] claim=");
-    print_u64(selector.claim.index as u64);
-    print_str(b" seq="); print_u64(selector.claim.sequence);
-    print_str(b" lane="); print_u64(u64::from(dispatch.lane().index));
-    print_str(b" generation="); print_u64(dispatch.lane().generation);
-    print_str(b" epoch="); print_u64(dispatch.epoch());
-    print_str(b" reply="); print_u64(reply);
+    print_u64(claim.index as u64);
+    print_str(b" seq="); print_u64(claim.sequence);
+    match physical {
+        Some(physical) => {
+            let dispatch = physical.dispatch;
+            print_str(b" lane="); print_u64(u64::from(dispatch.lane().index));
+            print_str(b" generation="); print_u64(dispatch.lane().generation);
+            print_str(b" epoch="); print_u64(dispatch.epoch());
+            print_str(b" reply="); print_u64(physical.reply_cap);
+        }
+        None => print_str(b" witness=none"),
+    }
     print_str(b" cause="); print_str(cause.name());
+    if let QuarantineCause::Unbound(check) = cause {
+        print_str(b" check="); print_str(check.name());
+    }
     print_str(b"\n");
 }
 
@@ -756,7 +999,7 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
             return QueuedCallbackProgress::Blocked;
         };
         if !same_selector(row, selector)
-            || exact_physical_identity(index, row) != Some(selector.physical)
+            || exact_physical_identity(index, row) != Ok(selector.physical)
             || newer_row_fences(rows, row)
         { return QueuedCallbackProgress::Blocked; }
         let retry = row.continuation.parked()
@@ -798,9 +1041,8 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
                         }
                     }
                 }
-                (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
-                (&mut *core::ptr::addr_of_mut!(ORPHANED_STEPS)).push(step);
-                return QueuedCallbackProgress::Blocked;
+                return QueuedCallbackProgress::Fault(
+                    orphaned(selector.claim, OrphanStage::ResumeStep, (pump, step)));
             }
         }
     };

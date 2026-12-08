@@ -2999,21 +2999,9 @@ unsafe fn run_ordinary_gui_copyout(
     ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
     handler: *mut ExecNtHandler,
 ) -> bool {
-    use win32k_glue::ProviderWaitPumpCompletion;
     let Some((root_reply, destination)) =
         win32k_glue::ordinary_gui_copyout_owner::return_target(ticket) else { return false; };
-    let Some(snapshot) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
-        return false;
-    };
-    let Some(lane_dispatch) = win32k_glue::ordinary_gui_copyout_owner::lane_dispatch(ticket) else {
-        return false;
-    };
-    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
-    if !(lanes.running() == Some(snapshot.dispatch.lane))
-        || !lanes.is_dispatch_identity_active(lane_dispatch)
-        || lanes.binding(snapshot.dispatch.lane).ok()
-            .is_none_or(|binding| binding.reply_object != snapshot.pump.reply_cap)
-    {
+    if !ordinary_gui_copyout_is_running(ticket) {
         return false;
     }
     // Reserve callback storage before the physical receive half can yield one. A pool Busy
@@ -3091,136 +3079,207 @@ unsafe fn run_ordinary_gui_copyout(
         win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
         return false;
     }
+    let gui = GuiCopyoutOwner { ticket, root_reply, destination, route, dispatch, owner };
     if snapshot.pump.nested_restore_yield.is_some()
         || snapshot.pump.nested_restore_quarantined.is_some()
     {
-        let Some(shared_resume) = win32k_glue::try_capture_exact_shared_resume_snapshot(
-            snapshot.dispatch, snapshot.client,
-        ) else {
-            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
-            return false;
-        };
-        let Some(reservation) = nested_restore_owner::reserve_capacity() else { return false; };
-        let mut nested_snapshot = snapshot;
-        nested_snapshot.shared_resume = shared_resume;
-        let pending = win32k_glue::PendingNestedRestoreDispatch {
-            snapshot: nested_snapshot,
-            origin: win32k_glue::NestedRestoreOrigin {
-                nested_user_callback: false,
-                outer_callback: None,
-                registered_client: true,
-                owner: Some(owner),
-            },
-        };
-        let Ok(_nested) = nested_restore_owner::retain(
-            reservation, pending, root_reply, destination, true,
-        ) else { return false; };
-        win32k_glue::settle_ordinary_gui_nested_repark_page(
-            snapshot.dispatch, snapshot.client, &snapshot.pump,
-        );
-        return win32k_glue::ordinary_gui_copyout_owner::retire_transferred_wait(ticket);
+        return transfer_gui_nested_restore(gui, &snapshot);
     }
     let Some(classified) = win32k_glue::ordinary_gui_copyout_owner::classify_once(ticket)
     else { return false; };
-    let admitted = match classified {
+    admit_gui_classified(&mut *handler, gui, &snapshot, &classified)
+}
+
+
+/// The exact owner identity one ordinary GUI copyout settles after its Reply was captured.
+#[derive(Clone, Copy)]
+struct GuiCopyoutOwner {
+    ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
+    root_reply: u64,
+    destination: HostedContinuationDestination,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    owner: nt_component_suspension::SuspensionOwner,
+}
+
+/// The copyout's lane is the running lane, at its admitted dispatch and Reply.
+#[inline(never)]
+unsafe fn ordinary_gui_copyout_is_running(
+    ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
+) -> bool {
+    let Some(snapshot) = win32k_glue::ordinary_gui_copyout_owner::pending(ticket) else {
+        return false;
+    };
+    // The row's exact lane dispatch, not the Win32k dispatch id: they are different counters.
+    let Some(lane_dispatch) = win32k_glue::ordinary_gui_copyout_owner::lane_dispatch(ticket) else {
+        return false;
+    };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    lanes.running() == Some(snapshot.dispatch.lane)
+        && lanes.is_dispatch_identity_active(lane_dispatch)
+        && lanes.binding(snapshot.dispatch.lane).ok()
+            .is_some_and(|binding| binding.reply_object == snapshot.pump.reply_cap)
+}
+
+/// A nested restore yielded inside the copyout: transfer its exact page to the nested owner.
+#[inline(never)]
+unsafe fn transfer_gui_nested_restore(
+    gui: GuiCopyoutOwner,
+    snapshot: &win32k_glue::SuspendedPumpSnapshot,
+) -> bool {
+    let GuiCopyoutOwner { ticket, root_reply, destination, owner, .. } = gui;
+    let Some(shared_resume) = win32k_glue::try_capture_exact_shared_resume_snapshot(
+        snapshot.dispatch, snapshot.client,
+    ) else {
+        win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+        return false;
+    };
+    let Some(reservation) = nested_restore_owner::reserve_capacity() else { return false; };
+    let mut nested_snapshot = *snapshot;
+    nested_snapshot.shared_resume = shared_resume;
+    let pending = win32k_glue::PendingNestedRestoreDispatch {
+        snapshot: nested_snapshot,
+        origin: win32k_glue::NestedRestoreOrigin {
+            nested_user_callback: false,
+            outer_callback: None,
+            registered_client: true,
+            owner: Some(owner),
+        },
+    };
+    let Ok(_nested) = nested_restore_owner::retain(
+        reservation, pending, root_reply, destination, true,
+    ) else { return false; };
+    win32k_glue::settle_ordinary_gui_nested_repark_page(
+        snapshot.dispatch, snapshot.client, &snapshot.pump,
+    );
+    return win32k_glue::ordinary_gui_copyout_owner::retire_transferred_wait(ticket);
+}
+
+/// Admit the classified copyout result to its next wait owner or terminal.
+#[inline(never)]
+unsafe fn admit_gui_classified(
+    handler: &mut ExecNtHandler,
+    gui: GuiCopyoutOwner,
+    snapshot: &win32k_glue::SuspendedPumpSnapshot,
+    classified: &win32k_glue::ProviderWaitPumpCompletion,
+) -> bool {
+    use win32k_glue::ProviderWaitPumpCompletion;
+    let admitted = match *classified {
         ProviderWaitPumpCompletion::Reparked(next)
-            if provider_wait_expected_owner(next) == Some(owner) =>
+            if provider_wait_expected_owner(next) == Some(gui.owner) =>
                 provider_wait_admit_with_transfer(
-                    &mut *handler, next, root_reply, NestedWaitTransfer::None, destination,
+                    handler, next, gui.root_reply, NestedWaitTransfer::None, gui.destination,
                 ),
         ProviderWaitPumpCompletion::LpcReparked(next)
-            if lpc_wait_expected_owner(next) == Some(owner) =>
+            if lpc_wait_expected_owner(next) == Some(gui.owner) =>
                 lpc_wait_admit_with_transfer(
-                    &mut *handler, next, root_reply, NestedWaitTransfer::None, destination,
+                    handler, next, gui.root_reply, NestedWaitTransfer::None, gui.destination,
                 ),
         ProviderWaitPumpCompletion::ReceiveReparked(next)
-            if next.yielded.owner == owner =>
+            if next.yielded.owner == gui.owner =>
                 receive_admit_with_transfer(
-                    next, root_reply, NestedWaitTransfer::None, destination,
+                    next, gui.root_reply, NestedWaitTransfer::None, gui.destination,
                 ),
         ProviderWaitPumpCompletion::ServiceReparked(next)
-            if service_wait_expected_owner(next) == Some(owner) =>
+            if service_wait_expected_owner(next) == Some(gui.owner) =>
                 service_wait_admit_with_transfer(
-                    next, root_reply, NestedWaitTransfer::None, destination,
+                    next, gui.root_reply, NestedWaitTransfer::None, gui.destination,
                 ),
-        ProviderWaitPumpCompletion::Completed(completed) => {
-            let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
-                return false;
-            };
-            let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
-                pending: PendingComponentDispatch::GuiCopyout(
-                    PendingOrdinaryGuiTerminalDispatch { ticket, client: snapshot.client },
-                ),
-                return_target, destination,
-            });
-            let reply = snapshot.pump.reply_cap;
-            let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .retain_gui_copyout_terminal_owned(
-                    route, dispatch, reply, owner, ticket.generation(),
-                    next_dispatcher_wait_sequence(), continuation,
-                    component_terminal::NativeTerminal::completed(completed),
-                );
-            return match terminal {
-                Ok(identity) => {
-                    if !win32k_glue::ordinary_gui_copyout_owner::mark_terminal(ticket, identity) {
-                        win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
-                        return false;
-                    }
-                    true
-                }
-                Err(_) => false,
-            };
-        }
-        ProviderWaitPumpCompletion::UserCallbackSuspended => {
-            let Some(token) = win32k_glue::ordinary_gui_copyout_owner::callback_token(ticket)
-            else { return false; };
-            let Some(transfer) = win32k_glue::ordinary_gui_copyout_owner::take_callback(ticket)
-            else { return false; };
-            let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
-                let _ = win32k_glue::ordinary_gui_copyout_owner::restore_callback(ticket, transfer);
-                return false;
-            };
-            let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
-                pending: PendingComponentDispatch::GuiCopyout(
-                    PendingOrdinaryGuiTerminalDispatch { ticket, client: snapshot.client },
-                ),
-                return_target, destination,
-            });
-            let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
-                .retain_gui_copyout_callback_terminal_owned(
-                    route, dispatch, snapshot.pump.reply_cap, owner, ticket.generation(),
-                    token, next_dispatcher_wait_sequence(), continuation,
-                    component_terminal::NativeTerminal::nested_callback(transfer),
-                );
-            return match terminal {
-                Ok(identity) => {
-                    if !win32k_glue::ordinary_gui_copyout_owner::mark_terminal(ticket, identity) {
-                        win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
-                        return false;
-                    }
-                    true
-                }
-                Err((_error, _continuation, mut payload)) => {
-                    if let Some(transfer) = payload.take_callback() {
-                        let _ = win32k_glue::ordinary_gui_copyout_owner::restore_callback(ticket, transfer);
-                    }
-                    false
-                }
-            };
-        }
+        ProviderWaitPumpCompletion::Completed(completed) =>
+            return retain_gui_completed_terminal(gui, snapshot, completed),
+        ProviderWaitPumpCompletion::UserCallbackSuspended =>
+            return retain_gui_callback_terminal(gui, snapshot),
         _ => {
             // Uncertain native shapes remain in the exact row; none can be represented as a
             // successful GUI Reply or fabricated provider completion.
-            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(gui.ticket);
             return false;
         }
     };
     match admitted {
         RetainedWaitAdmission::Accepted =>
-            win32k_glue::ordinary_gui_copyout_owner::retire_transferred_wait(ticket),
+            win32k_glue::ordinary_gui_copyout_owner::retire_transferred_wait(gui.ticket),
         RetainedWaitAdmission::RefusedNoEffect => false,
         RetainedWaitAdmission::Indeterminate => {
-            win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+            win32k_glue::ordinary_gui_copyout_owner::quarantine(gui.ticket);
+            false
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn retain_gui_completed_terminal(
+    gui: GuiCopyoutOwner,
+    snapshot: &win32k_glue::SuspendedPumpSnapshot,
+    completed: win32k_glue::CompletedWin32kDispatch,
+) -> bool {
+    let GuiCopyoutOwner { ticket, root_reply, destination, route, dispatch, owner } = gui;
+    let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
+        return false;
+    };
+    let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+        pending: PendingComponentDispatch::GuiCopyout(
+            PendingOrdinaryGuiTerminalDispatch { ticket, client: snapshot.client },
+        ),
+        return_target, destination,
+    });
+    let reply = snapshot.pump.reply_cap;
+    let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .retain_gui_copyout_terminal_owned(
+            route, dispatch, reply, owner, ticket.generation(),
+            next_dispatcher_wait_sequence(), continuation,
+            component_terminal::NativeTerminal::completed(completed),
+        );
+    match terminal {
+        Ok(identity) => {
+            if !win32k_glue::ordinary_gui_copyout_owner::mark_terminal(ticket, identity) {
+                win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+                return false;
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[inline(never)]
+unsafe fn retain_gui_callback_terminal(
+    gui: GuiCopyoutOwner,
+    snapshot: &win32k_glue::SuspendedPumpSnapshot,
+) -> bool {
+    let GuiCopyoutOwner { ticket, root_reply, destination, route, dispatch, owner } = gui;
+    let Some(token) = win32k_glue::ordinary_gui_copyout_owner::callback_token(ticket)
+    else { return false; };
+    let Some(transfer) = win32k_glue::ordinary_gui_copyout_owner::take_callback(ticket)
+    else { return false; };
+    let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
+        let _ = win32k_glue::ordinary_gui_copyout_owner::restore_callback(ticket, transfer);
+        return false;
+    };
+    let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+        pending: PendingComponentDispatch::GuiCopyout(
+            PendingOrdinaryGuiTerminalDispatch { ticket, client: snapshot.client },
+        ),
+        return_target, destination,
+    });
+    let terminal = (&mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS))
+        .retain_gui_copyout_callback_terminal_owned(
+            route, dispatch, snapshot.pump.reply_cap, owner, ticket.generation(),
+            token, next_dispatcher_wait_sequence(), continuation,
+            component_terminal::NativeTerminal::nested_callback(transfer),
+        );
+    match terminal {
+        Ok(identity) => {
+            if !win32k_glue::ordinary_gui_copyout_owner::mark_terminal(ticket, identity) {
+                win32k_glue::ordinary_gui_copyout_owner::quarantine(ticket);
+                return false;
+            }
+            true
+        }
+        Err((_error, _continuation, mut payload)) => {
+            if let Some(transfer) = payload.take_callback() {
+                let _ = win32k_glue::ordinary_gui_copyout_owner::restore_callback(ticket, transfer);
+            }
             false
         }
     }
@@ -15376,6 +15435,7 @@ fn trace_cross_lane_running_start_refusal(
         ConnectPumpSettlement::RetryableRestore => 2,
         ConnectPumpSettlement::Retained => 3,
         ConnectPumpSettlement::Blocked => 4,
+        ConnectPumpSettlement::Fault(_) => 6,
     };
     print_str(b"[cross-lane-start] n/connect/witness/candidates/ticket/step=");
     for value in [n, connect_code, u64::from(witness_matches), candidate_count,
@@ -16035,6 +16095,8 @@ enum ConnectPumpSettlement {
     RetryableRestore,
     Retained,
     Blocked,
+    /// A root bookkeeping invariant broke (#382 S3a): the loop stops under its own name.
+    Fault(crate::driver_launch::QueueFault),
 }
 
 /// Capped root checkpoint around CONNECT, queue, and Hook settlement. This reads only
@@ -16042,7 +16104,7 @@ enum ConnectPumpSettlement {
 /// Stages: 0 CONNECT redrive entry, 1 CONNECT redrive returned,
 /// 2 CONNECT settled, 3 queue settled,
 /// 4 Hook redrive entry, 5 Hook redrive returned. Settlement: 0 none,
-/// 1 settled, 2 awaiting child, 3 retained, 4 blocked.
+/// 1 settled, 2 awaiting child, 3 retained, 4 blocked, 5 retryable restore, 6 fault.
 unsafe fn trace_connect_root_checkpoint(
     stage: u64, settlement: Option<&ConnectPumpSettlement>,
 ) {
@@ -16063,6 +16125,7 @@ unsafe fn trace_connect_root_checkpoint(
         Some(ConnectPumpSettlement::RetryableRestore) => 5,
         Some(ConnectPumpSettlement::Retained) => 3,
         Some(ConnectPumpSettlement::Blocked) => 4,
+        Some(ConnectPumpSettlement::Fault(_)) => 6,
     };
     print_str(b"[connect-root-checkpoint] stage/settlement/hook-ready/queue-held/file-held=");
     print_u64(stage); print_str(b"/");
@@ -16077,7 +16140,7 @@ unsafe fn trace_connect_root_checkpoint(
 
 // Stages: 1 recorded pump result (0 no work, 1 returned, 2 yielded,
 // 3 retained, 4 blocked), 2 settlement (1 settled, 2 awaiting, 3 retained,
-// 4 blocked), 3 AddDevice still-parked/awaiting-child/ran-child bits,
+// 4 blocked, 5 retryable restore, 6 fault), 3 AddDevice still-parked/awaiting-child/ran-child bits,
 // 4 parked receive prepared, 5 native AddDevice continuation bits, 6 CONNECT
 // origin bits. Phase comes from the live CONNECT owner.
 unsafe fn trace_connect_add_device_boundary(stage: u64, detail: u64) {
@@ -16120,6 +16183,7 @@ unsafe fn settle_suspended_connect_pumps_with_defer() -> (
         ConnectPumpSettlement::RetryableRestore => 5,
         ConnectPumpSettlement::Retained => 3,
         ConnectPumpSettlement::Blocked => 4,
+        ConnectPumpSettlement::Fault(_) => 6,
     };
     trace_connect_add_device_boundary(2, code);
     (result, deferred_running)
@@ -16219,6 +16283,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
             ConnectPumpSettlement::RetryableRestore => 4,
             ConnectPumpSettlement::Retained => 2,
             ConnectPumpSettlement::Blocked => 3,
+            ConnectPumpSettlement::Fault(_) => 5,
         });
         match inner_settlement {
             ConnectPumpSettlement::Settled => {}
@@ -16228,6 +16293,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
                 return ConnectPumpSettlement::RetryableRestore,
             ConnectPumpSettlement::Retained => return ConnectPumpSettlement::Retained,
             ConnectPumpSettlement::Blocked => return ConnectPumpSettlement::Blocked,
+            ConnectPumpSettlement::Fault(fault) => return ConnectPumpSettlement::Fault(fault),
         }
         let progress = redrive_recorded_connect_pump_turn(selector);
         trace_connect_pump_progress(&progress);
@@ -16274,6 +16340,7 @@ unsafe fn settle_suspended_file_pumps() -> ConnectPumpSettlement {
                 return ConnectPumpSettlement::RetryableRestore,
             FilePumpTurn::Retained => return ConnectPumpSettlement::Retained,
             FilePumpTurn::Blocked => return ConnectPumpSettlement::Blocked,
+            FilePumpTurn::Fault(fault) => return ConnectPumpSettlement::Fault(fault),
             FilePumpTurn::Settled => {}
         }
         match settle_one_generic_file_pump_after(0) {
@@ -16284,6 +16351,7 @@ unsafe fn settle_suspended_file_pumps() -> ConnectPumpSettlement {
                 return ConnectPumpSettlement::RetryableRestore,
             FilePumpTurn::Retained => return ConnectPumpSettlement::Retained,
             FilePumpTurn::Blocked => return ConnectPumpSettlement::Blocked,
+            FilePumpTurn::Fault(fault) => return ConnectPumpSettlement::Fault(fault),
             FilePumpTurn::Settled => return if crate::driver_launch::hook_source_unsettled() {
                 ConnectPumpSettlement::Retained
             } else {
@@ -16304,6 +16372,7 @@ enum FilePumpTurn {
     RetryableRestore,
     Retained,
     Blocked,
+    Fault(crate::driver_launch::QueueFault),
 }
 
 /// Settle only one queued callback transition. Its File floor is captured before native
@@ -16312,10 +16381,12 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     use crate::driver_launch::{QueuedCallbackProgress as Progress,
         QueuedCallbackRootAction as Action};
     let Some(action) = crate::driver_launch::queued_callback_root_action() else {
-        return if crate::driver_launch::unsettled_queued_callback() {
-            FilePumpTurn::Retained
-        } else {
-            FilePumpTurn::Settled
+        // A newest Parked row the root cannot select would own the root for good (#382 S3a).
+        return match crate::driver_launch::settle_unselectable_queued_callback() {
+            Some(crate::driver_launch::UnselectableRow::Quarantined) => FilePumpTurn::Progressed,
+            Some(crate::driver_launch::UnselectableRow::Fault(fault)) => FilePumpTurn::Fault(fault),
+            None if crate::driver_launch::unsettled_queued_callback() => FilePumpTurn::Retained,
+            None => FilePumpTurn::Settled,
         };
     };
     let selector = match action {
@@ -16325,6 +16396,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
                 Progress::RecordedStep => FilePumpTurn::Progressed,
                 Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
                 Progress::Blocked => FilePumpTurn::Blocked,
+                Progress::Fault(fault) => FilePumpTurn::Fault(fault),
                 _ => FilePumpTurn::Retained,
             };
         }
@@ -16351,6 +16423,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
         Progress::Blocked => FilePumpTurn::Blocked,
+        Progress::Fault(fault) => FilePumpTurn::Fault(fault),
     }
 }
 
@@ -16382,6 +16455,7 @@ unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
             FilePumpTurn::RetryableRestore => ConnectPumpSettlement::RetryableRestore,
             FilePumpTurn::Retained => ConnectPumpSettlement::Retained,
             FilePumpTurn::Blocked => ConnectPumpSettlement::Blocked,
+            FilePumpTurn::Fault(fault) => ConnectPumpSettlement::Fault(fault),
         };
         QUEUED_SETTLEMENT_WORK_LEFT.store(false, Ordering::Release);
         return settlement;

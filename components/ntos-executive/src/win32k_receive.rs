@@ -193,13 +193,13 @@ pub(crate) enum NestedRestorePumpCompletion {
 /// Classify a real returned receive half exactly once. Output capture and callback-stack
 /// completion may have native or shared-memory effects; the outer owner records entry before
 /// calling this and retains the returned value for any pure transfer retry.
+#[inline(never)]
 pub(crate) unsafe fn settle_nested_restore_result(
-    pending: PendingNestedRestoreDispatch,
+    pending: &PendingNestedRestoreDispatch,
 ) -> NestedRestorePumpCompletion {
     use nt_component_suspension::{classify_nested_receive_yield,
         NestedReceiveDisposition as YieldDisposition, NestedReceiveYields};
-    let mut pump = pending.snapshot.pump;
-    let snapshot = pending.snapshot;
+    let (snapshot, pump) = (&pending.snapshot, &pending.snapshot.pump);
     let receive_yield = pump.receive_yield();
     let first = classify_nested_receive_yield(NestedReceiveYields {
         status: pump.status as u32,
@@ -217,11 +217,7 @@ pub(crate) unsafe fn settle_nested_restore_result(
             return NestedRestorePumpCompletion::RetainedFailure(
                 nt_process::STATUS_INVALID_PARAMETER);
         }
-        YieldDisposition::Nested => {
-            let mut next = pending;
-            next.snapshot.shared_resume = snapshot.shared_resume;
-            return NestedRestorePumpCompletion::NestedReparked(next);
-        }
+        YieldDisposition::Nested => return NestedRestorePumpCompletion::NestedReparked(*pending),
         YieldDisposition::Receive => {
             let Some(yielded) = receive_yield else {
                 return NestedRestorePumpCompletion::RetainedFailure(
@@ -231,7 +227,7 @@ pub(crate) unsafe fn settle_nested_restore_result(
                 yielded,
                 snapshot: SuspendedPumpSnapshot {
                     shared_resume: yielded.shared_resume,
-                    ..snapshot
+                    ..*snapshot
                 },
             });
         }
@@ -243,10 +239,7 @@ pub(crate) unsafe fn settle_nested_restore_result(
             return NestedRestorePumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
                 direct_page_restore: DirectSourcePageRestore::None,
                 yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    shared_resume: snapshot.shared_resume,
-                    ..snapshot
-                },
+                snapshot: *snapshot,
             });
         }
         YieldDisposition::Maintenance => {
@@ -257,12 +250,7 @@ pub(crate) unsafe fn settle_nested_restore_result(
             return NestedRestorePumpCompletion::MaintenanceReparked(
                 PendingRootMaintenanceDispatch {
                     yielded,
-                    snapshot: SuspendedPumpSnapshot {
-                        pump,
-                        callback_token: None,
-                        shared_resume: snapshot.shared_resume,
-                        ..snapshot
-                    },
+                    snapshot: SuspendedPumpSnapshot { callback_token: None, ..*snapshot },
                 });
         }
         YieldDisposition::Conflicting => {
@@ -271,6 +259,16 @@ pub(crate) unsafe fn settle_nested_restore_result(
         }
         YieldDisposition::Settle => {}
     }
+    settle_restored_nested_pump(pending)
+}
+
+/// Settle a nested receive half that yielded nothing: capture its dispatch return once.
+#[inline(never)]
+unsafe fn settle_restored_nested_pump(
+    pending: &PendingNestedRestoreDispatch,
+) -> NestedRestorePumpCompletion {
+    let snapshot = &pending.snapshot;
+    let mut pump = snapshot.pump;
     pump.dispatch_return = capture_win32k_dispatch_return(
         pump.dispatch_return_receipt,
         snapshot.dispatch.dispatch_id,
@@ -1292,6 +1290,7 @@ pub(crate) unsafe fn unclassified_root_maintenance_return(
 
 /// Resume only the receive half after the exact maintenance owner restored its physical hold.
 /// A refusal here is retained by that owner; it is never a completed provider or syscall result.
+#[inline(never)]
 pub(crate) unsafe fn resume_suspended_root_maintenance_component(
     pending: PendingRootMaintenanceDispatch,
 ) -> RootMaintenancePumpReturn {
@@ -1481,6 +1480,7 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
 
 /// Capture the exact returned receive half before a later dispatch can reuse shared output.
 /// The caller owns entry into this effectful classifier and retains its typed result.
+#[inline(never)]
 unsafe fn classify_returned_win32k_pump(
     snapshot: SuspendedPumpSnapshot,
     mut pump: crate::spawn_hosts::PumpResult,
@@ -1881,6 +1881,7 @@ pub(crate) unsafe fn trace_callback_service_wait_resumed(
     print_str(b"\n");
 }
 
+#[inline(never)]
 pub(crate) unsafe fn resume_suspended_service_wait_component(
     mut pending: PendingServiceWaitDispatch,
 ) -> ServiceWaitPumpCompletion {
@@ -1942,7 +1943,7 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
         core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH),
         previous,
     );
-    let mut pump = match result {
+    let pump = match result {
         Ok(pump) => pump,
         Err(status) => {
             static SERVICE_CONTINUE_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -1958,6 +1959,18 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
             );
         }
     };
+    classify_resumed_service_wait(&pending, pump, channel, nested)
+}
+
+/// Classify one returned ServiceWait pump. Each repark builds its next wait in its own frame,
+/// so the large variants never share the caller's (#703).
+#[inline(never)]
+unsafe fn classify_resumed_service_wait(
+    pending: &PendingServiceWaitDispatch,
+    mut pump: crate::spawn_hosts::PumpResult,
+    channel: crate::spawn_hosts::PumpChannel,
+    nested: bool,
+) -> ServiceWaitPumpCompletion {
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
     // #671: a GUI copyout keeps its exact page until the GUI copyout owner has captured it,
@@ -1973,35 +1986,10 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
     }
     match pause {
         ResumePumpPause::CaptureRefused => {
-            return ServiceWaitPumpCompletion::CaptureRefused(pending, pump, channel);
+            return ServiceWaitPumpCompletion::CaptureRefused(*pending, pump, channel);
         }
-        ResumePumpPause::ServiceWait => {
-            let yielded = pump.service_wait_yield.expect("classified service wait");
-            return ServiceWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
-                direct_page_restore: DirectSourcePageRestore::None,
-                yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    pump, channel, callback_token: pending.snapshot.callback_token,
-                    shared_resume: capture_shared_resume_snapshot(pending.snapshot.dispatch, pending.snapshot.client),
-                    ..pending.snapshot
-                },
-            });
-        }
-        ResumePumpPause::Receive => {
-            let yielded = pump.receive_yield().expect("classified Receive");
-            return ServiceWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
-                yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    pump, channel,
-                    dispatch: pending.snapshot.dispatch,
-                    client: pending.snapshot.client,
-                    callback_token: pending.snapshot.callback_token,
-                    shared_resume: yielded.shared_resume,
-                    arg_snapshot_len: pending.snapshot.arg_snapshot_len,
-                    arg_snapshot: pending.snapshot.arg_snapshot,
-                },
-            });
-        }
+        ResumePumpPause::ServiceWait => return service_wait_reparked(pending, pump, channel),
+        ResumePumpPause::Receive => return service_wait_receive_reparked(pending, pump, channel),
         _ => {}
     }
     pump.dispatch_return = capture_win32k_dispatch_return(
@@ -2100,4 +2088,43 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
         }
     };
     ServiceWaitPumpCompletion::Restored(completion)
+}
+
+#[inline(never)]
+unsafe fn service_wait_reparked(
+    pending: &PendingServiceWaitDispatch,
+    pump: crate::spawn_hosts::PumpResult,
+    channel: crate::spawn_hosts::PumpChannel,
+) -> ServiceWaitPumpCompletion {
+    let yielded = pump.service_wait_yield.expect("classified service wait");
+    ServiceWaitPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
+        direct_page_restore: DirectSourcePageRestore::None,
+        yielded,
+        snapshot: SuspendedPumpSnapshot {
+            pump, channel, callback_token: pending.snapshot.callback_token,
+            shared_resume: capture_shared_resume_snapshot(pending.snapshot.dispatch, pending.snapshot.client),
+            ..pending.snapshot
+        },
+    })
+}
+
+#[inline(never)]
+unsafe fn service_wait_receive_reparked(
+    pending: &PendingServiceWaitDispatch,
+    pump: crate::spawn_hosts::PumpResult,
+    channel: crate::spawn_hosts::PumpChannel,
+) -> ServiceWaitPumpCompletion {
+    let yielded = pump.receive_yield().expect("classified Receive");
+    ServiceWaitPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
+        yielded,
+        snapshot: SuspendedPumpSnapshot {
+            pump, channel,
+            dispatch: pending.snapshot.dispatch,
+            client: pending.snapshot.client,
+            callback_token: pending.snapshot.callback_token,
+            shared_resume: yielded.shared_resume,
+            arg_snapshot_len: pending.snapshot.arg_snapshot_len,
+            arg_snapshot: pending.snapshot.arg_snapshot,
+        },
+    })
 }

@@ -73,6 +73,29 @@ fn only_a_resuming_row_can_enter_quarantine() {
     assert_eq!(parked.parked().map(|pump| pump.reply), Some(79));
 }
 
+/// #382 S3a: a first entry that stopped on a pump the root can never drive is quarantined from
+/// the entering row, with the same permanence as a resume's.
+#[test]
+fn an_undrivable_first_entry_is_quarantined_from_the_entering_row() {
+    let mut row: QueuedCallbackContinuation<Pump, Witness> = QueuedCallbackContinuation::new();
+    row.quarantine_entry(pump(), WITNESS).unwrap();
+    assert_eq!(row.occupancy(), Quarantined);
+    assert_eq!(row.quarantine_witness(), Some(&WITNESS));
+    assert!(row.parked().is_none() && row.begin_resume().is_none());
+    assert_eq!(row.occupancy(), Quarantined);
+    assert!(row.quarantine_entry(Pump { reply: 1, parent: None }, WITNESS).is_err(),
+        "a quarantined row keeps its pump");
+    let mut parked = QueuedCallbackContinuation::new();
+    parked.retain(pump()).unwrap();
+    assert!(parked.quarantine_entry(Pump { reply: 2, parent: None }, WITNESS).is_err(),
+        "a parked row's pump is not this entry's");
+    let mut resuming = QueuedCallbackContinuation::new();
+    resuming.retain(pump()).unwrap();
+    let _resumed = resuming.begin_resume().unwrap();
+    assert!(resuming.quarantine_entry(Pump { reply: 3, parent: None }, WITNESS).is_err(),
+        "only the resume's own result comes back to a resuming row");
+}
+
 #[test]
 fn quarantined_row_leaves_lifo_selection() {
     // Index, sequence, occupancy.
