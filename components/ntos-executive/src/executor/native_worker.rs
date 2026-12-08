@@ -270,6 +270,10 @@ pub(crate) struct NativeWorkerProbe {
     /// Bounded `[executor-turn] slot/turn=connect/...` receipts printed so far.
     #[cfg(feature = "executor-processor-number-route")]
     connect_receipts: u64,
+    /// Members parked on a CONNECT turn root could not resume, each with its pump, private
+    /// Reply and the arrival root consumed for it (#382 S3c).
+    #[cfg(feature = "executor-processor-number-route")]
+    quarantined_connect_members: alloc::vec::Vec<connect_turn::QuarantinedConnectMember>,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_probe_attempted: bool,
     #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -321,6 +325,8 @@ impl NativeWorkerProbe {
                 retained_driver_turn_run: None,
                 #[cfg(feature = "executor-processor-number-route")]
                 connect_receipts: 0,
+                #[cfg(feature = "executor-processor-number-route")]
+                quarantined_connect_members: alloc::vec::Vec::new(),
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_probe_attempted: false,
                 #[cfg(feature = "executor-fault-supervisor-probe")]

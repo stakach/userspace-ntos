@@ -124,10 +124,26 @@ impl ConnectTurnCell {
         unsafe { self.receives() }.take_request(nonce).ok()
     }
 
-    /// Root, before its resume Call: what the member's receive returns.
-    unsafe fn post_outcome(&self, nonce: u64, outcome: ParkedReceiveOutcome) -> bool {
-        unsafe { self.receives() }.post_response(nonce, outcome).is_ok()
+    /// Root, before its resume Call: what the member's receive returns. A refusal hands the
+    /// outcome back: it holds an arrival root has already consumed.
+    unsafe fn post_outcome(
+        &self,
+        nonce: u64,
+        outcome: ParkedReceiveOutcome,
+    ) -> Result<(), ParkedReceiveOutcome> {
+        unsafe { self.receives() }.post_response(nonce, outcome).map_err(|(_, outcome)| outcome)
     }
+}
+
+/// A member parked on a CONNECT turn that root could not resume (#382 S3c). The member keeps
+/// its pump and private Reply on its wait, and nothing resumes or replays it. The arrival root
+/// consumed for it is never dropped: it stays here when its post was refused, and in the
+/// member's cell once posted.
+pub(crate) struct QuarantinedConnectMember {
+    pub(super) slot: usize,
+    pub(super) job: TurnJobId,
+    pub(super) wait: ExecutorWait,
+    pub(super) unposted: Option<ParkedReceiveOutcome>,
 }
 
 /// The member: run exactly the recorded pump step with this turn's park point published, and
@@ -404,7 +420,7 @@ impl NativeWorkerProbe {
         };
         self.connect_receipt(member.index, b"parked");
         let outcome = unsafe { receive_for_parked(&request) };
-        if !unsafe { (*cell).post_outcome(job.nonce(), outcome) } {
+        if unsafe { (*cell).post_outcome(job.nonce(), outcome) }.is_err() {
             self.root = Some(token);
             return Err(at(b"connect-outcome"));
         }
