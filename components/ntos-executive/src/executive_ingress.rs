@@ -439,10 +439,8 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
         }
         // A page-in row owning the delivered child's Reply waits here for notifications only;
         // every hosted or component arrival stays retained in its own row until settlement.
-        // A child its held parent returned waits for the root's progress, as a notification.
         assert!(
-            !runtime::receive_child_pending() || crate::native_image_pagein_work::owns_receive_child()
-                || runtime::receive_child_withheld(),
+            !runtime::receive_child_pending() || crate::native_image_pagein_work::owns_receive_child(),
             "Receive child cannot be replaced by another ingress before its exact settlement"
         );
         // The snapshot journal owns the mounted volume through COMMIT and its terminal ACK.

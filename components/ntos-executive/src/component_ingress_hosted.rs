@@ -202,9 +202,6 @@ struct HostedCall {
     handoff_quarantine: Option<HandoffQuarantine<crate::HostedThreadRole>>,
     deferred_processor: Option<DeferredProcessorPhase>,
     deferred_timer: Option<DeferredTimerPhase>,
-    /// A selected Receive child its held parent returned here is offered once per progress
-    /// identity, so the root's next receive cannot redeliver it with nothing changed (#382 S2).
-    held_offer: nt_driver_start::HeldChildOffer,
 }
 static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -824,7 +821,6 @@ pub(super) unsafe fn retain(
         handoff_quarantine: None,
         deferred_processor: None,
         deferred_timer: None,
-        held_offer: nt_driver_start::HeldChildOffer::new(),
     });
     Ok(())
 }
@@ -848,12 +844,6 @@ pub(crate) unsafe fn take_hosted_with(
         return Ok(None);
     }
     let pending_receive = receive_child_pending();
-    // A child its held parent returned waits for the root's progress to move (#382 S2).
-    let progress = if pending_receive {
-        Some(crate::service_sec_image::parked_turns::root_wake_epochs())
-    } else {
-        None
-    };
     // A parked AddDevice serialises only its own devnode (#420), and a parked queued callback
     // only its own lane (#382); both turns admit these Calls.
     let Some(index) = nt_component_suspension::oldest_external_ingress(
@@ -887,7 +877,6 @@ pub(crate) unsafe fn take_hosted_with(
                     if receive.transferred
                         || receive.parent.is_none()
                         || receive.barrier.admission_key() != call.admission_key()
-                        || progress.is_some_and(|now| !row.held_offer.offers(now))
                     {
                         return None;
                     }
@@ -926,7 +915,6 @@ pub(crate) unsafe fn take_hosted_with(
             return Err(refused(Error::Retain, HandoffRefusal::ImportUncertain)),
     }
     row.delivered = true;
-    row.held_offer.deliver();
     Ok(Some((reply, message)))
 }
 
@@ -1501,13 +1489,10 @@ unsafe fn defer_hosted_delivery_inner(
     park.try_commit().map_err(|_| Error::Retain)?;
     // The root selector is now clear. Publish the exact ingress row as retained before
     // removing its pool record, so even a refused clear cannot lose the physical Call.
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().unwrap();
-    row.delivered = false;
-    // A held parent's own Receive child waits in its row until the root's progress moves:
-    // the parent's settlement, not this receive, is the one driver of that child (#382 S2).
-    if parked_parent.is_some() && row.receive_settlement.is_some() {
-        row.held_offer.defer(crate::service_sec_image::parked_turns::root_wake_epochs());
-    }
+    (&mut *core::ptr::addr_of_mut!(CALLS))[index]
+        .as_mut()
+        .unwrap()
+        .delivered = false;
     if busy_win32k {
         if let Some(call) = (&*core::ptr::addr_of!(CALLS))[index]
             .as_ref().and_then(|row| row.call.as_ref()) {
@@ -3602,17 +3587,6 @@ pub(crate) unsafe fn receive_child_observation(
                     })
                 })
         })
-}
-
-/// A pending Receive child its held parent returned to its row, withheld until the root's
-/// progress moves (#382 S2). The root then waits for that progress, not for the child.
-pub(crate) unsafe fn receive_child_withheld() -> bool {
-    let progress = crate::service_sec_image::parked_turns::root_wake_epochs();
-    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
-        !row.delivered
-            && row.receive_settlement.as_ref().is_some_and(|receive| !receive.transferred)
-            && !row.held_offer.offers(progress)
-    })
 }
 
 pub(crate) unsafe fn receive_child_delivery_allowed(reply: u64) -> bool {

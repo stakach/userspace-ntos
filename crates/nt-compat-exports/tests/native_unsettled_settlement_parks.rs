@@ -28,32 +28,95 @@ const HOSTED: &str =
 const EXECUTIVE_INGRESS: &str =
     include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
 
-/// A held parent's deferred Receive child is offered once per progress identity: the root's
-/// next receive must not redeliver it with nothing changed (#382 S2). The row records the
-/// identity it was refused at, the selector skips it while that identity holds, and delivery
-/// consumes the record. Only a held parent's own child is withheld, never an ordinary Call.
+/// The block a `{`-ended line opens at `at`, through its matching `}`.
+fn block(source: &str, at: usize) -> &str {
+    let open = source[at..].find('{').unwrap() + at;
+    let mut depth = 0usize;
+    for (offset, ch) in source[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[at..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced block")
+}
+
+/// #382 S2: no settlement drives a Receive child. While one is pending at the start of a pass,
+/// the pass skips every root settlement and admits only that child, so the child moves only
+/// through the root's receive of it. A held parent that returns it to its row hands it back
+/// for that receive; it does not run it.
 #[test]
-fn a_deferred_receive_child_is_offered_once_per_progress_identity() {
-    let take = item(HOSTED, "pub(crate) unsafe fn take_hosted_with(");
+fn a_pending_receive_child_skips_every_settlement_and_runs_alone() {
+    let guarded = MAINTENANCE
+        .find("    let ingress;\n    if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {")
+        .expect("the pass-start Receive-child guard");
+    let settlements = block(MAINTENANCE, guarded);
+    for settle in [
+        "settle_suspended_connect_pumps()",
+        "settle_queued_callbacks()",
+        "settle_suspended_file_pumps()",
+    ] {
+        assert!(
+            settlements.contains(settle),
+            "{settle} runs outside the guard"
+        );
+        assert_eq!(
+            MAINTENANCE.matches(settle).count(),
+            settlements.matches(settle).count(),
+            "{settle} can run while a Receive child is pending"
+        );
+    }
+    let rest = &MAINTENANCE[guarded + settlements.len()..];
+    let last = rest
+        .rfind("    } else {\n")
+        .expect("the final admission arm");
     assert!(
-        take.contains("progress.is_some_and(|now| !row.held_offer.offers(now))"),
-        "the selector redelivers a withheld child on every receive"
+        rest[last..]
+            .contains("only the exact selected Receive child may run while its parent is held"),
+        "the pass with a pending child admits only that child"
     );
-    let delivered = take.find("row.delivered = true;").expect("delivery");
+}
+
+/// #382 S2: a child its held parent returned is offered again by the very next receive, once:
+/// the selector picks a pending child by its own barrier alone, and the receive takes hosted
+/// rows before any native arrival. Withholding it on other progress (8493318e6) stranded it.
+#[test]
+fn a_deferred_receive_child_is_re_offered_by_the_very_next_receive() {
+    let take = item(HOSTED, "pub(crate) unsafe fn take_hosted_with(");
+    let pending = take
+        .find("if pending_receive {")
+        .expect("the pending-child filter");
+    let filter = block(&take, pending);
     assert!(
-        take[delivered..].contains("row.held_offer.deliver();"),
-        "delivery consumes the offer record"
+        !filter.contains("held_offer") && !filter.contains("wake_epochs"),
+        "the deferred child is withheld from the next receive: it has no other wake"
+    );
+    assert!(
+        !HOSTED.contains("held_offer"),
+        "a row withholds its deferred child"
     );
     let defer = item(HOSTED, "unsafe fn defer_hosted_delivery_inner(");
     assert!(
-        defer.contains(
-            "if parked_parent.is_some() && row.receive_settlement.is_some() {\n        \
-             row.held_offer.defer(crate::service_sec_image::parked_turns::root_wake_epochs());"
-        ),
-        "only a held parent's own Receive child is withheld, at the identity it was refused"
+        defer.contains(".delivered = false;"),
+        "the handback returns the row undelivered"
     );
-    // The withheld child is the root's wait, not a replacement of it.
-    assert!(EXECUTIVE_INGRESS.contains("|| runtime::receive_child_withheld(),"));
+    let waiting = item(EXECUTIVE_INGRESS, "pub(crate) unsafe fn receive_waiting(");
+    let hosted = waiting
+        .find("runtime::take_hosted_with(")
+        .expect("hosted take");
+    let native = waiting
+        .find("runtime::receive(IngressExecutionOwner::Idle")
+        .expect("native receive");
+    assert!(
+        hosted < native,
+        "a native arrival can win over the re-offered child"
+    );
 }
 
 /// While a held settlement owner (a queued callback, a File pump or a CONNECT pump) holds a

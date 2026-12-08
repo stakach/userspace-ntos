@@ -30,9 +30,8 @@ pub use add_device_start_prerequisite::{
 };
 pub use parked_turn_call::{parked_turn_call, ParkedTurn, ParkedTurnCall};
 pub use parked_turn_wake::{
-    local_child_identity, parked_turn_wake, DueOwnerGuard, HeldChildOffer, LocalChildInputs,
-    ParkedReceive, ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow, TurnWake, WakeEpochs,
-    WakeSource,
+    local_child_identity, parked_turn_wake, DueOwnerGuard, LocalChildInputs, ParkedReceive,
+    ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow, TurnWake, WakeEpochs, WakeSource,
 };
 pub use start_device_admission::{start_device_admission, StartDeviceAdmission};
 

@@ -38,10 +38,10 @@ pub enum ParkedTurnCall {
 /// than the root does for every Call. A Call aimed at the held provider is refused by that
 /// provider's own lane admission (`LaneNotIdle`) with no effect, not by this policy.
 ///
-/// A held queued callback, CONNECT pump or File pump is the one driver of its selected
-/// Receive child: its settlement runs that child. Admitting the child from root would be a
-/// second driver, so it returns to its row. An AddDevice turn instead imports its child at
-/// the root's Receive-child boundary, as an ordinary admitted Call (#420).
+/// A held queued callback, CONNECT pump or File pump returns its selected Receive child to
+/// its row as a handback: no settlement runs that child. The root's very next receive
+/// re-imports it, and the next pass, which skips every settlement while a Receive child is
+/// pending, admits it alone. An AddDevice turn admits its child directly (#420).
 pub const fn parked_turn_call(
     turn: ParkedTurn,
     win32k_publication_busy: bool,

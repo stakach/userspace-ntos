@@ -4,7 +4,7 @@
 //! storahci while storahci's primary was starting its second adapter, storahci's own Calls
 //! were deferred too. It could never finish that start or admit the child: a livelock.
 
-use nt_driver_start::{parked_turn_call, HeldChildOffer, ParkedTurn, ParkedTurnCall, WakeEpochs};
+use nt_driver_start::{parked_turn_call, ParkedTurn, ParkedTurnCall};
 
 const ALL: [ParkedTurn; 4] = [
     ParkedTurn::AddDevice,
@@ -64,8 +64,8 @@ fn a_held_connect_or_file_pump_admits_an_unrelated_call() {
     }
 }
 
-/// The held parent's settlement is the one driver of its selected Receive child. Admitting
-/// that child from root would start a second driver of the same child (#382 S2).
+/// A held settlement returns its selected Receive child to its row as a handback, for the
+/// root's next receive to re-import and its next pass to admit alone (#382 S2).
 #[test]
 fn a_held_settlement_returns_its_selected_receive_child_to_its_row() {
     for turn in [
@@ -83,35 +83,5 @@ fn a_held_settlement_returns_its_selected_receive_child_to_its_row() {
     assert_eq!(
         parked_turn_call(ParkedTurn::AddDevice, false, false, true),
         ParkedTurnCall::Admit
-    );
-}
-
-fn epochs(completion: u64) -> WakeEpochs {
-    WakeEpochs {
-        completion,
-        ..WakeEpochs::default()
-    }
-}
-
-/// A deferred child is offered once per progress identity: the same identity again is the
-/// refusal it already had, and offering it would make every receive redeliver it (#382 S2).
-#[test]
-fn a_deferred_child_is_offered_once_per_identity() {
-    let mut offer = HeldChildOffer::new();
-    assert!(offer.offers(epochs(1)), "a child never deferred is offered");
-    offer.defer(epochs(1));
-    for _ in 0..3 {
-        assert!(
-            !offer.offers(epochs(1)),
-            "the deferred child was redelivered with no progress: the root spins"
-        );
-    }
-    assert!(offer.offers(epochs(2)), "progress offers the child again");
-    offer.defer(epochs(2));
-    assert!(!offer.offers(epochs(2)));
-    offer.deliver();
-    assert!(
-        offer.offers(epochs(2)),
-        "a delivered child's record is consumed"
     );
 }
