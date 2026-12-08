@@ -16045,6 +16045,39 @@ unsafe fn settle_suspended_connect_pumps_with_defer() -> (
     (result, deferred_running)
 }
 
+/// Run one recorded CONNECT pump step as a root turn on a driver-turn pool member, which
+/// parks at each of its provider's receives for root to perform (#382 step 2c). The step never
+/// runs on root's own stack: with no pool, or a turn refused before its request, it is a named
+/// stop and the pump stays recorded with every Reply it holds.
+unsafe fn redrive_recorded_connect_pump_turn(
+    selector: crate::driver_launch::PortConnectPumpSelector,
+) -> crate::driver_launch::PortConnectPumpProgress {
+    use crate::driver_launch::PortConnectPumpProgress as Progress;
+    #[cfg(feature = "executor-processor-number-route")]
+    {
+        let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
+        let (stage, status): (&[u8], u64) = if owner.is_null() {
+            (b"no-pool", 0)
+        } else {
+            match unsafe { (&mut *owner).run_connect_pump_turn(selector) } {
+                Ok(progress) => return progress,
+                Err(error) => (error.stage, error.status),
+            }
+        };
+        crate::print_str(b"[executor-turn] connect-refused stage=");
+        crate::print_str(stage);
+        crate::print_str(b" status=");
+        crate::print_hex_u64(status);
+        crate::print_str(b"\n");
+        Progress::Blocked
+    }
+    #[cfg(not(feature = "executor-processor-number-route"))]
+    {
+        let _ = Progress::Blocked;
+        crate::driver_launch::redrive_recorded_connect_pump(selector)
+    }
+}
+
 unsafe fn settle_suspended_connect_pumps_inner(
     deferred_running: &mut Option<crate::driver_launch::DeferredRunningLane>,
 ) -> ConnectPumpSettlement {
@@ -16062,7 +16095,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
                 ConnectPumpSettlement::Settled => {}
                 other => return other,
             }
-            let progress = crate::driver_launch::redrive_recorded_connect_pump(selector);
+            let progress = redrive_recorded_connect_pump_turn(selector);
             trace_connect_pump_progress(&progress);
             match progress {
                 Progress::Blocked => return ConnectPumpSettlement::Blocked,
@@ -16116,7 +16149,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
             ConnectPumpSettlement::Retained => return ConnectPumpSettlement::Retained,
             ConnectPumpSettlement::Blocked => return ConnectPumpSettlement::Blocked,
         }
-        let progress = crate::driver_launch::redrive_recorded_connect_pump(selector);
+        let progress = redrive_recorded_connect_pump_turn(selector);
         trace_connect_pump_progress(&progress);
         match progress {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,

@@ -47,6 +47,11 @@ mod timer_route;
 #[path = "native_driver_turn_pool.rs"]
 mod driver_turn_pool;
 #[cfg(feature = "executor-processor-number-route")]
+#[path = "native_connect_turn.rs"]
+mod connect_turn;
+#[cfg(feature = "executor-processor-number-route")]
+pub(crate) use connect_turn::{park_receive, ParkedReceive, ParkedReceiveOutcome};
+#[cfg(feature = "executor-processor-number-route")]
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
 /// Diagnostic, processor and timer: the typed workers of [`NativeWorkerRole::worker_slot`].
@@ -139,6 +144,9 @@ struct WorkerEntryArgs {
     reply: u64,
     expected_local: *const ExecutorLocal,
     role: NativeWorkerRole,
+    /// A driver-turn member's CONNECT turn cell (#382 step 2c).
+    #[cfg(feature = "executor-processor-number-route")]
+    connect_turn: connect_turn::ConnectTurnCell,
     #[cfg(feature = "executor-processor-number-route")]
     processor_route: core::sync::atomic::AtomicPtr<nt_user_host::processor_route::ProcessorReadRoute>,
     #[cfg(feature = "executor-processor-number-route")]
@@ -552,6 +560,8 @@ impl NativeWorkerProbe {
                 reply,
                 expected_local: base,
                 role,
+                #[cfg(feature = "executor-processor-number-route")]
+                connect_turn: connect_turn::ConnectTurnCell::new(),
                 #[cfg(feature = "executor-processor-number-route")]
                 processor_route: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 #[cfg(feature = "executor-processor-number-route")]

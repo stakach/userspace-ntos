@@ -1140,6 +1140,39 @@ fn trace_parked_dispatch_yield(yielded: crate::win32k_glue::ServiceWaitYield) {
     crate::print_str(b"\n");
 }
 
+/// The pump's physical receive. On a pool member running a root turn this is its park point:
+/// root performs the receive and resumes the member with the arrival, or with an executive
+/// event's remainder after handling the event itself (#382 step 2c). On root it is the receive.
+unsafe fn receive_or_park(
+    route: PeerRoute,
+    execution: nt_component_suspension::IngressExecutionOwner,
+    probe_tcb: u64,
+    blocking: bool,
+    trace_enclosed: bool,
+) -> (
+    Result<runtime::Arrival, runtime::Error>,
+    Option<Option<nt_component_suspension::ExecutiveEventSeen>>,
+) {
+    #[cfg(feature = "executor-processor-number-route")]
+    {
+        use crate::executor::{ParkedReceive, ParkedReceiveOutcome};
+        let request = ParkedReceive { route, execution, probe_tcb, blocking, trace_enclosed };
+        match crate::executor::park_receive(request) {
+            Ok(ParkedReceiveOutcome::Pump(arrival)) => (arrival, None),
+            Ok(ParkedReceiveOutcome::Executive { message, seen }) =>
+                (Ok(runtime::Arrival::Notification(message)), Some(seen)),
+            Err(request) => (runtime::receive(
+                request.execution, request.probe_tcb, request.blocking, request.trace_enclosed,
+            ), None),
+        }
+    }
+    #[cfg(not(feature = "executor-processor-number-route"))]
+    {
+        let _ = route;
+        (runtime::receive(execution, probe_tcb, blocking, trace_enclosed), None)
+    }
+}
+
 pub(super) unsafe fn receive(
     ch: &PumpChannel, route: PeerRoute, retained_seh: bool, serviced_scheduler_yield: bool,
     retain_busy: bool,
@@ -1666,7 +1699,8 @@ pub(super) unsafe fn receive(
         record_active_syscall_physical_owner(&census_scope, route, ch.tcb, &mut census_clock);
         record_active_syscall_transition(
             &census_scope, SYSCALL_PHASE_PHYSICAL_WAIT, &mut census_clock);
-        let arrival = runtime::receive(execution, ch.tcb, blocking, trace_enclosed);
+        let (arrival, root_handled) =
+            receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed);
         if trace_enclosed {
             if let Some(wait) = &enclosed_wait {
                 trace_enclosed_physical_receive(b"runtime-return", wait, ch, route, blocking, 0, 0);
@@ -1728,8 +1762,12 @@ pub(super) unsafe fn receive(
                 );
                 trace_ps_create_receive(ch, b"notification", Some(route));
                 // The shared ingress has already proven NoCall with a free Reply. An empty
-                // nonblocking probe has no sender and must not count as watchdog progress.
-                if timer_checkpoint && message.badge() == 0 && message.info() == 0 {
+                // nonblocking probe has no sender: it is neither an executive event nor
+                // watchdog progress, so it never reaches the event handling below.
+                if message.badge() == 0 && message.info() == 0 {
+                    if !timer_checkpoint {
+                        continue;
+                    }
                     crate::driver_launch::trace_connect_child_receive_yield(
                         ch.reply_cap, 2, timer_checkpoint, serviced_scheduler_yield,
                         message.badge(), message.info(), 0,
@@ -1739,14 +1777,21 @@ pub(super) unsafe fn receive(
                     }
                     return PumpMessage::scheduler_yield();
                 }
-                {
-                    let _stage = StageScope::enter(ch, Stage::CensusTick);
-                    crate::census_tick_static(
-                        census_clock.now(|| crate::monotonic_time_100ns()));
-                }
-                let (event, _, irq) = {
-                    let _stage = StageScope::enter(ch, Stage::EventBadge);
-                    pump_handle_executive_event_badge(message.badge())
+                // Root owns executive events. On a parked member root has already handled
+                // this one and passed only its remainder (#382 step 2c).
+                let (event, irq) = match root_handled {
+                    Some(seen) => seen.map_or((false, false),
+                        |seen| (seen.timer || seen.irq, seen.irq)),
+                    None => {
+                        {
+                            let _stage = StageScope::enter(ch, Stage::CensusTick);
+                            crate::census_tick_static(
+                                census_clock.now(|| crate::monotonic_time_100ns()));
+                        }
+                        let _stage = StageScope::enter(ch, Stage::EventBadge);
+                        let (event, _, irq) = pump_handle_executive_event_badge(message.badge());
+                        (event, irq)
+                    }
                 };
                 if irq {
                     match ch.caps.kind {

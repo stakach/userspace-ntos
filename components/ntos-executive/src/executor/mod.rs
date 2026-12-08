@@ -31,3 +31,5 @@ pub(crate) use local::{install_root, probe_fs_selection, ExecutorLocal};
 pub(crate) use native_worker::NativeWorkerProbe;
 #[cfg(feature = "executor-processor-number-route")]
 pub(crate) use native_worker::{park_current_processor_number, ProcessorDispatch};
+#[cfg(feature = "executor-processor-number-route")]
+pub(crate) use native_worker::{park_receive, ParkedReceive, ParkedReceiveOutcome};
