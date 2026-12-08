@@ -133,8 +133,7 @@ enum NativeReturn { Hosted(CompletedWin32kDispatch), Incomplete }
 struct NativeTerminal {
     returned: NativeReturn,
     status: u64,
-    rejected_repark: Option<()>,
-    retained_pump: Option<()>,
+    evidence: Option<()>,
     callback: Option<()>,
 }
 
@@ -204,8 +203,7 @@ fn terminal(returned: Option<DispatchReturn>, status: u64, generation: u64) -> N
             status,
         }),
         status,
-        rejected_repark: None,
-        retained_pump: None,
+        evidence: None,
         callback: None,
     }
 }

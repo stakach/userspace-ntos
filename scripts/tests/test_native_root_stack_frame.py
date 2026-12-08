@@ -101,6 +101,11 @@ class NativeImageFrameBudgetTests(unittest.TestCase):
         self.assertGreater(343_608, MAX_IMAGE_FRAME_BYTES)
         self.assertGreater(3_279_488, TOP_FRAMES_SUM_BYTES)
 
+    def test_the_step2_image_fails_the_ratcheted_budget(self):
+        # RED: the #703 step 2 image, largest 233,544 and top 16 together 2,603,072 bytes.
+        frames = {"run_ordinary_gui_copyout": 233_544, "rest_of_top_16": 2_603_072 - 233_544}
+        self.assertEqual(len(check_image_budget(frames)), 2)
+
     def test_a_new_large_frame_entering_the_top_fails_the_sum(self):
         frames = image_frames(IMAGE_LISTING.splitlines(True))
         frames["new::scratch_buffer_on_stack"] = 0x8000
@@ -112,12 +117,24 @@ class NativeImageFrameBudgetTests(unittest.TestCase):
 class ServiceLoopFrameBudgetTests(unittest.TestCase):
     # #703 step 1 measured these frames on the CI-identical build of the faulting image.
     STEP1_FRAMES = dict(zip(SERVICE_LOOP_FUNCTIONS, (343_608, 337_416, 297_448, 249_384)))
+    # #703 step 2 left these in-loop frames over the budget; the rest of the list was within.
+    STEP2_FRAMES = dict(zip(SERVICE_LOOP_FUNCTIONS, (
+        51_880, 1_320, 44_088, 17_336, 233_544, 174_584, 176_008, 136_744, 122_936, 86_296,
+        146_744, 119_880, 103_704, 219_064, 232_072,
+    )))
 
     def test_the_step1_service_loop_frames_fail_the_budget(self):
         # RED: every frame of the KVM 47996601776 chain is over the per-function budget.
-        failures = check_named_budget(self.STEP1_FRAMES)
+        frames = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 0x1000) | self.STEP1_FRAMES
+        failures = check_named_budget(frames)
         self.assertEqual(len(failures), 4)
         self.assertIn("run_root_maintenance frame 343608 bytes exceeds 65536", failures[0])
+
+    def test_the_step2_service_loop_frames_fail_the_budget(self):
+        # RED: the eleven step 2 frames over 64 KiB, and none of the four it fixed.
+        failures = check_named_budget(self.STEP2_FRAMES)
+        self.assertEqual(len(failures), 11)
+        self.assertIn("run_ordinary_gui_copyout frame 233544 bytes exceeds 65536", failures[0])
 
     def test_frames_within_the_budget_pass(self):
         frames = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 64 * 1024)
