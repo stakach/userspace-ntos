@@ -247,17 +247,23 @@ impl NativeSyscallRequest {
     }
 }
 
-/// Whether a captured native request may dispatch as the admitted Call, given that Call's
-/// wire info and words. Every native Call needs its two prefix words: a zero-word envelope
-/// cannot borrow a stale MR0 and enter a zero-argument ULONG service.
+/// Whether a captured native request may dispatch as the admitted Call: it must be a capture
+/// of that exact Call, as its ingress row holds it (#731). The wire info, so the length, and
+/// every word must match; an SSN match alone is message shape, not authority. Every native
+/// Call also needs its two prefix words: a zero-word envelope cannot borrow a stale MR0 and
+/// enter a zero-argument ULONG service.
 pub fn native_call_request_admitted(
     request: Option<&NativeSyscallRequest>,
     call_info: u64,
     call_word: impl Fn(usize) -> Option<u64>,
 ) -> bool {
-    let _ = call_info;
     request.is_some_and(|request| {
-        request.word(0).is_some() && request.word(0) == call_word(0) && request.word(1).is_some()
+        request.wire_info() == call_info
+            && request.word(1).is_some()
+            && (0..request.length()).all(|index| {
+                request.word(index).is_some() && request.word(index) == call_word(index)
+            })
+            && call_word(request.length()).is_none()
     })
 }
 
