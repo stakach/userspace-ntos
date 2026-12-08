@@ -235,6 +235,57 @@ pub(crate) enum QueuedCallbackProgress {
     /// selection and fences only its own lane and older rows.
     Quarantined,
     Blocked,
+    /// The root's own queue records disagree: a broken invariant, never local (#382 S3a).
+    Fault(QueueFault),
+}
+
+/// A root bookkeeping invariant the queue owner found broken (#382 S3a). The root's own
+/// records disagree, so no row can be contained: the service loop stops under the fault's own
+/// name, after the site's bounded receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueueFault {
+    /// A retained pump or child step no longer had the row the root selected or claimed for
+    /// it, or that row was in the wrong phase.
+    Orphaned(OrphanStage),
+    /// A parked row's lane dispatch or Reply moved while its pump held that lane's Reply.
+    IdentityDrift(IdentityCheck),
+}
+
+/// Where a retained pump or child step lost its row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OrphanStage {
+    /// A first entry's pump (`retain_pump`).
+    Entry,
+    /// A root-issued child step (`record_queued_callback_child_step`).
+    ChildStep,
+    /// A resume's refused child step and its pump (`resume_child_work`).
+    ResumeStep,
+    /// A resume's stopped pump (`retain_result`).
+    ResumeResult,
+    /// A resume's pump that could not settle (`quarantine`).
+    Quarantine,
+}
+
+impl OrphanStage {
+    pub(crate) const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Entry => b"entry",
+            Self::ChildStep => b"child-step",
+            Self::ResumeStep => b"resume-step",
+            Self::ResumeResult => b"resume-result",
+            Self::Quarantine => b"quarantine",
+        }
+    }
+}
+
+impl QueueFault {
+    /// The loop's stop reason. Exhaustive, with no default arm.
+    pub(crate) const fn reason(self) -> &'static [u8] {
+        match self {
+            Self::Orphaned(_) => b"queued-callback-orphaned",
+            Self::IdentityDrift(_) => b"queued-callback-identity-drift",
+        }
+    }
 }
 
 /// Capped boot probe: 1 exact claim, 2 callback entry, 3 pump retained,

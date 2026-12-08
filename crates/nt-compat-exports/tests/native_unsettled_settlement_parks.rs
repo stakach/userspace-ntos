@@ -227,9 +227,10 @@ fn every_maintenance_settlement_parks_unless_blocked() {
 #[test]
 fn an_unsettled_owner_parks_on_its_next_event_and_only_blocked_stops() {
     let stop = item(MAINTENANCE, "fn unsettled_stop(");
+    let fault = item(MAINTENANCE, "fn settlement_fault(");
     let helper = item(MAINTENANCE, "unsafe fn park_unsettled(");
     let support = SUPPORT.replace("PARKED_TURN_CALL", &PARKED_TURN_CALL.replace("//!", "//"));
-    let fixture = format!("{support}\n{stop}\n{helper}\n{CASES}");
+    let fixture = format!("{support}\n{stop}\n{fault}\n{helper}\n{CASES}");
     let directory = std::env::temp_dir().join(format!(
         "nt-unsettled-settlement-parks-{}-{}",
         std::process::id(),
@@ -273,7 +274,7 @@ fn an_unsettled_owner_parks_on_its_next_event_and_only_blocked_stops() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 7 passed"),
+        stdout.contains("test result: ok. 8 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -294,6 +295,21 @@ pub enum ConnectPumpSettlement {
     RetryableRestore,
     Retained,
     Blocked,
+    Fault(driver_launch::QueueFault),
+}
+pub mod driver_launch {
+    /// A queue fault the cases raise; the real reasons are the queue owner's.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum QueueFault {
+        Orphaned,
+    }
+    impl QueueFault {
+        pub const fn reason(self) -> &'static [u8] {
+            match self {
+                Self::Orphaned => b"queued-callback-orphaned",
+            }
+        }
+    }
 }
 pub mod nt_driver_start {
     PARKED_TURN_CALL
@@ -516,6 +532,22 @@ mod cases {
             assert!(matches!(flow, ControlFlow::Break(Turn::Exit)), "{settlement:?}");
             assert_eq!(exit.reason, Some(&b"queued-callback-owner"[..]));
             assert!(calls.is_empty());
+        }
+    }
+
+    /// #382 S3a: a broken root invariant stops under the fault's own name, never the site's,
+    /// whichever owner's settlement found it, and parks nothing.
+    #[test]
+    fn a_settlement_fault_stops_under_its_own_name() {
+        for owner in [Owner::ConnectPump, Owner::QueuedCallback, Owner::FilePump] {
+            let (flow, exit, calls) = run_as(
+                owner, true,
+                ConnectPumpSettlement::Fault(driver_launch::QueueFault::Orphaned), None,
+            );
+            assert!(matches!(flow, ControlFlow::Break(Turn::Exit)), "{owner:?}");
+            assert_eq!(exit.reason, Some(&b"queued-callback-orphaned"[..]), "{owner:?}");
+            assert_eq!(exit.stop, 0x8000_0011);
+            assert!(calls.is_empty(), "a fault never parks the root");
         }
     }
 

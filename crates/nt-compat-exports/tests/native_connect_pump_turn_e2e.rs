@@ -257,6 +257,12 @@ pub mod spawn_hosts {
 }
 
 pub mod driver_launch {
+    /// No queue fault arises in this fixture (#382 S3a).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum QueueFault {}
+    impl QueueFault {
+        pub const fn reason(self) -> &'static [u8] { match self {} }
+    }
     use crate::nt_component_suspension::peer_registry::PeerRoute;
     use crate::nt_component_suspension::{DispatchId, IngressExecutionOwner};
 

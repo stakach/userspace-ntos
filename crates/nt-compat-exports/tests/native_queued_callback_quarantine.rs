@@ -110,6 +110,10 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn acknowledge_resumed_return(",
     "pub(crate) enum IdentityCheck",
     "impl IdentityCheck",
+    "pub(crate) enum QueueFault",
+    "pub(crate) enum OrphanStage",
+    "impl OrphanStage",
+    "impl QueueFault",
     "fn selector_for(",
     "pub(crate) unsafe fn queued_callback_root_action(",
     "pub(crate) unsafe fn watch_queued_callback_root_retirement(",
@@ -502,6 +506,7 @@ fn settled(settlement: ConnectPumpSettlement) -> &'static str {
         ConnectPumpSettlement::RetryableRestore => "retryable-restore",
         ConnectPumpSettlement::Retained => "retained",
         ConnectPumpSettlement::Blocked => "blocked",
+        ConnectPumpSettlement::Fault(fault) => std::str::from_utf8(fault.reason()).unwrap(),
     }
 }
 

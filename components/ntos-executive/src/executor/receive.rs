@@ -254,6 +254,7 @@ pub(super) unsafe fn settle_queued_callbacks_before_receive()
                 Ok(QueuedSettlement::Parkable)
             }
             ConnectPumpSettlement::Blocked => Err(b"queued-callback-blocked"),
+            ConnectPumpSettlement::Fault(fault) => Err(fault.reason()),
         };
     }
 }

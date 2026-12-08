@@ -15374,6 +15374,7 @@ fn trace_cross_lane_running_start_refusal(
         ConnectPumpSettlement::RetryableRestore => 2,
         ConnectPumpSettlement::Retained => 3,
         ConnectPumpSettlement::Blocked => 4,
+        ConnectPumpSettlement::Fault(_) => 6,
     };
     print_str(b"[cross-lane-start] n/connect/witness/candidates/ticket/step=");
     for value in [n, connect_code, u64::from(witness_matches), candidate_count,
@@ -16033,6 +16034,8 @@ enum ConnectPumpSettlement {
     RetryableRestore,
     Retained,
     Blocked,
+    /// A root bookkeeping invariant broke (#382 S3a): the loop stops under its own name.
+    Fault(crate::driver_launch::QueueFault),
 }
 
 /// Capped root checkpoint around CONNECT, queue, and Hook settlement. This reads only
@@ -16040,7 +16043,7 @@ enum ConnectPumpSettlement {
 /// Stages: 0 CONNECT redrive entry, 1 CONNECT redrive returned,
 /// 2 CONNECT settled, 3 queue settled,
 /// 4 Hook redrive entry, 5 Hook redrive returned. Settlement: 0 none,
-/// 1 settled, 2 awaiting child, 3 retained, 4 blocked.
+/// 1 settled, 2 awaiting child, 3 retained, 4 blocked, 5 retryable restore, 6 fault.
 unsafe fn trace_connect_root_checkpoint(
     stage: u64, settlement: Option<&ConnectPumpSettlement>,
 ) {
@@ -16061,6 +16064,7 @@ unsafe fn trace_connect_root_checkpoint(
         Some(ConnectPumpSettlement::RetryableRestore) => 5,
         Some(ConnectPumpSettlement::Retained) => 3,
         Some(ConnectPumpSettlement::Blocked) => 4,
+        Some(ConnectPumpSettlement::Fault(_)) => 6,
     };
     print_str(b"[connect-root-checkpoint] stage/settlement/hook-ready/queue-held/file-held=");
     print_u64(stage); print_str(b"/");
@@ -16075,7 +16079,7 @@ unsafe fn trace_connect_root_checkpoint(
 
 // Stages: 1 recorded pump result (0 no work, 1 returned, 2 yielded,
 // 3 retained, 4 blocked), 2 settlement (1 settled, 2 awaiting, 3 retained,
-// 4 blocked), 3 AddDevice still-parked/awaiting-child/ran-child bits,
+// 4 blocked, 5 retryable restore, 6 fault), 3 AddDevice still-parked/awaiting-child/ran-child bits,
 // 4 parked receive prepared, 5 native AddDevice continuation bits, 6 CONNECT
 // origin bits. Phase comes from the live CONNECT owner.
 unsafe fn trace_connect_add_device_boundary(stage: u64, detail: u64) {
@@ -16118,6 +16122,7 @@ unsafe fn settle_suspended_connect_pumps_with_defer() -> (
         ConnectPumpSettlement::RetryableRestore => 5,
         ConnectPumpSettlement::Retained => 3,
         ConnectPumpSettlement::Blocked => 4,
+        ConnectPumpSettlement::Fault(_) => 6,
     };
     trace_connect_add_device_boundary(2, code);
     (result, deferred_running)
@@ -16217,6 +16222,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
             ConnectPumpSettlement::RetryableRestore => 4,
             ConnectPumpSettlement::Retained => 2,
             ConnectPumpSettlement::Blocked => 3,
+            ConnectPumpSettlement::Fault(_) => 5,
         });
         match inner_settlement {
             ConnectPumpSettlement::Settled => {}
@@ -16226,6 +16232,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
                 return ConnectPumpSettlement::RetryableRestore,
             ConnectPumpSettlement::Retained => return ConnectPumpSettlement::Retained,
             ConnectPumpSettlement::Blocked => return ConnectPumpSettlement::Blocked,
+            ConnectPumpSettlement::Fault(fault) => return ConnectPumpSettlement::Fault(fault),
         }
         let progress = redrive_recorded_connect_pump_turn(selector);
         trace_connect_pump_progress(&progress);
@@ -16272,6 +16279,7 @@ unsafe fn settle_suspended_file_pumps() -> ConnectPumpSettlement {
                 return ConnectPumpSettlement::RetryableRestore,
             FilePumpTurn::Retained => return ConnectPumpSettlement::Retained,
             FilePumpTurn::Blocked => return ConnectPumpSettlement::Blocked,
+            FilePumpTurn::Fault(fault) => return ConnectPumpSettlement::Fault(fault),
             FilePumpTurn::Settled => {}
         }
         match settle_one_generic_file_pump_after(0) {
@@ -16282,6 +16290,7 @@ unsafe fn settle_suspended_file_pumps() -> ConnectPumpSettlement {
                 return ConnectPumpSettlement::RetryableRestore,
             FilePumpTurn::Retained => return ConnectPumpSettlement::Retained,
             FilePumpTurn::Blocked => return ConnectPumpSettlement::Blocked,
+            FilePumpTurn::Fault(fault) => return ConnectPumpSettlement::Fault(fault),
             FilePumpTurn::Settled => return if crate::driver_launch::hook_source_unsettled() {
                 ConnectPumpSettlement::Retained
             } else {
@@ -16302,6 +16311,7 @@ enum FilePumpTurn {
     RetryableRestore,
     Retained,
     Blocked,
+    Fault(crate::driver_launch::QueueFault),
 }
 
 /// Settle only one queued callback transition. Its File floor is captured before native
@@ -16323,6 +16333,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
                 Progress::RecordedStep => FilePumpTurn::Progressed,
                 Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
                 Progress::Blocked => FilePumpTurn::Blocked,
+                Progress::Fault(fault) => FilePumpTurn::Fault(fault),
                 _ => FilePumpTurn::Retained,
             };
         }
@@ -16349,6 +16360,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
         Progress::Blocked => FilePumpTurn::Blocked,
+        Progress::Fault(fault) => FilePumpTurn::Fault(fault),
     }
 }
 
@@ -16380,6 +16392,7 @@ unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
             FilePumpTurn::RetryableRestore => ConnectPumpSettlement::RetryableRestore,
             FilePumpTurn::Retained => ConnectPumpSettlement::Retained,
             FilePumpTurn::Blocked => ConnectPumpSettlement::Blocked,
+            FilePumpTurn::Fault(fault) => ConnectPumpSettlement::Fault(fault),
         };
         QUEUED_SETTLEMENT_WORK_LEFT.store(false, Ordering::Release);
         return settlement;
