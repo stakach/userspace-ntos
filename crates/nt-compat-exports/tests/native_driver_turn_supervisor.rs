@@ -7,6 +7,8 @@ const POOL: &str =
     include_str!("../../../components/ntos-executive/src/executor/native_driver_turn_pool.rs");
 const SUPERVISOR: &str =
     include_str!("../../../components/ntos-executive/src/executor/native_supervisor.rs");
+const THREAD: &str =
+    include_str!("../../../components/ntos-executive/src/executor/supervisor_thread.rs");
 
 fn body_of<'a>(source: &'a str, declaration: &str) -> &'a str {
     let start = source
@@ -47,8 +49,10 @@ fn a_pool_member_installs_its_own_supervisor_before_activation() {
 fn each_member_cell_names_its_supervisor_pages() {
     assert!(POOL.contains("supervisor: Some(slot.supervisor),"));
     let new = body_of(SUPERVISOR, "pub(crate) fn try_new_boxed_for_slot(");
+    assert!(new.contains("SupervisorThread::new(slot)?"));
+    let thread = body_of(THREAD, "pub(super) fn new(");
     assert!(
-        new.contains("slot.stack.len != SUPERVISOR_SLOT.stack.len"),
+        thread.contains("slot.stack.len != SUPERVISOR_STACK.len"),
         "a supervisor's stack rows are sized for the typed supervisors' stack"
     );
 }

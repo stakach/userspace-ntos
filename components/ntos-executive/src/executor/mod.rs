@@ -19,6 +19,8 @@ mod native_probe_resources;
 mod native_worker;
 #[cfg(feature = "executor-fault-supervisor-probe")]
 mod native_supervisor;
+#[cfg(feature = "executor-fault-supervisor-probe")]
+mod supervisor_thread;
 
 pub(crate) use local::{
     local, publish_root_ipc_buffer, root_scheduling_witness, ParkedTurnPublisher,
