@@ -8,6 +8,12 @@ KVM 46935023881 hit the same guard in pump_io_manager's 45,656-byte frame.
 Count the sequential retained-completion paths after that pump as call chains;
 placing a large frame in a callee instead of the pump does not restore headroom.
 This checks the *built ELF*, rather than a source spelling of the implementation.
+
+The whole image is gated too (#703). KVM 47996601776 exhausted the 1 MiB root stack
+through frames of up to 343 KiB that no chain above names. The largest frames in the
+image may not grow past a measured budget: the single largest, and the sum of the
+TOP_FRAMES largest. A frame that grows or a new large frame then fails the build
+instead of a later boot.
 """
 
 import argparse
@@ -18,6 +24,15 @@ from pathlib import Path
 
 
 MAX_FRAME_BYTES = 8192
+# Whole-image budget (#703), measured on the CI-identical build of the #703 step 1 head
+# (nightly 0d885462f): largest 343,608 bytes (run_root_maintenance), top 16 together
+# 3,279,488 bytes. The margin is about 1 KiB on the largest frame and 4 KiB on the sum, for
+# compiler drift, not for new stack scratch. Lower both as large frames move off the stack.
+TOP_FRAMES = 16
+MAX_IMAGE_FRAME_BYTES = 0x54400
+TOP_FRAMES_SUM_BYTES = 802 * 4096
+# A prologue is the first instructions of a function; later stack adjustments are not frames.
+PROLOGUE_LINES = 40
 OWNER = "<ntos_executive::driver_launch::hosted_irq_broker::forwarded_irps::ForwardedIrpOwners>::"
 FUNCTIONS = {
     "park": "ntos_executive::spawn_hosts::shared_ingress::owner::runtime::nested::park_current_attempt",
@@ -117,9 +132,64 @@ def frame_bytes(elf, objdump, address):
     return frame_bytes_from_disassembly(asm)
 
 
+SYMBOL = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+
+
+def image_frames(lines):
+    """Frame bytes of every function in a full `objdump -d` listing, by symbol name."""
+    frames = {}
+    name, prologue = None, []
+
+    def close():
+        if name is None:
+            return
+        try:
+            frames[name] = max(frames.get(name, 0), frame_bytes_from_disassembly("\n".join(prologue)))
+        except RuntimeError:
+            frames.setdefault(name, 0)
+
+    for line in lines:
+        symbol = SYMBOL.match(line.rstrip("\n"))
+        if symbol:
+            close()
+            name, prologue = symbol.group(1), []
+        elif name is not None and len(prologue) < PROLOGUE_LINES:
+            prologue.append(line.rstrip("\n"))
+    close()
+    return frames
+
+
+def check_image_budget(frames, top=TOP_FRAMES, max_frame=MAX_IMAGE_FRAME_BYTES,
+                       top_sum=TOP_FRAMES_SUM_BYTES):
+    """Report the `top` largest frames; return the budget failures, empty when within it."""
+    largest = sorted(frames.items(), key=lambda item: (-item[1], item[0]))[:top]
+    for rank, (function, size) in enumerate(largest, 1):
+        print(f"native image frame #{rank}: {size} bytes {function}")
+    failures = []
+    if largest and largest[0][1] > max_frame:
+        failures.append(f"largest frame {largest[0][1]} bytes exceeds {max_frame}: {largest[0][0]}")
+    total = sum(size for _, size in largest)
+    print(f"native image top-{top} frames={total} bytes; budget={top_sum} bytes; "
+          f"largest budget={max_frame} bytes")
+    if total > top_sum:
+        failures.append(f"top-{top} frames total {total} bytes exceeds {top_sum}")
+    return failures
+
+
+def measure_image(elf, objdump):
+    with subprocess.Popen([objdump, "-d", "-C", str(elf)], stdout=subprocess.PIPE,
+                          text=True) as listing:
+        frames = image_frames(listing.stdout)
+    if listing.returncode != 0:
+        raise RuntimeError(f"objdump exited {listing.returncode}")
+    return frames
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--elf", type=Path, default=Path("rust-micro/.tmp/rootserver.elf"))
+    parser.add_argument("--max-image-frame", type=int, default=MAX_IMAGE_FRAME_BYTES)
+    parser.add_argument("--top-frames-sum", type=int, default=TOP_FRAMES_SUM_BYTES)
     args = parser.parse_args()
     nm = tool("x86_64-elf-nm", "llvm-nm", "nm")
     objdump = tool("x86_64-elf-objdump", "llvm-objdump", "objdump")
@@ -133,8 +203,15 @@ def main():
         total = sum(frames[function] for function in chain)
         print(f"native {name} chain={total} bytes; budget={MAX_FRAME_BYTES} bytes")
         failed |= total > MAX_FRAME_BYTES
+    image_failures = check_image_budget(
+        measure_image(args.elf, objdump), max_frame=args.max_image_frame,
+        top_sum=args.top_frames_sum)
+    for failure in image_failures:
+        print(f"native image frame budget: {failure}")
     if failed:
         raise SystemExit("native root pump frame exceeds measured stack budget")
+    if image_failures:
+        raise SystemExit("native image frames exceed the measured stack budget")
 
 
 if __name__ == "__main__":
