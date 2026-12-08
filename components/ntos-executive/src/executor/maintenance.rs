@@ -57,6 +57,18 @@ fn unsettled_stop(owner: nt_driver_start::ParkedTurn, settlement: ConnectPumpSet
     }
 }
 
+/// A settlement found a broken root invariant: the loop stops under the fault's own name, after
+/// the site's bounded receipt (#382 S3a).
+fn settlement_fault(
+    exit: &mut LoopExit,
+    fault: crate::driver_launch::QueueFault,
+) -> ControlFlow<Turn, Maintained> {
+    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+    exit.stop_ssn = 0;
+    exit.record(fault.reason());
+    ControlFlow::Break(Turn::Exit)
+}
+
 /// A root settlement that did not settle (#382 S2). A retained owner, or an awaited local child
 /// or retryable restore, still holds its Reply and waits for its next root event, so the pass
 /// parks on that event and lets through only a Call the held owner admits. A queued callback
@@ -97,6 +109,7 @@ unsafe fn park_unsettled(
             lp.exit.record(unsettled_stop(owner, settlement));
             return ControlFlow::Break(Turn::Exit);
         }
+        ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
     };
     match park {
         QueuedCallbackPark::Retry => unreachable!("a pass-level park never retries"),
@@ -556,6 +569,7 @@ pub(super) unsafe fn maintain(
                 lp.exit.record(b"queued-callback-blocked");
                 return ControlFlow::Break(Turn::Exit);
             }
+            ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
         }
         // A retained START may have a ready File child even while a different AddDevice
         // row is ready. Run that child at the flat root before entering a new AddDevice
@@ -669,6 +683,7 @@ pub(super) unsafe fn maintain(
                         lp.exit.record(b"start-child-callback-blocked");
                         return ControlFlow::Break(Turn::Exit);
                     }
+                    ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
                 }
                 match settle_suspended_file_pumps() {
                     ConnectPumpSettlement::Settled => continue 'queued_callback_settlement,
@@ -701,6 +716,7 @@ pub(super) unsafe fn maintain(
                         lp.exit.record(b"start-child-file-blocked");
                         return ControlFlow::Break(Turn::Exit);
                     }
+                    ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
                 }
             }
         }
@@ -837,6 +853,7 @@ pub(super) unsafe fn maintain(
                     lp.exit.record(b"add-device-connect-blocked");
                     return ControlFlow::Break(Turn::Exit);
                 }
+                ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
             }
             match if awaiting_connect_child {
                 ConnectPumpSettlement::AwaitingLocalChild
@@ -885,6 +902,7 @@ pub(super) unsafe fn maintain(
                     lp.exit.record(b"add-device-connect-blocked");
                     return ControlFlow::Break(Turn::Exit);
                 }
+                ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
             }
         };
         trace_connect_add_device_boundary(3, u64::from(still_parked)

@@ -6,9 +6,10 @@
 //! newer than every quarantined row. Newer callbacks are physically nested beneath older work,
 //! so the root drives only the newest occupied row, and any occupied row fences every older one.
 //!
-//! A quarantined row's resume cannot settle: its child had an uncertain effect, or the callback
-//! returned and its terminal ACK was refused (#652). It keeps its pump (with the physical Reply
-//! and parked parents) and the last authenticated witness for good: no transition leaves the
+//! A quarantined row's resume cannot settle: its child had an uncertain effect, the callback
+//! returned and its terminal ACK was refused (#652), or it stopped on a pump the root can never
+//! drive again (#382 S3a), on its first entry or on a resume. It keeps its pump (with the
+//! physical Reply and parked parents) and the last authenticated witness for good: no transition leaves the
 //! phase, so nothing can resume, retry, acknowledge or release it. It no longer owns the root:
 //! it is never selected and does not count as unsettled, so root gates on unrelated work reopen.
 //! It still fences its own lane (no new claim for that provider) and every older row.
@@ -104,6 +105,15 @@ impl<P, W> QueuedCallbackContinuation<P, W> {
     /// resuming row takes the pump, and it is never handed out again.
     pub fn quarantine_resume(&mut self, pump: P, witness: W) -> Result<(), P> {
         if !self.is_resuming() { return Err(pump); }
+        *self = Self::Quarantined { pump, witness };
+        Ok(())
+    }
+
+    /// The callback's first entry stopped on a pump the root can never drive (#382 S3a). Only
+    /// a row whose callback is entering takes it, as [`Self::retain`] would; it is never handed
+    /// out.
+    pub fn quarantine_entry(&mut self, pump: P, witness: W) -> Result<(), P> {
+        if !matches!(self, Self::Absent) { return Err(pump); }
         *self = Self::Quarantined { pump, witness };
         Ok(())
     }

@@ -84,8 +84,6 @@ const QUEUE_ITEMS: &[&str] = &[
     "enum TerminalRefusal",
     "impl QuarantineCause",
     "static mut CLAIMS",
-    "static mut ORPHANED_PUMPS",
-    "static mut ORPHANED_STEPS",
     "static mut ROOT_RETIREMENT_WATCHES",
     "static NEXT_SEQUENCE",
     "static ROWS_RETIRED",
@@ -104,11 +102,21 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn acknowledge_admission(",
     "pub(super) unsafe fn pending(",
     "pub(super) unsafe fn lane_admission(",
+    "pub(crate) enum RetainedCallback",
     "pub(super) unsafe fn retain_pump(",
     "pub(super) unsafe fn enter(",
     "unsafe fn acknowledge_resumed_return(",
+    "pub(crate) enum IdentityCheck",
+    "impl IdentityCheck",
+    "pub(crate) enum QueueFault",
+    "pub(crate) enum OrphanStage",
+    "impl OrphanStage",
+    "impl QueueFault",
     "fn selector_for(",
     "pub(crate) unsafe fn queued_callback_root_action(",
+    "pub(crate) enum UnselectableRow",
+    "pub(crate) unsafe fn settle_unselectable_queued_callback(",
+    "fn trace_queued_callback_identity_drift(",
     "pub(crate) unsafe fn watch_queued_callback_root_retirement(",
     "pub(crate) unsafe fn queued_callback_root_retired(",
     "pub(crate) unsafe fn consume_queued_callback_root_retirement(",
@@ -120,6 +128,9 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn retain_result(",
     "unsafe fn quarantine(",
     "fn trace_queued_callback_quarantine(",
+    "fn retain_orphan<",
+    "fn orphaned<",
+    "fn trace_queued_callback_orphan(",
     "pub(crate) unsafe fn queued_callback_claim_quarantined(",
     "unsafe fn finish_returned_callback(",
     "unsafe fn refuse_terminal(",
@@ -154,6 +165,20 @@ const PARKED_ITEMS: &[&str] = &[
     "fn lower_queued_callback_fence(",
     "pub(super) unsafe fn settle_parked_queued_callback_turn(",
 ];
+
+/// #382 S3a: no orphan list exists. Every lost pump or step is a named stop at its own site,
+/// and only one helper keeps such a value for good, so no other code learns to forget handles.
+#[test]
+fn no_queued_callback_orphan_list_exists() {
+    assert!(!QUEUE.contains("ORPHANED_PUMPS") && !QUEUE.contains("ORPHANED_STEPS"),
+        "the queue owner keeps no orphan list");
+    assert_eq!(QUEUE.matches("core::mem::forget(").count(), 1,
+        "only retain_orphan forgets a value");
+    let helper = item(QUEUE, "fn retain_orphan<");
+    assert!(helper.contains("core::mem::forget(orphan)"), "{helper}");
+    let unsettled = item(QUEUE, "pub(crate) unsafe fn unsettled_queued_callback(");
+    assert!(!unsettled.contains("ORPHAN"), "the unsettled census reads only the rows");
+}
 
 #[test]
 fn indeterminate_queued_callback_child_quarantines_locally() {
@@ -209,7 +234,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 5 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 12 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -287,13 +312,28 @@ pub mod component_scheduler {
         Restored(PumpResult),
         ChildWorkReady { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
         ChildWorkQuarantined { reply: u64, parent: Box<u64> },
+        /// A File dispatch the callback issued parked a service wait (#420): no child identity.
+        ParkedDispatchWait { ready: bool, reply: u64, parent: Box<u64> },
+        /// A child continuation whose retry is fenced for good: an identity, never retryable.
+        ChildWorkUnretryable { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
     }
     impl HostedPumpRestore {
         pub fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
-            match self { Self::ChildWorkReady { identity, .. } => Some(*identity), _ => None }
+            match self {
+                Self::ChildWorkReady { identity, .. }
+                | Self::ChildWorkUnretryable { identity, .. } => Some(*identity),
+                _ => None,
+            }
         }
-        pub fn retryable_continuation(&self) -> bool { false }
+        pub fn retryable_continuation(&self) -> bool {
+            matches!(self, Self::ParkedDispatchWait { ready: true, .. })
+        }
+        pub fn awaiting_own_wake(&self) -> bool {
+            matches!(self, Self::ParkedDispatchWait { ready: false, .. })
+        }
     }
+    /// What the next resume stops with instead of returning, when a case scripts it.
+    pub static NEXT_STOP: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
     pub static RESUMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     pub static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// The production decision: an Indeterminate step quarantines the CONNECT parent and
@@ -308,6 +348,18 @@ pub mod component_scheduler {
         if step.indeterminate {
             crate::log("connect-parent-quarantined");
             return Ok(HostedPumpRestore::ChildWorkQuarantined { reply: identity.reply_cap, parent });
+        }
+        match NEXT_STOP.lock().unwrap().take() {
+            Some("dispatch-wait") => return Ok(HostedPumpRestore::ParkedDispatchWait {
+                ready: false, reply: identity.reply_cap, parent,
+            }),
+            Some("woken-dispatch-wait") => return Ok(HostedPumpRestore::ParkedDispatchWait {
+                ready: true, reply: identity.reply_cap, parent,
+            }),
+            Some("unretryable") =>
+                return Ok(HostedPumpRestore::ChildWorkUnretryable { identity, parent }),
+            Some(other) => panic!("unscripted stop {other}"),
+            None => {}
         }
         Ok(HostedPumpRestore::Restored(PumpResult { reply_cap: identity.reply_cap, completed: true }))
     }
@@ -339,11 +391,18 @@ static PHYSICAL_BOUND: AtomicBool = AtomicBool::new(true);
 unsafe fn terminal_physical_bound(_: QueuedCallbackSelector, _: DriverInstance) -> bool {
     PHYSICAL_BOUND.load(Ordering::Relaxed)
 }
+/// The live route check a test makes fail, or `None` while the provider is unchanged.
+static IDENTITY_FAILS: std::sync::Mutex<Option<IdentityCheck>> = std::sync::Mutex::new(None);
 /// The scheduler's live route check, reduced to the retained pump's own identity.
 unsafe fn exact_physical_identity(
     _: usize, row: &Row,
-) -> Option<component_scheduler::ChildWorkPhysicalIdentity> {
-    row.continuation.parked()?.child_work_identity()
+) -> Result<component_scheduler::ChildWorkPhysicalIdentity, IdentityCheck> {
+    let pump = row.continuation.parked().ok_or(IdentityCheck::NotParked)?;
+    let identity = pump.child_work_identity().ok_or(IdentityCheck::NoChildIdentity)?;
+    match *IDENTITY_FAILS.lock().unwrap() {
+        Some(check) => Err(check),
+        None => Ok(identity),
+    }
 }
 
 /// The innermost held settlement owner (#382 S2). This fixture holds no File or CONNECT pump,
@@ -430,9 +489,9 @@ unsafe fn park(index: usize, reply: u64) -> QueuedCallbackSelector {
     assert!(claim(index, key, entry, 0), "claim lane {index}");
     assert!(record_admission(index, key, ready), "admission lane {index}");
     assert!(enter(index, key).is_some(), "enter lane {index}");
-    assert!(retain_pump(index, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
+    assert_eq!(retain_pump(index, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
         identity: identity(index, reply), parent: Box::new(reply + 1000),
-    }));
+    }), Some(RetainedCallback::Parked));
     match queued_callback_root_action() {
         Some(QueuedCallbackRootAction::NeedsChild(selector)) => selector,
         _ => panic!("lane {index} is the newest drivable callback"),
@@ -442,8 +501,6 @@ unsafe fn park(index: usize, reply: u64) -> QueuedCallbackSelector {
 fn reset() {
     unsafe {
         (&mut *core::ptr::addr_of_mut!(CLAIMS)).clear();
-        (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).clear();
-        (&mut *core::ptr::addr_of_mut!(ORPHANED_STEPS)).clear();
         *core::ptr::addr_of_mut!(ROOT_RETIREMENT_WATCHES) = RootChildRetirementWatches::new();
     }
     LOG.lock().unwrap().clear();
@@ -451,9 +508,11 @@ fn reset() {
     RINGS.lock().unwrap().clear();
     unsafe { *core::ptr::addr_of_mut!(SHARED) = [[0; 2]; 8]; }
     PHYSICAL_BOUND.store(true, Ordering::Relaxed);
+    *IDENTITY_FAILS.lock().unwrap() = None;
     local().parked_turns.queued_callback_exclusive.store(false, Ordering::Release);
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
+    *component_scheduler::NEXT_STOP.lock().unwrap() = None;
 }
 
 fn settled(settlement: ConnectPumpSettlement) -> &'static str {
@@ -463,6 +522,7 @@ fn settled(settlement: ConnectPumpSettlement) -> &'static str {
         ConnectPumpSettlement::RetryableRestore => "retryable-restore",
         ConnectPumpSettlement::Retained => "retained",
         ConnectPumpSettlement::Blocked => "blocked",
+        ConnectPumpSettlement::Fault(fault) => std::str::from_utf8(fault.reason()).unwrap(),
     }
 }
 
@@ -497,7 +557,7 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
                 assert!(matches!(pump,
                     component_scheduler::HostedPumpRestore::ChildWorkQuarantined { reply: 79, parent }
                         if **parent == 1079));
-                assert_eq!(*witness, selector.physical, "witness is the authenticated resume");
+                assert_eq!(*witness, Some(selector.physical), "witness is the authenticated resume");
             }
             other => panic!("row not quarantined: {other:?}"),
         }
@@ -609,7 +669,7 @@ unsafe fn refused_terminal_quarantines(cause: &str, refuse: impl FnOnce()) {
         QueuedCallbackContinuation::Quarantined { pump, witness } => {
             assert!(matches!(pump, component_scheduler::HostedPumpRestore::Restored(
                 component_scheduler::PumpResult { reply_cap: 79, completed: true })));
-            assert_eq!(*witness, selector.physical);
+            assert_eq!(*witness, Some(selector.physical));
         }
         other => panic!("{cause}: row not quarantined: {other:?}"),
     }
@@ -658,6 +718,189 @@ fn an_unbound_terminal_quarantines_before_any_ack() {
         refused_terminal_quarantines("physical-unbound",
             || PHYSICAL_BOUND.store(false, Ordering::Relaxed));
     }
+}
+
+/// #382 S3a: a resumed callback that stops on a pump the queue owner can never drive again
+/// (no child to run and no retry to take, or no child identity to select it by) used to be put
+/// back Parked and reported Blocked, which stopped the service loop. It is quarantined in its
+/// row, named, and the root keeps serving.
+unsafe fn undrivable_resume_quarantines(stop: &'static str, cause: &str) {
+    let selector = park(Q, 79);
+    *component_scheduler::NEXT_STOP.lock().unwrap() = Some(stop);
+    assert_eq!(settled(settle_queued_callbacks()), "settled", "{stop}: the row is local");
+    let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+    assert!(selector.claim.owns(row) && row.claim.entered(), "{stop}: never ACKed");
+    match &row.continuation {
+        QueuedCallbackContinuation::Quarantined { witness, .. } =>
+            assert_eq!(*witness, Some(selector.physical), "{stop}"),
+        other => panic!("{stop}: row not quarantined: {other:?}"),
+    }
+    assert!(!unsettled_queued_callback(), "{stop}: the row no longer owns the root");
+    assert!(queued_callback_root_action().is_none(), "{stop}");
+    let out = OUT.lock().unwrap().clone();
+    assert!(out.contains(&format!(" cause={cause}\n")), "{stop}: {out}");
+    assert_eq!(out.matches("[queued-callback-quarantine]").count(), 1, "{out}");
+}
+
+#[test]
+fn a_callback_stopped_on_its_own_service_wait_quarantines_as_awaiting_own_wake() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for stop in ["dispatch-wait", "woken-dispatch-wait"] {
+        reset();
+        unsafe { undrivable_resume_quarantines(stop, "awaiting-own-wake"); }
+    }
+}
+
+#[test]
+fn a_callback_stopped_on_an_unretryable_continuation_quarantines_as_unresumable() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe { undrivable_resume_quarantines("unretryable", "unresumable"); }
+}
+
+/// #382 S3a: a callback whose first entry stops on its own service wait has no child identity.
+/// Parked, the root could never select it and it owned the root for good: every later settlement
+/// returned Retained. It is quarantined at entry instead and its lane is fenced.
+#[test]
+fn a_first_entry_stopped_on_its_own_service_wait_quarantines_at_entry() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let ring = hosted_work_queue_admission(driver(Q).exec_shared_va);
+        ring.publish(ring.reserve().unwrap()).unwrap();
+        let ready = ring.claim_ready().expect("one published entry");
+        let key = key(Q, ready.sequence());
+        let entry = QueueEntry { kind: 1, work_item: 0x77, routine: 0x1000, arg0: 0, arg1: 0 };
+        assert!(claim(Q, key, entry, 0));
+        assert!(record_admission(Q, key, ready));
+        assert!(enter(Q, key).is_some());
+        assert_eq!(
+            retain_pump(Q, key, component_scheduler::HostedPumpRestore::ParkedDispatchWait {
+                ready: false, reply: 79, parent: Box::new(1079),
+            }),
+            Some(RetainedCallback::Quarantined),
+        );
+        let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+        assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Quarantined,
+            "an undrivable first entry must not own the root");
+        match &row.continuation {
+            QueuedCallbackContinuation::Quarantined { pump, witness } => {
+                assert!(matches!(pump, component_scheduler::HostedPumpRestore::ParkedDispatchWait {
+                    reply: 79, parent, .. } if **parent == 1079), "the pump stays in its row");
+                assert_eq!(*witness, None, "the root never authenticated a first entry");
+            }
+            other => panic!("not quarantined: {other:?}"),
+        }
+        assert!(row.claim.entered(), "never ACKed");
+        assert!(!unsettled_queued_callback());
+        assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::Fenced, "its lane is fenced");
+        assert_eq!(settled(settle_queued_callbacks()), "settled");
+        let out = OUT.lock().unwrap().clone();
+        let expected = format!(
+            "[queued-callback-quarantine] claim={Q} seq={} witness=none cause=awaiting-own-wake\n",
+            row.sequence);
+        assert!(out.contains(&expected), "{out}");
+    }
+}
+
+/// #382 S3a: the provider of a parked row was relaunched or torn down (its route no longer
+/// resolves to the row's thread). The root could never select the row again, yet it owned the
+/// root: every settlement returned Retained, a silent stall. It is quarantined and named.
+#[test]
+fn a_parked_row_whose_provider_changed_quarantines_as_physical_unbound() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for check in [IdentityCheck::InstanceGone, IdentityCheck::Domain, IdentityCheck::Route,
+        IdentityCheck::Thread, IdentityCheck::Source]
+    {
+        reset();
+        unsafe {
+            let selector = park(Q, 79);
+            *IDENTITY_FAILS.lock().unwrap() = Some(check);
+            assert_eq!(settled(settle_queued_callbacks()), "settled", "{check:?}");
+            let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+            assert!(selector.claim.owns(row) && row.claim.entered(), "{check:?}: never ACKed");
+            assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Quarantined,
+                "{check:?}");
+            assert!(!unsettled_queued_callback(), "{check:?}");
+            assert_eq!(component_scheduler::RESUMES.load(Ordering::Relaxed), 0,
+                "{check:?}: nothing resumed the stale pump");
+            let out = OUT.lock().unwrap().clone();
+            let name = std::str::from_utf8(check.name()).unwrap();
+            assert!(out.contains(&format!(" cause=physical-unbound check={name}\n")),
+                "{check:?}: {out}");
+        }
+    }
+}
+
+/// #382 S3a: a parked row's pump holds its lane's Reply, so neither the lane's active dispatch
+/// nor its Reply can move under it. If one did, the root's own records disagree: the loop
+/// stops under its own name, after a receipt naming the check, and the row is left untouched.
+#[test]
+fn a_parked_rows_dispatch_or_reply_drift_stops_under_its_own_name() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for check in [IdentityCheck::Dispatch, IdentityCheck::Reply] {
+        reset();
+        unsafe {
+            let selector = park(Q, 79);
+            *IDENTITY_FAILS.lock().unwrap() = Some(check);
+            assert_eq!(settled(settle_queued_callbacks()), "queued-callback-identity-drift",
+                "{check:?}");
+            let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+            assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Parked,
+                "{check:?}: the row is not contained");
+            let out = OUT.lock().unwrap().clone();
+            let name = std::str::from_utf8(check.name()).unwrap();
+            assert!(out.contains(&format!(
+                "[queued-callback-identity-drift] claim={Q} seq={} check={name}\n",
+                selector.claim.sequence)), "{check:?}: {out}");
+        }
+    }
+}
+
+/// #382 S3a: a child step the root ran for a row that no longer takes it is an orphan. It went
+/// to a global list that fenced every provider for good (a silent stall). Now the receipt names
+/// the claim and stage, and the settlement stops the loop under queued-callback-orphaned.
+#[test]
+fn an_orphaned_child_step_is_a_named_stop() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        let first = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, first),
+            QueuedCallbackProgress::RecordedStep));
+        // A second step for the same row: the row already holds one.
+        let second = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, second),
+            QueuedCallbackProgress::Fault(QueueFault::Orphaned(OrphanStage::ChildStep))));
+        let out = OUT.lock().unwrap().clone();
+        assert!(out.contains(&format!(
+            "[queued-callback-orphaned] claim={Q} seq={} stage=child-step\n",
+            selector.claim.sequence)), "{out}");
+        assert!(unsettled_queued_callback(), "the row itself still owns the root");
+    }
+}
+
+/// #382 S3a: a first entry whose reserved row is gone has no settlement to stop through: the
+/// drain fails fast, after its receipt, so the panic is never the only evidence.
+#[test]
+fn an_orphaned_first_entry_fails_fast_after_its_receipt() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    let key = key(Q, 1);
+    let panicked = std::panic::catch_unwind(|| unsafe {
+        retain_pump(Q, key, component_scheduler::HostedPumpRestore::ChildWorkReady {
+            identity: identity(Q, 79), parent: Box::new(1079),
+        })
+    });
+    let message = panicked.expect_err("an orphaned entry must not return");
+    let message = message.downcast_ref::<String>().cloned()
+        .or_else(|| message.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_default();
+    assert!(message.contains("queued-callback-orphaned stage=entry"), "{message}");
+    let out = OUT.lock().unwrap().clone();
+    assert!(out.contains(&format!("[queued-callback-orphaned] claim={Q} seq=none stage=entry\n")),
+        "{out}");
 }
 
 unsafe fn queued_callback_root_watch_present_for(selector: QueuedCallbackSelector) -> bool {
