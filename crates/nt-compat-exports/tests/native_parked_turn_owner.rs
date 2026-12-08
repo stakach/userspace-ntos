@@ -280,10 +280,10 @@ unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
 
 pub mod driver_launch {
     use super::*;
-    /// No queue fault arises in this fixture (#382 S3a).
+    /// No settlement fault arises in this fixture (#382 S3a).
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum QueueFault {}
-    impl QueueFault {
+    pub enum SettlementFault {}
+    impl SettlementFault {
         pub const fn reason(self) -> &'static [u8] { match self {} }
     }
     /// A queue claim plus the physical Reply witness last authenticated for it.

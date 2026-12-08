@@ -13,6 +13,7 @@ use std::process::Command;
 const QUEUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const FAULT: &str = include_str!("../../../components/ntos-executive/src/settlement_fault.rs");
 const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
@@ -199,6 +200,10 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     }
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
+        fixture.push('\n');
+    }
+    for declaration in ["pub(crate) enum SettlementFault", "impl SettlementFault", "impl From<QueueFault>"] {
+        fixture.push_str(&item(FAULT, declaration));
         fixture.push('\n');
     }
     for declaration in LOCAL_ITEMS {
@@ -414,6 +419,8 @@ unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
 pub mod driver_launch {
     pub(crate) use super::*;
     pub(crate) unsafe fn generic_file_pump_fences_after(_: u64) -> bool { false }
+    /// This fixture holds no File row, so none ever blocks.
+    pub(crate) fn file_row_block_epoch() -> u64 { 0 }
     pub(crate) struct IoManager;
     impl IoManager {
         pub(crate) fn completion_sequence(&self) -> u64 { 0 }

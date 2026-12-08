@@ -502,7 +502,7 @@ pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
 #[path = "hosted_work_queue_owner.rs"]
 mod hosted_work_queue_owner;
 pub(crate) use hosted_work_queue_owner::{
-    QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector, QueueFault,
+    QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
     UnselectableRow, settle_unselectable_queued_callback,
     queued_callback_file_floor, queued_callback_root_action,
     watch_queued_callback_root_retirement, queued_callback_root_retired,
@@ -514,6 +514,9 @@ pub(crate) use hosted_work_queue_owner::{
 };
 #[path = "hosted_file_owners.rs"]
 mod hosted_file_owners;
+#[path = "settlement_fault.rs"]
+mod settlement_fault;
+pub(crate) use settlement_fault::SettlementFault;
 #[path = "scsi_srb_pump_phase.rs"]
 mod scsi_srb_pump_phase;
 use scsi_srb_pump_phase::ScsiSrbPumpPhase;

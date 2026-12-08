@@ -295,15 +295,15 @@ pub enum ConnectPumpSettlement {
     RetryableRestore,
     Retained,
     Blocked,
-    Fault(driver_launch::QueueFault),
+    Fault(driver_launch::SettlementFault),
 }
 pub mod driver_launch {
-    /// A queue fault the cases raise; the real reasons are the queue owner's.
+    /// A settlement fault the cases raise; the real reasons are the owners'.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum QueueFault {
+    pub enum SettlementFault {
         Orphaned,
     }
-    impl QueueFault {
+    impl SettlementFault {
         pub const fn reason(self) -> &'static [u8] {
             match self {
                 Self::Orphaned => b"queued-callback-orphaned",
@@ -542,7 +542,7 @@ mod cases {
         for owner in [Owner::ConnectPump, Owner::QueuedCallback, Owner::FilePump] {
             let (flow, exit, calls) = run_as(
                 owner, true,
-                ConnectPumpSettlement::Fault(driver_launch::QueueFault::Orphaned), None,
+                ConnectPumpSettlement::Fault(driver_launch::SettlementFault::Orphaned), None,
             );
             assert!(matches!(flow, ControlFlow::Break(Turn::Exit)), "{owner:?}");
             assert_eq!(exit.reason, Some(&b"queued-callback-orphaned"[..]), "{owner:?}");
