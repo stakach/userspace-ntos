@@ -23,7 +23,7 @@ use nt_types::ProcessIdentity;
 #[path = "executor_turn_job.rs"]
 mod turn_job;
 use turn_job::TurnJobRecord;
-pub use turn_job::{RootTurn, TurnJobId, TurnTerminal};
+pub use turn_job::{NoBatchDrive, RootTurn, TurnJobId, TurnParked, TurnTerminal};
 
 static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 
@@ -989,7 +989,11 @@ impl ExecutorTable {
         if current.dispatch.epoch() <= retired.dispatch.epoch() {
             return Err(ExecutorError::StaleWitness);
         }
-        self.slots[executor.index as usize].state = ExecutorState::Parked(current);
+        let slot = &mut self.slots[executor.index as usize];
+        slot.state = ExecutorState::Parked(current);
+        if let Some(turn) = slot.turn.as_mut() {
+            turn.advance_park(current);
+        }
         Ok(())
     }
 

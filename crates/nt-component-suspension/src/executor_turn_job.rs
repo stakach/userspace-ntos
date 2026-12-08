@@ -5,8 +5,8 @@
 //! an exact terminal returns the worker straight to Idle. A slot never holds both kinds of job.
 
 use super::{
-    ExactPassiveReceiveProof, ExecutorError, ExecutorRun, ExecutorState, ExecutorTable, RunToken,
-    WorkerEndpointIdentity,
+    ExactPassiveReceiveProof, ExecutorError, ExecutorResume, ExecutorRun, ExecutorState,
+    ExecutorTable, ExecutorWait, RunToken, WorkerEndpointIdentity,
 };
 use crate::{
     executor_local::PhysicalWorkerEndpointClaim, root_reply_replacement::RootReplyIdentity,
@@ -43,6 +43,18 @@ pub(super) struct TurnJobRecord {
     id: TurnJobId,
     endpoint: WorkerEndpointIdentity,
     call_entered: bool,
+    /// The arrival the turn last parked on. A resume that never entered its private Call goes
+    /// back to waiting on it: the arrival is still retained, so the turn is never Idle.
+    parked_at: Option<ExecutorWait>,
+}
+
+impl TurnJobRecord {
+    /// Follow the turn's park to its provider job's refreshed witness.
+    pub(super) fn advance_park(&mut self, current: ExecutorWait) {
+        if self.parked_at.is_some() {
+            self.parked_at = Some(current);
+        }
+    }
 }
 
 /// The checked result of one root turn's private Call, or an uncertain native result.
@@ -82,6 +94,56 @@ impl TurnTerminal {
             result: None,
             private_reply,
             rearm: None,
+        })
+    }
+}
+
+/// The attestation that no START batch drive is in progress on the yielding executor. A turn
+/// parks only with it, so no drive guard can outlive the turn's run (#382 step 2c). It is
+/// neither `Clone` nor `Copy`: each park consumes the attestation taken for it.
+#[derive(Debug, Eq, PartialEq)]
+pub struct NoBatchDrive {
+    _attested: (),
+}
+
+impl NoBatchDrive {
+    /// # Safety
+    /// The caller must have observed, on the executor that is about to park, that no START batch
+    /// drive guard is live.
+    pub unsafe fn attest() -> Self {
+        Self { _attested: () }
+    }
+}
+
+/// A root turn's checked park: the member reached its provider's receive and waits for the
+/// exact arrival on `wait`.
+#[must_use = "settle this park against the exact bound turn"]
+#[derive(Debug)]
+pub struct TurnParked {
+    job: TurnJobId,
+    wait: ExecutorWait,
+    private_reply: RootReplyIdentity,
+    rearm: ExactPassiveReceiveProof,
+    _no_batch_drive: NoBatchDrive,
+}
+
+impl TurnParked {
+    /// # Safety
+    /// Root must have received the complete checked park on `private_reply`, and the rearm proof
+    /// must come from a checked query after that same atomic ReplyRecv.
+    pub unsafe fn acknowledged(
+        job: TurnJobId,
+        wait: ExecutorWait,
+        private_reply: RootReplyIdentity,
+        rearm: ExactPassiveReceiveProof,
+        no_batch_drive: NoBatchDrive,
+    ) -> Option<Self> {
+        (private_reply.cap() != 0).then_some(Self {
+            job,
+            wait,
+            private_reply,
+            rearm,
+            _no_batch_drive: no_batch_drive,
         })
     }
 }
@@ -139,6 +201,7 @@ impl ExecutorTable {
             id,
             endpoint,
             call_entered: false,
+            parked_at: None,
         });
         Ok(id)
     }
@@ -204,9 +267,14 @@ impl ExecutorTable {
         if turn.call_entered {
             return Err((ExecutorError::LiveJobOutstanding, run));
         }
-        slot.turn = None;
         slot.fault = None;
-        slot.state = ExecutorState::Idle;
+        slot.state = match turn.parked_at {
+            Some(wait) => ExecutorState::Parked(wait),
+            None => {
+                slot.turn = None;
+                ExecutorState::Idle
+            }
+        };
         Ok(run.token)
     }
 
@@ -214,6 +282,60 @@ impl ExecutorTable {
     /// With no hosted Reply to settle, an exact terminal clears the turn and fault binding and
     /// leaves the worker Idle. A mismatch or uncertain effect quarantines the worker, retains the
     /// turn, and returns the run and terminal for native reconciliation.
+    /// Accept a turn's park only after its exact private Reply and next receive are checked. The
+    /// turn and its job stay bound while it waits; its fault binding ends with this Call, and
+    /// the next resume binds and enters a fresh one. A second waiter on the route, or a turn
+    /// resumed because its route retired, is refused with no state change. A mismatch or an
+    /// unentered Call quarantines the worker and retains the turn.
+    pub fn accept_turn_parked(
+        &mut self,
+        run: ExecutorRun,
+        parked: TurnParked,
+    ) -> Result<RunToken, (ExecutorError, ExecutorRun, TurnParked)> {
+        if run.token.table != self.id {
+            return Err((ExecutorError::WrongTable, run, parked));
+        }
+        if self.state(run.executor) != Ok(ExecutorState::Running) {
+            return Err((ExecutorError::FaultBindingState, run, parked));
+        }
+        // Nothing more can arrive on a retired route: that turn must end.
+        if matches!(run.cause, ExecutorResume::RouteRetired(_)) {
+            return Err((ExecutorError::NotParked, run, parked));
+        }
+        if self.waiter(parked.wait.route()).is_some() {
+            return Err((ExecutorError::RouteOccupied, run, parked));
+        }
+        let slot = &mut self.slots[run.executor.index as usize];
+        let call_entered = slot.turn.as_ref().is_some_and(|turn| turn.call_entered);
+        let exact = slot
+            .turn
+            .as_ref()
+            .zip(slot.fault.as_ref())
+            .is_some_and(|(turn, fault)| {
+                parked.job == turn.id
+                    && turn.call_entered
+                    && parked.private_reply == fault.binding.root_reply
+                    && parked.rearm.reply == fault.binding.root_reply
+                    && parked.rearm.executor == run.executor
+                    && parked.rearm.endpoint == turn.endpoint
+            });
+        if !exact {
+            slot.state = ExecutorState::Quarantined;
+            let error = if call_entered {
+                ExecutorError::LiveJobIdentityMismatch
+            } else {
+                ExecutorError::LiveTerminalUncertain
+            };
+            return Err((error, run, parked));
+        }
+        let turn = slot.turn.as_mut().expect("checked exact turn");
+        turn.call_entered = false;
+        turn.parked_at = Some(parked.wait);
+        slot.fault = None;
+        slot.state = ExecutorState::Parked(parked.wait);
+        Ok(run.token)
+    }
+
     pub fn accept_turn_terminal(
         &mut self,
         run: ExecutorRun,
