@@ -69,6 +69,9 @@ enum QuarantineCause {
     /// The callback stopped on a continuation the queue owner can never drive again: no child
     /// to run, no retry to take, or no child identity to select it by (#382 S3a).
     Unresumable,
+    /// A parked row's provider was relaunched or torn down: the named lifecycle check of its
+    /// child identity failed, so the root can never select it again (#382 S3a).
+    Unbound(IdentityCheck),
 }
 
 /// The local checks a returned callback's terminal must pass before its queue claim retires.
@@ -121,6 +124,7 @@ impl QuarantineCause {
             Self::ChildIndeterminate => b"child-indeterminate",
             Self::AwaitingOwnWake => b"awaiting-own-wake",
             Self::Unresumable => b"unresumable",
+            Self::Unbound(_) => b"physical-unbound",
             Self::Terminal(refusal) => match refusal {
                 TerminalRefusal::InstanceGone => b"instance-gone",
                 TerminalRefusal::PhysicalUnbound => b"physical-unbound",
@@ -588,6 +592,68 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
     }
 }
 
+/// What the root did with a newest Parked row it could not select (#382 S3a).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnselectableRow {
+    /// The row left selection for good: its provider's lifecycle moved, or its pump can never
+    /// be driven. It fences only its own lane and older rows.
+    Quarantined,
+    /// The root's own records disagree.
+    Fault(QueueFault),
+}
+
+/// The newest occupied row is Parked, yet `queued_callback_root_action` selects nothing because
+/// its child identity does not authenticate (#382 S3a). Waiting cannot help: the pump holds its
+/// lane's Reply, so only the provider's lifecycle can move that identity. A lifecycle check
+/// quarantines the row as `physical-unbound`; a pump with no child identity, as undrivable; a
+/// lane dispatch or Reply that moved anyway is a broken invariant. `None` when the newest row
+/// is selectable, resuming or quarantined, or when no row is held.
+pub(crate) unsafe fn settle_unselectable_queued_callback() -> Option<UnselectableRow> {
+    let rows = &mut *core::ptr::addr_of_mut!(CLAIMS);
+    let index = select_queued_callback_row(rows.iter().enumerate().filter_map(|(index, slot)|
+        slot.as_ref().map(|row| (index, row.sequence, row.continuation.occupancy()))))?;
+    let row = rows.get_mut(index)?.as_mut()?;
+    let check = exact_physical_identity(index, row).err()?;
+    let claim = QueuedCallbackClaim::of(index, row);
+    let pump = row.continuation.parked()?;
+    let cause = match check {
+        IdentityCheck::NotParked => return None,
+        IdentityCheck::Dispatch | IdentityCheck::Reply => {
+            trace_queued_callback_identity_drift(claim, check);
+            return Some(UnselectableRow::Fault(QueueFault::IdentityDrift(check)));
+        }
+        IdentityCheck::NoChildIdentity =>
+            QuarantineCause::undrivable(pump).unwrap_or(QuarantineCause::Unresumable),
+        check @ (IdentityCheck::InstanceGone | IdentityCheck::Domain | IdentityCheck::Route
+        | IdentityCheck::Thread | IdentityCheck::Source) => QuarantineCause::Unbound(check),
+    };
+    // The identity its pump last held, which the root authenticated when it parked the row.
+    let witness = pump.child_work_identity();
+    let pump = row.continuation.begin_resume()?;
+    match row.continuation.quarantine_resume(pump, witness) {
+        Ok(()) => {
+            ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
+            trace_queued_callback_quarantine(claim, witness, cause);
+            Some(UnselectableRow::Quarantined)
+        }
+        Err(pump) => {
+            (&mut *core::ptr::addr_of_mut!(ORPHANED_PUMPS)).push(pump);
+            None
+        }
+    }
+}
+
+/// Bounded receipt for a parked row whose lane dispatch or Reply moved under its pump.
+fn trace_queued_callback_identity_drift(claim: QueuedCallbackClaim, check: IdentityCheck) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    print_str(b"[queued-callback-identity-drift] claim=");
+    print_u64(claim.index as u64);
+    print_str(b" seq="); print_u64(claim.sequence);
+    print_str(b" check="); print_str(check.name());
+    print_str(b"\n");
+}
+
 /// Reserve an exact ACK witness before the callback's next native effect. A reused queue slot
 /// or matching numeric Reply cannot retire a watched parent of another generation.
 pub(crate) unsafe fn watch_queued_callback_root_retirement(
@@ -812,6 +878,9 @@ fn trace_queued_callback_quarantine(
         None => print_str(b" witness=none"),
     }
     print_str(b" cause="); print_str(cause.name());
+    if let QuarantineCause::Unbound(check) = cause {
+        print_str(b" check="); print_str(check.name());
+    }
     print_str(b"\n");
 }
 

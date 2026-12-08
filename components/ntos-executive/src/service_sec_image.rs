@@ -16320,10 +16320,12 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     use crate::driver_launch::{QueuedCallbackProgress as Progress,
         QueuedCallbackRootAction as Action};
     let Some(action) = crate::driver_launch::queued_callback_root_action() else {
-        return if crate::driver_launch::unsettled_queued_callback() {
-            FilePumpTurn::Retained
-        } else {
-            FilePumpTurn::Settled
+        // A newest Parked row the root cannot select would own the root for good (#382 S3a).
+        return match crate::driver_launch::settle_unselectable_queued_callback() {
+            Some(crate::driver_launch::UnselectableRow::Quarantined) => FilePumpTurn::Progressed,
+            Some(crate::driver_launch::UnselectableRow::Fault(fault)) => FilePumpTurn::Fault(fault),
+            None if crate::driver_launch::unsettled_queued_callback() => FilePumpTurn::Retained,
+            None => FilePumpTurn::Settled,
         };
     };
     let selector = match action {

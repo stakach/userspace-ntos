@@ -116,6 +116,9 @@ const QUEUE_ITEMS: &[&str] = &[
     "impl QueueFault",
     "fn selector_for(",
     "pub(crate) unsafe fn queued_callback_root_action(",
+    "pub(crate) enum UnselectableRow",
+    "pub(crate) unsafe fn settle_unselectable_queued_callback(",
+    "fn trace_queued_callback_identity_drift(",
     "pub(crate) unsafe fn watch_queued_callback_root_retirement(",
     "pub(crate) unsafe fn queued_callback_root_retired(",
     "pub(crate) unsafe fn consume_queued_callback_root_retirement(",
@@ -216,7 +219,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 8 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 10 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -784,6 +787,60 @@ fn a_first_entry_stopped_on_its_own_service_wait_quarantines_at_entry() {
             "[queued-callback-quarantine] claim={Q} seq={} witness=none cause=awaiting-own-wake\n",
             row.sequence);
         assert!(out.contains(&expected), "{out}");
+    }
+}
+
+/// #382 S3a: the provider of a parked row was relaunched or torn down (its route no longer
+/// resolves to the row's thread). The root could never select the row again, yet it owned the
+/// root: every settlement returned Retained, a silent stall. It is quarantined and named.
+#[test]
+fn a_parked_row_whose_provider_changed_quarantines_as_physical_unbound() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for check in [IdentityCheck::InstanceGone, IdentityCheck::Domain, IdentityCheck::Route,
+        IdentityCheck::Thread, IdentityCheck::Source]
+    {
+        reset();
+        unsafe {
+            let selector = park(Q, 79);
+            *IDENTITY_FAILS.lock().unwrap() = Some(check);
+            assert_eq!(settled(settle_queued_callbacks()), "settled", "{check:?}");
+            let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+            assert!(selector.claim.owns(row) && row.claim.entered(), "{check:?}: never ACKed");
+            assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Quarantined,
+                "{check:?}");
+            assert!(!unsettled_queued_callback(), "{check:?}");
+            assert_eq!(component_scheduler::RESUMES.load(Ordering::Relaxed), 0,
+                "{check:?}: nothing resumed the stale pump");
+            let out = OUT.lock().unwrap().clone();
+            let name = std::str::from_utf8(check.name()).unwrap();
+            assert!(out.contains(&format!(" cause=physical-unbound check={name}\n")),
+                "{check:?}: {out}");
+        }
+    }
+}
+
+/// #382 S3a: a parked row's pump holds its lane's Reply, so neither the lane's active dispatch
+/// nor its Reply can move under it. If one did, the root's own records disagree: the loop
+/// stops under its own name, after a receipt naming the check, and the row is left untouched.
+#[test]
+fn a_parked_rows_dispatch_or_reply_drift_stops_under_its_own_name() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for check in [IdentityCheck::Dispatch, IdentityCheck::Reply] {
+        reset();
+        unsafe {
+            let selector = park(Q, 79);
+            *IDENTITY_FAILS.lock().unwrap() = Some(check);
+            assert_eq!(settled(settle_queued_callbacks()), "queued-callback-identity-drift",
+                "{check:?}");
+            let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+            assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Parked,
+                "{check:?}: the row is not contained");
+            let out = OUT.lock().unwrap().clone();
+            let name = std::str::from_utf8(check.name()).unwrap();
+            assert!(out.contains(&format!(
+                "[queued-callback-identity-drift] claim={Q} seq={} check={name}\n",
+                selector.claim.sequence)), "{check:?}: {out}");
+        }
     }
 }
 

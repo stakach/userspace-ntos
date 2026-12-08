@@ -503,6 +503,7 @@ pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
 mod hosted_work_queue_owner;
 pub(crate) use hosted_work_queue_owner::{
     QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector, QueueFault,
+    UnselectableRow, settle_unselectable_queued_callback,
     queued_callback_file_floor, queued_callback_root_action,
     watch_queued_callback_root_retirement, queued_callback_root_retired,
     queued_callback_root_watch_present, queued_callback_refreshed_selector,
