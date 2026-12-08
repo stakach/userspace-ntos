@@ -295,6 +295,12 @@ pub enum ParkedWait {
     /// That work completes with no root event, and the owner runs only at its own deadline
     /// (#656).
     OwnerDeadline,
+    /// A held parent returned the current Call, its own selected Receive child, to its ingress
+    /// row (#382 S2). No settlement runs that child: while a Receive child is pending, the
+    /// root's pass skips every settlement and admits only that child. The very next receive
+    /// re-imports it from its row, ahead of any native arrival, so that receive is its wake.
+    /// Withholding it until other progress moves would leave it no wake at all.
+    DeferredChild,
 }
 
 /// The lifecycle states of a parked turn.
@@ -334,7 +340,8 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             | ParkedWait::Irq
             | ParkedWait::RetainedOwner
             | ParkedWait::RestoreRetry
-            | ParkedWait::ParentRetry,
+            | ParkedWait::ParentRetry
+            | ParkedWait::DeferredChild,
         ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
             Some(TurnWake::Epoch(WakeSource::LocalChild))

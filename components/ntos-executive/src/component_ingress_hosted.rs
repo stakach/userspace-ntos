@@ -1309,12 +1309,14 @@ struct Win32kBusyHandback<'a> {
 
 enum ParkedRootParentProof<'a> {
     QueuedCallback(&'a crate::service_sec_image::ParkedRootQueuedCallbackPermit),
+    HeldOwner(&'a crate::service_sec_image::ParkedRootHeldOwnerPermit),
 }
 
 impl ParkedRootParentProof<'_> {
     unsafe fn is_exact(&self) -> bool {
         match self {
             Self::QueuedCallback(permit) => permit.is_exact(),
+            Self::HeldOwner(permit) => permit.is_exact(),
         }
     }
 }
@@ -1363,6 +1365,16 @@ pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
     permit: &crate::service_sec_image::ParkedRootQueuedCallbackPermit,
 ) -> Result<(), Error> {
     defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::QueuedCallback(permit)), None)
+}
+
+/// A held settlement owner (#382 S2) returns a Call it did not admit to its exact row. The
+/// permit is checked again here, against the owner that still holds the root.
+pub(crate) unsafe fn defer_hosted_delivery_for_held_owner(
+    reply: u64,
+    badge: u64,
+    permit: &crate::service_sec_image::ParkedRootHeldOwnerPermit,
+) -> Result<(), Error> {
+    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::HeldOwner(permit)), None)
 }
 
 unsafe fn defer_hosted_delivery_inner(

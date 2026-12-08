@@ -7,7 +7,7 @@ use nt_driver_start::{
     ParkedTurnState, ParkedTurnWake, ParkedWait, ReadyNow, TurnWake, WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 13] = [
+const WAITS: [ParkedWait; 14] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
@@ -21,6 +21,7 @@ const WAITS: [ParkedWait; 13] = [
     ParkedWait::RestoreRetry,
     ParkedWait::ParentRetry,
     ParkedWait::OwnerDeadline,
+    ParkedWait::DeferredChild,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -76,6 +77,20 @@ fn an_add_device_parent_retry_wakes_on_the_next_root_event() {
     assert_eq!(
         parked_turn_wake(ParkedTurnState::Parked(ParkedWait::ParentRetry)),
         Some(TurnWake::Endpoint)
+    );
+}
+
+/// #382 S2: a held parent (queued callback, CONNECT pump or File pump) returns its selected
+/// Receive child to its row. No settlement runs that child: a pass with a pending Receive child
+/// skips every settlement and admits only the child. So the child's one wake is the root's
+/// next receive, which re-imports it ahead of any native arrival. A version that withheld it
+/// until other progress moved (8493318e6) left it with no event at all: strandable.
+#[test]
+fn a_held_parents_deferred_child_wakes_on_the_next_receive() {
+    assert_eq!(
+        parked_turn_wake(ParkedTurnState::Parked(ParkedWait::DeferredChild)),
+        Some(TurnWake::Endpoint),
+        "a withheld Receive child depends on redelivery alone and strands its parent"
     );
 }
 
