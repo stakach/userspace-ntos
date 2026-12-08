@@ -496,8 +496,8 @@ pub(super) unsafe fn maintain(
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 crate::driver_launch::drain_hosted_queued_callbacks_at_root()
             };
-            if let Err(status) = queued_admission {
-                lp.exit.stop = status as u32 as u64;
+            if let Err(refusal) = queued_admission {
+                lp.exit.stop = refusal.status as u32 as u64;
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"queued-callback-admission");
                 return ControlFlow::Break(Turn::Exit);
