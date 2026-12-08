@@ -27,21 +27,47 @@ MAX_FRAME_BYTES = 8192
 # Whole-image budget (#703), measured on the CI-identical build (nightly 0d885462f). Step 1
 # measured largest 343,608 bytes (run_root_maintenance) and top 16 together 3,279,488 bytes.
 # Step 2 moved the service-loop arm payloads into callee frames: largest 233,544 bytes
-# (run_ordinary_gui_copyout), top 16 together 2,603,072 bytes. The margin is about 1 KiB on
-# the largest frame and 4 KiB on the sum, for compiler drift, not for new stack scratch.
-# Lower both as large frames move off the stack.
+# (run_ordinary_gui_copyout), top 16 together 2,603,072 bytes. Step 3 moved the terminal's
+# cold quarantine evidence into its own reserved heap owner and split the remaining in-loop
+# frames: largest 98,376 bytes (nt_privilege_check), top 16 together 1,304,800 bytes.
+#
+# The ratchet is "measured + margin": each budget is the last measured value plus a fixed
+# margin for compiler drift across the nightly toolchains we track, not for new stack
+# scratch. The margin is 8 KiB on the largest frame and 4 pages on the top-16 sum. When a
+# step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
-MAX_IMAGE_FRAME_BYTES = 0x39400
-TOP_FRAMES_SUM_BYTES = 637 * 4096
+MEASURED_LARGEST_FRAME_BYTES = 98_376
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_304_800
+LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
+TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
+MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
+TOP_FRAMES_SUM_BYTES = MEASURED_TOP_FRAMES_SUM_BYTES + TOP_FRAMES_SUM_MARGIN_BYTES
 # The service-loop frames that held 1.1 MiB of the KVM 47996601776 chain (#703). Step 2
 # measured run_root_maintenance 51,880, drain_for 1,320, run_receive 44,088 and
 # finish_hosted_resume 17,336 bytes, down from 343,608, 337,416, 297,448 and 249,384.
+# Step 3 measured run_ordinary_gui_copyout 48,184 (was 233,544), retain_callback_transfer
+# 9,240 (174,584), maintenance transfer_callback_terminal 10,664 (176,008),
+# retire_acknowledged 54,072 (136,744), deliver_output_stage 38,648 (122,936),
+# rearm_reparked 51,976 (86,296), run_hosted 38,984 (146,744), resume_gui_copyout 38,408
+# (119,880), nested restore run_one 39,928 (103,704), retain 440 (219,064) and
+# transfer_nested_repark 13,608 (232,072) bytes.
 SERVICE_LOOP_FRAME_BYTES = 64 * 1024
 SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::component_resume::maintenance::run_root_maintenance",
     "ntos_executive::service_sec_image::component_terminal::drain_for",
     "ntos_executive::service_sec_image::component_resume::execute::run_receive",
     "ntos_executive::service_sec_image::component_resume::execute::finish_hosted_resume",
+    "ntos_executive::service_sec_image::run_ordinary_gui_copyout",
+    "ntos_executive::service_sec_image::component_terminal::retain_callback_transfer",
+    "ntos_executive::service_sec_image::component_resume::maintenance::transfer_callback_terminal",
+    "ntos_executive::service_sec_image::component_terminal::retire_acknowledged",
+    "ntos_executive::service_sec_image::component_terminal::deliver_output_stage",
+    "ntos_executive::service_sec_image::component_resume::execute::rearm_reparked",
+    "ntos_executive::service_sec_image::component_resume::execute::run_hosted",
+    "ntos_executive::service_sec_image::component_resume::execute::resume_gui_copyout",
+    "ntos_executive::service_sec_image::nested_restore_owner::run_one",
+    "ntos_executive::service_sec_image::nested_restore_owner::retain",
+    "ntos_executive::service_sec_image::nested_restore_owner::transfer_nested_repark",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40

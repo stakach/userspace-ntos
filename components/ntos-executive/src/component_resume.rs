@@ -191,7 +191,7 @@ enum PageResumeAdmission {
 
 /// Scheduling observes the exact parked owner without consuming a page claim. The check is
 /// repeated just before begin_resume; the subsequent physical reacquire remains authoritative.
-unsafe fn page_resume_admission(pending: PendingComponentDispatch) -> PageResumeAdmission {
+unsafe fn page_resume_admission(pending: &PendingComponentDispatch) -> PageResumeAdmission {
     use nt_user_callback::{SharedPageReacquireReadiness as Readiness, SharedPageLeaseIdentity};
     use PageResumeAdmission::{Busy, Ready, Refused};
     let (dispatch, client, snapshot) = match pending {
@@ -201,7 +201,7 @@ unsafe fn page_resume_admission(pending: PendingComponentDispatch) -> PageResume
             (pending.dispatch, pending.client, pending.shared_resume),
         PendingComponentDispatch::ServiceWait(pending) => {
             if !matches!(pending.direct_page_restore, win32k_glue::DirectSourcePageRestore::None) {
-                return if crate::service_sec_image::direct_source_page::restored_page_is_current(pending) {
+                return if crate::service_sec_image::direct_source_page::restored_page_is_current(*pending) {
                     Ready
                 } else {
                     Refused
@@ -255,7 +255,7 @@ unsafe fn eligible(
                 }
             }
             reply_ready && client_ready
-                && page_resume_admission(hosted.pending) != PageResumeAdmission::Busy
+                && page_resume_admission(&hosted.pending) != PageResumeAdmission::Busy
         }
         ComponentNativeContinuation::Kernel(capture) => {
             kernel_provider_activation::wait_resume_is_eligible(pm, capture)

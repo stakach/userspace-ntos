@@ -1409,12 +1409,14 @@ pub(crate) unsafe fn ticket_for(
 /// stale ticket or uncertain release leaves the row retained and cannot recycle its slot.
 pub(crate) unsafe fn retire(ticket: RootMaintenanceTicket) -> Option<PendingRootMaintenanceDispatch> {
     if !can_retire(ticket) { return None; }
+    // Copy only the snapshot out; the row itself is dropped in place, never moved (#703).
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
-    let pending = match rows[ticket.index].take()? {
-        Slot::Active(row) => row.pending,
-        Slot::Reserved => return None,
+    let pending = match rows[ticket.index].as_ref()? {
+        Slot::Active(row) => Some(row.pending),
+        Slot::Reserved => None,
     };
-    Some(pending)
+    rows[ticket.index] = None;
+    pending
 }
 
 /// A normally resumed pump may enter a real provider/Receive/ServiceWait wait instead of

@@ -11,9 +11,15 @@ fn effectful_parked_return_is_owned_when_result_store_refuses() {
     let run = RESUME.split("pub(crate) unsafe fn run_root_maintenance(").nth(1)
         .expect("root maintenance receive owner")
         .split("unsafe fn repark_service(").next().unwrap();
-    let refusal = run.split("root_maintenance_owner::store_result(ticket, returned) {")
-        .nth(1).expect("post-receive result store")
-        .split("returned.completion").next().unwrap();
+    // #703: the receive stores its returned pump through the shared store_returned owner.
+    let receive = run.split("unsafe fn pump_and_store_result(").nth(1)
+        .expect("post-receive result store").split("\n}\n").next().unwrap();
+    assert!(receive.find("resume_suspended_root_maintenance_component(*pending)").unwrap()
+        < receive.find("store_returned(ticket, &returned").unwrap(),
+        "the returned pump is stored before anything else reads it");
+    let refusal = run.split("root_maintenance_owner::store_result(ticket, *returned) {")
+        .nth(1).expect("shared result store")
+        .split("\n}\n").next().unwrap();
     assert!(refusal.contains("Err(returned) =>"),
         "the rejected typed pump must remain named after the effectful receive");
     assert!(refusal.contains("retain_refused_result(ticket, returned)"),
@@ -101,7 +107,7 @@ fn settled_nested_service_redrives_its_retained_parent_without_reentering_mainte
         .split("unsafe fn repark_service(").next().unwrap();
     assert!(redrive.contains("root_maintenance_owner::take_nested(ticket)"));
     assert!(redrive.contains("root_maintenance_owner::return_nested(ticket, continued)"));
-    assert!(redrive.contains("root_maintenance_owner::store_result(ticket, returned)"));
+    assert!(redrive.contains("store_returned(ticket, &returned"));
     assert!(!redrive.contains("resume_suspended_root_maintenance_component"),
         "a settled parent continues its saved receive, not the original maintenance receive");
 }
@@ -110,9 +116,9 @@ fn settled_nested_service_redrives_its_retained_parent_without_reentering_mainte
 fn first_nested_service_return_keeps_a_live_deferred_root_owner() {
     let run = RESUME.split("pub(crate) unsafe fn run_root_maintenance(").nth(1).unwrap()
         .split("unsafe fn redrive_nested_service(").next().unwrap();
-    let initial = run.split("root_maintenance_owner::store_result(ticket, returned) {")
-        .nth(1).unwrap().split("returned.completion").next().unwrap();
-    assert!(initial.contains("Ok(rebased) => rebased"),
+    let initial = run.split("root_maintenance_owner::store_result(ticket, *returned) {")
+        .nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(initial.contains("Ok(rebased) => Ok(rebased)"),
         "the first returned pump must be stored before its caller observes a nested tail");
     let arm = run.split("RootMaintenancePumpCompletion::NestedServiceTail(_)")
         .nth(1).expect("typed nested result match arm")

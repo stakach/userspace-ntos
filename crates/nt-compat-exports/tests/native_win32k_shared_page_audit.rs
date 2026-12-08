@@ -73,12 +73,16 @@ fn every_win32k_pump_return_settles_the_page_once() {
     ] {
         let body = enclosing_fn(source, pump);
         let after = &body[body.find(pump).unwrap()..];
-        let settlement = if pump == "component_pump_continue_service_wait(" {
-            "settle_service_wait_pump_page("
-        } else {
-            "settle_pump_page("
-        };
-        assert_eq!(after.matches(settlement).count(), 1,
+        if pump == "component_pump_continue_service_wait(" {
+            // #703: the returned pump is classified in its own frame, which settles the page.
+            assert_eq!(after.matches("classify_resumed_service_wait(").count(), 1,
+                "{pump} hands its returned pump to the classifier exactly once");
+            let classify = enclosing_fn(source, "classify_resumed_service_wait(\n    pending:");
+            assert_eq!(classify.matches("settle_service_wait_pump_page(").count(), 1,
+                "{pump} settles the shared page exactly once after it returns");
+            continue;
+        }
+        assert_eq!(after.matches("settle_pump_page(").count(), 1,
             "{pump} settles the shared page exactly once after it returns");
     }
     let pending = compact(PENDING);
