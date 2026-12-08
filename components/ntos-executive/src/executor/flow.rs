@@ -120,6 +120,55 @@ impl LoopState<'_> {
         Turn::Next
     }
 
+    /// The pass started with a selected Receive child pending and no page-in owns it (#710):
+    /// only that child may run. Any other current arrival is not the child, and admitting it as
+    /// the child panicked. A notification is latched as an executive event, an unrelated Call
+    /// returns to its own row unexecuted, and a rescan's consumed message is left alone; then
+    /// the root receives again, where the hosted selector delivers the child first.
+    #[track_caller]
+    pub(super) unsafe fn pending_receive_child_arrival(
+        &mut self,
+        rescan: bool,
+    ) -> ControlFlow<Turn, HostedThreadRuntime> {
+        use nt_user_host::pending_receive_child::{pending_child_arrival, PendingChildArrival};
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let lp = self;
+        let reply = local().reply_main_slot.load(Ordering::Relaxed);
+        match pending_child_arrival(receive_child_root_event(&lp.msg), rescan) {
+            PendingChildArrival::AdmitChild => {
+                let Ok(child) = lp.handler.admit_hosted_thread_ingress(lp.msg.badge) else {
+                    return ControlFlow::Break(lp.reject_hosted_ingress());
+                };
+                assert!(runtime::receive_child_is_current(child.binding(), reply),
+                    "only the exact selected Receive child may run while its parent is held");
+                return ControlFlow::Continue(child);
+            }
+            PendingChildArrival::LatchNotification => {
+                let _ = crate::spawn_hosts::pump_handle_executive_event_badge(lp.msg.badge);
+            }
+            PendingChildArrival::ReturnUnrelated => {
+                if runtime::defer_hosted_delivery(reply, lp.msg.badge).is_err() {
+                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    lp.exit.stop_ssn = 0;
+                    lp.exit.record(b"receive-child-unrelated-defer");
+                    return ControlFlow::Break(Turn::Exit);
+                }
+            }
+            PendingChildArrival::ReceiveAgain => {}
+        }
+        let nt_handler = &mut *lp.handler;
+        let fault_ep = lp.ingress.fault_ep;
+        let received = match receive(
+            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
+            || local().reply_main_slot.load(Ordering::Relaxed),
+        ) {
+            ControlFlow::Continue(message) => message,
+            ControlFlow::Break(turn) => return ControlFlow::Break(turn),
+        };
+        (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+        ControlFlow::Break(Turn::Next)
+    }
+
         // This endpoint admits hosted faults/native Calls, not asynchronous Send traffic. A
         // rejected caller's uniquely owned Reply must be cancelled before the next receive.
     #[track_caller]
@@ -419,6 +468,23 @@ pub(super) unsafe fn mark_wait_parked(
         return ControlFlow::Break(Turn::Exit);
     }
     ControlFlow::Continue(())
+}
+
+/// What the root's current arrival is while a selected Receive child is pending.
+pub(super) unsafe fn receive_child_root_event(
+    msg: &Message,
+) -> nt_user_host::receive_child_pagein::ReceiveChildRootEvent {
+    use nt_user_host::receive_child_pagein::ReceiveChildRootEvent as Event;
+    if badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0 {
+        Event::Notification
+    } else if hosted_ingress_binding(msg.badge).is_some_and(|binding|
+        crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_is_current(
+            binding, local().reply_main_slot.load(Ordering::Relaxed)))
+    {
+        Event::SelectedChild
+    } else {
+        Event::Unrelated
+    }
 }
 
 /// The root's ordinary Call deferrals, applied to an unexecuted Call that arrived while a turn
