@@ -21,7 +21,8 @@ mod native_worker;
 mod native_supervisor;
 
 pub(crate) use local::{
-    local, parked_turn_publisher, publish_root_ipc_buffer, ClientContext, MemberSeed, TransientLane, REPLY_MAIN_SLOT,
+    local, publish_root_ipc_buffer, root_scheduling_witness, ParkedTurnPublisher,
+    RootSchedulingWitness, ClientContext, MemberSeed, TransientLane, REPLY_MAIN_SLOT,
     RECEIVE_TRACE_DEPTH,
 };
 #[cfg(feature = "executor-local-fs-probe")]

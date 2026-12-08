@@ -208,6 +208,12 @@ impl ParkedTurnSignals {
 pub(crate) struct ParkedTurnPublisher(&'static ParkedTurnSignals);
 
 impl ParkedTurnPublisher {
+    /// Root's writer. Only root holds a [`RootSchedulingWitness`], so no other executor can
+    /// write a signal: a member reads root's fences, never sets them (#382 step 2c).
+    pub(crate) fn for_root(_root: &RootSchedulingWitness) -> Self {
+        Self(root_parked_turn_signals())
+    }
+
     pub(crate) fn set_add_device_exclusive(&self, exclusive: bool) {
         self.0
             .add_device_exclusive
@@ -256,9 +262,33 @@ impl ParkedTurnPublisher {
     }
 }
 
-/// The writer of root's one set of parked-turn signals.
-pub(crate) fn parked_turn_publisher() -> ParkedTurnPublisher {
-    ParkedTurnPublisher(root_parked_turn_signals())
+/// Proof that root's executor is the one running. Root's block is selected only on root's TCB,
+/// so the block the running thread resolves is root's exactly when root runs; while a member
+/// runs a turn, root is blocked in its Call and holds no witness. It is built only here, is
+/// neither `Clone` nor `Copy`, and is neither `Send` nor `Sync`, so it cannot be kept in a static
+/// for another executor to find.
+pub(crate) struct RootSchedulingWitness {
+    _sealed: Sealed,
+    _this_thread: core::marker::PhantomData<*const ()>,
+}
+
+/// Root's witness, or `None` on any other executor: a pool member, a typed worker or a fault
+/// supervisor.
+pub(crate) fn root_scheduling_witness() -> Option<RootSchedulingWitness> {
+    scheduling_witness_on(local())
+}
+
+fn scheduling_witness_on(block: &ExecutorLocal) -> Option<RootSchedulingWitness> {
+    core::ptr::eq(block, &ROOT_EXECUTOR_LOCAL).then_some(RootSchedulingWitness {
+        _sealed: Sealed,
+        _this_thread: core::marker::PhantomData,
+    })
+}
+
+/// The witness a member's block would get, for the host tests: none.
+#[cfg(test)]
+pub(crate) fn scheduling_witness_for_test(block: &ExecutorLocal) -> bool {
+    scheduling_witness_on(block).is_some()
 }
 
 /// An executor's rewindable allocation lane: the arena the allocator routes to while a

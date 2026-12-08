@@ -993,10 +993,12 @@ impl OwnedHostedPnpStartBatch {
 
     unsafe fn drive_inner(&mut self, pump_before_observe: bool,
         flat_root_add_device_permit: bool) -> OwnedHostedPnpStartProgress {
+        // A START batch drive is root's work: any other executor stops here, before any effect.
+        let root = crate::service_sec_image::require_root(b"start-batch-drive");
         let _active_drive = ActiveHostedStartBatchDrive::enter();
         // Only the flat-root AddDevice phase drives the parked turn owner's batch (#658).
         let _admission_drive =
-            crate::service_sec_image::StartAdmissionDrive::enter(flat_root_add_device_permit);
+            crate::service_sec_image::StartAdmissionDrive::enter(&root, flat_root_add_device_permit);
         let mut flat_root_add_device_permit = flat_root_add_device_permit;
         if self.fenced_add_device.is_some() {
             return OwnedHostedPnpStartProgress::OwnershipLost(HostedPnpStartBatchFailure {
@@ -1432,7 +1434,8 @@ impl OwnedHostedPnpStartBatch {
 /// A parked AddDevice turn keeps every other devnode's START unentered (#658). The parked-turn
 /// owner decides; a deferred START waits in `pending_grant_admission` for the turn's release.
 fn start_waits_for_add_device_turn() -> bool {
-    crate::service_sec_image::start_device_admission()
+    let root = crate::service_sec_image::require_root(b"start-admission");
+    crate::service_sec_image::start_device_admission(&root)
         == nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn
 }
 

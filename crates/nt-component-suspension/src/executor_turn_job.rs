@@ -101,6 +101,32 @@ impl TurnTerminal {
 /// The attestation that no START batch drive is in progress on the yielding executor. A turn
 /// parks only with it, so no drive guard can outlive the turn's run (#382 step 2c). It is
 /// neither `Clone` nor `Copy`: each park consumes the attestation taken for it.
+///
+/// Outside this crate it is built only by attesting:
+///
+/// ```compile_fail
+/// let _ = nt_component_suspension::NoBatchDrive { _attested: () };
+/// ```
+///
+/// One attestation cannot serve two parks:
+///
+/// ```compile_fail
+/// fn twice(
+///     once: nt_component_suspension::NoBatchDrive,
+/// ) -> (nt_component_suspension::NoBatchDrive, nt_component_suspension::NoBatchDrive) {
+///     (once, once)
+/// }
+/// ```
+///
+/// And no park is built without one:
+///
+/// ```compile_fail
+/// # use nt_component_suspension::*;
+/// fn park(job: TurnJobId, wait: ExecutorWait, reply: RootReplyIdentity,
+///     rearm: ExactPassiveReceiveProof) -> Option<TurnParked> {
+///     unsafe { TurnParked::acknowledged(job, wait, reply, rearm) }
+/// }
+/// ```
 #[derive(Debug, Eq, PartialEq)]
 pub struct NoBatchDrive {
     _attested: (),
@@ -128,6 +154,16 @@ pub struct TurnParked {
 }
 
 impl TurnParked {
+    /// The control for the compile-fail cases on [`NoBatchDrive`]:
+    ///
+    /// ```
+    /// # use nt_component_suspension::*;
+    /// fn park(job: TurnJobId, wait: ExecutorWait, reply: RootReplyIdentity,
+    ///     rearm: ExactPassiveReceiveProof) -> Option<TurnParked> {
+    ///     unsafe { TurnParked::acknowledged(job, wait, reply, rearm, NoBatchDrive::attest()) }
+    /// }
+    /// ```
+    ///
     /// # Safety
     /// Root must have received the complete checked park on `private_reply`, and the rearm proof
     /// must come from a checked query after that same atomic ReplyRecv.

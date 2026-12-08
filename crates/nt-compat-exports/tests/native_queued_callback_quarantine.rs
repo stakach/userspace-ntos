@@ -342,7 +342,11 @@ enum RootAddDeviceOwner {}
 struct ExecutorLocal { parked_turns: &'static ParkedTurnSignals }
 static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
 static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: &ROOT_PARKED_TURN_SIGNALS };
-fn parked_turn_publisher() -> ParkedTurnPublisher { ParkedTurnPublisher(&ROOT_PARKED_TURN_SIGNALS) }
+fn root_parked_turn_signals() -> &'static ParkedTurnSignals { &ROOT_PARKED_TURN_SIGNALS }
+/// Root runs the harness, so it holds the witness.
+struct RootSchedulingWitness;
+fn root_scheduling_witness() -> Option<RootSchedulingWitness> { Some(RootSchedulingWitness) }
+fn root_publisher() -> ParkedTurnPublisher { ParkedTurnPublisher::for_root(&RootSchedulingWitness) }
 fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
 "#;
 
@@ -421,7 +425,7 @@ fn indeterminate_child_quarantines_the_row_without_blocking_the_root() {
     unsafe {
         let selector = park(Q, 11, 79);
         // The root took this callback's turn.
-        let mut parked = ParkedTurns::new();
+        let mut parked = ParkedTurns::new(root_publisher());
         let turn = selector;
         assert!(watch_queued_callback_root_retirement(selector));
         parked.push_queued_callback(turn);

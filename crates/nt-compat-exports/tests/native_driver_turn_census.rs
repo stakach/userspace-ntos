@@ -81,3 +81,28 @@ fn the_member_runs_the_census_with_the_turns_own_client_and_refuses_other_reques
         ],
     );
 }
+
+/// #382 step 2c: natively an executor parks only as a root turn, through `TurnParked` and its
+/// `NoBatchDrive` attestation. The table's generic `ExecutorYield::Parked` is the host model of
+/// job-less waiters and has no native producer.
+#[test]
+fn no_native_executor_parks_without_its_turn() {
+    let executive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../components/ntos-executive/src");
+    let mut pending = vec![executive];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    !source.contains("ExecutorYield::Parked"),
+                    "{} yields a generic park",
+                    path.display()
+                );
+            }
+        }
+    }
+}
