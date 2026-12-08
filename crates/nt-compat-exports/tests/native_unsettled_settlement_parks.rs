@@ -17,6 +17,7 @@ use std::process::Command;
 const MAINTENANCE: &str =
     include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
 /// The owner kinds and their per-kind rules, compiled into the fixture as they are.
+const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
 const PARKED_TURN_CALL: &str = include_str!("../../nt-driver-start/src/parked_turn_call.rs");
 
 /// Each settlement in the maintenance pass, with the owner it names.
@@ -80,9 +81,13 @@ fn a_pending_receive_child_skips_every_settlement_and_runs_alone() {
         .rfind("    } else {\n")
         .expect("the final admission arm");
     assert!(
-        rest[last..]
-            .contains("only the exact selected Receive child may run while its parent is held"),
+        rest[last..].contains("lp.pending_receive_child_arrival(rescan)?"),
         "the pass with a pending child admits only that child"
+    );
+    let arrival = item(FLOW, "pub(super) unsafe fn pending_receive_child_arrival(");
+    assert!(
+        arrival.contains("only the exact selected Receive child may run while its parent is held"),
+        "the pending child's arrival admits only the exact selected child (#710)"
     );
 }
 
