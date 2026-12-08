@@ -434,7 +434,22 @@ pub(crate) unsafe fn claim_receive_page(
         // The same validator runs again at the actual Waiting-to-Resuming transition. This
         // observation only rejects a buried/stale frame before taking the exclusive page.
         if let Err(error) = lanes.receive_restore_readiness(scope, key, frame.owner, child) {
-            return Ok(Err(OuterBoundaryError::refused(Check::Readiness, Cause::Lane(error))));
+            let refusal = nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal::new(
+                Check::Readiness, Cause::Lane(error));
+            // Only a fence held solely by the Active page holder's lane waits (#696).
+            let holder_fence = match crate::win32k_shared_page_authority::current_holder() {
+                nt_user_callback::SharedPageCurrentHolder::Active(holder) => lanes
+                    .receive_restore_fenced_only_by(
+                        scope, key, frame.owner, child, holder.dispatch.lane),
+                _ => false,
+            };
+            return Ok(Err(if refusal.waits_on_page_holder(holder_fence) {
+                OuterBoundaryError::Deferred(runtime::ReceivePageBlocker {
+                    parent: parent.identity(), child,
+                })
+            } else {
+                OuterBoundaryError::Refused(refusal)
+            }));
         }
         let identity = nt_user_callback::SharedPageLeaseIdentity {
             dispatch: pending.snapshot.dispatch,

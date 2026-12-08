@@ -129,6 +129,9 @@ struct RootIngressOwner {
 pub(crate) enum OuterBoundaryError {
     /// The selected Receive owns its child, but another exact dispatch holds the page.
     PageBusy(super::ReceivePageBlocker),
+    /// Only the Active page holder's own execution fence refused, with no effect (#696). The
+    /// caller waits exactly as for PageBusy, in the bounded page-busy turn.
+    Deferred(super::ReceivePageBlocker),
     /// A named check refused (#696); the caller retains the child.
     Refused(nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal),
 }

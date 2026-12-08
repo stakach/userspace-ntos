@@ -84,6 +84,10 @@ pub(crate) unsafe fn retry_page_busy_boundary(
     match runtime::take_outer_boundary() {
         Ok(Some(boundary)) => ReceiveOutcome::OuterBoundary(boundary),
         Err(runtime::OuterBoundaryError::PageBusy(blocker)) => ReceiveOutcome::PageBusy(blocker),
+        Err(runtime::OuterBoundaryError::Deferred(blocker)) => {
+            trace_page_busy_retry_refusal(b"deferred-holder-fence");
+            ReceiveOutcome::PageBusy(blocker)
+        }
         Ok(None) => {
             trace_page_busy_retry_refusal(b"no-boundary");
             ReceiveOutcome::RetainedFailure
@@ -359,7 +363,8 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
     match runtime::take_outer_boundary() {
         Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
         Ok(None) => {}
-        Err(runtime::OuterBoundaryError::PageBusy(blocker)) =>
+        Err(runtime::OuterBoundaryError::PageBusy(blocker)
+            | runtime::OuterBoundaryError::Deferred(blocker)) =>
             return ReceiveOutcome::PageBusy(blocker),
         Err(runtime::OuterBoundaryError::Refused(refusal)) => {
             trace_boundary_refusal("[ingress-receive-error] child settlement retained", refusal);
@@ -388,7 +393,8 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
         match runtime::take_outer_boundary() {
             Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
             Ok(None) => {}
-            Err(runtime::OuterBoundaryError::PageBusy(blocker)) =>
+            Err(runtime::OuterBoundaryError::PageBusy(blocker)
+                | runtime::OuterBoundaryError::Deferred(blocker)) =>
                 return ReceiveOutcome::PageBusy(blocker),
             Err(runtime::OuterBoundaryError::Refused(refusal)) => {
                 trace_boundary_refusal(

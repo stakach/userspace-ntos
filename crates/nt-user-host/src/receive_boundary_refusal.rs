@@ -56,6 +56,36 @@ impl ReceiveBoundaryRefusal {
     pub const fn new(check: ReceiveBoundaryCheck, cause: ReceiveBoundaryCause) -> Self {
         Self { check, cause }
     }
+
+    /// The one refusal that waits for the page holder instead of stopping the root (#696).
+    ///
+    /// Readiness refused `Busy`, and the caller proved with `fence_held_only_by_page_holder`
+    /// that the execution fence is the only obstacle and that only the Active page holder's
+    /// lane holds it. That fence is either the holder's running pump or its entered terminal
+    /// mechanism. Two facts make this a wait:
+    /// - It has no effect. Readiness is a read-only observation, taken before the page
+    ///   claim, the child permit or the parent transfer. Nothing has moved yet.
+    /// - It is transient for the same reason page contention is. Settling the holder's own
+    ///   execution is exactly the progress the bounded page-busy turn drives and observes.
+    ///
+    /// Page contention needs no rule here. When the page is Active, Restoring or Reserved for
+    /// another dispatch, the authority answers NotTop and the boundary is already PageBusy.
+    ///
+    /// Every other refusal stays terminal:
+    /// - Readiness `NotTop`: frames are pushed only onto a Running lane, so no other dispatch
+    ///   can bury a parked parent's Receive. A newer frame means the parent's own state moved.
+    /// - Readiness `Busy` from a newer nested execution: that is an ordering obligation of
+    ///   another scope, not the holder's progress.
+    /// - Readiness `WrongBinding`, `InvalidPhase` and `NoCapacity`; frame identity and lease
+    ///   snapshot mismatches; a rejected settlement.
+    /// - Page `Uncertain`, `Empty` or `WrongSnapshot`, and every fenced claim: an uncertain
+    ///   effect is never retried.
+    /// - Install and consume refusals.
+    pub fn waits_on_page_holder(self, fence_held_only_by_page_holder: bool) -> bool {
+        fence_held_only_by_page_holder
+            && self.check == ReceiveBoundaryCheck::Readiness
+            && self.cause == ReceiveBoundaryCause::Lane(LaneError::Busy)
+    }
 }
 
 #[cfg(test)]
