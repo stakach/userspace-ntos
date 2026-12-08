@@ -2847,9 +2847,9 @@ unsafe fn admit_pending_nested_restore_dispatch(
 pub(crate) enum RetainedInitialCalloutHandoff {
     Accepted,
     RetryNoEffect,
-    /// No owner for this callout is retained yet. Redrive after the GUI copyout row epoch
-    /// moves past the observed value; foreign rows never block it.
-    AwaitOwnGuiRow(u64),
+    /// No dispatch of this callout's target thread is pending yet. Redrive after the pending
+    /// owner epoch moves past the observed value; another thread's dispatch never blocks it.
+    AwaitOwnDispatch(u64),
     Retained,
 }
 
@@ -2877,20 +2877,31 @@ fn retained_initial_callback_transfer(
     }
 }
 
+/// A pending wait slot belongs to this suspended initial callout only when its client is the
+/// exact target thread. Another thread's wait stays in its slot for its own owner.
+unsafe fn initial_owns_pending(
+    origin: nt_user_host::process_create_callout::InitialThreadReplyOrigin<HostedThreadRole>,
+    kind: nt_user_host::yield_handoff::YieldKind,
+) -> bool {
+    win32k_glue::peek_pending_yield_client(kind).is_some_and(|client|
+        nt_user_host::process_create_callout::initial_target_caller(origin, client.logical_caller))
+}
+
 pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
     handler: &mut ExecNtHandler,
     origin: nt_user_host::process_create_callout::InitialThreadReplyOrigin<HostedThreadRole>,
     reply_cap: u64,
 ) -> RetainedInitialCalloutHandoff {
     use RetainedInitialCalloutHandoff::*;
+    use nt_user_host::yield_handoff::YieldKind;
     if reply_cap == 0 { return Retained; }
     if win32k_glue::pending_nested_restore_dispatch_is_some()
         || win32k_glue::pending_root_ingress_dispatch_is_some()
         || win32k_glue::pending_root_maintenance_dispatch_is_some()
     { return RetryNoEffect; }
     let destination = HostedContinuationDestination::InitialThread(origin);
-    // Observe the epoch before selection: a row published after this read redrives again.
-    let gui_row_epoch = win32k_glue::ordinary_gui_copyout_owner::row_epoch();
+    // Observe the epoch before selection: an owner published after this read redrives again.
+    let owner_epoch = win32k_glue::pending_owner_epoch();
     if let Some((ticket, row)) =
         win32k_glue::ordinary_gui_copyout_owner::next_unparked_for(origin)
     {
@@ -2919,7 +2930,9 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
         trace_initial_gui(b"accepted", generation);
         return Accepted;
     }
-    if let Some(pending) = win32k_glue::take_pending_receive_dispatch() {
+    if let Some(pending) = initial_owns_pending(origin, YieldKind::Receive)
+        .then(|| win32k_glue::take_pending_receive_dispatch()).flatten()
+    {
         let Some(transfer) = retained_initial_callback_transfer(
             pending.snapshot.dispatch.lane, pending.snapshot.callback_token,
         ) else {
@@ -2938,7 +2951,9 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
             RetainedWaitAdmission::Indeterminate => Retained,
         };
     }
-    if let Some(pending) = win32k_glue::take_pending_service_wait_dispatch() {
+    if let Some(pending) = initial_owns_pending(origin, YieldKind::ServiceWait)
+        .then(|| win32k_glue::take_pending_service_wait_dispatch()).flatten()
+    {
         let Some(transfer) = retained_initial_callback_transfer(
             pending.snapshot.dispatch.lane, pending.snapshot.callback_token,
         ) else {
@@ -2957,7 +2972,9 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
             RetainedWaitAdmission::Indeterminate => Retained,
         };
     }
-    if let Some(pending) = win32k_glue::take_pending_provider_wait_dispatch() {
+    if let Some(pending) = initial_owns_pending(origin, YieldKind::ProviderWait)
+        .then(|| win32k_glue::take_pending_provider_wait_dispatch()).flatten()
+    {
         let token = if pending.nested_user_callback {
             let Some(token) = win32k_glue::pending_callback_token_on_lane(
                 pending.client, pending.dispatch.lane,
@@ -2985,7 +3002,9 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
             RetainedWaitAdmission::Indeterminate => Retained,
         };
     }
-    if let Some(pending) = win32k_glue::take_pending_lpc_wait_dispatch() {
+    if let Some(pending) = initial_owns_pending(origin, YieldKind::LpcWait)
+        .then(|| win32k_glue::take_pending_lpc_wait_dispatch()).flatten()
+    {
         let token = if pending.nested_user_callback {
             let Some(token) = win32k_glue::pending_callback_token_on_lane(
                 pending.client, pending.dispatch.lane,
@@ -3013,8 +3032,8 @@ pub(crate) unsafe fn admit_retained_initial_win32k_dispatch(
             RetainedWaitAdmission::Indeterminate => Retained,
         };
     }
-    trace_initial_gui(b"await-own-row", gui_row_epoch);
-    AwaitOwnGuiRow(gui_row_epoch)
+    trace_initial_gui(b"await-own-dispatch", owner_epoch);
+    AwaitOwnDispatch(owner_epoch)
 }
 
 /// A returned physical reply effect is never replayed when its receipt is uncertain.

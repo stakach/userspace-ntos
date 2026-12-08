@@ -42,9 +42,10 @@ pub enum InitialReplyRetryPhase {
     Cancelling(u32),
     Finishing,
     SuspendedTransfer,
-    /// The suspended callout's own GUI copyout row is not retained yet. Redrive only after the
-    /// GUI row wake epoch moves past this value, so each publish or settle re-evaluates once.
-    AwaitingGuiRow(u64),
+    /// No pending dispatch of the suspended callout's own target thread is retained yet.
+    /// Redrive only after the pending owner epoch moves past this value, so each publish or
+    /// settle of a GUI copyout row or pending wait re-evaluates once.
+    AwaitingOwnDispatch(u64),
     Replying(u32),
     ReplyUncertain,
     Transferred,
@@ -95,12 +96,12 @@ impl<R: Copy + Eq> InitialReplyRetry<R> {
     }
     pub fn can_redrive_while(
         &self, source: ThreadBinding<R>, target: ThreadBinding<R>, shared_page_busy: bool,
-        gui_row_epoch: u64,
+        owner_epoch: u64,
     ) -> bool {
         self.can_redrive(source, target)
             && match self.phase {
                 InitialReplyRetryPhase::AwaitingPage => !shared_page_busy,
-                InitialReplyRetryPhase::AwaitingGuiRow(seen) => gui_row_epoch != seen,
+                InitialReplyRetryPhase::AwaitingOwnDispatch(seen) => owner_epoch != seen,
                 _ => true,
             }
     }
@@ -117,8 +118,8 @@ impl<R: Copy + Eq> InitialReplyRetry<R> {
             (AwaitingPage, AwaitingPage | Cancelling(_) | Finishing | SuspendedTransfer | ReplyUncertain)
             | (Cancelling(_), Cancelling(_) | Replying(_) | ReplyUncertain)
             | (Finishing, Finishing | Replying(_) | ReplyUncertain)
-            | (SuspendedTransfer | AwaitingGuiRow(_),
-                SuspendedTransfer | AwaitingGuiRow(_) | Transferred | ReplyUncertain)
+            | (SuspendedTransfer | AwaitingOwnDispatch(_),
+                SuspendedTransfer | AwaitingOwnDispatch(_) | Transferred | ReplyUncertain)
             | (Replying(_), Complete | ReplyUncertain)
             | (ReplyUncertain, ReplyUncertain));
         if valid { self.phase = next; }
@@ -138,17 +139,24 @@ pub enum InitialGuiRow {
     OwnInCallback,
 }
 
+/// A pending dispatch (GUI copyout row, Receive, service, provider or LPC wait) belongs to a
+/// suspended initial callout only when its logical caller is exactly the dormant target thread.
+pub fn initial_target_caller<R: Copy + Eq>(
+    origin: InitialThreadReplyOrigin<R>,
+    caller: Option<ProviderLogicalCaller>,
+) -> bool {
+    caller.is_some_and(|caller| caller.names(&origin.target))
+}
+
 pub fn initial_gui_row<R: Copy + Eq>(
     origin: InitialThreadReplyOrigin<R>,
     caller: Option<ProviderLogicalCaller>,
     callback_token: Option<u64>,
 ) -> InitialGuiRow {
-    match caller {
-        Some(caller) if caller.names(&origin.target) => match callback_token {
-            None => InitialGuiRow::Own,
-            Some(_) => InitialGuiRow::OwnInCallback,
-        },
-        _ => InitialGuiRow::Foreign,
+    match (initial_target_caller(origin, caller), callback_token) {
+        (false, _) => InitialGuiRow::Foreign,
+        (true, None) => InitialGuiRow::Own,
+        (true, Some(_)) => InitialGuiRow::OwnInCallback,
     }
 }
 
@@ -652,34 +660,49 @@ mod tests {
         assert_eq!(initial_gui_row(origin, Some(foreign), Some(5)), InitialGuiRow::Foreign);
     }
 
+    /// Every pending kind the callout can take (GUI copyout, Receive, service, provider and
+    /// LPC waits) is owned by exactly the target thread's logical caller.
     #[test]
-    fn a_missing_own_gui_row_redrives_once_per_gui_row_change() {
+    fn only_the_target_threads_logical_caller_owns_a_pending_dispatch() {
+        let (origin, own, foreign) = gui_callers();
+        assert!(initial_target_caller(origin, Some(own)));
+        assert!(!initial_target_caller(origin, Some(foreign)),
+            "another thread's pending wait must never carry this callout's source Reply");
+        assert!(!initial_target_caller(origin, None));
+        let stale = InitialThreadReplyOrigin::new(
+            origin.source(), ThreadBinding { tcb: origin.target().tcb + 1, ..origin.target() },
+        ).unwrap();
+        assert!(!initial_target_caller(stale, Some(own)));
+    }
+
+    #[test]
+    fn a_missing_own_dispatch_redrives_once_per_owner_change() {
         let origin = reply_origin();
         let mut retry = InitialReplyRetry::new(origin, 41).unwrap();
         assert!(retry.take_root_transfer(origin.source()));
         assert!(retry.transition(InitialReplyRetryPhase::SuspendedTransfer));
-        assert!(retry.transition(InitialReplyRetryPhase::AwaitingGuiRow(7)));
+        assert!(retry.transition(InitialReplyRetryPhase::AwaitingOwnDispatch(7)));
         assert!(!retry.can_redrive_while(origin.source(), origin.target(), false, 7),
-            "no GUI row was published or settled: re-evaluating would spin");
+            "no pending owner was published or settled: re-evaluating would spin");
         assert!(retry.can_redrive_while(origin.source(), origin.target(), false, 8));
         assert!(retry.can_redrive_while(origin.source(), origin.target(), true, 8),
             "a page-busy fence applies only to fresh callout entry");
-        assert!(retry.transition(InitialReplyRetryPhase::AwaitingGuiRow(8)));
+        assert!(retry.transition(InitialReplyRetryPhase::AwaitingOwnDispatch(8)));
         assert!(!retry.can_redrive_while(origin.source(), origin.target(), false, 8));
         assert!(retry.blocks_terminal_quiescence(), "the waiting source Reply is still owned");
         assert!(!retry.transition(InitialReplyRetryPhase::Replying(0)));
         assert!(!retry.transition(InitialReplyRetryPhase::AwaitingPage));
         assert!(retry.transition(InitialReplyRetryPhase::SuspendedTransfer));
         assert!(retry.can_redrive_while(origin.source(), origin.target(), false, 8),
-            "an ordinary no-effect transfer refusal is not gated on GUI rows");
-        assert!(retry.transition(InitialReplyRetryPhase::AwaitingGuiRow(9)));
+            "an ordinary no-effect transfer refusal is not gated on owner changes");
+        assert!(retry.transition(InitialReplyRetryPhase::AwaitingOwnDispatch(9)));
         assert!(retry.transition(InitialReplyRetryPhase::Transferred));
         let mut uncertain = InitialReplyRetry::new(origin, 42).unwrap();
         assert!(uncertain.transition(InitialReplyRetryPhase::SuspendedTransfer));
-        assert!(uncertain.transition(InitialReplyRetryPhase::AwaitingGuiRow(1)));
+        assert!(uncertain.transition(InitialReplyRetryPhase::AwaitingOwnDispatch(1)));
         assert!(uncertain.transition(InitialReplyRetryPhase::ReplyUncertain));
         assert!(!InitialReplyRetry::new(origin, 43).unwrap()
-            .transition(InitialReplyRetryPhase::AwaitingGuiRow(1)),
-            "only a suspended transfer can wait for its GUI row");
+            .transition(InitialReplyRetryPhase::AwaitingOwnDispatch(1)),
+            "only a suspended transfer can wait for its own dispatch");
     }
 }

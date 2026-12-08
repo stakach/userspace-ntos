@@ -134,11 +134,11 @@ pub(crate) unsafe fn take_retry_transferred(caller: Binding) -> bool {
 /// settle in the root loop; spinning here would prevent the very event that clears its fence.
 pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
     let shared_page_busy = crate::service_sec_image::component_shared_publication_is_busy();
-    let gui_row_epoch = crate::win32k_glue::ordinary_gui_copyout_owner::row_epoch();
+    let owner_epoch = crate::win32k_glue::pending_owner_epoch();
     let mut row = {
         let rows = &mut *core::ptr::addr_of_mut!(INITIAL_CREATE_RETRIES);
         let Some(index) = rows.iter().position(|row| row.can_redrive_while(
-            row.origin().source(), row.origin().target(), shared_page_busy, gui_row_epoch,
+            row.origin().source(), row.origin().target(), shared_page_busy, owner_epoch,
         )) else { return; };
         rows.swap_remove(index)
     };
@@ -211,7 +211,7 @@ pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
                     RetryPhase::ReplyUncertain,
             }
         }
-        RetryPhase::SuspendedTransfer | RetryPhase::AwaitingGuiRow(_) => {
+        RetryPhase::SuspendedTransfer | RetryPhase::AwaitingOwnDispatch(_) => {
             match crate::service_sec_image::admit_retained_initial_win32k_dispatch(
                 handler, row.origin(), row.reply_cap(),
             ) {
@@ -221,8 +221,8 @@ pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
                 }
                 crate::service_sec_image::RetainedInitialCalloutHandoff::RetryNoEffect =>
                     RetryPhase::SuspendedTransfer,
-                crate::service_sec_image::RetainedInitialCalloutHandoff::AwaitOwnGuiRow(epoch) =>
-                    RetryPhase::AwaitingGuiRow(epoch),
+                crate::service_sec_image::RetainedInitialCalloutHandoff::AwaitOwnDispatch(epoch) =>
+                    RetryPhase::AwaitingOwnDispatch(epoch),
                 crate::service_sec_image::RetainedInitialCalloutHandoff::Retained =>
                     RetryPhase::ReplyUncertain,
             }
@@ -238,8 +238,8 @@ pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
             RetryPhase::ReplyUncertain,
     };
     assert!(row.transition(next), "initial Reply phase transition must retain exact ownership");
-    // A row waiting for its GUI owner re-evaluates only after the next publish or settle.
-    if row.phase() == previous || matches!(row.phase(), RetryPhase::AwaitingGuiRow(_)) { break; }
+    // A row waiting for its own dispatch re-evaluates only after the next publish or settle.
+    if row.phase() == previous || matches!(row.phase(), RetryPhase::AwaitingOwnDispatch(_)) { break; }
     }
     (&mut *core::ptr::addr_of_mut!(INITIAL_CREATE_RETRIES)).push(row);
 }

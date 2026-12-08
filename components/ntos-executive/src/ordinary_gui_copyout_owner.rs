@@ -84,13 +84,8 @@ enum Slot {
 static mut ROWS: Vec<Option<Slot>> = Vec::new();
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static LANE_DISPATCH_FENCE_TRACES: AtomicU64 = AtomicU64::new(0);
-/// Advances whenever a retained row is published or settled. A suspended initial callout
-/// whose own row is absent waits on it instead of re-evaluating every root pass.
-static ROW_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-fn advance_row_epoch() { ROW_EPOCH.fetch_add(1, Ordering::Relaxed); }
-
-pub(crate) fn row_epoch() -> u64 { ROW_EPOCH.load(Ordering::Relaxed) }
+/// A retained row's publish or settle wakes a suspended initial callout awaiting its own.
+fn advance_row_epoch() { super::advance_pending_owner_epoch(); }
 
 /// The single settle point for a retained row.
 unsafe fn release_row(ticket: Ticket) {
