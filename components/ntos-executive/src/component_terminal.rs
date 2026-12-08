@@ -1086,11 +1086,10 @@ unsafe fn hosted_terminal_result(step: HostedTerminalStep) -> (HostedNativeConti
 
 /// What this terminal holds, for the one delivery and retirement policy.
 unsafe fn hosted_terminal_shape(step: HostedTerminalStep) -> nt_user_host::terminal_delivery::TerminalShape {
-    with_hosted_terminal(step, |continuation, payload| nt_user_host::terminal_delivery::TerminalShape {
+    with_hosted_terminal(step, |_, payload| nt_user_host::terminal_delivery::TerminalShape {
         external_token: step.identity.external_token(),
         callback_attached: payload.callback.is_some(),
         hosted_return: matches!(payload.returned, NativeReturn::Hosted(_)),
-        nested_restore: matches!(continuation.pending, PendingComponentDispatch::NestedRestore(_)),
     })
 }
 

@@ -15,8 +15,6 @@ pub struct TerminalShape {
     pub callback_attached: bool,
     /// The payload carries a completed hosted syscall return.
     pub hosted_return: bool,
-    /// The terminal finishes a nested restore (a completed nested receive half).
-    pub nested_restore: bool,
 }
 
 /// Which delivery a Ready stage takes.
@@ -40,8 +38,9 @@ pub enum ExternalReturn {
     ContinueAndRepark(u64),
 }
 
+/// Decided by what the payload carries: only an attached callback has callback stages.
 pub const fn stage_route(shape: TerminalShape, output_stage: bool) -> StageRoute {
-    if shape.external_token.is_some() {
+    if shape.callback_attached {
         StageRoute::Callback
     } else if output_stage {
         StageRoute::Output
@@ -50,16 +49,19 @@ pub const fn stage_route(shape: TerminalShape, output_stage: bool) -> StageRoute
     }
 }
 
-/// `None` when the terminal names no external token.
+/// `None` when the terminal names no external token, or names one while carrying neither a
+/// callback nor a completed return: that terminal has nothing to hand the lane back with.
 pub const fn external_return(shape: TerminalShape) -> Option<ExternalReturn> {
     let Some(token) = shape.external_token else {
         return None;
     };
-    Some(if shape.nested_restore && shape.hosted_return {
-        ExternalReturn::ContinueAndRepark(token)
+    if shape.callback_attached {
+        Some(ExternalReturn::Repark(token))
+    } else if shape.hosted_return {
+        Some(ExternalReturn::ContinueAndRepark(token))
     } else {
-        ExternalReturn::Repark(token)
-    })
+        None
+    }
 }
 
 #[cfg(test)]
