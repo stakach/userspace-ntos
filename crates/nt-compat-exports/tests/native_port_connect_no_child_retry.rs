@@ -48,8 +48,12 @@ fn port_connect_retry_without_child_drives_only_its_own_receive() {
         "    pub(super) unsafe fn resume_pump_after_child(",
         "    pub(super) const fn source(",
     );
+    let quarantine = method(
+        "    pub(super) fn quarantine(",
+        "    /// The exact pump a quarantine stopped, or",
+    );
     let fixture = format!(
-        "{SUPPORT}\nmod native {{ use super::*; impl PortLocalConnect {{\n{deferred_running}\n{child_selector}\n{claim_child}\n{retain_child}\n{restore_selector}\n{resume}\n}} }}\n{RUNNER}"
+        "{SUPPORT}\nmod native {{ use super::*; impl PortLocalConnect {{\n{deferred_running}\n{child_selector}\n{claim_child}\n{retain_child}\n{restore_selector}\n{resume}\n{quarantine}\n}} }}\n{RUNNER}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-port-connect-no-child-{}-{}",
@@ -98,7 +102,12 @@ enum PortConnectPhase {
     PumpSuspended(IrpId, ExternalFileIrpPumpKey),
     PumpStepClaimed(IrpId, ExternalFileIrpPumpKey),
     PumpRestoreRetry(IrpId, ExternalFileIrpPumpKey),
-    PumpBlocked, AwaitingCompletion(IrpId), Terminal(NtStatus), Acknowledged,
+    PumpQuarantined(ConnectQuarantineCause), AwaitingCompletion(IrpId), Terminal(NtStatus),
+    Acknowledged,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectQuarantineCause {
+    ChildStepRefused, ReturnShape, FileRowQuarantined, UnownedYield, UnownedReturn,
 }
 struct Buffers([u8; 16]);
 impl Buffers { fn input(&self) -> &[u8] { &self.0 } }
@@ -114,6 +123,7 @@ struct PortLocalConnect {
     unowned_yield: Option<()>,
     unowned_return: Option<()>,
     deferred_running: Option<component_scheduler::DeferredRunningLane>,
+    quarantined_pump: Option<(IrpId, ExternalFileIrpPumpKey)>,
 }
 enum PortConnectPumpDrive {
     Returned(DispatchResult), Rejected(NtStatus),
@@ -170,7 +180,7 @@ fn port(phase: PortConnectPhase) -> PortLocalConnect {
     PortLocalConnect {
         phase, child_steps: Vec::new(), returned_input: None,
         retained_buffers: None, unowned_yield: None, unowned_return: None,
-        deferred_running: None,
+        deferred_running: None, quarantined_pump: None,
     }
 }
 fn reset(child_ready: bool, retryable: bool, route_current: bool) {

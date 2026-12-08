@@ -5,7 +5,6 @@
 //! return is never treated as completion, and neither the source nor port IRP can be replayed.
 
 use super::*;
-use super::hosted_connect_occupancy::ConnectPumpOccupancy;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -37,6 +36,9 @@ struct Work {
     provider_entered: bool,
     /// Why the row stopped, set only by [`block_work`]. Every selector skips a blocked row.
     block: Option<WorkBlock>,
+    /// The exact witness of a quarantined port pump, recorded once by
+    /// [`note_connect_row_quarantined`].
+    quarantine: Option<ConnectRowQuarantine>,
     source_acknowledged: bool,
     port_acknowledged: bool,
 }
@@ -91,6 +93,73 @@ fn trace_work_blocked(work: &Work, cause: WorkBlock) {
     print_u64(work.reverse_owner_id);
     print_str(b" cause=");
     print_str(cause.name());
+    print_str(b"\n");
+}
+
+/// The exact identity a quarantined CONNECT row keeps for good (#382 S3c): its slot, its
+/// reverse owner and class source, the port pump it stopped, and the source origin's dispatch
+/// and Reply that stay unissued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConnectRowQuarantine {
+    row_index: usize,
+    reverse_owner_id: u64,
+    source_irp: u64,
+    irp_id: Option<nt_io_manager::IrpId>,
+    key: Option<nt_io_manager::detached_file_irp::ExternalFileIrpPumpKey>,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    cause: hosted_input_connect_dispatch::ConnectQuarantineCause,
+}
+
+/// CONNECT rows quarantined, ever: an epoch a parked root turn compares (#382 S3c).
+static CONNECT_ROWS_QUARANTINED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn connect_row_quarantine_epoch() -> u64 {
+    CONNECT_ROWS_QUARANTINED.load(Ordering::Acquire)
+}
+
+/// The one Work-level record of a quarantined port pump: it stores the exact witness, blocks
+/// the row, emits the bounded receipt and advances the epoch parked turns compare.
+fn note_connect_row_quarantined(
+    row_index: usize,
+    work: &mut Work,
+    cause: hosted_input_connect_dispatch::ConnectQuarantineCause,
+) {
+    let (irp_id, key) = work.port.quarantined_irp();
+    let origin = work.source.origin();
+    let quarantine = ConnectRowQuarantine {
+        row_index,
+        reverse_owner_id: work.reverse_owner_id,
+        source_irp: work.source.source_irp_address(),
+        irp_id,
+        key,
+        dispatch: origin.dispatch,
+        reply: origin.reply,
+        cause,
+    };
+    work.quarantine = Some(quarantine);
+    block_work(work, WorkBlock::PumpQuarantined);
+    trace_connect_row_quarantine(work.port_storage_instance, quarantine);
+    CONNECT_ROWS_QUARANTINED.fetch_add(1, Ordering::Release);
+}
+
+fn trace_connect_row_quarantine(port_lane: usize, quarantine: ConnectRowQuarantine) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    print_str(b"[connect-row-quarantine] row=");
+    print_u64(quarantine.row_index as u64);
+    print_str(b" port-lane=");
+    print_u64(port_lane as u64);
+    print_str(b" dispatch=");
+    print_u64(u64::from(quarantine.dispatch.lane().index));
+    print_str(b"/");
+    print_u64(quarantine.dispatch.lane().generation);
+    print_str(b"/");
+    print_u64(quarantine.dispatch.epoch());
+    print_str(b" reply=");
+    print_hex64(quarantine.reply);
+    print_str(b" cause=");
+    print_str(quarantine.cause.name());
     print_str(b"\n");
 }
 
@@ -550,6 +619,7 @@ impl ConnectSubmit {
             caller,
             provider_entered: false,
             block: None,
+            quarantine: None,
             source_acknowledged: false,
             port_acknowledged: false,
         });
@@ -762,12 +832,13 @@ pub(crate) enum PortConnectPumpProgress {
 /// Resume an exact retained pump after its own scheduler yield or a recorded child step. This
 /// does not run another child or reissue the original provider entry.
 pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress {
-    for work in rows().iter_mut().flatten() {
+    for (row_index, slot) in rows().iter_mut().enumerate() {
+        let Some(work) = slot.as_deref_mut() else { continue; };
         if work.blocked() || work.port.restore_retryable_selector().is_none() {
             continue;
         }
         let phase = work.port.resume_pump_after_child();
-        let observed = observe_port_dispatch_result(work, Ok(phase));
+        let observed = observe_port_dispatch_result(row_index, work, Ok(phase));
         if work.blocked() { return PortConnectPumpProgress::Blocked; }
         return match phase {
             hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
@@ -777,7 +848,7 @@ pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress
                     PortConnectPumpProgress::Retained,
                     PortConnectPumpProgress::DeferredRunning,
                 ),
-            hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked =>
+            hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) =>
                 PortConnectPumpProgress::Blocked,
             _ if observed => PortConnectPumpProgress::Returned,
             _ => PortConnectPumpProgress::Retained,
@@ -831,7 +902,7 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
         return PortConnectPumpProgress::Blocked;
     }
     let phase = work.port.resume_pump_after_child();
-    let observed = observe_port_dispatch_result(work, Ok(phase));
+    let observed = observe_port_dispatch_result(selector.row_index, work, Ok(phase));
     if work.blocked() { return PortConnectPumpProgress::Blocked; }
     match phase {
         hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
@@ -842,7 +913,7 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
                 PortConnectPumpProgress::Retained,
                 PortConnectPumpProgress::DeferredRunning,
             ),
-        hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked =>
+        hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) =>
             PortConnectPumpProgress::Blocked,
         _ if observed => PortConnectPumpProgress::Returned,
         _ => PortConnectPumpProgress::Retained,
@@ -850,18 +921,18 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
 }
 
 unsafe fn observe_port_dispatch_result(
+    row_index: usize,
     work: &mut Work,
     phase: Result<hosted_input_connect_dispatch::PortConnectPhase, nt_status::NtStatus>,
 ) -> bool {
     // A row still holding its pump has not returned: its source Reply stays unissued.
-    match phase.map(hosted_input_connect_dispatch::PortConnectPhase::occupancy) {
-        Ok(ConnectPumpOccupancy::Suspended | ConnectPumpOccupancy::Claimed
-            | ConnectPumpOccupancy::RestoreRetry) => return false,
-        Ok(ConnectPumpOccupancy::Quarantined) => {
-            block_work(work, WorkBlock::PumpQuarantined);
+    match phase {
+        Ok(hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(cause)) => {
+            note_connect_row_quarantined(row_index, work, cause);
             return false;
         }
-        Ok(ConnectPumpOccupancy::Absent) | Err(_) => {}
+        Ok(phase) if phase.occupancy().occupies_lane() => return false,
+        Ok(_) | Err(_) => {}
     }
     let (phase_kind, phase_detail) = match phase {
         Ok(hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(irp)) => (1, irp.0),
@@ -1035,7 +1106,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
             trace_connect_redrive(2, mode == RedriveMode::NestedReady,
                 (*work_ptr).source.source_irp_address());
             let work = &mut *work_ptr;
-            let _ = observe_port_dispatch_result(work, phase);
+            let _ = observe_port_dispatch_result(index, work, phase);
             if work.blocked() { return false; }
             trace_connect_redrive(3, mode == RedriveMode::NestedReady,
                 work.source.source_irp_address());
@@ -1108,7 +1179,7 @@ pub(super) fn root_probe_phase() -> u64 {
             hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) => 4,
             hosted_input_connect_dispatch::PortConnectPhase::PumpStepClaimed(_, _) => 5,
             hosted_input_connect_dispatch::PortConnectPhase::PumpRestoreRetry(_, _) => 6,
-            hosted_input_connect_dispatch::PortConnectPhase::PumpBlocked => 7,
+            hosted_input_connect_dispatch::PortConnectPhase::PumpQuarantined(_) => 7,
             hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(_) => 8,
             hosted_input_connect_dispatch::PortConnectPhase::Terminal(_) => 9,
             hosted_input_connect_dispatch::PortConnectPhase::Acknowledged => 10,

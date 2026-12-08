@@ -125,7 +125,9 @@ fn a_drivable_pump_occupies_its_lane_and_owns_the_root() {
 
 #[test]
 fn a_quarantined_pump_occupies_its_lane() {
-    let occupancy = PortConnectPhase::PumpBlocked.occupancy();
+    let occupancy =
+        PortConnectPhase::PumpQuarantined(dispatch::ConnectQuarantineCause::ChildStepRefused)
+            .occupancy();
     assert_eq!(occupancy, Occupancy::Quarantined);
     assert!(occupancy.occupies_lane(), "a quarantined parent is never a nested child");
     assert!(occupancy.owns_root());
@@ -208,3 +210,62 @@ fn a_reply_unconfirmed_block_never_replaces_a_permanent_one() {
     assert_eq!(row.block, Some(WorkBlock::PumpQuarantined));
 }
 "#;
+
+#[test]
+fn a_connect_pump_quarantines_through_one_transition() {
+    assert!(
+        !CONNECT.contains("PumpBlocked"),
+        "a stopped CONNECT pump is quarantined with a named cause, never blocked unnamed"
+    );
+    let writes = CONNECT
+        .matches("self.phase = PortConnectPhase::PumpQuarantined(")
+        .count();
+    assert_eq!(
+        writes, 1,
+        "only PortLocalConnect::quarantine enters the quarantine"
+    );
+    let quarantine = between(CONNECT, "pub(super) fn quarantine(", "\n    }\n");
+    assert!(quarantine.contains("self.phase = PortConnectPhase::PumpQuarantined(cause)"));
+    let sites = CONNECT
+        .matches("self.quarantine(ConnectQuarantineCause::")
+        .count();
+    assert_eq!(
+        sites, 7,
+        "every stopped pump names its cause at its own site"
+    );
+
+    let notes = LIVE.matches("note_connect_row_quarantined(").count();
+    assert_eq!(notes, 2, "one definition and one call");
+    let observe = between(
+        LIVE,
+        "fn observe_port_dispatch_result(",
+        "\n#[derive(Clone, Copy, Eq, PartialEq)]\nenum RedriveMode",
+    );
+    assert!(
+        observe.contains("note_connect_row_quarantined("),
+        "the dispatch observation is the one Work-level record point"
+    );
+    let note = between(LIVE, "fn note_connect_row_quarantined(", "\n}\n");
+    assert!(note.contains("CONNECT_ROWS_QUARANTINED.fetch_add(1"));
+    assert!(note.contains("trace_connect_row_quarantine("));
+    let receipt = between(LIVE, "fn trace_connect_row_quarantine(", "\n}\n");
+    for field in [
+        "[connect-row-quarantine] row=",
+        " port-lane=",
+        " dispatch=",
+        " reply=",
+        " cause=",
+    ] {
+        assert!(receipt.contains(field), "receipt field {field}");
+    }
+    assert!(receipt.contains(">= 32"), "the receipt is bounded");
+
+    const PARKED: &str =
+        include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
+    let epochs = between(PARKED, "unsafe fn wake_epochs()", "\n}\n");
+    assert!(
+        epochs
+            .contains("connect_quarantined: crate::driver_launch::connect_row_quarantine_epoch()"),
+        "a parked turn must wake when a CONNECT row is quarantined"
+    );
+}

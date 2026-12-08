@@ -448,6 +448,7 @@ pub mod driver_launch {
     pub(crate) fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
     /// This fixture holds no File row, so none ever blocks.
     pub(crate) fn file_row_block_epoch() -> u64 { 0 }
+    pub(crate) fn connect_row_quarantine_epoch() -> u64 { 0 }
     pub(crate) struct IoManager;
     impl IoManager {
         pub(crate) fn completion_sequence(&self) -> u64 { 0 }

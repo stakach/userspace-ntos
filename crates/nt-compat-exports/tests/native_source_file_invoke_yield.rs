@@ -22,9 +22,8 @@ fn suspended_port_connect_keeps_source_reply_unissued_until_provider_return() {
         .split_once("fn redrive_inner(")
         .expect("CONNECT observation boundary")
         .0;
-    assert!(returned.contains("ConnectPumpOccupancy::Suspended"));
-    assert!(returned.contains("return false"));
-    assert!(returned.find("ConnectPumpOccupancy::Suspended").unwrap()
+    assert!(returned.contains("phase.occupancy().occupies_lane() => return false"));
+    assert!(returned.find("phase.occupancy().occupies_lane()").unwrap()
         < returned.find("origin_mut().reply_dispatch").unwrap());
 }
 
@@ -65,7 +64,7 @@ fn root_deposits_one_use_child_step_before_native_resume() {
 fn unowned_native_yield_remains_in_the_port_work_row() {
     assert!(CONNECT.contains("unowned_yield: Option<hosted_file_owners::PortConnectDispatchFailure>"));
     assert!(CONNECT.contains("self.unowned_yield = Some(failure)"));
-    assert!(CONNECT.contains("self.phase = PortConnectPhase::PumpBlocked"));
+    assert!(CONNECT.contains("self.quarantine(ConnectQuarantineCause::UnownedYield)"));
     let returned = LIVE
         .split_once("fn observe_port_dispatch_result(")
         .expect("CONNECT dispatch observation")
@@ -73,8 +72,8 @@ fn unowned_native_yield_remains_in_the_port_work_row() {
         .split_once("fn redrive_inner(")
         .expect("observation boundary")
         .0;
-    assert!(returned.contains("ConnectPumpOccupancy::Quarantined"));
-    let blocked = returned.find("ConnectPumpOccupancy::Quarantined").unwrap();
+    assert!(returned.contains("PortConnectPhase::PumpQuarantined(cause)"));
+    let blocked = returned.find("PortConnectPhase::PumpQuarantined(cause)").unwrap();
     let refusal = returned[blocked..].find("return false;").unwrap() + blocked;
     let reply = returned.find("origin_mut().reply_dispatch").unwrap();
     assert!(blocked < refusal && refusal < reply);
