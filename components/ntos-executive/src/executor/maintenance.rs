@@ -758,6 +758,11 @@ pub(super) unsafe fn maintain(
             // refusal. Yield this root pass rather than admitting AddDevice over it.
             break 'queued_callback_settlement;
         }
+        // A hung AddDevice holds every PnP device action (#382 S4f): no AddDevice child
+        // step and no new AddDevice. Non-PnP maintenance continues below.
+        if crate::hosted_pnp_start::pnp_device_actions_frozen() {
+            break 'queued_callback_settlement;
+        }
         let selected = {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             run_one_pending_add_device_child_step(nt_handler as *mut _)
@@ -958,6 +963,33 @@ pub(super) unsafe fn maintain(
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"add-device-parent-retained");
+                    return ControlFlow::Break(Turn::Exit);
+                }
+                Err(reason) => {
+                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    lp.exit.stop_ssn = 0;
+                    lp.exit.record(reason);
+                    return ControlFlow::Break(Turn::Exit);
+                }
+            }
+        }
+        if !awaiting_connect_child && !ran_child
+            && turn_action == nt_driver_start::ParkedAddDeviceTurnAction::ReleaseHung
+        {
+            // The parent waits on a CONNECT quarantined for good (#382 S4f). Its devnode is
+            // not failed; it stays parked with its Reply, PnP device actions stop, and the
+            // released turn lets every non-PnP owner run again.
+            match hang_parked_root_add_device(
+                &mut nt_handler, &mut lp.ingress.parked_turns, reservation,
+            ) {
+                Ok(true) => {
+                    lp.ingress.root_start_prerequisite = None;
+                    break;
+                }
+                Ok(false) => {
+                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    lp.exit.stop_ssn = 0;
+                    lp.exit.record(b"add-device-hang-unrecorded");
                     return ControlFlow::Break(Turn::Exit);
                 }
                 Err(reason) => {

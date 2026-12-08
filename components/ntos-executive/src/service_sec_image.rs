@@ -15184,6 +15184,48 @@ unsafe fn fail_parked_root_add_device(
     release_root_add_device_turn(current, owner).map(|()| true)
 }
 
+/// The parked turn's parent is hung on a CONNECT that never returns (#382 S4f). Keep it
+/// parked in its batch with its Reply and its devnode as they are, stop every PnP device
+/// action, and release the turn: as on NT, where the hung AddDevice holds the PnP worker
+/// but every other thread keeps running. `Ok(false)` means the hang could not be recorded
+/// and the turn remains the loop's.
+unsafe fn hang_parked_root_add_device(
+    handler: &mut ExecNtHandler,
+    current: &mut ParkedTurns,
+    owner: RootAddDeviceOwner,
+) -> Result<bool, &'static [u8]> {
+    let hung = match owner {
+        RootAddDeviceOwner::DriverStart(reservation) => handler.pending_driver_starts
+            .get_mut(reservation.slot()).filter(|pending| pending.reservation == reservation)
+            .and_then(|pending| {
+                let service = alloc::string::String::from(pending.batch.service_name());
+                pending.batch.hang_add_device_on_quarantined_connect()
+                    .map(|(devnode, connect)| (service, alloc::string::String::from(devnode), connect))
+            }),
+        RootAddDeviceOwner::PnpRebalance(reservation) => handler.pending_pnp_operations
+            .get_mut(reservation.slot()).filter(|pending| pending.reservation == reservation)
+            .and_then(|pending| match &mut pending.operation {
+                OwnedPendingPnpOperation::Rebalance(batch) => batch
+                    .hang_add_device_on_quarantined_connect()
+                    .map(|(devnode, connect)| (alloc::string::String::new(),
+                        alloc::string::String::from(devnode), connect)),
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
+            }),
+    };
+    let Some((service, devnode, connect)) = hung else { return Ok(false) };
+    print_str(b"[pnp-add-device-awaits-connect] devnode=");
+    print_str(devnode.as_bytes());
+    print_str(b" service=");
+    print_str(service.as_bytes());
+    print_str(b" row=");
+    print_u64(connect.row as u64);
+    print_str(b" cause=");
+    print_str(connect.cause);
+    print_str(if connect.exact { b" join=exact" } else { b" join=any" });
+    print_str(b" pnp=frozen\n");
+    release_root_add_device_turn(current, owner).map(|()| true)
+}
+
 /// The root's idle receive is never reached while a lane runs: that lane's next message
 /// belongs to the pump continuation that resumed it, whichever resume path returned. Drive the
 /// retained owners, in the root's settlement order, until the lane parks or terminates. A
@@ -16601,7 +16643,8 @@ unsafe fn pending_driver_start_redrive_selected(
             if selected.is_some()
                 && matches!(pending.batch.wait_stage(),
                     hosted_pnp_start::HostedPnpWaitStage::AddDevice
-                    | hosted_pnp_start::HostedPnpWaitStage::AddDeviceFailed)
+                    | hosted_pnp_start::HostedPnpWaitStage::AddDeviceFailed
+                    | hosted_pnp_start::HostedPnpWaitStage::AddDeviceConnectHung)
             {
                 // This exact AddDevice has already entered native code. A predecessor may
                 // affect later START policy, but cannot revoke its physical Reply owner.

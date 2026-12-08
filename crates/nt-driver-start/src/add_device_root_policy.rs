@@ -87,6 +87,9 @@ pub const fn parked_add_device_turn_action(
         None | Some(ParkedAddDeviceDisposition::Uncertain) => {
             ParkedAddDeviceTurnAction::FailDevnode
         }
+        Some(ParkedAddDeviceDisposition::AwaitQuarantinedConnect) => {
+            ParkedAddDeviceTurnAction::ReleaseHung
+        }
         Some(_) => ParkedAddDeviceTurnAction::Park,
     }
 }

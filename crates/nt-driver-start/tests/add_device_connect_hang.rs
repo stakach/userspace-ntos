@@ -80,3 +80,25 @@ fn the_parents_own_uncertainty_still_fails_its_devnode() {
         );
     }
 }
+
+#[test]
+fn a_hung_parent_releases_the_turn_without_failing_its_devnode() {
+    use nt_driver_start::{
+        parked_add_device_turn_action as action, ParkedAddDeviceTurnAction as Action,
+    };
+    assert_eq!(
+        action(Some(Disposition::AwaitQuarantinedConnect)),
+        Action::ReleaseHung,
+        "a CONNECT that never returns must not hold the root's turn"
+    );
+    assert_eq!(action(Some(Disposition::Uncertain)), Action::FailDevnode);
+    assert_eq!(action(None), Action::FailDevnode);
+    for waiting in [
+        Disposition::AwaitConnect,
+        Disposition::AwaitOwnWake,
+        Disposition::RetryParent,
+        Disposition::RunChild,
+    ] {
+        assert_eq!(action(Some(waiting)), Action::Park, "{waiting:?}");
+    }
+}

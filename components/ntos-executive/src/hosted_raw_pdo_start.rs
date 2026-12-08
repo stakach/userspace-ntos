@@ -90,6 +90,10 @@ impl OwnedHostedRawPdoStart {
     }
 
     pub(crate) unsafe fn drive(&mut self) -> RawPdoStartProgress {
+        // A hung AddDevice holds every PnP device action (#382 S4f).
+        if crate::hosted_pnp_start::pnp_device_actions_frozen() && self.stage.is_some() {
+            return RawPdoStartProgress::Awaiting;
+        }
         let Some(stage) = self.stage.take() else { return RawPdoStartProgress::Released };
         match stage {
             Stage::Unentered(owner) => match driver_launch::discard_hosted_raw_pdo_start(owner) {

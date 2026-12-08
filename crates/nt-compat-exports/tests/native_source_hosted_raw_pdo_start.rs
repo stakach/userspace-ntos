@@ -70,6 +70,13 @@ thread_local! {
     static COMPLETIONS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    static PNP_FROZEN: Cell<bool> = const { Cell::new(false) };
+}
+mod hosted_pnp_start {
+    pub fn pnp_device_actions_frozen() -> bool { super::PNP_FROZEN.with(|frozen| frozen.get()) }
+}
+
 mod driver_launch {
     use super::*;
 
@@ -152,6 +159,26 @@ fn reset() {
     ABORTS.with(|log| log.borrow_mut().clear());
     COMPLETIONS.with(|log| log.borrow_mut().clear());
     ABORT_FAIL.with(|flag| flag.set(false));
+    PNP_FROZEN.with(|frozen| frozen.set(false));
+}
+
+/// A hung AddDevice holds every PnP device action (#382 S4f): a frozen drive has no effect
+/// and keeps the exact owner for the drive after it.
+#[test]
+fn a_frozen_pnp_queue_leaves_the_start_owned_and_unadvanced() {
+    reset();
+    let mut start = OwnedHostedRawPdoStart::new(
+        17, owner(&[Step::Ready], 0), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
+    );
+    PNP_FROZEN.with(|frozen| frozen.set(true));
+    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Awaiting));
+    COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
+    ABORTS.with(|log| assert!(log.borrow().is_empty()));
+    PNP_FROZEN.with(|frozen| frozen.set(false));
+    assert!(matches!(unsafe { start.drive() }, RawPdoStartProgress::Complete {
+        request: Some(StartDeviceRequestIdentity(9)), status: 0, ..
+    }), "the exact owner stayed for the next drive");
+    COMPLETIONS.with(|log| assert_eq!(&*log.borrow(), &[(41, 17)]));
 }
 
 #[test]
