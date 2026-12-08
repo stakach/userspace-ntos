@@ -759,12 +759,13 @@ pub(super) unsafe fn maintain(
         }) =
             selected else {
             if let Some(owner) = lp.ingress.parked_turns.add_device() {
-                if !root_add_device_owner_exact_present(&nt_handler, owner)
-                    || root_add_device_still_parked(&nt_handler, owner)
-                {
+                // No step is selected only when no batch is in the AddDevice wait stage, so
+                // the turn's owner cannot still be parked here. If its exact batch is gone,
+                // root has lost its own bookkeeping.
+                if !root_add_device_owner_exact_present(&nt_handler, owner) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"add-device-owner-changed");
+                    lp.exit.record(b"add-device-owner-absent");
                     return ControlFlow::Break(Turn::Exit);
                 }
                 match release_root_add_device_turn(&mut lp.ingress.parked_turns, owner) {
