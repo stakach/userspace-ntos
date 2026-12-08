@@ -135,7 +135,9 @@ pub(super) unsafe fn drive_running_lane(
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
 ) -> ControlFlow<Turn, ()> {
-    match running_lane_gate(nt_handler, ingress.parked_turns.add_device()) {
+    match running_lane_gate(
+        nt_handler, &mut ingress.parked_turns, &mut ingress.root_start_prerequisite,
+    ) {
         nt_user_host::component_pump::RunningLaneGate::Idle => ControlFlow::Continue(()),
         nt_user_host::component_pump::RunningLaneGate::Undriven => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
