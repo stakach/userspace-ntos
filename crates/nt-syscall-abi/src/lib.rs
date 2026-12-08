@@ -247,6 +247,20 @@ impl NativeSyscallRequest {
     }
 }
 
+/// Whether a captured native request may dispatch as the admitted Call, given that Call's
+/// wire info and words. Every native Call needs its two prefix words: a zero-word envelope
+/// cannot borrow a stale MR0 and enter a zero-argument ULONG service.
+pub fn native_call_request_admitted(
+    request: Option<&NativeSyscallRequest>,
+    call_info: u64,
+    call_word: impl Fn(usize) -> Option<u64>,
+) -> bool {
+    let _ = call_info;
+    request.is_some_and(|request| {
+        request.word(0).is_some() && request.word(0) == call_word(0) && request.word(1).is_some()
+    })
+}
+
 /// The native-call ingress disposition for the zero-argument processor-number service.
 /// Only an exact request may enter its deferred physical worker route. A blocked or malformed
 /// request must retain or cancel its own Reply; neither is an NTSTATUS-shaped ULONG result.

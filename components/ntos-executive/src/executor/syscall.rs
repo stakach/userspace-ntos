@@ -279,11 +279,9 @@ pub(super) unsafe fn syscall(
     // before admission and dispatch, after preserving the original fault/reply frame.
     let raw_external_ssn = lp.msg.m0;
     lp.msg.m0 = nt_syscall_abi::normalize_external_raw_ssn(lp.msg.m0, native_call_transport);
-    // Every native Call needs its two captured prefix words. In particular, a zero-word
-    // envelope cannot borrow a stale MR0 and enter a zero-argument ULONG service.
-    if native_call_transport && ev.native_ingress_request.as_ref().is_none_or(|request| {
-        request.word(0) != Some(raw_external_ssn) || request.word(1).is_none()
-    }) {
+    if native_call_transport && !nt_syscall_abi::native_call_request_admitted(
+        ev.native_ingress_request.as_ref(), lp.msg.mi, |index| (index == 0).then_some(raw_external_ssn),
+    ) {
         return ControlFlow::Break(lp.reject_hosted_ingress());
     }
     // Native-call adaptation changed lp.msg.mi to UnknownSyscall. Retained Call
