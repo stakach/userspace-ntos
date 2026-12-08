@@ -54,10 +54,10 @@ fn resume_trace_sample(counter: &AtomicU64) -> bool {
 }
 
 /// #671: KVM evidence that a retained GUI copyout retry reached its frame or root Reply.
-fn trace_gui_copyout_retry(resumed: bool, generation: u64, progressed: bool) {
+fn trace_gui_copyout_retry(origin: &'static [u8], generation: u64, progressed: bool) {
     if !resume_trace_sample(&GUI_COPYOUT_RETRY_TRACES[progressed as usize]) { return; }
     print_str(b"[gui-copyout-retry] origin=");
-    print_str(if resumed { b"resumed" } else { b"root" });
+    print_str(origin);
     print_str(b" generation="); print_hex_u64(generation);
     print_str(b" progressed="); print_hex_u64(progressed as u64);
     print_str(b"\n");
@@ -938,12 +938,19 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         win32k_glue::ordinary_gui_copyout_owner::defer_retry(ticket);
         // A resumed frame's row finishes that frame; an initial dispatch's row its root.
         let resumed = win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some();
+        // Read before the run: a settled row no longer names its destination.
+        let origin: &'static [u8] = match win32k_glue::ordinary_gui_copyout_owner::return_target(ticket) {
+            _ if resumed => b"resumed",
+            Some((_, crate::service_sec_image::HostedContinuationDestination::InitialThread(_))) =>
+                b"root-initial",
+            _ => b"root-win32k",
+        };
         let progressed = if resumed {
             execute::resume_gui_copyout(handler, ticket).is_some()
         } else {
             super::run_ordinary_gui_copyout(ticket, handler)
         };
-        trace_gui_copyout_retry(resumed, ticket.generation(), progressed);
+        trace_gui_copyout_retry(origin, ticket.generation(), progressed);
         if progressed {
             let _ = drain_terminals(handler);
         }

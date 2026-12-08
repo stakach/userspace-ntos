@@ -28,12 +28,12 @@ unsafe fn fence_uncertain_callback_completion(
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
     filled_pages: &[u64; 512],
-    pi: usize,
-    tid: u64,
+    caller: nt_user_host::fenced_reply::FencedCaller,
     ssn: u64,
     reason: &'static [u8],
 ) -> ControlFlow<Turn, core::convert::Infallible> {
-    let _ = fence_win32k_handoff_caller(reason, pi, tid, ssn);
+    let pi = caller.pi;
+    let _ = fence_win32k_handoff_caller(reason, caller, ssn);
     procs[pi].faults = exit.faults;
     procs[pi].first = exit.first;
     procs[pi].ntfaults = exit.ntfaults;
@@ -307,6 +307,7 @@ pub(super) unsafe fn syscall(
         }
     };
     let current_tid = caller.tid;
+    let fenced_caller = event_runtime.fenced_caller();
     // Observe every authenticated Call before any later prelude or route can
     // park, reject, or retain it. An early exit is fenced as unobserved, so it
     // cannot become a fake gap or fill the bounded timing table.
@@ -595,7 +596,7 @@ pub(super) unsafe fn syscall(
                         "fenced callback changed its unused Reply reservation");
                     drop(wait_record_reservation);
                     return fence_uncertain_callback_completion(
-                        &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                        &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
                         lp.msg.m0, b"callback-page-restore-uncertain",
                     );
                 }
@@ -638,9 +639,21 @@ pub(super) unsafe fn syscall(
                         print_str(
                             b"[win32k-context] ERROR: callback completion could not publish Ps identity\n",
                         );
+                        if let win32k_glue::CompletedUserCallback::Completed { .. } = completion {
+                            // The provider dispatch finished; only this caller's Ps identity
+                            // is uncertain. Its thread stays blocked like a hung NT thread.
+                            let ssn = lp.msg.m0;
+                            return ControlFlow::Break(contain_fenced_caller(
+                                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                                procs, pfilled, filled_pages, fenced_caller, ssn,
+                                b"callback-context-publication-uncertain",
+                            ));
+                        }
+                        // A suspended provider wait has a pending continuation that no owner
+                        // would retain on this path.
                         return fence_uncertain_callback_completion(
-                            &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
-                            lp.msg.m0, b"callback-context-publication-uncertain",
+                            &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                            lp.msg.m0, b"callback-context-publication-uncertain-wait",
                         );
                     }
                     let staged_context = match completion {
@@ -682,7 +695,7 @@ pub(super) unsafe fn syscall(
                                         ) {
                                             return ControlFlow::Break(contain_fenced_caller(
                                                 &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                                procs, pfilled, filled_pages, pi, current_tid, dispatch_ssn,
+                                                procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
                                                 b"callback-zero-context-uncertain",
                                             ));
                                         }
@@ -690,7 +703,7 @@ pub(super) unsafe fn syscall(
                                     nt_user_callback::CompletedCallbackAction::Quarantine => {
                                         return ControlFlow::Break(contain_fenced_caller(
                                             &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                            procs, pfilled, filled_pages, pi, current_tid, dispatch_ssn,
+                                            procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
                                             b"callback-output-uncertain",
                                         ));
                                     }
@@ -708,7 +721,7 @@ pub(super) unsafe fn syscall(
                                     print_str(b"\n");
                                     return ControlFlow::Break(contain_fenced_caller(
                                         &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                        procs, pfilled, filled_pages, pi, current_tid, dispatch_ssn,
+                                        procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
                                         b"callback-arg-capture-uncertain",
                                     ));
                                 }
@@ -917,7 +930,7 @@ pub(super) unsafe fn syscall(
                     );
                     if !restarted {
                         return fence_uncertain_callback_completion(
-                            &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                            &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
                             lp.msg.m0, b"callback-restart-uncertain",
                         );
                     }
@@ -935,7 +948,7 @@ pub(super) unsafe fn syscall(
             }
             win32k_glue::UserCallbackReturnReadiness::Fenced => {
                 return fence_uncertain_callback_completion(
-                    &mut lp.exit, procs, pfilled, filled_pages, pi, current_tid,
+                    &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
                     lp.msg.m0, b"callback-page-readiness-fenced",
                 );
             }
