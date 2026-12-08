@@ -164,6 +164,58 @@ impl LoopState<'_> {
     }
 }
 
+/// An uncertain root-side effect leaves this caller with no answer NT could give (#382 S1).
+/// Fence its exact Reply into the handoff table and contain the caller: its thread stays
+/// blocked for good, like a hung NT thread, with the uncertain scope retained and never
+/// reused, while every other owner keeps being served. Only a refused fence, which leaves the
+/// Reply in root's slot, stops the loop, under the site's `reason`.
+#[track_caller]
+pub(super) unsafe fn contain_fenced_caller(
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    msg: &mut Message,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    filled_pages: &[u64; 512],
+    pi: usize,
+    tid: u64,
+    ssn: u64,
+    reason: &'static [u8],
+) -> Turn {
+    let fenced = fence_win32k_handoff_caller(reason, pi, tid, ssn);
+    procs[pi].faults = exit.faults;
+    procs[pi].first = exit.first;
+    procs[pi].ntfaults = exit.ntfaults;
+    pfilled[pi] = *filled_pages;
+    if !fenced {
+        exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        exit.stop_ssn = ssn;
+        exit.record(reason);
+        return Turn::Exit;
+    }
+    // Bounded by the fence table: each contained caller holds one of its slots for good.
+    print_str(b"[caller-contained] reason=");
+    print_str(reason);
+    print_str(b" pi/tid/ssn=");
+    print_u64(pi as u64);
+    print_str(b"/");
+    print_u64(tid);
+    print_str(b"/");
+    print_hex_u64(ssn);
+    print_str(b"\n");
+    let fault_ep = ingress.fault_ep;
+    let received = match receive(
+        ingress, nt_handler, exit, fault_ep,
+        || local().reply_main_slot.load(Ordering::Relaxed),
+    ) {
+        ControlFlow::Continue(message) => message,
+        ControlFlow::Break(turn) => return turn,
+    };
+    (msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3) = received;
+    Turn::Next
+}
+
 // ★ dbgk_forward_exception!(pi, record) — `DbgkForwardException` on the REAL fault path.
 //
 // Invoked at each site where this loop has CLASSIFIED an unrecoverable USER exception
@@ -370,15 +422,21 @@ pub(super) unsafe fn mark_wait_parked(
 }
 
 /// The root's ordinary Call deferrals, applied to an unexecuted Call that arrived while a turn
-/// is parked (#420, #382). Every other Call runs, as the ordinary loop would run it.
+/// is parked (#420, #382), and the held parent's own selected Receive child (#382 S2). Every
+/// other Call runs, as the ordinary loop would run it.
 pub(super) unsafe fn parked_turn_call(
     msg: &Message,
     turn: nt_driver_start::ParkedTurn,
 ) -> nt_driver_start::ParkedTurnCall {
-    let win32k_busy = crate::spawn_hosts::shared_ingress::owner::runtime::
-        is_win32k_native_call(msg.mi, msg.m0) && component_shared_publication_is_busy();
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let win32k_busy = runtime::is_win32k_native_call(msg.mi, msg.m0)
+        && component_shared_publication_is_busy();
+    let reply = local().reply_main_slot.load(Ordering::Relaxed);
+    let held_receive_child = runtime::receive_child_pending()
+        && hosted_ingress_binding(msg.badge)
+            .is_some_and(|binding| runtime::receive_child_is_current(binding, reply));
     nt_driver_start::parked_turn_call(
-        turn, win32k_busy, crate::writable_fs::volume_owner::owns_volume(),
+        turn, win32k_busy, crate::writable_fs::volume_owner::owns_volume(), held_receive_child,
     )
 }
 
@@ -440,26 +498,16 @@ pub(super) unsafe fn park_queued_callback_root_receive(
             }
         } else {
             let reply = local().reply_main_slot.load(Ordering::Relaxed);
-            let selected_child = crate::spawn_hosts::shared_ingress::owner::runtime::
-                receive_child_pending()
-                && hosted_ingress_binding(msg.badge).is_some_and(|binding|
+            // Any Call but the turn's own selected Receive child runs now, as under an
+            // AddDevice turn: a Call aimed at the parked provider is refused by that provider's
+            // own lane admission and waits in its row (#382).
+            let deferred = match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
+                nt_driver_start::ParkedTurnCall::Admit =>
+                    return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::QueuedCallback),
+                // Its ingress row delivers it again once that gate clears.
+                nt_driver_start::ParkedTurnCall::Defer =>
                     crate::spawn_hosts::shared_ingress::owner::runtime::
-                        receive_child_is_current(binding, reply));
-            // The selected Receive child belongs to its barrier, not to this turn. Any other
-            // Call runs now, as under an AddDevice turn: a Call aimed at the parked provider
-            // is refused by that provider's own lane admission and waits in its row (#382).
-            let deferred = if selected_child {
-                crate::spawn_hosts::shared_ingress::owner::runtime::
-                    defer_hosted_delivery_for_queued_callback(reply, msg.badge, &permit)
-            } else {
-                match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
-                    nt_driver_start::ParkedTurnCall::Admit =>
-                        return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::QueuedCallback),
-                    // Its ingress row delivers it again once that gate clears.
-                    nt_driver_start::ParkedTurnCall::Defer =>
-                        crate::spawn_hosts::shared_ingress::owner::runtime::
-                            defer_hosted_delivery(reply, msg.badge),
-                }
+                        defer_hosted_delivery_for_queued_callback(reply, msg.badge, &permit),
             };
             if deferred.is_err() {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -582,11 +630,13 @@ pub(super) unsafe fn wait_retained_settlement(
             }
             Delivery::None => {}
         }
-    } else if crate::driver_launch::unsettled_queued_callback() {
-        // A queued callback that cannot park here still owns its row, not the root's ingress:
-        // the Call delivered meanwhile runs or returns to its row, as under a parked turn (#382).
+    } else {
+        // A held settlement owner that cannot park here (a queued callback, a File pump or a
+        // CONNECT pump) still owns only its own row, not the root's ingress. The Call delivered
+        // meanwhile runs or returns to its row under that owner's policy (#382 S2); another
+        // receive over it would replace that physical delivery.
         use crate::spawn_hosts::shared_ingress::owner::runtime::{
-            current_unexecuted_hosted_delivery, defer_hosted_delivery,
+            current_unexecuted_hosted_delivery, defer_hosted_delivery_for_held_owner,
             CurrentUnexecutedHostedDelivery as Delivery,
         };
         let reply = local().reply_main_slot.load(Ordering::Relaxed);
@@ -595,14 +645,21 @@ pub(super) unsafe fn wait_retained_settlement(
             else { current_unexecuted_hosted_delivery(reply, msg.badge) };
         match delivery {
             Delivery::Exact => {
-                match parked_turn_call(msg, nt_driver_start::ParkedTurn::QueuedCallback) {
+                // A Retained settlement names its held owner; none is a refusal, not a receive.
+                let Some(permit) = ParkedRootHeldOwnerPermit::retained() else {
+                    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    exit.stop_ssn = 0;
+                    exit.record(b"retained-settlement-owner");
+                    return QueuedCallbackPark::Turn(Turn::Exit);
+                };
+                match parked_turn_call(msg, permit.owner()) {
                     nt_driver_start::ParkedTurnCall::Admit =>
-                        return QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::QueuedCallback),
+                        return QueuedCallbackPark::Admit(permit.owner()),
                     nt_driver_start::ParkedTurnCall::Defer => {
-                        if defer_hosted_delivery(reply, msg.badge).is_err() {
+                        if defer_hosted_delivery_for_held_owner(reply, msg.badge, &permit).is_err() {
                             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                             exit.stop_ssn = 0;
-                            exit.record(b"retained-queued-callback-ingress-defer");
+                            exit.record(b"retained-settlement-ingress-defer");
                             return QueuedCallbackPark::Turn(Turn::Exit);
                         }
                         *root_event_consumed = true;
@@ -613,7 +670,7 @@ pub(super) unsafe fn wait_retained_settlement(
             Delivery::ChangedReply | Delivery::Refused => {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 exit.stop_ssn = 0;
-                exit.record(b"retained-queued-callback-ingress-owner");
+                exit.record(b"retained-settlement-ingress-owner");
                 return QueuedCallbackPark::Turn(Turn::Exit);
             }
         }

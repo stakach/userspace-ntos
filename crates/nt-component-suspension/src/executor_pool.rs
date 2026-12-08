@@ -165,6 +165,29 @@ pub fn stack_high_water(words: &[u64]) -> usize {
     }
 }
 
+/// The high-water a pool slot last reported. A receipt is due on the first observation and
+/// whenever the slot's high-water rises past the last one reported, so a deeper turn is never
+/// hidden behind an earlier, shallower receipt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StackHighWaterReport {
+    reported: Option<usize>,
+}
+
+impl StackHighWaterReport {
+    pub const fn new() -> Self {
+        Self { reported: None }
+    }
+
+    /// The high-water to report now, if a receipt is due.
+    pub fn observe(&mut self, high_water: usize) -> Option<usize> {
+        if self.reported.is_some_and(|reported| high_water <= reported) {
+            return None;
+        }
+        self.reported = Some(high_water);
+        Some(high_water)
+    }
+}
+
 #[cfg(test)]
 #[path = "executor_pool_tests.rs"]
 mod tests;

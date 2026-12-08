@@ -8775,6 +8775,7 @@ pub(crate) unsafe fn root_work_ready_now(
                 (disposition == nt_driver_start::ParkedAddDeviceDisposition::RunChild)
                     .then_some(bits)),
         deferred_start: parked_turns::deferred_start_ready().then_some(0),
+        queued_settlement: queued_settlement_ready(),
     }
 }
 
@@ -15562,6 +15563,42 @@ unsafe fn service_parked_add_device_notification(
     Ok(())
 }
 
+/// The innermost settlement owner that still holds a physical parent and its Reply (#382 S2):
+/// a queued callback, then a Hook or generic File pump, then a port CONNECT pump. Each is the
+/// child of the next, so the first one found is the owner the root's progress waits on.
+pub(crate) unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
+    use nt_driver_start::ParkedTurn as Owner;
+    if crate::driver_launch::unsettled_queued_callback() {
+        Some(Owner::QueuedCallback)
+    } else if crate::driver_launch::generic_file_pump_unsettled()
+        || crate::driver_launch::hook_source_unsettled()
+    {
+        Some(Owner::FilePump)
+    } else if crate::driver_launch::unsettled_suspended_connect_pump() {
+        Some(Owner::ConnectPump)
+    } else {
+        None
+    }
+}
+
+/// Proof that a held settlement owner of one kind still holds the root (#382 S2). It is checked
+/// again at the deferral, so a Call returns to its row only while that owner is held.
+pub(crate) struct ParkedRootHeldOwnerPermit(nt_driver_start::ParkedTurn);
+
+impl ParkedRootHeldOwnerPermit {
+    pub(crate) unsafe fn retained() -> Option<Self> {
+        held_settlement_owner().map(Self)
+    }
+
+    pub(crate) fn owner(&self) -> nt_driver_start::ParkedTurn {
+        self.0
+    }
+
+    pub(crate) unsafe fn is_exact(&self) -> bool {
+        held_settlement_owner() == Some(self.0)
+    }
+}
+
 /// Proof that the newest physical queue callback still needs a local child or a certified
 /// no-effects restore retry. The selector includes queue generation and physical Reply identity;
 /// it is reselected at every park because the Reply can be refreshed within one generation.
@@ -16373,20 +16410,40 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     }
 }
 
+/// Queued-callback settlements that spent their budget on progress (#700).
+static QUEUED_SETTLEMENT_BUDGETS_SPENT: AtomicU64 = AtomicU64::new(0);
+/// The last queued-callback settlement spent its budget with work left.
+static QUEUED_SETTLEMENT_WORK_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// The work a spent settlement budget left, identified by the count of spent budgets. It is
+/// ready now: no native completion follows it, only the root's next pass (#700).
+fn queued_settlement_ready() -> Option<u64> {
+    QUEUED_SETTLEMENT_WORK_LEFT.load(Ordering::Acquire)
+        .then(|| QUEUED_SETTLEMENT_BUDGETS_SPENT.load(Ordering::Acquire))
+}
+
 /// A queue-only pass is used before ordinary CONNECT/Hook redrives. It does not inspect an
 /// unrelated Hook source that can only finish after its own parent has resumed.
+///
+/// A pass that spends its whole budget on progress still has work left. It returns `Retained`
+/// so its callers wait in the root's receive, but that work is reported ready now
+/// ([`root_work_ready_now`]): the receive polls once per spent budget and the next pass settles
+/// on, instead of blocking as though an owner awaited its own completion (#700).
 unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
     for _ in 0..512 {
-        match settle_queued_callback_turn() {
+        let settlement = match settle_queued_callback_turn() {
             FilePumpTurn::Progressed => continue,
-            FilePumpTurn::Settled => return ConnectPumpSettlement::Settled,
-            FilePumpTurn::AwaitingLocalChild =>
-                return ConnectPumpSettlement::AwaitingLocalChild,
-            FilePumpTurn::RetryableRestore => return ConnectPumpSettlement::RetryableRestore,
-            FilePumpTurn::Retained => return ConnectPumpSettlement::Retained,
-            FilePumpTurn::Blocked => return ConnectPumpSettlement::Blocked,
-        }
+            FilePumpTurn::Settled => ConnectPumpSettlement::Settled,
+            FilePumpTurn::AwaitingLocalChild => ConnectPumpSettlement::AwaitingLocalChild,
+            FilePumpTurn::RetryableRestore => ConnectPumpSettlement::RetryableRestore,
+            FilePumpTurn::Retained => ConnectPumpSettlement::Retained,
+            FilePumpTurn::Blocked => ConnectPumpSettlement::Blocked,
+        };
+        QUEUED_SETTLEMENT_WORK_LEFT.store(false, Ordering::Release);
+        return settlement;
     }
+    QUEUED_SETTLEMENT_BUDGETS_SPENT.fetch_add(1, Ordering::AcqRel);
+    QUEUED_SETTLEMENT_WORK_LEFT.store(true, Ordering::Release);
     ConnectPumpSettlement::Retained
 }
 

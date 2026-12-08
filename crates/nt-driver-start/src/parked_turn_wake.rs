@@ -85,6 +85,8 @@ pub enum WakeSource {
     DeferredStart,
     /// An input of a CONNECT pump's empty child decision changed.
     LocalChild,
+    /// The queued-callback settlement spent its budget on progress with work left (#700).
+    QueuedSettlement,
 }
 
 impl WakeSource {
@@ -101,6 +103,7 @@ impl WakeSource {
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
             Self::LocalChild => b"local-child",
+            Self::QueuedSettlement => b"queued-settlement",
         }
     }
 }
@@ -118,6 +121,9 @@ pub struct ReadyNow {
     pub add_device_child: Option<u64>,
     /// A START deferred behind a released AddDevice turn.
     pub deferred_start: Option<u64>,
+    /// The queued-callback settlement spent its budget with work left: the count of spent
+    /// budgets. Each needs a full budget of progress, so a refusal never changes it (#700).
+    pub queued_settlement: Option<u64>,
 }
 
 impl ReadyNow {
@@ -127,6 +133,7 @@ impl ReadyNow {
         nested_runner: None,
         add_device_child: None,
         deferred_start: None,
+        queued_settlement: None,
     };
 
     /// The first kind of ready work, if any.
@@ -139,6 +146,8 @@ impl ReadyNow {
             Some(WakeSource::AddDeviceChild)
         } else if self.deferred_start.is_some() {
             Some(WakeSource::DeferredStart)
+        } else if self.queued_settlement.is_some() {
+            Some(WakeSource::QueuedSettlement)
         } else {
             None
         }
@@ -286,6 +295,12 @@ pub enum ParkedWait {
     /// That work completes with no root event, and the owner runs only at its own deadline
     /// (#656).
     OwnerDeadline,
+    /// A held parent returned the current Call, its own selected Receive child, to its ingress
+    /// row (#382 S2). No settlement runs that child: while a Receive child is pending, the
+    /// root's pass skips every settlement and admits only that child. The very next receive
+    /// re-imports it from its row, ahead of any native arrival, so that receive is its wake.
+    /// Withholding it until other progress moves would leave it no wake at all.
+    DeferredChild,
 }
 
 /// The lifecycle states of a parked turn.
@@ -325,7 +340,8 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             | ParkedWait::Irq
             | ParkedWait::RetainedOwner
             | ParkedWait::RestoreRetry
-            | ParkedWait::ParentRetry,
+            | ParkedWait::ParentRetry
+            | ParkedWait::DeferredChild,
         ) => Some(TurnWake::Endpoint),
         ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
             Some(TurnWake::Epoch(WakeSource::LocalChild))

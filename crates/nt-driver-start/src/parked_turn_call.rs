@@ -5,15 +5,20 @@
 //! running. That includes the driver a nested child targets, which may need the root to
 //! service its own Calls before it can admit that child. A parked parent's physical hold is
 //! its own Reply, its leased bank pages and its lane. A Call from another lane touches none of
-//! these, so the turn admits it. It defers only what the root defers for every Call.
+//! these, so the turn admits it. It defers only what the root defers for every Call, and the
+//! held parent's own selected Receive child.
 
-/// The root turn that is parked while the Call arrived.
+/// The root turn, or the held settlement owner, that is parked while the Call arrived.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParkedTurn {
     /// A devnode's AddDevice awaits a nested child.
     AddDevice,
     /// A queued work-item callback awaits a nested child or a restore.
     QueuedCallback,
+    /// A port CONNECT pump holds its provider parent and Reply (#382 S2).
+    ConnectPump,
+    /// A Hook or generic File pump holds its File owner's physical command (#382 S2).
+    FilePump,
 }
 
 /// What a parked turn does with an unexecuted Call it received.
@@ -27,21 +32,26 @@ pub enum ParkedTurnCall {
 
 /// `win32k_publication_busy`: a win32k Call while the shared publication is being settled.
 /// `journal_owns_volume`: the registry journal owns the mounted volume.
+/// `held_receive_child`: the Call is the selected Receive child of a held parent.
 ///
-/// Both turn kinds hold only their own Reply, banks and lane, so neither defers more than the
-/// root does for every Call. A queued callback's provider lane refuses a Call aimed at it
-/// through its own lane admission, not through this policy (#382).
+/// Every kind holds only its own Reply, banks and lane, so none defers an unrelated Call more
+/// than the root does for every Call. A Call aimed at the held provider is refused by that
+/// provider's own lane admission (`LaneNotIdle`) with no effect, not by this policy.
+///
+/// A held queued callback, CONNECT pump or File pump returns its selected Receive child to
+/// its row as a handback: no settlement runs that child. The root's very next receive
+/// re-imports it, and the next pass, which skips every settlement while a Receive child is
+/// pending, admits it alone. An AddDevice turn admits its child directly (#420).
 pub const fn parked_turn_call(
     turn: ParkedTurn,
     win32k_publication_busy: bool,
     journal_owns_volume: bool,
+    held_receive_child: bool,
 ) -> ParkedTurnCall {
-    match turn {
-        ParkedTurn::AddDevice | ParkedTurn::QueuedCallback
-            if win32k_publication_busy || journal_owns_volume =>
-        {
-            ParkedTurnCall::Defer
-        }
-        ParkedTurn::AddDevice | ParkedTurn::QueuedCallback => ParkedTurnCall::Admit,
+    let settlement_child = held_receive_child && !matches!(turn, ParkedTurn::AddDevice);
+    if settlement_child || win32k_publication_busy || journal_owns_volume {
+        ParkedTurnCall::Defer
+    } else {
+        ParkedTurnCall::Admit
     }
 }
