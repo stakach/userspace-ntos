@@ -24,8 +24,8 @@ const SITES: [(&str, &str); 6] = [
     ("syscall", "callback-arg-capture-uncertain"),
 ];
 
-/// One `impl` method, from its doc comment and attributes to its closing brace.
-fn method(source: &str, declaration: &str) -> String {
+/// One item, from its doc comment and attributes to its closing brace.
+fn item(source: &str, declaration: &str) -> String {
     let found = source
         .find(declaration)
         .unwrap_or_else(|| panic!("`{declaration}`"));
@@ -37,7 +37,7 @@ fn method(source: &str, declaration: &str) -> String {
         }
         start = above + 1;
     }
-    let end = source[start..].find("\n    }\n").expect("end of method") + start + 7;
+    let end = source[start..].find("\n}\n").expect("end of item") + start + 3;
     source[start..end].replace("pub(super) ", "pub(crate) ")
 }
 
@@ -82,8 +82,8 @@ fn every_contained_site_decides_by_its_fence_and_never_ignores_it() {
 
 #[test]
 fn a_fenced_caller_is_contained_and_only_a_refused_fence_stops_the_loop() {
-    let helper = method(FLOW, "    pub(super) unsafe fn contain_fenced_caller(");
-    let fixture = format!("{SUPPORT}\nimpl LoopState {{\n{helper}\n}}\n{CASES}");
+    let helper = item(FLOW, "pub(super) unsafe fn contain_fenced_caller(");
+    let fixture = format!("{SUPPORT}\n{helper}\n{CASES}");
     let directory = std::env::temp_dir().join(format!(
         "nt-fenced-caller-containment-{}-{}",
         std::process::id(),
@@ -235,7 +235,7 @@ pub struct Message {
 pub struct LoopState {
     pub exit: LoopExit,
     pub ingress: Ingress,
-    pub handler: *mut ExecNtHandler,
+    pub handler: &'static mut ExecNtHandler,
     pub msg: Message,
 }
 
@@ -279,7 +279,7 @@ mod cases {
         let (mut lp, mut procs, mut pfilled) = world(true);
         let filled = [6u64; 512];
         let turn = unsafe {
-            lp.contain_fenced_caller(&mut procs, &mut pfilled, &filled, 1, 0x2a, 0x1234,
+            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, 1, 0x2a, 0x1234,
                 b"win32k-arg-capture-retained")
         };
         assert_eq!(turn, Turn::Next);
@@ -303,7 +303,7 @@ mod cases {
         let (mut lp, mut procs, mut pfilled) = world(false);
         let filled = [6u64; 512];
         let turn = unsafe {
-            lp.contain_fenced_caller(&mut procs, &mut pfilled, &filled, 1, 0x2a, 0x1234,
+            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, 1, 0x2a, 0x1234,
                 b"callback-output-uncertain")
         };
         assert_eq!(turn, Turn::Exit);

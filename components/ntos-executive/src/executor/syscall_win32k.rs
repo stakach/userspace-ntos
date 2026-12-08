@@ -7,6 +7,7 @@
 //! `Break(Turn::Exit)`, the end of a turn a `Break(Turn::Next)`, and the flow macros are
 //! direct calls.
 
+use super::loop_flow::contain_fenced_caller;
 use super::loop_receive::receive;
 use super::*;
 use crate::executor::local;
@@ -4020,7 +4021,8 @@ pub(super) unsafe fn syscall_win32k_route(
             // Any uncertain scope or stale physical ticket retains the Reply: the provider
             // never saw the request, and the caller is contained with those scopes held.
             let ssn = lp.msg.m0;
-            return ControlFlow::Break(lp.contain_fenced_caller(
+            return ControlFlow::Break(contain_fenced_caller(
+                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
                 procs, pfilled, filled_pages, pi, current_tid, ssn,
                 b"win32k-preentry-busy-retained",
             ));
@@ -4897,7 +4899,8 @@ pub(super) unsafe fn syscall_win32k_route(
         // The dispatch returned; only its class copy-back is uncertain. The caller is
         // contained with the uncertain output scope held.
         let ssn = lp.msg.m0;
-        return ControlFlow::Break(lp.contain_fenced_caller(
+        return ControlFlow::Break(contain_fenced_caller(
+            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
             procs, pfilled, filled_pages, pi, current_tid, ssn, b"win32k-class-output-retained",
         ));
     }
@@ -4970,7 +4973,8 @@ pub(super) unsafe fn syscall_win32k_route(
             // The provider may still own a captured input or an output write. Keep the
             // capture row and contain this caller rather than report success.
             let ssn = lp.msg.m0;
-            return ControlFlow::Break(lp.contain_fenced_caller(
+            return ControlFlow::Break(contain_fenced_caller(
+                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
                 procs, pfilled, filled_pages, pi, current_tid, ssn,
                 b"win32k-arg-capture-retained",
             ));

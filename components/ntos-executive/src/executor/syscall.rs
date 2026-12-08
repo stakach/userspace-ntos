@@ -678,14 +678,16 @@ pub(super) unsafe fn syscall(
                                         if !win32k_glue::complete_staged_user_callback_context(
                                             callback_context, 0,
                                         ) {
-                                            return ControlFlow::Break(lp.contain_fenced_caller(
+                                            return ControlFlow::Break(contain_fenced_caller(
+                                                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
                                                 procs, pfilled, filled_pages, pi, current_tid, dispatch_ssn,
                                                 b"callback-zero-context-uncertain",
                                             ));
                                         }
                                     }
                                     nt_user_callback::CompletedCallbackAction::Quarantine => {
-                                        return ControlFlow::Break(lp.contain_fenced_caller(
+                                        return ControlFlow::Break(contain_fenced_caller(
+                                            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
                                             procs, pfilled, filled_pages, pi, current_tid, dispatch_ssn,
                                             b"callback-output-uncertain",
                                         ));
@@ -702,7 +704,8 @@ pub(super) unsafe fn syscall(
                                     print_str(b"/");
                                     print_u64(error as u64);
                                     print_str(b"\n");
-                                    return ControlFlow::Break(lp.contain_fenced_caller(
+                                    return ControlFlow::Break(contain_fenced_caller(
+                                        &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
                                         procs, pfilled, filled_pages, pi, current_tid, dispatch_ssn,
                                         b"callback-arg-capture-uncertain",
                                     ));
