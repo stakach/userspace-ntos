@@ -1,0 +1,162 @@
+//! A Hook File row the root can never drive again is blocked for good: its pump, IRP and Reply
+//! stay in the row and nothing completes synthetically (#382 S3b). Such a row must still fence
+//! every older row it is nested above, but it must not own the root: counted as unsettled, it
+//! would park the root on it forever. Compile the production row predicates against controlled
+//! rows.
+
+use std::process::Command;
+
+const OWNERS: &str = include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
+
+struct FixtureDirectory(std::path::PathBuf);
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn between(start: &str, end: &str) -> &'static str {
+    let tail = OWNERS
+        .split_once(start)
+        .unwrap_or_else(|| panic!("missing {start}"))
+        .1;
+    tail.split_once(end)
+        .unwrap_or_else(|| panic!("missing {end}"))
+        .0
+}
+
+fn run_fixture(name: &str, source: String) {
+    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+        "nt-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let input = directory.0.join("fixture.rs");
+    let binary = directory.0.join("fixture-tests");
+    std::fs::write(&input, source).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{name} fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&binary)
+        .arg("--test-threads=1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{name} regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn a_blocked_hook_file_row_fences_older_rows_but_does_not_own_the_root() {
+    let predicates = between(
+        "\nfn pump_occupies(",
+        "\n/// Claim the most recently created ready File child.",
+    )
+    .replace("\nfn ", "\npub(super) fn ");
+    run_fixture(
+        "file-pump-quarantine",
+        format!(
+            "{ROWS}\nmod native {{\nuse super::*;\npub(super) fn pump_occupies({predicates}\n}}\n\
+             use native::*;\n{ROW_CASES}"
+        ),
+    );
+}
+
+#[test]
+fn a_queued_callback_waits_below_every_occupied_file_row_quarantined_or_not() {
+    const QUEUE: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
+    let resume = QUEUE
+        .split_once("pub(crate) unsafe fn resume_queued_callback_after_file_settlement(")
+        .expect("queued callback resume")
+        .1
+        .split_once("QueuedCallbackProgress::InnerFilePending")
+        .expect("inner File fence")
+        .0;
+    assert!(
+        resume.contains("generic_file_pump_fences_after(floor)")
+            && !resume.contains("generic_file_pump_unsettled_after"),
+        "the callback's nesting fence must count a quarantined File row above its floor"
+    );
+}
+
+const ROWS: &str = r#"
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Flight { Dispatch, PumpSuspended, PumpReturned, Idle, Blocked }
+struct Row { id: u64, hook_pump: Option<u64>, flight: Flight }
+static mut ROWS: Vec<Row> = Vec::new();
+static ORPHANED: AtomicBool = AtomicBool::new(false);
+fn rows() -> &'static mut Vec<Row> { unsafe { &mut *std::ptr::addr_of_mut!(ROWS) } }
+fn generic_orphan_after(_: u64) -> bool { ORPHANED.load(Ordering::SeqCst) }
+fn hook(id: u64, flight: Flight) -> Row { Row { id, hook_pump: Some(id + 100), flight } }
+fn reset(next: Vec<Row>) {
+    *rows() = next;
+    ORPHANED.store(false, Ordering::SeqCst);
+}
+"#;
+
+const ROW_CASES: &str = r#"
+#[test]
+fn a_lone_blocked_row_leaves_the_root_settled() {
+    reset(vec![hook(27, Flight::Blocked)]);
+    assert!(!generic_file_pump_unsettled_after(0),
+        "a quarantined row the root can never drive must not park the root on it");
+}
+
+#[test]
+fn a_blocked_row_still_fences_the_older_row_it_is_nested_above() {
+    reset(vec![hook(27, Flight::PumpSuspended), hook(28, Flight::Blocked)]);
+    assert!(newer_pump_fences(27), "the older parent must not resume past its blocked child");
+    assert!(!newer_pump_fences(28));
+    assert!(generic_file_pump_unsettled_after(0), "the fenced older parent still owns the root");
+    assert!(!generic_file_pump_unsettled_after(27),
+        "above the parent only the quarantined row remains");
+}
+
+#[test]
+fn a_blocked_row_fences_a_queued_callback_floor_below_it() {
+    reset(vec![hook(28, Flight::Blocked)]);
+    assert!(generic_file_pump_fences_after(27),
+        "a callback older than the quarantined row stays nested below it");
+    assert!(!generic_file_pump_fences_after(28));
+}
+
+#[test]
+fn live_pump_rows_and_orphans_still_own_the_root() {
+    for flight in [Flight::PumpSuspended, Flight::PumpReturned] {
+        reset(vec![hook(27, flight)]);
+        assert!(generic_file_pump_unsettled_after(0), "{flight:?}");
+        assert!(!generic_file_pump_unsettled_after(27), "{flight:?}");
+    }
+    reset(vec![]);
+    ORPHANED.store(true, Ordering::SeqCst);
+    assert!(generic_file_pump_unsettled_after(0));
+}
+
+#[test]
+fn rows_outside_the_pump_stack_neither_fence_nor_own_the_root() {
+    reset(vec![hook(27, Flight::Dispatch), hook(28, Flight::Idle),
+        Row { id: 29, hook_pump: None, flight: Flight::Blocked }]);
+    assert!(!newer_pump_fences(0));
+    assert!(!generic_file_pump_unsettled_after(0));
+}
+"#;

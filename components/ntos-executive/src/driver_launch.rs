@@ -79568,6 +79568,10 @@ pub(crate) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
     hosted_file_owners::generic_file_pump_unsettled_after(floor)
 }
 
+pub(crate) fn generic_file_pump_fences_after(floor: u64) -> bool {
+    hosted_file_owners::generic_file_pump_fences_after(floor)
+}
+
 pub(crate) fn claim_suspended_generic_file_pump_after(
     floor: u64,
 ) -> Option<hosted_file_owners::GenericFilePumpSelector> {

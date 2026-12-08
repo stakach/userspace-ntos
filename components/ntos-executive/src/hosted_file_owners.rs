@@ -1521,7 +1521,20 @@ fn newer_pump_fences(id: u64) -> bool {
     generic_orphan_after(id) || rows().iter().any(|inner| inner.id > id && pump_occupies(inner))
 }
 
+/// An occupied row the root can still drive owns the root until it settles. A blocked row is
+/// quarantined: it keeps its pump, IRP and Reply for good, so it fences only older rows.
+fn pump_owns_root(owner: &Row) -> bool {
+    pump_occupies(owner) && owner.flight != Flight::Blocked
+}
+
 pub(super) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
+    generic_orphan_after(floor)
+        || rows().iter().any(|owner| owner.id > floor && pump_owns_root(owner))
+}
+
+/// Every occupied row created above a queued callback's File floor, quarantined or not, is
+/// nested above that callback.
+pub(super) fn generic_file_pump_fences_after(floor: u64) -> bool {
     newer_pump_fences(floor)
 }
 

@@ -1006,7 +1006,7 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
             .is_some_and(component_scheduler::HostedPumpRestore::retryable_continuation);
         (row.file_floor, row.child_step.is_some(), retry)
     };
-    if crate::driver_launch::generic_file_pump_unsettled_after(floor) {
+    if crate::driver_launch::generic_file_pump_fences_after(floor) {
         return QueuedCallbackProgress::InnerFilePending;
     }
     if retry && has_step { return QueuedCallbackProgress::Blocked; }

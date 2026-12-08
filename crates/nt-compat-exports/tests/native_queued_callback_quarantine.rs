@@ -413,7 +413,7 @@ unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
 
 pub mod driver_launch {
     pub(crate) use super::*;
-    pub(crate) unsafe fn generic_file_pump_unsettled_after(_: u64) -> bool { false }
+    pub(crate) unsafe fn generic_file_pump_fences_after(_: u64) -> bool { false }
     pub(crate) struct IoManager;
     impl IoManager {
         pub(crate) fn completion_sequence(&self) -> u64 { 0 }
