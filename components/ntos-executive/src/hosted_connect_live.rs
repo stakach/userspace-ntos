@@ -35,9 +35,63 @@ struct Work {
     sequence: I8042ConnectHookSequence,
     caller: nt_process::native_handle::NativeHandleCaller,
     provider_entered: bool,
-    blocked: bool,
+    /// Why the row stopped, set only by [`block_work`]. Every selector skips a blocked row.
+    block: Option<WorkBlock>,
     source_acknowledged: bool,
     port_acknowledged: bool,
+}
+
+/// Why a CONNECT Work row stopped (#382 S3c). Only a reply-unconfirmed row can resume: its
+/// exact source arm reconciles the Reply. Every other block keeps the row's owners for good.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkBlock {
+    /// The port pump stopped with an uncertain handoff and keeps every owner.
+    PumpQuarantined,
+    /// The Pending source reply was not confirmed; the source arm reconciles it.
+    ReplyUnconfirmed,
+    /// The retained class source failed validation before provider entry.
+    SourceInvalid,
+    /// The source refused its entry into the provider projection.
+    EntryRefused,
+    /// The reverse owner refused provider entry.
+    ProviderEntryRefused,
+    /// The source terminal's completion preparation is uncertain.
+    PreparationUncertain,
+}
+
+impl WorkBlock {
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::PumpQuarantined => b"pump-quarantined",
+            Self::ReplyUnconfirmed => b"reply-unconfirmed",
+            Self::SourceInvalid => b"source-invalid",
+            Self::EntryRefused => b"entry-refused",
+            Self::ProviderEntryRefused => b"provider-entry-refused",
+            Self::PreparationUncertain => b"preparation-uncertain",
+        }
+    }
+}
+
+/// The one transition into a blocked Work row. A reconcilable reply-unconfirmed block never
+/// replaces a permanent one.
+fn block_work(work: &mut Work, cause: WorkBlock) {
+    if work.block.is_some_and(|held| held != WorkBlock::ReplyUnconfirmed) {
+        return;
+    }
+    work.block = Some(cause);
+    trace_work_blocked(work, cause);
+}
+
+fn trace_work_blocked(work: &Work, cause: WorkBlock) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    print_str(b"[connect-work-blocked] irp=");
+    print_hex64(work.source.source_irp_address());
+    print_str(b" owner=");
+    print_u64(work.reverse_owner_id);
+    print_str(b" cause=");
+    print_str(cause.name());
+    print_str(b"\n");
 }
 
 static mut WORK: Vec<Option<Box<Work>>> = Vec::new();
@@ -124,14 +178,14 @@ pub(super) unsafe fn parked_source_channel(ch: &crate::spawn_hosts::PumpChannel)
         return false;
     };
     rows().iter_mut().flatten().any(|work| {
-        let state = u64::from(work.blocked)
+        let state = u64::from(work.blocked())
             | (u64::from(work.provider_entered) << 1)
             | (u64::from(work.source_acknowledged) << 2)
             | (u64::from(work.source.source_pin_owned()) << 3)
             | (u64::from(ch.physical_domain == Some(work.class_domain)) << 4)
             | (u64::from(instance(work.class_instance).is_some_and(|inst| inst.pml4 == ch.pml4)) << 5);
         trace_parked_connect_gate(3, ch.tcb, state);
-        if work.blocked || work.provider_entered || work.source_acknowledged
+        if work.blocked() || work.provider_entered || work.source_acknowledged
             || !work.source.source_pin_owned() || ch.physical_domain != Some(work.class_domain)
             || instance(work.class_instance).is_none_or(|inst| inst.pml4 != ch.pml4)
         {
@@ -186,7 +240,7 @@ pub(super) unsafe fn with_hook_sequence<R>(
 ) -> Option<R> {
     let work = rows().iter_mut().flatten().find(|work| {
         work.reverse_owner_id == reverse_owner_id && work.provider_entered
-            && !work.blocked && !work.source_acknowledged && !work.port_acknowledged
+            && !work.blocked() && !work.source_acknowledged && !work.port_acknowledged
             && work.source.source_pin_owned()
     })?;
     let forward = work.source.forward()?;
@@ -495,7 +549,7 @@ impl ConnectSubmit {
             sequence,
             caller,
             provider_entered: false,
-            blocked: false,
+            block: None,
             source_acknowledged: false,
             port_acknowledged: false,
         });
@@ -593,7 +647,7 @@ unsafe fn arm(
     if status == 0 {
         // A failed wake can still consume the Reply. This exact source arm reconciles its
         // acknowledgement without a second wake or provider dispatch.
-        work.blocked = false;
+        work.block = None;
     }
     Some((status, false))
 }
@@ -646,7 +700,7 @@ pub(super) fn claim_suspended_port_connect_pump() -> Option<PortConnectPumpSelec
     }
     rows().iter_mut().enumerate().find_map(|(row_index, slot)| {
         let work = slot.as_deref_mut()?;
-        if work.blocked || work.port_acknowledged || !work.provider_entered
+        if work.blocked() || work.port_acknowledged || !work.provider_entered
             || !work.source.source_pin_owned()
         {
             return None;
@@ -670,7 +724,7 @@ pub(super) fn recorded_suspended_connect_pump() -> Option<PortConnectPumpSelecto
     }
     rows().iter().enumerate().find_map(|(row_index, slot)| {
         let work = slot.as_deref()?;
-        if work.blocked || work.port_acknowledged || !work.source.source_pin_owned() {
+        if work.blocked() || work.port_acknowledged || !work.source.source_pin_owned() {
             return None;
         }
         let (irp_id, key) = work.port.recorded_pump_selector()?;
@@ -708,12 +762,12 @@ pub(crate) enum PortConnectPumpProgress {
 /// does not run another child or reissue the original provider entry.
 pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress {
     for work in rows().iter_mut().flatten() {
-        if work.blocked || work.port.restore_retryable_selector().is_none() {
+        if work.blocked() || work.port.restore_retryable_selector().is_none() {
             continue;
         }
         let phase = work.port.resume_pump_after_child();
         let observed = observe_port_dispatch_result(work, Ok(phase));
-        if work.blocked { return PortConnectPumpProgress::Blocked; }
+        if work.blocked() { return PortConnectPumpProgress::Blocked; }
         return match phase {
             hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
                 PortConnectPumpProgress::Yielded,
@@ -777,7 +831,7 @@ pub(super) unsafe fn redrive_recorded_connect_pump(
     }
     let phase = work.port.resume_pump_after_child();
     let observed = observe_port_dispatch_result(work, Ok(phase));
-    if work.blocked { return PortConnectPumpProgress::Blocked; }
+    if work.blocked() { return PortConnectPumpProgress::Blocked; }
     match phase {
         hosted_input_connect_dispatch::PortConnectPhase::PumpSuspended(_, _) =>
             PortConnectPumpProgress::Yielded,
@@ -803,7 +857,7 @@ unsafe fn observe_port_dispatch_result(
         Ok(ConnectPumpOccupancy::Suspended | ConnectPumpOccupancy::Claimed
             | ConnectPumpOccupancy::RestoreRetry) => return false,
         Ok(ConnectPumpOccupancy::Quarantined) => {
-            work.blocked = true;
+            block_work(work, WorkBlock::PumpQuarantined);
             return false;
         }
         Ok(ConnectPumpOccupancy::Absent) | Err(_) => {}
@@ -843,9 +897,9 @@ unsafe fn observe_port_dispatch_result(
     let replied = work.source.origin_mut().reply_dispatch(
         HostedForwardDispatchReply::Pending, false);
     trace_connect_live(10, work.source.source_irp_address(),
-        u64::from(replied), u64::from(work.blocked));
+        u64::from(replied), u64::from(work.blocked()));
     if !replied {
-        work.blocked = true;
+        block_work(work, WorkBlock::ReplyUnconfirmed);
     }
     true
 }
@@ -868,7 +922,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
             Some(work) => work as *mut Work,
             None => continue,
         };
-        if (*work_ptr).port_acknowledged || (*work_ptr).blocked
+        if (*work_ptr).port_acknowledged || (*work_ptr).blocked()
             || (mode == RedriveMode::NestedReady && !(*work_ptr).nested_ready())
             || (mode == RedriveMode::EnteredCompletion
                 && (!(*work_ptr).provider_entered
@@ -938,7 +992,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
                 continue;
             };
             if work.source.validate_source().is_err() {
-                work.blocked = true;
+                block_work(work, WorkBlock::SourceInvalid);
                 hosted_class_callback_thunk::block(work.port_thunk().cookie);
                 hosted_reverse_class_projection::block_uncertain(work.reverse_owner_id);
                 continue;
@@ -954,14 +1008,14 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
                 continue;
             }
             if work.source.enter(projection).is_err() {
-                work.blocked = true;
+                block_work(work, WorkBlock::EntryRefused);
                 hosted_class_callback_thunk::block(work.port_thunk().cookie);
                 hosted_reverse_class_projection::block_uncertain(work.reverse_owner_id);
                 continue;
             }
             if hosted_reverse_class_projection::begin_provider_entry(work.reverse_owner_id)
                 .is_err() {
-                work.blocked = true;
+                block_work(work, WorkBlock::ProviderEntryRefused);
                 hosted_class_callback_thunk::block(work.port_thunk().cookie);
                 hosted_reverse_class_projection::block_uncertain(work.reverse_owner_id);
                 continue;
@@ -981,7 +1035,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
                 (*work_ptr).source.source_irp_address());
             let work = &mut *work_ptr;
             let _ = observe_port_dispatch_result(work, phase);
-            if work.blocked { return false; }
+            if work.blocked() { return false; }
             trace_connect_redrive(3, mode == RedriveMode::NestedReady,
                 work.source.source_irp_address());
             trace_connect_redrive(4, mode == RedriveMode::NestedReady,
@@ -1012,7 +1066,7 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
             let source_before = work.source.terminal_progress();
             work.source_acknowledged = work.source.complete_terminal();
             if work.source.origin().preparation_uncertain() {
-                work.blocked = true;
+                block_work(work, WorkBlock::PreparationUncertain);
                 return false;
             }
             advanced |= work.source.terminal_progress() != source_before;
@@ -1077,6 +1131,10 @@ pub(super) unsafe fn redrive_nested_ready() -> bool {
 }
 
 impl Work {
+    const fn blocked(&self) -> bool {
+        self.block.is_some()
+    }
+
     fn entered_nested_step_ready(&self) -> bool {
         if !self.source.origin().armed() { return false; }
         if self.source.terminal_status().is_some() {
@@ -1111,7 +1169,7 @@ impl Work {
         if self.port.phase().occupancy().occupies_lane() {
             return false;
         }
-        let active = !self.blocked && !self.port_acknowledged;
+        let active = !self.blocked() && !self.port_acknowledged;
         let source_admissible = active && !self.provider_entered
             && unsafe { self.source.nested_preparation_ready() };
         nt_io_manager::source_completion_preparation::nested_connect_ready(
