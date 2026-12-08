@@ -15115,7 +15115,7 @@ unsafe fn running_lane_gate(
     handler: &mut ExecNtHandler,
     turns: &mut ParkedTurns,
     prerequisite: &mut Option<RootStartPrerequisite>,
-) -> nt_user_host::component_pump::RunningLaneGate {
+) -> ControlFlow<&'static [u8], nt_user_host::component_pump::RunningLaneGate> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     // The turn the last pass read, for the undriven receipt only.
     let mut add_device_owner = None;
@@ -15129,9 +15129,15 @@ unsafe fn running_lane_gate(
             add_device_owner = add_device;
             trace_running_lane_gate(running, passes, add_device.is_some());
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) {
-                trace_unreserved_running_start(1, 0, 0, 0);
-                return;
+            // The receive preparation's own classification: a Blocked settlement stops the
+            // root with its own reason, whatever this pass did to the lane.
+            match loop_receive::settle_queued_callbacks_before_receive() {
+                Err(reason) => return ControlFlow::Break(reason),
+                Ok(settlement) if settlement != loop_receive::QueuedSettlement::Settled => {
+                    trace_unreserved_running_start(1, 0, 0, 0);
+                    return ControlFlow::Continue(());
+                }
+                Ok(_) => {}
             }
             crate::driver_launch::redrive_entered_hosted_connect_completions();
             let (connect, deferred_running) = settle_suspended_connect_pumps_with_defer();
@@ -15183,7 +15189,7 @@ unsafe fn running_lane_gate(
                 trace_cross_lane_running_start_refusal(
                     connect, witness_matches, candidate_count, selected_ticket, step_code,
                 );
-                return;
+                return ControlFlow::Continue(());
             }
             // A retained START parent may still own this lane's next receive after its
             // first root redrive returned no completed ticket. Drive that exact kept
@@ -15244,9 +15250,10 @@ unsafe fn running_lane_gate(
                     redrive_flat_root_add_device_selected(handler, owner);
                 }
             }
+            ControlFlow::Continue(())
         },
     );
-    if gate == nt_user_host::component_pump::RunningLaneGate::Undriven {
+    if gate == ControlFlow::Continue(nt_user_host::component_pump::RunningLaneGate::Undriven) {
         if let Some(running) = runtime::hold_snapshot().running {
             crate::nested_restore_owner::trace_running_lane_owner(&running);
             if let Some(route) = running.route {
