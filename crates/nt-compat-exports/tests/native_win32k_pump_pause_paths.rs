@@ -381,7 +381,9 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
         .split_once("ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) =>")
         .expect("finish retains a paused pump")
         .1;
-    assert!(arm[..arm.find("return Some(").unwrap()]
+    assert!(arm[..arm.find("Some(").unwrap()]
+        .contains("retain_paused(row, previous, pump, channel, *pause)"));
+    assert!(body(RESUME_EXECUTE, "unsafe fn retain_paused(")
         .contains("component_terminal::retain_paused_pump("));
     let retain = body(TERMINAL, "pub(super) unsafe fn retain_paused_pump(");
     for retained in [

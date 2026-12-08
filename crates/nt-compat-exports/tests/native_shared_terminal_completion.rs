@@ -78,8 +78,8 @@ fn shared_hosted_terminal_keeps_exact_owner_until_final_call_completion() {
     }
     let mut wiring = TerminalWiring::default();
     // The exact-page drain now shares the semantic completion path with the ordinary drain.
-    // Inspect the common worker, where the final shared retirement actually occurs.
-    wiring.visit_item_fn(function(&file, "drain_for"));
+    // Inspect the common acknowledged-terminal worker, where the final shared retirement occurs.
+    wiring.visit_item_fn(function(&file, "retire_acknowledged"));
     assert!(wiring.shared, "hosted ACK must use exact shared semantic retirement");
     assert!(wiring.pending, "semantic retirement must retain its original route, epoch and Reply");
 
