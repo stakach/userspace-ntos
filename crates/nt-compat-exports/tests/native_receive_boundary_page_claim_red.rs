@@ -6,6 +6,15 @@
 use std::process::Command;
 
 const HOSTED: &str = include_str!("../../../components/ntos-executive/src/component_ingress_hosted.rs");
+const REFUSAL: &str = include_str!("../../../crates/nt-user-host/src/receive_boundary_refusal.rs");
+
+/// The real refusal vocabulary, bound to this fixture's lane and page errors.
+fn refusal_module() -> String {
+    let module = REFUSAL.split_once("#[cfg(test)]").map_or(REFUSAL, |(module, _)| module);
+    module
+        .replace("use nt_component_suspension::LaneError;", "pub use crate::LaneError;")
+        .replace("use nt_user_callback::SharedPageLeaseError;", "pub use crate::SharedPageLeaseError;")
+}
 
 fn function<'a>(source: &'a str, declaration: &str) -> &'a str {
     let start = source.find(declaration).expect("native selected-Receive boundary");
@@ -26,9 +35,15 @@ fn function<'a>(source: &'a str, declaration: &str) -> &'a str {
 
 #[test]
 fn selected_receive_does_not_consume_a_parked_child_below_an_active_page_holder() {
-    let fixture = format!("{}\n{CASES}", SUPPORT.replace(
-        "/* NATIVE_BOUNDARY */",
-        function(HOSTED, "pub(crate) unsafe fn take_outer_boundary(")));
+    let boundary = [
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        function(HOSTED, "pub(crate) enum OuterBoundaryError {"),
+        function(HOSTED, "impl OuterBoundaryError {"),
+        function(HOSTED, "pub(crate) unsafe fn take_outer_boundary("),
+    ].join("\n");
+    let fixture = format!("{}\n{CASES}", SUPPORT
+        .replace("/* NATIVE_BOUNDARY */", &boundary)
+        .replace("/* RECEIVE_BOUNDARY_REFUSAL */", &refusal_module()));
     let directory = std::env::temp_dir().join(format!(
         "nt-receive-page-claim-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -61,13 +76,25 @@ static RESOURCES: Mutex<Option<nested::ReceiveResources>> = Mutex::new(None);
 static FENCED_RESOURCES: Mutex<Option<nested::ReceiveResources>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Error { Admission, PageBusy, Retain }
+pub enum Error { Admission, PageBusy(ReceivePageProgressKey), Retain }
+impl Error {
+    pub fn diagnostic_code(self) -> u64 {
+        match self { Error::Admission => 11, Error::PageBusy(_) => 12, Error::Retain => 8 }
+    }
+}
+pub type SharedPageLeaseError = Error;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaneError { Busy }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReceivePageProgressKey { parent: u64, child: u64 }
+type ReceivePageBlocker = ReceivePageProgressKey;
 
 mod nt_user_host {
     pub mod receive_page_progress { pub use crate::ReceivePageProgressKey; }
+    pub mod receive_boundary_refusal {
+        /* RECEIVE_BOUNDARY_REFUSAL */
+    }
 }
 
 mod component_callback_transfer {
@@ -101,10 +128,21 @@ mod component_resume {
             Ok(())
         }
     }
-    pub fn claim_receive_page(parent: &nested::Parent, child: u64) -> Result<Claim, Error> {
-        if parent.dispatch != 93 || child != 77 { return Err(Error::Admission); }
-        if PAGE_HELD_BY_OTHER.load(Ordering::SeqCst) { return Err(Error::PageBusy); }
-        if CLAIM_ACTIVE.swap(true, Ordering::SeqCst) { return Err(Error::Retain); }
+    pub fn claim_receive_page(parent: &nested::Parent, child: u64)
+        -> Result<Claim, crate::hosted::OuterBoundaryError> {
+        use crate::hosted::OuterBoundaryError;
+        use crate::nt_user_host::receive_boundary_refusal::{
+            ReceiveBoundaryCause as Cause, ReceiveBoundaryCheck as Check};
+        if parent.dispatch != 93 || child != 77 {
+            return Err(OuterBoundaryError::refused(Check::FrameIdentity, Cause::None));
+        }
+        if PAGE_HELD_BY_OTHER.load(Ordering::SeqCst) {
+            return Err(OuterBoundaryError::PageBusy(crate::ReceivePageProgressKey {
+                parent: parent.identity(), child }));
+        }
+        if CLAIM_ACTIVE.swap(true, Ordering::SeqCst) {
+            return Err(OuterBoundaryError::refused(Check::PageFenced, Cause::None));
+        }
         Ok(Claim)
     }
 }
@@ -205,12 +243,17 @@ fn page_readiness() -> bool { !PAGE_HELD_BY_OTHER.load(Ordering::SeqCst) }
 "#;
 
 const CASES: &str = r#"
+use nt_user_host::receive_boundary_refusal::{
+    ReceiveBoundaryCause as Cause, ReceiveBoundaryCheck as Check, ReceiveBoundaryRefusal};
+fn refused(check: Check, cause: Cause) -> ReceiveBoundaryRefusal {
+    ReceiveBoundaryRefusal::new(check, cause)
+}
 #[test]
 fn active_holder_keeps_selected_child_reply_and_parent() {
     hosted::reset();
     PARENT_TRANSFER_EFFECTS.store(0, Ordering::SeqCst);
     PAGE_HELD_BY_OTHER.store(true, Ordering::SeqCst);
-    assert!(matches!(unsafe { hosted::take_outer_boundary() }, Err(Error::PageBusy)),
+    assert!(matches!(unsafe { hosted::take_outer_boundary() }, Err(hosted::OuterBoundaryError::PageBusy(_))),
         "Busy page must be a typed refusal before the one-shot Receive transfer");
     assert!(hosted::retained(), "exact child Reply and parent remain in CALLS");
     assert_eq!(PARENT_TRANSFER_EFFECTS.load(Ordering::SeqCst), 0,
@@ -224,7 +267,7 @@ fn read_only_ready_then_foreign_enter_still_keeps_the_child() {
     PAGE_HELD_BY_OTHER.store(false, Ordering::SeqCst);
     assert!(page_readiness(), "scheduling observation is initially Ready");
     PAGE_HELD_BY_OTHER.store(true, Ordering::SeqCst);
-    assert!(matches!(unsafe { hosted::take_outer_boundary() }, Err(Error::PageBusy)),
+    assert!(matches!(unsafe { hosted::take_outer_boundary() }, Err(hosted::OuterBoundaryError::PageBusy(_))),
         "Ready preflight cannot authorize transfer after Busy");
     assert!(hosted::retained());
     assert_eq!(PARENT_TRANSFER_EFFECTS.load(Ordering::SeqCst), 0);
@@ -255,7 +298,10 @@ fn no_effect_settlement_refusal_returns_claim_and_keeps_child() {
     PARENT_TRANSFER_EFFECTS.store(0, Ordering::SeqCst);
     PAGE_HELD_BY_OTHER.store(false, Ordering::SeqCst);
     SETTLEMENT_REFUSED.store(true, Ordering::SeqCst);
-    assert!(matches!(unsafe { hosted::take_outer_boundary() }, Err(Error::Admission)));
+    assert!(matches!(unsafe { hosted::take_outer_boundary() },
+        Err(hosted::OuterBoundaryError::Refused(refusal)) if refusal == refused(
+            Check::Consume, Cause::Ingress(Error::Admission.diagnostic_code()))),
+        "the refusal names the consume check and its ingress error");
     assert!(hosted::retained(), "no-effect refusal keeps the child and parent");
     assert_eq!(PARENT_TRANSFER_EFFECTS.load(Ordering::SeqCst), 0);
     assert!(!CLAIM_ACTIVE.load(Ordering::SeqCst), "claim returned to Parked");
@@ -270,7 +316,9 @@ fn no_effect_settlement_refusal_returns_claim_and_keeps_child() {
 fn callback_reservation_refusal_occurs_before_page_claim() {
     hosted::reset();
     CALLBACK_REFUSED.store(true, Ordering::SeqCst);
-    assert!(matches!(unsafe { hosted::take_outer_boundary() }, Err(Error::Retain)));
+    assert!(matches!(unsafe { hosted::take_outer_boundary() },
+        Err(hosted::OuterBoundaryError::Refused(refusal))
+            if refusal == refused(Check::CallbackStorage, Cause::None)));
     assert!(hosted::retained());
     assert!(!CLAIM_ACTIVE.load(Ordering::SeqCst));
     assert_eq!(CLAIM_ROLLBACKS.load(Ordering::SeqCst), 0);
@@ -281,7 +329,10 @@ fn refused_install_and_refused_rollback_retain_the_exact_claim() {
     hosted::reset();
     INSTALL_REFUSED.store(true, Ordering::SeqCst);
     CLAIM_ROLLBACK_REFUSED.store(true, Ordering::SeqCst);
-    assert!(matches!(unsafe { hosted::take_outer_boundary() }, Err(Error::Retain)));
+    assert!(matches!(unsafe { hosted::take_outer_boundary() },
+        Err(hosted::OuterBoundaryError::Refused(refusal))
+            if refusal == refused(Check::PageFenced, Cause::Page(Error::Retain))),
+        "an uncertified rollback is named as a fenced page claim");
     assert!(hosted::retained());
     assert_eq!(PARENT_TRANSFER_EFFECTS.load(Ordering::SeqCst), 0);
     assert!(FENCED_RESOURCES.lock().unwrap().is_some(),
