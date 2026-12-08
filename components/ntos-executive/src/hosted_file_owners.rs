@@ -1132,7 +1132,30 @@ fn block_row(id: u64, status: nt_status::NtStatus, cause: BlockCause) {
     owner.flight = Flight::Blocked;
     owner.blocked_status = Some(status);
     trace_file_row_blocked(owner, cause);
+    if pump_quarantined(row(id)) {
+        trace_rows_waiting_on_quarantined(id);
+    }
     FILE_ROWS_BLOCKED.fetch_add(1, Ordering::Release);
+}
+
+/// Each occupied row a newly quarantined row leaves waiting below it.
+fn trace_rows_waiting_on_quarantined(below: u64) {
+    for owner in rows().iter().filter(|owner| owner.id < below && pump_occupies(owner)
+        && !pump_quarantined(owner))
+    {
+        trace_row_waits_on_quarantined(owner.id, below);
+    }
+}
+
+/// Bounded receipt: row `id` waits, lane-local, below the quarantined row `below`.
+fn trace_row_waits_on_quarantined(id: u64, below: u64) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    print_str(b"[file-row-waits-on-quarantined] row=");
+    print_u64(id);
+    print_str(b" below=");
+    print_u64(below);
+    print_str(b"\n");
 }
 
 fn trace_file_row_blocked(owner: &Row, cause: BlockCause) {
@@ -1294,6 +1317,12 @@ pub(super) fn suspend_dispatch_for_pump(
     owner.flight = Flight::PumpSuspended;
     if owner.hook_pump.is_some() { owner.hook_pump_claimed = false; }
     owner.recorded_generic_child_ran = None;
+    // A row that suspends below a quarantined row waits on it from now on.
+    if let Some(below) = rows().iter()
+        .filter(|inner| inner.id > id && pump_quarantined(inner)).map(|inner| inner.id).min()
+    {
+        trace_row_waits_on_quarantined(id, below);
+    }
     crate::driver_launch::trace_port_connect_root_probe(70, irp_id.raw());
     Ok(())
 }
@@ -1714,10 +1743,22 @@ fn newer_pump_fences(id: u64) -> bool {
     rows().iter().any(|inner| inner.id > id && pump_occupies(inner))
 }
 
-/// An occupied row the root can still drive owns the root until it settles. A blocked row is
-/// quarantined: it keeps its pump, IRP and Reply for good, so it fences only older rows.
+/// A blocked Hook row: quarantined, it keeps its pump, IRP and Reply for good.
+fn pump_quarantined(owner: &Row) -> bool {
+    pump_occupies(owner) && owner.flight == Flight::Blocked
+}
+
+/// A row nested below a quarantined row waits on a child that can never finish (#382 S3b). Its
+/// IRP stays pending, as a hung driver's would, and its pump holds only its own lane's Reply.
+fn waits_on_quarantined(owner: &Row) -> bool {
+    rows().iter().any(|inner| inner.id > owner.id && pump_quarantined(inner))
+}
+
+/// An occupied row the root can still drive owns the root until it settles. A quarantined row
+/// and every row waiting below one stay occupied, so they fence older rows, but they are
+/// lane-local: the rest of the system keeps running.
 fn pump_owns_root(owner: &Row) -> bool {
-    pump_occupies(owner) && owner.flight != Flight::Blocked
+    pump_occupies(owner) && !pump_quarantined(owner) && !waits_on_quarantined(owner)
 }
 
 pub(super) fn generic_file_pump_unsettled_after(floor: u64) -> bool {

@@ -122,9 +122,30 @@ fn a_blocked_row_still_fences_the_older_row_it_is_nested_above() {
     reset(vec![hook(27, Flight::PumpSuspended), hook(28, Flight::Blocked)]);
     assert!(newer_pump_fences(27), "the older parent must not resume past its blocked child");
     assert!(!newer_pump_fences(28));
-    assert!(generic_file_pump_unsettled_after(0), "the fenced older parent still owns the root");
+    assert!(!generic_file_pump_unsettled_after(0),
+        "a parent waiting on a child that can never finish holds only its own lane");
     assert!(!generic_file_pump_unsettled_after(27),
         "above the parent only the quarantined row remains");
+}
+
+#[test]
+fn an_unrelated_live_row_still_owns_the_root_while_the_parent_waits() {
+    reset(vec![hook(27, Flight::PumpSuspended), hook(28, Flight::Blocked),
+        hook(29, Flight::PumpSuspended)]);
+    assert!(generic_file_pump_unsettled_after(0), "the live row above the quarantine is driven");
+    assert!(generic_file_pump_unsettled_after(28));
+    rows()[2].flight = Flight::Idle;
+    assert!(!generic_file_pump_unsettled_after(0),
+        "once it settles, only the waiting parent and its quarantined child remain");
+}
+
+#[test]
+fn every_row_below_a_quarantined_row_waits_on_it() {
+    reset(vec![hook(26, Flight::PumpReturned), hook(27, Flight::PumpSuspended),
+        hook(28, Flight::Blocked)]);
+    assert!(!generic_file_pump_unsettled_after(0));
+    reset(vec![hook(27, Flight::PumpSuspended), hook(28, Flight::PumpSuspended)]);
+    assert!(generic_file_pump_unsettled_after(0), "with no quarantine the stack owns the root");
 }
 
 #[test]
@@ -199,4 +220,28 @@ fn no_file_pump_orphan_list_exists() {
         !OWNERS.contains("core::mem::forget("),
         "only the shared retain_orphan forgets a value"
     );
+}
+
+#[test]
+fn a_row_left_waiting_on_a_quarantined_row_leaves_a_receipt() {
+    let block_row = OWNERS
+        .split_once("\nfn block_row(")
+        .expect("block_row")
+        .1
+        .split_once("\n}\n")
+        .expect("block_row boundary")
+        .0;
+    assert!(block_row.contains("trace_rows_waiting_on_quarantined(id)"));
+    let suspend = OWNERS
+        .split_once("pub(super) fn suspend_dispatch_for_pump(")
+        .expect("pump suspension")
+        .1
+        .split_once("\n}\n")
+        .expect("suspension boundary")
+        .0;
+    assert!(
+        suspend.contains("trace_row_waits_on_quarantined(id, below)"),
+        "a row that suspends below a quarantined row names what it waits on"
+    );
+    assert!(OWNERS.contains("print_str(b\"[file-row-waits-on-quarantined] row=\");"));
 }
