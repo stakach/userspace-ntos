@@ -21,7 +21,7 @@ fn a_blocked_hook_pump_is_not_a_returned_pump_the_root_can_redrive() {
         .split_once("\nfn returned_hook_state(")
         .expect("Hook pump state")
         .1
-        .split_once("\n/// A consumed File terminal is still owned")
+        .split_once("\n/// Advance only entered Hook work")
         .expect("Hook readiness boundary")
         .0;
     let source = format!(
@@ -77,9 +77,17 @@ mod nt_status {
     pub struct NtStatus(pub i32);
     impl NtStatus { pub const INVALID_HANDLE: Self = Self(0xC000_0008u32 as i32); }
 }
+fn print_str(_: &[u8]) {}
+fn print_u64(_: u64) {}
+fn print_hex64(_: u64) {}
 pub mod hosted_file_owners {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum HookPumpState { Suspended, Returned, Pending, Blocked }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FilePumpFault { HookRowLost }
+    impl FilePumpFault {
+        pub const fn reason(self) -> &'static [u8] { b"hook-pump-row-lost" }
+    }
     pub fn hook_pump_state(_: super::IrpId, _: u64, _: u64, _: u64)
         -> Result<HookPumpState, super::nt_status::NtStatus>
     {
@@ -100,13 +108,13 @@ pub struct ClassSource {
     pub file_owner_row_id: Option<u64>, pub unowned_yield: Option<()>,
     pub pump_return_consumed: bool, pub published: bool,
     pub pending: Option<IrpId>, pub pump_key: Option<u64>, pub owner_id: u64,
-    pub port_device: Device,
+    pub port_device: Device, pub quarantine: Option<()>, pub irp: u64,
 }
 pub struct PortSource {
     pub file_owner_row_id: Option<u64>, pub unowned_yield: Option<()>,
     pub pump_return_consumed: bool, pub published: bool,
     pub pending: Option<IrpId>, pub pump_key: Option<u64>, pub owner_id: u64,
-    pub source: Source,
+    pub source: Source, pub quarantine: Option<()>, pub irp: u64,
 }
 static mut CLASS: Vec<Box<ClassSource>> = Vec::new();
 static mut PORT: Vec<Box<PortSource>> = Vec::new();
@@ -125,14 +133,14 @@ fn class(row: u64) -> Box<ClassSource> {
     Box::new(ClassSource {
         file_owner_row_id: Some(row), unowned_yield: None, pump_return_consumed: false,
         published: false, pending: Some(IrpId(0x1000 + row)), pump_key: Some(41),
-        owner_id: 200 + row, port_device: Device(300 + row),
+        owner_id: 200 + row, port_device: Device(300 + row), quarantine: None, irp: 0x40 + row,
     })
 }
 fn port(row: u64) -> Box<PortSource> {
     Box::new(PortSource {
         file_owner_row_id: Some(row), unowned_yield: None, pump_return_consumed: false,
         published: false, pending: Some(IrpId(0x1000 + row)), pump_key: Some(41),
-        owner_id: 200 + row, source: Source(300 + row),
+        owner_id: 200 + row, source: Source(300 + row), quarantine: None, irp: 0x40 + row,
     })
 }
 fn with_state(state: Result<HookPumpState, nt_status::NtStatus>) {
@@ -181,10 +189,82 @@ fn a_consumed_unpublished_terminal_is_still_ready() {
 }
 
 #[test]
-fn a_lost_hook_pump_row_still_fences_as_before() {
+fn a_lost_hook_pump_row_is_not_a_ready_pump_the_root_waits_on() {
     with_state(Err(nt_status::NtStatus::INVALID_HANDLE));
     *class_sources() = vec![class(27)];
     port_sources().clear();
-    assert!(returned_hook_pump_ready_after(0), "a lost exact terminal still fences CONNECT");
+    assert!(!returned_hook_pump_ready_after(0),
+        "a lost row is the root's broken invariant, a named stop, never a ready pump (#382 S3c)");
+}
+
+#[test]
+fn a_lost_unconsumed_hook_pump_row_is_a_named_stop_above_its_floor_only() {
+    with_state(Err(nt_status::NtStatus::INVALID_HANDLE));
+    *class_sources() = vec![class(27)];
+    port_sources().clear();
+    assert_eq!(lost_hook_pump_after(0), Some(hosted_file_owners::FilePumpFault::HookRowLost));
+    assert_eq!(lost_hook_pump_after(27), None, "below the floor it belongs to an older parent");
+    class_sources().clear();
+    *port_sources() = vec![port(28)];
+    assert_eq!(lost_hook_pump_after(0), Some(hosted_file_owners::FilePumpFault::HookRowLost));
+    port_sources()[0].pump_return_consumed = true;
+    assert_eq!(lost_hook_pump_after(0), None, "a consumed return is the source's own");
+    port_sources()[0].pump_return_consumed = false;
+    port_sources()[0].quarantine = Some(());
+    assert_eq!(lost_hook_pump_after(0), None, "a quarantined source is not lost");
+    with_state(Ok(HookPumpState::Suspended));
+    port_sources()[0].quarantine = None;
+    assert_eq!(lost_hook_pump_after(0), None, "a live row is not lost");
+}
+
+#[test]
+fn a_quarantined_consumed_source_is_neither_ready_nor_unsettled() {
+    with_state(Err(nt_status::NtStatus::INVALID_HANDLE));
+    let mut class_source = class(27);
+    class_source.pump_return_consumed = true;
+    class_source.quarantine = Some(());
+    let mut port_source = port(28);
+    port_source.pump_return_consumed = true;
+    port_source.quarantine = Some(());
+    *class_sources() = vec![class_source];
+    *port_sources() = vec![port_source];
+    assert!(!returned_hook_pump_ready_after(0),
+        "a quarantined source holds its consumed return for good: no redrive can publish it");
+    assert!(!hook_source_unsettled_after(0),
+        "a quarantined source must not park the root on it");
 }
 "#;
+
+#[test]
+fn a_taken_hook_return_is_owned_by_its_source_before_any_check() {
+    let terminal = HOOK
+        .split_once("unsafe fn advance_port_terminal(")
+        .expect("port terminal")
+        .1
+        .split_once("\nunsafe fn advance_port_source(")
+        .expect("port terminal boundary")
+        .0;
+    let consumed = terminal
+        .find("work.pump_return_consumed = true")
+        .expect("the port source consumes its return");
+    let recorded = terminal
+        .find("record_returned_file_retirement")
+        .expect("the retirement record");
+    assert!(
+        consumed < recorded,
+        "a refused retirement record must not leave a taken return unconsumed"
+    );
+    const SERVICE: &str =
+        include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let settle = SERVICE
+        .split_once("unsafe fn settle_one_generic_file_pump_after(")
+        .expect("File settlement")
+        .1
+        .split_once("\nunsafe fn pending_driver_start_redrive_all")
+        .expect("File settlement boundary")
+        .0;
+    let lost = settle
+        .find("lost_hook_pump_after(floor)")
+        .expect("a lost Hook pump row is a named stop");
+    assert!(lost < settle.find("returned_hook_pump_ready_after(floor)").unwrap());
+}

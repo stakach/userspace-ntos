@@ -1580,6 +1580,8 @@ pub(crate) enum FilePumpFault {
     ReturnUnheld,
     /// A pump's return or child step had no row that could hold it.
     Orphaned(FileOrphanStage),
+    /// An unconsumed Hook source's exact pump row is gone (#382 S3c).
+    HookRowLost,
 }
 
 /// Where a generic File pump's return or child step lost its row.
@@ -1611,6 +1613,7 @@ impl FilePumpFault {
             Self::QuarantineRefused => b"file-pump-quarantine-refused",
             Self::ReturnUnheld => b"file-pump-return-unheld",
             Self::Orphaned(_) => b"file-pump-orphaned",
+            Self::HookRowLost => b"hook-pump-row-lost",
         }
     }
 }

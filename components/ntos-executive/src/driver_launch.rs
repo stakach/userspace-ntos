@@ -73262,6 +73262,11 @@ pub(crate) fn returned_hook_pump_ready() -> bool {
     hosted_input_hook_live::returned_hook_pump_ready()
 }
 
+/// An unconsumed Hook source above `floor` lost its exact pump row: a named stop (#382 S3c).
+pub(crate) fn lost_hook_pump_after(floor: u64) -> Option<hosted_file_owners::FilePumpFault> {
+    hosted_input_hook_live::lost_hook_pump_after(floor)
+}
+
 pub(crate) fn returned_hook_pump_ready_after(floor: u64) -> bool {
     hosted_input_hook_live::returned_hook_pump_ready_after(floor)
 }
