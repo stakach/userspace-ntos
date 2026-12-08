@@ -33,6 +33,7 @@ pub mod receive_page_progress;
 pub mod receive_page_claim_owner;
 #[cfg(test)]
 mod receive_page_progress_tests;
+pub mod pending_receive_child;
 pub mod receive_child_pagein;
 pub mod root_ingress_pass;
 pub mod retained_owner_table;

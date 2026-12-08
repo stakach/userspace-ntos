@@ -7,14 +7,18 @@
 //! The CONNECT and Hook/File settlements stopped the whole OS for all three instead. Blocked
 //! alone is a refusal and still stops the loop under its own reason.
 //!
-//! Only a queued callback parks an awaited local child or a retryable restore. A File or
-//! CONNECT pump's own stops, until S3 contains it, under a reason that names that owner: it
-//! was reported as `queued-callback-owner`, a callback that was never there.
+//! A queued callback parks its awaited local child or retryable restore under its exact
+//! selector permit. A File or CONNECT pump's own parks as a held owner (#382 S3d): the root's
+//! receive compares that child decision's inputs while the pump is held, so the root's own
+//! progress wakes it.
 
 use std::process::Command;
 
 const MAINTENANCE: &str =
     include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
+/// The owner kinds and their per-kind rules, compiled into the fixture as they are.
+const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
+const PARKED_TURN_CALL: &str = include_str!("../../nt-driver-start/src/parked_turn_call.rs");
 
 /// Each settlement in the maintenance pass, with the owner it names.
 const SETTLEMENTS: [(&str, &str); 3] = [
@@ -77,9 +81,13 @@ fn a_pending_receive_child_skips_every_settlement_and_runs_alone() {
         .rfind("    } else {\n")
         .expect("the final admission arm");
     assert!(
-        rest[last..]
-            .contains("only the exact selected Receive child may run while its parent is held"),
+        rest[last..].contains("lp.pending_receive_child_arrival(rescan)?"),
         "the pass with a pending child admits only that child"
+    );
+    let arrival = item(FLOW, "pub(super) unsafe fn pending_receive_child_arrival(");
+    assert!(
+        arrival.contains("only the exact selected Receive child may run while its parent is held"),
+        "the pending child's arrival admits only the exact selected child (#710)"
     );
 }
 
@@ -154,6 +162,39 @@ fn item(source: &str, declaration: &str) -> String {
     source[start..end].to_string()
 }
 
+/// #382 S3d: a START child runs with no AddDevice or queued-callback turn parked. A File pump
+/// it leaves awaiting its own child, or a queued callback's restore under it, parks on the
+/// retained-owner wait, held by that pump alone. Its wake (the child decision's inputs) is
+/// compared because the receive consults the wake record for a held owner too.
+#[test]
+fn a_start_childs_unsettled_file_pump_parks_on_the_retained_owner_wait() {
+    let ran = MAINTENANCE
+        .find("            if ran_start_child {")
+        .expect("the START-child settlement");
+    let arms = block(MAINTENANCE, ran);
+    let file = arms
+        .find("match settle_suspended_file_pumps() {")
+        .expect("the START child's File settlement");
+    let awaited = arms[file..]
+        .find("ConnectPumpSettlement::AwaitingLocalChild\n                    | ConnectPumpSettlement::RetryableRestore => {")
+        .map(|at| at + file)
+        .expect("the START child's awaited File child");
+    let arm = block(arms, awaited);
+    assert!(arm.contains("wait_retained_settlement("), "{arm}");
+    let parked = include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
+    let receive = block(
+        parked,
+        parked
+            .find("pub(super) unsafe fn receive_blocks(")
+            .expect("the root's receive decision"),
+    );
+    assert!(
+        receive.contains("held_settlement_owner()")
+            && receive.contains("nt_driver_start::wake_record_consulted("),
+        "a held owner with no turn parked must consult the wake record:\n{receive}"
+    );
+}
+
 #[test]
 fn every_maintenance_settlement_parks_unless_blocked() {
     for (settlement, owner) in SETTLEMENTS {
@@ -192,7 +233,8 @@ fn every_maintenance_settlement_parks_unless_blocked() {
 fn an_unsettled_owner_parks_on_its_next_event_and_only_blocked_stops() {
     let stop = item(MAINTENANCE, "fn unsettled_stop(");
     let helper = item(MAINTENANCE, "unsafe fn park_unsettled(");
-    let fixture = format!("{SUPPORT}\n{stop}\n{helper}\n{CASES}");
+    let support = SUPPORT.replace("PARKED_TURN_CALL", &PARKED_TURN_CALL.replace("//!", "//"));
+    let fixture = format!("{support}\n{stop}\n{helper}\n{CASES}");
     let directory = std::env::temp_dir().join(format!(
         "nt-unsettled-settlement-parks-{}-{}",
         std::process::id(),
@@ -236,7 +278,7 @@ fn an_unsettled_owner_parks_on_its_next_event_and_only_blocked_stops() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 6 passed"),
+        stdout.contains("test result: ok. 7 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -259,13 +301,7 @@ pub enum ConnectPumpSettlement {
     Blocked,
 }
 pub mod nt_driver_start {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ParkedTurn {
-        AddDevice,
-        QueuedCallback,
-        ConnectPump,
-        FilePump,
-    }
+    PARKED_TURN_CALL
 }
 pub mod nt_syscall_abi {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,24 +487,40 @@ mod cases {
         }
     }
 
-    /// A File or CONNECT pump's own awaited child or retryable restore has no queued callback
-    /// to park it. It stops under its own owner's name, with no park attempted (#382 S3 contains it).
+    /// #382 S3d: a File or CONNECT pump's own awaited child or retryable restore holds only its
+    /// own row. With no queued callback to park it, the pass parks on the retained-owner wait,
+    /// whose receive compares that child decision's inputs while the pump is held. It was a stop.
     #[test]
-    fn a_pumps_own_awaited_child_or_restore_stops_under_its_own_name() {
-        for (owner, settlement, reason) in [
-            (Owner::FilePump, ConnectPumpSettlement::AwaitingLocalChild, &b"file-pump-local-child"[..]),
-            (Owner::FilePump, ConnectPumpSettlement::RetryableRestore, &b"file-pump-restore-retry"[..]),
-            (Owner::ConnectPump, ConnectPumpSettlement::AwaitingLocalChild, &b"connect-pump-local-child"[..]),
-            (Owner::ConnectPump, ConnectPumpSettlement::RetryableRestore, &b"connect-pump-restore-retry"[..]),
-        ] {
-            let (flow, exit, calls) = run_as(owner, false, settlement, None);
-            assert!(matches!(flow, ControlFlow::Break(Turn::Exit)), "{owner:?} {settlement:?}");
-            assert_eq!(
-                exit.reason.map(|reason| String::from_utf8_lossy(reason).into_owned()),
-                Some(String::from_utf8_lossy(reason).into_owned()),
-                "the stop names a queued callback that was never there"
-            );
-            assert!(calls.is_empty(), "no park is attempted without its owner");
+    fn a_pumps_own_awaited_child_or_restore_parks_as_a_held_owner() {
+        for owner in [Owner::FilePump, Owner::ConnectPump] {
+            for settlement in
+                [ConnectPumpSettlement::AwaitingLocalChild, ConnectPumpSettlement::RetryableRestore]
+            {
+                let (flow, exit, calls) = run_as(
+                    owner, false, settlement, Some(QueuedCallbackPark::Turn(Turn::Next)),
+                );
+                assert!(matches!(flow, ControlFlow::Break(Turn::Next)), "{owner:?} {settlement:?}");
+                assert_eq!(
+                    exit.reason.map(|reason| String::from_utf8_lossy(reason).into_owned()),
+                    None,
+                    "{owner:?} {settlement:?} stopped the loop"
+                );
+                assert_eq!(calls, ["wait-retained consumed=false retry=false"]);
+            }
+        }
+    }
+
+    /// A queued callback's own awaited child or restore without its exact selector permit has
+    /// lost its identity: that is the queue owner's quarantine (#382 S3a), still a stop here.
+    #[test]
+    fn a_queued_callbacks_child_without_its_permit_still_stops() {
+        for settlement in
+            [ConnectPumpSettlement::AwaitingLocalChild, ConnectPumpSettlement::RetryableRestore]
+        {
+            let (flow, exit, calls) = run_as(Owner::QueuedCallback, false, settlement, None);
+            assert!(matches!(flow, ControlFlow::Break(Turn::Exit)), "{settlement:?}");
+            assert_eq!(exit.reason, Some(&b"queued-callback-owner"[..]));
+            assert!(calls.is_empty());
         }
     }
 

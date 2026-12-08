@@ -21,6 +21,17 @@ pub enum ParkedTurn {
     FilePump,
 }
 
+impl ParkedTurn {
+    /// Whether this owner's own awaited local child or retryable restore parks the root as a
+    /// held owner (#382 S3d). A File or CONNECT pump holds only its own row, and the root's
+    /// receive compares its child decision's inputs while it is held. A queued callback parks
+    /// its own only under its exact selector permit: without one its identity is lost, which
+    /// is its queue owner's to contain (#382 S3a). An AddDevice turn parks through its own turn.
+    pub const fn parks_own_child(self) -> bool {
+        matches!(self, Self::FilePump | Self::ConnectPump)
+    }
+}
+
 /// What a parked turn does with an unexecuted Call it received.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParkedTurnCall {
