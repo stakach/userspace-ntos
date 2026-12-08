@@ -1815,7 +1815,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             return ReceivePumpCompletion::PauseRetained(deferred, pump, channel, callback_transfer);
         }
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
             unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ReceivePumpCompletion::PauseRetained(wall, pump, channel, callback_transfer);
