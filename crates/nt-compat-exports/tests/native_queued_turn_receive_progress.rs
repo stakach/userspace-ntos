@@ -81,8 +81,9 @@ enum Action {
     Retired,
     /// A newer claim needs its child and has no turn yet.
     Newer,
-    /// The turn's claim waits on its terminal ACK.
-    RetryAck,
+    /// A File pump newer than the turn's claim is unsettled and waits on its own native
+    /// completion. (A refused terminal ACK has no completion; it quarantines, #652.)
+    InnerFilePending,
     /// The turn's child yielded and the root owes it a restore retry: parkable.
     RetryRestore,
     /// The retried restore resumed the turn's child, which took a scheduler yield: it still
@@ -294,8 +295,8 @@ fn a_newer_claim_gets_its_own_turn_before_the_receive() {
 #[test]
 fn a_retained_owner_receives_for_its_own_completion_once() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    let script = [(Action::RetryAck, ConnectPumpSettlement::Retained)];
-    for (flow, reason, effects) in prepare(Action::RetryAck, &script) {
+    let script = [(Action::InnerFilePending, ConnectPumpSettlement::Retained)];
+    for (flow, reason, effects) in prepare(Action::InnerFilePending, &script) {
         assert!(proceeds(&flow) && reason.is_none());
         assert_eq!(effects,
             ["gate", "capture", "settle", "settle-turn", "observe-park", "prepare-retained"],

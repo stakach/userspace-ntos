@@ -266,8 +266,10 @@ pub enum ParkedWait {
     /// A Call the turn admitted was refused by its busy provider lane and waits, retained, in
     /// its own ingress row until that lane is released.
     BusyLaneCall,
-    /// The queued fence's owner settled to `Retained` at the receive boundary: it waits on its
-    /// own native completion, which arrives on the root's endpoint.
+    /// The queued fence's owner settled to `Retained` at the receive boundary: a File pump newer
+    /// than its claim waits on its own native completion, which arrives on the root's endpoint.
+    /// A refused terminal ACK is never such an owner: the ACK is a local CAS on the provider
+    /// ring that no completion follows, so its row quarantines instead (#652).
     RetainedOwner,
     /// A queued callback's child yielded and the root's retry of its restore was refused (by
     /// another lane's execution, a projection hold, a newer nested ticket or a service wait not

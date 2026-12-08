@@ -211,6 +211,7 @@ pub(super) enum QueuedFenceReceive {
     /// The newest turn is parked on its own parkable action.
     Parked,
     /// A retained owner waits on its own native completion, as in a retained settlement wait.
+    /// Only a real completion qualifies: a refused terminal ACK quarantines its row (#652).
     Retained,
 }
 
