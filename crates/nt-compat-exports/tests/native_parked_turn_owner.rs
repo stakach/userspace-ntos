@@ -15,6 +15,7 @@ const PARKED: &str =
 const RECEIVE_ARM: &str =
     include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
+const CALL: &str = include_str!("../../nt-driver-start/src/parked_turn_call.rs");
 const ADMISSION: &str = include_str!("../../nt-driver-start/src/start_device_admission.rs");
 
 /// One item with its attributes and doc comments, by brace matching from its declaration.
@@ -152,7 +153,10 @@ fn deferred_start_wake() -> bool { take_deferred_start_wake(&parked()) }
 fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let mut fixture = String::from(STUBS);
     fixture.push_str(&model_module("start_device_admission_model", ADMISSION));
-    fixture.push_str(&STUBS_DRIVER_START.replace("WAKE_MODEL", &model_module("wake", WAKE)));
+    fixture.push_str(&STUBS_DRIVER_START.replace(
+        "WAKE_MODEL",
+        &(model_module("wake", WAKE) + &model_module("call", CALL)),
+    ));
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
         fixture.push('\n');

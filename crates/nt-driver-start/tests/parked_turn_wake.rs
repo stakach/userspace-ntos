@@ -15,7 +15,7 @@ const WAITS: [ParkedWait; 14] = [
     ParkedWait::CallbackQuarantine,
     ParkedWait::ProviderCompletion,
     ParkedWait::StartBudget,
-    ParkedWait::ConnectChild,
+    ParkedWait::PumpChild,
     ParkedWait::BusyLaneCall,
     ParkedWait::RetainedOwner,
     ParkedWait::RestoreRetry,
@@ -48,7 +48,7 @@ fn no_parked_turn_state_is_strandable() {
             | ParkedTurnState::Released
             | ParkedTurnState::Uncertain => assert_eq!(wake, Some(TurnWake::Terminal), "{state:?}"),
             // A CONNECT pump's empty child observation waits on its decision's inputs (#652).
-            ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
+            ParkedTurnState::Parked(ParkedWait::PumpChild) => {
                 assert_eq!(wake, Some(TurnWake::Epoch(WakeSource::LocalChild)))
             }
             ParkedTurnState::Parked(ParkedWait::OwnerDeadline) => {

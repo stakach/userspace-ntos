@@ -17,6 +17,7 @@ const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executo
 const PARKED: &str =
     include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
+const CALL: &str = include_str!("../../nt-driver-start/src/parked_turn_call.rs");
 const MODEL: [&str; 4] = [
     include_str!("../../nt-component-suspension/src/hosted_work_queue_admission.rs"),
     include_str!("../../nt-component-suspension/src/hosted_work_queue_claim.rs"),
@@ -165,6 +166,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     fixture.push_str("}\n");
     fixture.push_str("pub mod nt_driver_start {\n");
     fixture.push_str(&model_module("wake", WAKE));
+    fixture.push_str(&model_module("call", CALL));
     fixture.push_str("}\n");
     for declaration in QUEUE_ITEMS {
         fixture.push_str(&item(QUEUE, declaration));

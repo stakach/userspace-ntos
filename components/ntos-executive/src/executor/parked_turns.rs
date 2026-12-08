@@ -183,9 +183,9 @@ impl ParkedTurns {
     /// polled for (#656); each poll consumes its cause. With no turn parked, only a spent
     /// queued-callback settlement budget polls: that work belongs to no turn (#700).
     pub(super) unsafe fn receive_blocks(&mut self, ready: nt_driver_start::ReadyNow) -> bool {
-        if self.add_device.is_none() && self.queued_callbacks.is_empty()
-            && ready.queued_settlement.is_none()
-        { return true; }
+        let turn = self.add_device.is_some() || !self.queued_callbacks.is_empty();
+        let hold = turn.then_some(nt_driver_start::RootHold::Turn);
+        if !nt_driver_start::wake_record_consulted(hold, ready) { return true; }
         match self.wake.before_receive(wake_epochs(), ready) {
             nt_driver_start::ParkedReceive::Block => true,
             nt_driver_start::ParkedReceive::Poll(source) => {

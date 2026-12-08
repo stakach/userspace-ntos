@@ -269,9 +269,10 @@ pub enum ParkedWait {
     ProviderCompletion,
     /// The pass spent its START budget with ready work left.
     StartBudget,
-    /// A CONNECT pump yielded with no child to run (its sealed empty child observation): no
-    /// retained child was ready, or every ready one was refused admission (#652).
-    ConnectChild,
+    /// A CONNECT or File pump yielded with no child to run (its sealed empty child
+    /// observation): no retained child was ready, or every ready one was refused admission
+    /// (#652, #382 S3d).
+    PumpChild,
     /// A Call the turn admitted was refused by its busy provider lane and waits, retained, in
     /// its own ingress row until that lane is released.
     BusyLaneCall,
@@ -331,6 +332,34 @@ pub enum TurnWake {
     Terminal,
 }
 
+/// What holds the root while it receives (#382 S3d).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RootHold {
+    /// A parked AddDevice or queued-callback turn.
+    Turn,
+    /// A settlement owner that holds a physical parent and its Reply with no turn parked on it.
+    Owner(super::ParkedTurn),
+}
+
+/// Whether the root's next receive consults the parked-turn wake record. A parked turn's does.
+/// With nothing held, only a spent queued-callback settlement budget polls: that work belongs
+/// to no turn (#700).
+pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> bool {
+    matches!(hold, Some(RootHold::Turn)) || ready.queued_settlement.is_some()
+}
+
+/// Whether the root honours `wake` while `hold` holds it. An epoch is compared only by the wake
+/// record; every other wake is a root event, the current pass or a terminal transition.
+pub const fn turn_wake_honoured(hold: RootHold, wake: TurnWake) -> bool {
+    match wake {
+        TurnWake::Epoch(_) => wake_record_consulted(Some(hold), ReadyNow::NONE),
+        TurnWake::CurrentPass
+        | TurnWake::Endpoint
+        | TurnWake::OwnerDeadline
+        | TurnWake::Terminal => true,
+    }
+}
+
 /// The event that leaves `state`, or `None` if nothing does: a strandable turn.
 pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
     match state {
@@ -343,7 +372,7 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             | ParkedWait::ParentRetry
             | ParkedWait::DeferredChild,
         ) => Some(TurnWake::Endpoint),
-        ParkedTurnState::Parked(ParkedWait::ConnectChild) => {
+        ParkedTurnState::Parked(ParkedWait::PumpChild) => {
             Some(TurnWake::Epoch(WakeSource::LocalChild))
         }
         ParkedTurnState::Parked(ParkedWait::OwnerDeadline) => Some(TurnWake::OwnerDeadline),
