@@ -33,7 +33,7 @@ fn nested_registry_retry_is_physically_covered_before_blocking_receive() {
 
     let receive = NESTED
         .split_once("let blocking = serviced_scheduler_yield || !timer_checkpoint;")
-        .and_then(|(_, body)| body.split_once("let arrival = runtime::receive(").map(|(body, _)| body))
+        .and_then(|(_, body)| body.split_once("let (arrival, root_handled) =").map(|(body, _)| body))
         .expect("nested physical Receive boundary");
     assert!(receive.contains("arm_nested_registry_retry_before_receive()")
         && receive.contains("if blocking")

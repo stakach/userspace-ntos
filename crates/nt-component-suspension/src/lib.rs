@@ -31,6 +31,12 @@ mod ingress;
 mod inline_irq_checkpoint;
 mod nested_pre_entry_checkpoint;
 mod nested_file_work_path;
+mod parked_receive;
+mod turn_mailbox;
+pub use turn_mailbox::{TurnMailbox, TurnMailboxError, TurnMailboxPhase};
+pub use parked_receive::{
+    arrival_owner, executive_remainder, ArrivalOwner, ExecutiveEventSeen, ParkedArrivalKind,
+};
 pub use nested_file_work_path::{nested_file_work_path, NestedFileWorkPath};
 pub use nested_pre_entry_checkpoint::{
     NestedPreEntryCheckpoint, NestedPreEntryChildReceipt, NestedPreEntryError,
@@ -200,7 +206,8 @@ pub use executor_table::{
 };
 mod executor_pool;
 pub use executor_pool::{
-    stack_high_water, ExecutorPool, PoolMemberError, PoolReceipt, TurnNesting, STACK_PAINT,
+    stack_high_water, ExecutorPool, PoolMemberError, PoolReceipt, StackHighWaterReport,
+    TurnNesting, STACK_PAINT,
     TOP_LEVEL_FREE_RESERVE,
 };
 pub mod executor_local;

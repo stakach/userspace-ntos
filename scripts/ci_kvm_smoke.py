@@ -161,6 +161,7 @@ TERMINAL_BOOT_STOP = re.compile(
     rb"|\[user #PF: tcb=1 cr2=0x[0-9a-fA-F]{16} err=0x[0-9a-fA-F]{16} "
     rb"rip=0x[0-9a-fA-F]{16}\]\r?\n"
     rb"\[no fault handler \xe2\x80\x94 suspending thread\]"
+    rb"|\[root-fault\] kind=[^\r\n]*"
     rb")\r?\n"
 )
 # The quiesce gate line precedes the executive's post-loop hive durability fence (#422). The
@@ -541,8 +542,10 @@ class SerialTerminalDetector(SerialPanicDetector):
             return "main-spawn-quarantined"
         if record.startswith("[sec-init] primary publication refused"):
             return "primary-publication-refused"
-        if record.startswith("[user #PF: tcb=1"):
+        if record.startswith("[user #PF: tcb=1") or record.startswith("[root-fault] kind=vm "):
             return "rootserver-page-fault"
+        if record.startswith("[root-fault]"):
+            return "rootserver-fault"
         if "WL: Failed to initialize Gina" in record:
             return "gina-load-failed"
         return "durability-refused"

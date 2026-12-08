@@ -192,6 +192,35 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         self.receive_restore_epoch(scope, key, owner, child).map(|_| ())
     }
 
+    /// Read-only (#696): the exact Waiting Receive child would be ready except that the
+    /// execution fence is held, and every holder of that fence is `lane`. A running pump and
+    /// an entered terminal mechanism both hold it. A newer nested execution, or any other
+    /// refusal, answers false. Nothing is selected, resumed or consumed here.
+    pub fn receive_restore_fenced_only_by(
+        &self,
+        scope: &NestedExecutionScope,
+        key: SuspensionKey,
+        owner: SuspensionOwner,
+        child: ExternalAdmissionKey,
+        lane: LaneHandle,
+    ) -> bool {
+        self.validate_receive_scope(scope).is_ok()
+            && !self.newer_nested_execution(scope)
+            && self.execution_busy()
+            && self.running.is_none_or(|running| running == lane)
+            && self.invoking_terminal_lanes().all(|invoking| invoking == lane)
+            && self.waiting_receive_epoch(scope, key, owner, child).is_ok()
+    }
+
+    fn newer_nested_execution(&self, scope: &NestedExecutionScope) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.lane.as_ref().is_some_and(|lane| {
+                matches!(lane.phase, LanePhase::NestedExecution(sequence)
+                    if sequence > scope.identity().sequence())
+            })
+        })
+    }
+
     fn receive_restore_epoch(
         &self,
         scope: &NestedExecutionScope,
@@ -200,16 +229,20 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         child: ExternalAdmissionKey,
     ) -> Result<u64, LaneError> {
         self.validate_receive_scope(scope)?;
-        if self.execution_busy()
-            || self.slots.iter().any(|slot| {
-                slot.lane.as_ref().is_some_and(|lane| {
-                    matches!(lane.phase, LanePhase::NestedExecution(sequence)
-                        if sequence > scope.identity().sequence())
-                })
-            })
-        {
+        if self.execution_busy() || self.newer_nested_execution(scope) {
             return Err(LaneError::Busy);
         }
+        self.waiting_receive_epoch(scope, key, owner, child)
+    }
+
+    /// The exact Receive child is the top Waiting frame of its parent's lane.
+    fn waiting_receive_epoch(
+        &self,
+        scope: &NestedExecutionScope,
+        key: SuspensionKey,
+        owner: SuspensionOwner,
+        child: ExternalAdmissionKey,
+    ) -> Result<u64, LaneError> {
         let lane = self.lane(scope.dispatch().lane())?;
         let frame = lane.suspensions.top()
             .ok_or(LaneError::Suspension(SuspensionError::NotFound))?;

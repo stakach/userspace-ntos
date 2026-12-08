@@ -85,6 +85,8 @@ pub enum WakeSource {
     DeferredStart,
     /// An input of a CONNECT pump's empty child decision changed.
     LocalChild,
+    /// The queued-callback settlement spent its budget on progress with work left (#700).
+    QueuedSettlement,
 }
 
 impl WakeSource {
@@ -101,6 +103,7 @@ impl WakeSource {
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
             Self::LocalChild => b"local-child",
+            Self::QueuedSettlement => b"queued-settlement",
         }
     }
 }
@@ -118,6 +121,9 @@ pub struct ReadyNow {
     pub add_device_child: Option<u64>,
     /// A START deferred behind a released AddDevice turn.
     pub deferred_start: Option<u64>,
+    /// The queued-callback settlement spent its budget with work left: the count of spent
+    /// budgets. Each needs a full budget of progress, so a refusal never changes it (#700).
+    pub queued_settlement: Option<u64>,
 }
 
 impl ReadyNow {
@@ -127,6 +133,7 @@ impl ReadyNow {
         nested_runner: None,
         add_device_child: None,
         deferred_start: None,
+        queued_settlement: None,
     };
 
     /// The first kind of ready work, if any.
@@ -139,6 +146,8 @@ impl ReadyNow {
             Some(WakeSource::AddDeviceChild)
         } else if self.deferred_start.is_some() {
             Some(WakeSource::DeferredStart)
+        } else if self.queued_settlement.is_some() {
+            Some(WakeSource::QueuedSettlement)
         } else {
             None
         }
@@ -266,8 +275,10 @@ pub enum ParkedWait {
     /// A Call the turn admitted was refused by its busy provider lane and waits, retained, in
     /// its own ingress row until that lane is released.
     BusyLaneCall,
-    /// The queued fence's owner settled to `Retained` at the receive boundary: it waits on its
-    /// own native completion, which arrives on the root's endpoint.
+    /// The queued fence's owner settled to `Retained` at the receive boundary: a File pump newer
+    /// than its claim waits on its own native completion, which arrives on the root's endpoint.
+    /// A refused terminal ACK is never such an owner: the ACK is a local CAS on the provider
+    /// ring that no completion follows, so its row quarantines instead (#652).
     RetainedOwner,
     /// A queued callback's child yielded and the root's retry of its restore was refused (by
     /// another lane's execution, a projection hold, a newer nested ticket or a service wait not

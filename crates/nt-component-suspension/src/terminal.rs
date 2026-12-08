@@ -198,9 +198,17 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
     }
 
     pub(super) fn terminal_execution_busy(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            slot.lane.as_ref().and_then(|lane| lane.terminal.as_ref())
-                .is_some_and(|record| matches!(record.phase, TerminalPhase::Invoking { .. }))
+        self.invoking_terminal_lanes().next().is_some()
+    }
+
+    /// Lanes whose entered terminal mechanism holds the execution fence.
+    pub(super) fn invoking_terminal_lanes(&self) -> impl Iterator<Item = LaneHandle> + '_ {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let record = slot.lane.as_ref()?.terminal.as_ref()?;
+            matches!(record.phase, TerminalPhase::Invoking { .. }).then_some(LaneHandle {
+                index: index as u32,
+                generation: slot.generation,
+            })
         })
     }
 

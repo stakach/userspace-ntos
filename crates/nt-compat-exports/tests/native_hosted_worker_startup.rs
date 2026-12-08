@@ -264,7 +264,7 @@ fn serviced_scheduler_yield_blocks_on_exact_worker_receive_despite_renewed_timer
     let timer = position("timer_work_pending");
     let yield_guard = position("scheduler_yield");
     let owner = position("receive_owner_for_retry");
-    let physical = position("receive");
+    let physical = position("receive_or_park");
     assert!(target < timer && timer < yield_guard && yield_guard < owner && owner < physical,
         "inspect retained READY first, then give pending timer one physical probe before yielding");
 
@@ -304,17 +304,18 @@ fn serviced_scheduler_yield_blocks_on_exact_worker_receive_despite_renewed_timer
     struct PhysicalProbe(bool);
     impl<'ast> Visit<'ast> for PhysicalProbe {
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-            if matches!(&*call.func, Expr::Path(path)
-                if path.path.segments.iter().any(|part| part.ident == "runtime")
-                    && path.path.segments.last().is_some_and(|part| part.ident == "receive")) {
-                self.0 |= call.args.len() == 4
+            // The physical receive, or a pool member's park at it (#382 step 2c).
+            if matches!(&*call.func, Expr::Path(path) if path.path.is_ident("receive_or_park")) {
+                self.0 |= call.args.len() == 5
                     && matches!(&call.args[0], Expr::Path(path)
+                        if path.path.is_ident("route"))
+                    && matches!(&call.args[1], Expr::Path(path)
                         if path.path.is_ident("execution"))
-                    && matches!(&call.args[1], Expr::Field(field)
+                    && matches!(&call.args[2], Expr::Field(field)
                         if matches!(&field.member, syn::Member::Named(name) if name == "tcb"))
-                    && matches!(&call.args[2], Expr::Path(path)
-                        if path.path.is_ident("blocking"))
                     && matches!(&call.args[3], Expr::Path(path)
+                        if path.path.is_ident("blocking"))
+                    && matches!(&call.args[4], Expr::Path(path)
                         if path.path.is_ident("trace_enclosed"));
             }
             syn::visit::visit_expr_call(self, call);

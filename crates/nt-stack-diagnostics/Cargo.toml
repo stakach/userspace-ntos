@@ -1,0 +1,13 @@
+[package]
+name = "nt-stack-diagnostics"
+description = "Stack diagnostics shared by the executive: the bounded frame-pointer walk, the root boot stack's guard classification, and the root fault record. no_std, no alloc, no dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

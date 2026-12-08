@@ -1,6 +1,7 @@
 //! Component receive-boundary policy and cumulative dispatch-depth bookkeeping.
 //! Demand snapshots select a scheduling boundary without owning a Reply, DPC, or endpoint.
 
+use core::ops::ControlFlow;
 use nt_component_suspension::{ComponentSuspensionLanes, LaneDispatchIdentity};
 
 /// Which typed receive boundary a resumed Win32k pump may yield through.
@@ -143,20 +144,21 @@ pub enum RunningLaneGate {
 /// message belongs to the pump continuation that resumed it, so whatever resume path handed
 /// the root back control, the root first drives the retained owners. Each pass must run a
 /// lane-owned receive (`lane_receives` advances) or retire the running lane; a pass that
-/// does neither has no owner for that lane and is reported, never waited on.
-pub fn drive_running_lane_before_idle_receive<L>(
+/// does neither has no owner for that lane and is reported, never waited on. A pass that
+/// proves a stop breaks with it at once, whatever the lane did: a stop is never discarded.
+pub fn drive_running_lane_before_idle_receive<L, B>(
     mut running: impl FnMut() -> Option<L>,
     mut lane_receives: impl FnMut() -> u64,
-    mut drive_owners: impl FnMut(&L),
-) -> RunningLaneGate {
+    mut drive_owners: impl FnMut(&L) -> ControlFlow<B>,
+) -> ControlFlow<B, RunningLaneGate> {
     while let Some(lane) = running() {
         let before = lane_receives();
-        drive_owners(&lane);
+        drive_owners(&lane)?;
         if running().is_some() && lane_receives() == before {
-            return RunningLaneGate::Undriven;
+            return ControlFlow::Continue(RunningLaneGate::Undriven);
         }
     }
-    RunningLaneGate::Idle
+    ControlFlow::Continue(RunningLaneGate::Idle)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

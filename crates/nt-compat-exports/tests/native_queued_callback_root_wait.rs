@@ -208,9 +208,15 @@ fn refreshed_reply_continues_the_claims_root_turn_and_retirement_watch() {
     );
     let ack = function_body(QUEUE, "unsafe fn acknowledge_resumed_return(");
     assert!(
-        ack.contains("terminal.physical != selector.physical")
+        ack.contains("!row.continuation.is_resuming()")
             && ack.contains(".acknowledge(claim)"),
-        "the exact terminal Reply authorizes the queue ACK; the claim seals its root receipt"
+        "only the claim's own resuming row is acknowledged; the claim seals its root receipt"
+    );
+    let finish = function_body(QUEUE, "unsafe fn finish_returned_callback(");
+    assert!(
+        finish.find("terminal_physical_bound(selector, inst)").unwrap()
+            < finish.find("acknowledge_resumed_return(selector)").unwrap(),
+        "the exact terminal source authenticates the return before the queue ACK"
     );
     let refreshed = function_body(
         QUEUE,

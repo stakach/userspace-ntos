@@ -8717,6 +8717,7 @@ pub(crate) unsafe fn root_work_ready_now(
                 (disposition == nt_driver_start::ParkedAddDeviceDisposition::RunChild)
                     .then_some(bits)),
         deferred_start: parked_turns::deferred_start_ready().then_some(0),
+        queued_settlement: queued_settlement_ready(),
     }
 }
 
@@ -15059,7 +15060,6 @@ unsafe fn trace_queued_callback_root_failure(
         Action::NeedsChild(selector) => ("needs-child", selector.diagnostic_identity()),
         Action::ResumeRecordedStep(selector) => ("resume-step", selector.diagnostic_identity()),
         Action::RetryRestore(selector) => ("retry-restore", selector.diagnostic_identity()),
-        Action::RetryTerminalAck(selector) => ("retry-ack", selector.diagnostic_identity()),
     });
     let top = current.last().copied();
     let mut record = nt_printf::record::RecordBuffer::<1536>::new();
@@ -15115,7 +15115,7 @@ unsafe fn running_lane_gate(
     handler: &mut ExecNtHandler,
     turns: &mut ParkedTurns,
     prerequisite: &mut Option<RootStartPrerequisite>,
-) -> nt_user_host::component_pump::RunningLaneGate {
+) -> ControlFlow<&'static [u8], nt_user_host::component_pump::RunningLaneGate> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     // The turn the last pass read, for the undriven receipt only.
     let mut add_device_owner = None;
@@ -15129,9 +15129,15 @@ unsafe fn running_lane_gate(
             add_device_owner = add_device;
             trace_running_lane_gate(running, passes, add_device.is_some());
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            if !matches!(settle_queued_callbacks(), ConnectPumpSettlement::Settled) {
-                trace_unreserved_running_start(1, 0, 0, 0);
-                return;
+            // The receive preparation's own classification: a Blocked settlement stops the
+            // root with its own reason, whatever this pass did to the lane.
+            match loop_receive::settle_queued_callbacks_before_receive() {
+                Err(reason) => return ControlFlow::Break(reason),
+                Ok(settlement) if settlement != loop_receive::QueuedSettlement::Settled => {
+                    trace_unreserved_running_start(1, 0, 0, 0);
+                    return ControlFlow::Continue(());
+                }
+                Ok(_) => {}
             }
             crate::driver_launch::redrive_entered_hosted_connect_completions();
             let (connect, deferred_running) = settle_suspended_connect_pumps_with_defer();
@@ -15183,7 +15189,7 @@ unsafe fn running_lane_gate(
                 trace_cross_lane_running_start_refusal(
                     connect, witness_matches, candidate_count, selected_ticket, step_code,
                 );
-                return;
+                return ControlFlow::Continue(());
             }
             // A retained START parent may still own this lane's next receive after its
             // first root redrive returned no completed ticket. Drive that exact kept
@@ -15244,9 +15250,10 @@ unsafe fn running_lane_gate(
                     redrive_flat_root_add_device_selected(handler, owner);
                 }
             }
+            ControlFlow::Continue(())
         },
     );
-    if gate == nt_user_host::component_pump::RunningLaneGate::Undriven {
+    if gate == ControlFlow::Continue(nt_user_host::component_pump::RunningLaneGate::Undriven) {
         if let Some(running) = runtime::hold_snapshot().running {
             crate::nested_restore_owner::trace_running_lane_owner(&running);
             if let Some(route) = running.route {
@@ -15508,7 +15515,7 @@ impl ParkedRootQueuedCallbackPermit {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         let selector = match crate::driver_launch::queued_callback_root_action()? {
             Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-            | Action::RetryRestore(selector) | Action::RetryTerminalAck(selector) => selector,
+            | Action::RetryRestore(selector) => selector,
         };
         crate::driver_launch::queued_callback_file_floor(selector)?;
         Some(Self(selector))
@@ -15518,7 +15525,7 @@ impl ParkedRootQueuedCallbackPermit {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         matches!(crate::driver_launch::queued_callback_root_action(),
             Some(Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-                | Action::RetryRestore(selector) | Action::RetryTerminalAck(selector))
+                | Action::RetryRestore(selector))
                 if selector == self.0)
             && crate::driver_launch::queued_callback_file_floor(self.0).is_some()
     }
@@ -16080,6 +16087,39 @@ unsafe fn settle_suspended_connect_pumps_with_defer() -> (
     (result, deferred_running)
 }
 
+/// Run one recorded CONNECT pump step as a root turn on a driver-turn pool member, which
+/// parks at each of its provider's receives for root to perform (#382 step 2c). The step never
+/// runs on root's own stack: with no pool, or a turn refused before its request, it is a named
+/// stop and the pump stays recorded with every Reply it holds.
+unsafe fn redrive_recorded_connect_pump_turn(
+    selector: crate::driver_launch::PortConnectPumpSelector,
+) -> crate::driver_launch::PortConnectPumpProgress {
+    use crate::driver_launch::PortConnectPumpProgress as Progress;
+    #[cfg(feature = "executor-processor-number-route")]
+    {
+        let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
+        let (stage, status): (&[u8], u64) = if owner.is_null() {
+            (b"no-pool", 0)
+        } else {
+            match unsafe { (&mut *owner).run_connect_pump_turn(selector) } {
+                Ok(progress) => return progress,
+                Err(error) => (error.stage, error.status),
+            }
+        };
+        crate::print_str(b"[executor-turn] connect-refused stage=");
+        crate::print_str(stage);
+        crate::print_str(b" status=");
+        crate::print_hex_u64(status);
+        crate::print_str(b"\n");
+        Progress::Blocked
+    }
+    #[cfg(not(feature = "executor-processor-number-route"))]
+    {
+        let _ = Progress::Blocked;
+        crate::driver_launch::redrive_recorded_connect_pump(selector)
+    }
+}
+
 unsafe fn settle_suspended_connect_pumps_inner(
     deferred_running: &mut Option<crate::driver_launch::DeferredRunningLane>,
 ) -> ConnectPumpSettlement {
@@ -16097,7 +16137,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
                 ConnectPumpSettlement::Settled => {}
                 other => return other,
             }
-            let progress = crate::driver_launch::redrive_recorded_connect_pump(selector);
+            let progress = redrive_recorded_connect_pump_turn(selector);
             trace_connect_pump_progress(&progress);
             match progress {
                 Progress::Blocked => return ConnectPumpSettlement::Blocked,
@@ -16151,7 +16191,7 @@ unsafe fn settle_suspended_connect_pumps_inner(
             ConnectPumpSettlement::Retained => return ConnectPumpSettlement::Retained,
             ConnectPumpSettlement::Blocked => return ConnectPumpSettlement::Blocked,
         }
-        let progress = crate::driver_launch::redrive_recorded_connect_pump(selector);
+        let progress = redrive_recorded_connect_pump_turn(selector);
         trace_connect_pump_progress(&progress);
         match progress {
             Progress::Blocked => return ConnectPumpSettlement::Blocked,
@@ -16250,8 +16290,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
                 _ => FilePumpTurn::Retained,
             };
         }
-        Action::ResumeRecordedStep(selector) | Action::RetryRestore(selector)
-        | Action::RetryTerminalAck(selector) => selector,
+        Action::ResumeRecordedStep(selector) | Action::RetryRestore(selector) => selector,
     };
     let Some(floor) = crate::driver_launch::queued_callback_file_floor(selector) else {
         return FilePumpTurn::Retained;
@@ -16273,25 +16312,44 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::RecordedStep | Progress::InnerFilePending => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
-        Progress::PendingTerminalAck => FilePumpTurn::Retained,
         Progress::Blocked => FilePumpTurn::Blocked,
     }
 }
 
+/// Queued-callback settlements that spent their budget on progress (#700).
+static QUEUED_SETTLEMENT_BUDGETS_SPENT: AtomicU64 = AtomicU64::new(0);
+/// The last queued-callback settlement spent its budget with work left.
+static QUEUED_SETTLEMENT_WORK_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// The work a spent settlement budget left, identified by the count of spent budgets. It is
+/// ready now: no native completion follows it, only the root's next pass (#700).
+fn queued_settlement_ready() -> Option<u64> {
+    QUEUED_SETTLEMENT_WORK_LEFT.load(Ordering::Acquire)
+        .then(|| QUEUED_SETTLEMENT_BUDGETS_SPENT.load(Ordering::Acquire))
+}
+
 /// A queue-only pass is used before ordinary CONNECT/Hook redrives. It does not inspect an
 /// unrelated Hook source that can only finish after its own parent has resumed.
+///
+/// A pass that spends its whole budget on progress still has work left. It returns `Retained`
+/// so its callers wait in the root's receive, but that work is reported ready now
+/// ([`root_work_ready_now`]): the receive polls once per spent budget and the next pass settles
+/// on, instead of blocking as though an owner awaited its own completion (#700).
 unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
     for _ in 0..512 {
-        match settle_queued_callback_turn() {
+        let settlement = match settle_queued_callback_turn() {
             FilePumpTurn::Progressed => continue,
-            FilePumpTurn::Settled => return ConnectPumpSettlement::Settled,
-            FilePumpTurn::AwaitingLocalChild =>
-                return ConnectPumpSettlement::AwaitingLocalChild,
-            FilePumpTurn::RetryableRestore => return ConnectPumpSettlement::RetryableRestore,
-            FilePumpTurn::Retained => return ConnectPumpSettlement::Retained,
-            FilePumpTurn::Blocked => return ConnectPumpSettlement::Blocked,
-        }
+            FilePumpTurn::Settled => ConnectPumpSettlement::Settled,
+            FilePumpTurn::AwaitingLocalChild => ConnectPumpSettlement::AwaitingLocalChild,
+            FilePumpTurn::RetryableRestore => ConnectPumpSettlement::RetryableRestore,
+            FilePumpTurn::Retained => ConnectPumpSettlement::Retained,
+            FilePumpTurn::Blocked => ConnectPumpSettlement::Blocked,
+        };
+        QUEUED_SETTLEMENT_WORK_LEFT.store(false, Ordering::Release);
+        return settlement;
     }
+    QUEUED_SETTLEMENT_BUDGETS_SPENT.fetch_add(1, Ordering::AcqRel);
+    QUEUED_SETTLEMENT_WORK_LEFT.store(true, Ordering::Release);
     ConnectPumpSettlement::Retained
 }
 

@@ -18,6 +18,9 @@ pub enum RootTurn {
     /// Ask the member to report the executor-local state it runs with: its IPC buffer, its
     /// turn client and root's parked-turn fences (#382 step 2a).
     StateCensus,
+    /// Run the recorded CONNECT pump step: the member parks at its provider's receive and
+    /// root performs each arrival for it (#382 step 2c).
+    ConnectPump,
 }
 
 /// Table-issued identity for one root-owned private Call. Its nonce comes from the same

@@ -47,6 +47,11 @@ mod timer_route;
 #[path = "native_driver_turn_pool.rs"]
 mod driver_turn_pool;
 #[cfg(feature = "executor-processor-number-route")]
+#[path = "native_connect_turn.rs"]
+mod connect_turn;
+#[cfg(feature = "executor-processor-number-route")]
+pub(crate) use connect_turn::{park_receive, ParkedReceive, ParkedReceiveOutcome};
+#[cfg(feature = "executor-processor-number-route")]
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
 /// Diagnostic, processor and timer: the typed workers of [`NativeWorkerRole::worker_slot`].
@@ -139,6 +144,9 @@ struct WorkerEntryArgs {
     reply: u64,
     expected_local: *const ExecutorLocal,
     role: NativeWorkerRole,
+    /// A driver-turn member's CONNECT turn cell (#382 step 2c).
+    #[cfg(feature = "executor-processor-number-route")]
+    connect_turn: connect_turn::ConnectTurnCell,
     #[cfg(feature = "executor-processor-number-route")]
     processor_route: core::sync::atomic::AtomicPtr<nt_user_host::processor_route::ProcessorReadRoute>,
     #[cfg(feature = "executor-processor-number-route")]
@@ -199,6 +207,8 @@ struct NativePassiveWorker {
     supervisor: Option<Box<NativeSupervisorProbe>>,    /// The supervisor Reply table a driver turn's fault binding names. Retained once a turn is
     /// bound: a faulted or uncertain turn may still report against it.
     turn_fault_replies: Option<RootReplySlotTable>,
+    /// The high-water this slot's `[executor-stack]` receipt last reported.
+    stack_report: nt_component_suspension::StackHighWaterReport,
 }
 
 impl NativePassiveWorker {
@@ -237,6 +247,7 @@ impl NativePassiveWorker {
             #[cfg(feature = "executor-fault-supervisor-probe")]
             supervisor: None,
             turn_fault_replies: None,
+            stack_report: nt_component_suspension::StackHighWaterReport::new(),
         })
     }
 }
@@ -256,6 +267,9 @@ pub(crate) struct NativeWorkerProbe {
     /// A member's run whose idle answer was uncertain. It holds the run token, so no other
     /// executor runs until root reconciles it; it is never yielded or retried blindly.
     retained_driver_turn_run: Option<nt_component_suspension::ExecutorRun>,
+    /// Bounded `[executor-turn] slot/turn=connect/...` receipts printed so far.
+    #[cfg(feature = "executor-processor-number-route")]
+    connect_receipts: u64,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_probe_attempted: bool,
     #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -305,6 +319,8 @@ impl NativeWorkerProbe {
                 driver_turns,
                 driver_turn_pool: nt_component_suspension::ExecutorPool::new(),
                 retained_driver_turn_run: None,
+                #[cfg(feature = "executor-processor-number-route")]
+                connect_receipts: 0,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_probe_attempted: false,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -552,6 +568,8 @@ impl NativeWorkerProbe {
                 reply,
                 expected_local: base,
                 role,
+                #[cfg(feature = "executor-processor-number-route")]
+                connect_turn: connect_turn::ConnectTurnCell::new(),
                 #[cfg(feature = "executor-processor-number-route")]
                 processor_route: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 #[cfg(feature = "executor-processor-number-route")]

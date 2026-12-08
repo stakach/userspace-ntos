@@ -55,6 +55,7 @@ nt-rtl-work-item
 nt-setupapi
 nt-sim-device
 nt-srm-message
+nt-stack-diagnostics
 nt-status
 nt-time
 nt-types

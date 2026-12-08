@@ -50,7 +50,7 @@ fn root_settles_hook_file_child_before_resuming_its_connect_parent() {
         .expect("nested Hook File pump settlement");
     let deposit = fresh_child.find("record_suspended_connect_pump_child_step(selector, step)")
         .expect("CONNECT child receipt deposited before Hook settlement");
-    let parent = fresh_child.find("redrive_recorded_connect_pump(selector)")
+    let parent = fresh_child.find("redrive_recorded_connect_pump_turn(selector)")
         .expect("CONNECT parent resume");
     assert!(deposit < hook && hook < parent,
         "the Hook child must finish its retained pump before CONNECT resumes its physical parent");
