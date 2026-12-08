@@ -1129,3 +1129,11 @@ diagnosis-free failure.
 - Before reporting any commit as done, run `scripts/check_executive_layout_statics.sh` and a
   full `cargo test -p nt-compat-exports --locked --no-fail-fast`, and report their measured
   results. Do the same for work delegated to a subagent.
+
+## The Coordinator Merges After KVM
+- When a PR is waiting for KVM, do not merge it, even once crate CI is green. The coordinator
+  merges after both KVM and green CI (#735). A merge instruction applies only to the PR it
+  names, and only after the evidence it names.
+- To find the last catch-all of a kind, search every function that classifies the same value,
+  not only the paths a pin already lists. #671's `pump-failed status=0x103` outlived
+  Stage B in `classify_ordinary_gui_copyout_result`, which the catch-all pin never covered.

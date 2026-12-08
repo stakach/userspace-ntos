@@ -1357,6 +1357,28 @@ pub(crate) unsafe fn current_unexecuted_hosted_delivery(
     result
 }
 
+/// Read the exact Call root's Reply holds for `badge`, as its ingress row retains it (#731):
+/// one delivered, unreleased, uncompleted row whose Call owns `reply` in root's slot. Any other
+/// observation is `None`; nothing here changes the row.
+pub(crate) unsafe fn with_delivered_call_message<R>(
+    reply: u64,
+    badge: u64,
+    read: impl FnOnce(&ReceivedMessage) -> R,
+) -> Option<R> {
+    if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != reply {
+        return None;
+    }
+    let mut rows = (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding.badge == badge && row.delivered && !row.released && row.completion.is_none()
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    let call = row.call.as_ref().filter(|call| call.reply() == reply)?;
+    Some(read(call.message()))
+}
+
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted
 /// root Call arrives. The permit is issued and checked against the newest retained queue row.
 pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
