@@ -387,6 +387,11 @@ pub(crate) unsafe fn run_receive(
     boundary: crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary,
 ) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>, ()> {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    // #671: reserve the GUI copyout owner before the restore begins. Refusal has no effect;
+    // the same settled boundary is retried later.
+    let Some(gui_reservation) = win32k_glue::ordinary_gui_copyout_owner::Reservation::new() else {
+        return Ok(Some(boundary));
+    };
     let mut frame_begun = false;
     // Matched in place: moving the prepared frame out would copy it into a second slot that
     // stays live across the Receive pump (#703).
@@ -401,7 +406,7 @@ pub(crate) unsafe fn run_receive(
         return Ok(Some(boundary));
     };
     let pumped = win32k_glue::resume_suspended_receive_component(prepared.pending(), boundary);
-    finish_receive(nt_handler, prepared, pumped)
+    finish_receive(nt_handler, prepared, pumped, gui_reservation.ticket())
 }
 
 /// Retire or rearm the exact Receive frame from its returned pump. It runs after the pump
@@ -411,6 +416,7 @@ unsafe fn finish_receive(
     nt_handler: *mut ExecNtHandler,
     prepared: &PreparedReceive,
     pumped: win32k_glue::ReceivePumpCompletion,
+    gui_ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
 ) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>, ()> {
     let (lane, frame, continuation) = (prepared.lane, &prepared.frame, prepared.continuation());
     let (pump_completion, callback_transfer) = match pumped {
@@ -427,6 +433,9 @@ unsafe fn finish_receive(
         win32k_glue::ReceivePumpCompletion::PauseRetained(pause, pump, channel, transfer) =>
             (ComponentPumpCompletion::PauseRetained(continuation.pending, pump, channel,
                 pause), transfer),
+        win32k_glue::ReceivePumpCompletion::GuiCopyoutPending(pump, channel, transfer) =>
+            (ComponentPumpCompletion::GuiCopyoutPending(gui_ticket, continuation.pending, pump,
+                channel), transfer),
         win32k_glue::ReceivePumpCompletion::Reparked(next) => {
             rearm_receive_reparked(prepared, &next);
             return Ok(None);
@@ -828,7 +837,13 @@ unsafe fn retain_gui_copyout(
             PendingComponentDispatch::ServiceWait(pending) => (pending.snapshot.dispatch,
                 pending.snapshot.client, pending.snapshot.arg_snapshot_len,
                 pending.snapshot.arg_snapshot),
-            _ => panic!("only provider, LPC and service-wait resumes own a GUI copyout"),
+            PendingComponentDispatch::Receive(pending) => (pending.snapshot.dispatch,
+                pending.snapshot.client, pending.snapshot.arg_snapshot_len,
+                pending.snapshot.arg_snapshot),
+            PendingComponentDispatch::RootMaintenance(_)
+            | PendingComponentDispatch::NestedRestore(_)
+            | PendingComponentDispatch::GuiCopyout(_) =>
+                panic!("only provider, LPC, service-wait and receive resumes own a GUI copyout"),
         };
         if win32k_glue::retain_resumed_gui_copyout(
             *ticket, *pump, *channel, dispatch, client, arg_snapshot_len, arg_snapshot, origin,

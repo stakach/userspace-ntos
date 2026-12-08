@@ -28,28 +28,37 @@ fn before(body: &str, first: &str, second: &str) -> bool {
     }
 }
 
-/// (source, signature, page settlement, the owned GUI return, what makes it nested)
-const OWNED: [(&str, &str, &str, &str, &str); 3] = [
+/// (source, signature, page settlement, the owned GUI return, what keeps it ordinary)
+const OWNED: [(&str, &str, &str, &str, &str); 4] = [
     (
         GLUE,
         "pub(crate) unsafe fn resume_suspended_provider_wait_component(",
         "settle_pump_page(",
         "ProviderWaitResume::GuiCopyoutPending(pump, channel)",
-        "!pending.nested_user_callback",
+        " && !pending.nested_user_callback",
     ),
     (
         GLUE,
         "pub(crate) unsafe fn resume_suspended_lpc_wait_component(",
         "settle_pump_page(",
         "LpcWaitPumpCompletion::GuiCopyoutPending(pump, channel)",
-        "!pending.nested_user_callback",
+        " && !pending.nested_user_callback",
     ),
     (
         RECEIVE,
         "pub(crate) unsafe fn resume_suspended_service_wait_component(",
         "settle_service_wait_pump_page(",
         "ServiceWaitPumpCompletion::GuiCopyoutPending(pump, channel)",
-        "pending.snapshot.callback_token.is_none()",
+        " && pending.snapshot.callback_token.is_none()",
+    ),
+    // The receive parent row was taken and acknowledged before the pump ran; the frame is a
+    // plain Resuming frame, so every GUI copyout it returns is ordinary.
+    (
+        RECEIVE,
+        "pub(crate) unsafe fn resume_suspended_receive_component(",
+        "settle_pump_page(",
+        "ReceivePumpCompletion::GuiCopyoutPending(pump, channel, callback_transfer)",
+        "",
     ),
 ];
 
@@ -64,7 +73,7 @@ fn a_resumed_gui_copyout_classifies_before_its_page_is_settled() {
         let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             flat.contains(&format!(
-                "let gui_owned = pause == ResumePumpPause::GuiCopyoutPending && {ordinary};"
+                "let gui_owned = pause == ResumePumpPause::GuiCopyoutPending{ordinary};"
             )),
             "{signature} owns only an ordinary GUI copyout"
         );
@@ -93,7 +102,7 @@ fn a_resumed_gui_copyout_classifies_before_its_page_is_settled() {
 }
 
 #[test]
-fn a_nested_or_receive_gui_copyout_stays_retained() {
+fn a_nested_gui_copyout_stays_retained() {
     for (source, signature) in [
         (
             GLUE,
@@ -107,10 +116,6 @@ fn a_nested_or_receive_gui_copyout_stays_retained() {
             RECEIVE,
             "pub(crate) unsafe fn resume_suspended_service_wait_component(",
         ),
-        (
-            RECEIVE,
-            "pub(crate) unsafe fn resume_suspended_receive_component(",
-        ),
     ] {
         let body = body(source, signature);
         let at = body
@@ -122,6 +127,44 @@ fn a_nested_or_receive_gui_copyout_stays_retained() {
             "{signature} retains a GUI copyout it does not own"
         );
     }
+}
+
+#[test]
+fn a_receive_gui_copyout_is_never_retained_raw() {
+    let body = body(RECEIVE, "pub(crate) unsafe fn resume_suspended_receive_component(");
+    let at = body
+        .find("retained @ (ResumePumpPause::RootIngress")
+        .expect("receive retained arm");
+    let pattern = body[at..].split_once("=>").unwrap().0;
+    assert!(!pattern.contains("ResumePumpPause::GuiCopyoutPending"));
+    assert!(RECEIVE.contains(
+        "GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,\n        crate::service_sec_image::GuiCallbackTransfer),"
+    ));
+}
+
+#[test]
+fn the_receive_reserves_the_gui_owner_and_hands_the_frame_over() {
+    let run = body(EXECUTE, "pub(crate) unsafe fn run_receive(");
+    assert!(before(
+        run,
+        "ordinary_gui_copyout_owner::Reservation::new()",
+        "prepare_receive("
+    ));
+    // Nothing has begun before the reservation: refusal returns the same boundary.
+    let refused = &run[run.find("Reservation::new()").unwrap()..];
+    let refused = &refused[..refused.find("};").unwrap()];
+    assert!(refused.contains("return Ok(Some(boundary));"));
+    assert!(run.contains("finish_receive(nt_handler, prepared, pumped, gui_reservation.ticket())"));
+    let finish = body(EXECUTE, "unsafe fn finish_receive(");
+    let at = finish
+        .find("win32k_glue::ReceivePumpCompletion::GuiCopyoutPending(pump, channel, transfer)")
+        .expect("finish_receive owns a GUI copyout");
+    assert!(finish[at..at + 300].contains(
+        "ComponentPumpCompletion::GuiCopyoutPending(gui_ticket, continuation.pending, pump,"
+    ));
+    let retain = body(EXECUTE, "unsafe fn retain_gui_copyout(");
+    assert!(retain.contains("PendingComponentDispatch::Receive(pending) => (pending.snapshot.dispatch,"));
+    assert!(!retain.contains("_ => panic!("));
 }
 
 #[test]
