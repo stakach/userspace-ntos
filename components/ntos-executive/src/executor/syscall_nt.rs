@@ -731,7 +731,7 @@ pub(super) unsafe fn syscall_nt_route(
                     None
                 };
                 if let Some(reason) = unowned {
-                    if fence_win32k_handoff_caller(reason, pi, current_tid, lp.msg.m0) {
+                    if fence_win32k_handoff_caller(reason, event_runtime.fenced_caller(), lp.msg.m0) {
                         handoff.callback_suspended = false;
                         handoff.parked = true;
                     } else {

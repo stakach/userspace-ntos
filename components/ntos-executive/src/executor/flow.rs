@@ -227,12 +227,12 @@ pub(super) unsafe fn contain_fenced_caller(
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
     filled_pages: &[u64; 512],
-    pi: usize,
-    tid: u64,
+    caller: nt_user_host::fenced_reply::FencedCaller,
     ssn: u64,
     reason: &'static [u8],
 ) -> Turn {
-    let fenced = fence_win32k_handoff_caller(reason, pi, tid, ssn);
+    let pi = caller.pi;
+    let fenced = fence_win32k_handoff_caller(reason, caller, ssn);
     procs[pi].faults = exit.faults;
     procs[pi].first = exit.first;
     procs[pi].ntfaults = exit.ntfaults;
@@ -249,7 +249,7 @@ pub(super) unsafe fn contain_fenced_caller(
     print_str(b" pi/tid/ssn=");
     print_u64(pi as u64);
     print_str(b"/");
-    print_u64(tid);
+    print_u64(caller.tid);
     print_str(b"/");
     print_hex_u64(ssn);
     print_str(b"\n");
