@@ -57,3 +57,42 @@ impl ReceiveBoundaryRefusal {
         Self { check, cause }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ReceiveBoundaryCause as Cause, ReceiveBoundaryCheck as Check, *};
+    use nt_component_suspension::SuspensionError;
+
+    fn refusal(check: Check, cause: Cause) -> ReceiveBoundaryRefusal {
+        ReceiveBoundaryRefusal::new(check, cause)
+    }
+
+    /// KVM 47980477602: the child was refused PageBusy, the page holder's lane then ran, and
+    /// the retry refused. A fence held only by that holder must wait in the bounded page-busy
+    /// loop; every identity, ownership and uncertain-effect refusal stays named and terminal.
+    #[test]
+    fn only_the_page_holders_execution_fence_waits() {
+        let fenced = refusal(Check::Readiness, Cause::Lane(LaneError::Busy));
+        assert!(fenced.waits_on_page_holder(true));
+        assert!(!fenced.waits_on_page_holder(false),
+            "a fence held by any other lane or nested execution is not the holder's progress");
+        for terminal in [
+            refusal(Check::Readiness, Cause::Lane(LaneError::Suspension(SuspensionError::NotTop))),
+            refusal(Check::Readiness, Cause::Lane(LaneError::WrongBinding)),
+            refusal(Check::Readiness, Cause::Lane(LaneError::InvalidPhase)),
+            refusal(Check::Readiness, Cause::Lane(LaneError::NoCapacity)),
+            refusal(Check::PageRejected, Cause::Page(SharedPageLeaseError::Uncertain)),
+            refusal(Check::PageRejected, Cause::Page(SharedPageLeaseError::Empty)),
+            refusal(Check::PageRejected, Cause::Page(SharedPageLeaseError::WrongSnapshot)),
+            refusal(Check::PageFenced, Cause::Page(SharedPageLeaseError::NotTop)),
+            refusal(Check::FrameIdentity, Cause::None),
+            refusal(Check::LeaseSnapshot, Cause::None),
+            refusal(Check::SettlementRejected, Cause::None),
+            refusal(Check::ParentScope, Cause::Ingress(11)),
+            refusal(Check::Install, Cause::Ingress(8)),
+            refusal(Check::Consume, Cause::Ingress(11)),
+        ] {
+            assert!(!terminal.waits_on_page_holder(true), "{terminal:?} must stay terminal");
+        }
+    }
+}
