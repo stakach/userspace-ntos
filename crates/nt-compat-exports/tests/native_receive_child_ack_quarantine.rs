@@ -1,12 +1,12 @@
-//! A refused Receive-child ACK stops the root instead of panicking it (#727).
+//! A refused Receive-child ACK is contained instead of stopping the root (#727 7d).
 //!
 //! A selected Receive child's fault is serviced and its ACK is refused before any effect (for
 //! example, its thread's binding retired first), or the send is indeterminate. The root
-//! quarantines the child's Reply, which leaves the child's CALLS row delivered and
-//! unacknowledged, then receives again with a fresh slot. That receive finds no outer
-//! boundary (the child was not acknowledged) and no deliverable Call (only the child may be
-//! delivered while it is pending), and must not reach the assertion that a pending child is
-//! never replaced: the loop is serving one child it can no longer settle.
+//! quarantines the child's Reply first (the Reply-slot rule: that Reply is never passed to
+//! another receive), then quarantines the child's settlement with its parked parent, then
+//! receives again with a fresh slot. The child no longer owns the loop, so the root admits
+//! other work. A child the root cannot quarantine (for example, one whose ACK was
+//! acknowledged) is still served by nothing: the root stops under a named receipt.
 //!
 //! The fixture compiles the production `receive_after_reply` and `receive_waiting` from
 //! `executive_ingress.rs` against a world where exactly that child is pending.
@@ -43,6 +43,16 @@ thread_local! {
     /// The selected Receive child is delivered and not acknowledged.
     pub static CHILD_PENDING: Cell<bool> = const { Cell::new(true) };
     pub static BLOCKING_RECEIVES: Cell<u32> = const { Cell::new(0) };
+    /// Whether the child's ACK was sent and acknowledged (C1): such a child is not quarantined.
+    pub static ACK_ACKNOWLEDGED: Cell<bool> = const { Cell::new(false) };
+    /// The slot the root held when it quarantined the child's settlement.
+    pub static QUARANTINED_AT_SLOT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause { AckNotSent }
+impl Cause {
+    pub const fn name(self) -> &'static [u8] { b"ack-not-sent" }
 }
 
 thread_local! {
@@ -149,6 +159,17 @@ pub mod runtime {
         CHILD_PENDING.with(Cell::get)
             .then_some(PendingReceiveChild { pi: 3, tid: 0x2c, completion: b"unacknowledged" })
     }
+    /// The child's settlement and parent are quarantined together; a child whose ACK was
+    /// acknowledged refuses with nothing changed. Any other Reply is not a Receive child.
+    pub unsafe fn quarantine_unacknowledged_receive_child(reply: u64)
+        -> Result<Option<Cause>, Error>
+    {
+        if reply != CHILD_REPLY || !CHILD_PENDING.with(Cell::get) { return Ok(None); }
+        if ACK_ACKNOWLEDGED.with(Cell::get) { return Err(Error::Other); }
+        QUARANTINED_AT_SLOT.with(|slot| slot.set(Some(REPLY_MAIN_SLOT.load(Ordering::Relaxed))));
+        CHILD_PENDING.with(|pending| pending.set(false));
+        Ok(Some(Cause::AckNotSent))
+    }
     pub unsafe fn service_autonomous() -> Result<bool, Error> { Ok(false) }
     pub unsafe fn trace_ifeo_root_receive() {}
     /// A blocking receive with nothing else ready would wait for good; record and return a
@@ -199,16 +220,38 @@ pub mod crate_paths {
 "##;
 
 const CASES: &str = r##"
-/// Sub-cause A/B/C1: the ACK was not delivered and the child's Reply quarantine succeeded.
-/// The loop cannot settle that child; it must stop, not panic.
+/// Sub-cause A/B: the ACK was not delivered and the child's Reply quarantine succeeded. The
+/// child's settlement is quarantined after its Reply, and the root receives other work.
 #[test]
-fn a_quarantined_child_ack_stops_instead_of_panicking() {
+fn a_child_whose_ack_was_not_delivered_is_quarantined_and_the_root_receives_again() {
+    REPLY_MAIN_SLOT.store(CHILD_REPLY, Ordering::Relaxed);
+    let outcome = std::panic::catch_unwind(|| unsafe {
+        receive_after_reply(CHILD_REPLY, false, true)
+    });
+    let outcome = outcome.expect("the root panicked after quarantining the child's Reply");
+    assert!(matches!(outcome, ReceiveOutcome::Message((7, ..))), "{outcome:?}");
+    assert_eq!(QUARANTINED_AT_SLOT.with(Cell::get), Some(0),
+        "the child's Reply leaves the slot before its settlement is quarantined");
+    assert!(!CHILD_PENDING.with(Cell::get));
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get), 1, "the root receives with a fresh slot");
+    OUT.with(|out| assert!(out.borrow().contains(
+        "[receive-child-quarantine] reply=64 cause=ack-not-sent\n"),
+        "one receipt names the child's Reply and cause: {}", out.borrow()));
+}
+
+/// Sub-cause C1: the ACK was acknowledged, so the child is not quarantined. The loop cannot
+/// settle that child; it stops under a named receipt, not a panic or a wait.
+#[test]
+fn a_child_that_cannot_be_quarantined_stops_the_root_under_its_receipt() {
+    ACK_ACKNOWLEDGED.with(|acknowledged| acknowledged.set(true));
+    REPLY_MAIN_SLOT.store(CHILD_REPLY, Ordering::Relaxed);
     let outcome = std::panic::catch_unwind(|| unsafe {
         receive_after_reply(CHILD_REPLY, false, true)
     });
     let outcome = outcome.expect("the root panicked after quarantining the child's Reply");
     assert!(matches!(outcome, ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild)),
         "{outcome:?}");
+    assert!(CHILD_PENDING.with(Cell::get), "a refused quarantine changes nothing");
     assert_eq!(BLOCKING_RECEIVES.with(Cell::get), 0,
         "the root must not wait behind a child it cannot settle");
     OUT.with(|out| assert!(out.borrow().contains(
@@ -223,11 +266,12 @@ fn with_no_pending_child_the_root_receives_again() {
     REPLY_MAIN_SLOT.store(CHILD_REPLY, Ordering::Relaxed);
     let outcome = unsafe { receive_after_reply(CHILD_REPLY, false, true) };
     assert!(matches!(outcome, ReceiveOutcome::Message((7, ..))), "{outcome:?}");
+    assert_eq!(QUARANTINED_AT_SLOT.with(Cell::get), None);
 }
 "##;
 
 #[test]
-fn a_refused_receive_child_ack_does_not_panic_the_root() {
+fn a_refused_receive_child_ack_is_contained() {
     let functions = format!("{}\n{}",
         item(INGRESS, "pub(crate) unsafe fn receive_waiting("),
         item(INGRESS, "unsafe fn receive_after_reply("));
@@ -254,5 +298,5 @@ fn a_refused_receive_child_ack_does_not_panic_the_root() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 2 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 3 passed"), "every case ran:\n{stdout}");
 }
