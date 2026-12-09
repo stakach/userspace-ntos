@@ -1,5 +1,5 @@
 use super::*;
-use nt_process::ImpersonationContext;
+use nt_process::{native_handle::NativeHandleCaller, ImpersonationContext};
 use nt_security::{
     security_descriptor_bytes_for_access, AccessToken, SecurityImpersonationLevel, Sid, TokenId,
     TokenType,
@@ -159,6 +159,117 @@ fn missing_subject_or_primary_token_assigns_nothing() {
     assert_eq!(
         assign_thread_object_security(&f.pm, &mut f.tokens, f.user),
         Err(STATUS_NO_TOKEN)
+    );
+    assert_eq!(references(&f.tokens, &[f.user_token]), before);
+}
+
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const ALL_ACCESS: u32 = 0x001f_ffff;
+
+fn caller(f: &Fixture, thread: ThreadId, mode: nt_types::AccessMode) -> NativeHandleCaller {
+    let lifetime = f.pm.thread_lifetime(thread).unwrap();
+    f.pm.capture_native_handle_caller(lifetime, mode).unwrap()
+}
+
+/// Give the user process and its thread the descriptors the initial System thread assigns.
+fn system_created_target(f: &mut Fixture) {
+    let process =
+        assign_process_object_security(&f.pm, &mut f.tokens, f.system_thread, Some(f.system))
+            .unwrap();
+    let thread = assign_thread_object_security(&f.pm, &mut f.tokens, f.system).unwrap();
+    f.pm.insert_process_security(f.user, process).unwrap();
+    f.pm.insert_thread_security(f.user_thread, thread).unwrap();
+}
+
+fn outcome(result: Result<nt_security::AccessCheckResult, u32>) -> (u32, u32) {
+    let result = result.unwrap();
+    (result.status, result.granted_access)
+}
+
+#[test]
+fn open_checks_the_callers_subject_against_the_targets_descriptor() {
+    let mut f = fixture();
+    system_created_target(&mut f);
+    let system_token = f.pm.process_primary_token(f.system).unwrap();
+    let before = references(&f.tokens, &[system_token, f.user_token]);
+    let user_mode = nt_types::AccessMode::UserMode;
+    let (target, target_thread) = (f.user, f.user_thread);
+
+    // SYSTEM holds SeDebugPrivilege enabled.
+    let system = caller(&f, f.system_thread, user_mode);
+    let opened =
+        authorize_process_object_open(&f.pm, &mut f.tokens, system, target, MAXIMUM_ALLOWED);
+    assert_eq!(outcome(opened), (0, ALL_ACCESS));
+    let opened =
+        authorize_thread_object_open(&f.pm, &mut f.tokens, system, target_thread, MAXIMUM_ALLOWED);
+    assert_eq!(outcome(opened), (0, ALL_ACCESS));
+
+    // The user's own process now carries a SYSTEM-created DACL the user is not in.
+    let user = caller(&f, f.user_thread, user_mode);
+    let opened = authorize_process_object_open(
+        &f.pm,
+        &mut f.tokens,
+        user,
+        target,
+        PROCESS_QUERY_INFORMATION,
+    );
+    assert_eq!(outcome(opened), (nt_security::STATUS_ACCESS_DENIED, 0));
+    let opened = authorize_thread_object_open(
+        &f.pm,
+        &mut f.tokens,
+        user,
+        target_thread,
+        THREAD_QUERY_INFORMATION,
+    );
+    assert_eq!(outcome(opened), (nt_security::STATUS_ACCESS_DENIED, 0));
+
+    // The caller's PreviousMode selects SeAccessCheck's KernelMode grant.
+    let kernel = caller(&f, f.user_thread, nt_types::AccessMode::KernelMode);
+    let opened = authorize_process_object_open(
+        &f.pm,
+        &mut f.tokens,
+        kernel,
+        target,
+        PROCESS_QUERY_INFORMATION,
+    );
+    assert_eq!(outcome(opened), (0, PROCESS_QUERY_INFORMATION));
+    assert_eq!(references(&f.tokens, &[system_token, f.user_token]), before);
+}
+
+#[test]
+fn an_impersonating_caller_opens_as_its_client() {
+    let mut f = fixture();
+    system_created_target(&mut f);
+    let system_thread = f.system_thread;
+    let (client, _) = impersonate(&mut f, system_thread);
+    let system_token = f.pm.process_primary_token(f.system).unwrap();
+    let before = references(&f.tokens, &[system_token, client]);
+    let system = caller(&f, system_thread, nt_types::AccessMode::UserMode);
+    let opened = authorize_process_object_open(
+        &f.pm,
+        &mut f.tokens,
+        system,
+        f.user,
+        PROCESS_QUERY_INFORMATION,
+    );
+    assert_eq!(outcome(opened), (nt_security::STATUS_ACCESS_DENIED, 0));
+    assert_eq!(references(&f.tokens, &[system_token, client]), before);
+}
+
+#[test]
+fn a_missing_target_is_not_authorized() {
+    let mut f = fixture();
+    let before = references(&f.tokens, &[f.user_token]);
+    let user = caller(&f, f.user_thread, nt_types::AccessMode::UserMode);
+    assert_eq!(
+        authorize_process_object_open(&f.pm, &mut f.tokens, user, 0xdead, MAXIMUM_ALLOWED),
+        Err(nt_process::STATUS_INVALID_HANDLE)
+    );
+    assert_eq!(
+        authorize_thread_object_open(&f.pm, &mut f.tokens, user, 0xdead, MAXIMUM_ALLOWED),
+        Err(nt_process::STATUS_INVALID_HANDLE)
     );
     assert_eq!(references(&f.tokens, &[f.user_token]), before);
 }
