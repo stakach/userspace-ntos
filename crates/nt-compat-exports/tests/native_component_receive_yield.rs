@@ -124,7 +124,7 @@ fn sealed_receive_child_delivery_preempts_ordinary_older_call() {
         .expect("snapshot sealed Receive ownership before choosing a root delivery");
     let branch = selection.find("if pending_receive {")
         .expect("a sealed child must exclude unrelated ordinary Calls");
-    let child = selection.find("let receive = row.receive_settlement.as_ref()?;")
+    let child = selection.find("let receive = selected(row)?;")
         .expect("only a row with the sealed child owner may be delivered");
     let ticket = selection.find("receive.barrier.admission_key() != call.admission_key()")
         .expect("delivery must authenticate the exact child admission ticket");
@@ -135,7 +135,7 @@ fn sealed_receive_child_delivery_preempts_ordinary_older_call() {
     assert!(pending < branch && branch < child && child < ticket && ticket < ordinary
         && ordinary < selected,
         "the sealed child filter must run before oldest-admission selection");
-    assert!(selection[child..ordinary].contains("receive.transferred")
+    assert!(selection[child..ordinary].contains("let receive = selected(row)?;")
         && selection[child..ordinary].contains("receive.parent.is_none()"),
         "delivery requires an untransferred child with its retained physical parent");
     let root_receive = INGRESS.split("pub(crate) unsafe fn receive_waiting(").nth(1)

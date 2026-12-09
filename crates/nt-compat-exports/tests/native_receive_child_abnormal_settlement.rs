@@ -22,7 +22,7 @@ fn a_definite_restart_settles_the_receive_child() {
     let finish = restart.find(".finish_restarted_external_with_settlement(&mut row.call,")
         .expect("the restart finish issues its settlement");
     let completion = restart.find("row.completion = Some(Completion::Restarted);").unwrap();
-    let settle = restart.find("settle_receive(row, settlement)")
+    let settle = restart.find("settle_receive(row.binding, receive, settlement)")
         .expect("the restart settles a held Receive parent's child barrier");
     assert!(finish < completion && completion < settle, "{restart}");
 }
@@ -33,7 +33,7 @@ fn a_definite_cancellation_settles_the_receive_child() {
         .expect("the cancellation finish issues its settlement");
     let tail = &HOSTED[start..];
     let completion = tail.find("row.completion = Some(Completion::Cancelled);").unwrap();
-    let settle = tail.find("settle_receive(row, settlement)")
+    let settle = tail.find("settle_receive(row.binding, receive, settlement)")
         .expect("the cancellation settles a held Receive parent's child barrier");
     assert!(completion < settle && settle < tail.find("\n}\n").unwrap(), "{}", &tail[..settle]);
 }
@@ -41,7 +41,7 @@ fn a_definite_cancellation_settles_the_receive_child() {
 #[test]
 fn the_outer_boundary_accepts_every_definite_child_completion() {
     let boundary = body(HOSTED, "pub(crate) unsafe fn take_outer_boundary()");
-    assert!(boundary.contains("if receive.transferred || row.completion.is_none() {"),
+    assert!(boundary.contains("if !receive.state.is_selected() || row.completion.is_none() {"),
         "an unsettled child is skipped; an acknowledged, restarted or cancelled one is not");
     assert!(!boundary.contains("Some(Completion::Acknowledged)"),
         "the boundary does not require a Reply ACK");

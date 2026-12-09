@@ -30,6 +30,7 @@ pub mod fenced_reply;
 pub mod delivered_call_witness;
 pub mod hosted_return_target;
 pub mod receive_child_barrier;
+pub mod receive_settlement_state;
 pub mod receive_boundary_refusal;
 pub mod receive_page_progress;
 pub mod receive_page_claim_owner;

@@ -81,12 +81,17 @@ impl ExecNtHandler {
     ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+        const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
         const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
         const DUPLICATE_SAME_ACCESS: u32 = 0x2;
 
         let Some(caller) = self.pm_pid_for_pi(self.pi) else {
             return STATUS_INVALID_HANDLE;
         };
+        // The optional TargetHandle is cleared before anything is referenced.
+        if args[3] != 0 && !unsafe { self.xas_write_u64(args[3], 0) } {
+            return STATUS_ACCESS_VIOLATION;
+        }
         // ObReferenceObjectByHandle(.., PROCESS_DUP_HANDLE, PsProcessType, PreviousMode): a
         // kernel caller's reference is not access checked.
         let dup_access = match previous_mode {
@@ -97,30 +102,37 @@ impl ExecNtHandler {
             Ok(pid) => pid,
             Err(status) => return status,
         };
+        let source_handle = args[1] as nt_process::Handle;
         let options = nt_ulong_arg(args[6]);
-        let mut target_pid_for_peak = None;
-        let result = if args[2] == 0 {
-            if args[3] == 0 && options & DUPLICATE_CLOSE_SOURCE != 0 {
-                Ok(None)
-            } else {
-                Err(STATUS_INVALID_HANDLE)
+        // A target process handle that is absent or cannot be referenced with PROCESS_DUP_HANDLE
+        // means "no target"; its reference status is not returned.
+        let target_pid = match args[2] {
+            0 => None,
+            handle => self
+                .pm
+                .resolve_process_handle(caller, handle, dup_access)
+                .ok(),
+        };
+        let result = match target_pid {
+            // ObDuplicateObject references the source handle before closing it.
+            None if options & DUPLICATE_CLOSE_SOURCE != 0 => self
+                .pm
+                .lookup_handle(source_pid, source_handle)
+                .map(|_| None)
+                .ok_or(STATUS_INVALID_HANDLE),
+            None => Err(STATUS_INVALID_PARAMETER),
+            Some(target_pid) => {
+                let desired_access =
+                    (options & DUPLICATE_SAME_ACCESS == 0).then_some(nt_ulong_arg(args[4]));
+                self.duplicate_process_handle_with_access(
+                    source_pid,
+                    source_handle,
+                    target_pid,
+                    desired_access,
+                    previous_mode,
+                )
+                .map(|handle| Some(handle as u64))
             }
-        } else {
-            let target_pid = match self.pm.resolve_process_handle(caller, args[2], dup_access) {
-                Ok(pid) => pid,
-                Err(status) => return status,
-            };
-            target_pid_for_peak = Some(target_pid);
-            let desired_access =
-                (options & DUPLICATE_SAME_ACCESS == 0).then_some(nt_ulong_arg(args[4]));
-            self.duplicate_process_handle_with_access(
-                source_pid,
-                args[1] as nt_process::Handle,
-                target_pid,
-                desired_access,
-                previous_mode,
-            )
-            .map(|handle| Some(handle as u64))
         };
 
         // ObDuplicateObject closes the source after the attempt, whether or not it succeeded.
@@ -149,14 +161,17 @@ impl ExecNtHandler {
             }
         }
         match result {
-            Ok(Some(handle)) => {
+            // TargetHandle is optional: without it the new handle is not returned to the caller.
+            Ok(Some(handle)) if args[3] != 0 => {
                 if !unsafe { self.xas_write_u64(args[3], handle) } {
-                    let _ = self.close_process_handle(target_pid_for_peak.unwrap(), handle);
+                    if let Some(target_pid) = target_pid {
+                        let _ = self.close_process_handle(target_pid, handle);
+                    }
                     return STATUS_ACCESS_VIOLATION;
                 }
                 0
             }
-            Ok(None) => 0,
+            Ok(_) => 0,
             Err(status) => status,
         }
     }
