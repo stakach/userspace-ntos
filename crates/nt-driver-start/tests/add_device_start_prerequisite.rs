@@ -8,7 +8,8 @@ use nt_component_suspension::{
 use nt_driver_start::{
     select_add_device_start_prerequisite, select_exact_running_start_parent,
     select_running_lane_start_parent, select_running_start_after_cross_lane_defer,
-    AddDeviceStartPrerequisite, RefusedFileChild, RetainedStartPrerequisite, StartChildCandidate,
+    AddDeviceStartPrerequisite, RefusalOffer, RefusedFileChild, RetainedRefusal,
+    RetainedStartPrerequisite, StartChildCandidate,
 };
 
 /// KVM 47306290642: an unrelated CONNECT deferred while a different lane ran.
@@ -597,4 +598,95 @@ fn retained_prerequisite_cannot_select_a_foreign_stale_or_refused_start() {
         },
         "a new admission epoch may wake the same retained physical START",
     );
+}
+
+/// KVM 48222355198 (#758): Disk's AddDevice child was refused on the SCSI lane while
+/// that lane's START was neither retryable nor child-ready. The START became retryable
+/// in the same lane-idle epoch. The batch keeps its refusal and the root selects from
+/// the candidates as they are on each drive, so that START is still found.
+#[test]
+fn retained_refusal_selects_a_start_that_becomes_retryable_in_the_same_epoch() {
+    let turn: u64 = 42;
+    let target = route(7);
+    let refusal = RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    };
+    let mut start = StartChildCandidate {
+        ticket: 17,
+        route: target,
+        child_ready: false,
+        parent_retryable: false,
+        refused_at_epoch: None,
+    };
+    let Ok(retained) = RetainedRefusal::new("step", refusal) else {
+        panic!("a certain no-entry refusal is retained");
+    };
+    // Nothing selectable yet: the batch keeps the refusal, on every drive.
+    let mut retained = retained;
+    for _ in 0..2 {
+        retained = match retained.offer(turn, 42, true, 5, &[start]) {
+            RefusalOffer::Retain(retained) => retained,
+            RefusalOffer::Selected { .. } => panic!("no START is selectable yet"),
+            RefusalOffer::Stale(_) => panic!("an empty selection consumed the refusal"),
+        };
+    }
+    start.parent_retryable = true;
+    match retained.offer(turn, 42, true, 5, &[start]) {
+        RefusalOffer::Selected {
+            step,
+            refusal: spent,
+            selected,
+        } => {
+            assert_eq!(step, "step");
+            assert_eq!(spent, refusal);
+            assert_eq!(
+                selected,
+                AddDeviceStartPrerequisite::DriveExactStartParent {
+                    ticket: 17,
+                    route: target
+                }
+            );
+        }
+        _ => panic!("the START that became retryable was not selected"),
+    }
+}
+
+/// The epoch moving reruns the refused child, so the old refusal certifies nothing.
+/// An uncertain or IRP-less refusal is never retained.
+#[test]
+fn retained_refusal_is_stale_once_the_epoch_moves_and_only_no_entry_is_kept() {
+    let target = route(7);
+    let start = StartChildCandidate {
+        ticket: 17,
+        route: target,
+        child_ready: false,
+        parent_retryable: true,
+        refused_at_epoch: None,
+    };
+    let refusal = RefusedFileChild::NoEntry {
+        irp_id: 101,
+        route: target,
+        epoch: 5,
+    };
+    let Ok(retained) = RetainedRefusal::new(1u8, refusal) else {
+        panic!("a certain no-entry refusal is retained");
+    };
+    assert_eq!(retained.route(), target);
+    assert_eq!(retained.epoch(), 5);
+    assert!(matches!(
+        retained.offer(42u64, 42, true, 6, &[start]),
+        RefusalOffer::Stale(1)
+    ));
+    assert!(matches!(
+        RetainedRefusal::new(2u8, RefusedFileChild::Indeterminate),
+        Err(2)
+    ));
+    let no_irp = RefusedFileChild::NoEntry {
+        irp_id: 0,
+        route: target,
+        epoch: 5,
+    };
+    assert!(matches!(RetainedRefusal::new(3u8, no_irp), Err(3)));
 }
