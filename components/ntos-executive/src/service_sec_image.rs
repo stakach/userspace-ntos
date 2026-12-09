@@ -16040,7 +16040,7 @@ fn trace_add_device_failure_decision(
 
 /// Bounded read-only evidence for the post-discard START prerequisite decision (#589).
 /// Stages: 1 File refusal; 2 exact AddDevice permit and candidate census; 3 selection;
-/// 4 exact START transfer; 5 no storage to keep the refusal (#758). Values are stage-specific and never grant authority.
+/// 4 exact START transfer. Values are stage-specific and never grant authority.
 fn trace_add_device_prerequisite(stage: u64, epoch: u64, values: [u64; 6]) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -16121,7 +16121,7 @@ unsafe fn resume_add_device_start_prerequisite(
         // The lane epoch moved: the refused child reruns, so this observation is spent.
         nt_driver_start::RefusalOffer::Stale => { drop(refusal); return Ok(false) }
     };
-    let (step, witness) = (*refusal).into_parts();
+    let (step, witness) = refusal.into_parts();
     let (ticket, progress) = match selected {
         nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } => {
             let progress = crate::driver_launch::resume_refused_start_prerequisite(
@@ -16182,26 +16182,12 @@ unsafe fn retain_root_add_device_refusal(
 }
 
 /// Only a certain no-entry refusal certifies a START prerequisite; any other refused pass
-/// entered nothing and leaves no observation to keep. The kept refusal is boxed in durable
-/// storage once, here; an allocation refusal keeps nothing and is counted.
+/// entered nothing and leaves no observation to keep.
 fn retained_refusal(
     step: NestedChildStep,
     witness: Option<nt_driver_start::RefusedFileChild>,
 ) -> Option<hosted_pnp_start::RetainedAddDeviceRefusal> {
-    let refusal = nt_driver_start::RetainedRefusal::new(step, witness?).ok()?;
-    let _durable = crate::allocator::enter_durable();
-    let layout = core::alloc::Layout::for_value(&refusal);
-    // Stable Rust has no fallible Box constructor: allocate, initialize, then hand to Box.
-    let pointer = unsafe { alloc::alloc::alloc(layout) }
-        .cast::<nt_driver_start::RetainedRefusal<NestedChildStep>>();
-    if pointer.is_null() {
-        trace_add_device_prerequisite(5, refusal.epoch(), [0; 6]);
-        return None;
-    }
-    unsafe {
-        pointer.write(refusal);
-        Some(alloc::boxed::Box::from_raw(pointer))
-    }
+    witness.and_then(|witness| nt_driver_start::RetainedRefusal::new(step, witness).ok())
 }
 
 /// Run at most one certified nested File step for an exact retained AddDevice batch. Its

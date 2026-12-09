@@ -69,10 +69,36 @@ fn an_empty_selection_returns_the_refusal_to_its_batch() {
 #[test]
 fn the_batch_keeps_only_its_current_epochs_refusal() {
     let observe = body(PNP_START, "    pub(crate) fn observe_add_device_child_refused(&mut self, epoch: u64) {\n        let (wait, refusal)");
-    assert!(observe.contains("*refusal = None;"), "a new refusal epoch spends the old one");
+    assert!(observe.contains("*refusal.0 = None;"), "a new refusal epoch spends the old one");
     let retain = body(PNP_START, "    pub(crate) fn retain_add_device_refusal(\n        &mut self, refused: RetainedAddDeviceRefusal,\n    ) -> Result<(), RetainedAddDeviceRefusal> {\n        let (wait, refusal)");
-    assert!(retain.contains("refusal.is_some()"));
+    assert!(retain.contains("refusal.0.is_some()"));
     assert!(retain.contains(
         "wait.action(refused.epoch()) != nt_driver_start::AddDeviceChildAction::AwaitLaneIdle"
     ));
+}
+
+/// The refusal's storage is reserved before AddDevice is entered, where a refusal is still a
+/// no-effect START failure; keeping a refusal later only writes into it and cannot fail.
+#[test]
+fn refusal_storage_is_reserved_before_add_device_is_entered() {
+    let start = body(PNP_START, "unsafe fn start_one_devnode<H, C>(");
+    let reserve = start
+        .find("let refusal = match AddDeviceRefusalSlot::reserve() {")
+        .expect("function AddDevice reserves its refusal slot");
+    let enter = start
+        .find("driver_launch::call_add_device_for_bus_pdo_progress(")
+        .expect("function AddDevice entry");
+    assert!(reserve < enter);
+    let filter = body(PNP_START, "unsafe fn finish_add_device_for_devnode(");
+    let reserve = filter
+        .find("let refusal = match AddDeviceRefusalSlot::reserve() {")
+        .expect("upper-filter AddDevice reserves its refusal slot");
+    let enter = filter
+        .find("attach_hosted_class_upper_filters_progress(")
+        .expect("upper-filter AddDevice entry");
+    assert!(reserve < enter);
+    let retain = body(PNP_START, "    pub(crate) fn retain_add_device_refusal(\n        &mut self, refused: RetainedAddDeviceRefusal,\n    ) -> Result<(), RetainedAddDeviceRefusal> {\n        let (wait, refusal)");
+    assert!(retain.contains("*refusal.0 = Some(refused);"));
+    let kept = body(SERVICE, "fn retained_refusal(");
+    assert!(!kept.contains("alloc::alloc::alloc("), "keeping a refusal never allocates");
 }
