@@ -12,8 +12,13 @@ const RETRY_100NS: u64 = 1_000_000;
 const REPLY_ACK_RETRY_100NS: u64 = 10_000_000;
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
 const MAX_PENDING_NATIVE_DIRECTORY_OPEN: usize = 64;
-/// #744: about 75 directory operations run per boot; past the cap only power-of-two samples.
-const TRACE_SAMPLE_CAP: u64 = 512;
+/// #744 receipts cover only abnormal or slow opens; past this cap, power-of-two samples.
+const TRACE_SAMPLE_CAP: u64 = 256;
+/// A healthy boot parks many opens; only the first few parks are receipted, for context.
+const PARK_TRACE_CAP: u64 = 16;
+/// An open still retained this long after its park is slow: its stalls and its terminal
+/// transition are receipted. A healthy open finishes within a retry or two (100 ms each).
+const SLOW_100NS: u64 = 10_000_000;
 
 enum Phase {
     Start,
@@ -71,6 +76,8 @@ pub(crate) struct PendingNativeDirectoryOpen {
     phase: Phase,
     /// Redrive passes that left the phase unchanged; sampled by the #744 receipt.
     stalls: u64,
+    /// Monotonic time of the park, for the #744 slow-open receipt.
+    parked_at_100ns: u64,
 }
 
 impl PendingNativeDirectoryOpen {
@@ -84,7 +91,8 @@ impl PendingNativeDirectoryOpen {
         output: u64,
     ) -> Self {
         Self { reserved, reference, caller, pi, tid, badge, output, reply: 0,
-            abandoned: false, phase: Phase::Start, stalls: 0 }
+            abandoned: false, phase: Phase::Start, stalls: 0,
+            parked_at_100ns: 0 }
     }
 }
 
@@ -94,6 +102,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static TRACE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static PARK_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static PARKED: AtomicU64 = AtomicU64::new(0);
+static DELIVERED: AtomicU64 = AtomicU64::new(0);
+static SLOW_DELIVERED: AtomicU64 = AtomicU64::new(0);
+static INDETERMINATE: AtomicU64 = AtomicU64::new(0);
+static QUARANTINED: AtomicU64 = AtomicU64::new(0);
+static ABANDONED: AtomicU64 = AtomicU64::new(0);
 
 /// #744: where a retained open finished, was quarantined or delivered its Reply. Codes:
 /// 0 start, 1 canonical-pending, 2 local-commit, 3 copyout, 4 publish, 5 invalidate-output,
@@ -104,15 +119,19 @@ unsafe fn print_outcome(work: &PendingNativeDirectoryOpen, site: &[u8], from: u6
     if sample > TRACE_SAMPLE_CAP && !sample.is_power_of_two() {
         return;
     }
+    print_fields(work, site, from, sample);
+}
+
+unsafe fn print_fields(work: &PendingNativeDirectoryOpen, site: &[u8], from: u64, sample: u64) {
     print_str(b"[native-directory-open] site=");
     print_str(site);
-    print_str(b" sample/pi/tid/wait-owner-badge/reply/handle/abandoned/from/to/status/hosted-reply/stalls=");
+    print_str(b" sample/pi/tid/wait-owner-badge/reply/handle/abandoned/from/to/status/hosted-reply/stalls/age-ms=");
     for value in [sample, work.pi as u64, work.tid, work.badge, work.reply,
         work.reserved.value(), u64::from(work.abandoned), from, work.phase.code(),
         u64::from(work.phase.status()),
         u64::from(work.reply != 0
             && spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(work.reply)),
-        work.stalls]
+        work.stalls, age_100ns(work) / 10_000]
     {
         print_u64(value);
         print_str(b"/");
@@ -120,17 +139,84 @@ unsafe fn print_outcome(work: &PendingNativeDirectoryOpen, site: &[u8], from: u6
     print_str(b"\n");
 }
 
+fn age_100ns(work: &PendingNativeDirectoryOpen) -> u64 {
+    monotonic_time_100ns().saturating_sub(work.parked_at_100ns)
+}
+
+fn slow(work: &PendingNativeDirectoryOpen) -> bool {
+    age_100ns(work) >= SLOW_100NS
+}
+
+/// Phases off the healthy path: each entry is receipted whatever the open's age.
+const fn abnormal(phase: &Phase) -> bool {
+    matches!(phase, Phase::InvalidateOutput { .. } | Phase::Rollback
+        | Phase::QuarantinedRollback | Phase::ReplyIndeterminate | Phase::Quarantined)
+}
+
+/// A healthy open that delivers its Reply promptly is counted, not printed.
 unsafe fn trace_phase_change(work: &PendingNativeDirectoryOpen, from: u64) {
-    if work.phase.code() != from {
-        print_outcome(work, b"step", from);
+    let to = work.phase.code();
+    if to == from {
+        return;
+    }
+    match work.phase {
+        // An abandoned caller's Reply was cancelled, not delivered; abandonment has its receipt.
+        Phase::Done if work.abandoned => print_outcome(work, b"abandoned-done", from),
+        Phase::Done if from == Phase::ReplyIndeterminate.code() || slow(work) => {
+            DELIVERED.fetch_add(1, Ordering::Relaxed);
+            SLOW_DELIVERED.fetch_add(1, Ordering::Relaxed);
+            print_outcome(work, b"delivered-late", from);
+        }
+        Phase::Done => {
+            if from == Phase::ReplyReady(0).code() {
+                DELIVERED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Phase::ReplyIndeterminate => {
+            INDETERMINATE.fetch_add(1, Ordering::Relaxed);
+            print_outcome(work, b"indeterminate", from);
+        }
+        Phase::Quarantined | Phase::QuarantinedRollback => {
+            QUARANTINED.fetch_add(1, Ordering::Relaxed);
+            print_outcome(work, b"quarantined", from);
+        }
+        _ if abnormal(&work.phase) => print_outcome(work, b"abnormal", from),
+        _ if slow(work) => print_outcome(work, b"slow-step", from),
+        _ => {}
     }
 }
 
 /// A retained open that stops progressing (a Copyout retry, a pending canonical poll or an
-/// unacknowledged Reply) is sampled at power-of-two stall counts.
+/// unacknowledged Reply) is sampled at power-of-two stall counts once it is slow.
 unsafe fn trace_stalled_step(work: &PendingNativeDirectoryOpen) {
-    if work.stalls.is_power_of_two() {
+    if slow(work) && work.stalls.is_power_of_two() {
         print_outcome(work, b"stalled", work.phase.code());
+    }
+}
+
+unsafe fn trace_park(work: &PendingNativeDirectoryOpen) {
+    PARKED.fetch_add(1, Ordering::Relaxed);
+    let sample = PARK_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample <= PARK_TRACE_CAP {
+        print_fields(work, b"park", work.phase.code(), sample);
+    }
+}
+
+/// Periodic census: the boot-wide counts and each still-retained open's caller and phase.
+pub(crate) unsafe fn print_census() {
+    print_str(b"[census] native-directory-open parked/delivered/delivered-late/indeterminate/quarantined/abandoned/retained=");
+    let queue = &*core::ptr::addr_of!(PENDING);
+    for value in [PARKED.load(Ordering::Relaxed), DELIVERED.load(Ordering::Relaxed),
+        SLOW_DELIVERED.load(Ordering::Relaxed), INDETERMINATE.load(Ordering::Relaxed),
+        QUARANTINED.load(Ordering::Relaxed), ABANDONED.load(Ordering::Relaxed),
+        queue.len() as u64]
+    {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+    for work in queue.iter().filter(|work| !matches!(work.phase, Phase::Done)).take(8) {
+        print_fields(work, b"census-retained", work.phase.code(), 0);
     }
 }
 
@@ -158,6 +244,7 @@ unsafe fn abandon_one(work: &mut PendingNativeDirectoryOpen) {
         release_reply_pool_cap(work.reply);
         work.reply = 0;
     }
+    ABANDONED.fetch_add(1, Ordering::Relaxed);
     print_outcome(work, b"abandon", work.phase.code());
     NEXT_RETRY.store(monotonic_time_100ns(), Ordering::Release);
 }
@@ -188,7 +275,8 @@ pub(crate) unsafe fn park(
     let reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     assert_ne!(reply, 0);
     work.reply = reply;
-    print_outcome(&work, b"park", work.phase.code());
+    work.parked_at_100ns = monotonic_time_100ns();
+    trace_park(&work);
     (&mut *core::ptr::addr_of_mut!(PENDING)).push(work);
     reply_park.commit();
     thread_wait_state_park_badge_waiting(handler, (&*core::ptr::addr_of!(PENDING))
