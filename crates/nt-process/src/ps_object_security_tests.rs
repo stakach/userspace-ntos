@@ -110,3 +110,17 @@ fn stored_descriptors_are_readable_by_object_id() {
     assert_eq!(pm.process_security(0x1234), None);
     assert_eq!(pm.thread_security(0x1234), None);
 }
+
+#[test]
+fn a_job_carries_its_inserted_descriptor() {
+    let mut pm = ProcessManager::new();
+    let job = pm.create_job(0).unwrap();
+    assert_eq!(pm.job_security(job), None);
+    pm.insert_job_security(job, ASSIGNED.to_vec()).unwrap();
+    assert_eq!(pm.job_security(job), Some(&ASSIGNED[..]));
+    assert_eq!(
+        pm.insert_job_security(job + 1, ASSIGNED.to_vec()),
+        Err(STATUS_INVALID_HANDLE)
+    );
+    assert_eq!(pm.job_security(job + 1), None);
+}

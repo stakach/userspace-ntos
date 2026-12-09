@@ -649,6 +649,73 @@ impl ExecutorTable {
 
 pub const MEMBER: ExecutorId = ExecutorId(7);
 
+/// Root's parked-run table, over the scripted executor table: a turn parks and resumes only
+/// through it, keyed by its exact wait.
+pub struct ParkedRun<C> {
+    job: TurnJobId,
+    context: C,
+}
+impl<C> ParkedRun<C> {
+    pub fn job(&self) -> TurnJobId {
+        self.job
+    }
+    pub fn into_context(self) -> C {
+        self.context
+    }
+}
+pub struct ParkedRuns<C> {
+    runs: Vec<(ExecutorWait, TurnJobId, bool, C)>,
+    pub log: Vec<&'static str>,
+}
+impl<C> ParkedRuns<C> {
+    pub const fn new() -> Self {
+        Self { runs: Vec::new(), log: Vec::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+    pub fn quarantined(&self) -> usize {
+        self.runs.iter().filter(|run| run.2).count()
+    }
+    pub fn accept(
+        &mut self,
+        table: &mut ExecutorTable,
+        run: ExecutorRun,
+        parked: TurnParked,
+        context: C,
+    ) -> Result<RunToken, ((), ExecutorRun, TurnParked, C)> {
+        let (job, wait) = (parked.job, parked.wait);
+        match table.accept_turn_parked(run, parked) {
+            Ok(token) => {
+                self.runs.push((wait, job, false, context));
+                self.log.push("accepted");
+                Ok(token)
+            }
+            Err((error, run, parked)) => Err((error, run, parked, context)),
+        }
+    }
+    pub fn resume(
+        &mut self,
+        table: &mut ExecutorTable,
+        token: RunToken,
+        wait: ExecutorWait,
+    ) -> Result<(ExecutorRun, ParkedRun<C>), ((), RunToken)> {
+        let Some(index) = self.runs.iter().position(|run| run.0 == wait && !run.2) else {
+            return Err(((), token));
+        };
+        let run = table.resume(token, ExecutorResume::Routed(wait))?;
+        let (_, job, _, context) = self.runs.remove(index);
+        self.log.push("resumed");
+        Ok((run, ParkedRun { job, context }))
+    }
+    pub fn quarantine(&mut self, wait: ExecutorWait) -> Result<(), ()> {
+        let run = self.runs.iter_mut().find(|run| run.0 == wait).ok_or(())?;
+        run.2 = true;
+        self.log.push("quarantined");
+        Ok(())
+    }
+}
+
 pub struct ExecutorPool;
 impl ExecutorPool {
     pub fn admit(
@@ -671,7 +738,7 @@ const EXECUTOR: &str = r##"
 use std::sync::atomic::AtomicPtr;
 
 use crate::nt_component_suspension::{
-    ExecutorId, ExecutorPool, ExecutorRun, ExecutorTable, PhysicalClaim,
+    ExecutorId, ExecutorPool, ExecutorRun, ExecutorTable, ParkedRuns, PhysicalClaim,
     PhysicalWorkerEndpointClaim, RootReplyIdentity, RootReplySlotTable, RunToken,
 };
 
@@ -748,6 +815,7 @@ pub struct NativeWorkerProbe {
     pub turn_receipts: u64,
     pub turn_quarantine_receipts: u64,
     pub quarantined_turn_members: Vec<pump_turn::QuarantinedTurnMember>,
+    pub parked_turn_runs: ParkedRuns<pump_turn::TurnMember>,
 }
 
 impl NativeWorkerProbe {
@@ -802,6 +870,7 @@ pub fn spawn_member(endpoint: u64, refuse_park: bool) -> &'static mut NativeWork
         turn_receipts: 0,
         turn_quarantine_receipts: 0,
         quarantined_turn_members: Vec::new(),
+        parked_turn_runs: ParkedRuns::new(),
     }))
 }
 "##;
@@ -1021,6 +1090,10 @@ mod cases {
              "bind-fault", "call-entered", "terminal"],
         );
         assert_eq!(probe.table.phase, Phase::Root);
+        // #382 T2: the turn parked and resumed through root's parked-run table, which no
+        // longer holds it once it resumed.
+        assert_eq!(probe.parked_turn_runs.log, ["accepted", "resumed"]);
+        assert_eq!(probe.parked_turn_runs.len(), 0);
         assert!(probe.root.is_some(), "the terminal returned root's run token");
         assert!(probe.retained_driver_turn_run.is_none());
         let parked = world.out.find("[executor-turn] slot/turn=0/connect/parked\n");
@@ -1098,6 +1171,7 @@ mod cases {
             probe.table.log,
             ["admit", "bind-fault", "bind-job", "call-entered", "park-refused"],
         );
+        assert_eq!(probe.parked_turn_runs.len(), 0, "a refused park retains nothing there");
     }
 
     /// #382 S3c: root consumed an arrival for the parked member, but the member's cell refused
@@ -1133,6 +1207,7 @@ mod cases {
         quarantined(probe, "turn-resume", "in-cell");
         assert_eq!(crate::executor::test_hooks::quarantined(probe), [(0, 0x10b, None)]);
         assert_eq!(probe.table.log.last(), Some(&"resume-refused"));
+        assert_eq!(probe.parked_turn_runs.log, ["accepted", "quarantined"]);
     }
 
     fn quarantined(probe: &NativeWorkerProbe, stage: &str, arrival: &str) {
@@ -1147,6 +1222,8 @@ mod cases {
         assert_eq!(world.receives, ["root"], "root consumed exactly one arrival");
         assert!(matches!(probe.table.phase, crate::nt_component_suspension::Phase::Parked(
             TurnJobId(0x10b), _)), "the member stays parked on its wait");
+        // #382 T2: the run stays in root's parked-run table, never resumable again.
+        assert_eq!((probe.parked_turn_runs.len(), probe.parked_turn_runs.quarantined()), (1, 1));
         assert!(probe.root.is_some(), "a parked member leaves the run token with root");
         assert!(probe.retained_driver_turn_run.is_none());
     }
