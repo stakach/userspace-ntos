@@ -6,8 +6,8 @@
 use super::bootstrap_directory_security::{directory_template, ADMIN, RESTRICTED, SYSTEM};
 use crate::Sid;
 use crate::{
-    AccessToken, CapturedSubjectTokens, GenericMapping, ProcessorMode, SecurityAssignmentAudit,
-    TOKEN_ALL_ACCESS, TOKEN_EXECUTE, TOKEN_READ, TOKEN_WRITE,
+    AccessCheckResult, AccessToken, CapturedSubjectTokens, GenericMapping, ProcessorMode,
+    SecurityAssignmentAudit, TOKEN_ALL_ACCESS, TOKEN_EXECUTE, TOKEN_READ, TOKEN_WRITE,
 };
 use alloc::vec::Vec;
 
@@ -37,6 +37,31 @@ pub fn assign_token_security(
         &TOKEN_GENERIC_MAPPING,
         false,
         audit,
+    )
+}
+
+/// `ObOpenObjectByPointer`'s `ObCheckObjectAccess` of a token (NtOpenProcessToken, a direct
+/// NtOpenThreadToken). A token that was never inserted has no descriptor and is granted the
+/// mapped request (`ob/obsecure.c:468-473`).
+pub fn authorize_token_open(
+    subject: &CapturedSubjectTokens<'_>,
+    descriptor: Option<&[u8]>,
+    desired_access: u32,
+    mode: ProcessorMode,
+) -> Result<AccessCheckResult, u32> {
+    let Some(descriptor) = descriptor else {
+        return Ok(AccessCheckResult {
+            status: crate::STATUS_SUCCESS,
+            granted_access: crate::map_token_access(desired_access),
+            privileges_used: Vec::new(),
+        });
+    };
+    crate::object_security::authorize(
+        subject,
+        descriptor,
+        desired_access,
+        mode,
+        &TOKEN_GENERIC_MAPPING,
     )
 }
 

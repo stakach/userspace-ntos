@@ -213,3 +213,95 @@ fn a_granted_assignment_privilege_is_used_not_refused() {
         Sid::administrators()
     );
 }
+
+const TOKEN_QUERY: u32 = 0x0008;
+
+/// A token the SYSTEM-created defaults protect: only SYSTEM and Administrators may open it.
+fn system_protected_token(f: &mut Fixture) -> TokenId {
+    let token = new_token(f);
+    let mut audit = SecurityAssignmentAudit::default();
+    let system = AccessToken::system();
+    let descriptor = nt_security::assign_token_security(
+        &nt_security::CapturedSubjectTokens {
+            primary: &system,
+            client: None,
+            process_audit_id: 4,
+        },
+        None,
+        ProcessorMode::KernelMode,
+        &mut audit,
+    )
+    .unwrap();
+    f.tokens.insert_object_security(token, descriptor).unwrap();
+    token
+}
+
+fn open(f: &mut Fixture, mode: AccessMode, as_self: bool, token: TokenId) -> (u32, u32) {
+    let caller = caller(f, mode);
+    let result =
+        authorize_token_object_open(&f.pm, &mut f.tokens, caller, as_self, token, TOKEN_QUERY)
+            .unwrap();
+    (result.status, result.granted_access)
+}
+
+#[test]
+fn a_token_open_is_checked_as_the_caller_at_its_previous_mode() {
+    let mut f = fixture();
+    let token = system_protected_token(&mut f);
+    let before = f.tokens.reference_count(f.primary);
+    assert_eq!(
+        open(&mut f, AccessMode::UserMode, false, token),
+        (0xC000_0022, 0)
+    );
+    assert_eq!(
+        open(&mut f, AccessMode::KernelMode, false, token),
+        (0, TOKEN_QUERY)
+    );
+    assert_eq!(f.tokens.reference_count(f.primary), before);
+
+    let uninserted = new_token(&mut f);
+    assert_eq!(
+        open(&mut f, AccessMode::UserMode, false, uninserted),
+        (0, TOKEN_QUERY)
+    );
+}
+
+#[test]
+fn open_as_self_checks_the_primary_token_instead_of_the_client() {
+    // The caller impersonates SYSTEM, so only OpenAsSelf leaves it with its own user identity.
+    let mut f = fixture();
+    let token = system_protected_token(&mut f);
+    let mut system = AccessToken::system();
+    system.token_type = TokenType::Impersonation;
+    system.impersonation_level = SecurityImpersonationLevel::Impersonation;
+    let client = f.tokens.insert(system);
+    f.pm.replace_thread_impersonation(
+        f.thread,
+        Some(nt_process::ImpersonationContext {
+            token: client,
+            copy_on_open: false,
+            effective_only: false,
+            level: SecurityImpersonationLevel::Impersonation,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        open(&mut f, AccessMode::UserMode, false, token),
+        (0, TOKEN_QUERY)
+    );
+    assert_eq!(
+        open(&mut f, AccessMode::UserMode, true, token),
+        (0xC000_0022, 0)
+    );
+}
+
+#[test]
+fn opening_a_missing_token_fails() {
+    let mut f = fixture();
+    let caller = caller(&f, AccessMode::UserMode);
+    let missing = TokenId::from_raw(0xffff).unwrap();
+    assert!(
+        authorize_token_object_open(&f.pm, &mut f.tokens, caller, false, missing, TOKEN_QUERY)
+            .is_err()
+    );
+}
