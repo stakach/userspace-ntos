@@ -154,3 +154,16 @@ fn debug_object_refusals_are_traced_by_type() {
     let open = body(DEBUG, "fn authorize_debug_object_open(");
     assert!(open.contains("DeniedObject::DebugObject"));
 }
+
+#[test]
+fn a_widened_debug_object_duplicate_checks_its_descriptor() {
+    const DUPLICATE: &str =
+        include_str!("../../../components/ntos-executive/src/exec_duplicate_object.rs");
+    let classify = body(DUPLICATE, "fn duplicate_security(");
+    assert!(classify.contains(&squash(
+        "HandleObject::DebugObject(object) => DuplicateSecurity::DebugObject(
+            self.pm
+                .debug_object_security(object)
+                .ok_or(nt_process::STATUS_INVALID_HANDLE),"
+    )));
+}

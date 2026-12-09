@@ -319,6 +319,11 @@ impl ExecNtHandler {
                     .job_security(job)
                     .ok_or(nt_process::STATUS_INVALID_HANDLE),
             ),
+            HandleObject::DebugObject(object) => DuplicateSecurity::DebugObject(
+                self.pm
+                    .debug_object_security(object)
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE),
+            ),
             HandleObject::TokenObject(token) => {
                 DuplicateSecurity::Token(self.token_duplicate_security(Some(token)))
             }
