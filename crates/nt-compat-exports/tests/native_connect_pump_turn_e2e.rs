@@ -135,7 +135,7 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 11 passed"),
+        stdout.contains("test result: ok. 12 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -293,9 +293,21 @@ pub mod driver_launch {
     #[derive(Debug, PartialEq, Eq)]
     pub struct QueuedCallbackStep(pub u64);
     pub type QueuedCallbackStepResult = Result<u64, (u64, u64)>;
-    /// The provider step: it records which executor ran it.
+    /// A step whose pump receives with no lane executing (an idle receive), as a queued
+    /// callback's restore does (#382 T3, KVM 48257714558).
+    pub const IDLE_RECEIVE_STEP: u64 = 9;
+    /// The provider step: it records which executor ran it, and for `IDLE_RECEIVE_STEP`
+    /// receives through the production park.
     pub unsafe fn run_queued_callback_step(step: QueuedCallbackStep) -> QueuedCallbackStepResult {
         crate::world().pump_steps.push(crate::who());
+        if step.0 == IDLE_RECEIVE_STEP {
+            let saw = unsafe {
+                crate::component_shared_pump::receive_or_park(
+                    ROUTE, IngressExecutionOwner::Idle, 0x7cb, true, false,
+                )
+            };
+            crate::world().member_saw.push(saw);
+        }
         Ok(step.0 + 1)
     }
     #[derive(Debug)]
@@ -448,17 +460,22 @@ impl NoBatchDrive {
 pub struct DispatchId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngressExecutionOwner {
-    Root,
+    Idle,
     Dispatch(DispatchId),
+    Startup(PeerRoute),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutorWait {
     route: PeerRoute,
-    dispatch: DispatchId,
+    dispatch: Option<DispatchId>,
 }
 impl ExecutorWait {
-    pub fn new(route: PeerRoute, dispatch: DispatchId) -> Option<Self> {
-        Some(Self { route, dispatch })
+    pub fn for_receive(route: PeerRoute, owner: IngressExecutionOwner) -> Option<Self> {
+        match owner {
+            IngressExecutionOwner::Dispatch(dispatch) => Some(Self { route, dispatch: Some(dispatch) }),
+            IngressExecutionOwner::Idle => Some(Self { route, dispatch: None }),
+            IngressExecutionOwner::Startup(_) => None,
+        }
     }
 }
 pub enum ExecutorResume {
@@ -1265,6 +1282,26 @@ mod cases {
         assert_eq!(probe.table.phase, Phase::Root);
         assert!(probe.root.is_some());
         assert!(crate::executor::member_release_epoch() > released);
+    }
+
+    /// #382 T3, KVM 48257714558: a queued callback's pump receives with no lane executing (an
+    /// idle receive). On the member it parks like a dispatch receive: root receives for it and
+    /// resumes it with the arrival whole, never a receive failure the pump turns into a wall.
+    #[test]
+    fn a_queued_callback_step_whose_pump_receives_idle_parks_and_resumes() {
+        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
+        crate::world().arrivals.push_back(Ok(Arrival::Call { badge: 0x41 }));
+        let step = crate::driver_launch::QueuedCallbackStep(crate::driver_launch::IDLE_RECEIVE_STEP);
+        let result = unsafe { (*owner).run_queued_callback_turn(step) };
+        assert!(matches!(result, Ok(Ok(10))));
+        let world = crate::world();
+        assert!(!world.out.contains("park-without-dispatch"), "{}", world.out);
+        assert_eq!(world.pump_steps, ["member"], "the step ran once, on the member");
+        assert_eq!(world.member_saw, [(Ok(Arrival::Call { badge: 0x41 }), None)]);
+        drop(world);
+        let probe = unsafe { &*owner };
+        assert_eq!(probe.table.phase, Phase::Root);
+        assert!(probe.root.is_some());
     }
 
     /// #382 T3: with no admissible member the step never runs and comes back whole, named as

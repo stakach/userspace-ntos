@@ -14,7 +14,7 @@ use crate::{
     root_reply_replacement::{
         RootReplyIdentity, RootReplyReplacementError, RootReplySlotState, RootReplySlotTable,
     },
-    LaneDispatchIdentity,
+    IngressExecutionOwner, LaneDispatchIdentity,
 };
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -52,20 +52,34 @@ impl ExecutorHandle {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutorWait {
     route: PeerRoute,
-    dispatch: LaneDispatchIdentity,
+    /// `None`: an idle receive. No lane executes, so the pump takes whatever root receives
+    /// next, exactly as root's own idle receive would (#382 T3).
+    dispatch: Option<LaneDispatchIdentity>,
 }
 
 impl ExecutorWait {
     /// A dispatch is one job on one lane, so it can only be awaited on that lane's own route.
     pub fn new(route: PeerRoute, dispatch: LaneDispatchIdentity) -> Option<Self> {
-        (dispatch.lane() == route.identity().lane).then_some(Self { route, dispatch })
+        (dispatch.lane() == route.identity().lane)
+            .then_some(Self { route, dispatch: Some(dispatch) })
+    }
+
+    /// The wait a pump's receive owner names: its dispatch, or an idle receive on its route.
+    /// A startup receive has no dispatch and is not idle, so it names no wait.
+    pub fn for_receive(route: PeerRoute, owner: IngressExecutionOwner) -> Option<Self> {
+        match owner {
+            IngressExecutionOwner::Dispatch(dispatch) => Self::new(route, dispatch),
+            IngressExecutionOwner::Idle => Some(Self { route, dispatch: None }),
+            IngressExecutionOwner::Startup(_) => None,
+        }
     }
 
     pub const fn route(self) -> PeerRoute {
         self.route
     }
 
-    pub const fn dispatch(self) -> LaneDispatchIdentity {
+    /// The awaited dispatch; `None` for an idle receive.
+    pub const fn dispatch(self) -> Option<LaneDispatchIdentity> {
         self.dispatch
     }
 }
@@ -991,7 +1005,12 @@ impl ExecutorTable {
         if current.route != retired.route {
             return Err(ExecutorError::ForeignWait);
         }
-        if current.dispatch.epoch() <= retired.dispatch.epoch() {
+        // Only a dispatch has a refreshed witness: an idle receive never advances.
+        let (Some(current_dispatch), Some(retired_dispatch)) = (current.dispatch, retired.dispatch)
+        else {
+            return Err(ExecutorError::WrongDispatch);
+        };
+        if current_dispatch.epoch() <= retired_dispatch.epoch() {
             return Err(ExecutorError::StaleWitness);
         }
         let slot = &mut self.slots[executor.index as usize];

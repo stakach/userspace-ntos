@@ -117,7 +117,7 @@ fn a_parked_run_survives_the_root_turn_and_resumes_only_on_its_route() {
     // Turn::Next: root receives again. An unrelated Call is ordinary admission, and runs on
     // the other executor while the parked member keeps waiting.
     assert_eq!(
-        runs.classify(unrelated, wait(unrelated, 1).dispatch()),
+        runs.classify(unrelated, wait(unrelated, 1).dispatch().unwrap()),
         ParkedArrival::Admit
     );
     let other = root.turn(Unrouted, Idle);
@@ -127,7 +127,7 @@ fn a_parked_run_survives_the_root_turn_and_resumes_only_on_its_route() {
 
     // The waited route's next Call resumes exactly that member with its retained context.
     assert_eq!(
-        runs.classify(route, waited.dispatch()),
+        runs.classify(route, waited.dispatch().unwrap()),
         ParkedArrival::Resume(waited)
     );
     let (run, parked) = runs
@@ -141,7 +141,7 @@ fn a_parked_run_survives_the_root_turn_and_resumes_only_on_its_route() {
     );
     assert!(runs.is_empty());
     assert_eq!(
-        runs.classify(route, waited.dispatch()),
+        runs.classify(route, waited.dispatch().unwrap()),
         ParkedArrival::Admit
     );
     member.enter(&mut root, &run, job);
@@ -160,7 +160,7 @@ fn a_wrong_dispatch_is_refused_and_the_run_stays_retained() {
     let (executor, _) = park(&mut root, &mut runs, &Member::new(0x20), waited, "connect");
     for stale in [wait(route, 1), wait(route, 3)] {
         assert_eq!(
-            runs.classify(route, stale.dispatch()),
+            runs.classify(route, stale.dispatch().unwrap()),
             ParkedArrival::Refused(ParkedRunRefusal::WrongDispatch),
         );
         let (error, token) = runs
@@ -199,7 +199,7 @@ fn a_route_that_replaced_the_waited_route_is_refused_and_the_run_stays_retained(
     let waited = wait(retired, 1);
     let (executor, _) = park(&mut root, &mut runs, &Member::new(0x20), waited, "connect");
     assert_eq!(
-        runs.classify(replacing, waited.dispatch()),
+        runs.classify(replacing, waited.dispatch().unwrap()),
         ParkedArrival::Refused(ParkedRunRefusal::RetiredRoute),
     );
     let (error, token) = runs
@@ -247,18 +247,18 @@ fn a_parked_run_follows_its_refreshed_witness() {
         Err(ExecutorError::StaleWitness)
     );
     assert_eq!(
-        runs.classify(route, old.dispatch()),
+        runs.classify(route, old.dispatch().unwrap()),
         ParkedArrival::Resume(old)
     );
     runs.advance(&mut root.table, old, current).unwrap();
     assert_eq!(root.state(executor), ExecutorState::Parked(current));
     assert!(runs.get(old).is_none());
     assert_eq!(
-        runs.classify(route, current.dispatch()),
+        runs.classify(route, current.dispatch().unwrap()),
         ParkedArrival::Resume(current)
     );
     assert_eq!(
-        runs.classify(route, old.dispatch()),
+        runs.classify(route, old.dispatch().unwrap()),
         ParkedArrival::Refused(ParkedRunRefusal::WrongDispatch),
     );
     let (run, _) = runs
@@ -281,7 +281,7 @@ fn a_quarantined_run_stays_retained_and_is_never_resumed() {
     runs.quarantine(waited).unwrap();
     assert!(runs.get(waited).unwrap().quarantined());
     assert_eq!(
-        runs.classify(route, waited.dispatch()),
+        runs.classify(route, waited.dispatch().unwrap()),
         ParkedArrival::Refused(ParkedRunRefusal::Quarantined),
     );
     let (error, token) = runs

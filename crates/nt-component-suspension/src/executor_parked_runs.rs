@@ -152,7 +152,7 @@ impl<C> ParkedRuns<C> {
             ParkedArrival::Refused(ParkedRunRefusal::RetiredRoute)
         } else if run.quarantined {
             ParkedArrival::Refused(ParkedRunRefusal::Quarantined)
-        } else if run.wait.dispatch() != dispatch {
+        } else if run.wait.dispatch() != Some(dispatch) {
             ParkedArrival::Refused(ParkedRunRefusal::WrongDispatch)
         } else {
             ParkedArrival::Resume(run.wait)

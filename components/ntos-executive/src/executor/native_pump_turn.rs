@@ -261,9 +261,11 @@ pub(crate) unsafe fn park_receive(
     }
     // SAFETY: the worker loop published its own retained entry arguments for this turn.
     let args = unsafe { &*args };
-    if !matches!(request.execution, IngressExecutionOwner::Dispatch(_)) {
-        // A park waits on one exact dispatch. Nothing else can be routed back to it.
-        crate::print_str(b"[executor-turn] park-without-dispatch\n");
+    if ExecutorWait::for_receive(request.route, request.execution).is_none() {
+        // A park waits on one exact dispatch, or on an idle receive (no lane executing) that
+        // takes whatever root receives next, as root's own idle receive would. A startup
+        // receive names neither, so nothing can be routed back to it.
+        crate::print_str(b"[executor-turn] park-without-wait\n");
         return Ok(ParkedReceiveOutcome::Pump(Err(runtime::Error::Receive)));
     }
     let cell = &args.pump_turn;
@@ -549,10 +551,7 @@ impl NativeWorkerProbe {
             Some(request) => request,
             None => return self.retain_turn_run(run, at(b"turn-park-request")),
         };
-        let IngressExecutionOwner::Dispatch(dispatch) = request.execution else {
-            return self.retain_turn_run(run, at(b"turn-park-owner"));
-        };
-        let Some(wait) = ExecutorWait::new(request.route, dispatch) else {
+        let Some(wait) = ExecutorWait::for_receive(request.route, request.execution) else {
             return self.retain_turn_run(run, at(b"turn-park-wait"));
         };
         let Some(endpoint_claim) = self.driver_turns[member.index].ingress_claim.as_ref() else {

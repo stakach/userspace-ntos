@@ -145,7 +145,7 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
         step,
         &[
             "take_receive(job.nonce())",
-            "ExecutorWait::new(request.route, dispatch)",
+            "ExecutorWait::for_receive(request.route, request.execution)",
             "TurnParked::acknowledged(",
             // The arrival's quarantine record is owned before root consumes the arrival.
             "self.quarantined_turn_members.try_reserve(1)",
