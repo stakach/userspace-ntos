@@ -408,10 +408,26 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
         }
         // A page-in row owning the delivered child's Reply waits here for notifications only;
         // every hosted or component arrival stays retained in its own row until settlement.
-        assert!(
-            !runtime::receive_child_pending() || crate::native_image_pagein_work::owns_receive_child(),
-            "Receive child cannot be replaced by another ingress before its exact settlement"
-        );
+        // Any other pending child can be served only by its own settlement, and nothing here
+        // will produce it (for example, its ACK was refused and its Reply quarantined). Stop
+        // with a receipt rather than wait behind it or replace it. This stop is temporary
+        // until #727's quarantined receive-settlement state can contain the child instead.
+        if runtime::receive_child_pending()
+            && !crate::native_image_pagein_work::owns_receive_child()
+        {
+            if let Some(child) = runtime::pending_receive_child() {
+                print_str(b"[receive-child-unsettled] pi/tid=");
+                print_u64(child.pi as u64);
+                print_str(b"/");
+                print_u64(child.tid);
+                print_str(b" completion=");
+                print_str(child.completion);
+                print_str(b" slot=");
+                print_u64(reply_cptr);
+                print_str(b"\n");
+            }
+            return ReceiveOutcome::RetainedFailure;
+        }
         // The snapshot journal owns the mounted volume through COMMIT and its terminal ACK.
         // Autonomous Calls stay retained and unadmitted while that ownership is live, while a
         // held Receive parent awaits its child, and while a held settlement owner (a queued
