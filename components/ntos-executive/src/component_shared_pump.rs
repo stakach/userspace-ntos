@@ -1186,7 +1186,11 @@ pub(super) unsafe fn receive(
     // return a scheduler continuation. Give already-latched work one isolated pass here instead.
     let inline_irq_checkpoint =
         retained_seh || (ch.caps.kind == ReqKind::Syscall && !ch.caps.kernel_irq_yield);
-    let mut irq_checkpoint = inline_irq_checkpoint && inline_irq_work_pending();
+    // A driver-turn member runs none of root's global work (#382 C'): the scheduler/IRQ and
+    // timer checkpoints, the nested root progress pass, inline nested File work, retained and
+    // autonomous services, and the registry retry timer. Root's queued-callback park runs them.
+    let off_member = !crate::executor::on_turn_member();
+    let mut irq_checkpoint = inline_irq_checkpoint && off_member && inline_irq_work_pending();
     let mut timer_probe_consumed = false;
     let mut observed_nested_file = false;
     // Census timestamps only. One reading covers the bookkeeping before a physical Receive
@@ -1262,7 +1266,7 @@ pub(super) unsafe fn receive(
         // Root-global storage progress this receive's frame must drive while it retains its
         // parent: one authoritative pass, with this pump parking its exact parent per step.
         // A driver-turn member never runs it: root's queued-callback park does (#382 C').
-        if !crate::executor::on_turn_member() {
+        if off_member {
             match nested_root_progress_pass(&NestedProgressHost::pump(ch, route)) {
                 NestedRootProgress::Progressed => continue,
                 NestedRootProgress::Idle => {}
@@ -1278,7 +1282,10 @@ pub(super) unsafe fn receive(
             let _stage = StageScope::enter(ch, Stage::NestedFileReady);
             crate::service_sec_image::nested_hosted_file_work_ready()
         };
-        let nested_file_path = nested_file_work_path(nested_file_ready, ch.child_work_capable);
+        // On a member only a child-work channel's RetainForRoot yield takes nested File work;
+        // root's own settlement runs it, never this member inline.
+        let nested_file_path = nested_file_work_path(
+            nested_file_ready && (off_member || ch.child_work_capable), ch.child_work_capable);
         if nested_file_path != NestedFileWorkPath::NoWork {
             let source_ready = crate::driver_launch::nested_win32k_source_work_ready();
             let source_sample = source_ready && {
@@ -1346,9 +1353,11 @@ pub(super) unsafe fn receive(
             if progressed { continue; }
         }
         trace_ps_create_receive(ch, b"retained-services", Some(route));
-        let retained = {
+        let retained = if off_member {
             let _stage = StageScope::enter(ch, Stage::RetainedService);
             runtime::resume_acknowledged_retained_services()
+        } else {
+            Ok(false)
         };
         match retained {
             Ok(true) => continue,
@@ -1428,7 +1437,7 @@ pub(super) unsafe fn receive(
         }
         // The registry journal has moved the mounted volume into its own transaction.
         // Leave autonomous Calls in the retained receiver until that owner releases it.
-        if !crate::writable_fs::volume_owner::owns_volume() {
+        if off_member && !crate::writable_fs::volume_owner::owns_volume() {
             trace_ps_create_receive(ch, b"autonomous-select", Some(route));
             if PS_CREATE_AFTER_AUTONOMOUS_TRACE.load(Ordering::Relaxed) != 0 {
                 let selected = PS_CREATE_AFTER_AUTONOMOUS_SELECT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1468,7 +1477,7 @@ pub(super) unsafe fn receive(
             }
         }
         let timer_irq_stage = StageScope::enter(ch, Stage::TimerIrqPreflight);
-        let timer_checkpoint = !retained_seh
+        let timer_checkpoint = !retained_seh && off_member
             && (ch.caps.kind == ReqKind::Irp || ch.caps.kernel_irq_yield)
             && crate::dispatcher_bootstrap::timer_work_pending();
         if timer_checkpoint && timer_probe_consumed {
@@ -1527,7 +1536,7 @@ pub(super) unsafe fn receive(
                     wait.route, wait.dispatch, wait.reply, wait.token, wait.sample);
             }
         }
-        if blocking && !crate::arm_nested_registry_retry_before_receive() {
+        if blocking && off_member && !crate::arm_nested_registry_retry_before_receive() {
             if let Some(wait) = &enclosed_wait {
                 trace_enclosed_physical_receive(
                     b"timer-refused", wait, ch, route, blocking, 0, 0);
@@ -1570,7 +1579,7 @@ pub(super) unsafe fn receive(
         // retries this step on a member once it has serviced. Only a child-work channel (a
         // queued callback's step) runs on a member and retains the yield for that retry.
         if blocking && execution == nt_component_suspension::IngressExecutionOwner::Idle
-            && crate::executor::on_turn_member() && ch.child_work_capable
+            && !off_member && ch.child_work_capable
         {
             return PumpMessage::scheduler_yield();
         }

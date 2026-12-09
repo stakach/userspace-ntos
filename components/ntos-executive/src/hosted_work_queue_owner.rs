@@ -1175,6 +1175,15 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
     progress
 }
 
+/// Whether the selector's parked row holds a member's scheduler yield still owed root's
+/// service (#382 C'): retrying it before root's next event or work only yields again.
+pub(crate) unsafe fn queued_callback_awaits_root_service(selector: QueuedCallbackSelector) -> bool {
+    (&*core::ptr::addr_of!(CLAIMS)).get(selector.claim.index).and_then(Option::as_ref)
+        .filter(|row| same_selector(row, selector))
+        .and_then(|row| row.continuation.parked())
+        .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
+}
+
 /// Count a retry turn that ended in the same scheduler yield; any other end resets the count.
 /// Past [`IDLE_RETRY_STALL`] the row reports a parked idle stall, bounded to the first eight
 /// and then powers of two (#382 C').

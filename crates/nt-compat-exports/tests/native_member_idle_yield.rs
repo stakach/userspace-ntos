@@ -64,14 +64,48 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
     assert!(PASS.contains("pump: Option<(&'a PumpChannel, PeerRoute)>"));
     assert_eq!(PASS.matches("unsafe fn nested_root_progress_pass(").count(), 1);
     let receive = body_of(PUMP, "pub(super) unsafe fn receive(");
+    // A member's status is read once per receive; every root-global step is gated on it.
+    assert_eq!(receive.matches("on_turn_member()").count(), 1);
+    assert!(receive.contains("let off_member = !crate::executor::on_turn_member();"));
     ordered(
         receive,
         &[
-            "if !crate::executor::on_turn_member() {",
+            "let off_member = !crate::executor::on_turn_member();",
+            // The inline IRQ/timer/DPC checkpoint (root's scheduler service covers it).
+            "let mut irq_checkpoint = inline_irq_checkpoint && off_member && inline_irq_work_pending();",
+            // The nested root progress pass (moved to root's park).
+            "if off_member {",
             "nested_root_progress_pass(&NestedProgressHost::pump(ch, route))",
+            // Nested hosted File work: a member takes only the RetainForRoot yield, never Inline.
+            "nested_file_ready && (off_member || ch.child_work_capable), ch.child_work_capable)",
+            "if nested_file_path == NestedFileWorkPath::RetainForRoot {",
+            "crate::service_sec_image::redrive_nested_hosted_file_work()",
+            // Acknowledged retained services (moved to root's park).
+            "let retained = if off_member {",
+            "runtime::resume_acknowledged_retained_services()",
+            // Autonomous system-thread Calls (moved to root's park).
+            "if off_member && !crate::writable_fs::volume_owner::owns_volume() {",
+            "runtime::next_autonomous()",
+            // The timer checkpoint (root's scheduler service covers it).
+            "let timer_checkpoint = !retained_seh && off_member",
+            // The registry retry timer (root's park arms its own receive).
+            "if blocking && off_member && !crate::arm_nested_registry_retry_before_receive() {",
+            "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed)",
         ],
     );
-    // Root's own queued-callback park runs the same pass with no pump.
+    for step in [
+        "service_inline_irq_checkpoint(ch, route)",
+        "nested_root_progress_pass(",
+        "redrive_nested_hosted_file_work()",
+        "resume_acknowledged_retained_services()",
+        "next_autonomous()",
+        "service_autonomous(",
+        "arm_nested_registry_retry_before_receive()",
+    ] {
+        assert_eq!(receive.matches(step).count(), 1, "`{step}` has one gated site");
+    }
+    // Root's own queued-callback park runs the same pass with no pump, and the root-global
+    // services the pump ran inline before #382 T3.
     let root = body_of(SPAWN, "pub(crate) unsafe fn service_root_for_parked_callback(");
     ordered(
         root,
@@ -79,9 +113,13 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
             "scope.service_irq_yield(0)",
             "nested_root_progress::nested_root_progress_pass(",
             "nested_root_progress::NestedProgressHost::root()",
-            "crate::driver_launch::note_root_scheduler_service()",
+            "runtime::resume_acknowledged_retained_services()",
+            "!crate::writable_fs::volume_owner::owns_volume()",
+            "runtime::service_autonomous()",
         ],
     );
+    // The epoch is root's decision at its park, never this service's.
+    assert!(!root.contains("note_root_scheduler_service"));
     let callers = [PUMP, SPAWN, FLOW, SCHED, QUEUE, SERVICE]
         .iter()
         .map(|source| source.matches("nested_root_progress_pass(").count())
@@ -97,7 +135,7 @@ fn a_members_blocking_idle_receive_yields_instead_of_parking() {
         &[
             "runtime::receive_owner_for_retry(route)",
             "if blocking && execution == nt_component_suspension::IngressExecutionOwner::Idle",
-            "&& crate::executor::on_turn_member() && ch.child_work_capable",
+            "&& !off_member && ch.child_work_capable",
             "return PumpMessage::scheduler_yield();",
             "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed)",
         ],
@@ -110,13 +148,23 @@ fn roots_callback_park_services_before_it_retries_or_blocks() {
     ordered(
         park,
         &[
+            "let fresh_event = !*root_event_consumed;",
             "*root_event_consumed = true;",
             "crate::spawn_hosts::service_root_for_parked_callback()",
-            "if retry && queued_child_yield_owns_dispatch(&permit)",
+            "if fresh_event || worked {",
+            "crate::driver_launch::note_root_scheduler_service();",
+            "if retry && !crate::driver_launch::queued_callback_awaits_root_service(permit.0)",
+            "&& queued_child_yield_owns_dispatch(&permit)",
             "prepare_parked_queued_callback_receive(",
             "let received = match receive(",
         ],
     );
+    // Root alone advances the epoch, only from its park.
+    let bumps = [PUMP, SPAWN, FLOW, SCHED, QUEUE, SERVICE].iter()
+        .map(|source| source.matches("note_root_scheduler_service();").count()).sum::<usize>();
+    assert_eq!(bumps, 1);
+    let awaits = body_of(QUEUE, "pub(crate) unsafe fn queued_callback_awaits_root_service(");
+    ordered(awaits, &["same_selector(row, selector)", "HostedPumpRestore::awaits_root_service"]);
 }
 
 #[test]

@@ -64,7 +64,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 18 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 20 passed"), "every case ran:\n{stdout}");
 }
 
 
@@ -133,11 +133,18 @@ struct State {
     held: Option<ParkedTurn>,
     held_defer_refused: bool,
     untouched: bool,
+    /// The parked row's retried child yielded and still owns the running dispatch.
+    child_yield: bool,
+    /// Whether root's next park service does timer, IRQ, DPC or storage work (once).
+    root_work: bool,
 }
+/// Root's scheduler-service epoch and the epoch the row's member yield was retained under.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static ROW_EPOCH: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<State> = Mutex::new(State {
     effects: Vec::new(), win32k_busy: false, owns_volume: false, child_selected: false,
     can_park: true, unsettled: true, delivery: 1, add_device: false, parks: 0, held: None,
-    held_defer_refused: false, untouched: false,
+    held_defer_refused: false, untouched: false, child_yield: false, root_work: false,
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -179,9 +186,22 @@ mod writable_fs {
 mod driver_launch {
     pub struct Selector;
     impl Selector { pub fn dispatch_reply(self) -> (u64, u64) { (0, 0) } }
-    impl PartialEq<u64> for Selector { fn eq(&self, _: &u64) -> bool { false } }
+    impl PartialEq<u64> for Selector {
+        fn eq(&self, permit: &u64) -> bool { *permit == crate::CALLBACK && crate::state().child_yield }
+    }
     pub enum QueuedCallbackRootAction { RetryRestore(Selector) }
-    pub fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> { None }
+    pub fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> {
+        crate::state().child_yield.then_some(QueuedCallbackRootAction::RetryRestore(Selector))
+    }
+    pub fn note_root_scheduler_service() {
+        crate::EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The row's member yield still owes root's service: the epoch has not moved past it.
+    pub unsafe fn queued_callback_awaits_root_service(permit: u64) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(permit, crate::CALLBACK);
+        crate::state().child_yield && crate::EPOCH.load(SeqCst) == crate::ROW_EPOCH.load(SeqCst)
+    }
     pub unsafe fn unsettled_queued_callback() -> bool { crate::state().unsettled }
 }
 pub(crate) mod runtime {
@@ -189,7 +209,9 @@ pub(crate) mod runtime {
     pub(crate) fn receive_child_is_current(binding: u64, _: u64) -> bool {
         binding == crate::CHILD_BADGE
     }
-    pub(crate) fn root_idle_receive_after_child_yield(_: u64, _: u64) -> bool { false }
+    pub(crate) fn root_idle_receive_after_child_yield(_: u64, _: u64) -> bool {
+        crate::state().child_yield
+    }
     pub(crate) fn is_win32k_native_call(info: u64, ssn: u64) -> bool {
         (info >> 12) == crate::NATIVE_LABEL && ssn >= crate::WIN32K_BASE
     }
@@ -245,9 +267,11 @@ mod spawn_hosts {
     }
     /// Root's scheduler service and progress pass for its parked callback (#382 C'): records
     /// which effects had run when it ran.
-    pub(crate) unsafe fn service_root_for_parked_callback() {
+    pub(crate) unsafe fn service_root_for_parked_callback() -> Result<bool, ()> {
         let at = crate::effects();
         crate::ROOT_SERVICES.lock().unwrap().push(at);
+        // One pass's worth of work: the next pass finds none.
+        Ok(std::mem::take(&mut crate::state().root_work))
     }
 }
 static ROOT_SERVICES: std::sync::Mutex<Vec<Vec<&'static str>>> = std::sync::Mutex::new(Vec::new());
@@ -296,6 +320,34 @@ fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
     state.held = None;
     state.held_defer_refused = false;
     state.untouched = false;
+    state.child_yield = false;
+    state.root_work = false;
+}
+
+/// Root's settlement loop over a parked row whose member's idle receive yields on every
+/// retry turn: each `Retry` runs one member turn, which yields again under the current epoch.
+/// Returns the member turns run and the final park result.
+fn settle_idle_row(badge: u64, event: bool) -> (u32, QueuedCallbackPark, Vec<&'static str>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    state().effects.clear();
+    state().child_yield = true;
+    ROW_EPOCH.store(EPOCH.load(SeqCst), SeqCst);
+    let mut msg = Message { badge, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0 };
+    let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
+    let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
+    let mut consumed = !event;
+    let mut member_turns = 0;
+    loop {
+        let result = unsafe { park_queued_callback_root_receive(
+            &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, true,
+        ) };
+        assert_eq!(exit.reason, None);
+        if result != QueuedCallbackPark::Retry { return (member_turns, result, effects()); }
+        member_turns += 1;
+        assert!(member_turns < 64, "root retried an idle row without blocking");
+        // The member's receive is still idle: it yields again under the current epoch.
+        ROW_EPOCH.store(EPOCH.load(SeqCst), SeqCst);
+    }
 }
 /// A `Retained` settlement: the callback is unsettled but has no parkable root action.
 fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>) {
@@ -378,6 +430,35 @@ fn roots_callback_park_runs_the_owed_service_before_it_receives() {
     let (result, _, _) = park(CALL_BADGE, NATIVE, 4);
     assert_eq!(result, QueuedCallbackPark::Admit(ParkedTurn::QueuedCallback));
     assert!(ROOT_SERVICES.lock().unwrap().is_empty(), "an admitted Call runs first");
+}
+
+#[test]
+fn an_idle_row_with_no_event_and_no_root_work_blocks_root_instead_of_retrying() {
+    // #382 C': root's park advances the epoch only for a fresh root event or root work, and
+    // retries only a row no longer owed that service. An idle row costs no member turn.
+    reset(false, false, false);
+    let (member_turns, result, effects) = settle_idle_row(TIMER_BADGE, false);
+    assert_eq!(member_turns, 0, "no event and no work: the member must not run");
+    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert_eq!(effects, ["receive"], "root blocks in its receive");
+}
+
+#[test]
+fn each_root_event_or_root_work_buys_an_idle_row_at_most_one_member_turn() {
+    reset(false, false, false);
+    let (member_turns, result, effects) = settle_idle_row(TIMER_BADGE, true);
+    assert_eq!(member_turns, 1, "one fresh root event, one member turn");
+    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert_eq!(effects, ["notification", "exact-turn", "receive"]);
+    // Root's own service did work with no event: the same single turn, then a block.
+    reset(false, false, false);
+    state().root_work = true;
+    let (member_turns, result, effects) = settle_idle_row(TIMER_BADGE, false);
+    assert_eq!((member_turns, result), (1, QueuedCallbackPark::Turn(Turn::Next)));
+    assert_eq!(effects, ["receive"]);
+    let (member_turns, result, effects) = settle_idle_row(TIMER_BADGE, false);
+    assert_eq!((member_turns, result), (0, QueuedCallbackPark::Turn(Turn::Next)));
+    assert_eq!(effects, ["receive"]);
 }
 
 #[test]

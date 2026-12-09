@@ -481,7 +481,7 @@ fn resume_paths_narrow_their_pause_and_retain_a_wall() {
     );
     // The fourth is a driver-turn member's idle receive, which only a child-work channel (a
     // queued callback's hosted driver step, never a Win32k Syscall channel) produces.
-    assert!(shared.contains("&& crate::executor::on_turn_member() && ch.child_work_capable"));
+    assert!(shared.contains("&& !off_member && ch.child_work_capable"));
     assert_eq!(
         SPAWN
             .matches("return PumpMessage::scheduler_yield();")

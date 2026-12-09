@@ -593,6 +593,8 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     // The turn parks here: a notification serviced or a Call admitted below is later progress
     // its next receive compares against (#382).
     ingress.parked_turns.observe_park();
+    // A root event this call services or defers is new progress a member's owed yield may need.
+    let fresh_event = !*root_event_consumed;
     if !*root_event_consumed {
         if badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0 {
             if service_parked_queued_callback_notification(msg.badge).is_err() {
@@ -630,12 +632,27 @@ pub(super) unsafe fn park_queued_callback_root_receive(
         }
         *root_event_consumed = true;
     }
-    // Root owns the scheduler service and progress pass a driver-turn member's step owes
-    // (#382 C'): run them before this turn retries or blocks, then advance the epoch.
-    crate::spawn_hosts::service_root_for_parked_callback();
+    // Root owns the root-global work a driver-turn member's step never runs (#382 C'): run it
+    // before this turn retries or blocks. Only a fresh root event or work this service did
+    // advances the epoch, so an idle member's retry costs one turn per root event, not a spin.
+    let worked = match crate::spawn_hosts::service_root_for_parked_callback() {
+        Ok(worked) => worked,
+        Err(()) => {
+            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            exit.stop_ssn = 0;
+            exit.record(b"queued-callback-root-service");
+            return QueuedCallbackPark::Turn(Turn::Exit);
+        }
+    };
+    if fresh_event || worked {
+        crate::driver_launch::note_root_scheduler_service();
+    }
     // This retry remains inside the same root-event settlement loop. The
-    // consumed marker must survive until a different ingress is received.
-    if retry && queued_child_yield_owns_dispatch(&permit) {
+    // consumed marker must survive until a different ingress is received. A row still owed
+    // root's service gains nothing from a retry: root blocks for its next event instead.
+    if retry && !crate::driver_launch::queued_callback_awaits_root_service(permit.0)
+        && queued_child_yield_owns_dispatch(&permit)
+    {
         return QueuedCallbackPark::Retry;
     }
     if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns, nt_handler) {

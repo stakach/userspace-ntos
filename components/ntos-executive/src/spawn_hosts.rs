@@ -3038,23 +3038,35 @@ pub(crate) unsafe fn component_pump_continue_receive(
     component_pump_continue_receive_half(ch, previous, false, false)
 }
 
-/// Root's own scheduler service and nested root progress pass while a parked queued callback
-/// holds it (#382 C'): the timer, IRQ and DPC work and the root-global storage progress a
-/// driver-turn member owes and never runs. Each step brackets its service exactly as in a pump
-/// (with no running lane it parks nothing). Advancing the epoch afterwards lets an owed member
-/// service complete.
-pub(crate) unsafe fn service_root_for_parked_callback() {
-    {
+/// Root's own share of the root-global work while a parked queued callback holds it (#382
+/// C'): the work a driver-turn member never runs and a pump receive ran inline before T3. The
+/// timer, IRQ and DPC service, the nested root progress pass (each step bracketed as in a
+/// pump; with no running lane it parks nothing), the acknowledged retained services, and an
+/// autonomous system-thread Call unless the registry journal owns the volume.
+///
+/// `Ok(true)` when any of it did work a member's owed yield may need; root advances the epoch.
+/// A retained-service or autonomous transport refusal keeps its owner's entered state: `Err`.
+pub(crate) unsafe fn service_root_for_parked_callback() -> Result<bool, ()> {
+    use shared_ingress::owner::runtime;
+    let scheduler = {
         let scope = crate::driver_launch::ComponentSchedulerScope::enter();
         // As in `root_progress_pass`: a parent this service could not restore is root's.
-        drop(scope.service_irq_yield(0));
-    }
+        scope.service_irq_yield(0).map_or(false, |sample| !sample.is_empty())
+    };
     let progress = nested_root_progress::nested_root_progress_pass(
         &nested_root_progress::NestedProgressHost::root());
-    crate::driver_launch::note_root_scheduler_service();
-    if let nested_root_progress::NestedRootProgress::Stopped(stop) = progress {
-        trace_root_progress_stop(&stop);
-    }
+    let passed = match progress {
+        nested_root_progress::NestedRootProgress::Progressed => true,
+        nested_root_progress::NestedRootProgress::Idle => false,
+        nested_root_progress::NestedRootProgress::Stopped(stop) => {
+            trace_root_progress_stop(&stop);
+            false
+        }
+    };
+    let retained = runtime::resume_acknowledged_retained_services().map_err(|_| ())?;
+    let autonomous = !crate::writable_fs::volume_owner::owns_volume()
+        && runtime::service_autonomous().map_err(|_| ())?;
+    Ok(scheduler || passed || retained || autonomous)
 }
 
 /// Bounded evidence that root's own progress pass stopped at a step; the step's work stays
