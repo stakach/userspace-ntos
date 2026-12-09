@@ -4624,6 +4624,24 @@ impl ProcessManager {
         self.dbgk.get_mut(object)
     }
 
+    /// Install a debug object's creator-assigned descriptor before any handle or name publishes it.
+    pub fn insert_debug_object_security(
+        &mut self,
+        object: DebugObjectId,
+        descriptor: Vec<u8>,
+    ) -> Result<(), u32> {
+        self.dbgk
+            .get_mut(object)
+            .ok_or(STATUS_INVALID_HANDLE)?
+            .insert_security(descriptor);
+        Ok(())
+    }
+
+    /// A debug object's stored descriptor; `None` for a missing object or one never inserted.
+    pub fn debug_object_security(&self, object: DebugObjectId) -> Option<&[u8]> {
+        self.dbgk.get(object)?.security()
+    }
+
     /// Number of live debug objects.
     pub fn debug_object_count(&self) -> usize {
         self.dbgk.len()
@@ -4969,6 +4987,15 @@ impl ProcessManager {
     /// `DbgkpCloseObject` — the debugger's last handle went away: mark the object inactive, detach
     /// every process still pointing at it, and drop it. Returns the number of processes detached.
     pub fn destroy_debug_object(&mut self, object: DebugObjectId) -> usize {
+        let detached = self.close_debug_object(object);
+        self.dbgk.destroy(object);
+        detached
+    }
+
+    /// `DbgkpCloseObject` for the last handle of `object`: mark the debugger inactive and detach
+    /// every debuggee, keeping the body (a permanent named object stays reachable by name).
+    /// Returns how many debuggees were detached.
+    pub fn close_debug_object(&mut self, object: DebugObjectId) -> usize {
         if let Some(o) = self.dbgk.get_mut(object) {
             o.mark_debugger_inactive();
         }
@@ -4980,7 +5007,6 @@ impl ProcessManager {
                 detached += 1;
             }
         }
-        self.dbgk.destroy(object);
         detached
     }
 

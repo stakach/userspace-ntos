@@ -26,7 +26,7 @@ use turn_job::TurnJobRecord;
 pub use turn_job::{NoBatchDrive, RootTurn, TurnJobId, TurnParked, TurnTerminal};
 #[path = "executor_parked_runs.rs"]
 mod parked_runs;
-pub use parked_runs::{ParkedArrival, ParkedRun, ParkedRunRefusal, ParkedRuns};
+pub use parked_runs::{ParkedRun, ParkedRuns};
 
 static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 

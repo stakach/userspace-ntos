@@ -201,7 +201,7 @@ pub use executor_table::{
     ExecutorWait,
     ExecutorYield, FaultReplyRetirementObservation, FaultRetirementObservation,
     HostedIngressClaim, HostedJobOrigin, LiveHostedReplySettlementObservation, LiveJobId, LiveJobNoEffect, LiveJobSettlement, LiveNormalTerminal, RootTurn, RunToken,
-    NoBatchDrive, ParkedArrival, ParkedRun, ParkedRunRefusal, ParkedRuns, TurnJobId, TurnParked,
+    NoBatchDrive, ParkedRun, ParkedRuns, TurnJobId, TurnParked,
     TurnTerminal,
 };
 mod executor_pool;

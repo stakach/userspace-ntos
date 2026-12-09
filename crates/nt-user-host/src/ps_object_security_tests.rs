@@ -274,6 +274,62 @@ fn a_missing_target_is_not_authorized() {
     assert_eq!(references(&f.tokens, &[f.user_token]), before);
 }
 
+const DEBUG_OBJECT_WAIT_STATE_CHANGE: u32 = 0x0001;
+const DEBUG_OBJECT_ALL_ACCESS: u32 = 0x001f_000f;
+
+#[test]
+fn a_debug_object_is_assigned_as_its_creator_and_opened_against_that_descriptor() {
+    let mut f = fixture();
+    let user_mode = nt_types::AccessMode::UserMode;
+    let system_token = f.pm.process_primary_token(f.system).unwrap();
+    let before = references(&f.tokens, &[system_token, f.user_token]);
+    let system = caller(&f, f.system_thread, user_mode);
+    let descriptor =
+        assign_debug_object_security(&f.pm, &mut f.tokens, system, None, None).unwrap();
+    assert_eq!(shape(&descriptor), system_defaults());
+    let object = f.pm.create_debug_object(0).unwrap();
+    f.pm.insert_debug_object_security(object, descriptor)
+        .unwrap();
+
+    let opened = authorize_debug_object_open(&f.pm, &mut f.tokens, system, object, MAXIMUM_ALLOWED);
+    assert_eq!(outcome(opened), (0, DEBUG_OBJECT_ALL_ACCESS));
+    let user = caller(&f, f.user_thread, user_mode);
+    let opened = authorize_debug_object_open(
+        &f.pm,
+        &mut f.tokens,
+        user,
+        object,
+        DEBUG_OBJECT_WAIT_STATE_CHANGE,
+    );
+    assert_eq!(outcome(opened), (0xC000_0022, 0));
+    // A kernel-mode caller is not access checked.
+    let kernel = caller(&f, f.user_thread, nt_types::AccessMode::KernelMode);
+    let opened = authorize_debug_object_open(
+        &f.pm,
+        &mut f.tokens,
+        kernel,
+        object,
+        DEBUG_OBJECT_WAIT_STATE_CHANGE,
+    );
+    assert_eq!(outcome(opened), (0, DEBUG_OBJECT_WAIT_STATE_CHANGE));
+    assert_eq!(references(&f.tokens, &[system_token, f.user_token]), before);
+}
+
+#[test]
+fn a_debug_object_without_a_descriptor_cannot_be_opened() {
+    let mut f = fixture();
+    let object = f.pm.create_debug_object(0).unwrap();
+    let user = caller(&f, f.user_thread, nt_types::AccessMode::UserMode);
+    assert!(authorize_debug_object_open(
+        &f.pm,
+        &mut f.tokens,
+        user,
+        object,
+        DEBUG_OBJECT_WAIT_STATE_CHANGE
+    )
+    .is_err());
+}
+
 #[test]
 fn a_widened_duplicate_is_checked_as_the_calling_subject() {
     let mut f = fixture();

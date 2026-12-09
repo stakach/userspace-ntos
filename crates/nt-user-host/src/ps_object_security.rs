@@ -98,6 +98,47 @@ pub(crate) fn assign_from_subject(
     result
 }
 
+/// NtCreateDebugObject's `ObInsertObject`: the calling thread's subject at its PreviousMode, with
+/// the ObjectAttributes descriptor and, for a named object, its parent directory's descriptor.
+pub fn assign_debug_object_security(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    creator: Option<&[u8]>,
+    parent: Option<&[u8]>,
+) -> Result<Vec<u8>, u32> {
+    let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
+    let result = subject.resolve(tokens).and_then(|resolved| {
+        nt_security::assign_debug_object_security(
+            &resolved,
+            creator,
+            parent,
+            subject.mode(),
+            &mut SecurityAssignmentAudit::default(),
+        )
+    });
+    subject.release(tokens)?;
+    result
+}
+
+/// The `ObCheckObjectAccess` of `object` by an OPENIF create of its name or by
+/// `DbgkOpenProcessDebugPort`, as the calling thread at its PreviousMode. The captured
+/// references are always released.
+pub fn authorize_debug_object_open(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    object: nt_process::dbgk::DebugObjectId,
+    desired_access: u32,
+) -> Result<AccessCheckResult, u32> {
+    let descriptor = pm
+        .debug_object_security(object)
+        .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    authorize_open(pm, tokens, caller, |subject, mode| {
+        nt_security::authorize_debug_object_open(subject, descriptor, desired_access, mode)
+    })
+}
+
 /// NtOpenProcess's ObCheckObjectAccess for `process`: the subject is the caller's original thread
 /// (its impersonation token, if any) with its process's primary token, at the caller's
 /// PreviousMode. The captured references are always released.
