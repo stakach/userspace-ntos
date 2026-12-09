@@ -83,7 +83,7 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
             "nested_file_ready && (off_member || ch.child_work_capable), ch.child_work_capable)",
             "if nested_file_path == NestedFileWorkPath::RetainForRoot {",
             "crate::service_sec_image::redrive_nested_hosted_file_work()",
-            // Acknowledged retained services (moved to root's park).
+            // Acknowledged retained services: root's pump only, which then drives the lane.
             "let retained = if off_member {",
             "runtime::resume_acknowledged_retained_services()",
             // Autonomous system-thread Calls (moved to root's park).
@@ -108,7 +108,7 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
         assert_eq!(receive.matches(step).count(), 1, "`{step}` has one gated site");
     }
     // Root's own queued-callback park runs the same pass with no pump, and the root-global
-    // services the pump ran inline before #382 T3.
+    // services the pump ran inline before #382 T3 that drive what they start.
     let root = body_of(SPAWN, "pub(crate) unsafe fn service_root_for_parked_callback(");
     ordered(
         root,
@@ -116,11 +116,14 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
             "scope.service_irq_yield(0)",
             "nested_root_progress::nested_root_progress_pass(",
             "nested_root_progress::NestedProgressHost::root()",
-            "runtime::resume_acknowledged_retained_services()",
             "!crate::writable_fs::volume_owner::owns_volume()",
             "runtime::service_autonomous()",
         ],
     );
+    // A resumed retained service leaves its lane Running; this park drives no lane, so root's
+    // next receive would meet it undriven at the running-lane gate.
+    assert!(!root.contains("resume_acknowledged_retained_services"),
+        "root's callback park resumed a lane nothing drives");
     // The epoch is root's decision at its park, never this service's.
     assert!(!root.contains("note_root_scheduler_service"));
     let callers = [PUMP, SPAWN, FLOW, SCHED, QUEUE, SERVICE]
@@ -184,28 +187,33 @@ fn a_members_owed_service_completes_only_after_root_serviced() {
         ],
     );
     let owed = body_of(SCHED, "unsafe fn member_service_owed(");
-    ordered(owed, &["runtime::nested::park_current()", "service_epoch: scheduler_service_epoch()"]);
+    ordered(owed, &["runtime::nested::park_current()", "service_epoch: Some(scheduler_service_epoch())"]);
     assert!(!owed.contains("service_irq_yield"));
-    // The retry completes the owed step only once root's epoch moved past the yield.
+    // The retry completes the owed step only once root's epoch moved past the yield. A
+    // root-retained yield owes nothing: the member's turn owes its Service step afresh.
     let resume = body_of(SCHED, "unsafe fn resume_scheduler_yield_with_page(");
     ordered(
         resume,
         &[
-            "if crate::executor::on_turn_member() {",
+            "if crate::executor::on_turn_member() && pending.service_epoch.is_some() {",
             "if pending.awaits_root_service() {",
             "return HostedPumpRestore::SchedulerYieldRetained(pending);",
+            "pending.entered.step = SchedulerYieldStep::Receive;",
             "pending.entered.step = retry_scheduler_yield_restore(pending.entered.step);",
         ],
     );
-    // One predicate: the retained yield compares root's epoch with its own.
-    assert_eq!(SCHED.matches("scheduler_service_epoch() == self.service_epoch").count(), 1);
+    // One predicate: only an owed yield compares root's epoch with its own.
+    assert_eq!(SCHED.matches("self.service_epoch == Some(scheduler_service_epoch())").count(), 1);
     assert!(SCHED.contains(
         "matches!(self, Self::SchedulerYieldRetained(pending) if pending.awaits_root_service())"));
-    // Every retained yield records the epoch it was retained under.
+    // KVM 48287752356: only the member's owed service records an epoch. Every yield root
+    // retains owes nothing, so its (possibly running) lane is driven by the next turn.
+    assert_eq!(SCHED.matches("Some(scheduler_service_epoch())").count(), 2,
+        "the owed-service site and the predicate");
     assert_eq!(
         SCHED.matches("PendingSchedulerYield {").count(),
-        SCHED.matches("service_epoch: scheduler_service_epoch()").count() + 4,
-        "the struct, its impl, the owed-service signature and the destructure carry no epoch"
+        SCHED.matches("service_epoch: None,").count() + 5,
+        "the struct, its impl, the owed-service signature and site, and the destructure"
     );
 }
 

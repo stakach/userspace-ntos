@@ -3041,11 +3041,16 @@ pub(crate) unsafe fn component_pump_continue_receive(
 /// Root's own share of the root-global work while a parked queued callback holds it (#382
 /// C'): the work a driver-turn member never runs and a pump receive ran inline before T3. The
 /// timer, IRQ and DPC service, the nested root progress pass (each step bracketed as in a
-/// pump; with no running lane it parks nothing), the acknowledged retained services, and an
-/// autonomous system-thread Call unless the registry journal owns the volume.
+/// pump; with no running lane it parks nothing), and an autonomous system-thread Call unless
+/// the registry journal owns the volume.
+///
+/// No acknowledged retained service is resumed here: that leaves its lane Running, and only
+/// the pump that then receives on it (or `root_progress_pass`'s outer run) drives it. This
+/// park drives no lane, so root's next receive would meet it undriven. A member's pump still
+/// resumes its own route; a foreign due wait waits for the callback to settle.
 ///
 /// `Ok(true)` when any of it did work a member's owed yield may need; root advances the epoch.
-/// A retained-service or autonomous transport refusal keeps its owner's entered state: `Err`.
+/// An autonomous transport refusal keeps its owner's entered state: `Err`.
 pub(crate) unsafe fn service_root_for_parked_callback() -> Result<bool, ()> {
     use shared_ingress::owner::runtime;
     let scheduler = {
@@ -3063,10 +3068,9 @@ pub(crate) unsafe fn service_root_for_parked_callback() -> Result<bool, ()> {
             false
         }
     };
-    let retained = runtime::resume_acknowledged_retained_services().map_err(|_| ())?;
     let autonomous = !crate::writable_fs::volume_owner::owns_volume()
         && runtime::service_autonomous().map_err(|_| ())?;
-    Ok(scheduler || passed || retained || autonomous)
+    Ok(scheduler || passed || autonomous)
 }
 
 /// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of

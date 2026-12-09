@@ -810,9 +810,11 @@ pub(super) struct PendingSchedulerYield {
     /// The exact win32k page was busy before a root-owned receive. The scheduler service and
     /// nested parent restore are already consumed; retry only that same receive.
     waiting_for_page: bool,
-    /// Root's scheduler-service epoch when this yield was retained. A driver-turn member owes
-    /// root's service, never runs it: its retry waits for the epoch to move (#382 C').
-    service_epoch: u64,
+    /// Root's scheduler-service epoch when a driver-turn member retained this yield owing
+    /// root's service (#382 C'); its retry waits for the epoch to move. `None` when root
+    /// retained it: nothing is owed, and its lane (possibly still running) needs the next
+    /// turn to drive it (KVM 48287752356).
+    service_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -834,7 +836,7 @@ impl PendingSchedulerYield {
     /// A driver-turn member's retained yield whose owed scheduler service root has not run
     /// since it was retained (#382 C'): retrying it could only retain it again.
     pub(crate) fn awaits_root_service(&self) -> bool {
-        scheduler_service_epoch() == self.service_epoch
+        self.service_epoch == Some(scheduler_service_epoch())
     }
     pub(super) const fn retryable(&self) -> bool {
         self.entered.step.retryable() || self.waiting_for_projection || self.waiting_for_page
@@ -907,7 +909,7 @@ unsafe fn drive_scheduler_receive_once(
                 origin: SchedulerYieldOrigin::ServiceRefused,
                 waiting_for_projection: false,
                 waiting_for_page: false,
-                service_epoch: scheduler_service_epoch(),
+                service_epoch: None,
             });
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 3, Some(result));
@@ -930,7 +932,7 @@ unsafe fn drive_scheduler_receive_once(
                     dispatch, origin: SchedulerYieldOrigin::PostReceive,
                     waiting_for_projection: false,
                     waiting_for_page: true,
-                    service_epoch: scheduler_service_epoch(),
+                    service_epoch: None,
                 });
             }
             Err(crate::win32k_glue::RootMaintenancePageError::Uncertain) => {
@@ -1003,7 +1005,7 @@ unsafe fn member_service_owed(mut entered: EnteredPump) -> PendingSchedulerYield
         origin: SchedulerYieldOrigin::ServiceRefused,
         waiting_for_projection: false,
         waiting_for_page: false,
-        service_epoch: scheduler_service_epoch(),
+        service_epoch: Some(scheduler_service_epoch()),
     }
 }
 
@@ -1040,7 +1042,7 @@ unsafe fn drive_entered_pump(
                     entered, dispatch, origin: SchedulerYieldOrigin::PostReceive,
                     waiting_for_projection: false,
                     waiting_for_page: false,
-                    service_epoch: scheduler_service_epoch(),
+                    service_epoch: None,
                 });
             }
             SchedulerReceiveIteration::Continue => {}
@@ -1200,7 +1202,7 @@ unsafe fn drive_entered_pump(
             origin: SchedulerYieldOrigin::NestedRestore,
             waiting_for_projection: false,
             waiting_for_page: false,
-            service_epoch: scheduler_service_epoch(),
+            service_epoch: None,
         });
     }
     if result.completed {
@@ -1296,8 +1298,9 @@ unsafe fn resume_scheduler_yield_with_page(
             return HostedPumpRestore::SchedulerYieldRetained(pending);
         }
     }
-    if crate::executor::on_turn_member() {
-        // Root's queued-callback park ran the service this member owes, or nothing has moved.
+    // Root's queued-callback park ran the service a member owes, or nothing has moved. A
+    // root-retained yield owes nothing: its Service step is owed afresh by this turn.
+    if crate::executor::on_turn_member() && pending.service_epoch.is_some() {
         if pending.awaits_root_service() {
             return HostedPumpRestore::SchedulerYieldRetained(pending);
         }
@@ -1341,7 +1344,7 @@ unsafe fn resume_scheduler_yield_with_page(
                     return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
                         entered, dispatch, origin, waiting_for_projection,
                         waiting_for_page: true,
-                        service_epoch: scheduler_service_epoch(),
+                        service_epoch: None,
                     });
                 }
                 Err(crate::win32k_glue::RootMaintenancePageError::Uncertain) => {
@@ -1713,7 +1716,7 @@ pub(crate) unsafe fn retain_root_nested_service(
         dispatch: Some(dispatch), origin: SchedulerYieldOrigin::NestedRestore,
         waiting_for_projection: false,
         waiting_for_page: false,
-        service_epoch: scheduler_service_epoch(),
+        service_epoch: None,
     }))
 }
 

@@ -45,7 +45,21 @@ fn nested_start_repeated_yields_return_to_the_exact_owner() {
     syn::parse_str::<syn::ExprWhile>(native_loop.trim())
         .expect("complete native scheduler loop");
 
-    let fixture = format!("{SUPPORT}\n{native_enum}\n{native_helper}\n{RUNNER}")
+    // The production retained-yield owed-service field and the predicate root's settlement
+    // gates a retry turn on (#382 C'): a root-retained yield must never await root.
+    let struct_at = SCHEDULER.find("pub(super) struct PendingSchedulerYield {").expect("retained yield");
+    let field_at = SCHEDULER[struct_at..].find("    service_epoch: ").expect("owed-service field")
+        + struct_at + "    service_epoch: ".len();
+    let field_end = SCHEDULER[field_at..].find(",\n").expect("field end") + field_at;
+    let service_epoch = &SCHEDULER[field_at..field_end];
+    let impl_at = SCHEDULER.find("impl PendingSchedulerYield {").expect("retained yield impl");
+    let awaits_at = SCHEDULER[impl_at..].find("    pub(crate) fn awaits_root_service(&self) -> bool {")
+        .expect("retained yield predicate") + impl_at;
+    let awaits_end = SCHEDULER[awaits_at..].find("\n    }\n").expect("predicate end") + awaits_at + 7;
+    let awaits = &SCHEDULER[awaits_at..awaits_end];
+    let fixture = format!(
+        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n}}\n{native_enum}\n{native_helper}\n{RUNNER}")
+        .replace("/* NATIVE_SERVICE_EPOCH */", service_epoch)
         .replace("/* NATIVE_SCHEDULER_LOOP */", native_loop);
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-nested-start-scheduler-red-{}-{}",
@@ -138,7 +152,8 @@ struct EnteredPump {
 }
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
-    waiting_for_projection: bool, waiting_for_page: bool, service_epoch: u64,
+    waiting_for_projection: bool, waiting_for_page: bool,
+    service_epoch: /* NATIVE_SERVICE_EPOCH */,
 }
 enum HostedPumpRestore { SchedulerYieldRetained(PendingSchedulerYield), Uncertain(EnteredPump) }
 mod win32k_glue {
@@ -274,6 +289,10 @@ fn assert_exact_retained(
     assert_eq!(pending.entered.parent, Some(OUTER_PARENT));
     assert_eq!(pending.dispatch, Some(Dispatch { route: START_ROUTE, epoch: 1_888 }));
     assert_eq!(pending.origin, expected_origin);
+    // Root ran (or was refused) the service itself: no member owes root one for this yield.
+    // KVM 48287752356: a post-receive yield retained on root with its lane still running
+    // was treated as awaiting root's service, so no member turn drove that lane.
+    assert!(!pending.awaits_root_service(), "a root-retained yield never awaits root's service");
     assert!(!UNCERTAIN.load(Ordering::SeqCst), "an exact owner turn must not fence the live START");
     pending
 }
@@ -317,7 +336,7 @@ fn a_member_owes_roots_service_and_parks_its_running_lane() {
     assert_eq!(pending.entered.parent, Some(OUTER_PARENT));
     assert_eq!(pending.entered.channel.reply_cap, START_REPLY);
     assert_eq!(pending.origin, SchedulerYieldOrigin::ServiceRefused);
-    assert_eq!(pending.service_epoch, SERVICE_EPOCH);
+    assert!(pending.awaits_root_service(), "the member owes root this service");
     assert_eq!(pending.dispatch, Some(Dispatch { route: START_ROUTE, epoch: 1_888 }));
     // With no lane running nothing is parked: only the service is owed.
     reset();
