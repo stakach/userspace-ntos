@@ -106,6 +106,7 @@ pub mod yield_handoff;
 mod yield_handoff_tests;
 pub mod native_caller_subject;
 pub mod ps_object_security;
+pub mod token_object_security;
 pub mod win32k_subject_lease;
 pub mod win32k_object_security;
 pub mod user_object_handles;

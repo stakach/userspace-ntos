@@ -18,8 +18,6 @@ pub const STATUS_NO_TOKEN: u32 = 0xC000_007C;
 /// The native owner has no audit-delivery path for a privilege decision.
 const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 
-type Assign = fn(&CapturedSubjectTokens<'_>, &mut SecurityAssignmentAudit) -> Result<Vec<u8>, u32>;
-
 /// PspCreateProcess: the subject is the creating thread (its impersonation token, if any) with
 /// the primary token of the parent when that parent is the initial System process, otherwise of
 /// the creating thread's process.
@@ -68,12 +66,15 @@ pub fn assign_thread_object_security(
 
 /// SeCaptureSubjectContextEx followed by SeAssignSecurity. The captured references are always
 /// released, including when assignment fails.
-fn assign_from_subject(
+pub(crate) fn assign_from_subject(
     pm: &ProcessManager,
     tokens: &mut TokenStore,
     process: ProcessId,
     thread: Option<ThreadId>,
-    assign: Assign,
+    assign: impl FnOnce(
+        &CapturedSubjectTokens<'_>,
+        &mut SecurityAssignmentAudit,
+    ) -> Result<Vec<u8>, u32>,
 ) -> Result<Vec<u8>, u32> {
     pm.process(process)
         .ok_or(nt_process::STATUS_INVALID_HANDLE)?;

@@ -82,6 +82,7 @@ pub use native_sd::{
     set_security_descriptor_bytes_ex,
     assign_registry_root_security, assign_object_directory_root_security, assign_security_directory_security,
     assign_dos_devices_directory_security, mounted_hive_root_security, KEY_GENERIC_MAPPING,
+    assign_token_security, impersonation_token_descriptor, TOKEN_GENERIC_MAPPING,
     assign_object_security, assign_object_security_with_audit, capture_object_type_list,
     capture_security_descriptor_bytes, capture_security_descriptor_for_access,
     security_descriptor_bytes_for_access,
