@@ -1,4 +1,4 @@
-//! A refused Receive-child ACK must not panic the root (#727).
+//! A refused Receive-child ACK stops the root instead of panicking it (#727).
 //!
 //! A selected Receive child's fault is serviced and its ACK is refused before any effect (for
 //! example, its thread's binding retired first), or the send is indeterminate. The root
@@ -45,8 +45,15 @@ thread_local! {
     pub static BLOCKING_RECEIVES: Cell<u32> = const { Cell::new(0) };
 }
 
-pub fn print_str(_: &[u8]) {}
-pub fn print_u64(_: u64) {}
+thread_local! {
+    pub static OUT: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+}
+pub fn print_str(bytes: &[u8]) {
+    OUT.with(|out| out.borrow_mut().push_str(&String::from_utf8_lossy(bytes)));
+}
+pub fn print_u64(value: u64) {
+    print_str(value.to_string().as_bytes());
+}
 
 pub struct Gate;
 impl Gate {
@@ -123,6 +130,11 @@ pub mod runtime {
     ) -> Result<Option<(u64, Message)>, HostedHandoffRefused> { Ok(None) }
     pub unsafe fn receive_child_delivery_allowed(_: u64) -> bool { false }
     pub unsafe fn receive_child_pending() -> bool { CHILD_PENDING.with(Cell::get) }
+    pub struct PendingReceiveChild { pub pi: usize, pub tid: u64, pub completion: &'static [u8] }
+    pub unsafe fn pending_receive_child() -> Option<PendingReceiveChild> {
+        CHILD_PENDING.with(Cell::get)
+            .then_some(PendingReceiveChild { pi: 3, tid: 0x2c, completion: b"unacknowledged" })
+    }
     pub unsafe fn service_autonomous() -> Result<bool, Error> { Ok(false) }
     pub unsafe fn trace_ifeo_root_receive() {}
     /// A blocking receive with nothing else ready would wait for good; record and return a
@@ -184,6 +196,9 @@ fn a_quarantined_child_ack_stops_instead_of_panicking() {
     assert!(matches!(outcome, ReceiveOutcome::RetainedFailure), "{outcome:?}");
     assert_eq!(BLOCKING_RECEIVES.with(Cell::get), 0,
         "the root must not wait behind a child it cannot settle");
+    OUT.with(|out| assert!(out.borrow().contains(
+        "[receive-child-unsettled] pi/tid=3/44 completion=unacknowledged slot=0\n"),
+        "the receipt names the child and how far its Call got: {}", out.borrow()));
 }
 
 /// The fixture is not vacuous: with no pending child, the same receive admits new work.
