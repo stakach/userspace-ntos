@@ -3,7 +3,7 @@
 //! unchanged. Later turns (queued callback, AddDevice) add a selector variant, not a transport.
 
 const TURN: &str =
-    include_str!("../../../components/ntos-executive/src/executor/native_connect_turn.rs");
+    include_str!("../../../components/ntos-executive/src/executor/native_pump_turn.rs");
 const POOL: &str =
     include_str!("../../../components/ntos-executive/src/executor/native_driver_turn_pool.rs");
 const WORKER: &str =
@@ -42,8 +42,10 @@ fn every_pump_turn_shares_one_cell_and_one_driver() {
         "the bound job names the selector's own RootTurn");
     assert!(!driver.contains("RootTurn::ConnectPump"),
         "the driver is not specific to one turn");
-    for stage in ["b\"connect-", "connect_cell(", "settle_connect_"] {
-        assert!(!TURN.contains(stage), "{stage} belongs to the generic transport now");
+    assert!(!driver.contains("b\"connect-"),
+        "the generic driver names its stages by turn, not by CONNECT");
+    for helper in ["connect_cell(", "settle_connect_"] {
+        assert!(!TURN.contains(helper), "{helper} belongs to the generic transport now");
     }
 }
 
