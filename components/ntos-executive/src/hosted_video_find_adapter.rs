@@ -145,7 +145,6 @@ pub(super) unsafe fn dispatch(
     write_volatile((sh + SH_REQ_INFO) as *mut u64, 0);
 
     let ch = crate::spawn_hosts::PumpChannel {
-        initial_root_dispatch: None,
         fault_ep: inst.fault_ep,
         pml4: inst.pml4,
         physical_domain: instance_domain_identity(inst),

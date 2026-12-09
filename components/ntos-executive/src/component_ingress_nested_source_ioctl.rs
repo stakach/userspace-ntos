@@ -265,7 +265,7 @@ pub(crate) unsafe fn park_resuming_source_ioctl(
     core::ptr::addr_of_mut!((*source).shared_leases).write(shared_leases);
     core::ptr::addr_of_mut!((*source).child_dispatch).write(None);
     // Every field is initialized, and the only owner now moves into the retained Parent row.
-    match park_current_attempt(None, Some(storage.assume_init())) {
+    match park_current_attempt(Some(storage.assume_init())) {
         ParkAttemptOutcome::Parked(handle) => {
             trace_source_ioctl_park_transition(b"parked", lane, dispatch_context.dispatch_id, selected_key);
             SourceIoctlPark::Parked(handle)

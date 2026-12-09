@@ -1,0 +1,197 @@
+//! Every production Process/Thread creation inserts its creator-assigned descriptor
+//! (PspCreateProcess/PspCreateThread's ObInsertObject) before the object can be published.
+use syn::visit::Visit;
+
+fn source(file: &str) -> syn::File {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../components/ntos-executive/src")
+        .join(file);
+    syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The body of a free or inherent function named `name`.
+fn function(file: &str, name: &str) -> syn::Block {
+    source(file)
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(function) if function.sig.ident == name => Some(*function.block),
+            syn::Item::Impl(implementation) => {
+                implementation
+                    .items
+                    .into_iter()
+                    .find_map(|item| match item {
+                        syn::ImplItem::Fn(function) if function.sig.ident == name => {
+                            Some(function.block)
+                        }
+                        _ => None,
+                    })
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{file:?} defines {name}"))
+}
+
+/// Each call in source order with every identifier named by its arguments.
+#[derive(Default)]
+struct Calls(Vec<(String, Vec<String>)>);
+
+#[derive(Default)]
+struct Names(Vec<String>);
+impl<'ast> Visit<'ast> for Names {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.0.push(ident.to_string());
+    }
+}
+
+fn names<'ast>(args: impl IntoIterator<Item = &'ast syn::Expr>) -> Vec<String> {
+    let mut names = Names::default();
+    for arg in args {
+        names.visit_expr(arg);
+    }
+    names.0
+}
+
+impl<'ast> Visit<'ast> for Calls {
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.0.push((call.method.to_string(), names(&call.args)));
+        syn::visit::visit_expr_method_call(self, call);
+    }
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*call.func {
+            if let Some(segment) = path.path.segments.last() {
+                self.0.push((segment.ident.to_string(), names(&call.args)));
+            }
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+}
+
+fn calls(file: &str, name: &str) -> Vec<(String, Vec<String>)> {
+    let mut calls = Calls::default();
+    calls.visit_block(&function(file, name));
+    calls.0
+}
+
+fn position(calls: &[(String, Vec<String>)], name: &str) -> usize {
+    calls
+        .iter()
+        .position(|(call, _)| call == name)
+        .unwrap_or_else(|| panic!("calls {name}"))
+}
+
+fn args<'a>(calls: &'a [(String, Vec<String>)], name: &str) -> &'a [String] {
+    &calls[position(calls, name)].1
+}
+
+fn ordered(calls: &[(String, Vec<String>)], names: &[&str]) {
+    let positions: Vec<_> = names.iter().map(|name| position(calls, name)).collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "expected {names:?} in order, found positions {positions:?}"
+    );
+}
+
+#[test]
+fn created_ps_objects_take_the_calling_threads_subject() {
+    let process = calls(
+        "exec_ps_object_security.rs",
+        "assign_created_process_security",
+    );
+    assert!(args(&process, "assign_process_object_security").contains(&"parent".into()));
+    ordered(
+        &process,
+        &[
+            "calling_thread",
+            "assign_process_object_security",
+            "assign_thread_object_security",
+        ],
+    );
+    let thread = calls(
+        "exec_ps_object_security.rs",
+        "assign_created_thread_security",
+    );
+    ordered(
+        &thread,
+        &["calling_thread", "assign_thread_object_security"],
+    );
+    let caller = calls("exec_ps_object_security.rs", "calling_thread");
+    assert!(caller
+        .iter()
+        .any(|(_, args)| args.contains(&"current_tid".into())));
+}
+
+#[test]
+fn hosted_process_creation_inserts_both_descriptors_before_publication() {
+    let calls = calls("exec_handler.rs", "allocate_hosted_process_slot");
+    ordered(
+        &calls,
+        &[
+            "assign_created_process_security",
+            "create_process_with_job_policy",
+            "insert_process_security",
+            "create_thread",
+            "insert_thread_security",
+            "register_hosted_process_identity",
+        ],
+    );
+}
+
+#[test]
+fn hosted_thread_creation_inserts_its_descriptor_and_maps_handle_access() {
+    let calls = calls("exec_handler.rs", "prepare_hosted_thread_publication");
+    ordered(
+        &calls,
+        &[
+            "assign_created_thread_security",
+            "prepare_fresh_hosted_thread",
+            "prepare_thread_activation",
+            "insert_thread_security",
+            "bind_reserved_handle",
+        ],
+    );
+    assert!(args(&calls, "bind_reserved_handle").contains(&"map_thread_access".into()));
+}
+
+#[test]
+fn initial_thread_handle_access_maps_generic_rights() {
+    let calls = calls(
+        "initial_thread_creation.rs",
+        "finish_foreign_initial_thread",
+    );
+    assert!(args(&calls, "bind_reserved_handle").contains(&"map_thread_access".into()));
+}
+
+#[test]
+fn boot_seeds_insert_system_created_descriptors() {
+    let calls = calls("ps_bootstrap.rs", "seed_processes");
+    ordered(
+        &calls,
+        &[
+            "assign_process_object_security",
+            "create_process",
+            "insert_process_security",
+            "assign_thread_object_security",
+            "create_thread",
+            "insert_thread_security",
+        ],
+    );
+    assert!(args(&calls, "assign_process_object_security").contains(&"thread_id".into()));
+    assert!(args(&calls, "assign_thread_object_security").contains(&"process_id".into()));
+}
+
+#[test]
+fn system_threads_insert_the_system_processs_descriptor() {
+    let calls = calls("hosted_thread_resources.rs", "initialize_actor");
+    ordered(
+        &calls,
+        &[
+            "assign_thread_object_security",
+            "create_thread",
+            "insert_thread_security",
+            "prepare_thread",
+            "publish_system_worker",
+        ],
+    );
+    assert!(args(&calls, "assign_thread_object_security").contains(&"process_id".into()));
+}

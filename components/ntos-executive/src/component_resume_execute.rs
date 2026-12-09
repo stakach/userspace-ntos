@@ -69,13 +69,12 @@ pub(crate) unsafe fn run_hosted(
     let trace_lane = candidate.resume.lane;
     let trace_key = candidate.resume.suspension.key;
     let trace_owner = candidate.owner;
-    let root_blocked = crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume();
     let source_blocked = crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_parent_blocks_provider_resume(
             candidate.owner.dispatch_id,
         );
-    if root_blocked || source_blocked {
+    if source_blocked {
         trace_preclaim_refusal(b"physical-parent-blocked", trace_lane, trace_key, trace_owner,
-            u64::from(root_blocked) | (u64::from(source_blocked) << 1));
+            u64::from(source_blocked) << 1);
         return None;
     }
     let lane_resume = candidate.resume;
@@ -97,10 +96,6 @@ pub(crate) unsafe fn run_hosted(
         ComponentNativeContinuation::Hosted(hosted) => hosted,
         ComponentNativeContinuation::Kernel(_) => {
             trace_preclaim_refusal(b"became-kernel", trace_lane, trace_key, trace_owner, 0);
-            return None;
-        }
-        ComponentNativeContinuation::RootIngress(_) => {
-            trace_preclaim_refusal(b"became-root-ingress", trace_lane, trace_key, trace_owner, 0);
             return None;
         }
     };
@@ -252,7 +247,7 @@ unsafe fn pump_hosted_provider(
             );
             return claimed.finish(reserved, &gui, false);
         }
-        // #676/#628: no owner yet; the raw pump and Reply stay with the prior owner.
+        // #628: no owner yet; the raw pump and Reply stay with the prior owner.
         win32k_glue::ProviderWaitResume::PauseRetained(pause, pump, channel) => {
             clock.pump_finished();
             let paused = ComponentPumpCompletion::PauseRetained(*previous, pump, channel, pause);
@@ -895,7 +890,7 @@ unsafe fn finish_hosted_resume(
             Some(retain_gui_copyout(row, origin, ticket, previous, pump, channel, evidence))
         }
         ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) => {
-            // #671: a Wall, or a pause whose owner is not implemented yet (#676, #628). Its
+            // #671: a Wall, or a pause whose owner is not implemented yet (#628). Its
             // raw pump and Reply stay in the terminal quarantine; it is never a status.
             retain_paused(row, previous, pump, channel, *pause, evidence);
             Some(ComponentSuspensionRuntimeOutcome::Terminal)

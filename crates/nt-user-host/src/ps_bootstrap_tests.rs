@@ -222,3 +222,32 @@ fn bootstrap_creates_the_idle_process_with_one_idle_thread_per_processor() {
     assert_ne!(system.process_id(), 0);
     assert!(pm.process(0).is_none());
 }
+
+#[test]
+fn initial_system_objects_carry_descriptors_assigned_from_the_system_token() {
+    let state = PsBootstrapState::try_new(0x1000, 0).unwrap();
+    let pm = state.process_manager();
+    let identity = pm.initial_system_identity().unwrap();
+    let primary = pm.process_primary_token(identity.process_id()).unwrap();
+    let subject = nt_security::CapturedSubjectTokens {
+        primary: state.token_store().get(primary).unwrap(),
+        client: None,
+        process_audit_id: 0,
+    };
+    let mut audit = Default::default();
+    assert_eq!(
+        pm.process_security_descriptor(identity.process_id(), u64::MAX, 0x0002_0000)
+            .unwrap(),
+        nt_security::assign_process_security(&subject, &mut audit).unwrap()
+    );
+    assert_eq!(
+        pm.thread_security_descriptor(
+            identity.process_id(),
+            identity.thread_id(),
+            u64::MAX - 1,
+            0x0002_0000,
+        )
+        .unwrap(),
+        nt_security::assign_thread_security(&subject, &mut audit).unwrap()
+    );
+}

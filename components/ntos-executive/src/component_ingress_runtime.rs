@@ -67,32 +67,18 @@ pub(crate) use hosted::{
     mint_hosted_win32k_preentry_ticket, revalidate_hosted_win32k_preentry_ticket,
     trace_win32k_preentry_refusal,
     is_win32k_native_call,
-    parkable_hosted_reply_binding,
     finish_acknowledged_hosted_reply, hosted_can_resume, hosted_cancellation_census,
-    hosted_cancellation_proven,
     hosted_reply_cancelled, owns_hosted_reply, release_hosted_reply, reply_hosted, reply_hosted_observed,
     current_hosted_call_key, hosted_file_reply_owner_snapshot, HostedFileReplyCompletion,
     HostedFileReplyOwnerSnapshot, HostedReplyTimingReceipt, restart_hosted, can_restart_hosted,
     stop_and_cancel_hosted, stop_hosted_caller, take_hosted_with,
     HostedHandoffRefused, quarantine_refused_handoff, fail_quarantined_native_call,
-    take_selected_root_hosted_with, reconcile_root_ingress_import_no_effect,
-    reconcile_root_ingress_settlement_before_restore,
     bind_receive_settlement, prepare_receive_settlement, take_outer_boundary, outer_boundary_ready,
     OuterBoundaryError,
-    bind_root_ingress_pass, prepare_root_ingress_pass,
-    begin_undelivered_root_unwind, cancel_restored_undelivered_root_pass,
-    prepared_root_ingress_snapshot, selected_root_read_request,
-    SelectedRootReadRequestOutcome, with_bound_root_ingress_scope,
-    cancel_unbound_root_ingress_pass,
-    root_ingress_parent_blocks_provider_resume,
-    accept_root_ingress_parent_restored,
-    prepared_root_ingress_child_is_current,
     ReceiveSettlementBoundary, ReceiveChildObservation, RootReplyImportOutcome,
-    SelectedRootImportFailure,
     receive_child_pending, receive_child_pending_exact, receive_child_is_current, receive_child_observation,
     receive_child_delivery_allowed, with_bound_receive_scope,
 };
-pub(crate) use hosted::PendingSnapshot;
 pub(crate) use hosted::delivery_gate_snapshot;
 pub(crate) use hosted::trace_query_value_call;
 pub(crate) use hosted::{
@@ -104,7 +90,8 @@ pub(crate) use hosted::{
 };
 pub(crate) use hosted::{
     ProcessorDeferredTicket, park_processor_query, next_deferred_processor_query,
-    ProcessorIngressWitness, witness_processor_ingress, processor_park_left_no_effect,
+    DeliveredCallWitness, witness_delivered_call, delivered_call_left_untouched,
+    witness_delivered_badge,
     next_deferred_processor_query_after,
     reconcile_prepared_processor_query,
     take_deferred_processor_query, restore_deferred_processor_query,
