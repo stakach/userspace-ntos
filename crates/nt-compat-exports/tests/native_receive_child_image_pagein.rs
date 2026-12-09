@@ -66,10 +66,10 @@ fn receive_child_fault_outcome_is_retained_never_expected() {
         "a changed or uncertain Receive fault must retain its child Call and parent, not panic");
     assert!(child.contains("ReceiveChildFaultOutcome::PageInOwned"),
         "an owned page-in keeps the child Reply out of the inline reply_receive");
-    assert!(child.contains("b\"receive-child-fault-retained\""),
+    assert!(child.contains("record_receive_stop(ReceiveStopReceipt::ChildFault(stop))"),
         "a refused fault stops the root with the child and parent still retained");
     let owned = after(child, "ReceiveChildFaultOutcome::PageInOwned");
-    let owned = owned.split("Err(status)").next().unwrap();
+    let owned = owned.split("Err(stop)").next().unwrap();
     assert!(!owned.contains("reply_receive"), "the page-in row alone sends the child Reply");
 }
 

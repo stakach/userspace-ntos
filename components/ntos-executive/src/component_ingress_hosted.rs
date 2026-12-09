@@ -2726,6 +2726,30 @@ pub(crate) unsafe fn pending_receive_child() -> Option<PendingReceiveChild> {
     })
 }
 
+/// How far a child's ACK got, read from its CALLS row by the Reply it owned (#727). Read-only:
+/// it names a refused ACK's sub-cause and authorizes nothing.
+pub(crate) unsafe fn child_ack_row(
+    reply: u64,
+) -> Option<nt_user_host::receive_stop_receipt::ChildAckRow> {
+    use nt_user_host::receive_stop_receipt::{ChildAckCompletion, ChildAckRow};
+    let row = (&*core::ptr::addr_of!(CALLS)).iter().flatten().find(|row| {
+        row.call.as_ref().is_some_and(|call| call.reply() == reply)
+            || row.recycled.as_ref().is_some_and(|call| call.reply() == reply)
+    })?;
+    Some(ChildAckRow {
+        attempt_pending: row.call.as_ref().is_some_and(ExternalIngress::reply_indeterminate),
+        acknowledged: row.recycled.is_some()
+            || row.call.as_ref().is_some_and(ExternalIngress::is_acknowledged),
+        completion: match row.completion {
+            None => ChildAckCompletion::None,
+            Some(Completion::Acknowledged) => ChildAckCompletion::Acknowledged,
+            Some(Completion::Restarted | Completion::Cancelled) => ChildAckCompletion::Ended,
+        },
+        settlement_rejected: row.receive_settlement.as_ref()
+            .is_some_and(|receive| receive.rejected.is_some()),
+    })
+}
+
 /// The selected child whose acknowledged syscall is blocked by the shared page. A different
 /// pending Receive cannot authorize holder-only ingress while this parent remains parked.
 pub(crate) unsafe fn receive_child_pending_exact(

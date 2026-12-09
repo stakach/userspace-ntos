@@ -140,6 +140,11 @@ impl<M> ExternalIngress<M> {
         self.completed.is_some()
     }
 
+    /// A Reply was attempted and its result is unknown. It is never sent again.
+    pub fn reply_indeterminate(&self) -> bool {
+        self.attempt.is_some() && self.completed.is_none()
+    }
+
     /// The original held Call can transfer into a wait owner only before Reply or Stop entry.
     pub fn can_park(&self) -> bool {
         self.attempt.is_none()

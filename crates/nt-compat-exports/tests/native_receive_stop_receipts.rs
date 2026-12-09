@@ -53,8 +53,7 @@ fn the_loop_exit_retains_one_structured_receive_stop() {
     assert!(record.contains("self.record(receipt.reason())")
         && record.contains("self.receive_stop = Some(receipt)"));
     let at = LOOP_STATE.find("fn record_receive_stop(").unwrap();
-    assert!(LOOP_STATE[..at].trim_end().ends_with("#[track_caller]")
-        || LOOP_STATE[at.saturating_sub(200)..at].contains("#[track_caller]"),
+    assert!(LOOP_STATE[at.saturating_sub(40)..at].contains("#[track_caller]"),
         "the site line stays the caller's");
     assert!(POST_LOOP.contains("receive_stop") && POST_LOOP.contains("[receive-stop]"),
         "the post-loop report prints the receipt and its class");
@@ -125,9 +124,9 @@ fn the_pagein_receipts_name_their_sub_cause() {
     let action = function(PAGEIN_WORK, "receive_child_root_action");
     assert!(action.contains("ReplyStillEntered"),
         "a delivery still entered after SettleFirst is named apart from A1");
-    for stop in ["SelectedWhileOwned", "ReplyStillEntered", "RetainedChildRedelivered",
-        "UnrelatedDeferRefused"]
-    {
+    assert!(MAINTENANCE.contains("Action::RefuseIdentity(stop)"),
+        "the refusal's own receipt (A1 or A2) is recorded");
+    for stop in ["RetainedChildRedelivered", "UnrelatedDeferRefused"] {
         assert!(MAINTENANCE.contains(&format!("PageInIdentityStop::{stop}")), "{stop}");
     }
 }

@@ -125,7 +125,12 @@ struct Ingress { parked_turns: ParkedTurns }
 struct ExecNtHandler;
 #[derive(Default)]
 struct LoopExit { stop: u64, stop_ssn: u64, reason: Option<&'static [u8]> }
-impl LoopExit { fn record(&mut self, reason: &'static [u8]) { self.reason = Some(reason); } }
+impl LoopExit {
+    fn record(&mut self, reason: &'static [u8]) { self.reason = Some(reason); }
+    fn record_receive_stop(&mut self, _: nt_user_host::receive_stop_receipt::ReceiveStopReceipt) {
+        panic!("no Receive child page-in")
+    }
+}
 mod nt_status {
     pub struct NtStatus;
     impl NtStatus { pub const DEVICE_BUSY: Self = Self; pub fn raw(self) -> i32 { 0x80000011u32 as i32 } }
@@ -224,7 +229,10 @@ mod ipc_message {
     }
 }
 mod native_image_pagein_work { pub fn owns_receive_child() -> bool { false } }
-mod receive_child_pagein { pub fn prepare_receive() -> bool { true } }
+mod receive_child_pagein { pub fn prepare_receive() -> Result<(), ()> { Ok(()) } }
+mod nt_user_host { pub mod receive_stop_receipt {
+    pub enum ReceiveStopReceipt { PageInShot(()) }
+}}
 mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub fn receive_child_pending() -> bool { false }
 }}}}

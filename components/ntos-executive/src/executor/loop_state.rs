@@ -9,6 +9,7 @@
 //! private helpers, so the hoisted files stay its children until those helpers are ported.
 
 use super::*;
+use nt_user_host::receive_stop_receipt::ReceiveStopReceipt;
 
 /// How a helper that ends the current turn leaves it: `Next` was `continue 'service_loop`,
 /// `Exit` was `break 'service_loop`.
@@ -34,6 +35,8 @@ pub(super) struct LoopExit {
     /// The source location is recorded at the branch, before any quiesce checkpoint can fail.
     pub(super) service_loop_exit_site: u32,
     pub(super) service_loop_exit_reason: &'static [u8],
+    /// The structured sub-cause of a Receive-child stop (#727), beside its reason.
+    pub(super) receive_stop: Option<ReceiveStopReceipt>,
     pub(super) iters: u64,
     pub(super) dbgsvc: u64,
 }
@@ -48,6 +51,7 @@ impl LoopExit {
             stop_ssn: 0,
             service_loop_exit_site: 0,
             service_loop_exit_reason: b"unrecorded",
+            receive_stop: None,
             iters: 0,
             dbgsvc: 0,
         }
@@ -59,6 +63,13 @@ impl LoopExit {
     pub(super) fn record(&mut self, reason: &'static [u8]) {
         self.service_loop_exit_site = core::panic::Location::caller().line();
         self.service_loop_exit_reason = reason;
+    }
+
+    /// Record a Receive-child stop with its structured receipt; the site stays the caller's.
+    #[track_caller]
+    pub(super) fn record_receive_stop(&mut self, receipt: ReceiveStopReceipt) {
+        self.record(receipt.reason());
+        self.receive_stop = Some(receipt);
     }
 }
 

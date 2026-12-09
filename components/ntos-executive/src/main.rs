@@ -17766,11 +17766,15 @@ unsafe fn root_polled_owners(
 
 /// Program the shared source without borrowing runtime dispatcher state. IRQ acknowledgment is
 /// separate: initial programming has no delivered IRQ to acknowledge.
+/// The delay timer has a handler and an active IRQ, so a shot can be programmed.
+fn delay_timer_available() -> bool {
+    DELAY_TIMER_HANDLER.load(Ordering::Relaxed) != 0
+        && DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire) == DELAY_TIMER_IRQ_ACTIVE
+}
+
 unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
     let timer_handler = DELAY_TIMER_HANDLER.load(Ordering::Relaxed);
-    if timer_handler == 0
-        || DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire) != DELAY_TIMER_IRQ_ACTIVE
-    {
+    if !delay_timer_available() {
         return false;
     }
     let now = monotonic_time_100ns();
