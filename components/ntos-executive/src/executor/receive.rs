@@ -38,7 +38,7 @@ fn settle(
         }
         crate::executive_ingress::ReceiveOutcome::PageBusy(blocker) =>
             ControlFlow::Break(unsafe { page_busy_turn(ingress, handler, exit, blocker) }),
-        crate::executive_ingress::ReceiveOutcome::RetainedFailure => {
+        crate::executive_ingress::ReceiveOutcome::RetainedFailure(_) => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
             exit.record(b"ingress-retained");
@@ -68,14 +68,18 @@ pub(super) unsafe fn page_busy_turn(
         ingress.pending_page_busy = Some(blocker);
         return Turn::Next;
     }
-    // Terminal-only receipt: 0 no holder pass, 1 no exact wait evidence,
-    // 2 the holder's time window closed or no exact permit, 3 native Call capture refused
-    // (a captured or handled Call is not terminal).
-    let mut acquire_stage = 0;
+    // Terminal-only stage: no holder pass, no exact wait evidence, the holder's time window
+    // closed or no exact permit, or native Call capture refused (a captured or handled Call
+    // is not terminal).
+    use nt_user_host::receive_stop_receipt::{
+        PageHolderDecision, PageHolderStage as Stage, PageHolderState, PageHolderStop,
+        ReceiveStopReceipt,
+    };
+    let mut acquire_stage = Stage::NoHolderPass;
     if let Some(pass) = pass.as_ref() {
-        acquire_stage = 1;
+        acquire_stage = Stage::NoWaitEvidence;
         if let Some((yielded, evidence)) = crate::component_resume::page_holder_wait_evidence(pass) {
-            acquire_stage = 2;
+            acquire_stage = Stage::NoPermit;
             if let Some(permit) = ingress.receive_page_holder_ingress.permit(
                 blocker, pass.after, yielded, evidence, monotonic_time_100ns(),
             ) {
@@ -86,27 +90,32 @@ pub(super) unsafe fn page_busy_turn(
                         return Turn::Next;
                     }
                     crate::executive_ingress::HolderCallCapture::RetainedFailure => {
-                        acquire_stage = 3;
+                        acquire_stage = Stage::CaptureRefused;
                     }
                 }
             }
         }
     }
     print_str(b"[receive-page-holder-acquire] terminal-stage=");
-    print_u64(acquire_stage);
+    print_u64(match acquire_stage {
+        Stage::NoHolderPass => 0, Stage::NoWaitEvidence => 1, Stage::NoPermit => 2,
+        Stage::CaptureRefused => 3,
+    });
     print_str(b"\n");
     use nt_user_callback::SharedPageCurrentHolder as Holder;
     let holder = crate::win32k_shared_page_authority::current_holder();
-    let (state, dispatch, lane, generation): (&[u8], u64, u64, u64) = match holder {
-        Holder::None => (b"none", 0, 0, 0),
-        Holder::Reserved(owner) => (b"reserved", owner.dispatch_id, 0, 0),
-        Holder::UncertainReservation(owner) =>
-            (b"uncertain-reservation", owner.dispatch_id, 0, 0),
-        Holder::Active(owner) => (b"active", owner.dispatch.dispatch_id,
+    let (held, state, dispatch, lane, generation): (_, &[u8], u64, u64, u64) = match holder {
+        Holder::None => (PageHolderState::None, b"none", 0, 0, 0),
+        Holder::Reserved(owner) => (PageHolderState::Reserved, b"reserved", owner.dispatch_id, 0, 0),
+        Holder::UncertainReservation(owner) => (PageHolderState::UncertainReservation,
+            b"uncertain-reservation", owner.dispatch_id, 0, 0),
+        Holder::Active(owner) => (PageHolderState::Active, b"active", owner.dispatch.dispatch_id,
             u64::from(owner.dispatch.lane.index), owner.dispatch.lane.generation),
-        Holder::Restoring(owner) => (b"restoring", owner.dispatch.dispatch_id,
+        Holder::Restoring(owner) => (PageHolderState::Restoring, b"restoring",
+            owner.dispatch.dispatch_id,
             u64::from(owner.dispatch.lane.index), owner.dispatch.lane.generation),
-        Holder::Uncertain(owner) => (b"uncertain", owner.dispatch.dispatch_id,
+        Holder::Uncertain(owner) => (PageHolderState::Uncertain, b"uncertain",
+            owner.dispatch.dispatch_id,
             u64::from(owner.dispatch.lane.index), owner.dispatch.lane.generation),
     };
     print_str(b"[receive-page-busy] retained decision/child/parent/holder/dispatch/lane/gen=");
@@ -121,9 +130,19 @@ pub(super) unsafe fn page_busy_turn(
     if let Some(pass) = pass.as_ref() {
         crate::component_resume::trace_receive_page_holder_final(pass);
     }
+    // Retry and PageClear returned above, so the decision is one of the two terminal ones.
+    let decision = if matches!(decision, Decision::BudgetExhausted) {
+        PageHolderDecision::BudgetExhausted
+    } else {
+        PageHolderDecision::NoProgress
+    };
     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
     exit.stop_ssn = 0;
-    exit.record(b"receive-page-holder-retained");
+    exit.record_receive_stop(ReceiveStopReceipt::PageHolder {
+        child: blocker.child.admission_sequence(),
+        parent: blocker.parent.sequence(),
+        stop: PageHolderStop { decision, stage: acquire_stage, holder: held, dispatch },
+    });
     Turn::Exit
 }
 
@@ -344,8 +363,12 @@ unsafe fn prepare_receive(
             return fail(exit, receipt(b"retained-receive", b"retained-reply-receive"));
         }
     } else if crate::native_image_pagein_work::owns_receive_child() {
-        if !crate::receive_child_pagein::prepare_receive() {
-            return fail(exit, b"receive-child-pagein-shot");
+        if let Err(refusal) = crate::receive_child_pagein::prepare_receive() {
+            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            exit.stop_ssn = 0;
+            exit.record_receive_stop(
+                nt_user_host::receive_stop_receipt::ReceiveStopReceipt::PageInShot(refusal));
+            return ControlFlow::Break(Turn::Exit);
         }
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
         if !prepare_service_receive(nt_handler) {

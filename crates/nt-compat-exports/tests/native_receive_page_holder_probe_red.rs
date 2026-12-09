@@ -29,6 +29,6 @@ fn no_progress_reports_the_exact_holder_owner_and_drive_evidence() {
         .and_then(|(_, body)| body.split_once("\n}\n").map(|(body, _)| body))
         .expect("retained Receive Busy disposition");
     assert!(busy.contains("Decision::NoProgress"));
-    assert!(busy.contains("receive-page-holder-retained"),
+    assert!(busy.contains("ReceiveStopReceipt::PageHolder"),
         "the probe must retain the selected child and parent on NoProgress");
 }

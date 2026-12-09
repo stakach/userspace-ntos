@@ -6562,6 +6562,8 @@ pub(crate) unsafe fn service_legacy_image_page_residency(
     )
 }
 
+use nt_user_host::receive_stop_receipt::ChildFaultStop;
+
 /// How the outer boundary disposed of a selected Receive child's fault.
 pub(super) enum ReceiveChildFaultOutcome {
     /// The page is installed; the boundary replies to the child and settles its parent.
@@ -6578,29 +6580,37 @@ unsafe fn service_receive_child_fault(
     binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
     pml4: u64,
     scratch_base: u64,
-) -> Result<ReceiveChildFaultOutcome, u32> {
+) -> Result<ReceiveChildFaultOutcome, ChildFaultStop> {
+    use nt_user_host::receive_stop_receipt::{ChildFaultCapture as Capture, ChildFaultEffect};
+    // A check refused before any service ran; a service's own status does not prove that.
+    let refused = |capture, status| ChildFaultStop { capture, effect: ChildFaultEffect::NoEffect, status };
+    let served = |capture| move |status| ChildFaultStop {
+        capture, effect: ChildFaultEffect::Unproven, status,
+    };
     match observed.observation {
         crate::win32k_glue::ReceiveFaultCapture::Resident(resident) => {
             handler.service_captured_private_read_fault(resident, binding)
                 .map(|()| ReceiveChildFaultOutcome::Serviced)
+                .map_err(served(Capture::Resident))
         }
         crate::win32k_glue::ReceiveFaultCapture::StackGuard(guard) => {
+            let refuse = |status| refused(Capture::StackGuard, status);
             if guard.child != binding
                 || handler.capture_process_identity(binding.pi) != Some(binding.process)
             {
-                return Err(nt_process::STATUS_INVALID_HANDLE);
+                return Err(refuse(nt_process::STATUS_INVALID_HANDLE));
             }
             let page = guard.address & !(nt_address_space::PAGE_SIZE - 1);
             let map = process_vm_region_map(binding.pi)
-                .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
+                .ok_or(refuse(nt_address_space::STATUS_ACCESS_VIOLATION))?;
             let extent = map.extent_at(page)
-                .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
+                .ok_or(refuse(nt_address_space::STATUS_ACCESS_VIOLATION))?;
             if extent.allocation_base != guard.allocation_base
                 || extent.type_ != nt_address_space::MEM_PRIVATE
                 || extent.state != nt_address_space::VmExtentState::Committed
                 || map.protection_at(page) != Some(guard.protection)
             {
-                return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
+                return Err(refuse(nt_address_space::STATUS_ACCESS_VIOLATION));
             }
             match crate::hosted_stack_growth::service_hosted_stack_growth(
                 handler,
@@ -6610,10 +6620,10 @@ unsafe fn service_receive_child_fault(
                 pml4,
                 scratch_base,
                 vm_fault_access_from_x86_error(guard.error_code),
-            )? {
+            ).map_err(served(Capture::StackGuard))? {
                 Some(nt_thread_start::stack_vad::StackVadOutcome::Grown) =>
                     Ok(ReceiveChildFaultOutcome::Serviced),
-                _ => Err(nt_address_space::STATUS_ACCESS_VIOLATION),
+                _ => Err(served(Capture::StackGuard)(nt_address_space::STATUS_ACCESS_VIOLATION)),
             }
         }
         crate::win32k_glue::ReceiveFaultCapture::NativeImage(image) => {
@@ -6622,7 +6632,7 @@ unsafe fn service_receive_child_fault(
                 || process_committed_mapping_basic_information(binding.pi as u64, image.page)
                     != Some(image.information)
             {
-                return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
+                return Err(refused(Capture::NativeImage, nt_address_space::STATUS_ACCESS_VIOLATION));
             }
             // A routed source that is not ready would make Direct residency dispatch a READ
             // that can return Pending. Own it first; a ready or local page stays inline.
@@ -6630,7 +6640,7 @@ unsafe fn service_receive_child_fault(
                 && crate::native_image_pagein_work::submit_receive_child(
                     handler, binding, observed.child, observed.parent,
                     image.page, image.access, image.observation,
-                )?
+                ).map_err(served(Capture::NativeImage))?
             {
                 return Ok(ReceiveChildFaultOutcome::PageInOwned);
             }
@@ -6639,11 +6649,11 @@ unsafe fn service_receive_child_fault(
                 image.page,
                 image.access,
                 image.observation,
-            )? {
+            ).map_err(served(Capture::NativeImage))? {
                 Some(()) => Ok(()),
                 None => service_legacy_image_page_residency(
                     handler, binding.pi, image.page, image.access, image.observation,
-                ),
+                ).map_err(served(Capture::NativeImage)),
             }.map(|()| ReceiveChildFaultOutcome::Serviced)
         }
     }

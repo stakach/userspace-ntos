@@ -7,6 +7,7 @@
 //! runs exactly that chain and then the child's own page-in row; nothing else can reply, enter
 //! the held provider or change the child's attachment.
 
+use nt_user_host::receive_stop_receipt::ReceiveWakeRefusal;
 use crate::*;
 
 /// Deferral needs the ordinary root receive. An exclusive AddDevice, queued-callback or
@@ -68,7 +69,7 @@ pub(crate) unsafe fn service_holder_call_notification(
 
 /// Arm only the page-in, native block and DPC wakes before the root blocks. General timer
 /// delivery can enter unrelated providers and waits for the held parent's settlement.
-pub(crate) unsafe fn prepare_receive() -> bool {
+pub(crate) unsafe fn prepare_receive() -> Result<(), ReceiveWakeRefusal> {
     prepare_receive_with_holder_deadline(None)
 }
 
@@ -76,10 +77,12 @@ pub(crate) unsafe fn prepare_receive() -> bool {
 /// still owes a next Call. Arm a finite holder deadline before the root's blocking shared
 /// receive; the parent, child Reply and page authority remain with their existing owners.
 pub(crate) unsafe fn prepare_holder_call_receive(deadline_100ns: u64) -> bool {
-    prepare_receive_with_holder_deadline(Some(deadline_100ns))
+    prepare_receive_with_holder_deadline(Some(deadline_100ns)).is_ok()
 }
 
-unsafe fn prepare_receive_with_holder_deadline(holder_deadline: Option<u64>) -> bool {
+unsafe fn prepare_receive_with_holder_deadline(
+    holder_deadline: Option<u64>,
+) -> Result<(), ReceiveWakeRefusal> {
     let pending = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
     if pending != 0 {
         PUMP_TIMER_TICKS_DRAINED.fetch_add(pending, Ordering::Relaxed);
@@ -96,17 +99,27 @@ unsafe fn prepare_receive_with_holder_deadline(holder_deadline: Option<u64>) -> 
             (deadline, DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL),
         Some(ReceiveChildWake::Child(deadline)) => (deadline, DELAY_TIMER_SOURCE_NATIVE_IMAGE_PAGEIN),
         None => {
-            let shot: &[u8] = if holder_deadline.is_some() { b"holder-expired" } else { b"none" };
+            let (shot, refusal): (&[u8], _) = if holder_deadline.is_some() {
+                (b"holder-expired", ReceiveWakeRefusal::HolderExpired)
+            } else {
+                (b"none", ReceiveWakeRefusal::NoDeadline)
+            };
             trace_wake(now, pending, [pagein, block, dpc], shot);
-            return false;
+            return Err(refusal);
         }
     };
+    // Observed before programming: a failed port write also faults the IRQ state.
+    let available = crate::delay_timer_available();
     let programmed = TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed);
     let armed = delay_timer_program(deadline, source);
     trace_wake(now, pending, [pagein, block, dpc], if !armed { b"refused" }
         else if TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed) != programmed { b"programmed" }
         else { b"retained" });
-    armed
+    match (armed, available) {
+        (true, _) => Ok(()),
+        (false, false) => Err(ReceiveWakeRefusal::TimerUnavailable),
+        (false, true) => Err(ReceiveWakeRefusal::TimerProgramFailed),
+    }
 }
 
 static WAKE_TRACES: AtomicU64 = AtomicU64::new(0);

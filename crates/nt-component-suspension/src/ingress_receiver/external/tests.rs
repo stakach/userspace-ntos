@@ -29,6 +29,8 @@ fn settlement_requires_owned_ack_and_free_and_preserves_pending_on_every_refusal
         .unwrap()
         .reply_owned(bound, |_| IngressReplyObservation::Acknowledged)
         .unwrap();
+    assert!(!pending.as_ref().unwrap().reply_indeterminate()
+        && pending.as_ref().unwrap().is_acknowledged());
     let mut foreign = IngressReceiver::<ReceivedMessage>::new(20, 50, 1).unwrap();
     assert!(matches!(
         foreign.finish_external_with_settlement(&mut pending, no_query),
@@ -241,6 +243,9 @@ fn uncertain_foreign_reply_cannot_replay_or_release_exclusion() {
         .unwrap()
         .reply_owned(bound, |_| IngressReplyObservation::Indeterminate)
         .unwrap();
+    assert!(pending.as_ref().unwrap().reply_indeterminate()
+        && !pending.as_ref().unwrap().is_acknowledged(),
+        "an uncertain send is named apart from a refused or acknowledged one");
     assert!(pending
         .as_mut()
         .unwrap()
@@ -269,6 +274,7 @@ fn no_effects_reply_can_retry_but_wrong_receiver_cannot_finish() {
         .unwrap()
         .reply_owned(bound, |_| IngressReplyObservation::NoEffects)
         .unwrap();
+    assert!(!pending.as_ref().unwrap().reply_indeterminate(), "no effect is not uncertain");
     assert_eq!(pending.as_ref().unwrap().message().word(4), Some(55));
     pending
         .as_mut()
