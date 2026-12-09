@@ -59,8 +59,33 @@ fn every_loop_predicate_reads_the_selected_accessor() {
 
 #[test]
 fn a_refused_settlement_stays_in_the_state() {
+    // The Selected state is borrowed before the Call finishes, so refusing the settlement
+    // minted next cannot fail and no root panic guards it.
     let settle = function("settle_receive(");
-    assert!(settle.contains("receive.state.reject(settlement)"));
+    assert!(settle.contains("state.reject(settlement);"));
+    assert!(!HOSTED.contains("unreachable!(\"a Receive child settles once"));
+    let settling = function("settling_receive(");
+    assert!(settling.contains("state.selected_mut().ok_or(Error::Admission)?"));
+    for finisher in [
+        "finish_acknowledged(row: &mut HostedCall)",
+        "restart_hosted(",
+        "cancel_hosted_inner(",
+    ] {
+        let body = function(finisher);
+        let take = body
+            .find("let receive = settling_receive(&mut row.receive_settlement)?;")
+            .unwrap_or_else(|| panic!("{finisher} must borrow the Selected state first"));
+        let finish = body
+            .find("_with_settlement(&mut row.call")
+            .unwrap_or_else(|| panic!("{finisher} finishes its Call"));
+        assert!(take < finish, "{finisher} must refuse before any effect");
+        assert!(body.contains("settle_receive(row.binding, receive, settlement)"));
+    }
+    let restartable = function("restartable_row(");
+    assert!(
+        restartable.contains("!receive.state.can_settle()"),
+        "can_restart_hosted keeps its no-effect promise",
+    );
     let consumed = function("receive_settlement_consumed(");
     assert!(consumed.contains("receive.state.is_transferred() && receive.parent.is_none()"));
 }

@@ -42,14 +42,14 @@ impl<S> ReceiveSettlementState<S> {
         matches!(self, Self::Transferred)
     }
 
-    /// Keep a refused settlement. Only a Selected child can be refused; otherwise the
-    /// settlement is handed back unchanged.
-    pub fn reject(&mut self, settlement: S) -> Result<(), S> {
-        if !matches!(self, Self::Selected) {
-            return Err(settlement);
-        }
-        *self = Self::Rejected(settlement);
-        Ok(())
+    /// Whether a settlement can still arrive: Selected, not yet refused or transferred.
+    pub fn can_settle(&self) -> bool {
+        matches!(self, Self::Selected)
+    }
+
+    /// The only way to refuse a settlement: borrow the state while it is Selected.
+    pub fn selected_mut(&mut self) -> Option<SelectedReceive<'_, S>> {
+        matches!(self, Self::Selected).then_some(SelectedReceive(self))
     }
 
     /// Hand the outer boundary to the root. Only a Selected, unrefused child transfers.
@@ -59,6 +59,17 @@ impl<S> ReceiveSettlementState<S> {
         }
         *self = Self::Transferred;
         Ok(())
+    }
+}
+
+/// A Selected child's state, borrowed before its Call settles. Refusing the settlement
+/// through it cannot fail, so a refused receipt is always kept.
+pub struct SelectedReceive<'a, S>(&'a mut ReceiveSettlementState<S>);
+
+impl<S> SelectedReceive<'_, S> {
+    /// Keep the refused settlement; the child stays selected.
+    pub fn reject(self, settlement: S) {
+        *self.0 = ReceiveSettlementState::Rejected(settlement);
     }
 }
 

@@ -2226,6 +2226,10 @@ unsafe fn restartable_row(reply: u64, tcb: u64) -> Result<&'static mut HostedCal
     {
         return Err(Error::PhysicalIdentity);
     }
+    // A Receive child's settlement must still be able to arrive (#727).
+    if row.receive_settlement.as_ref().is_some_and(|receive| !receive.state.can_settle()) {
+        return Err(Error::Admission);
+    }
     Ok(row)
 }
 
@@ -2244,6 +2248,7 @@ pub(crate) unsafe fn restart_hosted(
 ) -> Result<Result<(), u64>, Error> {
     use nt_component_suspension::ExternalRestartObservation;
     let row = restartable_row(reply, tcb)?;
+    let receive = settling_receive(&mut row.receive_settlement)?;
     let call = row.call.as_mut().expect("retained context restart");
     if !call.is_restarted() {
         let _saved = crate::ipc_message::SavedMessageBuffer::capture();
@@ -2279,7 +2284,7 @@ pub(crate) unsafe fn restart_hosted(
     // A delivered exception definitely ended a Receive child's Call (#727 F1): settle its held
     // parent's barrier. The restart itself is done; a refused settlement stays in the row as
     // Rejected, and the parent's outer boundary names that stop.
-    let _rejected = settle_receive(row, settlement).is_err();
+    let _rejected = settle_receive(row.binding, receive, settlement).is_err();
     Ok(Ok(()))
 }
 
@@ -2600,6 +2605,7 @@ pub(crate) unsafe fn finish_deferred_processor_query(
 
 unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
     let original = row.call.as_ref().map(|call| (call.admission_sequence(), call.reply()));
+    let receive = settling_receive(&mut row.receive_settlement)?;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let owner = owner();
     let (ready, _message, settlement) = owner
@@ -2612,7 +2618,7 @@ unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
         .map_err(|_| Error::Reply)?;
     row.recycled = Some(ready);
     row.completion = Some(Completion::Acknowledged);
-    settle_receive(row, settlement)?;
+    settle_receive(row.binding, receive, settlement)?;
     if let Some((sequence, reply)) = original {
         trace_ifeo_settled(row.binding, sequence, reply);
     }
@@ -2634,21 +2640,41 @@ unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
     Ok(())
 }
 
+/// The parts of a Selected Receive child's row that its one settlement updates (#727). Taken
+/// before the Call is finished, so the settlement minted next always finds the child Selected
+/// and a refused receipt is always kept.
+struct SettlingReceive<'a> {
+    barrier: &'a mut nt_user_host::receive_child_barrier::ReceiveChildBarrier<crate::HostedThreadRole>,
+    state: nt_user_host::receive_settlement_state::SelectedReceive<
+        'a,
+        nt_component_suspension::ExternalSettlement,
+    >,
+}
+
+/// Before finishing a Call: `None` for a row with no Receive child, or its Selected settlement.
+/// A child that is no longer Selected refuses here, before any effect.
+fn settling_receive(
+    receive: &mut Option<ReceiveSettlement>,
+) -> Result<Option<SettlingReceive<'_>>, Error> {
+    let Some(ReceiveSettlement { barrier, state, .. }) = receive.as_mut() else {
+        return Ok(None);
+    };
+    let state = state.selected_mut().ok_or(Error::Admission)?;
+    Ok(Some(SettlingReceive { barrier, state }))
+}
+
 fn settle_receive(
-    row: &mut HostedCall,
+    binding: Binding,
+    receive: Option<SettlingReceive<'_>>,
     settlement: nt_component_suspension::ExternalSettlement,
 ) -> Result<(), Error> {
-    let Some(receive) = row.receive_settlement.as_mut() else {
+    let Some(SettlingReceive { barrier, state }) = receive else {
         return Ok(());
     };
-    match receive.barrier.accept_settlement(row.binding, settlement) {
+    match barrier.accept_settlement(binding, settlement) {
         Ok(()) => Ok(()),
         Err((_, settlement)) => {
-            // Settled once, when the Call's completion is first recorded, so before any
-            // transfer: the child is still Selected and keeps the refused settlement.
-            if receive.state.reject(settlement).is_err() {
-                unreachable!("a Receive child settles once, before its boundary transfers");
-            }
+            state.reject(settlement);
             Err(Error::Admission)
         }
     }
@@ -3135,6 +3161,7 @@ unsafe fn cancel_hosted_inner(
         }
         return Ok(());
     }
+    let receive = settling_receive(&mut row.receive_settlement)?;
     let owner = owner();
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let stopped = row.call.as_ref().is_some_and(ExternalIngress::is_stopped);
@@ -3161,7 +3188,7 @@ unsafe fn cancel_hosted_inner(
     // Rundown definitely ended a Receive child's Call (#727 F1): settle its held parent's
     // barrier. A refused settlement stays in the row as Rejected, and the parent's outer
     // boundary names that stop.
-    let _rejected = settle_receive(row, settlement).is_err();
+    let _rejected = settle_receive(row.binding, receive, settlement).is_err();
     // Queued Calls were never handed to a legacy semantic owner.
     match permitted {
         PermittedDeferred::Processor(ticket) => {
