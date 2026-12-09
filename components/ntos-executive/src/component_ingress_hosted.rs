@@ -1833,12 +1833,13 @@ pub(crate) unsafe fn has_deferred_timer_process(pi: usize, preserve_tid: Option<
     })
 }
 
-pub(crate) type ProcessorIngressWitness =
-    nt_user_host::processor_park_refusal::ProcessorIngressWitness<Binding, RootReplyIdentity>;
+pub(crate) type DeliveredCallWitness =
+    nt_user_host::delivered_call_witness::DeliveredCallWitness<Binding, RootReplyIdentity>;
 
-/// Witness the exact delivered Call and root's Reply object before a processor park. `None`
-/// means there is no single exact Call, so no later refusal can be proven free of effects.
-pub(crate) unsafe fn witness_processor_ingress(caller: Binding) -> Option<ProcessorIngressWitness> {
+/// Witness the exact delivered Call and root's Reply object before a root action on it (a
+/// processor park or an ingress handback). `None` means there is no single exact Call, so no
+/// later refusal can be proven free of effects.
+pub(crate) unsafe fn witness_delivered_call(caller: Binding) -> Option<DeliveredCallWitness> {
     let cap = crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     let reply = crate::wait_reply_pool_ref().find_cap(cap)?;
     let records = &*core::ptr::addr_of!(CALLS);
@@ -1848,23 +1849,28 @@ pub(crate) unsafe fn witness_processor_ingress(caller: Binding) -> Option<Proces
     });
     let row = rows.next()?;
     if rows.next().is_some() { return None; }
-    Some(ProcessorIngressWitness {
+    Some(DeliveredCallWitness {
         caller, reply, reply_cap: cap, admission_sequence: row.call.as_ref()?.admission_sequence(),
     })
 }
 
-/// After a refused park: true only if root still holds the same Reply object, in use, and the
-/// witnessed Call's row is untouched. The refusal's error kind is not evidence.
-pub(crate) unsafe fn processor_park_left_no_effect(witness: &ProcessorIngressWitness) -> bool {
+/// Witness the delivered Call of the thread `badge` admits, before a handback of it.
+pub(crate) unsafe fn witness_delivered_badge(badge: u64) -> Option<DeliveredCallWitness> {
+    witness_delivered_call(crate::service_sec_image::hosted_ingress_binding(badge)?)
+}
+
+/// After a refused action: true only if root still holds the same Reply object, in use, and
+/// the witnessed Call's row is untouched. The refusal's error kind is not evidence.
+pub(crate) unsafe fn delivered_call_left_untouched(witness: &DeliveredCallWitness) -> bool {
     let pool = crate::wait_reply_pool_ref();
     let root = pool.find_cap(crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed))
         .map(|reply| (reply, pool.state(reply) == Ok(RootReplySlotState::Used)));
     let records = &*core::ptr::addr_of!(CALLS);
-    nt_user_host::processor_park_refusal::park_left_no_effect(
+    nt_user_host::delivered_call_witness::call_left_untouched(
         witness, root,
         records.iter().flatten().filter_map(|row| {
             let call = row.call.as_ref()?;
-            Some(nt_user_host::processor_park_refusal::ObservedCallRow {
+            Some(nt_user_host::delivered_call_witness::ObservedCallRow {
                 binding: row.binding, delivered: row.delivered, released: row.released,
                 completed: row.completion.is_some(), reply_cap: call.reply(),
                 admission_sequence: call.admission_sequence(),
