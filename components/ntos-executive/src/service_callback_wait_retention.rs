@@ -136,6 +136,20 @@ pub(super) unsafe fn admit_reserved_callback_wait(
     disposition
 }
 
+/// Hold the wait of a caller that cannot be continued (#729): its callback completed into a
+/// suspended wait, but its Ps identity could not be published. The record keeps the lane's
+/// only resume record (pending dispatch, callback token and context) with the caller's Reply
+/// for good. The wait is never admitted, so the lane and the caller stay blocked, like a hung
+/// NT thread, and the process VM cannot retire under them.
+pub(super) unsafe fn contain_reserved_callback_wait(
+    wait: RetainedCallbackWait,
+    mut reservation: WaitRecordReservation,
+) {
+    (&mut *core::ptr::addr_of_mut!(RETAINED)).quarantine_reserved(wait);
+    reservation.active = false;
+    trace(b"unpublished caller contained", wait.reply_cap);
+}
+
 unsafe fn trace(stage: &[u8], reply_cap: u64) {
     static TRACED: AtomicU64 = AtomicU64::new(0);
     if TRACED.fetch_add(1, Ordering::Relaxed) < 32 {

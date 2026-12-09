@@ -84,9 +84,10 @@ fn every_contained_site_decides_by_its_fence_and_never_ignores_it() {
 }
 
 /// S4a: when a completed callback's Ps identity cannot be published, the provider dispatch
-/// has finished and only this caller's root-side effect is uncertain, so it is contained. A
-/// callback that suspended into a provider wait still has a pending continuation that no
-/// owner would retain on this path, so that case stays a named stop.
+/// has finished and only this caller's root-side effect is uncertain, so it is contained
+/// through the fence. A callback that suspended into a wait is contained too, but its Reply
+/// goes with the lane's continuation into a quarantined callback-wait row instead (#729,
+/// `native_callback_wait_containment.rs`); only a refused Reply park stays a stop.
 #[test]
 fn an_unpublished_callback_context_contains_only_a_completed_callback() {
     let publication = SYSCALL
@@ -100,10 +101,12 @@ fn an_unpublished_callback_context_contains_only_a_completed_callback() {
         decision.contains("if let win32k_glue::CompletedUserCallback::Completed { .. } = completion {"),
         "only a completed callback is contained:\n{decision}"
     );
-    let wait = site(SYSCALL, "callback-context-publication-uncertain-wait");
+    let wait = &SYSCALL[stopped..];
+    let wait = &wait[..wait.find("let staged_context = match completion {").unwrap()];
     assert!(
-        wait.contains("fence_uncertain_callback_completion("),
-        "a suspended callback wait stays a stop:\n{wait}"
+        wait.contains("callback_wait_retention::contain_reserved_callback_wait(")
+            && !wait.contains("contain_fenced_caller("),
+        "a suspended callback wait keeps one owner for its Reply:\n{wait}"
     );
 }
 

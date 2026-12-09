@@ -649,12 +649,33 @@ pub(super) unsafe fn syscall(
                                 b"callback-context-publication-uncertain",
                             ));
                         }
-                        // A suspended provider wait has a pending continuation that no owner
-                        // would retain on this path.
-                        return fence_uncertain_callback_completion(
-                            &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
-                            lp.msg.m0, b"callback-context-publication-uncertain-wait",
-                        );
+                        // A suspended wait holds the lane's only resume record. Keep it with
+                        // the caller's Reply in one quarantined callback-wait row (#729): the
+                        // wait is never admitted, so the lane and the caller stay blocked for
+                        // good, while every other owner keeps being served.
+                        let reason: &'static [u8] = b"callback-context-publication-uncertain-wait";
+                        let wait = RetainedCallbackWait::suspended(
+                            completion, local().reply_main_slot.load(Ordering::Relaxed),
+                        ).expect("only a suspended wait reaches here");
+                        let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+                            // The Reply stays in root's slot with no owner to take it.
+                            drop(wait_record_reservation);
+                            return fence_uncertain_callback_completion(
+                                &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                                lp.msg.m0, reason,
+                            );
+                        };
+                        callback_wait_retention::contain_reserved_callback_wait(wait, wait_record_reservation);
+                        reply_park.commit();
+                        procs[pi].faults = lp.exit.faults;
+                        procs[pi].first = lp.exit.first;
+                        procs[pi].ntfaults = lp.exit.ntfaults;
+                        pfilled[pi] = *filled_pages;
+                        let ssn = lp.msg.m0;
+                        return ControlFlow::Break(receive_after_contained_caller(
+                            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                            fenced_caller, ssn, reason,
+                        ));
                     }
                     let staged_context = match completion {
                         win32k_glue::CompletedUserCallback::CaptureRefused { .. } => {
