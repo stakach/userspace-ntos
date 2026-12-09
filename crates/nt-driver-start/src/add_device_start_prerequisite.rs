@@ -241,19 +241,17 @@ pub struct RetainedRefusal<S> {
     epoch: u64,
 }
 
-/// The result of offering a retained refusal to the current START candidates.
-pub enum RefusalOffer<S> {
-    /// One exact START was selected; spend the observation on it.
-    Selected {
-        step: S,
-        refusal: RefusedFileChild,
-        selected: AddDeviceStartPrerequisite,
-    },
+/// What a retained refusal selects from the current START candidates. Offering only
+/// reads the refusal, so its owner keeps it in place until it is spent or stale.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefusalOffer {
+    /// One exact START was selected; spend the observation on it with `into_parts`.
+    Selected(AddDeviceStartPrerequisite),
     /// No START is selectable now; the batch keeps the refusal for its next drive.
-    Retain(RetainedRefusal<S>),
+    Retain,
     /// The lane-idle epoch moved, so the refused child reruns and this observation
     /// certifies nothing.
-    Stale(S),
+    Stale,
 }
 
 impl<S> RetainedRefusal<S> {
@@ -290,35 +288,36 @@ impl<S> RetainedRefusal<S> {
         }
     }
 
-    /// Select from the candidates as they are now. Nothing selectable keeps the
-    /// refusal owned by its batch; it is never consumed by an empty selection.
+    /// Select from the candidates as they are now. Nothing selectable leaves the
+    /// refusal with its owner; an empty selection never consumes it.
     pub fn offer<O: Copy + Eq>(
-        self,
+        &self,
         parked: O,
         observed_owner: O,
         exact_parked: bool,
         epoch: u64,
         starts: &[StartChildCandidate],
-    ) -> RefusalOffer<S> {
+    ) -> RefusalOffer {
         if epoch != self.epoch {
-            return RefusalOffer::Stale(self.step);
+            return RefusalOffer::Stale;
         }
-        let refusal = self.refusal();
         match select_add_device_start_prerequisite(
             parked,
             observed_owner,
             exact_parked,
             epoch,
-            &[refusal],
+            &[self.refusal()],
             starts,
         ) {
-            AddDeviceStartPrerequisite::AwaitLaneIdle => RefusalOffer::Retain(self),
-            selected => RefusalOffer::Selected {
-                step: self.step,
-                refusal,
-                selected,
-            },
+            AddDeviceStartPrerequisite::AwaitLaneIdle => RefusalOffer::Retain,
+            selected => RefusalOffer::Selected(selected),
         }
+    }
+
+    /// Spend the refusal: its one-use observation and the witness it certifies.
+    pub fn into_parts(self) -> (S, RefusedFileChild) {
+        let refusal = self.refusal();
+        (self.step, refusal)
     }
 }
 

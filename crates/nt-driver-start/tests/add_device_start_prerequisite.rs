@@ -624,33 +624,23 @@ fn retained_refusal_selects_a_start_that_becomes_retryable_in_the_same_epoch() {
         panic!("a certain no-entry refusal is retained");
     };
     // Nothing selectable yet: the batch keeps the refusal, on every drive.
-    let mut retained = retained;
     for _ in 0..2 {
-        retained = match retained.offer(turn, 42, true, 5, &[start]) {
-            RefusalOffer::Retain(retained) => retained,
-            RefusalOffer::Selected { .. } => panic!("no START is selectable yet"),
-            RefusalOffer::Stale(_) => panic!("an empty selection consumed the refusal"),
-        };
+        assert_eq!(
+            retained.offer(turn, 42, true, 5, &[start]),
+            RefusalOffer::Retain,
+            "an empty selection must leave the refusal with its batch",
+        );
     }
     start.parent_retryable = true;
-    match retained.offer(turn, 42, true, 5, &[start]) {
-        RefusalOffer::Selected {
-            step,
-            refusal: spent,
-            selected,
-        } => {
-            assert_eq!(step, "step");
-            assert_eq!(spent, refusal);
-            assert_eq!(
-                selected,
-                AddDeviceStartPrerequisite::DriveExactStartParent {
-                    ticket: 17,
-                    route: target
-                }
-            );
-        }
-        _ => panic!("the START that became retryable was not selected"),
-    }
+    assert_eq!(
+        retained.offer(turn, 42, true, 5, &[start]),
+        RefusalOffer::Selected(AddDeviceStartPrerequisite::DriveExactStartParent {
+            ticket: 17,
+            route: target
+        }),
+        "the START that became retryable must be selected",
+    );
+    assert_eq!(retained.into_parts(), ("step", refusal));
 }
 
 /// The epoch moving reruns the refused child, so the old refusal certifies nothing.
@@ -675,10 +665,10 @@ fn retained_refusal_is_stale_once_the_epoch_moves_and_only_no_entry_is_kept() {
     };
     assert_eq!(retained.route(), target);
     assert_eq!(retained.epoch(), 5);
-    assert!(matches!(
+    assert_eq!(
         retained.offer(42u64, 42, true, 6, &[start]),
-        RefusalOffer::Stale(1)
-    ));
+        RefusalOffer::Stale
+    );
     assert!(matches!(
         RetainedRefusal::new(2u8, RefusedFileChild::Indeterminate),
         Err(2)

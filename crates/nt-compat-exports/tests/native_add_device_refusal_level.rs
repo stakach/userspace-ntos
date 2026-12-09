@@ -45,7 +45,7 @@ fn an_empty_selection_returns_the_refusal_to_its_batch() {
     let resume = body(SERVICE, "unsafe fn resume_add_device_start_prerequisite(");
     assert!(resume.contains("refusal.offer(turn, owner, exact_parked, epoch, &starts)"));
     assert!(resume.contains("if retained.is_some() { return Err(refusal); }"));
-    assert!(resume.contains("RefusalOffer::Retain(refusal) => return Err(refusal)"));
+    assert!(resume.contains("RefusalOffer::Retain => return Err(refusal)"));
     assert!(
         resume.contains("crate::driver_launch::hosted_admission_epoch()"),
         "candidates are read at the current epoch, not the refusal's",

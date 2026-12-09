@@ -300,9 +300,11 @@ struct PendingHostedFilterAdmission {
 }
 
 /// A no-entry refusal of the parked AddDevice's child, kept with its observation while the
-/// batch waits on that lane-idle epoch, so the root offers it on every drive (#758).
-pub(crate) type RetainedAddDeviceRefusal =
-    nt_driver_start::RetainedRefusal<crate::service_sec_image::NestedChildStep>;
+/// batch waits on that lane-idle epoch, so the root offers it on every drive (#758). Boxed:
+/// the batch is moved through large root frames, and the refusal stays in place while offered.
+pub(crate) type RetainedAddDeviceRefusal = alloc::boxed::Box<
+    nt_driver_start::RetainedRefusal<crate::service_sec_image::NestedChildStep>,
+>;
 
 /// The batch retains the move-only resource lease and native AddDevice transaction while the
 /// root runs one child outside every provider stack. The Ready cursor is not advanced yet.
