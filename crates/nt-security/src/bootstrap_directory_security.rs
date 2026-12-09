@@ -13,15 +13,17 @@ const INHERIT_ONLY_OBJECT_AND_CONTAINER: u8 = 0x0b;
 
 /// Fixed kernel templates only; ordinary captured descriptors use the centralized parser.
 pub(super) fn directory_template(aces: &[(&[u8], u32, u8)]) -> Result<Vec<u8>, u32> {
-    let mut acl = [0u8; 160];
+    let length = aces.iter().map(|(sid, _, _)| 8 + sid.len()).sum::<usize>() + 8;
+    if length > u16::MAX as usize {
+        return Err(crate::STATUS_INVALID_ACL);
+    }
+    let mut acl = alloc::vec![0u8; length];
     let mut offset = 8usize;
     for &(sid, mask, flags) in aces {
         let size = 8 + sid.len();
-        let end = offset
-            .checked_add(size)
-            .filter(|end| *end <= acl.len())
-            .ok_or(crate::STATUS_INVALID_ACL)?;
-        acl[offset..offset + 4].copy_from_slice(&[0, flags, size as u8, 0]);
+        let end = offset + size;
+        acl[offset..offset + 2].copy_from_slice(&[0, flags]);
+        acl[offset + 2..offset + 4].copy_from_slice(&(size as u16).to_le_bytes());
         acl[offset + 4..offset + 8].copy_from_slice(&mask.to_le_bytes());
         acl[offset + 8..end].copy_from_slice(sid);
         offset = end;
