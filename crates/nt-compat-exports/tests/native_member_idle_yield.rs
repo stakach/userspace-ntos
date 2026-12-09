@@ -18,6 +18,9 @@ const QUEUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
+const TURN: &str =
+    include_str!("../../../components/ntos-executive/src/executor/native_pump_turn.rs");
+const TABLE: &str = include_str!("../../nt-component-suspension/src/executor_table.rs");
 
 fn body_of<'a>(source: &'a str, declaration: &str) -> &'a str {
     let start = source
@@ -90,7 +93,7 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
             "let timer_checkpoint = !retained_seh && off_member",
             // The registry retry timer (root's park arms its own receive).
             "if blocking && off_member && !crate::arm_nested_registry_retry_before_receive() {",
-            "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed)",
+            "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed,",
         ],
     );
     for step in [
@@ -137,7 +140,7 @@ fn a_members_blocking_idle_receive_yields_instead_of_parking() {
             "if blocking && execution == nt_component_suspension::IngressExecutionOwner::Idle",
             "&& !off_member && ch.child_work_capable",
             "return PumpMessage::scheduler_yield();",
-            "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed)",
+            "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed,",
         ],
     );
 }
@@ -248,4 +251,55 @@ fn a_row_retrying_into_the_same_yield_reports_a_bounded_stall() {
     // The row census names each row's retry turns.
     let census = body_of(QUEUE, "pub(crate) unsafe fn trace_connect_callback_rows(");
     assert!(census.contains("/retries=") && census.contains("row.idle_retries"));
+}
+
+#[test]
+fn a_member_never_parks_on_an_idle_receive() {
+    // The wait a member parks on always names one exact dispatch: an idle receive, which would
+    // take whatever root receives next, is not representable as a wait.
+    assert!(TABLE.contains("    dispatch: LaneDispatchIdentity,\n}"));
+    assert!(!TABLE.contains("dispatch: None") && !TABLE.contains("Option<LaneDispatchIdentity>"));
+    let for_receive = body_of(TABLE, "    pub fn for_receive(");
+    ordered(for_receive, &[
+        "IngressExecutionOwner::Dispatch(dispatch) => Self::new(route, dispatch)",
+        "IngressExecutionOwner::Idle | IngressExecutionOwner::Startup(_) => None",
+    ]);
+    // The member's park refuses an idle receive, blocking or not, before any post or Reply.
+    let park = body_of(TURN, "pub(crate) unsafe fn park_receive(");
+    ordered(park, &[
+        "if ExecutorWait::for_receive(request.route, request.execution).is_none() {",
+        "if request.execution == IngressExecutionOwner::Idle {",
+        "crate::spawn_hosts::trace_member_idle_park_refused(",
+        "request.kind, request.child_work, request.route);",
+        "return Ok(ParkedReceiveOutcome::Pump(Err(runtime::Error::Receive)));",
+        "post_request(nonce, request)",
+        "private_transport::reply_receive_turn(",
+    ]);
+    let refuse = body_of(SPAWN, "pub(crate) fn trace_member_idle_park_refused(");
+    ordered(refuse, &[
+        "n > 8 && !n.is_power_of_two()",
+        "[executor-turn] idle-park-refused kind=",
+        " child-work=",
+        " route=",
+    ]);
+    // The pump passes its channel kind and child-work capability with the receive.
+    assert!(TURN.contains("    pub(crate) kind: crate::spawn_hosts::ReqKind,"));
+    assert!(TURN.contains("    pub(crate) child_work: bool,"));
+    let receive = body_of(PUMP, "pub(super) unsafe fn receive(");
+    assert!(receive.contains(
+        "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed,\n            ch.caps.kind, ch.child_work_capable)"));
+    // On a member a child-work pump yields before its park; any other idle receive reaches
+    // the park's refusal and walls ("physical receive failed"). Dispatch-owned parks are
+    // unchanged. A member's receive is always blocking: its timer probe is root's.
+    ordered(receive, &[
+        "let timer_checkpoint = !retained_seh && off_member",
+        "let blocking = serviced_scheduler_yield || !timer_checkpoint;",
+        "&& !off_member && ch.child_work_capable",
+        "return PumpMessage::scheduler_yield();",
+        "receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed,",
+        "[pump-ingress] physical receive failed",
+        "return PumpMessage::transport_wall();",
+    ]);
+    assert!(!TURN.contains("idle receive (no lane executing) that"),
+        "the member idle park is retired");
 }

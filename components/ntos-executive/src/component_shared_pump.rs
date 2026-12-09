@@ -1152,6 +1152,8 @@ unsafe fn receive_or_park(
     probe_tcb: u64,
     blocking: bool,
     trace_enclosed: bool,
+    kind: ReqKind,
+    child_work: bool,
 ) -> (
     Result<runtime::Arrival, runtime::Error>,
     Option<Option<nt_component_suspension::ExecutiveEventSeen>>,
@@ -1159,7 +1161,9 @@ unsafe fn receive_or_park(
     #[cfg(feature = "executor-processor-number-route")]
     {
         use crate::executor::{ParkedReceive, ParkedReceiveOutcome};
-        let request = ParkedReceive { route, execution, probe_tcb, blocking, trace_enclosed };
+        let request = ParkedReceive {
+            route, execution, probe_tcb, blocking, trace_enclosed, kind, child_work,
+        };
         match crate::executor::park_receive(request) {
             Ok(ParkedReceiveOutcome::Pump(arrival)) => (arrival, None),
             Ok(ParkedReceiveOutcome::Executive { message, seen }) =>
@@ -1171,7 +1175,7 @@ unsafe fn receive_or_park(
     }
     #[cfg(not(feature = "executor-processor-number-route"))]
     {
-        let _ = route;
+        let _ = (route, kind, child_work);
         (runtime::receive(execution, probe_tcb, blocking, trace_enclosed), None)
     }
 }
@@ -1574,10 +1578,11 @@ pub(super) unsafe fn receive(
             }
         };
         // A driver-turn member never receives as root (#382 C'). With no lane executing, root's
-        // own receive would take whatever arrives next, so the member ends its turn with the
-        // scheduler yield instead: root's queued-callback park runs the root-global work and
-        // retries this step on a member once it has serviced. Only a child-work channel (a
-        // queued callback's step) runs on a member and retains the yield for that retry.
+        // own receive would take whatever arrives next. A child-work channel (a queued
+        // callback's step) ends its turn with the scheduler yield instead: root's queued-
+        // callback park runs the root-global work and retries the step on a member once it has
+        // serviced. Any other channel took its own yield above if it had one; its idle receive
+        // is refused at the member's park and walls.
         if blocking && execution == nt_component_suspension::IngressExecutionOwner::Idle
             && !off_member && ch.child_work_capable
         {
@@ -1593,7 +1598,8 @@ pub(super) unsafe fn receive(
         record_active_syscall_transition(
             &census_scope, SYSCALL_PHASE_PHYSICAL_WAIT, &mut census_clock);
         let (arrival, root_handled) =
-            receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed);
+            receive_or_park(route, execution, ch.tcb, blocking, trace_enclosed,
+            ch.caps.kind, ch.child_work_capable);
         if trace_enclosed {
             if let Some(wait) = &enclosed_wait {
                 trace_enclosed_physical_receive(b"runtime-return", wait, ch, route, blocking, 0, 0);

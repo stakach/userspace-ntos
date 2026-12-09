@@ -3069,6 +3069,27 @@ pub(crate) unsafe fn service_root_for_parked_callback() -> Result<bool, ()> {
     Ok(scheduler || passed || retained || autonomous)
 }
 
+/// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of
+/// its own to return the receive to its owner (#382 T3 C'): its park refused it before any
+/// post or Reply. The first eight, then powers of two.
+pub(crate) fn trace_member_idle_park_refused(
+    kind: ReqKind, child_work: bool, route: nt_component_suspension::peer_registry::PeerRoute,
+) {
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    crate::print_str(b"[executor-turn] idle-park-refused kind=");
+    crate::print_str(match kind {
+        ReqKind::Irp => b"irp",
+        ReqKind::Syscall => b"syscall",
+    });
+    crate::print_str(b" child-work=");
+    crate::print_u64(u64::from(child_work));
+    crate::print_str(b" route=");
+    crate::print_u64(route.badge());
+    crate::print_str(b"\n");
+}
+
 /// Bounded evidence that root's own progress pass stopped at a step; the step's work stays
 /// pending for its next pass.
 fn trace_root_progress_stop(stop: &nested_root_progress::NestedRootStop) {

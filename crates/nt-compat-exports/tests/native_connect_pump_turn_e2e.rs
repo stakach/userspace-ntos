@@ -21,6 +21,7 @@ const POOL: &str =
 const TRANSPORT: &str =
     include_str!("../../../components/ntos-executive/src/executor/native_private_transport.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
+const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const BADGE: &str = include_str!("../../nt-component-suspension/src/badge.rs");
 const PARKED: &str = include_str!("../../nt-component-suspension/src/parked_receive.rs");
@@ -78,7 +79,10 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
          pub mod driver_turn_pool {{\n{POOL_STUBS}\n{worker}\n}}\n}}\n\
          pub mod component_shared_pump {{\n\
          use crate::nt_component_suspension;\nuse crate::spawn_hosts::shared_ingress::owner::runtime;\n\
-         use crate::nt_component_suspension::peer_registry::PeerRoute;\n{pump}\n}}\n\
+         use crate::nt_component_suspension::peer_registry::PeerRoute;\n\
+         use crate::spawn_hosts::ReqKind;\n{pump}\n}}\n\
+         pub mod spawn_receipts {{\nuse core::sync::atomic::{{AtomicU64, Ordering}};\n\
+         use crate::spawn_hosts::ReqKind;\nuse crate::nt_component_suspension;\n{refused}\n}}\n\
          pub mod service_sec_image {{\n{SERVICE_STUBS}\n#[derive(Debug, PartialEq, Eq)]\n{settlement}\n\
          {redrive}\n{settle}\n}}\n{CASES}",
         checked = item(TRANSPORT, "pub(super) fn checked_reoffer("),
@@ -90,6 +94,7 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
             .replacen("enum ConnectPumpSettlement", "pub enum ConnectPumpSettlement", 1),
         redrive = item(SERVICE, "unsafe fn redrive_recorded_connect_pump_turn("),
         settle = item(SERVICE, "unsafe fn settle_suspended_connect_pumps_inner("),
+        refused = item(SPAWN, "pub(crate) fn trace_member_idle_park_refused("),
     );
     let directory = std::env::temp_dir().join(format!(
         "nt-connect-pump-turn-e2e-{}-{}",
@@ -222,6 +227,11 @@ pub mod sel4_rt {
 pub mod spawn_hosts {
     use crate::nt_component_suspension::badge::{ENDPOINT_BADGE_MAX, IRQ_BADGE, TIMER_BADGE};
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ReqKind { Irp, Syscall }
+    /// The production receipt (spawn_hosts.rs).
+    pub(crate) use crate::spawn_receipts::trace_member_idle_park_refused;
+
     pub mod shared_ingress {
         pub mod owner {
             pub mod runtime {
@@ -294,7 +304,8 @@ pub mod driver_launch {
     pub struct QueuedCallbackStep(pub u64);
     pub type QueuedCallbackStepResult = Result<u64, (u64, u64)>;
     /// A step whose pump receives with no lane executing (an idle receive), as a queued
-    /// callback's restore does (#382 T3, KVM 48257714558).
+    /// callback's restore did (#382 T3, KVM 48257714558): a nested non-child-work Syscall pump
+    /// that has no yield returning the receive to its owner.
     pub const IDLE_RECEIVE_STEP: u64 = 9;
     /// The provider step: it records which executor ran it, and for `IDLE_RECEIVE_STEP`
     /// receives through the production park.
@@ -304,6 +315,7 @@ pub mod driver_launch {
             let saw = unsafe {
                 crate::component_shared_pump::receive_or_park(
                     ROUTE, IngressExecutionOwner::Idle, 0x7cb, true, false,
+                    crate::spawn_hosts::ReqKind::Syscall, false,
                 )
             };
             crate::world().member_saw.push(saw);
@@ -344,6 +356,7 @@ pub mod driver_launch {
         let saw = unsafe {
             crate::component_shared_pump::receive_or_park(
                 ROUTE, IngressExecutionOwner::Dispatch(DISPATCH), 0x7cb, true, false,
+                crate::spawn_hosts::ReqKind::Irp, true,
             )
         };
         let mut world = crate::world();
@@ -374,6 +387,7 @@ const SUSPENSION_STUBS: &str = r##"
 pub mod peer_registry {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PeerRoute(pub u64);
+    impl PeerRoute { pub fn badge(self) -> u64 { self.0 } }
 }
 use peer_registry::PeerRoute;
 
@@ -467,14 +481,14 @@ pub enum IngressExecutionOwner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutorWait {
     route: PeerRoute,
-    dispatch: Option<DispatchId>,
+    dispatch: DispatchId,
 }
 impl ExecutorWait {
+    /// As production: only a dispatch names a wait (#382 T3 C').
     pub fn for_receive(route: PeerRoute, owner: IngressExecutionOwner) -> Option<Self> {
         match owner {
-            IngressExecutionOwner::Dispatch(dispatch) => Some(Self { route, dispatch: Some(dispatch) }),
-            IngressExecutionOwner::Idle => Some(Self { route, dispatch: None }),
-            IngressExecutionOwner::Startup(_) => None,
+            IngressExecutionOwner::Dispatch(dispatch) => Some(Self { route, dispatch }),
+            IngressExecutionOwner::Idle | IngressExecutionOwner::Startup(_) => None,
         }
     }
 }
@@ -1288,20 +1302,30 @@ mod cases {
     /// idle receive). On the member it parks like a dispatch receive: root receives for it and
     /// resumes it with the arrival whole, never a receive failure the pump turns into a wall.
     #[test]
-    fn a_queued_callback_step_whose_pump_receives_idle_parks_and_resumes() {
+    fn a_queued_callback_steps_idle_receive_never_parks_and_root_never_receives_for_it() {
+        // #382 T3 C': a driver-turn member never serves root traffic. Its idle receive is
+        // refused at the park, before any post or Reply: root receives nothing for it, the
+        // turn never parks, and the step sees a receive failure (its pump walls).
         let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
         crate::world().arrivals.push_back(Ok(Arrival::Call { badge: 0x41 }));
+        let before = crate::world().out.len();
         let step = crate::driver_launch::QueuedCallbackStep(crate::driver_launch::IDLE_RECEIVE_STEP);
         let result = unsafe { (*owner).run_queued_callback_turn(step) };
         assert!(matches!(result, Ok(Ok(10))));
         let world = crate::world();
-        assert!(!world.out.contains("park-without-dispatch"), "{}", world.out);
+        let out = &world.out[before..];
+        assert!(out.contains(
+            "[executor-turn] idle-park-refused kind=syscall child-work=0 route=65\n"), "{out}");
+        assert!(!out.contains("/parked"), "the turn must never park: {out}");
         assert_eq!(world.pump_steps, ["member"], "the step ran once, on the member");
-        assert_eq!(world.member_saw, [(Ok(Arrival::Call { badge: 0x41 }), None)]);
+        assert!(world.receives.is_empty(), "root received for the member: {:?}", world.receives);
+        assert_eq!(world.arrivals.len(), 1, "the Call stays for root's own receive");
+        assert_eq!(world.member_saw, [(Err(crate::spawn_hosts::shared_ingress::owner::runtime::Error::Receive), None)]);
         drop(world);
         let probe = unsafe { &*owner };
         assert_eq!(probe.table.phase, Phase::Root);
         assert!(probe.root.is_some());
+        crate::world().arrivals.clear();
     }
 
     /// #382 T3: with no admissible member the step never runs and comes back whole, named as

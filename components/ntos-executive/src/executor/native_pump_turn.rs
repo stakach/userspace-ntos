@@ -118,6 +118,9 @@ pub(crate) struct ParkedReceive {
     pub(crate) probe_tcb: u64,
     pub(crate) blocking: bool,
     pub(crate) trace_enclosed: bool,
+    /// The receiving pump's channel, named in a refused park's receipt.
+    pub(crate) kind: crate::spawn_hosts::ReqKind,
+    pub(crate) child_work: bool,
 }
 
 /// What root resumes a parked pump with.
@@ -285,11 +288,17 @@ pub(crate) unsafe fn park_receive(
     }
     // SAFETY: the worker loop published its own retained entry arguments for this turn.
     let args = unsafe { &*args };
+    // A park waits on one exact dispatch. A driver-turn member never serves root traffic
+    // (#382 T3 C'): an idle receive (no lane executing) would take whatever root receives next,
+    // so it is refused here, blocking or not, before any post or Reply. A startup receive
+    // names no dispatch either, so nothing could be routed back to it.
     if ExecutorWait::for_receive(request.route, request.execution).is_none() {
-        // A park waits on one exact dispatch, or on an idle receive (no lane executing) that
-        // takes whatever root receives next, as root's own idle receive would. A startup
-        // receive names neither, so nothing can be routed back to it.
-        crate::print_str(b"[executor-turn] park-without-wait\n");
+        if request.execution == IngressExecutionOwner::Idle {
+            crate::spawn_hosts::trace_member_idle_park_refused(
+                request.kind, request.child_work, request.route);
+        } else {
+            crate::print_str(b"[executor-turn] park-without-wait\n");
+        }
         return Ok(ParkedReceiveOutcome::Pump(Err(runtime::Error::Receive)));
     }
     let cell = &args.pump_turn;

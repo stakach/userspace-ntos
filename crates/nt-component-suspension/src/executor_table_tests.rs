@@ -176,14 +176,15 @@ fn a_wait_names_a_job_on_the_routes_own_lane() {
     let own = LaneDispatchIdentity { lane: route.identity().lane, epoch: 5 };
     let foreign = LaneDispatchIdentity { lane: other.identity().lane, epoch: 5 };
     let wait = ExecutorWait::new(route, own).unwrap();
-    assert_eq!((wait.route(), wait.dispatch()), (route, Some(own)));
+    assert_eq!((wait.route(), wait.dispatch()), (route, own));
     assert_eq!(ExecutorWait::new(route, foreign), None);
 }
 
-/// #382 T3: a pump's receive owner names its wait. A dispatch waits on that dispatch; an idle
-/// receive (no lane executing) waits on its route alone; a startup receive names no wait.
+/// #382 T3 C': a pump's receive owner names its wait only for a dispatch. A driver-turn member
+/// never serves root traffic, so an idle receive (no lane executing, taking whatever root
+/// receives next) is no wait at all, nor is a startup receive.
 #[test]
-fn a_receive_owner_names_its_wait() {
+fn only_a_dispatch_receive_names_a_wait() {
     let mut routes = Routes::new();
     let route = routes.route();
     let own = LaneDispatchIdentity { lane: route.identity().lane, epoch: 5 };
@@ -191,28 +192,8 @@ fn a_receive_owner_names_its_wait() {
         ExecutorWait::for_receive(route, IngressExecutionOwner::Dispatch(own)),
         ExecutorWait::new(route, own)
     );
-    let idle = ExecutorWait::for_receive(route, IngressExecutionOwner::Idle).unwrap();
-    assert_eq!((idle.route(), idle.dispatch()), (route, None));
-    assert_ne!(Some(idle), ExecutorWait::new(route, own));
+    assert_eq!(ExecutorWait::for_receive(route, IngressExecutionOwner::Idle), None);
     assert_eq!(ExecutorWait::for_receive(route, IngressExecutionOwner::Startup(route)), None);
-}
-
-/// An idle-receive park resumes only on its exact wait and never advances to a dispatch.
-#[test]
-fn an_idle_receive_park_resumes_only_on_its_wait_and_never_advances() {
-    let mut root = Root::new(1, 1);
-    let route = Routes::new().route();
-    let idle = ExecutorWait::for_receive(route, IngressExecutionOwner::Idle).unwrap();
-    let executor = root.turn(Unrouted, ExecutorYield::Parked(idle));
-    assert_eq!(root.state(executor), ExecutorState::Parked(idle));
-    assert_eq!(
-        root.table.advance_wait(executor, idle, wait(route, 1)),
-        Err(ExecutorError::WrongDispatch)
-    );
-    assert_eq!(root.state(executor), ExecutorState::Parked(idle));
-    let run = root.table.resume(root.token.take().unwrap(), Routed(idle)).unwrap();
-    assert_eq!(run.executor(), executor);
-    assert_eq!(run.cause(), Routed(idle));
 }
 
 #[test]
