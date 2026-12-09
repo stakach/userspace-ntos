@@ -280,6 +280,8 @@ impl SuspensionKey {
 
 mod owner;
 mod gui_copyout_reply_gate;
+mod running_transition;
+pub use running_transition::{RunningOp, RunningTransition, RunningTransitions};
 pub use gui_copyout_reply_gate::GuiCopyoutReplyGate;
 pub use owner::{SuspensionCaller, SuspensionHostedClient, SuspensionOwner, SuspensionScope};
 
@@ -511,6 +513,8 @@ pub struct ComponentSuspensionLanes<C, R, T = ()> {
     max_lanes: usize,
     max_depth_per_lane: usize,
     running: Option<LaneHandle>,
+    /// #732: read-only evidence of the last changes to `running`.
+    running_transitions: RunningTransitions,
     /// Advanced each time a lane becomes admissible (Idle), so work queued for a lane is
     /// retried on exactly that event (#427).
     idle_epoch: u64,
@@ -858,6 +862,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             max_lanes,
             max_depth_per_lane,
             running: None,
+            running_transitions: RunningTransitions::new(),
             idle_epoch: 0,
             domain_idle_epochs: Vec::new(),
         }
@@ -873,6 +878,21 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
 
     pub const fn running(&self) -> Option<LaneHandle> {
         self.running
+    }
+
+    /// #732: the operations that last started and stopped a running lane.
+    pub const fn running_transitions(&self) -> RunningTransitions {
+        self.running_transitions
+    }
+
+    /// The only writer of `running`; records which operation changed it.
+    fn set_running(&mut self, next: Option<LaneHandle>, op: RunningOp) {
+        let with_epoch = |handle: LaneHandle| {
+            (handle, self.lane(handle).ok().and_then(|lane| lane.dispatch).map(|d| d.epoch()))
+        };
+        let (previous, next_record) = (self.running.map(with_epoch), next.map(with_epoch));
+        self.running = next;
+        self.running_transitions.record(op, previous, next_record);
     }
 
     pub fn next_idle(&self) -> Option<(LaneHandle, LaneBinding)> {
@@ -1193,7 +1213,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             epoch,
         });
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::BeginDispatch);
         Ok(())
     }
 
@@ -1209,7 +1229,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         lane.phase = LanePhase::Idle;
         lane.dispatch = None;
-        self.running = None;
+        self.set_running(None, RunningOp::FinishDispatch);
         self.lane_became_idle(handle);
         Ok(())
     }
@@ -1260,7 +1280,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             .map_err(|_| LaneError::NoCapacity)?;
         lane.external_tokens.push(token);
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::Suspend);
         Ok(())
     }
 
@@ -1459,7 +1479,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             return Err(LaneError::InvalidPhase);
         }
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::ResumeExternal);
         Ok(())
     }
 
@@ -1488,7 +1508,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             return Err(LaneError::InvalidPhase);
         }
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::ReparkExternal);
         Ok(())
     }
 
@@ -1512,7 +1532,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         if lane.phase == LanePhase::Idle {
             lane.dispatch = None;
         }
-        self.running = None;
+        self.set_running(None, RunningOp::CompleteExternal);
         Ok(())
     }
 
@@ -1570,7 +1590,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         lane.external_tokens.pop();
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::RetireServiceWaitExternal);
         Ok(())
     }
 
@@ -1591,7 +1611,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         *lane.external_tokens.last_mut().unwrap() = next_token;
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::ReplaceExternal);
         Ok(())
     }
 
@@ -1671,7 +1691,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             .map_err(|(error, continuation)| (LaneError::Suspension(error), continuation))?;
         lane.external_tokens.pop();
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::TransferExternalToSuspension);
         Ok(())
     }
 
@@ -1754,7 +1774,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             })
             .map_err(|(error, continuation)| (LaneError::Suspension(error), continuation))?;
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::AdmitRunning);
         Ok(())
     }
 
@@ -1777,7 +1797,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             .rollback_admission(key)
             .map_err(LaneError::Suspension)?;
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::RollbackAdmission);
         Ok(continuation)
     }
 
@@ -1962,7 +1982,7 @@ impl<C, R: Clone, T> ComponentSuspensionLanes<C, R, T> {
             .map_err(LaneError::Suspension)?;
         lane.resume_epoch = resume_epoch;
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::BeginResume);
         Ok(resume)
     }
 
@@ -2034,7 +2054,7 @@ impl<C, R: Clone, T> ComponentSuspensionLanes<C, R, T> {
             )
             .map_err(|(error, continuation)| (LaneError::Suspension(error), continuation))?;
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::Rearm);
         Ok(previous)
     }
 
@@ -2069,6 +2089,9 @@ impl<C, R: Clone> ComponentSuspensionLanes<C, R> {
 
 #[cfg(test)]
 mod dispatch_identity_tests;
+
+#[cfg(test)]
+mod running_transition_tests;
 
 #[cfg(test)]
 mod kernel_owner_tests;

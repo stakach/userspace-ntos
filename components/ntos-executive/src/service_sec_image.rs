@@ -15447,9 +15447,35 @@ unsafe fn running_lane_gate(
             print_str(b"/");
             print_u64(running.route.map_or(0, |route| route.badge()));
             print_str(b"\n");
+            trace_running_lane_transitions();
         }
     }
     gate
+}
+
+/// #732: which lane-table operation last started a running lane and which last stopped
+/// one, for a root that finds a lane running with nothing driving it.
+#[cold]
+#[inline(never)]
+unsafe fn trace_running_lane_transitions() {
+    let transitions = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).running_transitions();
+    print_str(b"[running-lane-last-transition]");
+    for (label, transition) in [
+        (b" set=".as_slice(), transitions.last_set),
+        (b" clear=".as_slice(), transitions.last_clear),
+    ] {
+        print_str(label);
+        let Some(transition) = transition else {
+            print_str(b"none");
+            continue;
+        };
+        print_str(transition.op.name().as_bytes());
+        print_str(b"/lane="); print_u64(u64::from(transition.lane.index));
+        print_str(b"/"); print_u64(transition.lane.generation);
+        print_str(b"/epoch="); print_u64(transition.dispatch_epoch.unwrap_or(0));
+        print_str(b"/seq="); print_u64(transition.sequence);
+    }
+    print_str(b"\n");
 }
 
 /// The AddDevice turn as it is now. Its owner's turn lasts while that owner is parked in its

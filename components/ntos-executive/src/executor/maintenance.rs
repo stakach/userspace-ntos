@@ -496,11 +496,19 @@ pub(super) unsafe fn maintain(
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 crate::driver_launch::drain_hosted_queued_callbacks_at_root()
             };
-            if let Err(status) = queued_admission {
-                lp.exit.stop = status as u32 as u64;
-                lp.exit.stop_ssn = 0;
-                lp.exit.record(b"queued-callback-admission");
-                return ControlFlow::Break(Turn::Exit);
+            if let Err(refusal) = queued_admission {
+                match refusal.kind {
+                    crate::driver_launch::QueuedDrainRefusalKind::Capacity => {
+                        lp.exit.stop = refusal.status as u32 as u64;
+                        lp.exit.stop_ssn = 0;
+                        lp.exit.record(b"queued-callback-admission");
+                        return ControlFlow::Break(Turn::Exit);
+                    }
+                    // The refused entry failed its instance; its queue row stays retained
+                    // and every other instance keeps draining.
+                    crate::driver_launch::QueuedDrainRefusalKind::InstanceFaulted =>
+                        refusal.trace_instance_faulted(),
+                }
             }
         }
         let callback_settlement = {
@@ -759,12 +767,13 @@ pub(super) unsafe fn maintain(
         }) =
             selected else {
             if let Some(owner) = lp.ingress.parked_turns.add_device() {
-                if !root_add_device_owner_exact_present(&nt_handler, owner)
-                    || root_add_device_still_parked(&nt_handler, owner)
-                {
+                // No step is selected only when no batch is in the AddDevice wait stage, so
+                // the turn's owner cannot still be parked here. If its exact batch is gone,
+                // root has lost its own bookkeeping.
+                if !root_add_device_owner_exact_present(&nt_handler, owner) {
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"add-device-owner-changed");
+                    lp.exit.record(b"add-device-owner-absent");
                     return ControlFlow::Break(Turn::Exit);
                 }
                 match release_root_add_device_turn(&mut lp.ingress.parked_turns, owner) {
