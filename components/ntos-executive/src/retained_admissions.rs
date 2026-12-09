@@ -62,6 +62,15 @@ impl<T> RetainedAdmissions<T> {
         disposition
     }
 
+    /// Hold a reserved item for good with no admission attempt: its effect became uncertain
+    /// before admission could begin. Like an indeterminate outcome, it is never retried,
+    /// answered or reused.
+    pub(crate) fn quarantine_reserved(&mut self, item: T) {
+        self.reserved -= 1;
+        // reserve_one guaranteed capacity, and every unreserved insertion accounts for it.
+        self.rows.push(RetainedRow { item, disposition: Disposition::Quarantined });
+    }
+
     /// Keep `item` according to its admission outcome. `Err(item)` means no record could be
     /// allocated; the caller must still keep the item's Reply unanswered.
     pub(crate) fn retain(&mut self, item: T, outcome: RetainedWaitAdmission) -> Result<Disposition, T> {

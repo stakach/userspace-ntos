@@ -276,10 +276,24 @@ pub(super) unsafe fn contain_fenced_caller(
         return Turn::Exit;
     }
     // Bounded by the fence table: each contained caller holds one of its slots for good.
+    receive_after_contained_caller(ingress, nt_handler, exit, msg, caller, ssn, reason)
+}
+
+/// A contained caller's one receipt, then the next event. The caller's Reply already has its
+/// one owner, so the receive uses the Reply now in root's slot.
+pub(super) unsafe fn receive_after_contained_caller(
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    msg: &mut Message,
+    caller: nt_user_host::fenced_reply::FencedCaller,
+    ssn: u64,
+    reason: &'static [u8],
+) -> Turn {
     print_str(b"[caller-contained] reason=");
     print_str(reason);
     print_str(b" pi/tid/ssn=");
-    print_u64(pi as u64);
+    print_u64(caller.pi as u64);
     print_str(b"/");
     print_u64(caller.tid);
     print_str(b"/");
