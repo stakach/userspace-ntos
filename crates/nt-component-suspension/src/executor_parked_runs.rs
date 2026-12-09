@@ -1,12 +1,10 @@
-//! Root's parked runs: turns parked on a pool member that outlive the root turn that ran them
-//! (#382 T2, G1).
+//! Root's parked runs: turns parked on a pool member while root serves their parks (#382 T2).
 //!
 //! The executor table already owns each member's state and the single route-to-waiter view.
 //! What it does not hold is what root itself keeps for a parked turn: the member's identities
 //! and the turn's own context. This table holds exactly that, keyed by the turn's exact wait,
-//! and is the only way a turn parks or resumes. An arrival is classified against it before
-//! ordinary admission: a Call on a waited route either resumes exactly that member or, for any
-//! other dispatch or a newer route on the lane, is refused while the parked run stays retained.
+//! and is the only way a turn parks or resumes. No turn's run outlives one root call, so no
+//! arrival is classified against it at root's main receive.
 
 use alloc::vec::Vec;
 
@@ -14,7 +12,6 @@ use super::{
     ExecutorError, ExecutorHandle, ExecutorResume, ExecutorRun, ExecutorState, ExecutorTable,
     ExecutorWait, RunToken, TurnJobId, TurnParked,
 };
-use crate::{peer_registry::PeerRoute, LaneDispatchIdentity};
 
 /// One parked turn as root retains it while its member waits.
 #[derive(Debug)]
@@ -27,6 +24,7 @@ pub struct ParkedRun<C> {
 }
 
 impl<C> ParkedRun<C> {
+    #[cfg(test)]
     pub const fn executor(&self) -> ExecutorHandle {
         self.executor
     }
@@ -35,14 +33,17 @@ impl<C> ParkedRun<C> {
         self.job
     }
 
+    #[cfg(test)]
     pub const fn wait(&self) -> ExecutorWait {
         self.wait
     }
 
+    #[cfg(test)]
     pub const fn quarantined(&self) -> bool {
         self.quarantined
     }
 
+    #[cfg(test)]
     pub const fn context(&self) -> &C {
         &self.context
     }
@@ -52,56 +53,28 @@ impl<C> ParkedRun<C> {
     }
 }
 
-/// Why an arrival on a waited lane must not resume or be admitted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ParkedRunRefusal {
-    /// The route's parked run waits on another dispatch of that lane.
-    WrongDispatch,
-    /// The lane's parked run waits on a route this arrival's route replaced.
-    RetiredRoute,
-    /// The route's parked run is quarantined.
-    Quarantined,
-}
-
-/// What root does with one Call arrival.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ParkedArrival {
-    /// No parked run waits on this lane: ordinary admission.
-    Admit,
-    /// Resume exactly the run parked on this wait.
-    Resume(ExecutorWait),
-    /// Neither: the parked run stays retained and the arrival is not admitted.
-    Refused(ParkedRunRefusal),
-}
-
-/// The parked runs root retains across its own turns.
+/// The parked runs root retains while it serves their parks.
 #[derive(Debug)]
 pub struct ParkedRuns<C> {
     runs: Vec<ParkedRun<C>>,
-    high: usize,
 }
 
 impl<C> ParkedRuns<C> {
     pub const fn new() -> Self {
-        Self {
-            runs: Vec::new(),
-            high: 0,
-        }
+        Self { runs: Vec::new() }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.runs.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.runs.is_empty()
     }
 
-    /// The most runs ever parked at once.
-    pub const fn high(&self) -> usize {
-        self.high
-    }
-
+    #[cfg(test)]
     pub fn get(&self, wait: ExecutorWait) -> Option<&ParkedRun<C>> {
         self.runs.iter().find(|run| run.wait == wait)
     }
@@ -130,32 +103,9 @@ impl<C> ParkedRuns<C> {
                     quarantined: false,
                     context,
                 });
-                self.high = self.high.max(self.runs.len());
                 Ok(token)
             }
             Err((error, run, parked)) => Err((error, run, parked, context)),
-        }
-    }
-
-    /// Classify a Call on `route` for the lane's current `dispatch`. The table refuses a second
-    /// waiter on a route, so at most one run matches.
-    pub fn classify(&self, route: PeerRoute, dispatch: LaneDispatchIdentity) -> ParkedArrival {
-        let lane = route.identity().lane;
-        let Some(run) = self
-            .runs
-            .iter()
-            .find(|run| run.wait.route().identity().lane == lane)
-        else {
-            return ParkedArrival::Admit;
-        };
-        if run.wait.route() != route {
-            ParkedArrival::Refused(ParkedRunRefusal::RetiredRoute)
-        } else if run.quarantined {
-            ParkedArrival::Refused(ParkedRunRefusal::Quarantined)
-        } else if run.wait.dispatch() != Some(dispatch) {
-            ParkedArrival::Refused(ParkedRunRefusal::WrongDispatch)
-        } else {
-            ParkedArrival::Resume(run.wait)
         }
     }
 
@@ -183,26 +133,8 @@ impl<C> ParkedRuns<C> {
         Ok((resumed, self.runs.swap_remove(index)))
     }
 
-    /// Follow a parked run to its provider job's refreshed witness, in the table and here.
-    /// A refusal changes neither.
-    pub fn advance(
-        &mut self,
-        table: &mut ExecutorTable,
-        retired: ExecutorWait,
-        current: ExecutorWait,
-    ) -> Result<(), ExecutorError> {
-        let run = self
-            .runs
-            .iter_mut()
-            .find(|run| run.wait == retired)
-            .ok_or(ExecutorError::NotParked)?;
-        table.advance_wait(run.executor, retired, current)?;
-        run.wait = current;
-        Ok(())
-    }
-
     /// Keep a run root cannot resume: it stays retained here and its member stays parked, so
-    /// its route stays occupied, every arrival for it is refused, and nothing resumes it.
+    /// its route stays occupied and nothing resumes it.
     pub fn quarantine(&mut self, wait: ExecutorWait) -> Result<(), ExecutorError> {
         let run = self
             .runs

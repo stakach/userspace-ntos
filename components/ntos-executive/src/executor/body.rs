@@ -22,46 +22,39 @@ pub(super) unsafe fn turn(lp: &mut LoopState<'_>) -> ControlFlow<()> {
 
 unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infallible> {
     if let Some(blocker) = lp.ingress.pending_page_busy.take() {
-        use crate::executive_ingress::ReceiveOutcome as Outcome;
-        // What the retry returned, for the exit receipt (#675): kind and the other key.
-        let (outcome, other): (&[u8], Option<_>) =
-            match crate::executive_ingress::retry_page_busy_boundary(blocker) {
-                Outcome::PageBusy(current) if current == blocker => {
-                    return ControlFlow::Break(super::loop_receive::page_busy_turn(
-                        &mut lp.ingress, &mut *lp.handler, &mut lp.exit, current));
+        use crate::executive_ingress::PageBusyRetry as Retry;
+        use nt_user_host::receive_stop_receipt::{PageBoundaryStop, ReceiveStopReceipt};
+        let stop = match crate::executive_ingress::retry_page_busy_boundary(blocker) {
+            Retry::PageBusy(current) if current == blocker => {
+                return ControlFlow::Break(super::loop_receive::page_busy_turn(
+                    &mut lp.ingress, &mut *lp.handler, &mut lp.exit, current));
+            }
+            Retry::PageBusy(other) => PageBoundaryStop::OtherBlocker {
+                child: other.child.admission_sequence(),
+                parent: other.parent.sequence(),
+            },
+            Retry::OuterBoundary(boundary) => {
+                let key = boundary.key;
+                lp.ingress.receive_boundary = Some(boundary);
+                if key == blocker {
+                    lp.ingress.receive_page_progress.clear();
+                    lp.ingress.receive_page_holder_ingress.clear();
+                    return ControlFlow::Break(Turn::Next);
                 }
-                Outcome::PageBusy(current) => (b"page-busy-other", Some(current)),
-                Outcome::OuterBoundary(boundary) => {
-                    let key = boundary.key;
-                    lp.ingress.receive_boundary = Some(boundary);
-                    if key == blocker {
-                        lp.ingress.receive_page_progress.clear();
-                        lp.ingress.receive_page_holder_ingress.clear();
-                        return ControlFlow::Break(Turn::Next);
-                    }
-                    (b"boundary-other", Some(key))
+                PageBoundaryStop::OtherBoundary {
+                    child: key.child.admission_sequence(),
+                    parent: key.parent.sequence(),
                 }
-                Outcome::RetainedFailure => (b"retained-failure", None),
-                Outcome::Message(_) => (b"message", None),
-                // The retry never polls; an Empty here is unexpected and stops like the rest.
-                Outcome::Empty => (b"empty", None),
-            };
-        print_str(b"[receive-page-boundary-retained] outcome=");
-        print_str(outcome);
-        print_str(b" child/parent=");
-        print_u64(blocker.child.admission_sequence());
-        print_str(b"/");
-        print_u64(blocker.parent.sequence());
-        if let Some(other) = other {
-            print_str(b" other-child/parent=");
-            print_u64(other.child.admission_sequence());
-            print_str(b"/");
-            print_u64(other.parent.sequence());
-        }
-        print_str(b"\n");
+            }
+            Retry::Retained(stop) => stop,
+        };
         lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         lp.exit.stop_ssn = 0;
-        lp.exit.record(b"receive-page-boundary-retained");
+        lp.exit.record_receive_stop(ReceiveStopReceipt::PageBoundary {
+            child: blocker.child.admission_sequence(),
+            parent: blocker.parent.sequence(),
+            stop,
+        });
         return ControlFlow::Break(Turn::Exit);
     }
     // A rescan turn has no event: maintenance ends it with the turn's own receive.

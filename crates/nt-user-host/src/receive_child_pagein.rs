@@ -7,6 +7,8 @@
 //! entry into the held provider. A held Receive parent has no cancellation settlement, so a
 //! failed or uncertain page-in retains every owner and stops the root.
 
+use crate::receive_stop_receipt::PageInIdentityStop;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiveChildRootEvent {
     /// A timer or IRQ notification: no Call and no Reply.
@@ -22,7 +24,9 @@ pub enum ReceiveChildRootAction {
     /// Drive storage completion and the exact page-in row only.
     ServicePageIn,
     /// The page-in row owns the child's Reply; another delivery of its Call is not authority.
-    RefuseIdentity,
+    /// The receipt says whether the delivery came while reading or mapped, or after
+    /// `SettleFirst` left the Reply entered.
+    RefuseIdentity(PageInIdentityStop),
     /// Return the unexecuted Call and Reply to its own ingress row.
     DeferUnrelated,
     /// The child Reply, Call and held parent stay retained: the root waits for its next event
@@ -97,7 +101,8 @@ impl<C: Copy, K: Copy, P: Copy> ReceiveChildPageIn<C, K, P> {
             ReceiveChildRootEvent::SelectedChild if self.phase == Phase::ReplyEntered => {
                 ReceiveChildRootAction::SettleFirst
             }
-            ReceiveChildRootEvent::SelectedChild => ReceiveChildRootAction::RefuseIdentity,
+            ReceiveChildRootEvent::SelectedChild =>
+                ReceiveChildRootAction::RefuseIdentity(PageInIdentityStop::SelectedWhileOwned),
             ReceiveChildRootEvent::Unrelated => ReceiveChildRootAction::DeferUnrelated,
         }
     }

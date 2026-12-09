@@ -3,6 +3,7 @@
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use crate::*;
 use nt_component_suspension::{IngressExecutionOwner, ReceivedMessage, ReplyBindingObservation};
+use nt_user_host::receive_stop_receipt::{PageBoundaryStop, ReceiveRetention};
 use nt_user_host::root_handoff_readmission::{HandoffAdmissionGate, HandoffRefusal};
 
 // seL4 boot-cap slot for the executive's own TCB; used only as a live Reply-query probe.
@@ -14,9 +15,17 @@ pub(crate) enum ReceiveOutcome {
     /// The child and parent remain retained while another exact dispatch owns the page.
     PageBusy(runtime::ReceivePageBlocker),
     /// The current Reply remains owned after a refused or uncertain release.
-    RetainedFailure,
+    RetainedFailure(ReceiveRetention),
     /// A polling receive found no message (#382). Only a parked turn's poll yields it.
     Empty,
+}
+
+/// What the retained page-busy boundary retry found. It never polls, so it has no message.
+pub(crate) enum PageBusyRetry {
+    PageBusy(runtime::ReceivePageBlocker),
+    OuterBoundary(runtime::ReceiveSettlementBoundary),
+    /// The child, parent and Reply stay retained; the stop names why.
+    Retained(PageBoundaryStop),
 }
 
 pub(crate) enum HolderCallCapture {
@@ -76,25 +85,26 @@ pub(crate) unsafe fn receive_page_holder_call(
 /// release the old hosted Reply or issue another shared receive before the child is restored.
 pub(crate) unsafe fn retry_page_busy_boundary(
     key: runtime::ReceivePageBlocker,
-) -> ReceiveOutcome {
+) -> PageBusyRetry {
     if !owns_parked_receive_child(key) {
-        trace_page_busy_retry_refusal(parked_receive_child_refusal(key));
-        return ReceiveOutcome::RetainedFailure;
+        let refusal = parked_receive_child_refusal(key);
+        trace_page_busy_retry_refusal(refusal);
+        return PageBusyRetry::Retained(refusal);
     }
     match runtime::take_outer_boundary() {
-        Ok(Some(boundary)) => ReceiveOutcome::OuterBoundary(boundary),
-        Err(runtime::OuterBoundaryError::PageBusy(blocker)) => ReceiveOutcome::PageBusy(blocker),
+        Ok(Some(boundary)) => PageBusyRetry::OuterBoundary(boundary),
+        Err(runtime::OuterBoundaryError::PageBusy(blocker)) => PageBusyRetry::PageBusy(blocker),
         Err(runtime::OuterBoundaryError::Deferred(blocker)) => {
-            trace_page_busy_retry_refusal(b"deferred-holder-fence");
-            ReceiveOutcome::PageBusy(blocker)
+            print_str(b"[receive-page-busy-retry] refusal=deferred-holder-fence\n");
+            PageBusyRetry::PageBusy(blocker)
         }
         Ok(None) => {
-            trace_page_busy_retry_refusal(b"no-boundary");
-            ReceiveOutcome::RetainedFailure
+            trace_page_busy_retry_refusal(PageBoundaryStop::NoBoundary);
+            PageBusyRetry::Retained(PageBoundaryStop::NoBoundary)
         }
         Err(runtime::OuterBoundaryError::Refused(refusal)) => {
             trace_boundary_refusal("[receive-page-busy-retry] refusal=boundary-error", refusal);
-            ReceiveOutcome::RetainedFailure
+            PageBusyRetry::Retained(PageBoundaryStop::Boundary(refusal))
         }
     }
 }
@@ -110,24 +120,24 @@ fn trace_boundary_refusal(
     sel4_rt::print_record(record.bytes());
 }
 
-/// Which clause of the parked child's ownership failed (#675 site 39). Read-only.
-unsafe fn parked_receive_child_refusal(key: runtime::ReceivePageBlocker) -> &'static [u8] {
+/// Which clause of `owns_parked_receive_child` refused (#675 site 39). Read-only, and called
+/// only after that gate refused, so when the first two clauses hold the main slot is busy.
+unsafe fn parked_receive_child_refusal(key: runtime::ReceivePageBlocker) -> PageBoundaryStop {
     if !runtime::receive_child_pending_exact(key) {
-        b"child-not-exact"
+        PageBoundaryStop::ChildNotExact
     } else if !runtime::owns_hosted_reply(key.child.reply()) {
-        b"reply-not-owned"
-    } else if REPLY_MAIN_SLOT.load(Ordering::Relaxed) != 0 {
-        b"reply-main-slot-busy"
+        PageBoundaryStop::ReplyNotOwned
     } else {
-        b"owned"
+        PageBoundaryStop::ReplyMainSlotBusy
     }
 }
 
 /// `[receive-page-busy-retry] refusal=`: why a page-busy retry kept its child retained.
-fn trace_page_busy_retry_refusal(reason: &[u8]) {
-    print_str(b"[receive-page-busy-retry] refusal=");
-    print_str(reason);
-    print_str(b"\n");
+fn trace_page_busy_retry_refusal(refusal: PageBoundaryStop) {
+    use core::fmt::Write as _;
+    let mut record = nt_printf::record::RecordBuffer::<192>::new();
+    let _ = writeln!(record, "[receive-page-busy-retry] refusal={refusal:?}");
+    sel4_rt::print_record(record.bytes());
 }
 
 impl ReceiveOutcome {
@@ -142,7 +152,7 @@ impl ReceiveOutcome {
                 panic!("page-blocked receive requires the outer service boundary")
             }
             Self::Empty => panic!("only a parked turn's poll can find no message"),
-            Self::RetainedFailure => {
+            Self::RetainedFailure(_) => {
                 panic!("retained ingress requires the outer service boundary")
             }
         }
@@ -327,7 +337,7 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
     );
     if !(&*core::ptr::addr_of!(HANDOFF_GATE)).admits_unrelated_work() {
         print_str(b"[ingress-handoff] refused handoff still lacks proof; root stays excluded\n");
-        return ReceiveOutcome::RetainedFailure;
+        return ReceiveOutcome::RetainedFailure(ReceiveRetention::HandoffExcluded);
     }
     match runtime::take_outer_boundary() {
         Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
@@ -337,7 +347,7 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
             return ReceiveOutcome::PageBusy(blocker),
         Err(runtime::OuterBoundaryError::Refused(refusal)) => {
             trace_boundary_refusal("[ingress-receive-error] child settlement retained", refusal);
-            return ReceiveOutcome::RetainedFailure;
+            return ReceiveOutcome::RetainedFailure(ReceiveRetention::Boundary(refusal));
         }
     }
     if reply_cptr != 0 {
@@ -347,14 +357,15 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
                 // semantic dispatch has ended. Keep that Reply unavailable and offer a
                 // fresh slot to the next receive; never replay or replace its old Call.
                 if !crate::root_reply_park::quarantine_current_hosted_reply() {
-                    return ReceiveOutcome::RetainedFailure;
+                    return ReceiveOutcome::RetainedFailure(
+                        ReceiveRetention::ReleaseQuarantineRefused);
                 }
             }
         } else {
             if crate::spawn_hosts::query_component_reply_binding(ROOT_THREAD_CAP, reply_cptr)
                 != Ok(ReplyBindingObservation::Free)
             {
-                return ReceiveOutcome::RetainedFailure;
+                return ReceiveOutcome::RetainedFailure(ReceiveRetention::ReplyNotFree);
             }
         }
     }
@@ -368,7 +379,7 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
             Err(runtime::OuterBoundaryError::Refused(refusal)) => {
                 trace_boundary_refusal(
                     "[ingress-receive-error] child settlement retained", refusal);
-                return ReceiveOutcome::RetainedFailure;
+                return ReceiveOutcome::RetainedFailure(ReceiveRetention::Boundary(refusal));
             }
         }
         let mut import_outcome = HostedReplyImport::RefusedNoEffect;
@@ -397,11 +408,11 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
                 if readmit_after_refused_handoff(refusal, import_entry) {
                     continue;
                 }
-                return ReceiveOutcome::RetainedFailure;
+                return ReceiveOutcome::RetainedFailure(ReceiveRetention::HandoffRefused);
             }
         };
         if import_outcome == HostedReplyImport::Retained {
-            return ReceiveOutcome::RetainedFailure;
+            return ReceiveOutcome::RetainedFailure(ReceiveRetention::ImportRetained);
         }
         if let Some((_reply, message)) = delivered {
             return ReceiveOutcome::Message(materialize(message));
@@ -426,7 +437,7 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
                 print_u64(reply_cptr);
                 print_str(b"\n");
             }
-            return ReceiveOutcome::RetainedFailure;
+            return ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild);
         }
         // The snapshot journal owns the mounted volume through COMMIT and its terminal ACK.
         // Autonomous Calls stay retained and unadmitted while that ownership is live, while a
@@ -477,7 +488,7 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
                 // Receive/classification failed before a new Call was admitted to a handler.
                 // The receiver still owns any incomplete physical arrival; the outer loop
                 // must stop rather than replace it or make an uncertain effect again.
-                return ReceiveOutcome::RetainedFailure;
+                return ReceiveOutcome::RetainedFailure(ReceiveRetention::ReceiveError);
             }
         };
         match arrival {
@@ -550,7 +561,7 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool) 
         {
             return receive_waiting(0, blocking);
         }
-        return ReceiveOutcome::RetainedFailure;
+        return ReceiveOutcome::RetainedFailure(ReceiveRetention::UndeliveredReply);
     }
     receive_waiting(REPLY_MAIN_SLOT.load(Ordering::Relaxed), blocking)
 }

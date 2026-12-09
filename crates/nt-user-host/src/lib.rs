@@ -33,6 +33,7 @@ pub mod receive_child_barrier;
 pub mod receive_settlement_state;
 pub mod receive_boundary_refusal;
 pub mod receive_page_progress;
+pub mod receive_stop_receipt;
 pub mod receive_page_claim_owner;
 #[cfg(test)]
 mod receive_page_progress_tests;
