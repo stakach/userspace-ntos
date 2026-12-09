@@ -158,6 +158,15 @@ fn log_failure(stage: &[u8], status: u64) {
     sel4_rt::print_str(b"\n");
 }
 
+/// Name a refused fault by its first two message words before its stage receipt.
+fn log_fault_words(fault_ip: u64, fault_addr: u64) {
+    sel4_rt::print_str(b"[executor-fault-supervisor-probe] refused fault-ip=0x");
+    sel4_rt::print_hex(fault_ip);
+    sel4_rt::print_str(b" fault-addr=0x");
+    sel4_rt::print_hex(fault_addr);
+    sel4_rt::print_str(b"\n");
+}
+
 fn park_supervisor(endpoint: u64) -> ! {
     // Block without offering a Reply again. A duplicate event is never interpreted as a second
     // terminal; the owner retains all physical resources for later exact retirement.
@@ -206,7 +215,8 @@ extern "C" fn supervisor_entry(args: *const SupervisorEntryArgs) -> ! {
         park_supervisor(args.fault_endpoint)
     }
 
-    let (badge, info, exception_number): (u64, u64, u64);
+    // The fault message's first words: IP, then the faulting address for a VM fault.
+    let (badge, info, fault_ip, fault_addr, exception_number): (u64, u64, u64, u64, u64);
     unsafe {
         core::arch::asm!(
             "syscall",
@@ -215,8 +225,8 @@ extern "C" fn supervisor_entry(args: *const SupervisorEntryArgs) -> ! {
             in("r12") args.fault_reply,
             in("r13") 0u64,
             lateout("rsi") info,
-            lateout("r10") _,
-            lateout("r8") _,
+            lateout("r10") fault_ip,
+            lateout("r8") fault_addr,
             lateout("r9") _,
             lateout("r15") exception_number,
             lateout("rax") _,
@@ -232,6 +242,7 @@ extern "C" fn supervisor_entry(args: *const SupervisorEntryArgs) -> ! {
         refuse(args, b"outer-reply-binding", 0, false)
     }
     if info != FAULT_INFO || badge != 0 || exception_number != ILLEGAL_INSTRUCTION {
+        log_fault_words(fault_ip, fault_addr);
         refuse(args, b"fault-shape", info, true)
     }
     if unsafe { reply_binding::query(args.worker_tcb, args.fault_reply) }
