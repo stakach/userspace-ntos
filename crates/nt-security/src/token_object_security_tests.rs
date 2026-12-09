@@ -147,3 +147,60 @@ fn maximum_length_user_sids_still_fit_the_impersonation_dacl() {
     assert_eq!(aces[0].2, client.user);
     assert_eq!(aces[1].2, server.user);
 }
+
+fn token_open(descriptor: Option<&[u8]>, opener: &AccessToken, desired: u32) -> (u32, u32) {
+    let result = authorize_token_open(
+        &primary(opener),
+        descriptor,
+        desired,
+        ProcessorMode::UserMode,
+    )
+    .unwrap();
+    (result.status, result.granted_access)
+}
+
+#[test]
+fn a_token_open_is_checked_against_its_descriptor() {
+    let descriptor = assigned(&AccessToken::system(), None);
+    let user = AccessToken::user(3);
+    assert_eq!(
+        token_open(Some(&descriptor), &user, TOKEN_QUERY),
+        (STATUS_ACCESS_DENIED, 0)
+    );
+    assert_eq!(
+        token_open(
+            Some(&descriptor),
+            &AccessToken::system(),
+            crate::GENERIC_READ
+        ),
+        (0, TOKEN_READ)
+    );
+    // MAXIMUM_ALLOWED grants what the DACL allows: Administrators' read/execute plus owner rights.
+    assert_eq!(
+        token_open(Some(&descriptor), &AccessToken::admin(7), MAXIMUM_ALLOWED),
+        (0, TOKEN_READ | TOKEN_EXECUTE | crate::WRITE_DAC)
+    );
+}
+
+#[test]
+fn a_kernel_mode_token_open_is_not_access_checked() {
+    let descriptor = assigned(&AccessToken::system(), None);
+    let result = authorize_token_open(
+        &primary(&AccessToken::user(3)),
+        Some(&descriptor),
+        TOKEN_QUERY,
+        ProcessorMode::KernelMode,
+    )
+    .unwrap();
+    assert_eq!((result.status, result.granted_access), (0, TOKEN_QUERY));
+}
+
+#[test]
+fn an_uninserted_token_grants_the_mapped_request() {
+    let user = AccessToken::user(3);
+    assert_eq!(token_open(None, &user, TOKEN_QUERY), (0, TOKEN_QUERY));
+    assert_eq!(
+        token_open(None, &user, crate::GENERIC_READ),
+        (0, TOKEN_READ)
+    );
+}

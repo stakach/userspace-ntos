@@ -317,3 +317,86 @@ fn a_missing_descriptor_fails_only_when_it_is_needed() {
     let file: DuplicateSecurity<Result<&[u8], u32>> = DuplicateSecurity::File;
     assert!(matches!(file.transpose(), Ok(DuplicateSecurity::File)));
 }
+
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+
+fn system_token_descriptor() -> Vec<u8> {
+    crate::assign_token_security(
+        &primary(&AccessToken::system()),
+        None,
+        ProcessorMode::KernelMode,
+        &mut SecurityAssignmentAudit::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn token_target_access_is_token_mapped_whether_or_not_it_was_inserted() {
+    let descriptor = system_token_descriptor();
+    for security in [
+        DuplicateSecurity::Token(Some(descriptor.as_slice())),
+        DuplicateSecurity::Token(None),
+    ] {
+        assert_eq!(
+            duplicate_access(&security, TOKEN_QUERY, Some(GENERIC_READ)),
+            DuplicateAccess {
+                target: crate::TOKEN_READ,
+                widened: true,
+            }
+        );
+        // MAXIMUM_ALLOWED is outside the valid mask, as for every SeDefaultObjectMethod type.
+        assert_eq!(
+            duplicate_access(&security, TOKEN_QUERY, Some(MAXIMUM_ALLOWED | TOKEN_QUERY)),
+            DuplicateAccess {
+                target: TOKEN_QUERY,
+                widened: false,
+            }
+        );
+    }
+}
+
+#[test]
+fn a_widened_token_duplicate_checks_its_descriptor_and_an_uninserted_token_is_granted() {
+    let descriptor = system_token_descriptor();
+    let inserted = DuplicateSecurity::Token(Some(descriptor.as_slice()));
+    assert!(duplicate_widening_without_subject(&inserted, TOKEN_ADJUST_DEFAULT).is_none());
+    let user = with_debug(AccessToken::user(3));
+    assert_eq!(
+        widen(
+            &user,
+            inserted,
+            TOKEN_ADJUST_DEFAULT,
+            ProcessorMode::UserMode
+        ),
+        DENIED
+    );
+    assert_eq!(
+        widen(
+            &AccessToken::system(),
+            inserted,
+            TOKEN_ADJUST_DEFAULT,
+            ProcessorMode::UserMode
+        ),
+        (0, TOKEN_ADJUST_DEFAULT)
+    );
+
+    let uninserted = DuplicateSecurity::<&[u8]>::Token(None);
+    let result = duplicate_widening_without_subject(&uninserted, TOKEN_ADJUST_DEFAULT).unwrap();
+    assert_eq!(
+        (result.status, result.granted_access),
+        (0, TOKEN_ADJUST_DEFAULT)
+    );
+}
+
+#[test]
+fn a_failed_token_lookup_fails_only_when_needed_and_no_descriptor_is_not_a_failure() {
+    let missing: DuplicateSecurity<Result<&[u8], u32>> =
+        DuplicateSecurity::Token(Some(Err(0xC000_0008)));
+    assert_eq!(missing.transpose().unwrap_err(), 0xC000_0008);
+    let uninserted: DuplicateSecurity<Result<&[u8], u32>> = DuplicateSecurity::Token(None);
+    assert!(matches!(
+        uninserted.transpose(),
+        Ok(DuplicateSecurity::Token(None))
+    ));
+}
