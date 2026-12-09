@@ -1106,7 +1106,8 @@ impl ExecNtHandler {
             .initial_creation.borrow().as_ref().unwrap().bound;
         if !bound {
             if let Err(status) = self.pm.bind_reserved_handle(
-                handle_reservation, nt_process::HandleObject::Thread(tid), origin.desired_access,
+                handle_reservation, nt_process::HandleObject::Thread(tid),
+                nt_process::map_thread_access(origin.desired_access),
             ) { return cancel_creation(self, binding, status); }
             runtime(self, binding).expect("initial creation runtime retained")
                 .initial_creation.borrow_mut().as_mut().unwrap().bound = true;
