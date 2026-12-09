@@ -25,5 +25,5 @@ fn later_boot_batch_cannot_enter_before_retained_predecessor() {
     let redrive = &redrive[..redrive.find("unsafe fn pending_pnp_operation_redrive_all(").unwrap()];
     assert!(redrive.contains("table.get_exact(*predecessor)"));
     assert!(redrive.contains("PendingDriverStartOwner::Boot"));
-    assert!(redrive.contains("pending.batch.drive_after_completion_pump()"));
+    assert!(redrive.contains("pending.batch.drive_after_completion_pump(actions)"));
 }

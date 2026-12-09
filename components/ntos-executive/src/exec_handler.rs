@@ -4456,6 +4456,7 @@ impl ExecNtHandler {
             pending_pnp_operations,
             nt_driver_start::PendingOperationTable::with_capacity(4)
         );
+        write_field!(pnp_freeze, driver_starts.pnp_freeze);
         write_field!(pending_pnp_operation_transfer, None);
         write_field!(pending_synchronous_file_wait, None);
         write_field!(pending_file_cleanup_wait, None);
@@ -19572,7 +19573,7 @@ impl ExecNtHandler {
                 pdo, owner, request, status.raw() as u32,
             ),
         };
-        match start.drive() {
+        match start.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             RawPdoStartProgress::Awaiting => {
                 self.pnp_start_device_calls.mark_pending(request)
                     .expect("parked raw START request lost its synchronous owner");
@@ -19779,7 +19780,7 @@ impl ExecNtHandler {
             spec,
             HostedPnpStartOptions::demand_start(),
         );
-        match batch.drive() {
+        match batch.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             OwnedHostedPnpStartProgress::AwaitingCompletion => {
                 self.pnp_start_device_calls
                     .mark_pending(request)
@@ -19846,7 +19847,7 @@ impl ExecNtHandler {
         };
 
         let mut batch = OwnedHostedPnpRebalance::new(device_id, driver_id, ready_for_pnp, spec);
-        match batch.drive() {
+        match batch.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             OwnedHostedPnpRebalanceProgress::AwaitingCompletion => {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Rebalance(batch),
@@ -19928,7 +19929,7 @@ impl ExecNtHandler {
         };
 
         let mut removal = OwnedHostedPnpRemoval::new(device_id, kind);
-        match removal.drive() {
+        match removal.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             OwnedHostedPnpRemovalProgress::AwaitingCompletion => {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Removal(removal),

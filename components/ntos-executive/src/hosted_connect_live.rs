@@ -108,6 +108,7 @@ struct ConnectRowQuarantine {
     source_irp: u64,
     irp_id: Option<nt_io_manager::IrpId>,
     key: Option<nt_io_manager::detached_file_irp::ExternalFileIrpPumpKey>,
+    route: nt_component_suspension::peer_registry::PeerRoute,
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     reply: u64,
     cause: hosted_input_connect_dispatch::ConnectQuarantineCause,
@@ -135,6 +136,7 @@ fn note_connect_row_quarantined(
         source_irp: work.source.source_irp_address(),
         irp_id,
         key,
+        route: origin.route,
         dispatch: origin.dispatch,
         reply: origin.reply,
         cause,
@@ -805,9 +807,99 @@ pub(super) fn unsettled_suspended_connect_pump() -> bool {
     rows().iter().flatten().any(|work| work.port.phase().occupancy().owns_root())
 }
 
-/// Any CONNECT row still holds a pump, quarantined or not.
-pub(super) fn connect_pump_occupies() -> bool {
-    rows().iter().flatten().any(|work| work.port.phase().occupancy().occupies_lane())
+/// What one parked AddDevice parent meets in the CONNECT table (#382 S4f).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectOccupancy {
+    /// No row holds a pump.
+    Vacant,
+    /// A row holds a pump the root still drives: the parent waits for it to settle.
+    Live,
+    /// Every pump-holding row is quarantined: none of them ever settles.
+    Quarantined(QuarantinedConnect),
+}
+
+/// The quarantined row a parked AddDevice parent meets, and how the two were joined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct QuarantinedConnect {
+    pub(crate) row: usize,
+    /// The row's source origin is the parent's own Call: route, dispatch and Reply.
+    pub(crate) exact: bool,
+    pub(crate) cause: &'static [u8],
+}
+
+/// The parent's exact physical Call against each pump-holding row. A row the root still
+/// drives wins; among quarantined rows, the one whose source origin is the parent's own
+/// route, dispatch and Reply wins, else the first.
+pub(super) fn connect_occupancy_for(
+    parent: Option<component_scheduler::ChildWorkPhysicalIdentity>,
+) -> ConnectOccupancy {
+    let mut quarantined = None;
+    for (row, work) in rows().iter().enumerate() {
+        let Some(work) = work else { continue };
+        let occupancy = work.port.phase().occupancy();
+        if occupancy.owns_root() { return ConnectOccupancy::Live; }
+        if !occupancy.occupies_lane() { continue; }
+        let Some(witness) = work.quarantine else { return ConnectOccupancy::Live };
+        let exact = parent.is_some_and(|parent| parent.route == witness.route
+            && parent.dispatch == witness.dispatch && parent.reply_cap == witness.reply);
+        trace_connect_add_device_join(row, witness, parent, exact);
+        let candidate = QuarantinedConnect { row, exact, cause: witness.cause.name() };
+        match quarantined {
+            Some(QuarantinedConnect { exact: true, .. }) => {}
+            _ if exact || quarantined.is_none() => quarantined = Some(candidate),
+            _ => {}
+        }
+    }
+    quarantined.map_or(ConnectOccupancy::Vacant, ConnectOccupancy::Quarantined)
+}
+
+/// Both identities, once per (row, parent Reply) pair and bounded: whether a parked AddDevice
+/// parent's Call is the quarantined row's source origin (#382 S4f).
+fn trace_connect_add_device_join(
+    row: usize,
+    witness: ConnectRowQuarantine,
+    parent: Option<component_scheduler::ChildWorkPhysicalIdentity>,
+    exact: bool,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let key = (row as u64) << 48 ^ parent.map_or(0, |parent| parent.reply_cap);
+    if LAST.swap(key, Ordering::Relaxed) == key || COUNT.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    print_str(b"[connect-add-device-join] row=");
+    print_u64(row as u64);
+    print_str(if exact { b" join=exact" } else { b" join=any" });
+    print_str(b" row-route=");
+    print_hex64(witness.route.endpoint());
+    print_str(b"/");
+    print_hex64(witness.route.badge());
+    print_str(b" row-dispatch=");
+    print_dispatch(witness.dispatch);
+    print_str(b" row-reply=");
+    print_hex64(witness.reply);
+    match parent {
+        Some(parent) => {
+            print_str(b" parent-route=");
+            print_hex64(parent.route.endpoint());
+            print_str(b"/");
+            print_hex64(parent.route.badge());
+            print_str(b" parent-dispatch=");
+            print_dispatch(parent.dispatch);
+            print_str(b" parent-reply=");
+            print_hex64(parent.reply_cap);
+        }
+        None => print_str(b" parent=none"),
+    }
+    print_str(b"\n");
+}
+
+fn print_dispatch(dispatch: nt_component_suspension::LaneDispatchIdentity) {
+    print_u64(u64::from(dispatch.lane().index));
+    print_str(b"/");
+    print_u64(dispatch.lane().generation);
+    print_str(b"/");
+    print_u64(dispatch.epoch());
 }
 
 /// A quarantined CONNECT pump holds this exact port lane for good: no new entry may use it.

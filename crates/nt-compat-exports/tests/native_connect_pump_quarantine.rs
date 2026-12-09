@@ -463,7 +463,30 @@ fn connect_rows_source() -> String {
          pub struct Port {{ pub phase: PortConnectPhase }}\n\
          impl Port {{ pub fn phase(&self) -> PortConnectPhase {{ self.phase }} }}\n\
          pub struct Work {{ pub port: Port, pub port_storage_instance: usize,\n\
-         pub port_storage_domain: HostedDomainIdentity }}\n\
+         pub port_storage_domain: HostedDomainIdentity,\n\
+         pub quarantine: Option<ConnectRowQuarantine> }}\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct ConnectRowQuarantine {{ pub route: PeerRoute, pub dispatch: Dispatch,\n\
+         pub reply: u64, pub cause: dispatch::ConnectQuarantineCause }}\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct PeerRoute(pub u64);\n\
+         impl PeerRoute {{ pub fn endpoint(self) -> u64 {{ self.0 }} pub fn badge(self) -> u64 {{ 0 }} }}\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct Lane {{ pub index: u32, pub generation: u64 }}\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct Dispatch(pub u64);\n\
+         impl Dispatch {{ pub fn lane(self) -> Lane {{ Lane {{ index: 0, generation: 0 }} }}\n\
+         pub fn epoch(self) -> u64 {{ self.0 }} }}\n\
+         pub mod nt_component_suspension {{ pub type LaneDispatchIdentity = super::Dispatch; }}\n\
+         pub mod component_scheduler {{\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub struct ChildWorkPhysicalIdentity {{ pub route: super::PeerRoute,\n\
+         pub dispatch: super::Dispatch, pub reply_cap: u64 }} }}\n\
+         use std::sync::atomic::{{AtomicU64, Ordering}};\n\
+         pub static TRACE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());\n\
+         fn print_str(bytes: &[u8]) {{ TRACE.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap()) }}\n\
+         fn print_u64(value: u64) {{ print_str(value.to_string().as_bytes()) }}\n\
+         fn print_hex64(value: u64) {{ print_str(format!(\"{{value:#x}}\").as_bytes()) }}\n\
          pub static mut WORK: Vec<Option<Box<Work>>> = Vec::new();\n\
          pub fn rows() -> &'static mut Vec<Option<Box<Work>>> {{\n\
          unsafe {{ &mut *std::ptr::addr_of_mut!(WORK) }} }}\n\
@@ -479,7 +502,19 @@ const IRP: nt_io_manager::IrpId = nt_io_manager::IrpId(7);
 const KEY: ExternalFileIrpPumpKey = ExternalFileIrpPumpKey(9);
 fn row(phase: PortConnectPhase, instance: usize, domain: u64) -> Option<Box<Work>> {
     Some(Box::new(Work { port: Port { phase }, port_storage_instance: instance,
-        port_storage_domain: HostedDomainIdentity(domain) }))
+        port_storage_domain: HostedDomainIdentity(domain),
+        quarantine: matches!(phase, PortConnectPhase::PumpQuarantined(_)).then(|| witness(1, 2, 3)) }))
+}
+fn witness(route: u64, dispatch: u64, reply: u64) -> ConnectRowQuarantine {
+    ConnectRowQuarantine { route: PeerRoute(route), dispatch: Dispatch(dispatch), reply,
+        cause: ConnectQuarantineCause::FileRowQuarantined }
+}
+fn parent(route: u64, dispatch: u64, reply: u64) -> component_scheduler::ChildWorkPhysicalIdentity {
+    component_scheduler::ChildWorkPhysicalIdentity {
+        route: PeerRoute(route), dispatch: Dispatch(dispatch), reply_cap: reply }
+}
+fn occupies() -> bool {
+    connect_occupancy_for(None) != ConnectOccupancy::Vacant
 }
 fn quarantined() -> PortConnectPhase {
     PortConnectPhase::PumpQuarantined(ConnectQuarantineCause::FileRowQuarantined)
@@ -495,16 +530,51 @@ fn a_lone_quarantined_connect_row_leaves_the_root_settled() {
 #[test]
 fn a_quarantined_connect_row_still_occupies_and_fences_only_its_exact_port_lane() {
     *rows() = vec![row(quarantined(), 4, 40)];
-    assert!(connect_pump_occupies(), "AddDevice still waits on the occupied row");
+    assert!(occupies(), "AddDevice still waits on the occupied row");
     assert!(port_lane_quarantined(4, HostedDomainIdentity(40)));
     assert!(!port_lane_quarantined(4, HostedDomainIdentity(41)), "exact domain only");
     assert!(!port_lane_quarantined(5, HostedDomainIdentity(40)), "exact lane only");
     *rows() = vec![row(PortConnectPhase::PumpSuspended(IRP, KEY), 4, 40)];
-    assert!(connect_pump_occupies());
+    assert!(occupies());
     assert!(!port_lane_quarantined(4, HostedDomainIdentity(40)),
         "a drivable pump owns the root instead of fencing its lane");
     *rows() = vec![row(PortConnectPhase::AwaitingCompletion(IRP), 4, 40)];
-    assert!(!connect_pump_occupies());
+    assert!(!occupies());
+}
+
+#[test]
+fn a_parked_parent_joins_a_quarantined_row_by_its_exact_call() {
+    *rows() = vec![row(quarantined(), 4, 40)];
+    let quarantined_join = |exact| ConnectOccupancy::Quarantined(QuarantinedConnect {
+        row: 0, exact, cause: b"file-row-quarantined" });
+    assert_eq!(connect_occupancy_for(Some(parent(1, 2, 3))), quarantined_join(true));
+    for other in [parent(9, 2, 3), parent(1, 9, 3), parent(1, 2, 9)] {
+        assert_eq!(connect_occupancy_for(Some(other)), quarantined_join(false),
+            "route, dispatch and Reply must all match");
+    }
+    assert_eq!(connect_occupancy_for(None), quarantined_join(false));
+}
+
+#[test]
+fn the_exact_quarantined_row_wins_and_a_drivable_row_wins_over_all() {
+    let mut other = row(quarantined(), 5, 50);
+    other.as_mut().unwrap().quarantine = Some(witness(7, 8, 9));
+    *rows() = vec![row(quarantined(), 4, 40), None, other];
+    assert_eq!(connect_occupancy_for(Some(parent(7, 8, 9))),
+        ConnectOccupancy::Quarantined(QuarantinedConnect {
+            row: 2, exact: true, cause: b"file-row-quarantined" }));
+    rows().push(row(PortConnectPhase::PumpSuspended(IRP, KEY), 6, 60));
+    assert_eq!(connect_occupancy_for(Some(parent(7, 8, 9))), ConnectOccupancy::Live);
+}
+
+#[test]
+fn the_join_receipt_prints_both_identities_once_per_pair() {
+    TRACE.lock().unwrap().clear();
+    *rows() = vec![row(quarantined(), 4, 40)];
+    for _ in 0..3 { connect_occupancy_for(Some(parent(1, 2, 3))); }
+    let trace = TRACE.lock().unwrap().clone();
+    assert_eq!(trace.matches("[connect-add-device-join] row=0 join=exact").count(), 1, "{trace}");
+    assert!(trace.contains("row-reply=0x3") && trace.contains("parent-reply=0x3"), "{trace}");
 }
 
 #[test]
@@ -568,9 +638,8 @@ fn a_quarantined_connect_row_is_progress_and_fences_only_its_port_lane() {
 
     const PNP: &str = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
     assert_eq!(
-        PNP.matches("driver_launch::connect_pump_occupies()")
-            .count(),
-        3,
+        PNP.matches("!= driver_launch::ConnectOccupancy::Vacant").count(),
+        4,
         "AddDevice keeps waiting on every occupied CONNECT row, quarantined or not"
     );
     assert!(!PNP.contains("unsettled_suspended_connect_pump"));

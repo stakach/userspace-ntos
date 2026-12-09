@@ -153,6 +153,11 @@ impl UpperFilterAttachContinuation {
         self.pump()?.physical_identity()
     }
 
+    /// What this parent's exact physical Call meets in the CONNECT table (#382 S4f).
+    pub(crate) fn connect_occupancy(&self) -> hosted_connect_live::ConnectOccupancy {
+        hosted_connect_live::connect_occupancy_for(self.physical_identity())
+    }
+
     pub(crate) fn record_child_step(
         &mut self,
         step: crate::service_sec_image::NestedChildStep,
