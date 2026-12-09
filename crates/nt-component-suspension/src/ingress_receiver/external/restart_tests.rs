@@ -206,3 +206,46 @@ fn reply_or_stop_entry_prevents_context_restart() {
             .is_err());
     }
 }
+
+/// #727 F1: a definite context restart settles the Call's dependent work as Restarted, so a
+/// held Receive parent can be restored after the child's exception delivery.
+#[test]
+fn a_restarted_call_issues_a_restarted_settlement_for_its_exact_admission() {
+    let (lanes, mut receiver, mut pool) = fixture(true);
+    let mut pending = Some(
+        pool.retain_external(&mut receiver, &lanes, 10, spare_free, bound)
+            .unwrap(),
+    );
+    let admission = pending.as_ref().unwrap().admission_key();
+    pending
+        .as_mut()
+        .unwrap()
+        .restart_owned(bound, |_| Restart::Acknowledged)
+        .unwrap();
+    let (ready, message, settlement) = receiver
+        .finish_restarted_external_with_settlement(&mut pending, free)
+        .unwrap();
+    assert!(ready.is_ready());
+    assert_eq!(message.word(4), Some(55));
+    assert_eq!(settlement.admission_key(), admission);
+    assert_eq!(settlement.outcome(), crate::ExternalSettlementOutcome::Restarted);
+}
+
+/// A positive Reply ACK still settles as Acknowledged.
+#[test]
+fn an_acknowledged_call_issues_an_acknowledged_settlement() {
+    let (lanes, mut receiver, mut pool) = fixture(true);
+    let mut pending = Some(
+        pool.retain_external(&mut receiver, &lanes, 10, spare_free, bound)
+            .unwrap(),
+    );
+    pending
+        .as_mut()
+        .unwrap()
+        .reply_owned(bound, |_| IngressReplyObservation::Acknowledged)
+        .unwrap();
+    let (_ready, _message, settlement) = receiver
+        .finish_external_with_settlement(&mut pending, free)
+        .unwrap();
+    assert_eq!(settlement.outcome(), crate::ExternalSettlementOutcome::Acknowledged);
+}
