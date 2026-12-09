@@ -2781,7 +2781,7 @@ pub(crate) unsafe fn child_ack_row(
             Some(Completion::Restarted | Completion::Cancelled) => ChildAckCompletion::Ended,
         },
         settlement_rejected: row.receive_settlement.as_ref()
-            .is_some_and(|receive| receive.rejected.is_some()),
+            .is_some_and(|receive| receive.state.is_rejected()),
     })
 }
 
