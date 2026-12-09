@@ -635,7 +635,7 @@ impl NestedWaitTransfer {
 use crate::retained_admissions::RetainedWaitAdmission;
 #[path = "service_callback_wait_retention.rs"]
 mod callback_wait_retention;
-use callback_wait_retention::{admit_callback_wait, CallbackWait, RetainedCallbackWait};
+use callback_wait_retention::{admit_callback_wait, RetainedCallbackWait};
 
 const COMPONENT_SUSPENSION_MAX_DEPTH: usize = 64;
 const COMPONENT_EXECUTION_LANE_CAPACITY: usize = 256;
@@ -4590,68 +4590,15 @@ unsafe fn drain_deferred_user_callback_returns(
                         action = nt_user_callback::CompletedCallbackAction::RestartUnchanged;
                     }
                 }
-                win32k_glue::CompletedUserCallback::ProviderWaitSuspended {
-                    pending,
-                    callback_token,
-                    callback_context,
-                } => {
-                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
-                        wait: CallbackWait::Provider(pending),
-                        reply_cap: deferred.reply_cap,
-                        transfer: ComponentCallbackTransfer {
-                            token: callback_token,
-                            context: callback_context,
-                        },
-                        destination: HostedContinuationDestination::Win32k,
-                    }) { continue; }
-                    retained_reply = true;
-                }
-                win32k_glue::CompletedUserCallback::LpcWaitSuspended {
-                    pending,
-                    callback_token,
-                    callback_context,
-                } => {
-                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
-                        wait: CallbackWait::Lpc(pending),
-                        reply_cap: deferred.reply_cap,
-                        transfer: ComponentCallbackTransfer {
-                            token: callback_token,
-                            context: callback_context,
-                        },
-                        destination: HostedContinuationDestination::Win32k,
-                    }) { continue; }
-                    retained_reply = true;
-                }
-                win32k_glue::CompletedUserCallback::ReceiveSuspended {
-                    pending,
-                    callback_token,
-                    callback_context,
-                } => {
-                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
-                        wait: CallbackWait::Receive(pending),
-                        reply_cap: deferred.reply_cap,
-                        transfer: ComponentCallbackTransfer {
-                            token: callback_token,
-                            context: callback_context,
-                        },
-                        destination: HostedContinuationDestination::Win32k,
-                    }) { continue; }
-                    retained_reply = true;
-                }
-                win32k_glue::CompletedUserCallback::ServiceWaitSuspended {
-                    pending,
-                    callback_token,
-                    callback_context,
-                } => {
-                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, RetainedCallbackWait {
-                        wait: CallbackWait::Service(pending),
-                        reply_cap: deferred.reply_cap,
-                        transfer: ComponentCallbackTransfer {
-                            token: callback_token,
-                            context: callback_context,
-                        },
-                        destination: HostedContinuationDestination::Win32k,
-                    }) { continue; }
+                win32k_glue::CompletedUserCallback::ProviderWaitSuspended { .. }
+                | win32k_glue::CompletedUserCallback::LpcWaitSuspended { .. }
+                | win32k_glue::CompletedUserCallback::ReceiveSuspended { .. }
+                | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {
+                    let wait = RetainedCallbackWait::suspended(completion, deferred.reply_cap)
+                        .expect("a suspended callback completion is a wait");
+                    if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, wait) {
+                        continue;
+                    }
                     retained_reply = true;
                 }
             }
