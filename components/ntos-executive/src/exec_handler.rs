@@ -290,6 +290,9 @@ mod session_namespace;
 #[path = "exec_namespace_security.rs"]
 mod namespace_security;
 
+#[path = "exec_debug_object.rs"]
+mod debug_object;
+
 #[path = "exec_named_data_sections.rs"]
 pub(crate) mod named_data_sections;
 
@@ -16357,6 +16360,7 @@ impl ExecNtHandler {
         handle: u64,
         information_class: u32,
         information_length: usize,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<([u8; 0x60], usize, Option<nt_process::Handle>), u32> {
         let caller_pid = self
             .pm_pid_for_pi(self.pi)
@@ -16555,10 +16559,15 @@ impl ExecNtHandler {
                 let Some(object) = self.pm.process_debug_port(pid) else {
                     return Err(nt_process::dbgk::STATUS_PORT_NOT_SET);
                 };
+                // DbgkOpenProcessDebugPort: ObOpenObjectByPointer(MAXIMUM_ALLOWED) at
+                // PreviousMode, so the port's descriptor decides the handle's access.
+                const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+                let granted =
+                    self.authorize_debug_object_open(object, MAXIMUM_ALLOWED, previous_mode, &[])?;
                 let debug_handle = self.insert_process_handle(
                     caller_pid,
                     nt_process::HandleObject::DebugObject(object),
-                    nt_process::dbgk::DEBUG_OBJECT_ALL_ACCESS,
+                    granted,
                 )?;
                 published_handle = Some(debug_handle);
                 put_u64(&mut output, 0, debug_handle as u64);
@@ -16648,6 +16657,7 @@ impl ExecNtHandler {
         information: u64,
         information_length: u32,
         return_length: u64,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         if information_class == 27 || information_class == 43 {
             return self.nt_query_process_image_name(
@@ -16678,7 +16688,12 @@ impl ExecNtHandler {
         }
 
         let mut status =
-            match self.query_process_information_captured(handle, information_class, expected) {
+            match self.query_process_information_captured(
+                handle,
+                information_class,
+                expected,
+                previous_mode,
+            ) {
                 Ok((output, length, published_handle)) => {
                     if self.xas_try_write_buf(information, &output[..length]) {
                         0
@@ -17469,6 +17484,9 @@ impl ExecNtHandler {
         }
         if let nt_process::HandleObject::Job(id) = object {
             return self.job_namespace_index(id);
+        }
+        if let nt_process::HandleObject::DebugObject(object) = object {
+            return self.debug_object_namespace_index(object);
         }
         if let nt_process::HandleObject::Section(section) = object {
             // A named Section's directory entry carries the Section's identity.
@@ -21320,7 +21338,7 @@ impl ExecNtHandler {
                     // `DbgkpMarkProcessPeb(Process, FALSE)` for every debuggee this object still
                     // holds — done BEFORE the detach, while the attachment is still resolvable.
                     unsafe { self.dbgk_clear_peb_marks_for_object(object) };
-                    self.pm.destroy_debug_object(object);
+                    self.close_last_debug_object_handle(object);
                 }
             }
             nt_process::HandleObject::Job(object) => {
@@ -31941,20 +31959,11 @@ impl ExecNtHandler {
         target: &[u8],
         permanent: bool,
     ) -> Option<usize> {
-        let (parent_path, leaf) = match path.iter().rposition(|&c| c == b'\\') {
-            Some(p) => (&path[..p], &path[p + 1..]),
-            None => (&[][..], path),
+        let leaf = match path.iter().rposition(|&c| c == b'\\') {
+            Some(p) => &path[p + 1..],
+            None => path,
         };
-        let parent = if parent_path.iter().all(|&c| c == b'\\') {
-            // No real parent component: root if the path was absolute, else the supplied root.
-            if path.first() == Some(&b'\\') {
-                0
-            } else {
-                root_idx
-            }
-        } else {
-            self.obj_resolve(parent_path, root_idx)?
-        };
+        let parent = self.obj_parent(path, root_idx)?;
         if self.obj_ns.get(parent)?.kind != 0 {
             return None;
         }
@@ -31962,6 +31971,24 @@ impl ExecNtHandler {
             return Some(parent);
         }
         self.obj_insert(parent, leaf, kind, target, permanent)
+    }
+
+    /// The namespace entry `path` under `root_idx` names its parent: the root for a path without
+    /// a real parent component, otherwise the resolved parent path.
+    pub(crate) fn obj_parent(&self, path: &[u8], root_idx: usize) -> Option<usize> {
+        let parent_path = match path.iter().rposition(|&c| c == b'\\') {
+            Some(p) => &path[..p],
+            None => &[][..],
+        };
+        if parent_path.iter().all(|&c| c == b'\\') {
+            // No real parent component: root if the path was absolute, else the supplied root.
+            return Some(if path.first() == Some(&b'\\') {
+                0
+            } else {
+                root_idx
+            });
+        }
+        self.obj_resolve(parent_path, root_idx)
     }
     /// Resolve a full NT key path to its borrowed REGF key. Namespace aliases come only from the
     /// generation-specific identity already stored on the matching mutable hive mount.
@@ -34877,6 +34904,7 @@ impl ExecNtHandler {
                     args[2],
                     nt_ulong_arg(args[3]),
                     args[4],
+                    ctx.previous_mode,
                 )
             },
             // NtProtectVirtualMemory(Process, *Base, *Size, NewProtect, *OldProtect[arg5]=args[4]).
@@ -42673,50 +42701,7 @@ impl ExecNtHandler {
 
             // NtCreateDebugObject(*DebugHandle[R10]=args[0], DesiredAccess, *OA[R8]=args[2], Flags).
             NativeService::NtCreateDebugObject => unsafe {
-                let out = args[0];
-                if out == 0 {
-                    return 0xC000_0005; // STATUS_ACCESS_VIOLATION
-                }
-                if out & 7 != 0 {
-                    return 0x8000_0002; // STATUS_DATATYPE_MISALIGNMENT
-                }
-                if !self.probe_event_output(out, 8) {
-                    return 0xC000_0005;
-                }
-                let Some(pid) = self.pm_pid_for_pi(self.pi) else {
-                    return nt_process::STATUS_INVALID_HANDLE;
-                };
-                let flags = nt_ulong_arg(args[3]);
-                let object = match self.pm.create_debug_object(flags) {
-                    Ok(object) => object,
-                    Err(status) => return status,
-                };
-                // DebugObject->EventsPresent: a REAL notification dispatcher object. This is an
-                // internal dispatcher event, not an object-manager namespace entry, because no user
-                // handle or named-open path exists for this KEVENT.
-                let Some(index) = self.obj_create_internal_dispatcher_event(false, false) else {
-                    self.pm.destroy_debug_object(object);
-                    return 0xC000_009A; // STATUS_INSUFFICIENT_RESOURCES
-                };
-                if let Some(o) = self.pm.debug_object_mut(object) {
-                    o.host_event = index + 1;
-                }
-                let access = nt_process::dbgk::map_debug_object_access(nt_ulong_arg(args[1]));
-                let Ok(handle) = self.insert_process_handle(
-                    pid,
-                    nt_process::HandleObject::DebugObject(object),
-                    access,
-                ) else {
-                    self.pm.destroy_debug_object(object);
-                    return 0xC000_009A; // STATUS_INSUFFICIENT_RESOURCES
-                };
-                if !self.xas_write_u64(out, handle as u64) {
-                    let _ = self.pm.close_handle(pid, handle);
-                    self.pm.destroy_debug_object(object);
-                    return 0xC000_0005;
-                }
-                DBGK_OBJECTS_CREATED.fetch_add(1, Ordering::Relaxed);
-                0
+                self.nt_create_debug_object(args, ctx.previous_mode)
             },
 
             // NtDebugActiveProcess(ProcessHandle[R10]=args[0], DebugHandle=args[1]).

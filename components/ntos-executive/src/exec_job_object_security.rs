@@ -23,7 +23,10 @@ impl ExecNtHandler {
         };
         let parent = match named {
             Some((root, path)) => {
-                let index = self.named_job_parent(root, path)?;
+                const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
+                let index = self
+                    .obj_parent(path, root)
+                    .ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
                 Some(self.directory_security_descriptor(index)?.to_vec())
             }
             None => None,
@@ -61,23 +64,5 @@ impl ExecNtHandler {
             result.status,
         );
         Err(result.status)
-    }
-
-    /// The directory a job named `path` under `root` is inserted into.
-    fn named_job_parent(&self, root: usize, path: &[u8]) -> Result<usize, u32> {
-        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
-        let parent = match path.iter().rposition(|&byte| byte == b'\\') {
-            Some(position) => &path[..position],
-            None => &[][..],
-        };
-        if parent.iter().all(|&byte| byte == b'\\') {
-            return Ok(if path.first() == Some(&b'\\') {
-                0
-            } else {
-                root
-            });
-        }
-        self.obj_resolve(parent, root)
-            .ok_or(STATUS_OBJECT_PATH_NOT_FOUND)
     }
 }

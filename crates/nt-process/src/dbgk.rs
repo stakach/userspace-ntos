@@ -606,6 +606,8 @@ pub struct DebugObject {
     /// machinery serves the debugger's block). `0` = no host object bound; the pure model's
     /// [`events_present`](Self::events_present) remains authoritative either way.
     pub host_event: u64,
+    /// The descriptor `ObInsertObject` assigned; `None` until it is inserted.
+    security: Option<Vec<u8>>,
 }
 
 impl DebugObject {
@@ -622,6 +624,7 @@ impl DebugObject {
             events: Vec::new(),
             event_limit: usize::MAX,
             host_event: 0,
+            security: None,
         }
     }
 
@@ -636,6 +639,7 @@ impl DebugObject {
         self.events_present = false;
         self.events.clear();
         self.host_event = 0;
+        self.security = None;
     }
 
     /// Construct a `DEBUG_OBJECT` whose event queue has already been charged/reserved by the host.
@@ -715,6 +719,16 @@ impl DebugObject {
                 self.set_kill_process_on_exit(kill)
             }
         }
+    }
+
+    /// Install the descriptor `ObInsertObject` assigned, before any handle or name publishes it.
+    pub fn insert_security(&mut self, descriptor: Vec<u8>) {
+        self.security = Some(descriptor);
+    }
+
+    /// The assigned descriptor, for the access check of an open.
+    pub fn security(&self) -> Option<&[u8]> {
+        self.security.as_deref()
     }
 
     /// `DbgkpCloseObject` — the debugger handle went away; no further events may be queued.
