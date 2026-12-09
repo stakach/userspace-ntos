@@ -304,6 +304,7 @@ pub(crate) mod image_process_create;
 
 #[path = "exec_duplicate_object.rs"]
 mod duplicate_object;
+pub(crate) use duplicate_object::print_duplicate_widened_census;
 #[path = "exec_ps_object_security.rs"]
 mod ps_object_security;
 
@@ -632,7 +633,6 @@ static NAMED_PIPE_IO_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static SETUP_SCM_PIPE_TRACE_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SETUP_SCM_PIPE_LAST_TERMINAL_IRP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NT_QUERY_INFORMATION_FILE_NPFS_TRACE_N: AtomicU64 = AtomicU64::new(0);
-static CSR_DUPLICATE_CLIENT_SOURCE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static SCM_WORKER_READ_IO_TRACE_N: [AtomicU64; TP_WORKER_SLOT_COUNT] =
     [const { AtomicU64::new(0) }; TP_WORKER_SLOT_COUNT];
 static SCM_WORKER_FLUSH_IO_TRACE_N: [AtomicU64; TP_WORKER_SLOT_COUNT] =
@@ -4397,7 +4397,6 @@ impl ExecNtHandler {
         write_field!(current_service_number, 0);
         write_field!(current_native_call_transport, false);
         write_field!(current_user_memory, SyscallUserMemory::CurrentProcess);
-        write_field!(current_server_client_pid, 0);
         write_field!(active_synchronous_file_retry, None);
         write_field!(routed_input_pagein, None);
         write_field!(current_file_transfer_parameters, None);
@@ -9342,7 +9341,6 @@ impl ExecNtHandler {
         let _ = self
             .thread_runtime
             .set_lpc_server_context(self.current_badge, port, process);
-        self.current_server_client_pid = process;
     }
 
     pub(crate) fn hosted_thread_teb_for_badge(&self, badge: u64) -> Option<u64> {
@@ -33347,7 +33345,7 @@ impl ExecNtHandler {
                 self.nt_set_information_job_object(args)
             },
             NativeService::NtTerminateJobObject => self.nt_terminate_job_object(args),
-            NativeService::NtDuplicateObject => self.nt_duplicate_object(args),
+            NativeService::NtDuplicateObject => self.nt_duplicate_object(args, ctx.previous_mode),
             // One executive-lifetime table is shared across every hosted process. Add increments a
             // duplicate's reference count, Find does not, and Delete decrements/frees at zero.
             NativeService::NtAddAtom | NativeService::NtFindAtom => unsafe {

@@ -1035,8 +1035,6 @@ pub(super) unsafe fn syscall(
     nt_handler.current_native_call_transport = native_call_transport;
     nt_handler.routed_input_pagein = None;
     nt_handler.current_user_memory = SyscallUserMemory::CurrentProcess;
-    nt_handler.current_server_client_pid =
-        nt_handler.hosted_thread_lpc_client_process(lp.msg.badge);
     assert!(nt_handler.current_synchronous_file.is_none(),
         "previous syscall retained acquired File Busy");
     assert!(nt_handler.current_file_transfer_event.is_none(),

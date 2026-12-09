@@ -133,11 +133,11 @@ pub fn authorize_thread_object_open(
 
 /// `ObDuplicateObject`'s re-check of a widened duplicate, as the calling thread's subject. The
 /// subject capture is always released.
-pub fn authorize_duplicate_object_widening(
+pub fn authorize_duplicate_object_widening<D: AsRef<[u8]>>(
     pm: &ProcessManager,
     tokens: &mut TokenStore,
     caller: NativeHandleCaller,
-    security: &nt_security::DuplicateSecurity<'_>,
+    security: &nt_security::DuplicateSecurity<D>,
     target_access: u32,
 ) -> Result<AccessCheckResult, u32> {
     authorize_open(pm, tokens, caller, |subject, mode| {

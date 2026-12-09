@@ -281,7 +281,7 @@ fn a_widened_duplicate_is_checked_as_the_calling_subject() {
     let system_token = f.pm.process_primary_token(f.system).unwrap();
     let before = references(&f.tokens, &[system_token, f.user_token]);
     let descriptor = f.pm.process_security(f.user).unwrap().to_vec();
-    let process = nt_security::DuplicateSecurity::Process(&descriptor);
+    let process = nt_security::DuplicateSecurity::Process(descriptor.as_slice());
     let user_mode = nt_types::AccessMode::UserMode;
 
     // SYSTEM is granted by the descriptor's SYSTEM ACE.

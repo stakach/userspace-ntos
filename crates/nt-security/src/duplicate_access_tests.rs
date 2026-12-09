@@ -68,7 +68,7 @@ fn system_created_named(
 
 fn widen(
     token: &AccessToken,
-    security: DuplicateSecurity<'_>,
+    security: DuplicateSecurity<&[u8]>,
     target: u32,
     mode: ProcessorMode,
 ) -> (u32, u32) {
@@ -79,7 +79,7 @@ fn widen(
 #[test]
 fn process_target_access_is_generic_mapped_and_limited_to_the_valid_mask() {
     let descriptor = system_created(assign_process_security);
-    let process = DuplicateSecurity::Process(&descriptor);
+    let process = DuplicateSecurity::Process(descriptor.as_slice());
     let query = PROCESS_QUERY_INFORMATION;
     // RtlMapGenericMask through the type mapping, then ValidAccessMask | ACCESS_SYSTEM_SECURITY.
     let read = PROCESS_GENERIC_MAPPING.generic_read;
@@ -119,7 +119,7 @@ fn process_target_access_is_generic_mapped_and_limited_to_the_valid_mask() {
 fn same_access_keeps_the_source_access_and_never_widens() {
     let descriptor = system_created(assign_thread_security);
     for security in [
-        DuplicateSecurity::Thread(&descriptor),
+        DuplicateSecurity::Thread(descriptor.as_slice()),
         DuplicateSecurity::File,
         DuplicateSecurity::Key,
         DuplicateSecurity::Unassessed,
@@ -136,7 +136,7 @@ fn same_access_keeps_the_source_access_and_never_widens() {
 
 #[test]
 fn file_and_key_widening_compares_mapped_rights_but_stores_the_request() {
-    let file = DuplicateSecurity::File;
+    let file = DuplicateSecurity::<&[u8]>::File;
     // A File handle may hold raw generic bits; FILE_READ_DATA is inside GENERIC_READ.
     let source = GENERIC_READ | SYNCHRONIZE;
     assert_eq!(
@@ -162,7 +162,11 @@ fn file_and_key_widening_compares_mapped_rights_but_stores_the_request() {
     );
     let key_read = KEY_GENERIC_MAPPING.generic_read;
     assert_eq!(
-        duplicate_access(&DuplicateSecurity::Key, key_read, Some(GENERIC_READ)),
+        duplicate_access(
+            &DuplicateSecurity::<&[u8]>::Key,
+            key_read,
+            Some(GENERIC_READ)
+        ),
         DuplicateAccess {
             target: GENERIC_READ,
             widened: false,
@@ -172,7 +176,7 @@ fn file_and_key_widening_compares_mapped_rights_but_stores_the_request() {
 
 #[test]
 fn unassessed_types_keep_the_raw_request_and_report_widening() {
-    let unassessed = DuplicateSecurity::Unassessed;
+    let unassessed = DuplicateSecurity::<&[u8]>::Unassessed;
     assert_eq!(
         duplicate_access(&unassessed, 1, Some(3)),
         DuplicateAccess {
@@ -194,7 +198,7 @@ fn widened_process_and_thread_duplicates_check_the_descriptor_without_a_debug_by
     // ObCheckObjectAccess is a plain SeAccessCheck: SeDebugPrivilege is a PsOpen* bypass only.
     let admin = with_debug(AccessToken::admin(7));
     let process = system_created(assign_process_security);
-    let process = DuplicateSecurity::Process(&process);
+    let process = DuplicateSecurity::Process(process.as_slice());
     let mode = ProcessorMode::UserMode;
     let read = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
     assert_eq!(widen(&admin, process, read, mode), (0, read));
@@ -214,7 +218,7 @@ fn widened_process_and_thread_duplicates_check_the_descriptor_without_a_debug_by
     );
 
     let thread = system_created(assign_thread_security);
-    let thread = DuplicateSecurity::Thread(&thread);
+    let thread = DuplicateSecurity::Thread(thread.as_slice());
     assert_eq!(
         widen(&admin, thread, THREAD_QUERY_INFORMATION, mode),
         (0, THREAD_QUERY_INFORMATION)
@@ -227,13 +231,13 @@ fn widened_section_and_directory_duplicates_check_their_stored_descriptors() {
     let admin = AccessToken::admin(7);
     let mode = ProcessorMode::UserMode;
     let section = system_created_named(assign_section_security);
-    let section = DuplicateSecurity::Section(&section);
+    let section = DuplicateSecurity::Section(section.as_slice());
     // SECTION_QUERY | SECTION_MAP_READ are in GENERIC_READ; SECTION_EXTEND_SIZE is not.
     assert_eq!(widen(&admin, section, 0x0005, mode), (0, 0x0005));
     assert_eq!(widen(&admin, section, 0x0010, mode), DENIED);
 
     let directory = system_created_named(assign_directory_security);
-    let directory = DuplicateSecurity::Directory(&directory);
+    let directory = DuplicateSecurity::Directory(directory.as_slice());
     // DIRECTORY_QUERY is read; DIRECTORY_CREATE_OBJECT is write.
     assert_eq!(widen(&admin, directory, 0x0001, mode), (0, 0x0001));
     assert_eq!(widen(&admin, directory, 0x0004, mode), DENIED);
@@ -262,4 +266,54 @@ fn widened_unassessed_duplicates_are_not_checked() {
         ),
         (0, 0x001f_0003)
     );
+}
+
+#[test]
+fn an_owned_copy_of_the_descriptor_decides_the_same_way() {
+    let admin = AccessToken::admin(7);
+    let descriptor = system_created(assign_process_security);
+    let borrowed = DuplicateSecurity::Process(descriptor.as_slice());
+    let owned = borrowed.map(<[u8]>::to_vec);
+    for target in [PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE] {
+        let check = |security: &DuplicateSecurity<_>| {
+            let result = authorize_duplicate_widening(
+                &primary(&admin),
+                security,
+                target,
+                ProcessorMode::UserMode,
+            )
+            .unwrap();
+            (result.status, result.granted_access)
+        };
+        assert_eq!(check(&owned), check(&borrowed.map(<[u8]>::to_vec)));
+        assert_eq!(
+            check(&owned),
+            widen(&admin, borrowed, target, ProcessorMode::UserMode)
+        );
+    }
+}
+
+#[test]
+fn only_descriptor_types_need_the_callers_subject() {
+    let descriptor = system_created(assign_process_security);
+    let process = DuplicateSecurity::Process(descriptor.as_slice());
+    assert!(duplicate_widening_without_subject(&process, PROCESS_TERMINATE).is_none());
+    let outcome = |security: DuplicateSecurity<&[u8]>| {
+        let result = duplicate_widening_without_subject(&security, FILE_WRITE_DATA).unwrap();
+        (result.status, result.granted_access)
+    };
+    assert_eq!(outcome(DuplicateSecurity::File), DENIED);
+    assert_eq!(outcome(DuplicateSecurity::Key), DENIED);
+    assert_eq!(outcome(DuplicateSecurity::Unassessed), (0, FILE_WRITE_DATA));
+}
+
+#[test]
+fn a_missing_descriptor_fails_only_when_it_is_needed() {
+    let missing: DuplicateSecurity<Result<&[u8], u32>> =
+        DuplicateSecurity::Thread(Err(0xC000_0008));
+    // An unwidened duplicate never consults the descriptor.
+    assert!(!duplicate_access(&missing, THREAD_QUERY_INFORMATION, None).widened);
+    assert_eq!(missing.transpose().unwrap_err(), 0xC000_0008);
+    let file: DuplicateSecurity<Result<&[u8], u32>> = DuplicateSecurity::File;
+    assert!(matches!(file.transpose(), Ok(DuplicateSecurity::File)));
 }

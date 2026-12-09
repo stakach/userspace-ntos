@@ -1,27 +1,104 @@
-//! NtDuplicateObject: resolve the source and target process handles, then duplicate the typed
-//! object from the source EPROCESS handle table into the target table.
+//! NtDuplicateObject (ReactOS `ob/obhandle.c` `NtDuplicateObject` :3442 and
+//! `ObDuplicateObject` :2230-2470). Both process handles need `PROCESS_DUP_HANDLE`. A request
+//! for more access than the source handle has is decided by the source object's type before the
+//! target handle exists.
 
 use super::*;
+use core::sync::atomic::AtomicU64;
+use nt_process::HandleObject;
+use nt_security::DuplicateSecurity;
+use nt_user_host::ps_object_security::authorize_duplicate_object_widening;
+
+const PROCESS_DUP_HANDLE: u32 = 0x0040;
+const WIDENED_TRACE_CAP: u64 = 32;
+
+/// Object types counted by the widened-duplicate census. Types other than the descriptor,
+/// File and Key types are unassessed until #753 assigns their descriptors.
+const WIDENED_TYPES: [&[u8]; 15] = [
+    b"Process",
+    b"Thread",
+    b"Directory",
+    b"Section",
+    b"File",
+    b"Key",
+    b"Event",
+    b"IoCompletion",
+    b"Job",
+    b"Token",
+    b"DebugObject",
+    b"UserObject",
+    b"AlpcPort",
+    b"DynamicObject",
+    b"Opaque",
+];
+static WIDENED: [AtomicU64; WIDENED_TYPES.len()] = [const { AtomicU64::new(0) }; 15];
+static WIDENED_DENIED: AtomicU64 = AtomicU64::new(0);
+
+fn widened_type(object: HandleObject) -> usize {
+    match object {
+        HandleObject::Process(_) => 0,
+        HandleObject::Thread(_) => 1,
+        HandleObject::ObjectDirectory(_) => 2,
+        HandleObject::Section(_) => 3,
+        HandleObject::File(_)
+        | HandleObject::RoutedFile { .. }
+        | HandleObject::DiskFile { .. }
+        | HandleObject::OverlayFile(_) => 4,
+        HandleObject::RegistryKey(_) => 5,
+        HandleObject::Event(_) => 6,
+        HandleObject::IoCompletion(_) => 7,
+        HandleObject::Job(_) => 8,
+        HandleObject::Token(_) | HandleObject::TokenObject(_) => 9,
+        HandleObject::DebugObject(_) => 10,
+        HandleObject::UserObject(_) => 11,
+        HandleObject::AlpcPort { .. } => 12,
+        HandleObject::DynamicObject { .. } => 13,
+        HandleObject::Opaque(_) => 14,
+    }
+}
+
+/// One line per boot: widened duplicates by source type, and how many were refused.
+pub(crate) fn print_duplicate_widened_census() {
+    print_str(b"[census] duplicate-widened denied=");
+    print_u64(WIDENED_DENIED.load(Ordering::Relaxed));
+    for (name, count) in WIDENED_TYPES.iter().zip(&WIDENED) {
+        print_str(b" ");
+        print_str(name);
+        print_str(b"=");
+        print_u64(count.load(Ordering::Relaxed));
+    }
+    print_str(b"\n");
+}
 
 impl ExecNtHandler {
     /// NtDuplicateObject(SourceProcess, SourceHandle, TargetProcess, *TargetHandle,
-    /// DesiredAccess, HandleAttributes, Options). Resolve process handles in the caller's
-    /// table and duplicate the typed object into the target EPROCESS table. When a real CSR
-    /// API worker is executing a delivered client request, ReactOS BaseSrv can name the
-    /// client's handle table as the source process; recover that table from the in-flight LPC
-    /// message context instead of fabricating a scalar handle result.
-    pub(super) fn nt_duplicate_object(&mut self, args: &[u64]) -> u32 {
+    /// DesiredAccess, HandleAttributes, Options). Resolve both process handles in the caller's
+    /// table and duplicate the typed object into the target EPROCESS table.
+    pub(super) fn nt_duplicate_object(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
         const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
         const DUPLICATE_SAME_ACCESS: u32 = 0x2;
 
-        let source_handle = args[1] as nt_process::Handle;
-        let source_pid = self.resolve_process_handle(args[0]);
+        let Some(caller) = self.pm_pid_for_pi(self.pi) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        // ObReferenceObjectByHandle(.., PROCESS_DUP_HANDLE, PsProcessType, PreviousMode): a
+        // kernel caller's reference is not access checked.
+        let dup_access = match previous_mode {
+            nt_syscall::ProcessorMode::KernelMode => 0,
+            nt_syscall::ProcessorMode::UserMode => PROCESS_DUP_HANDLE,
+        };
+        let source_pid = match self.pm.resolve_process_handle(caller, args[0], dup_access) {
+            Ok(pid) => pid,
+            Err(status) => return status,
+        };
         let options = nt_ulong_arg(args[6]);
         let mut target_pid_for_peak = None;
-        let mut close_source_pid = source_pid;
-        let mut recovered_source_from_csr_client = false;
         let result = if args[2] == 0 {
             if args[3] == 0 && options & DUPLICATE_CLOSE_SOURCE != 0 {
                 Ok(None)
@@ -29,34 +106,26 @@ impl ExecNtHandler {
                 Err(STATUS_INVALID_HANDLE)
             }
         } else {
-            let Some(target_pid) = self.resolve_process_handle(args[2]) else {
-                return STATUS_INVALID_HANDLE;
+            let target_pid = match self.pm.resolve_process_handle(caller, args[2], dup_access) {
+                Ok(pid) => pid,
+                Err(status) => return status,
             };
             target_pid_for_peak = Some(target_pid);
             let desired_access =
                 (options & DUPLICATE_SAME_ACCESS == 0).then_some(nt_ulong_arg(args[4]));
-            match self.duplicate_process_handle_with_request_source(
+            self.duplicate_process_handle_with_access(
                 source_pid,
-                source_handle,
+                args[1] as nt_process::Handle,
                 target_pid,
                 desired_access,
-            ) {
-                Ok((handle, owner_pid, recovered)) => {
-                    close_source_pid = Some(owner_pid);
-                    recovered_source_from_csr_client = recovered;
-                    Ok(Some(handle as u64))
-                }
-                Err(status) => Err(status),
-            }
+                previous_mode,
+            )
+            .map(|handle| Some(handle as u64))
         };
 
+        // ObDuplicateObject closes the source after the attempt, whether or not it succeeded.
         if options & DUPLICATE_CLOSE_SOURCE != 0 {
-            if close_source_pid.is_none() {
-                close_source_pid = self.csr_client_source_pid_for_handle(source_handle);
-            }
-            if let Some(pid) = close_source_pid {
-                let _ = self.close_process_handle(pid, args[1]);
-            }
+            let _ = self.close_process_handle(source_pid, args[1]);
         }
         if self.current_badge == 12 {
             print_str(b"[duplicate-object] source=0x");
@@ -79,22 +148,6 @@ impl ExecNtHandler {
                 }
             }
         }
-        if recovered_source_from_csr_client {
-            let trace = CSR_DUPLICATE_CLIENT_SOURCE_TRACE_N.fetch_add(1, Ordering::Relaxed);
-            if trace < 32 {
-                print_str(b"[csr-duplicate] worker_badge=");
-                print_u64(self.current_badge);
-                print_str(b" source_handle=0x");
-                print_hex_u64(args[1]);
-                print_str(b" source_process=0x");
-                print_hex_u64(args[0]);
-                print_str(b" recovered_client_pid=");
-                print_u64(close_source_pid.unwrap_or(0) as u64);
-                print_str(b" target_pid=");
-                print_u64(target_pid_for_peak.unwrap_or(0) as u64);
-                print_str(b"\n");
-            }
-        }
         match result {
             Ok(Some(handle)) => {
                 if !unsafe { self.xas_write_u64(args[3], handle) } {
@@ -108,26 +161,13 @@ impl ExecNtHandler {
         }
     }
 
-    fn csr_client_source_pid_for_handle(
-        &self,
-        handle: nt_process::Handle,
-    ) -> Option<nt_process::ProcessId> {
-        let client_pid = self.current_server_client_pid;
-        if client_pid == 0 {
-            return None;
-        }
-        self.pm
-            .lookup_handle(client_pid, handle)
-            .is_some()
-            .then_some(client_pid)
-    }
-
     pub(crate) fn duplicate_process_handle_with_access(
         &mut self,
         source_pid: nt_process::ProcessId,
         source_handle: nt_process::Handle,
         target_pid: nt_process::ProcessId,
         desired_access: Option<u32>,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<nt_process::Handle, u32> {
         let object = self
             .pm
@@ -141,19 +181,23 @@ impl ExecNtHandler {
             .pm
             .handle_flags(source_pid, source_handle)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        // Token and Job keep their own generic mapping until #753 gives them descriptors.
         let desired_access = desired_access.map(|access| match object {
-            nt_process::HandleObject::TokenObject(_) | nt_process::HandleObject::Token(_) => {
+            HandleObject::TokenObject(_) | HandleObject::Token(_) => {
                 nt_security::map_token_access(access)
             }
-            nt_process::HandleObject::Job(_) => nt_process::job::map_job_access(access),
+            HandleObject::Job(_) => nt_process::job::map_job_access(access),
             _ => access,
         });
-        self.retain_external_handle_reference(object)?;
-        let handle = match self.insert_process_handle(
-            target_pid,
+        let access = self.duplicate_target_access(
             object,
-            desired_access.unwrap_or(source_access),
-        ) {
+            source_access,
+            desired_access,
+            target_pid,
+            previous_mode,
+        )?;
+        self.retain_external_handle_reference(object)?;
+        let handle = match self.insert_process_handle(target_pid, object, access) {
             Ok(handle) => handle,
             Err(status) => {
                 self.release_external_handle_reference(object);
@@ -169,7 +213,7 @@ impl ExecNtHandler {
         // ★ Record the logon token crossing into winlogon: `LsapLogonUser`'s closing
         // `NtDuplicateObject(NtCurrentProcess(), TokenHandle, ClientProcessHandle, &Reply.Token, …)`
         // (authpackage.c:1712). Only the token the `NtCreateToken` service minted counts.
-        if let nt_process::HandleObject::TokenObject(token) = object {
+        if let HandleObject::TokenObject(token) = object {
             if token.raw() as u64 == SE_CREATE_TOKEN_ID.load(Ordering::Relaxed)
                 && SE_CREATE_TOKEN_ID.load(Ordering::Relaxed) != 0
                 && self.pi_for_pid(target_pid) == Some(2)
@@ -181,39 +225,124 @@ impl ExecNtHandler {
         Ok(handle)
     }
 
-    fn duplicate_process_handle_with_request_source(
+    /// The new handle's access. A widened request runs `ObpIncrementHandleCount`'s
+    /// `ObCheckObjectAccess` as the calling thread, or is refused for File and Key objects.
+    fn duplicate_target_access(
         &mut self,
-        source_pid: Option<nt_process::ProcessId>,
-        source_handle: nt_process::Handle,
+        object: HandleObject,
+        source_access: u32,
+        desired: Option<u32>,
         target_pid: nt_process::ProcessId,
-        desired_access: Option<u32>,
-    ) -> Result<(nt_process::Handle, nt_process::ProcessId, bool), u32> {
-        let mut invalid_status = STATUS_INVALID_HANDLE;
-        if let Some(pid) = source_pid {
-            match self.duplicate_process_handle_with_access(
-                pid,
-                source_handle,
-                target_pid,
-                desired_access,
-            ) {
-                Ok(handle) => return Ok((handle, pid, false)),
-                Err(status) if status != STATUS_INVALID_HANDLE => return Err(status),
-                Err(status) => invalid_status = status,
-            }
-        }
-
-        let Some(client_pid) = self.csr_client_source_pid_for_handle(source_handle) else {
-            return Err(invalid_status);
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> Result<u32, u32> {
+        let (access, widened) = {
+            let security = self.duplicate_security(object);
+            let access = nt_security::duplicate_access(&security, source_access, desired);
+            let owned = |descriptor: Result<&[u8], u32>| descriptor.map(<[u8]>::to_vec);
+            (access, access.widened.then(|| security.map(owned)))
         };
-        if Some(client_pid) == source_pid {
-            return Err(invalid_status);
+        let Some(security) = widened else {
+            return Ok(access.target);
+        };
+        let result = self.authorize_widened_duplicate(security, access.target, previous_mode);
+        let status = match &result {
+            Ok(result) => result.status,
+            Err(status) => *status,
+        };
+        self.trace_duplicate_widened(object, source_access, access.target, status, target_pid);
+        let result = result?;
+        if result.granted() {
+            Ok(result.granted_access)
+        } else {
+            Err(result.status)
         }
-        self.duplicate_process_handle_with_access(
-            client_pid,
-            source_handle,
-            target_pid,
-            desired_access,
+    }
+
+    fn authorize_widened_duplicate(
+        &mut self,
+        security: DuplicateSecurity<Result<Vec<u8>, u32>>,
+        target: u32,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> Result<nt_security::AccessCheckResult, u32> {
+        // A widened request needs the descriptor; NT objects of these types always have one.
+        let security = security.transpose()?;
+        if let Some(result) = nt_security::duplicate_widening_without_subject(&security, target) {
+            return Ok(result);
+        }
+        let caller = self.native_handle_caller(previous_mode)?;
+        authorize_duplicate_object_widening(
+            &self.pm,
+            &mut self.token_store,
+            caller,
+            &security,
+            target,
         )
-        .map(|handle| (handle, client_pid, true))
+    }
+
+    /// The source object's type as `ObDuplicateObject` sees it, with its stored descriptor
+    /// lookup. A failed lookup matters only to a widened request.
+    fn duplicate_security(&self, object: HandleObject) -> DuplicateSecurity<Result<&[u8], u32>> {
+        match object {
+            HandleObject::Process(pid) => DuplicateSecurity::Process(
+                self.pm
+                    .process_security(pid)
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE),
+            ),
+            HandleObject::Thread(tid) => DuplicateSecurity::Thread(
+                self.pm
+                    .thread_security(tid)
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE),
+            ),
+            HandleObject::ObjectDirectory(directory) => DuplicateSecurity::Directory(
+                self.directory_namespace_index_for_identity(directory)
+                    .and_then(|index| self.directory_security_descriptor(index)),
+            ),
+            // Only named data Sections carry a stored descriptor; an unnamed Section has none.
+            HandleObject::Section(section) => match self.named_data_section_descriptor(section) {
+                Some(descriptor) => DuplicateSecurity::Section(Ok(descriptor)),
+                None => DuplicateSecurity::Unassessed,
+            },
+            HandleObject::File(_)
+            | HandleObject::RoutedFile { .. }
+            | HandleObject::DiskFile { .. }
+            | HandleObject::OverlayFile(_) => DuplicateSecurity::File,
+            HandleObject::RegistryKey(_) => DuplicateSecurity::Key,
+            _ => DuplicateSecurity::Unassessed,
+        }
+    }
+
+    /// Capped receipt of a widened duplicate; every one is counted for the census.
+    fn trace_duplicate_widened(
+        &self,
+        object: HandleObject,
+        source: u32,
+        target: u32,
+        status: u32,
+        target_pid: nt_process::ProcessId,
+    ) {
+        let kind = widened_type(object);
+        let seen: u64 = WIDENED
+            .iter()
+            .map(|count| count.load(Ordering::Relaxed))
+            .sum();
+        WIDENED[kind].fetch_add(1, Ordering::Relaxed);
+        if status != 0 {
+            WIDENED_DENIED.fetch_add(1, Ordering::Relaxed);
+        }
+        if seen < WIDENED_TRACE_CAP {
+            print_str(b"[duplicate-widened] type=");
+            print_str(WIDENED_TYPES[kind]);
+            print_str(b" source=0x");
+            print_hex(source);
+            print_str(b" target=0x");
+            print_hex(target);
+            print_str(b" status=0x");
+            print_hex(status);
+            print_str(b" pid=");
+            print_u64(u64::from(self.pm_pid_for_pi(self.pi).unwrap_or(0)));
+            print_str(b" target-pid=");
+            print_u64(u64::from(target_pid));
+            print_str(b"\n");
+        }
     }
 }

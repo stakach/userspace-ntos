@@ -104,8 +104,8 @@ pub use port::{
     PORT_CONNECT, PORT_GENERIC_MAPPING, STATUS_SERVER_SID_MISMATCH,
 };
 pub use duplicate_access::{
-    authorize_duplicate_widening, duplicate_access, DuplicateAccess, DuplicateSecurity,
-    FILE_GENERIC_MAPPING,
+    authorize_duplicate_widening, duplicate_access, duplicate_widening_without_subject,
+    DuplicateAccess, DuplicateSecurity, FILE_GENERIC_MAPPING,
 };
 pub use ps_security::{
     assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,
