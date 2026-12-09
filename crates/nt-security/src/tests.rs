@@ -1790,21 +1790,22 @@ fn maximum_allowed_returns_union() {
 fn privilege_overrides_and_kernel_bypass() {
     let map = file_mapping();
     let user = AccessToken::user(MACHINE);
-    // ACCESS_SYSTEM_SECURITY needs SeSecurityPrivilege — a user lacks it.
+    // ACCESS_SYSTEM_SECURITY needs SeSecurityPrivilege — a user lacks it. ReactOS
+    // SePrivilegePolicyCheck reports STATUS_PRIVILEGE_NOT_HELD with nothing granted.
     let sd = SecurityDescriptor {
         dacl: Some(Acl::empty()),
         ..Default::default()
     };
+    let r = access_check(
+        &sd,
+        &user,
+        ACCESS_SYSTEM_SECURITY,
+        &map,
+        ProcessorMode::UserMode,
+    );
     assert_eq!(
-        access_check(
-            &sd,
-            &user,
-            ACCESS_SYSTEM_SECURITY,
-            &map,
-            ProcessorMode::UserMode
-        )
-        .status,
-        STATUS_ACCESS_DENIED
+        (r.status, r.granted_access),
+        (STATUS_PRIVILEGE_NOT_HELD, 0)
     );
     // System holds it disabled by default; enabling it makes the privilege override available.
     let mut system = AccessToken::system();
