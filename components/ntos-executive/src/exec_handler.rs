@@ -31874,20 +31874,11 @@ impl ExecNtHandler {
         target: &[u8],
         permanent: bool,
     ) -> Option<usize> {
-        let (parent_path, leaf) = match path.iter().rposition(|&c| c == b'\\') {
-            Some(p) => (&path[..p], &path[p + 1..]),
-            None => (&[][..], path),
+        let leaf = match path.iter().rposition(|&c| c == b'\\') {
+            Some(p) => &path[p + 1..],
+            None => path,
         };
-        let parent = if parent_path.iter().all(|&c| c == b'\\') {
-            // No real parent component: root if the path was absolute, else the supplied root.
-            if path.first() == Some(&b'\\') {
-                0
-            } else {
-                root_idx
-            }
-        } else {
-            self.obj_resolve(parent_path, root_idx)?
-        };
+        let parent = self.obj_parent(path, root_idx)?;
         if self.obj_ns.get(parent)?.kind != 0 {
             return None;
         }
@@ -31895,6 +31886,24 @@ impl ExecNtHandler {
             return Some(parent);
         }
         self.obj_insert(parent, leaf, kind, target, permanent)
+    }
+
+    /// The namespace entry `path` under `root_idx` names its parent: the root for a path without
+    /// a real parent component, otherwise the resolved parent path.
+    pub(crate) fn obj_parent(&self, path: &[u8], root_idx: usize) -> Option<usize> {
+        let parent_path = match path.iter().rposition(|&c| c == b'\\') {
+            Some(p) => &path[..p],
+            None => &[][..],
+        };
+        if parent_path.iter().all(|&c| c == b'\\') {
+            // No real parent component: root if the path was absolute, else the supplied root.
+            return Some(if path.first() == Some(&b'\\') {
+                0
+            } else {
+                root_idx
+            });
+        }
+        self.obj_resolve(parent_path, root_idx)
     }
     /// Resolve a full NT key path to its borrowed REGF key. Namespace aliases come only from the
     /// generation-specific identity already stored on the matching mutable hive mount.
