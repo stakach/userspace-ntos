@@ -400,3 +400,47 @@ fn a_failed_token_lookup_fails_only_when_needed_and_no_descriptor_is_not_a_failu
         Ok(DuplicateSecurity::Token(None))
     ));
 }
+
+const JOB_OBJECT_QUERY: u32 = 0x0004;
+const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+
+fn system_job_descriptor() -> Vec<u8> {
+    crate::assign_job_security(
+        &primary(&AccessToken::system()),
+        None,
+        None,
+        ProcessorMode::KernelMode,
+        &mut SecurityAssignmentAudit::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn job_target_access_is_job_mapped_and_a_widened_job_duplicate_checks_its_descriptor() {
+    let descriptor = system_job_descriptor();
+    let job = DuplicateSecurity::Job(descriptor.as_slice());
+    assert_eq!(
+        duplicate_access(&job, JOB_OBJECT_QUERY, Some(GENERIC_READ)),
+        DuplicateAccess {
+            target: crate::JOB_GENERIC_MAPPING.generic_read,
+            widened: true,
+        }
+    );
+    assert!(duplicate_widening_without_subject(&job, JOB_OBJECT_TERMINATE).is_none());
+    let user = with_debug(AccessToken::user(3));
+    assert_eq!(
+        widen(&user, job, JOB_OBJECT_TERMINATE, ProcessorMode::UserMode),
+        DENIED
+    );
+    assert_eq!(
+        widen(
+            &AccessToken::system(),
+            job,
+            JOB_OBJECT_TERMINATE,
+            ProcessorMode::UserMode
+        ),
+        (0, JOB_OBJECT_TERMINATE)
+    );
+    let missing: DuplicateSecurity<Result<&[u8], u32>> = DuplicateSecurity::Job(Err(0xC000_0008));
+    assert_eq!(missing.transpose().unwrap_err(), 0xC000_0008);
+}

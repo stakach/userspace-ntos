@@ -26,6 +26,7 @@ mod directory_security;
 mod file_object_security;
 mod port;
 mod ps_security;
+mod job_object_security;
 mod duplicate_access;
 pub mod raw_rtl;
 mod section_security;
@@ -109,6 +110,7 @@ pub use duplicate_access::{
     authorize_duplicate_widening, duplicate_access, duplicate_widening_without_subject,
     DuplicateAccess, DuplicateSecurity, FILE_GENERIC_MAPPING,
 };
+pub use job_object_security::{assign_job_security, authorize_job_open, JOB_GENERIC_MAPPING};
 pub use ps_security::{
     assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,
     PROCESS_GENERIC_MAPPING, THREAD_GENERIC_MAPPING,

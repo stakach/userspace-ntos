@@ -196,11 +196,6 @@ impl ExecNtHandler {
             .pm
             .handle_flags(source_pid, source_handle)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        // Job keeps its own generic mapping until it has a descriptor.
-        let desired_access = desired_access.map(|access| match object {
-            HandleObject::Job(_) => nt_process::job::map_job_access(access),
-            _ => access,
-        });
         let access = self.duplicate_target_access(
             object,
             source_access,
@@ -319,6 +314,11 @@ impl ExecNtHandler {
             | HandleObject::DiskFile { .. }
             | HandleObject::OverlayFile(_) => DuplicateSecurity::File,
             HandleObject::RegistryKey(_) => DuplicateSecurity::Key,
+            HandleObject::Job(job) => DuplicateSecurity::Job(
+                self.pm
+                    .job_security(job)
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE),
+            ),
             HandleObject::TokenObject(token) => {
                 DuplicateSecurity::Token(self.token_duplicate_security(Some(token)))
             }
