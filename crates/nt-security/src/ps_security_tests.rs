@@ -3,7 +3,7 @@ use crate::{
     security_descriptor_bytes_for_access, AccessCheckResult, AccessToken, AceType,
     CapturedClientToken, NativeAcl, SecurityAssignmentAudit, SecurityImpersonationLevel, Sid,
     TokenType, ACCESS_SYSTEM_SECURITY, GENERIC_ALL, GENERIC_READ, MAXIMUM_ALLOWED, READ_CONTROL,
-    STATUS_ACCESS_DENIED,
+    STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -333,7 +333,10 @@ fn administrator_with_disabled_debug_privilege_gets_dacl_and_owner_rights() {
     assert_eq!(open(p, &admin, &descriptor, WRITE_DAC), granted(WRITE_DAC));
     assert_eq!(open(p, &admin, &descriptor, 0), DENIED);
     // SePrivilegePolicyCheck: ACCESS_SYSTEM_SECURITY needs SeSecurityPrivilege off the bypass.
-    assert_ne!(open(p, &admin, &descriptor, ACCESS_SYSTEM_SECURITY).0, 0);
+    assert_eq!(
+        open(p, &admin, &descriptor, ACCESS_SYSTEM_SECURITY),
+        (STATUS_PRIVILEGE_NOT_HELD, 0)
+    );
 }
 
 #[test]
