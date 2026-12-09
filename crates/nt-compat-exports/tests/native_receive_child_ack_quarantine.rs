@@ -66,8 +66,21 @@ pub enum ReceiveOutcome {
     Message((u64, u64, u64, u64, u64, u64)),
     OuterBoundary(runtime::ReceiveSettlementBoundary),
     PageBusy(runtime::ReceivePageBlocker),
-    RetainedFailure,
+    RetainedFailure(ReceiveRetention),
     Empty,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReceiveRetention {
+    HandoffExcluded,
+    Boundary(runtime::Refusal),
+    ReleaseQuarantineRefused,
+    ReplyNotFree,
+    HandoffRefused,
+    ImportRetained,
+    UnsettledChild,
+    ReceiveError,
+    UndeliveredReply,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,6 +106,7 @@ pub mod runtime {
     pub struct ReceiveSettlementBoundary;
     #[derive(Debug)]
     pub struct ReceivePageBlocker;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Refusal;
     pub struct HostedHandoffRefused;
     #[derive(Clone, Copy)]
@@ -193,7 +207,8 @@ fn a_quarantined_child_ack_stops_instead_of_panicking() {
         receive_after_reply(CHILD_REPLY, false, true)
     });
     let outcome = outcome.expect("the root panicked after quarantining the child's Reply");
-    assert!(matches!(outcome, ReceiveOutcome::RetainedFailure), "{outcome:?}");
+    assert!(matches!(outcome, ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild)),
+        "{outcome:?}");
     assert_eq!(BLOCKING_RECEIVES.with(Cell::get), 0,
         "the root must not wait behind a child it cannot settle");
     OUT.with(|out| assert!(out.borrow().contains(

@@ -346,7 +346,7 @@ pub(super) unsafe fn maintain(
                 lp.ingress.receive_page_holder_ingress.clear();
                 received
             }
-            crate::executive_ingress::ReceiveOutcome::RetainedFailure => {
+            crate::executive_ingress::ReceiveOutcome::RetainedFailure(_) => {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"restored-ingress-retained");
@@ -1657,7 +1657,9 @@ pub(super) unsafe fn maintain(
     ) {
         // An owned page-in holds the child's Reply while its parent stays held. Only storage
         // completion and that exact row may run until the child's settlement boundary.
-        use nt_user_host::receive_child_pagein::ReceiveChildRootAction as Action;
+        use nt_user_host::receive_child_pagein::{ReceiveChildRootAction as Action,
+            ReceiveChildRootEvent};
+        use nt_user_host::receive_stop_receipt::{PageInIdentityStop, ReceiveStopReceipt};
         match action {
             Action::ServicePageIn => {
                 if let Err(status) = crate::receive_child_pagein::service_notification(
@@ -1674,12 +1676,12 @@ pub(super) unsafe fn maintain(
                     local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
                 ).expect("unexecuted unrelated Call retains its exact ingress owner");
             }
-            Action::RefuseIdentity => {
+            Action::RefuseIdentity(stop) => {
                 // The child delivered again while its page-in still owns its Reply: neither
                 // admissible nor returnable, and receiving would drop this delivery's Reply.
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
-                lp.exit.record(b"receive-child-pagein-identity");
+                lp.exit.record_receive_stop(ReceiveStopReceipt::PageInIdentity(stop));
                 return ControlFlow::Break(Turn::Exit);
             }
             // A retained page-in is an owner waiting on its own completion: return an unrelated
@@ -1693,10 +1695,17 @@ pub(super) unsafe fn maintain(
                     ).is_err()
                 {
                     // Only the retained child itself has no row to return to; receiving would
-                    // drop its Reply.
+                    // drop its Reply. Any other refused return is named apart.
+                    let stop = if receive_child_root_event(&lp.msg)
+                        == ReceiveChildRootEvent::SelectedChild
+                    {
+                        PageInIdentityStop::RetainedChildRedelivered
+                    } else {
+                        PageInIdentityStop::UnrelatedDeferRefused
+                    };
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"receive-child-pagein-identity");
+                    lp.exit.record_receive_stop(ReceiveStopReceipt::PageInIdentity(stop));
                     return ControlFlow::Break(Turn::Exit);
                 }
                 // A returned Call is consumed; no parked turn may admit it again.

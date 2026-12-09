@@ -11,6 +11,7 @@
 use super::loop_receive::receive;
 use super::*;
 use crate::executor::local;
+use nt_user_host::receive_stop_receipt::{ChildAckSend, ChildAckStop, ReceiveStopReceipt};
 
 /// The admitted event of one turn: who sent it, which roles that thread has and the
 /// geometry of its process. Admission builds it once; the arms read it.
@@ -143,15 +144,15 @@ pub(super) unsafe fn admit<'a>(
                 (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
                 return ControlFlow::Break(Turn::Next);
             }
-            Err(status) => {
+            Err(stop) => {
                 // A changed or uncertain fault keeps the child's Call and Reply delivered and
                 // its parent held. Stop the root instead of replaying or replacing either.
                 print_str(b"[receive-child] fault retained status=0x");
-                print_hex(status);
+                print_hex(stop.status);
                 print_str(b"\n");
-                lp.exit.stop = u64::from(status);
+                lp.exit.stop = u64::from(stop.status);
                 lp.exit.stop_ssn = 0;
-                lp.exit.record(b"receive-child-fault-retained");
+                lp.exit.record_receive_stop(ReceiveStopReceipt::ChildFault(stop));
                 return ControlFlow::Break(Turn::Exit);
             }
         }
@@ -169,9 +170,8 @@ pub(super) unsafe fn admit<'a>(
         // No attachment, process scratch, provider, timer or legacy fault policy runs here.
         // The canonical root pager revalidated the captured resident frame or stack guard.
         super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
-        let outcome = crate::executive_ingress::reply_receive(
-            local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0,
-        );
+        let child_reply = local().reply_main_slot.load(Ordering::Relaxed);
+        let outcome = crate::executive_ingress::reply_receive(child_reply, 0, 0, 0, 0, 0);
         match outcome {
             crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
                 lp.ingress.receive_page_progress.clear();
@@ -179,10 +179,13 @@ pub(super) unsafe fn admit<'a>(
                 lp.ingress.receive_boundary = Some(boundary);
                 return ControlFlow::Break(Turn::Next);
             }
-            crate::executive_ingress::ReceiveOutcome::RetainedFailure => {
+            crate::executive_ingress::ReceiveOutcome::RetainedFailure(retention) => {
+                // Name how far the ACK got: an acknowledged child is not "not delivered".
+                let send = ChildAckSend::observe(
+                    crate::spawn_hosts::shared_ingress::owner::runtime::child_ack_row(child_reply));
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
-                lp.exit.record(b"receive-child-ack-retained");
+                lp.exit.record_receive_stop(ReceiveStopReceipt::ChildAck(ChildAckStop { send, retention }));
                 return ControlFlow::Break(Turn::Exit);
             }
             crate::executive_ingress::ReceiveOutcome::PageBusy(blocker) => {

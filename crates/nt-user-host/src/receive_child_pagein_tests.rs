@@ -1,4 +1,5 @@
 use super::*;
+use crate::receive_stop_receipt::PageInIdentityStop;
 
 type Turn = ReceiveChildPageIn<u64, u64, u64>;
 
@@ -34,7 +35,7 @@ fn owned_read_admits_only_notifications_to_the_root() {
             ReceiveChildRootAction::ServicePageIn);
         // The page-in owns the child's Reply: a second delivery of its Call is not authority.
         assert_eq!(turn.root_action(ReceiveChildRootEvent::SelectedChild),
-            ReceiveChildRootAction::RefuseIdentity);
+            ReceiveChildRootAction::RefuseIdentity(PageInIdentityStop::SelectedWhileOwned));
         // Unrelated ingress stays in its own row; it never enters while the parent is held.
         assert_eq!(turn.root_action(ReceiveChildRootEvent::Unrelated),
             ReceiveChildRootAction::DeferUnrelated);
@@ -105,7 +106,7 @@ fn a_childs_next_delivery_after_its_reply_settles_the_page_in_first() {
     let mut turn = admitted();
     turn.page_mapped().unwrap();
     assert_eq!(turn.root_action(ReceiveChildRootEvent::SelectedChild),
-        ReceiveChildRootAction::RefuseIdentity, "before the Reply the child cannot deliver again");
+        ReceiveChildRootAction::RefuseIdentity(PageInIdentityStop::SelectedWhileOwned), "before the Reply the child cannot deliver again");
     turn.enter_reply().unwrap();
     assert_eq!(turn.root_action(ReceiveChildRootEvent::SelectedChild),
         ReceiveChildRootAction::SettleFirst);

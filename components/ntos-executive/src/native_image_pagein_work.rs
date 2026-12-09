@@ -388,7 +388,8 @@ pub(crate) unsafe fn receive_child_root_action(
             redrive_receive_child(handler, dispatcher);
             match owned_receive_child_action(event)? {
                 // Still unacknowledged: the delivery cannot be admitted or returned.
-                ReceiveChildRootAction::SettleFirst => Some(ReceiveChildRootAction::RefuseIdentity),
+                ReceiveChildRootAction::SettleFirst => Some(ReceiveChildRootAction::RefuseIdentity(
+                    nt_user_host::receive_stop_receipt::PageInIdentityStop::ReplyStillEntered)),
                 action => Some(action),
             }
         }

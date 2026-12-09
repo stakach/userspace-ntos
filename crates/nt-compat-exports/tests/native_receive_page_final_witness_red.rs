@@ -14,7 +14,7 @@ fn terminal_no_progress_reports_the_exact_holder_before_retaining_receive() {
     let retry_return = busy.find("return Turn::Next;").expect("changed-page retry");
     let final_probe = busy.find("trace_receive_page_holder_final(")
         .expect("one-shot terminal witness after the progress decision");
-    let retained = busy.find("exit.record(b\"receive-page-holder-retained\")")
+    let retained = busy.find("exit.record_receive_stop(ReceiveStopReceipt::PageHolder")
         .expect("retained Receive exit");
     assert!(observe < retry_return && retry_return < final_probe && final_probe < retained,
         "the final witness must follow NoProgress classification and precede the retained exit");

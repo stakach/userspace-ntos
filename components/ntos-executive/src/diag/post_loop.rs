@@ -33,7 +33,8 @@ pub(super) unsafe fn report(
     // The loop's state under its old names. `lp` stays where the setup frame holds it: the
     // handler's loop context still records addresses inside it.
     let LoopExit {
-        stop, stop_ssn, service_loop_exit_site, service_loop_exit_reason, iters, dbgsvc, ..
+        stop, stop_ssn, service_loop_exit_site, service_loop_exit_reason, receive_stop, iters,
+        dbgsvc, ..
     } = lp.exit;
     let Parks { crash_parked, wait_parked, .. } = lp.parks;
     let ssn_ring = &*lp.diag.ssn_ring;
@@ -105,6 +106,13 @@ pub(super) unsafe fn report(
     print_str(b"/");
     print_hex_u64(wait_parked);
     print_str(b"\n");
+    if let Some(receipt) = receive_stop {
+        // #727: the stop's structured sub-cause and the containment class it is owed.
+        use core::fmt::Write as _;
+        let mut record = nt_printf::record::RecordBuffer::<384>::new();
+        let _ = writeln!(record, "[receive-stop] class={:?} receipt={:?}", receipt.class(), receipt);
+        sel4_rt::print_record(record.bytes());
+    }
     if let Some(running) = ingress_hold.running {
         print_str(b"[service-loop-exit-owner] running lane/gen/epoch/route/executor/reply/tcb=");
         print_u64(running.lane.index as u64);
