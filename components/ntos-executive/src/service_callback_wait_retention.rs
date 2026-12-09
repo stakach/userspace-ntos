@@ -25,6 +25,48 @@ pub(super) struct RetainedCallbackWait {
 }
 
 impl RetainedCallbackWait {
+    /// The record of a user callback that completed into a suspended wait, bound to the
+    /// caller's `reply_cap`. `None` for every completion that left no wait.
+    pub(super) fn suspended(
+        completion: win32k_glue::CompletedUserCallback,
+        reply_cap: u64,
+    ) -> Option<Self> {
+        let (wait, token, context) = match completion {
+            win32k_glue::CompletedUserCallback::ProviderWaitSuspended {
+                pending, callback_token, callback_context,
+            } => (CallbackWait::Provider(pending), callback_token, callback_context),
+            win32k_glue::CompletedUserCallback::LpcWaitSuspended {
+                pending, callback_token, callback_context,
+            } => (CallbackWait::Lpc(pending), callback_token, callback_context),
+            win32k_glue::CompletedUserCallback::ReceiveSuspended {
+                pending, callback_token, callback_context,
+            } => (CallbackWait::Receive(pending), callback_token, callback_context),
+            win32k_glue::CompletedUserCallback::ServiceWaitSuspended {
+                pending, callback_token, callback_context,
+            } => (CallbackWait::Service(pending), callback_token, callback_context),
+            win32k_glue::CompletedUserCallback::PageBusy
+            | win32k_glue::CompletedUserCallback::PageFenced
+            | win32k_glue::CompletedUserCallback::Completed { .. }
+            | win32k_glue::CompletedUserCallback::CaptureRefused { .. } => return None,
+        };
+        Some(Self {
+            wait,
+            reply_cap,
+            transfer: ComponentCallbackTransfer { token, context },
+            destination: HostedContinuationDestination::Win32k,
+        })
+    }
+
+    /// The suspended win32k dispatch this wait resumes.
+    pub(super) fn dispatch_id(&self) -> u64 {
+        match self.wait {
+            CallbackWait::Provider(pending) => pending.dispatch.dispatch_id,
+            CallbackWait::Lpc(pending) => pending.dispatch.dispatch_id,
+            CallbackWait::Receive(pending) => pending.snapshot.dispatch.dispatch_id,
+            CallbackWait::Service(pending) => pending.snapshot.dispatch.dispatch_id,
+        }
+    }
+
     fn client_pi(&self) -> u32 {
         match self.wait {
             CallbackWait::Provider(pending) => pending.client.pi,

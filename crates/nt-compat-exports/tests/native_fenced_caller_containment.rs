@@ -129,7 +129,8 @@ fn the_fence_table_keys_each_reply_by_the_exact_caller() {
 #[test]
 fn a_fenced_caller_is_contained_and_only_a_refused_fence_stops_the_loop() {
     let helper = item(FLOW, "pub(super) unsafe fn contain_fenced_caller(");
-    let fixture = format!("{SUPPORT}\n{helper}\n{CASES}");
+    let receipt = item(FLOW, "pub(super) unsafe fn receive_after_contained_caller(");
+    let fixture = format!("{SUPPORT}\n{helper}\n{receipt}\n{CASES}");
     let directory = std::env::temp_dir().join(format!(
         "nt-fenced-caller-containment-{}-{}",
         std::process::id(),
