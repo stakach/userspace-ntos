@@ -123,6 +123,24 @@ pub(crate) enum ParkedReceiveOutcome {
     Executive { message: ReceivedMessage, seen: Option<ExecutiveEventSeen> },
 }
 
+/// A member parked on its pump's receive: root's parked-run table holds its run and root holds
+/// the run token. Only root performs the posted receive, and only `resume_pump_park` consumes
+/// this record.
+struct ParkedPumpTurn {
+    index: usize,
+    job: TurnJobId,
+    turn: RootTurn,
+    wait: ExecutorWait,
+    cell: *const PumpTurnCell,
+    request: ParkedReceive,
+}
+
+/// Where a turn stands after its member answers.
+enum PumpTurnStep {
+    Parked(ParkedPumpTurn),
+    Done(PumpTurnProgress),
+}
+
 /// One member's turn cell. Root writes it only while the member is blocked in its receive,
 /// and the member only while root is blocked in its Call: the private Call and its Reply are
 /// the only handoff, each side's write precedes the IPC that wakes the other, and the kernel
@@ -457,17 +475,17 @@ impl NativeWorkerProbe {
         let (mut run, mut member) = (run, member);
         loop {
             let (info, result, echoed) = returned;
-            if info == PUMP_TURN_PARKED_INFO {
-                (run, member, returned) = unsafe {
-                    self.settle_pump_park(run, member, job, turn, (info, result, echoed))
-                }
+            let parked = match unsafe {
+                self.advance_pump_turn(run, member, job, turn, (info, result, echoed))
+            }
+            .map_err(PumpTurnError::Lost)?
+            {
+                PumpTurnStep::Done(progress) => return Ok(progress),
+                PumpTurnStep::Parked(parked) => parked,
+            };
+            let outcome = unsafe { receive_for_parked(&parked.request) };
+            (run, member, returned) = unsafe { self.resume_pump_park(parked, outcome) }
                 .map_err(PumpTurnError::Lost)?;
-                continue;
-            }
-            return unsafe {
-                self.settle_pump_terminal(run, &member, job, turn, (info, result, echoed))
-            }
-            .map_err(PumpTurnError::Lost);
         }
     }
 
@@ -522,18 +540,17 @@ impl NativeWorkerProbe {
             .ok_or(ProbeFailure::at(b"turn-cell", index as u64))
     }
 
-    /// Accept one exact park into root's parked-run table, perform its receive on root, and
-    /// resume the member on the same wait with the classified outcome. Returns the resumed run,
-    /// the member the table retained while it was parked, and the member's next answer.
-    #[allow(clippy::type_complexity)]
-    unsafe fn settle_pump_park(
+    /// Accept one exact park into root's parked-run table. The member stays parked on its wait
+    /// with its posted receive, and root takes back its run token: nothing runs on the member
+    /// until root resumes it with that receive's outcome.
+    unsafe fn accept_pump_park(
         &mut self,
         run: ExecutorRun,
         member: TurnMember,
         job: TurnJobId,
         turn: RootTurn,
         (info, result, echoed): (u64, u64, u64),
-    ) -> Result<(ExecutorRun, TurnMember, (u64, u64, u64)), ProbeFailure> {
+    ) -> Result<ParkedPumpTurn, ProbeFailure> {
         let index = member.index;
         let at = |stage| ProbeFailure::at(stage, index as u64);
         let exact = private_transport::checked_reoffer(
@@ -579,18 +596,38 @@ impl NativeWorkerProbe {
             Err((_, run, _parked, _member)) =>
                 return self.retain_turn_run(run, at(b"turn-park-refused")),
         };
+        self.root = Some(token);
         self.turn_receipt(index, turn, b"parked");
-        let outcome = unsafe { receive_for_parked(&request) };
+        Ok(ParkedPumpTurn { index, job, turn, wait, cell, request })
+    }
+
+    /// Resume a parked member on its same wait with the outcome of the receive it posted.
+    /// Returns the resumed run, the member the table retained while it was parked, and the
+    /// member's next answer.
+    #[allow(clippy::type_complexity)]
+    unsafe fn resume_pump_park(
+        &mut self,
+        parked: ParkedPumpTurn,
+        outcome: ParkedReceiveOutcome,
+    ) -> Result<(ExecutorRun, TurnMember, (u64, u64, u64)), ProbeFailure> {
+        let ParkedPumpTurn { index, job, turn, wait, cell, request: _ } = parked;
+        let at = |stage| ProbeFailure::at(stage, index as u64);
+        let token = self.root.take();
         if let Err(outcome) = unsafe { (*cell).post_outcome(job.nonce(), outcome) } {
             return self.quarantine_parked_member(
                 index, job, turn, wait, token, Some(outcome), at(b"turn-outcome"));
         }
+        let Some(token) = token else {
+            // The posted arrival stays in the parked member's cell.
+            return self.quarantine_parked_member(
+                index, job, turn, wait, None, None, at(b"turn-root-token"));
+        };
         let (run, parked) = match self.parked_turn_runs.resume(&mut self.table, token, wait) {
             Ok(resumed) => resumed,
             // The posted arrival stays in the parked member's cell.
             Err((_, token)) =>
                 return self.quarantine_parked_member(
-                    index, job, turn, wait, token, None, at(b"turn-resume")),
+                    index, job, turn, wait, Some(token), None, at(b"turn-resume")),
         };
         if parked.job() != job {
             return self.retain_turn_run(run, at(b"turn-resume-job"));
@@ -613,6 +650,24 @@ impl NativeWorkerProbe {
             member.endpoint, member.reply, PUMP_TURN_RESUME_INFO, job.nonce(), [0, 0],
         );
         Ok((run, member, returned))
+    }
+
+    /// Classify the member's answer: a park leaves the member parked in root's table, anything
+    /// else must be the turn's exact terminal.
+    unsafe fn advance_pump_turn(
+        &mut self,
+        run: ExecutorRun,
+        member: TurnMember,
+        job: TurnJobId,
+        turn: RootTurn,
+        returned: (u64, u64, u64),
+    ) -> Result<PumpTurnStep, ProbeFailure> {
+        if returned.0 == PUMP_TURN_PARKED_INFO {
+            return unsafe { self.accept_pump_park(run, member, job, turn, returned) }
+                .map(PumpTurnStep::Parked);
+        }
+        unsafe { self.settle_pump_terminal(run, &member, job, turn, returned) }
+            .map(PumpTurnStep::Done)
     }
 
     /// Accept the exact terminal and take the step's result, which must be of the posted kind.
@@ -756,11 +811,13 @@ impl NativeWorkerProbe {
         job: TurnJobId,
         turn: RootTurn,
         wait: ExecutorWait,
-        token: RunToken,
+        token: Option<RunToken>,
         unposted: Option<ParkedReceiveOutcome>,
         failure: ProbeFailure,
     ) -> Result<T, ProbeFailure> {
-        self.root = Some(token);
+        if let Some(token) = token {
+            self.root = Some(token);
+        }
         // Its parked run stays in root's table, where every arrival for it is refused.
         let tracked: &[u8] = match self.parked_turn_runs.quarantine(wait) {
             Ok(()) => b"",
