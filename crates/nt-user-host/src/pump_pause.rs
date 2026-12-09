@@ -13,7 +13,6 @@ pub struct PumpStops {
     /// A labelled provider-wait Call whose physical identity or lane page was refused.
     pub capture_refused: bool,
     pub receive: bool,
-    pub root_ingress: bool,
     pub service_wait: bool,
     pub root_maintenance: bool,
     pub nested_restore: bool,
@@ -36,7 +35,6 @@ pub enum PumpPause {
     Completed,
     CaptureRefused,
     Receive,
-    RootIngress,
     ServiceWait,
     RootMaintenance,
     NestedRestore,
@@ -55,11 +53,10 @@ pub enum PumpPause {
 }
 
 impl PumpPause {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 17] = [
         Self::Completed,
         Self::CaptureRefused,
         Self::Receive,
-        Self::RootIngress,
         Self::ServiceWait,
         Self::RootMaintenance,
         Self::NestedRestore,
@@ -83,8 +80,6 @@ impl PumpPause {
             Self::CaptureRefused
         } else if stops.receive {
             Self::Receive
-        } else if stops.root_ingress {
-            Self::RootIngress
         } else if stops.service_wait {
             Self::ServiceWait
         } else if stops.root_maintenance {
@@ -122,7 +117,6 @@ impl PumpPause {
             stops.completed,
             stops.capture_refused,
             stops.receive,
-            stops.root_ingress,
             stops.service_wait,
             stops.root_maintenance,
             stops.nested_restore,
@@ -156,7 +150,6 @@ impl PumpPause {
             Self::Completed => "completed",
             Self::CaptureRefused => "capture-refused",
             Self::Receive => "receive",
-            Self::RootIngress => "root-ingress",
             Self::ServiceWait => "service-wait",
             Self::RootMaintenance => "root-maintenance",
             Self::NestedRestore => "nested-restore",
@@ -192,7 +185,6 @@ pub enum ResumePumpPause {
     Completed,
     CaptureRefused,
     Receive,
-    RootIngress,
     ServiceWait,
     NestedRestore,
     NestedChildReady,
@@ -213,7 +205,6 @@ impl ResumePumpPause {
             Self::Completed => PumpPause::Completed,
             Self::CaptureRefused => PumpPause::CaptureRefused,
             Self::Receive => PumpPause::Receive,
-            Self::RootIngress => PumpPause::RootIngress,
             Self::ServiceWait => PumpPause::ServiceWait,
             Self::NestedRestore => PumpPause::NestedRestore,
             Self::NestedChildReady => PumpPause::NestedChildReady,
@@ -244,7 +235,6 @@ impl TryFrom<PumpPause> for ResumePumpPause {
             PumpPause::Completed => Self::Completed,
             PumpPause::CaptureRefused => Self::CaptureRefused,
             PumpPause::Receive => Self::Receive,
-            PumpPause::RootIngress => Self::RootIngress,
             PumpPause::ServiceWait => Self::ServiceWait,
             PumpPause::NestedRestore => Self::NestedRestore,
             PumpPause::NestedChildReady => Self::NestedChildReady,

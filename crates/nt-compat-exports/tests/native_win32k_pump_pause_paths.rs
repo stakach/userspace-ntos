@@ -6,11 +6,10 @@ const GLUE: &str = include_str!("../../../components/ntos-executive/src/win32k_g
 const RECEIVE: &str = include_str!("../../../components/ntos-executive/src/win32k_receive.rs");
 const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
 
-const ALL: [&str; 18] = [
+const ALL: [&str; 17] = [
     "Completed",
     "CaptureRefused",
     "Receive",
-    "RootIngress",
     "ServiceWait",
     "RootMaintenance",
     "NestedRestore",
@@ -70,7 +69,7 @@ struct Path {
     unowned_trace: Option<&'static str>,
 }
 
-const PATHS: [Path; 8] = [
+const PATHS: [Path; 7] = [
     Path {
         source: GLUE,
         signature: "unsafe fn win32k_dispatch_wide_observed_inner(",
@@ -84,7 +83,6 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
-            "RootIngress",
             "ServiceWait",
             "NestedRestore",
             "NestedChildReady",
@@ -106,7 +104,6 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
-            "RootIngress",
             "ServiceWait",
             "NestedRestore",
             "NestedChildReady",
@@ -129,7 +126,6 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
-            "RootIngress",
             "ServiceWait",
             "NestedRestore",
             "NestedChildReady",
@@ -151,7 +147,6 @@ const PATHS: [Path; 8] = [
             "Completed",
             "CaptureRefused",
             "Receive",
-            "RootIngress",
             "ServiceWait",
             "NestedRestore",
             "NestedChildReady",
@@ -169,12 +164,6 @@ const PATHS: [Path; 8] = [
     Path {
         source: RECEIVE,
         signature: "pub(crate) unsafe fn classify_root_maintenance_returned_pump(",
-        owned: &ALL,
-        unowned_trace: None,
-    },
-    Path {
-        source: RECEIVE,
-        signature: "pub(crate) unsafe fn classify_root_ingress_unwind_result(",
         owned: &ALL,
         unowned_trace: None,
     },
@@ -312,7 +301,6 @@ fn the_pump_result_maps_every_stop_into_the_shared_pause() {
         "completed: self.completed",
         "capture_refused: self.provider_wait_capture_refusal.is_some()",
         "receive: self.receive_yield().is_some()",
-        "root_ingress: self.root_ingress_yield().is_some()",
         "service_wait: self.service_wait_yield.is_some()",
         "root_maintenance: self.maintenance_yield.is_some()",
         "nested_restore: self.nested_restore_yield.is_some()",
@@ -335,10 +323,9 @@ const RESUME_EXECUTE: &str =
     include_str!("../../../components/ntos-executive/src/component_resume_execute.rs");
 const TERMINAL: &str = include_str!("../../../components/ntos-executive/src/component_terminal.rs");
 
-/// Pauses whose owner is not implemented yet: root ingress (#676) and the nested kinds
-/// (#628). A resume path keeps their raw pump and Reply in quarantine, never a status.
-const RETAINED: [&str; 5] = [
-    "RootIngress",
+/// Pauses whose owner is not implemented yet: the nested kinds (#628). A resume path
+/// keeps their raw pump and Reply in quarantine, never a status.
+const RETAINED: [&str; 4] = [
     "NestedRestore",
     "NestedChildReady",
     "NestedChildQuarantined",
@@ -350,8 +337,8 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
     for path in PATHS.iter().filter(|path| path.unowned_trace.is_some()) {
         let body = body(path.source, path.signature);
         let at = body
-            .find("retained @ (ResumePumpPause::RootIngress")
-            .unwrap_or_else(|| panic!("{} retains root ingress", path.signature));
+            .find("retained @ (ResumePumpPause::NestedRestore")
+            .unwrap_or_else(|| panic!("{} retains nested restore", path.signature));
         let (pattern, arm) = body[at..].split_once("=>").unwrap();
         for pause in RETAINED {
             assert!(
@@ -516,11 +503,11 @@ fn resume_paths_narrow_their_pause_and_retain_a_wall() {
         "pub(crate) unsafe fn component_pump_continue_service_wait(",
     ] {
         assert!(body(SPAWN, entry)
-            .contains("component_pump_continue_receive_half(ch, previous, false, false, false)"));
+            .contains("component_pump_continue_receive_half(ch, previous, false, false)"));
     }
     assert!(
         body(SPAWN, "unsafe fn component_pump_continue_receive_half(")
-            .contains("return_on_seh_refusal, None, false, None, false,")
+            .contains("false, None, false, None, false,")
     );
 }
 
@@ -539,9 +526,8 @@ const GUI_RESULT_PATHS: [(&str, &str); 2] = [
 
 /// Pauses a GUI copyout's returned pump has no wait owner for. Both origins keep the raw
 /// pump in the GUI row: a Root row is quarantined, a Resumed frame retains its pump.
-const GUI_RETAINED: [&str; 12] = [
+const GUI_RETAINED: [&str; 11] = [
     "CaptureRefused",
-    "RootIngress",
     "RootMaintenance",
     "NestedRestore",
     "NestedChildReady",

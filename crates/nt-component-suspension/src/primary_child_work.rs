@@ -74,7 +74,6 @@ pub struct TransientNestedParent<R, D> {
     pub parked: bool,
     pub physical_held: bool,
     pub canonical_pending: bool,
-    pub root_admission_absent: bool,
 }
 
 /// A separately authenticated worker with its own Call, bank, TCB and CSpace.
@@ -105,7 +104,6 @@ pub fn transient_nested_primary_worker_divertible<R: Eq, D: Eq>(
         && parent.parked
         && parent.physical_held
         && parent.canonical_pending
-        && parent.root_admission_absent
         && parent.route == primary.route
         && parent.dispatch == primary.dispatch
         && parent.reply == primary.reply
@@ -181,7 +179,7 @@ mod tests {
         }, TransientNestedParent {
             route: 0x101, dispatch: 0x222, reply: 0x333,
             scope_sequence: 0x51, unique: true, parked: true,
-            physical_held: true, canonical_pending: true, root_admission_absent: true,
+            physical_held: true, canonical_pending: true,
         }, IndependentDispatchWorker {
             route: 0x102, executor_tcb: 0x777, request_bank: 0x888,
             capability_space: 0x999, provider_domain: (7, 8),
@@ -211,7 +209,6 @@ mod tests {
             TransientNestedParent { parked: false, ..parent },
             TransientNestedParent { physical_held: false, ..parent },
             TransientNestedParent { canonical_pending: false, ..parent },
-            TransientNestedParent { root_admission_absent: false, ..parent },
         ] {
             assert!(!transient_nested_primary_worker_divertible(
                 primary, Some(stale), Some(worker)));

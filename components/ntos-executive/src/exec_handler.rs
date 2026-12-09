@@ -155,7 +155,6 @@ mod user_hive_image;
 
 #[path = "exec_file_capture.rs"]
 mod file_capture;
-pub(crate) use file_capture::RootIngressReadPreflight;
 
 #[path = "exec_file_create.rs"]
 mod file_create;
@@ -29059,7 +29058,7 @@ impl ExecNtHandler {
     }
 
     /// Shared process-local File route lookup. The caller supplies the authenticated PID;
-    /// selected root ingress must never borrow this handler's ambient `self.pi`.
+    /// a selected caller must never borrow this handler's ambient `self.pi`.
     fn hosted_file_route_for_pid(
         &self,
         pid: nt_process::ProcessId,

@@ -45,7 +45,7 @@ pub(super) struct SelectedFileTransferRetained {
 }
 
 #[allow(dead_code)]
-#[must_use = "park the exact child Reply before acknowledging RootIngress"]
+#[must_use = "park the exact child Reply before acknowledging the selected Call"]
 pub(super) struct SelectedFileTransferReady {
     pub identity: nt_io_manager::PendingFileIoIdentity,
     pub reply_park: root_reply_park::RootReplyPark,

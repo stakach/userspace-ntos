@@ -204,7 +204,6 @@ pub(crate) unsafe fn progress_receive_page_holder(
                          win32k_glue::win32k_client_context_is_admitted(hosted.pending.client()),
                          pending_is_page_holder(hosted.pending, identity)),
                     ComponentNativeContinuation::Kernel(_) => (2, 0, false, false, false),
-                    ComponentNativeContinuation::RootIngress(_) => (3, 0, false, false, false),
                 };
             RawReceivePageTop {
                 owner: frame.owner, key: frame.key,

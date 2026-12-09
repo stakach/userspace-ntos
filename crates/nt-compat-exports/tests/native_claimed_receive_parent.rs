@@ -38,7 +38,7 @@ fn physical_restore_retains_claim_until_page_acknowledges() {
 fn ordinary_redrive_cannot_consume_a_claimed_receive() {
     let ordinary = section("fn ordinary_row(", "/// The `Drop` half");
     assert!(ordinary.contains("parent.claimed_receive.is_none()"));
-    let mark = section("fn mark_restore_pending(", "unsafe fn mark_undelivered_root_restore_pending(");
+    let mark = section("fn mark_restore_pending(", "/// A pure canonical preflight refusal");
     assert!(mark.contains("parent.claimed_receive.is_some()"));
 }
 

@@ -244,37 +244,6 @@ unsafe fn install_hosted_reply(reply: u64) -> HostedReplyImport {
     HostedReplyImport::Imported
 }
 
-/// Selected ordinary child import. The native importer alone classifies a completed rollback
-/// as no effect; CALLS independently verifies its exact Reply and held parent before reopening
-/// the pure pass. This adapter remains dormant until the outer RootIngress route is admitted.
-pub(crate) enum SelectedRootImportResult {
-    Message((u64, u64, u64, u64, u64, u64)),
-    RefusedNoEffect,
-    Retained,
-}
-
-pub(crate) unsafe fn import_selected_root_child(
-    snapshot: runtime::PendingSnapshot,
-    admission: nt_component_suspension::ExternalAdmissionKey,
-    parent: nt_component_suspension::NestedExecutionIdentity,
-) -> SelectedRootImportResult {
-    let imported = runtime::take_selected_root_hosted_with(
-        snapshot, admission, parent, |reply, _message| match install_hosted_reply(reply) {
-            HostedReplyImport::Imported => runtime::RootReplyImportOutcome::Imported,
-            HostedReplyImport::RefusedNoEffect =>
-                runtime::RootReplyImportOutcome::RefusedNoEffect,
-            HostedReplyImport::Retained => runtime::RootReplyImportOutcome::Retained,
-        },
-    );
-    match imported {
-        Ok((_reply, message)) => SelectedRootImportResult::Message(materialize(message)),
-        Err(runtime::SelectedRootImportFailure::RefusedNoEffect) =>
-            SelectedRootImportResult::RefusedNoEffect,
-        Err(runtime::SelectedRootImportFailure::Retained(_)) =>
-            SelectedRootImportResult::Retained,
-    }
-}
-
 /// Root-only. While it excludes, root receive admits no other Call, autonomous work or receive.
 static mut HANDOFF_GATE: HandoffAdmissionGate<crate::HostedThreadRole> = HandoffAdmissionGate::new();
 
