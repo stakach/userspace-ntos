@@ -649,12 +649,35 @@ pub(super) unsafe fn syscall(
                                 b"callback-context-publication-uncertain",
                             ));
                         }
-                        // A suspended provider wait has a pending continuation that no owner
-                        // would retain on this path.
-                        return fence_uncertain_callback_completion(
-                            &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
-                            lp.msg.m0, b"callback-context-publication-uncertain-wait",
+                        // A suspended wait holds the lane's only resume record. Keep it with
+                        // the caller's Reply in one quarantined callback-wait row (#729): the
+                        // wait is never admitted, so the lane and the caller stay blocked for
+                        // good, while every other owner keeps being served.
+                        let reason: &'static [u8] = b"callback-context-publication-uncertain-wait";
+                        let wait = RetainedCallbackWait::suspended(
+                            completion, local().reply_main_slot.load(Ordering::Relaxed),
+                        ).expect("only a suspended wait reaches here");
+                        let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+                            // The Reply stays in root's slot with no owner to take it.
+                            drop(wait_record_reservation);
+                            return fence_uncertain_callback_completion(
+                                &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                                lp.msg.m0, reason,
+                            );
+                        };
+                        callback_wait_retention::contain_reserved_callback_wait(
+                            wait, wait_record_reservation,
                         );
+                        reply_park.commit();
+                        procs[pi].faults = lp.exit.faults;
+                        procs[pi].first = lp.exit.first;
+                        procs[pi].ntfaults = lp.exit.ntfaults;
+                        pfilled[pi] = *filled_pages;
+                        let ssn = lp.msg.m0;
+                        return ControlFlow::Break(receive_after_contained_caller(
+                            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                            fenced_caller, ssn, reason,
+                        ));
                     }
                     let staged_context = match completion {
                         win32k_glue::CompletedUserCallback::CaptureRefused { .. } => {
@@ -732,157 +755,22 @@ pub(super) unsafe fn syscall(
                             }
                             callback_context
                         }
-                        win32k_glue::CompletedUserCallback::ProviderWaitSuspended {
-                            pending,
-                            callback_token,
-                            callback_context,
-                        } => {
-                            let dispatch_id = pending.dispatch.dispatch_id;
+                        win32k_glue::CompletedUserCallback::ProviderWaitSuspended { .. }
+                        | win32k_glue::CompletedUserCallback::LpcWaitSuspended { .. }
+                        | win32k_glue::CompletedUserCallback::ReceiveSuspended { .. }
+                        | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {
                             let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-                                panic!("callback provider wait must retain its original Reply");
+                                panic!("callback wait must retain its original Reply");
                             };
+                            let wait = RetainedCallbackWait::suspended(
+                                completion, local().reply_main_slot.load(Ordering::Relaxed),
+                            ).expect("a suspended callback completion is a wait");
+                            let dispatch_id = wait.dispatch_id();
                             // The Reply belongs to the admitted continuation or, on any other
                             // outcome, to the retained callback-wait owner (#336).
-                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
-                                wait: CallbackWait::Provider(pending),
-                                reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
-                                transfer: ComponentCallbackTransfer {
-                                    token: callback_token,
-                                    context: callback_context,
-                                },
-                                destination: HostedContinuationDestination::Win32k,
-                            }, wait_record_reservation);
-                            reply_park.commit();
-                            procs[pi].faults = lp.exit.faults;
-                            procs[pi].first = lp.exit.first;
-                            procs[pi].ntfaults = lp.exit.ntfaults;
-                            pfilled[pi] = *filled_pages;
-                            let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
-                            if component_suspension_owns_hosted_dispatch(dispatch_id) {
-                                mark_wait_parked(
-                                    &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
-                                )?;
-                            }
-                            let _ = finalize_service_loop_state(&mut nt_handler);
-                            let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
-                            let (nb, nmi, nm0, nm1, nm2, nm3) =
-                                receive(
-                                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
-                                )?;
-                            lp.msg.badge = nb;
-                            lp.msg.mi = nmi;
-                            lp.msg.m0 = nm0;
-                            lp.msg.m1 = nm1;
-                            lp.msg.m2 = nm2;
-                            lp.msg.m3 = nm3;
-                            return ControlFlow::Break(Turn::Next);
-                        }
-                        win32k_glue::CompletedUserCallback::LpcWaitSuspended {
-                            pending,
-                            callback_token,
-                            callback_context,
-                        } => {
-                            let dispatch_id = pending.dispatch.dispatch_id;
-                            let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-                                panic!("callback LPC wait must retain its original Reply");
-                            };
-                            // The Reply belongs to the admitted continuation or, on any other
-                            // outcome, to the retained callback-wait owner (#336).
-                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
-                                wait: CallbackWait::Lpc(pending),
-                                reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
-                                transfer: ComponentCallbackTransfer {
-                                    token: callback_token,
-                                    context: callback_context,
-                                },
-                                destination: HostedContinuationDestination::Win32k,
-                            }, wait_record_reservation);
-                            reply_park.commit();
-                            procs[pi].faults = lp.exit.faults;
-                            procs[pi].first = lp.exit.first;
-                            procs[pi].ntfaults = lp.exit.ntfaults;
-                            pfilled[pi] = *filled_pages;
-                            let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
-                            if component_suspension_owns_hosted_dispatch(dispatch_id) {
-                                mark_wait_parked(
-                                    &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
-                                )?;
-                            }
-                            let _ = finalize_service_loop_state(&mut nt_handler);
-                            let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
-                            let (nb, nmi, nm0, nm1, nm2, nm3) =
-                                receive(
-                                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
-                                )?;
-                            lp.msg.badge = nb;
-                            lp.msg.mi = nmi;
-                            lp.msg.m0 = nm0;
-                            lp.msg.m1 = nm1;
-                            lp.msg.m2 = nm2;
-                            lp.msg.m3 = nm3;
-                            return ControlFlow::Break(Turn::Next);
-                        }
-                        win32k_glue::CompletedUserCallback::ReceiveSuspended {
-                            pending,
-                            callback_token,
-                            callback_context,
-                        } => {
-                            let dispatch_id = pending.snapshot.dispatch.dispatch_id;
-                            let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-                                panic!("callback Receive must retain its original Reply");
-                            };
-                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
-                                wait: CallbackWait::Receive(pending),
-                                reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
-                                transfer: ComponentCallbackTransfer {
-                                    token: callback_token,
-                                    context: callback_context,
-                                },
-                                destination: HostedContinuationDestination::Win32k,
-                            }, wait_record_reservation);
-                            reply_park.commit();
-                            procs[pi].faults = lp.exit.faults;
-                            procs[pi].first = lp.exit.first;
-                            procs[pi].ntfaults = lp.exit.ntfaults;
-                            pfilled[pi] = *filled_pages;
-                            let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
-                            if component_suspension_owns_hosted_dispatch(dispatch_id) {
-                                mark_wait_parked(
-                                    &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
-                                )?;
-                            }
-                            let _ = finalize_service_loop_state(&mut nt_handler);
-                            let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
-                            let (nb, nmi, nm0, nm1, nm2, nm3) =
-                                receive(
-                                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
-                                )?;
-                            lp.msg.badge = nb;
-                            lp.msg.mi = nmi;
-                            lp.msg.m0 = nm0;
-                            lp.msg.m1 = nm1;
-                            lp.msg.m2 = nm2;
-                            lp.msg.m3 = nm3;
-                            return ControlFlow::Break(Turn::Next);
-                        }
-                        win32k_glue::CompletedUserCallback::ServiceWaitSuspended {
-                            pending,
-                            callback_token,
-                            callback_context,
-                        } => {
-                            let dispatch_id = pending.snapshot.dispatch.dispatch_id;
-                            let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-                                panic!("callback service wait must retain its original Reply");
-                            };
-                            let _ = callback_wait_retention::admit_reserved_callback_wait(&mut nt_handler, RetainedCallbackWait {
-                                wait: CallbackWait::Service(pending),
-                                reply_cap: local().reply_main_slot.load(Ordering::Relaxed),
-                                transfer: ComponentCallbackTransfer {
-                                    token: callback_token,
-                                    context: callback_context,
-                                },
-                                destination: HostedContinuationDestination::Win32k,
-                            }, wait_record_reservation);
+                            let _ = callback_wait_retention::admit_reserved_callback_wait(
+                                &mut nt_handler, wait, wait_record_reservation,
+                            );
                             reply_park.commit();
                             procs[pi].faults = lp.exit.faults;
                             procs[pi].first = lp.exit.first;

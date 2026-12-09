@@ -72,6 +72,28 @@ impl Child {
             .unwrap()
             .2
     }
+    fn settle_restarted(&mut self) -> ExternalSettlement {
+        self.call
+            .as_mut()
+            .unwrap()
+            .restart_owned(bound, |_| nt_component_suspension::ExternalRestartObservation::Acknowledged)
+            .unwrap();
+        self.receiver
+            .finish_restarted_external_with_settlement(&mut self.call, free)
+            .unwrap()
+            .2
+    }
+    fn settle_cancelled(&mut self) -> ExternalSettlement {
+        self.call
+            .as_mut()
+            .unwrap()
+            .stop_owned(|_| Ok::<_, u8>(()))
+            .unwrap();
+        self.receiver
+            .finish_cancelled_external_with_settlement(&mut self.call, free)
+            .unwrap()
+            .2
+    }
 }
 
 struct Parent {
@@ -352,4 +374,27 @@ fn acknowledgement_without_free_or_failed_reconciliation_keeps_barrier_unsettled
         .unwrap();
     barrier.accept_settlement(binding(), receipt).unwrap();
     assert!(barrier.begin_restore(&parent.scope).is_ok());
+}
+
+/// #727 F1: a child whose Call ended by exception delivery (restart) or rundown (cancel) has
+/// definitely settled, so its held parent is restored exactly once, as after an ACK.
+#[test]
+fn a_restarted_or_cancelled_child_settles_the_barrier_for_one_restore() {
+    for restarted in [true, false] {
+        let mut child = Child::new(30, 10);
+        let parent = Parent::new();
+        let mut barrier =
+            ReceiveChildBarrier::prepare(child.call.as_ref().unwrap(), binding()).unwrap();
+        barrier
+            .bind_parent(&parent.scope, parent.scope.dispatch())
+            .unwrap();
+        let settlement = if restarted { child.settle_restarted() } else { child.settle_cancelled() };
+        barrier.accept_settlement(binding(), settlement).unwrap();
+        let permit = barrier.begin_restore(&parent.scope).unwrap();
+        assert_eq!(permit.parent(), parent.scope.identity());
+        assert_eq!(
+            barrier.begin_restore(&parent.scope).unwrap_err(),
+            BarrierError::Consumed
+        );
+    }
 }
