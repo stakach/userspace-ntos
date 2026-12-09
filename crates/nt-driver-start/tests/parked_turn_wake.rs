@@ -8,7 +8,7 @@ use nt_driver_start::{
     ParkedWait, ReadyNow, RootHold, TurnWake, WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 14] = [
+const WAITS: [ParkedWait; 15] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
@@ -23,6 +23,7 @@ const WAITS: [ParkedWait; 14] = [
     ParkedWait::ParentRetry,
     ParkedWait::OwnerDeadline,
     ParkedWait::DeferredChild,
+    ParkedWait::PoolMember,
 ];
 
 fn states() -> Vec<ParkedTurnState> {
@@ -172,6 +173,9 @@ fn each_root_made_progress_wakes_through_its_own_epoch() {
         (ParkedWait::CallbackQuarantine, WakeSource::Quarantine),
         (ParkedWait::ProviderCompletion, WakeSource::Completion),
         (ParkedWait::StartBudget, WakeSource::Budget),
+        // #382 T3: a step that found no admissible pool member waits for a member's release,
+        // never for a periodic re-pass.
+        (ParkedWait::PoolMember, WakeSource::MemberRelease),
     ];
     for (wait, source) in expected {
         assert_eq!(
@@ -190,6 +194,7 @@ fn advance(epochs: &mut WakeEpochs, source: WakeSource) {
         WakeSource::FileBlock => epochs.file_blocked += 1,
         WakeSource::ConnectQuarantine => epochs.connect_quarantined += 1,
         WakeSource::LocalChild => epochs.local_child += 1,
+        WakeSource::MemberRelease => epochs.member_released += 1,
         source => unreachable!("{source:?} is not an epoch"),
     }
 }
@@ -204,6 +209,7 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
         WakeSource::FileBlock,
         WakeSource::ConnectQuarantine,
         WakeSource::LocalChild,
+        WakeSource::MemberRelease,
     ] {
         let mut epochs = WakeEpochs {
             lane_idle: 7,
@@ -213,6 +219,7 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
             file_blocked: 2,
             connect_quarantined: 5,
             local_child: 0,
+            member_released: 9,
         };
         let mut wake = ParkedTurnWake::new();
         wake.observe_park(epochs);
