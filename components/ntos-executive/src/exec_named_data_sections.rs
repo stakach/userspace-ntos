@@ -664,6 +664,19 @@ impl ExecNtHandler {
             .ok_or(0xC000_00BB) // STATUS_NOT_SUPPORTED
     }
 
+    /// The stored descriptor of a named data Section; an unnamed Section has none.
+    pub(crate) fn named_data_section_descriptor(
+        &self,
+        section: nt_process::SectionId,
+    ) -> Option<&[u8]> {
+        let ctx = self.loop_ctx?;
+        let identity = unsafe { &*ctx.generic_sections }.section_identity(section as usize)?;
+        self.data_section_security
+            .iter()
+            .find(|record| record.identity == identity)
+            .map(|record| record.descriptor.as_slice())
+    }
+
     pub(crate) fn query_data_section_security(
         &self,
         caller: nt_process::native_handle::NativeHandleCaller,

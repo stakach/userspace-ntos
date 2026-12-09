@@ -3,7 +3,7 @@
 //!
 //! The production chain is compiled as it is: `settle_suspended_connect_pumps_inner` calls
 //! `redrive_recorded_connect_pump_turn`, which runs `run_connect_pump_turn` on root. Root Calls
-//! the member's production `worker_loop`, which runs `run_member_connect_turn`; the scripted port
+//! the member's production `worker_loop`, which runs `run_member_pump_turn`; the scripted port
 //! row yields once at `receive_or_park`, whose production `park_receive` answers root with the
 //! park. Root performs that receive itself (`receive_for_parked`) and resumes the member with the
 //! arrival or an executive event's remainder. Root and the member are real threads joined only by
@@ -15,7 +15,7 @@
 use std::process::Command;
 
 const TURN: &str =
-    include_str!("../../../components/ntos-executive/src/executor/native_connect_turn.rs");
+    include_str!("../../../components/ntos-executive/src/executor/native_pump_turn.rs");
 const POOL: &str =
     include_str!("../../../components/ntos-executive/src/executor/native_driver_turn_pool.rs");
 const TRANSPORT: &str =
@@ -71,9 +71,9 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         "{SUPPORT}\npub mod nt_component_suspension {{\n{suspension}\n{SUSPENSION_STUBS}\n}}\n\
          pub mod executor {{\n{EXECUTOR}\n\
          pub mod private_transport {{\nuse crate::sel4_rt;\n{checked}\n{TRANSPORT_STUBS}\n}}\n\
-         mod connect_turn {{\n{turn}\nuse crate::nt_component_suspension;\n{TURN_HOOKS}\n}}\n\
-         pub(crate) use connect_turn::{{park_receive, ParkedReceive, ParkedReceiveOutcome}};\n\
-         pub(crate) use connect_turn::test_hooks;\n\
+         mod pump_turn {{\n{turn}\nuse crate::nt_component_suspension;\n{TURN_HOOKS}\n}}\n\
+         pub(crate) use pump_turn::{{park_receive, ParkedReceive, ParkedReceiveOutcome}};\n\
+         pub(crate) use pump_turn::test_hooks;\n\
          pub mod driver_turn_pool {{\n{POOL_STUBS}\n{worker}\n}}\n}}\n\
          pub mod component_shared_pump {{\n\
          use crate::nt_component_suspension;\nuse crate::spawn_hosts::shared_ingress::owner::runtime;\n\
@@ -376,7 +376,9 @@ impl ExecutorRun {
 pub enum TurnNesting {
     TopLevel,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootTurn {
+    StateCensus,
     ConnectPump,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -743,9 +745,9 @@ pub struct NativeWorkerProbe {
     pub driver_turns: Vec<DriverTurn>,
     pub locals: Locals,
     pub retained_driver_turn_run: Option<ExecutorRun>,
-    pub connect_receipts: u64,
-    pub connect_quarantine_receipts: u64,
-    pub quarantined_connect_members: Vec<connect_turn::QuarantinedConnectMember>,
+    pub turn_receipts: u64,
+    pub turn_quarantine_receipts: u64,
+    pub quarantined_turn_members: Vec<pump_turn::QuarantinedTurnMember>,
 }
 
 impl NativeWorkerProbe {
@@ -758,7 +760,7 @@ impl NativeWorkerProbe {
 pub struct WorkerEntryArgs {
     pub endpoint: u64,
     pub reply: u64,
-    pub connect_turn: connect_turn::ConnectTurnCell,
+    pub pump_turn: pump_turn::PumpTurnCell,
 }
 
 /// A pool member with its own endpoint, running the production worker loop on its own thread.
@@ -766,7 +768,7 @@ pub fn spawn_member(endpoint: u64, refuse_park: bool) -> &'static mut NativeWork
     let args: &'static WorkerEntryArgs = Box::leak(Box::new(WorkerEntryArgs {
         endpoint,
         reply: endpoint + 1,
-        connect_turn: connect_turn::ConnectTurnCell::new(),
+        pump_turn: pump_turn::PumpTurnCell::new(),
     }));
     private_transport::open(endpoint);
     std::thread::spawn(move || {
@@ -797,9 +799,9 @@ pub fn spawn_member(endpoint: u64, refuse_park: bool) -> &'static mut NativeWork
         }],
         locals: Locals,
         retained_driver_turn_run: None,
-        connect_receipts: 0,
-        connect_quarantine_receipts: 0,
-        quarantined_connect_members: Vec::new(),
+        turn_receipts: 0,
+        turn_quarantine_receipts: 0,
+        quarantined_turn_members: Vec::new(),
     }))
 }
 "##;
@@ -940,7 +942,7 @@ pub(crate) mod test_hooks {
 
     /// Answer the member's outcome slot before root does, so root's own post is refused.
     pub(crate) unsafe fn spoil_outcome(args: &crate::executor::WorkerEntryArgs) {
-        let cell = &args.connect_turn;
+        let cell = &args.pump_turn;
         let nonce = cell.nonce.load(Ordering::Relaxed);
         let spoiled = ParkedReceiveOutcome::Pump(Err(runtime::Error::Receive));
         assert!(unsafe { cell.receives() }.post_response(nonce, spoiled).is_ok());
@@ -958,7 +960,7 @@ pub(crate) mod test_hooks {
     pub(crate) fn quarantined(
         probe: &crate::executor::NativeWorkerProbe,
     ) -> Vec<(usize, u64, Option<String>)> {
-        probe.quarantined_connect_members.iter()
+        probe.quarantined_turn_members.iter()
             .map(|held| (held.slot, held.job.nonce(), held.unposted.as_ref().map(describe)))
             .collect()
     }
@@ -1071,15 +1073,15 @@ mod cases {
         crate::world().exact_offers.push_back(false);
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
         let probe = unsafe { &*owner };
-        retained(probe, "stage=connect-park-uncertain");
+        retained(probe, "stage=turn-park-uncertain");
         assert_eq!(probe.table.log, ["admit", "bind-fault", "bind-job", "call-entered"]);
         assert_eq!(probe.table.phase, Phase::Entered(TurnJobId(0x10b)));
         // The next settlement finds the run still retained and the step still recorded.
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
         let world = crate::world();
-        assert!(world.out.contains("stage=connect-run-retained"),
+        assert!(world.out.contains("stage=turn-run-retained"),
             "the stop names the member that holds the run: {}", world.out);
-        assert!(!world.out.contains("stage=connect-root-token"), "{}", world.out);
+        assert!(!world.out.contains("stage=turn-root-token"), "{}", world.out);
         assert_eq!(world.pump_steps, ["member"], "the step never runs twice");
         let probe = unsafe { &*owner };
         assert_eq!(probe.table.log.iter().filter(|step| **step == "admit").count(), 1);
@@ -1091,7 +1093,7 @@ mod cases {
         let owner = world(true, true).unwrap();
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
         let probe = unsafe { &*owner };
-        retained(probe, "stage=connect-park-refused");
+        retained(probe, "stage=turn-park-refused");
         assert_eq!(
             probe.table.log,
             ["admit", "bind-fault", "bind-job", "call-entered", "park-refused"],
@@ -1111,7 +1113,7 @@ mod cases {
         }
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
         let probe = unsafe { &*owner };
-        quarantined(probe, "connect-outcome", "retained");
+        quarantined(probe, "turn-outcome", "retained");
         assert_eq!(
             crate::executor::test_hooks::quarantined(probe),
             [(0, 0x10b, Some("pump:Ok(Call { badge: 82 })".to_string()))],
@@ -1128,7 +1130,7 @@ mod cases {
         unsafe { (*(owner as *mut NativeWorkerProbe)).table.refuse_resume = true };
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
         let probe = unsafe { &*owner };
-        quarantined(probe, "connect-resume", "in-cell");
+        quarantined(probe, "turn-resume", "in-cell");
         assert_eq!(crate::executor::test_hooks::quarantined(probe), [(0, 0x10b, None)]);
         assert_eq!(probe.table.log.last(), Some(&"resume-refused"));
     }
@@ -1179,9 +1181,9 @@ mod cases {
         }
         let probe = unsafe { &*owner };
         let world = crate::world();
-        assert_eq!(world.out.matches("connect-refused stage=connect-bind-turn").count(), 2,
+        assert_eq!(world.out.matches("connect-refused stage=turn-bind-turn").count(), 2,
             "{}", world.out);
-        assert!(!world.out.contains("connect-root-token"), "{}", world.out);
+        assert!(!world.out.contains("turn-root-token"), "{}", world.out);
         assert_eq!(probe.table.log,
             ["admit", "bind-fault", "fault-unwound", "admit", "bind-fault", "fault-unwound"]);
         assert_eq!(probe.table.phase, crate::nt_component_suspension::Phase::Root);
@@ -1197,7 +1199,7 @@ mod cases {
         let owner = world(true, false).unwrap();
         unsafe { (*(owner as *mut NativeWorkerProbe)).table.refuse_call_entry = true };
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Blocked);
-        assert!(crate::world().out.contains("connect-refused stage=connect-call-entry"));
+        assert!(crate::world().out.contains("connect-refused stage=turn-call-entry"));
         assert_eq!(unsafe { &*owner }.table.log, ["admit", "bind-fault", "bind-job", "job-unwound"]);
         crate::world().arrivals.push_back(Ok(Arrival::Call { badge: 0x54 }));
         assert_eq!(unsafe { settle() }, ConnectPumpSettlement::Settled);

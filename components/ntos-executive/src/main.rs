@@ -7634,6 +7634,7 @@ fn print_periodic_census_heartbeat(n: u64, now: u64) {
     print_shared_receive_census();
     print_timer_deadline_census();
     unsafe { native_directory_open_work::print_census() };
+    exec_handler::print_duplicate_widened_census();
     if LSA_LOGON_IN_FLIGHT.load(Ordering::Relaxed) != 0 {
         let tcb = LSA_LOGON_LAST_TCB.load(Ordering::Relaxed);
         print_str(b"[lsa-logon-census] calls=");
@@ -24743,10 +24744,6 @@ struct ExecNtHandler {
     current_native_call_transport: bool,
     /// Address-space policy for the currently dispatched native call.
     current_user_memory: SyscallUserMemory,
-    /// Client process whose LPC request the current server thread is servicing. The generic receive
-    /// path binds this to the worker until it replies, allowing object services to resolve
-    /// client-owned handles without an image-specific transport.
-    current_server_client_pid: u32,
     /// Promoted acquisition whose retained route replaces process-handle lookup on retry.
     active_synchronous_file_retry: Option<nt_io_manager::SynchronousFileIngress>,
     /// Routed image page whose provider bytes this dispatch's copy needed and could not wait

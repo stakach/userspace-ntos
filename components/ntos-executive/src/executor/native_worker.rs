@@ -47,10 +47,10 @@ mod timer_route;
 #[path = "native_driver_turn_pool.rs"]
 mod driver_turn_pool;
 #[cfg(feature = "executor-processor-number-route")]
-#[path = "native_connect_turn.rs"]
-mod connect_turn;
+#[path = "native_pump_turn.rs"]
+mod pump_turn;
 #[cfg(feature = "executor-processor-number-route")]
-pub(crate) use connect_turn::{park_receive, ParkedReceive, ParkedReceiveOutcome};
+pub(crate) use pump_turn::{park_receive, ParkedReceive, ParkedReceiveOutcome};
 #[cfg(feature = "executor-processor-number-route")]
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 
@@ -144,9 +144,9 @@ struct WorkerEntryArgs {
     reply: u64,
     expected_local: *const ExecutorLocal,
     role: NativeWorkerRole,
-    /// A driver-turn member's CONNECT turn cell (#382 step 2c).
+    /// A driver-turn member's pump-turn cell (#382 step 2c, T1).
     #[cfg(feature = "executor-processor-number-route")]
-    connect_turn: connect_turn::ConnectTurnCell,
+    pump_turn: pump_turn::PumpTurnCell,
     #[cfg(feature = "executor-processor-number-route")]
     processor_route: core::sync::atomic::AtomicPtr<nt_user_host::processor_route::ProcessorReadRoute>,
     #[cfg(feature = "executor-processor-number-route")]
@@ -269,14 +269,14 @@ pub(crate) struct NativeWorkerProbe {
     retained_driver_turn_run: Option<nt_component_suspension::ExecutorRun>,
     /// Bounded `[executor-turn] slot/turn=connect/...` receipts printed so far.
     #[cfg(feature = "executor-processor-number-route")]
-    connect_receipts: u64,
-    /// Members parked on a CONNECT turn root could not resume, each with its pump, private
+    turn_receipts: u64,
+    /// Members parked on a pump turn root could not resume, each with its pump, private
     /// Reply and the arrival root consumed for it (#382 S3c).
     /// Bounded `[executor-turn-quarantine]` receipts printed so far.
     #[cfg(feature = "executor-processor-number-route")]
-    connect_quarantine_receipts: u64,
+    turn_quarantine_receipts: u64,
     #[cfg(feature = "executor-processor-number-route")]
-    quarantined_connect_members: alloc::vec::Vec<connect_turn::QuarantinedConnectMember>,
+    quarantined_turn_members: alloc::vec::Vec<pump_turn::QuarantinedTurnMember>,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_probe_attempted: bool,
     #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -327,11 +327,11 @@ impl NativeWorkerProbe {
                 driver_turn_pool: nt_component_suspension::ExecutorPool::new(),
                 retained_driver_turn_run: None,
                 #[cfg(feature = "executor-processor-number-route")]
-                connect_receipts: 0,
+                turn_receipts: 0,
                 #[cfg(feature = "executor-processor-number-route")]
-                connect_quarantine_receipts: 0,
+                turn_quarantine_receipts: 0,
                 #[cfg(feature = "executor-processor-number-route")]
-                quarantined_connect_members: alloc::vec::Vec::new(),
+                quarantined_turn_members: alloc::vec::Vec::new(),
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_probe_attempted: false,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -580,7 +580,7 @@ impl NativeWorkerProbe {
                 expected_local: base,
                 role,
                 #[cfg(feature = "executor-processor-number-route")]
-                connect_turn: connect_turn::ConnectTurnCell::new(),
+                pump_turn: pump_turn::PumpTurnCell::new(),
                 #[cfg(feature = "executor-processor-number-route")]
                 processor_route: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 #[cfg(feature = "executor-processor-number-route")]
