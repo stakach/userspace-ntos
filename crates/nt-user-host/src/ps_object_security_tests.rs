@@ -273,3 +273,47 @@ fn a_missing_target_is_not_authorized() {
     );
     assert_eq!(references(&f.tokens, &[f.user_token]), before);
 }
+
+#[test]
+fn a_widened_duplicate_is_checked_as_the_calling_subject() {
+    let mut f = fixture();
+    system_created_target(&mut f);
+    let system_token = f.pm.process_primary_token(f.system).unwrap();
+    let before = references(&f.tokens, &[system_token, f.user_token]);
+    let descriptor = f.pm.process_security(f.user).unwrap().to_vec();
+    let process = nt_security::DuplicateSecurity::Process(&descriptor);
+    let user_mode = nt_types::AccessMode::UserMode;
+
+    // SYSTEM is granted by the descriptor's SYSTEM ACE.
+    let system = caller(&f, f.system_thread, user_mode);
+    let widened = authorize_duplicate_object_widening(
+        &f.pm,
+        &mut f.tokens,
+        system,
+        &process,
+        PROCESS_QUERY_INFORMATION,
+    );
+    assert_eq!(outcome(widened), (0, PROCESS_QUERY_INFORMATION));
+
+    // The user is not in the SYSTEM-created DACL.
+    let user = caller(&f, f.user_thread, user_mode);
+    let widened = authorize_duplicate_object_widening(
+        &f.pm,
+        &mut f.tokens,
+        user,
+        &process,
+        PROCESS_QUERY_INFORMATION,
+    );
+    assert_eq!(outcome(widened), (nt_security::STATUS_ACCESS_DENIED, 0));
+
+    let kernel = caller(&f, f.user_thread, nt_types::AccessMode::KernelMode);
+    let widened = authorize_duplicate_object_widening(
+        &f.pm,
+        &mut f.tokens,
+        kernel,
+        &process,
+        PROCESS_QUERY_INFORMATION,
+    );
+    assert_eq!(outcome(widened), (0, PROCESS_QUERY_INFORMATION));
+    assert_eq!(references(&f.tokens, &[system_token, f.user_token]), before);
+}

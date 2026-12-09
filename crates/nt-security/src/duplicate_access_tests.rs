@@ -1,0 +1,265 @@
+use super::*;
+use crate::{
+    assign_directory_security, assign_process_security, assign_section_security,
+    assign_thread_security, AccessToken, SecurityAssignmentAudit, ACCESS_SYSTEM_SECURITY,
+    GENERIC_READ, KEY_GENERIC_MAPPING, MAXIMUM_ALLOWED, PROCESS_GENERIC_MAPPING,
+    STATUS_ACCESS_DENIED,
+};
+use alloc::vec::Vec;
+
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_VM_READ: u32 = 0x0010;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const THREAD_TERMINATE: u32 = 0x0001;
+const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+const FILE_READ_DATA: u32 = 0x0001;
+const FILE_WRITE_DATA: u32 = 0x0002;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const DENIED: (u32, u32) = (STATUS_ACCESS_DENIED, 0);
+
+fn primary(token: &AccessToken) -> CapturedSubjectTokens<'_> {
+    CapturedSubjectTokens {
+        primary: token,
+        client: None,
+        process_audit_id: 4,
+    }
+}
+
+fn with_debug(mut token: AccessToken) -> AccessToken {
+    for privilege in &mut token.privileges {
+        if privilege.name == crate::SE_DEBUG {
+            privilege.enabled = true;
+        }
+    }
+    token
+}
+
+type Assign = fn(&CapturedSubjectTokens<'_>, &mut SecurityAssignmentAudit) -> Result<Vec<u8>, u32>;
+
+/// A descriptor SYSTEM assigned: SYSTEM GA; Administrators GR|GX|RC (ReactOS SeSystemDefaultDacl).
+fn system_created(assign: Assign) -> Vec<u8> {
+    assign(
+        &primary(&AccessToken::system()),
+        &mut SecurityAssignmentAudit::default(),
+    )
+    .unwrap()
+}
+
+fn system_created_named(
+    assign: fn(
+        &CapturedSubjectTokens<'_>,
+        Option<&[u8]>,
+        Option<&[u8]>,
+        ProcessorMode,
+        &mut SecurityAssignmentAudit,
+    ) -> Result<Vec<u8>, u32>,
+) -> Vec<u8> {
+    let mut audit = SecurityAssignmentAudit::default();
+    let system = AccessToken::system();
+    assign(
+        &primary(&system),
+        None,
+        None,
+        ProcessorMode::UserMode,
+        &mut audit,
+    )
+    .unwrap()
+}
+
+fn widen(
+    token: &AccessToken,
+    security: DuplicateSecurity<'_>,
+    target: u32,
+    mode: ProcessorMode,
+) -> (u32, u32) {
+    let result = authorize_duplicate_widening(&primary(token), &security, target, mode).unwrap();
+    (result.status, result.granted_access)
+}
+
+#[test]
+fn process_target_access_is_generic_mapped_and_limited_to_the_valid_mask() {
+    let descriptor = system_created(assign_process_security);
+    let process = DuplicateSecurity::Process(&descriptor);
+    let query = PROCESS_QUERY_INFORMATION;
+    // RtlMapGenericMask through the type mapping, then ValidAccessMask | ACCESS_SYSTEM_SECURITY.
+    let read = PROCESS_GENERIC_MAPPING.generic_read;
+    assert_eq!(
+        duplicate_access(&process, query, Some(GENERIC_READ)),
+        DuplicateAccess {
+            target: read,
+            widened: read & !query != 0,
+        }
+    );
+    // MAXIMUM_ALLOWED is not a valid process right, so asking for it alongside a held right
+    // does not widen.
+    assert_eq!(
+        duplicate_access(&process, query, Some(MAXIMUM_ALLOWED | query)),
+        DuplicateAccess {
+            target: query,
+            widened: false,
+        }
+    );
+    assert_eq!(
+        duplicate_access(&process, query, Some(ACCESS_SYSTEM_SECURITY | query)),
+        DuplicateAccess {
+            target: ACCESS_SYSTEM_SECURITY | query,
+            widened: true,
+        }
+    );
+    assert_eq!(
+        duplicate_access(&process, query, Some(PROCESS_TERMINATE)),
+        DuplicateAccess {
+            target: PROCESS_TERMINATE,
+            widened: true,
+        }
+    );
+}
+
+#[test]
+fn same_access_keeps_the_source_access_and_never_widens() {
+    let descriptor = system_created(assign_thread_security);
+    for security in [
+        DuplicateSecurity::Thread(&descriptor),
+        DuplicateSecurity::File,
+        DuplicateSecurity::Key,
+        DuplicateSecurity::Unassessed,
+    ] {
+        assert_eq!(
+            duplicate_access(&security, THREAD_QUERY_INFORMATION, None),
+            DuplicateAccess {
+                target: THREAD_QUERY_INFORMATION,
+                widened: false,
+            }
+        );
+    }
+}
+
+#[test]
+fn file_and_key_widening_compares_mapped_rights_but_stores_the_request() {
+    let file = DuplicateSecurity::File;
+    // A File handle may hold raw generic bits; FILE_READ_DATA is inside GENERIC_READ.
+    let source = GENERIC_READ | SYNCHRONIZE;
+    assert_eq!(
+        duplicate_access(&file, source, Some(FILE_READ_DATA)),
+        DuplicateAccess {
+            target: FILE_READ_DATA,
+            widened: false,
+        }
+    );
+    assert_eq!(
+        duplicate_access(&file, source, Some(FILE_WRITE_DATA)),
+        DuplicateAccess {
+            target: FILE_WRITE_DATA,
+            widened: true,
+        }
+    );
+    assert_eq!(
+        duplicate_access(&file, FILE_GENERIC_MAPPING.generic_read, Some(GENERIC_READ)),
+        DuplicateAccess {
+            target: GENERIC_READ,
+            widened: false,
+        }
+    );
+    let key_read = KEY_GENERIC_MAPPING.generic_read;
+    assert_eq!(
+        duplicate_access(&DuplicateSecurity::Key, key_read, Some(GENERIC_READ)),
+        DuplicateAccess {
+            target: GENERIC_READ,
+            widened: false,
+        }
+    );
+}
+
+#[test]
+fn unassessed_types_keep_the_raw_request_and_report_widening() {
+    let unassessed = DuplicateSecurity::Unassessed;
+    assert_eq!(
+        duplicate_access(&unassessed, 1, Some(3)),
+        DuplicateAccess {
+            target: 3,
+            widened: true,
+        }
+    );
+    assert_eq!(
+        duplicate_access(&unassessed, 3, Some(1)),
+        DuplicateAccess {
+            target: 1,
+            widened: false,
+        }
+    );
+}
+
+#[test]
+fn widened_process_and_thread_duplicates_check_the_descriptor_without_a_debug_bypass() {
+    // ObCheckObjectAccess is a plain SeAccessCheck: SeDebugPrivilege is a PsOpen* bypass only.
+    let admin = with_debug(AccessToken::admin(7));
+    let process = system_created(assign_process_security);
+    let process = DuplicateSecurity::Process(&process);
+    let mode = ProcessorMode::UserMode;
+    let read = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+    assert_eq!(widen(&admin, process, read, mode), (0, read));
+    assert_eq!(widen(&admin, process, PROCESS_TERMINATE, mode), DENIED);
+    assert_eq!(
+        widen(&AccessToken::system(), process, PROCESS_TERMINATE, mode),
+        (0, PROCESS_TERMINATE)
+    );
+    assert_eq!(
+        widen(
+            &admin,
+            process,
+            PROCESS_TERMINATE,
+            ProcessorMode::KernelMode
+        ),
+        (0, PROCESS_TERMINATE)
+    );
+
+    let thread = system_created(assign_thread_security);
+    let thread = DuplicateSecurity::Thread(&thread);
+    assert_eq!(
+        widen(&admin, thread, THREAD_QUERY_INFORMATION, mode),
+        (0, THREAD_QUERY_INFORMATION)
+    );
+    assert_eq!(widen(&admin, thread, THREAD_TERMINATE, mode), DENIED);
+}
+
+#[test]
+fn widened_section_and_directory_duplicates_check_their_stored_descriptors() {
+    let admin = AccessToken::admin(7);
+    let mode = ProcessorMode::UserMode;
+    let section = system_created_named(assign_section_security);
+    let section = DuplicateSecurity::Section(&section);
+    // SECTION_QUERY | SECTION_MAP_READ are in GENERIC_READ; SECTION_EXTEND_SIZE is not.
+    assert_eq!(widen(&admin, section, 0x0005, mode), (0, 0x0005));
+    assert_eq!(widen(&admin, section, 0x0010, mode), DENIED);
+
+    let directory = system_created_named(assign_directory_security);
+    let directory = DuplicateSecurity::Directory(&directory);
+    // DIRECTORY_QUERY is read; DIRECTORY_CREATE_OBJECT is write.
+    assert_eq!(widen(&admin, directory, 0x0001, mode), (0, 0x0001));
+    assert_eq!(widen(&admin, directory, 0x0004, mode), DENIED);
+}
+
+#[test]
+fn widened_file_and_key_duplicates_are_refused_in_either_mode() {
+    // A private SecurityProcedure gets no access state, so even kernel callers are refused.
+    let system = AccessToken::system();
+    for security in [DuplicateSecurity::File, DuplicateSecurity::Key] {
+        for mode in [ProcessorMode::UserMode, ProcessorMode::KernelMode] {
+            assert_eq!(widen(&system, security, FILE_WRITE_DATA, mode), DENIED);
+        }
+    }
+}
+
+#[test]
+fn widened_unassessed_duplicates_are_not_checked() {
+    let user = AccessToken::user(3);
+    assert_eq!(
+        widen(
+            &user,
+            DuplicateSecurity::Unassessed,
+            0x001f_0003,
+            ProcessorMode::UserMode
+        ),
+        (0, 0x001f_0003)
+    );
+}

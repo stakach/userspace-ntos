@@ -26,6 +26,7 @@ mod directory_security;
 mod file_object_security;
 mod port;
 mod ps_security;
+mod duplicate_access;
 pub mod raw_rtl;
 mod section_security;
 pub mod se_exports;
@@ -101,6 +102,10 @@ pub use native_sd::{
 pub use port::{
     authorize_port_connect, validate_secure_port_connect, SecurePortConnectSecurity,
     PORT_CONNECT, PORT_GENERIC_MAPPING, STATUS_SERVER_SID_MISMATCH,
+};
+pub use duplicate_access::{
+    authorize_duplicate_widening, duplicate_access, DuplicateAccess, DuplicateSecurity,
+    FILE_GENERIC_MAPPING,
 };
 pub use ps_security::{
     assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,
