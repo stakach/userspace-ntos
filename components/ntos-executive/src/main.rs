@@ -7633,6 +7633,7 @@ fn print_periodic_census_heartbeat(n: u64, now: u64) {
     service_sec_image::mounted_create_owner_trace::print_snapshot();
     print_shared_receive_census();
     print_timer_deadline_census();
+    unsafe { native_directory_open_work::print_census() };
     if LSA_LOGON_IN_FLIGHT.load(Ordering::Relaxed) != 0 {
         let tcb = LSA_LOGON_LAST_TCB.load(Ordering::Relaxed);
         print_str(b"[lsa-logon-census] calls=");
