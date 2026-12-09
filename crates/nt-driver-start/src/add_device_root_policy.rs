@@ -25,6 +25,8 @@ pub struct ParkedAddDeviceReadiness {
     pub retry_parent: bool,
     pub awaiting_own_wake: bool,
     pub awaiting_connect: bool,
+    /// Every CONNECT row holding a pump is quarantined: none of them settles, ever (#382 S4f).
+    pub connect_hung: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,16 +35,23 @@ pub enum ParkedAddDeviceDisposition {
     RetryParent,
     AwaitOwnWake,
     AwaitConnect,
+    /// The parent waits on a CONNECT whose port pump is quarantined for good (#382 S4f).
+    AwaitQuarantinedConnect,
     Uncertain,
 }
 
 /// Select one action for the exact retained AddDevice parent. A physical own-wake
-/// remains a live owner even when no child is ready and no immediate retry is legal.
+/// remains a live owner even when no child is ready and no immediate retry is legal. A
+/// parent whose CONNECT is quarantined for good is hung, not uncertain (#382 S4f): NT does
+/// not fail a devnode whose AddDevice has not returned.
 pub const fn parked_add_device_disposition(
     readiness: ParkedAddDeviceReadiness,
 ) -> ParkedAddDeviceDisposition {
     if readiness.blocked || readiness.quarantined {
         ParkedAddDeviceDisposition::Uncertain
+    } else if readiness.connect_hung {
+        // No wake or retry of the parent can outrun a CONNECT that never returns.
+        ParkedAddDeviceDisposition::AwaitQuarantinedConnect
     } else if readiness.awaiting_connect {
         ParkedAddDeviceDisposition::AwaitConnect
     } else if readiness.awaiting_own_wake {
@@ -54,6 +63,34 @@ pub const fn parked_add_device_disposition(
         ParkedAddDeviceDisposition::RunChild
     } else {
         ParkedAddDeviceDisposition::Uncertain
+    }
+}
+
+/// What the root does with its parked AddDevice turn after a pass that ran no child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedAddDeviceTurnAction {
+    /// Keep the turn parked: an input of the parent's decision can still change.
+    Park,
+    /// The parent's effect is uncertain: fail its devnode and release the turn (#420).
+    FailDevnode,
+    /// The parent is hung on a CONNECT that never settles: keep it and its devnode as they
+    /// are, release the turn, and stop every PnP device action (#382 S4f).
+    ReleaseHung,
+}
+
+/// The turn's action for the parked parent's decision; `None` is a parent the root can no
+/// longer observe, which is as uncertain as a refused one.
+pub const fn parked_add_device_turn_action(
+    decision: Option<ParkedAddDeviceDisposition>,
+) -> ParkedAddDeviceTurnAction {
+    match decision {
+        None | Some(ParkedAddDeviceDisposition::Uncertain) => {
+            ParkedAddDeviceTurnAction::FailDevnode
+        }
+        Some(ParkedAddDeviceDisposition::AwaitQuarantinedConnect) => {
+            ParkedAddDeviceTurnAction::ReleaseHung
+        }
+        Some(_) => ParkedAddDeviceTurnAction::Park,
     }
 }
 

@@ -1,14 +1,16 @@
-//! Creator-subject descriptor assignment for new process and thread objects.
+//! Process and thread object security subjects: creator-subject descriptor assignment for new
+//! objects, and the calling thread's open-time access check of existing ones.
 //!
 //! PspCreateProcess and PspCreateThread insert their object with no explicit or parent
 //! descriptor, so SeAssignSecurity builds it from the access state's subject. The descriptor is
 //! assigned before the object is created, so the native owner can insert it without a rollback.
 
+use crate::native_caller_subject::NativeCallerSubject;
 use alloc::vec::Vec;
-use nt_process::{ProcessId, ProcessManager, ThreadId};
+use nt_process::{native_handle::NativeHandleCaller, ProcessId, ProcessManager, ThreadId};
 use nt_security::{
-    CapturedSubjectContext, CapturedSubjectTokens, SecurityAssignmentAudit, SubjectClientIdentity,
-    TokenStore,
+    AccessCheckResult, CapturedSubjectContext, CapturedSubjectTokens, SecurityAssignmentAudit,
+    SubjectClientIdentity, TokenStore,
 };
 
 /// The subject process has no primary token.
@@ -91,6 +93,57 @@ fn assign_from_subject(
         }
         Ok(descriptor)
     });
+    subject.release(tokens)?;
+    result
+}
+
+/// NtOpenProcess's ObCheckObjectAccess for `process`: the subject is the caller's original thread
+/// (its impersonation token, if any) with its process's primary token, at the caller's
+/// PreviousMode. The captured references are always released.
+pub fn authorize_process_object_open(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    process: ProcessId,
+    desired_access: u32,
+) -> Result<AccessCheckResult, u32> {
+    let descriptor = pm
+        .process_security(process)
+        .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    authorize_open(pm, tokens, caller, |subject, mode| {
+        nt_security::authorize_process_open(subject, descriptor, desired_access, mode)
+    })
+}
+
+/// NtOpenThread's ObCheckObjectAccess for `thread`; see [`authorize_process_object_open`].
+pub fn authorize_thread_object_open(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    thread: ThreadId,
+    desired_access: u32,
+) -> Result<AccessCheckResult, u32> {
+    let descriptor = pm
+        .thread_security(thread)
+        .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    authorize_open(pm, tokens, caller, |subject, mode| {
+        nt_security::authorize_thread_open(subject, descriptor, desired_access, mode)
+    })
+}
+
+fn authorize_open(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    check: impl FnOnce(
+        &CapturedSubjectTokens<'_>,
+        nt_security::ProcessorMode,
+    ) -> Result<AccessCheckResult, u32>,
+) -> Result<AccessCheckResult, u32> {
+    let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
+    let result = subject
+        .resolve(tokens)
+        .and_then(|tokens| check(&tokens, subject.mode()));
     subject.release(tokens)?;
     result
 }

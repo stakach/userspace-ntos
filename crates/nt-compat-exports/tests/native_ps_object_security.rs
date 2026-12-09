@@ -195,3 +195,81 @@ fn system_threads_insert_the_system_processs_descriptor() {
     );
     assert!(args(&calls, "assign_thread_object_security").contains(&"process_id".into()));
 }
+
+/// NtOpenProcess/NtOpenThread: ObOpenObjectByPointer checks the caller's access to the resolved
+/// target before the handle exists, and the handle carries exactly the granted access.
+#[test]
+fn ps_opens_authorize_the_target_before_inserting_the_granted_access() {
+    for (open, service, target, mapping) in [
+        (
+            "open_process_captured",
+            "nt_open_process",
+            "Process",
+            "map_process_access",
+        ),
+        (
+            "open_thread_captured",
+            "nt_open_thread",
+            "Thread",
+            "map_thread_access",
+        ),
+    ] {
+        let opened = calls("exec_handler.rs", open);
+        ordered(&opened, &["authorize_ps_open", "insert_process_handle"]);
+        let authorize = args(&opened, "authorize_ps_open");
+        assert!(
+            authorize.contains(&target.into()),
+            "{open} names its {target}"
+        );
+        assert!(
+            authorize.contains(&"previous_mode".into()),
+            "{open} passes PreviousMode"
+        );
+        let insert = args(&opened, "insert_process_handle");
+        assert!(
+            insert.contains(&"granted_access".into()),
+            "{open} inserts the grant"
+        );
+        assert!(
+            opened.iter().all(|(call, _)| call != mapping),
+            "{open} calls {mapping}"
+        );
+        let service = calls("exec_handler.rs", service);
+        assert!(args(&service, open).contains(&"previous_mode".into()));
+    }
+}
+
+#[test]
+fn ps_open_checks_the_calling_threads_subject_and_traces_denials() {
+    let calls = calls("exec_ps_object_security.rs", "authorize_ps_open");
+    assert!(args(&calls, "native_handle_caller").contains(&"previous_mode".into()));
+    ordered(
+        &calls,
+        &[
+            "native_handle_caller",
+            "authorize_process_object_open",
+            "trace_access_denied",
+        ],
+    );
+    ordered(
+        &calls,
+        &["native_handle_caller", "authorize_thread_object_open"],
+    );
+    let trace = args(&calls, "trace_access_denied");
+    for name in ["desired_access", "granted_access", "status"] {
+        assert!(trace.contains(&name.into()), "trace reports {name}");
+    }
+}
+
+#[test]
+fn diagnostic_open_runs_as_a_user_mode_smss_thread() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/ntos-executive/src/diag/post_loop.rs"),
+    )
+    .unwrap();
+    let open = source.find("open_process_captured(").unwrap();
+    let call = &source[open..open + 400];
+    assert!(call.contains("nt_syscall::ProcessorMode::UserMode"));
+    assert!(source[..open].contains("main_thread(smss_pid)"));
+}

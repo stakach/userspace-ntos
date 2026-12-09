@@ -93,3 +93,20 @@ fn reused_thread_activation_installs_the_new_objects_descriptor() {
     pm.commit_thread_activation(plan).unwrap();
     assert_eq!(pm.thread(worker).unwrap().security_descriptor, ASSIGNED);
 }
+
+#[test]
+fn stored_descriptors_are_readable_by_object_id() {
+    let mut pm = ProcessManager::new();
+    let pid = pm.create_process("host.exe", None, None);
+    let tid = pm.create_thread(pid, 0x1000, 0, false).unwrap();
+    let default = &nt_security::DEFAULT_KEY_SECURITY_DESCRIPTOR[..];
+    assert_eq!(pm.process_security(pid), Some(default));
+    assert_eq!(pm.thread_security(tid), Some(default));
+
+    pm.insert_process_security(pid, ASSIGNED.to_vec()).unwrap();
+    pm.insert_thread_security(tid, ASSIGNED.to_vec()).unwrap();
+    assert_eq!(pm.process_security(pid), Some(&ASSIGNED[..]));
+    assert_eq!(pm.thread_security(tid), Some(&ASSIGNED[..]));
+    assert_eq!(pm.process_security(0x1234), None);
+    assert_eq!(pm.thread_security(0x1234), None);
+}

@@ -14,6 +14,8 @@ pub(crate) enum DeniedObject {
     Directory = 2,
     Section = 3,
     Key = 4,
+    Process = 5,
+    Thread = 6,
 }
 
 impl DeniedObject {
@@ -23,6 +25,8 @@ impl DeniedObject {
             Self::Directory => b"Directory",
             Self::Section => b"Section",
             Self::Key => b"Key",
+            Self::Process => b"Process",
+            Self::Thread => b"Thread",
         }
     }
 }

@@ -40,8 +40,8 @@ fn at(text: &str, needle: &str) -> usize {
     text.find(needle).unwrap_or_else(|| panic!("missing `{needle}`"))
 }
 
-const START_DRIVE: &str = "unsafe fn drive_inner(&mut self, pump_before_observe: bool,\n        \
-    flat_root_add_device_permit: bool) -> OwnedHostedPnpStartProgress";
+const START_DRIVE: &str = "unsafe fn drive_inner(&mut self, actions: PnpDeviceActions, \
+    pump_before_observe: bool,\n        flat_root_add_device_permit: bool) -> OwnedHostedPnpStartProgress";
 
 #[test]
 fn every_start_batch_drive_enters_its_standing_toward_the_turn() {
@@ -51,8 +51,9 @@ fn every_start_batch_drive_enters_its_standing_toward_the_turn() {
     assert!(standing < at(drive, "let mut flat_root_add_device_permit"),
         "the standing is the drive's own permit, taken before the drive consumes it");
     // Only the flat-root AddDevice phase drives with the permit; the pump never does.
-    assert!(START.contains("pub(crate) unsafe fn drive_after_completion_pump(&mut self) \
-        -> OwnedHostedPnpStartProgress {\n        self.drive_inner(false, false)"));
+    assert!(START.contains("pub(crate) unsafe fn drive_after_completion_pump(&mut self, \
+        actions: PnpDeviceActions)\n        -> OwnedHostedPnpStartProgress {\n        \
+        self.drive_inner(actions, false, false)"));
     let redrive_all = body(SERVICE, "unsafe fn pending_driver_start_redrive_all(");
     assert!(redrive_all.contains("pending_driver_start_redrive_selected(nt_handler, None, false)"));
     let pump = body(SERVICE, "unsafe fn pump_hosted_io_and_redrive_driver_starts(");
