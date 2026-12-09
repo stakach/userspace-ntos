@@ -2701,6 +2701,31 @@ pub(crate) unsafe fn receive_child_pending() -> bool {
     })
 }
 
+/// The pending Receive child's thread and how far its Call got, named in a stop receipt
+/// (#727). Diagnostic only: it authorizes nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct PendingReceiveChild {
+    pub pi: usize,
+    pub tid: u64,
+    pub completion: &'static [u8],
+}
+
+pub(crate) unsafe fn pending_receive_child() -> Option<PendingReceiveChild> {
+    (&*core::ptr::addr_of!(CALLS)).iter().flatten().find_map(|row| {
+        row.receive_settlement.as_ref().filter(|receive| !receive.transferred)?;
+        Some(PendingReceiveChild {
+            pi: row.binding.pi,
+            tid: row.binding.tid,
+            completion: match row.completion {
+                None => b"unacknowledged",
+                Some(Completion::Acknowledged) => b"acknowledged",
+                Some(Completion::Restarted) => b"restarted",
+                Some(Completion::Cancelled) => b"cancelled",
+            },
+        })
+    })
+}
+
 /// The selected child whose acknowledged syscall is blocked by the shared page. A different
 /// pending Receive cannot authorize holder-only ingress while this parent remains parked.
 pub(crate) unsafe fn receive_child_pending_exact(
