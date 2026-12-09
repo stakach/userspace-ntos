@@ -186,6 +186,9 @@ pub(crate) enum HostedPnpWaitStage {
     AddDevice,
     /// The devnode's AddDevice is uncertain and failed (#420); its parent stays fenced.
     AddDeviceFailed,
+    /// The devnode's AddDevice waits on a CONNECT quarantined for good (#382 S4f). Its parent
+    /// stays parked with its Reply; the devnode is not failed.
+    AddDeviceConnectHung,
     Relations,
     FilterAdmission,
     FilterCompletion,
@@ -200,6 +203,7 @@ impl HostedPnpWaitStage {
             Self::BootstrapPredecessor => b"bootstrap-predecessor",
             Self::AddDevice => b"add-device",
             Self::AddDeviceFailed => b"add-device-failed",
+            Self::AddDeviceConnectHung => b"add-device-connect-hung",
             Self::Relations => b"relations",
             Self::FilterAdmission => b"filter-admission",
             Self::FilterCompletion => b"filter-completion",
@@ -207,6 +211,34 @@ impl HostedPnpWaitStage {
             Self::StartCompletion => b"start-completion",
             Self::DevnodeAdmission => b"devnode-admission",
         }
+    }
+}
+
+/// A parked AddDevice hung on a CONNECT that never returns (#382 S4f). NT runs every PnP
+/// device action on one worker; that AddDevice holds it, so no other enumeration, START,
+/// rebalance or removal advances, while all non-PnP work keeps running. The hang is for
+/// good: its quarantined CONNECT keeps its owners and never settles. The owner of the PnP
+/// batches holds it as `pnp_freeze`, and every drive reads it from there.
+pub(crate) struct HungAddDevice {
+    pub(crate) devnode: alloc::string::String,
+    pub(crate) row: usize,
+}
+
+/// The PnP device-action worker as the batches' owner holds it, read once per drive. While
+/// it is held, every batch drive returns `AwaitingCompletion` with no effect and the root
+/// admits no AddDevice: a new batch is published undriven, as NT queues the action.
+#[derive(Clone, Copy)]
+pub(crate) struct PnpDeviceActions {
+    held: bool,
+}
+
+impl PnpDeviceActions {
+    pub(crate) fn of(pnp_freeze: &Option<HungAddDevice>) -> Self {
+        Self { held: pnp_freeze.is_some() }
+    }
+
+    pub(crate) fn held(self) -> bool {
+        self.held
     }
 }
 
@@ -221,6 +253,9 @@ pub(crate) struct OwnedHostedPnpStartBatch {
     /// An AddDevice whose effect is uncertain. Its devnode has failed; the parked parent, its
     /// Reply, banks and resource plan stay here for the life of the batch row (#420).
     fenced_add_device: Option<FencedHostedAddDevice>,
+    /// The parked AddDevice's CONNECT is quarantined for good (#382 S4f): the parent stays in
+    /// `pending_add_device` or `pending_upper_filter` with its Reply, and nothing resumes it.
+    connect_hung: Option<driver_launch::QuarantinedConnect>,
     pending_filter_admission: Option<PendingHostedFilterAdmission>,
     pending_filter: Option<PendingHostedPnpFilter>,
     pending_grant_admission: Option<PendingHostedGrantAdmission>,
@@ -347,6 +382,7 @@ impl OwnedHostedPnpStartBatch {
             pending_add_device: None,
             pending_upper_filter: None,
             fenced_add_device: None,
+            connect_hung: None,
             pending_filter_admission: None,
             pending_filter: None,
             pending_grant_admission: None,
@@ -373,6 +409,8 @@ impl OwnedHostedPnpStartBatch {
     pub(crate) fn wait_stage(&self) -> HostedPnpWaitStage {
         if self.fenced_add_device.is_some() {
             HostedPnpWaitStage::AddDeviceFailed
+        } else if self.connect_hung.is_some() {
+            HostedPnpWaitStage::AddDeviceConnectHung
         } else if self.pending_relations.is_some() {
             HostedPnpWaitStage::Relations
         } else if self.pending_add_device.is_some() || self.pending_upper_filter.is_some() {
@@ -550,15 +588,16 @@ impl OwnedHostedPnpStartBatch {
     }
 
     /// Observe one exact retained parent. The low census bits retain their earlier meaning;
-    /// bit 7 is its own physical wake, 8 a CONNECT child, and 9 the upper-filter owner.
+    /// bit 7 is its own physical wake, 8 a CONNECT child, 9 the upper-filter owner and 10 a
+    /// CONNECT whose every pump is quarantined.
     pub(crate) fn root_add_device_observation(&self)
         -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
     {
         use nt_driver_start::{parked_add_device_disposition, ParkedAddDeviceReadiness};
         let cursor = self.coordinator.next_devnode();
-        let connect = driver_launch::connect_pump_occupies();
         let (facts, at_cursor, upper) =
             if let Some(pending) = self.pending_upper_filter.as_ref() {
+                let connect = pending.continuation.connect_occupancy();
                 (ParkedAddDeviceReadiness {
                     blocked: pending.blocked,
                     quarantined: pending.quarantined_child_step.is_some(),
@@ -566,10 +605,12 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
-                    awaiting_connect: connect,
+                    awaiting_connect: connect != driver_launch::ConnectOccupancy::Vacant,
+                    connect_hung: matches!(connect, driver_launch::ConnectOccupancy::Quarantined(_)),
                 }, pending.devnode_index == cursor, true)
             } else {
                 let pending = self.pending_add_device.as_ref()?;
+                let connect = pending.continuation.connect_occupancy();
                 (ParkedAddDeviceReadiness {
                     blocked: pending.blocked,
                     quarantined: pending.quarantined_child_step.is_some(),
@@ -577,7 +618,8 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
-                    awaiting_connect: connect,
+                    awaiting_connect: connect != driver_launch::ConnectOccupancy::Vacant,
+                    connect_hung: matches!(connect, driver_launch::ConnectOccupancy::Quarantined(_)),
                 }, pending.devnode_index == cursor, false)
             };
         let bits = 1 | (u64::from(facts.blocked) << 1)
@@ -588,7 +630,8 @@ impl OwnedHostedPnpStartBatch {
             | (u64::from(at_cursor) << 6)
             | (u64::from(facts.awaiting_own_wake) << 7)
             | (u64::from(facts.awaiting_connect) << 8)
-            | (u64::from(upper) << 9);
+            | (u64::from(upper) << 9)
+            | (u64::from(facts.connect_hung) << 10);
         let disposition = if at_cursor {
             parked_add_device_disposition(ParkedAddDeviceReadiness {
                 child_ready: !facts.child_recorded && facts.child_ready,
@@ -622,6 +665,30 @@ impl OwnedHostedPnpStartBatch {
             (None, None) => return,
         };
         wait.observe(true, epoch);
+    }
+
+    /// The parked AddDevice waits on a CONNECT that will never return (#382 S4f). Record the
+    /// hang: the parent stays parked with its Reply, banks and resource plan, and its devnode is
+    /// not failed. Returns the hung devnode and the CONNECT it waits on, which the batches'
+    /// owner records as its `pnp_freeze`: from there every PnP device action stops, as a hung
+    /// NT AddDevice holds the one device-action worker.
+    pub(crate) fn hang_add_device_on_quarantined_connect(
+        &mut self,
+    ) -> Option<(&str, driver_launch::QuarantinedConnect)> {
+        if self.fenced_add_device.is_some() || self.connect_hung.is_some()
+            || !matches!(self.root_add_device_disposition(),
+                Some(nt_driver_start::ParkedAddDeviceDisposition::AwaitQuarantinedConnect))
+        {
+            return None;
+        }
+        let (devnode_index, occupancy) = match (&self.pending_upper_filter, &self.pending_add_device) {
+            (Some(pending), _) => (pending.devnode_index, pending.continuation.connect_occupancy()),
+            (None, Some(pending)) => (pending.devnode_index, pending.continuation.connect_occupancy()),
+            (None, None) => return None,
+        };
+        let driver_launch::ConnectOccupancy::Quarantined(connect) = occupancy else { return None };
+        self.connect_hung = Some(connect);
+        Some((&self.spec.devnodes[devnode_index].instance_id, connect))
     }
 
     /// The parked AddDevice has neither a child to run nor a retry: its effect is uncertain.
@@ -710,20 +777,23 @@ impl OwnedHostedPnpStartBatch {
         }
     }
 
-    pub(crate) unsafe fn drive(&mut self) -> OwnedHostedPnpStartProgress {
-        self.drive_inner(true, false)
+    pub(crate) unsafe fn drive(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpStartProgress {
+        self.drive_inner(actions, true, false)
     }
 
     /// Resume after the caller has pumped the shared hosted-I/O completion plane once.
     /// Walking several pending batches must not repump that global plane once per row.
-    pub(crate) unsafe fn drive_after_completion_pump(&mut self) -> OwnedHostedPnpStartProgress {
-        self.drive_inner(false, false)
+    pub(crate) unsafe fn drive_after_completion_pump(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpStartProgress {
+        self.drive_inner(actions, false, false)
     }
 
     /// Only the flat root phase can enter a new native AddDevice parent. Ordinary completion
     /// redrives may reach Ready, but leave its physical Reply and resource plan unentered.
-    pub(crate) unsafe fn drive_flat_root_add_device(&mut self) -> OwnedHostedPnpStartProgress {
-        self.drive_inner(false, true)
+    pub(crate) unsafe fn drive_flat_root_add_device(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpStartProgress {
+        self.drive_inner(actions, false, true)
     }
 
     /// What this batch offers the flat root AddDevice phase. A devnode that needs its bus
@@ -991,7 +1061,7 @@ impl OwnedHostedPnpStartBatch {
         }
     }
 
-    unsafe fn drive_inner(&mut self, pump_before_observe: bool,
+    unsafe fn drive_inner(&mut self, actions: PnpDeviceActions, pump_before_observe: bool,
         flat_root_add_device_permit: bool) -> OwnedHostedPnpStartProgress {
         // A START batch drive is root's work: any other executor stops here, before any effect.
         let root = crate::service_sec_image::require_root(b"start-batch-drive");
@@ -1000,6 +1070,9 @@ impl OwnedHostedPnpStartBatch {
         let _admission_drive =
             crate::service_sec_image::StartAdmissionDrive::enter(&root, flat_root_add_device_permit);
         let mut flat_root_add_device_permit = flat_root_add_device_permit;
+        if actions.held() {
+            return OwnedHostedPnpStartProgress::AwaitingCompletion;
+        }
         if self.fenced_add_device.is_some() {
             return OwnedHostedPnpStartProgress::OwnershipLost(HostedPnpStartBatchFailure {
                 status: nt_status::NtStatus(nt_driver_start::UNCERTAIN_ADD_DEVICE.status as i32),
@@ -1018,7 +1091,8 @@ impl OwnedHostedPnpStartBatch {
                 // before this AddDevice parent resumes; neither path may replay AddDevice.
                 if pending.blocked || pending.quarantined_child_step.is_some()
                     || pending.continuation.awaiting_own_wake()
-                    || driver_launch::connect_pump_occupies()
+                    || pending.continuation.connect_occupancy()
+                        != driver_launch::ConnectOccupancy::Vacant
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()
                 {
@@ -1059,7 +1133,8 @@ impl OwnedHostedPnpStartBatch {
                 }
                 if pending.blocked || pending.quarantined_child_step.is_some()
                     || pending.continuation.awaiting_own_wake()
-                    || driver_launch::connect_pump_occupies()
+                    || pending.continuation.connect_occupancy()
+                        != driver_launch::ConnectOccupancy::Vacant
                     || !pending.child_step_recorded
                         && !pending.continuation.retry_without_new_child()
                 {
@@ -1507,16 +1582,19 @@ impl OwnedHostedPnpRebalance {
         ) || self.restart.needs_completion_redrive())
     }
 
-    pub(crate) unsafe fn drive(&mut self) -> OwnedHostedPnpRebalanceProgress {
-        self.drive_inner(true, false)
+    pub(crate) unsafe fn drive(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpRebalanceProgress {
+        self.drive_inner(actions, true, false)
     }
 
-    pub(crate) unsafe fn drive_after_completion_pump(&mut self) -> OwnedHostedPnpRebalanceProgress {
-        self.drive_inner(false, false)
+    pub(crate) unsafe fn drive_after_completion_pump(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpRebalanceProgress {
+        self.drive_inner(actions, false, false)
     }
 
-    pub(crate) unsafe fn drive_flat_root_add_device(&mut self) -> OwnedHostedPnpRebalanceProgress {
-        self.drive_inner(false, true)
+    pub(crate) unsafe fn drive_flat_root_add_device(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpRebalanceProgress {
+        self.drive_inner(actions, false, true)
     }
 
     pub(crate) fn flat_root_add_device_readiness(&self) -> nt_driver_start::AddDeviceReadiness {
@@ -1550,6 +1628,13 @@ impl OwnedHostedPnpRebalance {
     ) -> Result<AddDeviceStepDeposit, crate::service_sec_image::NestedChildStep> {
         if !self.add_device_wait_stage() { return Err(step) }
         self.restart.record_add_device_child_step(step)
+    }
+
+    pub(crate) fn hang_add_device_on_quarantined_connect(
+        &mut self,
+    ) -> Option<(&str, driver_launch::QuarantinedConnect)> {
+        if !self.add_device_wait_stage() { return None }
+        self.restart.hang_add_device_on_quarantined_connect()
     }
 
     pub(crate) fn fail_uncertain_add_device(&mut self) -> Option<&str> {
@@ -1658,8 +1743,11 @@ impl OwnedHostedPnpRebalance {
         }
     }
 
-    unsafe fn drive_inner(&mut self, pump_before_observe: bool,
+    unsafe fn drive_inner(&mut self, actions: PnpDeviceActions, pump_before_observe: bool,
         flat_root_add_device_permit: bool) -> OwnedHostedPnpRebalanceProgress {
+        if actions.held() {
+            return OwnedHostedPnpRebalanceProgress::AwaitingCompletion;
+        }
         loop {
             match self.stage {
                 HostedPnpRebalanceStage::QueryStop => {
@@ -1711,11 +1799,11 @@ impl OwnedHostedPnpRebalance {
                 }
                 HostedPnpRebalanceStage::Restart => {
                     let progress = if flat_root_add_device_permit {
-                        self.restart.drive_flat_root_add_device()
+                        self.restart.drive_flat_root_add_device(actions)
                     } else if pump_before_observe {
-                        self.restart.drive()
+                        self.restart.drive(actions)
                     } else {
-                        self.restart.drive_after_completion_pump()
+                        self.restart.drive_after_completion_pump(actions)
                     };
                     match progress {
                         OwnedHostedPnpStartProgress::AwaitingCompletion => {
@@ -1811,12 +1899,14 @@ impl OwnedHostedPnpRemoval {
         matches!(self.stage, HostedPnpRemovalStage::AwaitingLifecycle { .. })
     }
 
-    pub(crate) unsafe fn drive(&mut self) -> OwnedHostedPnpRemovalProgress {
-        self.drive_inner(true)
+    pub(crate) unsafe fn drive(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpRemovalProgress {
+        self.drive_inner(actions, true)
     }
 
-    pub(crate) unsafe fn drive_after_completion_pump(&mut self) -> OwnedHostedPnpRemovalProgress {
-        self.drive_inner(false)
+    pub(crate) unsafe fn drive_after_completion_pump(&mut self, actions: PnpDeviceActions)
+        -> OwnedHostedPnpRemovalProgress {
+        self.drive_inner(actions, false)
     }
 
     fn fail_terminal(&mut self, status: nt_status::NtStatus) {
@@ -1918,7 +2008,11 @@ impl OwnedHostedPnpRemoval {
         }
     }
 
-    unsafe fn drive_inner(&mut self, pump_before_observe: bool) -> OwnedHostedPnpRemovalProgress {
+    unsafe fn drive_inner(&mut self, actions: PnpDeviceActions, pump_before_observe: bool)
+        -> OwnedHostedPnpRemovalProgress {
+        if actions.held() {
+            return OwnedHostedPnpRemovalProgress::AwaitingCompletion;
+        }
         loop {
             match self.stage {
                 HostedPnpRemovalStage::QueryRemove => {
