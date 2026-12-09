@@ -373,3 +373,38 @@ fn a_widened_duplicate_is_checked_as_the_calling_subject() {
     assert_eq!(outcome(widened), (0, PROCESS_QUERY_INFORMATION));
     assert_eq!(references(&f.tokens, &[system_token, f.user_token]), before);
 }
+
+const JOB_OBJECT_QUERY: u32 = 0x0004;
+const JOB_OBJECT_ALL_ACCESS: u32 = 0x001f_001f;
+
+#[test]
+fn a_job_is_assigned_as_its_creator_and_opened_against_that_descriptor() {
+    let mut f = fixture();
+    let user_mode = nt_types::AccessMode::UserMode;
+    let system_token = f.pm.process_primary_token(f.system).unwrap();
+    let before = references(&f.tokens, &[system_token, f.user_token]);
+    let system = caller(&f, f.system_thread, user_mode);
+    let descriptor = assign_job_object_security(&f.pm, &mut f.tokens, system, None, None).unwrap();
+    assert_eq!(shape(&descriptor), system_defaults());
+    let job = f.pm.create_job(0).unwrap();
+    f.pm.insert_job_security(job, descriptor).unwrap();
+
+    let opened = authorize_job_object_open(&f.pm, &mut f.tokens, system, job, MAXIMUM_ALLOWED);
+    assert_eq!(outcome(opened), (0, JOB_OBJECT_ALL_ACCESS));
+    let user = caller(&f, f.user_thread, user_mode);
+    let opened = authorize_job_object_open(&f.pm, &mut f.tokens, user, job, JOB_OBJECT_QUERY);
+    assert_eq!(outcome(opened), (0xC000_0022, 0));
+    // A kernel-mode caller is not access checked.
+    let kernel = caller(&f, f.user_thread, nt_types::AccessMode::KernelMode);
+    let opened = authorize_job_object_open(&f.pm, &mut f.tokens, kernel, job, JOB_OBJECT_QUERY);
+    assert_eq!(outcome(opened), (0, JOB_OBJECT_QUERY));
+    assert_eq!(references(&f.tokens, &[system_token, f.user_token]), before);
+}
+
+#[test]
+fn a_job_without_a_descriptor_cannot_be_opened() {
+    let mut f = fixture();
+    let job = f.pm.create_job(0).unwrap();
+    let user = caller(&f, f.user_thread, nt_types::AccessMode::UserMode);
+    assert!(authorize_job_object_open(&f.pm, &mut f.tokens, user, job, JOB_OBJECT_QUERY).is_err());
+}

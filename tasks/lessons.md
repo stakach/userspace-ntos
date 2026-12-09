@@ -1147,3 +1147,11 @@ diagnosis-free failure.
 - To find the last catch-all of a kind, search every function that classifies the same value,
   not only the paths a pin already lists. #671's `pump-failed status=0x103` outlived
   Stage B in `classify_ordinary_gui_copyout_result`, which the catch-all pin never covered.
+
+## rustfmt --check On Stdin Always Exits 0
+- `git show HEAD:<file> | rustfmt --check` prints a diff but exits 0, so `&& echo clean`
+  reports every file as clean. That false "clean" nearly let a file that was never formatted
+  be reformatted wholesale, and in #763 it hid a new over-long line (#753 1b).
+- To check whether a file is clean at HEAD, test for empty output instead:
+  `[ -z "$(git show HEAD:<file> | rustfmt --edition 2021 --check 2>&1)" ]`. After running rustfmt,
+  run `git diff --stat` to confirm that only your own hunks changed.

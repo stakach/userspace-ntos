@@ -310,6 +310,8 @@ mod duplicate_object;
 pub(crate) use duplicate_object::print_duplicate_widened_census;
 #[path = "exec_ps_object_security.rs"]
 mod ps_object_security;
+#[path = "exec_job_object_security.rs"]
+mod job_object_security;
 #[path = "exec_token_object_security.rs"]
 mod token_object_security;
 
@@ -22350,12 +22352,24 @@ impl ExecNtHandler {
         desired_access: u32,
         out: u64,
     ) -> u32 {
+        let access = nt_security::map_token_access(desired_access);
+        self.insert_granted_token_handle(caller_pid, token, access, out)
+    }
+
+    /// Publish one owned token reference as a handle carrying exactly `granted` access.
+    unsafe fn insert_granted_token_handle(
+        &mut self,
+        caller_pid: nt_process::ProcessId,
+        token: nt_security::TokenId,
+        granted: u32,
+        out: u64,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
         let handle = match self.insert_process_handle(
             caller_pid,
             nt_process::HandleObject::TokenObject(token),
-            nt_security::map_token_access(desired_access),
+            granted,
         ) {
             Ok(handle) => handle,
             Err(_) => {
@@ -22372,21 +22386,39 @@ impl ExecNtHandler {
         0
     }
 
+    /// `NtOpenProcessTokenEx` (ReactOS `ps/security.c:404`): `PsOpenTokenOfProcess` references
+    /// the process with `PROCESS_QUERY_INFORMATION` at PreviousMode, then
+    /// `ObOpenObjectByPointer` checks the token's own descriptor.
     pub(crate) unsafe fn nt_open_process_token(
         &mut self,
         process_handle: u64,
         desired_access: u32,
         out: u64,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+        const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
         if !self.probe_user_output(out, 8) {
             return STATUS_ACCESS_VIOLATION;
         }
-        let target_pid = match self.resolve_process_handle(process_handle) {
+        let caller_pid = match self.pm_pid_for_pi(self.pi) {
             Some(pid) => pid,
-            None => return nt_process::STATUS_INVALID_HANDLE,
+            None => return STATUS_INVALID_HANDLE,
         };
+        // A kernel caller's reference is not access checked.
+        let query_access = match previous_mode {
+            nt_syscall::ProcessorMode::KernelMode => 0,
+            nt_syscall::ProcessorMode::UserMode => PROCESS_QUERY_INFORMATION,
+        };
+        let target_pid =
+            match self
+                .pm
+                .resolve_process_handle(caller_pid, process_handle, query_access)
+            {
+                Ok(pid) => pid,
+                Err(status) => return status,
+            };
         if self.pi_for_pid(target_pid).is_none() {
             return STATUS_INVALID_HANDLE;
         }
@@ -22394,14 +22426,15 @@ impl ExecNtHandler {
             Some(token) => token,
             None => return nt_process::STATUS_INVALID_HANDLE,
         };
-        let caller_pid = match self.pm_pid_for_pi(self.pi) {
-            Some(pid) => pid,
-            None => return STATUS_INVALID_HANDLE,
-        };
+        let granted =
+            match self.authorize_token_open(token, desired_access, previous_mode, false) {
+                Ok(granted) => granted,
+                Err(status) => return status,
+            };
         if self.token_store.retain(token).is_err() {
             return STATUS_INVALID_HANDLE;
         }
-        self.insert_owned_token_handle(caller_pid, token, desired_access, out)
+        self.insert_granted_token_handle(caller_pid, token, granted, out)
     }
 
     unsafe fn nt_duplicate_token(
@@ -22789,11 +22822,11 @@ impl ExecNtHandler {
             return STATUS_CANT_OPEN_ANONYMOUS;
         }
 
-        // OpenAsSelf disables the caller's impersonation (`PsDisableImpersonation`) for the open.
-        // It selects the subject that inserts a copied token; the open itself does not yet check
-        // the token's descriptor (#753).
+        // OpenAsSelf disables the caller's impersonation (`PsDisableImpersonation`) for the open:
+        // it selects the subject of the access check and of a copied token's insertion.
         let open_as_self = nt_boolean_arg(args[2]);
-        let owned = if context.copy_on_open {
+        let desired_access = nt_ulong_arg(args[1]);
+        let (owned, access) = if context.copy_on_open {
             // SepOpenThreadToken: the copy's explicit DACL names the impersonation token and the
             // target thread's process primary token (`SepCreateImpersonationTokenDacl`).
             let target_pid = match self.pm.thread(tid) {
@@ -22833,14 +22866,25 @@ impl ExecNtHandler {
             ) {
                 return status;
             }
-            token
+            // The copy's unnamed ObInsertObject grants the request without an access check.
+            (token, nt_security::map_token_access(desired_access))
         } else {
+            // A direct open is ObOpenObjectByPointer: the token's descriptor is checked.
+            let granted = match self.authorize_token_open(
+                context.token,
+                desired_access,
+                previous_mode,
+                open_as_self,
+            ) {
+                Ok(granted) => granted,
+                Err(status) => return status,
+            };
             if let Err(status) = self.token_store.retain(context.token) {
                 return status;
             }
-            context.token
+            (context.token, granted)
         };
-        self.insert_owned_token_handle(caller_pid, owned, nt_ulong_arg(args[1]), out)
+        self.insert_granted_token_handle(caller_pid, owned, access, out)
     }
 
     /// Mirror authoritative ETHREAD impersonation state into the target thread's TEB. Like
@@ -25866,20 +25910,14 @@ impl ExecNtHandler {
         }
     }
 
-    fn mint_job_handle(
-        &mut self,
-        id: nt_process::job::JobId,
-        desired_access: u32,
-    ) -> Result<u64, u32> {
+    /// Publish a handle to job `id` carrying exactly `access`: the creator's mapped request for
+    /// a new job, or the access an existing job's descriptor check granted.
+    fn mint_job_handle(&mut self, id: nt_process::job::JobId, access: u32) -> Result<u64, u32> {
         let owner = self
             .pm_pid_for_pi(self.pi)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        self.insert_process_handle(
-            owner,
-            nt_process::HandleObject::Job(id),
-            nt_process::job::map_job_access(desired_access),
-        )
-        .map(u64::from)
+        self.insert_process_handle(owner, nt_process::HandleObject::Job(id), access)
+            .map(u64::from)
     }
 
     fn drain_job_notifications(&mut self) {
@@ -26377,7 +26415,11 @@ impl ExecNtHandler {
         self.drain_job_destructions();
     }
 
-    unsafe fn nt_create_job_object(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_create_job_object(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
         const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
@@ -26423,7 +26465,13 @@ impl ExecNtHandler {
                     if !self.pm.job_exists(id) {
                         return nt_process::STATUS_INVALID_HANDLE;
                     }
-                    let handle = match self.mint_job_handle(id, desired_access) {
+                    // OPENIF of an existing job is an open: its descriptor is checked.
+                    let granted =
+                        match self.authorize_job_open(id, desired_access, previous_mode, path) {
+                            Ok(granted) => granted,
+                            Err(status) => return status,
+                        };
+                    let handle = match self.mint_job_handle(id, granted) {
                         Ok(handle) => handle,
                         Err(status) => return status,
                     };
@@ -26445,10 +26493,21 @@ impl ExecNtHandler {
             Some(process) => process.session_id,
             None => return nt_process::STATUS_INVALID_HANDLE,
         };
+        let creator_address = captured
+            .as_ref()
+            .map_or(0, |captured| captured.security_descriptor);
+        let descriptor =
+            match self.assign_created_job_security(creator_address, namespace, previous_mode) {
+                Ok(descriptor) => descriptor,
+                Err(status) => return status,
+            };
         let id = match self.pm.create_job(session_id) {
             Ok(id) => id,
             Err(status) => return status,
         };
+        self.pm
+            .insert_job_security(id, descriptor)
+            .expect("a newly created job accepts its assigned descriptor");
         let namespace_index = if let Some((root, path)) = namespace {
             let Some(index) = self.obj_create(path, root, OBJ_KIND_JOB, &[], permanent) else {
                 self.pm.discard_unreferenced_job(id);
@@ -26468,7 +26527,9 @@ impl ExecNtHandler {
         } else {
             None
         };
-        let handle = match self.mint_job_handle(id, desired_access) {
+        // ObInsertObject grants the creator its mapped request without an access check.
+        let handle = match self.mint_job_handle(id, nt_process::job::map_job_access(desired_access))
+        {
             Ok(handle) => handle,
             Err(status) => {
                 if permanent {
@@ -26494,7 +26555,11 @@ impl ExecNtHandler {
         0
     }
 
-    unsafe fn nt_open_job_object(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_open_job_object(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
         const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
@@ -26528,7 +26593,12 @@ impl ExecNtHandler {
         if !self.pm.job_exists(id) {
             return nt_process::STATUS_INVALID_HANDLE;
         }
-        let handle = match self.mint_job_handle(id, nt_ulong_arg(args[1])) {
+        let granted =
+            match self.authorize_job_open(id, nt_ulong_arg(args[1]), previous_mode, path) {
+                Ok(granted) => granted,
+                Err(status) => return status,
+            };
+        let handle = match self.mint_job_handle(id, granted) {
             Ok(handle) => handle,
             Err(status) => return status,
         };
@@ -33466,10 +33536,14 @@ impl ExecNtHandler {
                 )
             },
             NativeService::NtAssignProcessToJobObject => self.nt_assign_process_to_job_object(args),
-            NativeService::NtCreateJobObject => unsafe { self.nt_create_job_object(args) },
+            NativeService::NtCreateJobObject => unsafe {
+                self.nt_create_job_object(args, ctx.previous_mode)
+            },
             NativeService::NtCreateJobSet => unsafe { self.nt_create_job_set(args) },
             NativeService::NtIsProcessInJob => self.nt_is_process_in_job(args),
-            NativeService::NtOpenJobObject => unsafe { self.nt_open_job_object(args) },
+            NativeService::NtOpenJobObject => unsafe {
+                self.nt_open_job_object(args, ctx.previous_mode)
+            },
             NativeService::NtQueryInformationJobObject => unsafe {
                 self.nt_query_information_job_object(args)
             },
@@ -37039,10 +37113,20 @@ impl ExecNtHandler {
             // EPROCESS, open its primary token into the caller's typed handle table, and preserve
             // the requested token access mask for later checks.
             NativeService::NtOpenProcessToken => unsafe {
-                self.nt_open_process_token(args[0], nt_ulong_arg(args[1]), args[2])
+                self.nt_open_process_token(
+                    args[0],
+                    nt_ulong_arg(args[1]),
+                    args[2],
+                    ctx.previous_mode,
+                )
             },
             NativeService::NtOpenProcessTokenEx => unsafe {
-                self.nt_open_process_token(args[0], nt_ulong_arg(args[1]), args[3])
+                self.nt_open_process_token(
+                    args[0],
+                    nt_ulong_arg(args[1]),
+                    args[3],
+                    ctx.previous_mode,
+                )
             },
             NativeService::NtDuplicateToken => unsafe {
                 self.nt_duplicate_token(args, ctx.previous_mode)

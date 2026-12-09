@@ -173,6 +173,47 @@ pub fn authorize_thread_object_open(
     })
 }
 
+/// NtCreateJobObject's `ObInsertObject`: the calling thread's subject at its PreviousMode, with
+/// the ObjectAttributes descriptor and, for a named job, its parent directory's descriptor. A
+/// privilege the assignment uses is part of its result, as for a named section.
+pub fn assign_job_object_security(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    creator: Option<&[u8]>,
+    parent: Option<&[u8]>,
+) -> Result<Vec<u8>, u32> {
+    let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
+    let result = subject.resolve(tokens).and_then(|resolved| {
+        nt_security::assign_job_security(
+            &resolved,
+            creator,
+            parent,
+            subject.mode(),
+            &mut SecurityAssignmentAudit::default(),
+        )
+    });
+    subject.release(tokens)?;
+    result
+}
+
+/// NtOpenJobObject's (and an OPENIF create's) `ObCheckObjectAccess` of `job` as the calling
+/// thread at its PreviousMode. The captured references are always released.
+pub fn authorize_job_object_open(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    job: nt_process::job::JobId,
+    desired_access: u32,
+) -> Result<AccessCheckResult, u32> {
+    let descriptor = pm
+        .job_security(job)
+        .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    authorize_open(pm, tokens, caller, |subject, mode| {
+        nt_security::authorize_job_open(subject, descriptor, desired_access, mode)
+    })
+}
+
 /// `ObDuplicateObject`'s re-check of a widened duplicate, as the calling thread's subject. The
 /// subject capture is always released.
 pub fn authorize_duplicate_object_widening<D: AsRef<[u8]>>(
