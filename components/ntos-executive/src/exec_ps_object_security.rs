@@ -99,7 +99,7 @@ impl ExecNtHandler {
     }
 
     /// The service's calling thread and the process it belongs to.
-    fn calling_thread(&self) -> Result<(nt_process::ThreadId, nt_process::ProcessId), u32> {
+    pub(super) fn calling_thread(&self) -> Result<(nt_process::ThreadId, nt_process::ProcessId), u32> {
         let thread = nt_process::ThreadId::try_from(self.current_tid)
             .map_err(|_| nt_process::STATUS_INVALID_HANDLE)?;
         let process = self

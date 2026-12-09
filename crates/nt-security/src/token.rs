@@ -856,6 +856,8 @@ struct TokenObject {
     dynamic_charged: u32,
     source: TokenSource,
     session_referenced: bool,
+    /// The token object's own descriptor, assigned when `ObInsertObject` would insert it.
+    security: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -997,6 +999,7 @@ impl TokenStore {
             dynamic_charged,
             source,
             session_referenced: true,
+            security: None,
         }));
         TokenId(self.objects.len() as u32)
     }
@@ -1010,6 +1013,22 @@ impl TokenStore {
     /// The token object's `ExpirationTime` (`-1` = never).
     pub fn expiration_time(&self, id: TokenId) -> Option<i64> {
         Some(self.objects.get(id.slot())?.as_ref()?.expiration_time)
+    }
+
+    /// Install the descriptor `ObInsertObject` assigns, before any handle publishes the token.
+    pub fn insert_object_security(&mut self, id: TokenId, descriptor: Vec<u8>) -> Result<(), u32> {
+        let entry = self
+            .objects
+            .get_mut(id.slot())
+            .and_then(Option::as_mut)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        entry.security = Some(descriptor);
+        Ok(())
+    }
+
+    /// The token object's own descriptor; `None` for a token that was never inserted.
+    pub fn object_security(&self, id: TokenId) -> Option<&[u8]> {
+        self.objects.get(id.slot())?.as_ref()?.security.as_deref()
     }
 
     pub fn get(&self, id: TokenId) -> Option<&AccessToken> {
@@ -1121,6 +1140,7 @@ impl TokenStore {
             dynamic_charged,
             source: token_source,
             session_referenced: true,
+            security: None,
         }));
         self.reference_logon_session(authentication_id);
         Ok(TokenId(self.objects.len() as u32))
@@ -1160,6 +1180,7 @@ impl TokenStore {
             dynamic_charged,
             source: token_source,
             session_referenced: true,
+            security: None,
         }));
         self.reference_logon_session(authentication_id);
         Ok(TokenId(self.objects.len() as u32))
