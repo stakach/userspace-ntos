@@ -89,7 +89,7 @@ impl Call {
 struct Row {
     binding: Binding, call: Option<Call>, delivered: bool,
     completion: Option<()>, released: bool,
-    receive_settlement: Option<()>, root_ingress: Option<()>,
+    receive_settlement: Option<()>,
 }
 static mut CALLS: Vec<Option<Row>> = Vec::new();
 static REPLY_MAIN_SLOT: AtomicU64 = AtomicU64::new(0);
@@ -144,7 +144,7 @@ fn row(info: u64) -> Option<Row> {
             parkable: true,
         }),
         delivered: true, completion: None, released: false,
-        receive_settlement: None, root_ingress: None,
+        receive_settlement: None,
     })
 }
 fn reset(info: u64) {

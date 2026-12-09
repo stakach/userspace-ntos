@@ -149,7 +149,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
         struct HostedCall {
             binding: Binding, call: Option<Call>, delivered: bool, released: bool,
             completion: Option<Completion>, deferred_timer: Option<DeferredTimerPhase>,
-            deferred_processor: Option<DeferredProcessorPhase>, root_ingress: Option<()>,
+            deferred_processor: Option<DeferredProcessorPhase>,
             receive_settlement: Option<()>, handoff_quarantine: Option<()>,
         }
         static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
@@ -220,7 +220,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
                         message: Message { badge: 7 } }),
                     delivered: true, released: false, completion: None,
                     deferred_timer: None, deferred_processor: None,
-                    root_ingress: None, receive_settlement: None, handoff_quarantine: None,
+                    receive_settlement: None, handoff_quarantine: None,
                 })];
             }
         }
@@ -302,7 +302,7 @@ fn native_timer_park_retains_exact_calls_owner_across_effects() {
                         message: Message { badge: 7 } }),
                     delivered: true, released: false, completion: None,
                     deferred_timer: None, deferred_processor: None,
-                    root_ingress: None, receive_settlement: None, handoff_quarantine: None,
+                    receive_settlement: None, handoff_quarantine: None,
                 };
                 CALLS.push(Some(twin));
             }

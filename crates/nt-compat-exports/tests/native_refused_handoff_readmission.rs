@@ -81,8 +81,7 @@ fn quarantine_is_sealed_in_calls_without_any_reply_effect() {
     let seal = quarantine.find(".seal(").expect("pure seal over the held ExternalIngress");
     let stored = quarantine.find("row.handoff_quarantine = Some(").expect("row keeps its seal");
     assert!(seal < stored);
-    assert!(quarantine.contains("receive_settlement.is_some()")
-        && quarantine.contains("root_ingress.is_some()"),
+    assert!(quarantine.contains("dependent: row.receive_settlement.is_some()"),
         "a parent/child row is dependent and cannot be quarantined here");
     for effect in ["delivered = true", "reply_on(", "cancel_hosted", "finish_cancelled_external",
         "stop_owned(", "insert_pending(", "wait_reply_pool_clear_cap(", "REPLY_MAIN_SLOT.store("]

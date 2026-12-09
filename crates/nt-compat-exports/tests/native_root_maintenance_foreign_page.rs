@@ -139,7 +139,7 @@ fn nested_redrive_retains_gui_copyout_reply_as_a_typed_root_result() {
         .split("unsafe fn classify_returned_win32k_pump(").next().unwrap();
     let copyout = classify.find("pump.gui_copyout_reply.is_some()")
         .expect("GUI copyout return is recognized");
-    let fallback = classify.find("unowned @ (PumpPause::RootIngress")
+    let fallback = classify.find("unowned @ (PumpPause::NestedRestoreQuarantined")
         .expect("unsupported returns retain their raw owner");
     assert!(copyout < fallback
         && classify[..fallback].contains("RootMaintenancePumpCompletion::GuiCopyoutReply("),
@@ -204,7 +204,7 @@ fn busy_gui_capture_keeps_a_typed_exact_root_owner() {
     let classify = RECEIVE.split("pub(crate) unsafe fn classify_root_maintenance_returned_pump(")
         .nth(1).unwrap().split("unsafe fn classify_returned_win32k_pump(").next().unwrap();
     assert!(classify.find("RootMaintenancePumpCompletion::GuiCopyoutPending(").unwrap()
-        < classify.find("unowned @ (PumpPause::RootIngress").unwrap(),
+        < classify.find("unowned @ (PumpPause::NestedRestoreQuarantined").unwrap(),
         "BusyNoEffect copyout must be typed before unsupported fallback");
     assert!(OWNER.contains("pub(crate) unsafe fn begin_gui_capture(")
         && OWNER.contains("pending.matches_current(&snapshot.channel, ticket.route, ticket.dispatch)")

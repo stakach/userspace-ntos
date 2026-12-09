@@ -134,7 +134,6 @@ fn transient_parent_witness_uses_the_exact_native_row_and_scope() {
         "parent.dispatch != dispatch",
         "parent.reply != reply",
         "parent.phase != ParentPhase::Parked",
-        "parent.root_admission.is_some()",
         "parent.physical.held()",
         "parent.physical.canonical_pending()",
         "scope.identity()",

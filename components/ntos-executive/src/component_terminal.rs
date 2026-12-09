@@ -239,8 +239,8 @@ pub(super) unsafe fn retain_capture_refused(
 /// #671: a resumed pump whose raw pump and Reply stay in the same indeterminate terminal row
 /// as a refused capture: no delivery, replay or reuse. A Wall is retained for good, because
 /// whether its Reply was delivered is unknown, and so is a deferred service with no request
-/// to repark. The other pauses here wait for their owners:
-/// root ingress (#676), and nested restore and child work (#628).
+/// to repark. The other pauses here wait for their owner:
+/// nested restore and child work (#628).
 pub(super) unsafe fn retain_paused_pump(
     lane: nt_component_suspension::LaneHandle,
     reply_object: u64,
@@ -1011,7 +1011,7 @@ unsafe fn drain_for(
             )
         };
         if !hosted {
-            // Kernel and root-ingress terminals are not delivered to a hosted recipient.
+            // Kernel terminals are not delivered to a hosted recipient.
             cursor = Some(order);
             continue;
         }

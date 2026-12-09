@@ -32,7 +32,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         if frame.owner != owner
             || match completed_key.kind {
-                SuspensionKind::Receive | SuspensionKind::RootIngress =>
+                SuspensionKind::Receive =>
                     !frame.nested_child.is_some_and(|admission| {
                         admission.kind == completed_key.kind && admission.restored
                     }),
@@ -112,7 +112,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             return Err((LaneError::WrongBinding, continuation));
         }
         match (completed_key.kind, frame.nested_child) {
-            (SuspensionKind::Receive | SuspensionKind::RootIngress, Some(previous))
+            (SuspensionKind::Receive, Some(previous))
                 if previous.kind == completed_key.kind && previous.restored
                     && previous.scope.dispatch() == scope.dispatch()
                     && previous.scope.route() == scope.route()
@@ -366,9 +366,8 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             (!matches!(frame.phase, SuspensionPhase::ResumingChildParked { .. }
                 | SuspensionPhase::ResumingChildQuarantined { .. })
                 && frame.key.kind != SuspensionKind::Receive
-                && frame.key.kind != SuspensionKind::RootIngress
                 && frame.nested_child.is_none())
-                || (matches!(frame.key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress)
+                || (matches!(frame.key.kind, SuspensionKind::Receive)
                     && frame.nested_child.is_some_and(|admission| {
                         admission.kind == frame.key.kind
                             && admission.restored
