@@ -699,3 +699,6 @@ fn a_parked_turn_follows_reply_rotation_and_an_unentered_resume_reparks_it() {
     let again = resume_parked_turn(&mut root, Routed(current), &claim, &replies, &endpoint, job);
     assert_eq!(again.executor(), executor);
 }
+
+#[path = "executor_parked_runs_tests.rs"]
+mod parked_runs;

@@ -24,6 +24,9 @@ use nt_types::ProcessIdentity;
 mod turn_job;
 use turn_job::TurnJobRecord;
 pub use turn_job::{NoBatchDrive, RootTurn, TurnJobId, TurnParked, TurnTerminal};
+#[path = "executor_parked_runs.rs"]
+mod parked_runs;
+pub use parked_runs::{ParkedArrival, ParkedRun, ParkedRunRefusal, ParkedRuns};
 
 static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 
@@ -152,6 +155,8 @@ pub enum ExecutorError {
     LiveJobIdentityMismatch,
     /// The normal native effect or rearm could not be classified.
     LiveTerminalUncertain,
+    /// Root quarantined this parked run: it stays retained and is never resumed.
+    RunQuarantined,
 }
 
 /// Identities retained before root calls a worker. The native owner keeps the physical claim and

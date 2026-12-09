@@ -185,6 +185,16 @@ impl TurnParked {
             _no_batch_drive: no_batch_drive,
         })
     }
+
+    /// The turn that parked.
+    pub const fn job(&self) -> TurnJobId {
+        self.job
+    }
+
+    /// The exact arrival it waits for.
+    pub const fn wait(&self) -> ExecutorWait {
+        self.wait
+    }
 }
 
 impl ExecutorTable {
