@@ -1,4 +1,5 @@
-//! ObInsertObject's descriptor installation for Process Manager objects.
+//! ObInsertObject's descriptor installation for Process Manager objects, and its read-back for
+//! the access check of an open.
 //!
 //! A new process or thread carries `DEFAULT_KEY_SECURITY_DESCRIPTOR` (what
 //! SeQuerySecurityDescriptorInfo reports for an object without security) until its creator's
@@ -30,5 +31,15 @@ impl ProcessManager {
         let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
         thread.security_descriptor = descriptor;
         Ok(())
+    }
+
+    /// A process object's stored descriptor, for the access check of an open by identity.
+    pub fn process_security(&self, pid: ProcessId) -> Option<&[u8]> {
+        Some(&self.processes.get(&pid)?.security_descriptor)
+    }
+
+    /// A thread object's stored descriptor, for the access check of an open by identity.
+    pub fn thread_security(&self, tid: ThreadId) -> Option<&[u8]> {
+        Some(&self.threads.get(&tid)?.security_descriptor)
     }
 }

@@ -103,8 +103,8 @@ pub use port::{
     PORT_CONNECT, PORT_GENERIC_MAPPING, STATUS_SERVER_SID_MISMATCH,
 };
 pub use ps_security::{
-    assign_process_security, assign_thread_security, PROCESS_GENERIC_MAPPING,
-    THREAD_GENERIC_MAPPING,
+    assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,
+    PROCESS_GENERIC_MAPPING, THREAD_GENERIC_MAPPING,
 };
 pub use section_security::{
     assign_section_security, authorize_section_open, SECTION_GENERIC_MAPPING,

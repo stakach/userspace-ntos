@@ -4456,6 +4456,7 @@ impl ExecNtHandler {
             pending_pnp_operations,
             nt_driver_start::PendingOperationTable::with_capacity(4)
         );
+        write_field!(pnp_freeze, driver_starts.pnp_freeze);
         write_field!(pending_pnp_operation_transfer, None);
         write_field!(pending_synchronous_file_wait, None);
         write_field!(pending_file_cleanup_wait, None);
@@ -15355,6 +15356,7 @@ impl ExecNtHandler {
         object_attributes: nt_ntdll_layout::ObjectAttributes,
         client_id: Option<nt_ntdll_layout::ClientId>,
         desired_access: u32,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<(nt_process::ProcessId, nt_process::Handle), u32> {
         const STATUS_INVALID_PARAMETER_MIX: u32 = 0xC000_0030;
         const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
@@ -15392,10 +15394,15 @@ impl ExecNtHandler {
                 .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
             client_id.unique_process
         };
+        let granted_access = self.authorize_ps_open(
+            ps_object_security::PsOpenTarget::Process(target_pid),
+            desired_access,
+            previous_mode,
+        )?;
         let handle = self.insert_process_handle(
             caller_pid,
             nt_process::HandleObject::Process(target_pid),
-            nt_process::map_process_access(desired_access),
+            granted_access,
         )?;
         Ok((caller_pid, handle))
     }
@@ -15406,6 +15413,7 @@ impl ExecNtHandler {
         desired_access: u32,
         object_attributes: u64,
         client_id: u64,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
@@ -15434,7 +15442,12 @@ impl ExecNtHandler {
             Err(status) => return status,
         };
         let (owner, handle) =
-            match self.open_process_captured(object_attributes, client_id, desired_access) {
+            match self.open_process_captured(
+                object_attributes,
+                client_id,
+                desired_access,
+                previous_mode,
+            ) {
                 Ok(opened) => opened,
                 Err(status) => return status,
             };
@@ -15451,6 +15464,7 @@ impl ExecNtHandler {
         object_attributes: nt_ntdll_layout::ObjectAttributes,
         client_id: Option<nt_ntdll_layout::ClientId>,
         desired_access: u32,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<(nt_process::ProcessId, nt_process::Handle), u32> {
         const STATUS_INVALID_PARAMETER_MIX: u32 = 0xC000_0030;
         const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
@@ -15485,10 +15499,15 @@ impl ExecNtHandler {
         if client_id.unique_process != 0 && thread.process_id != client_id.unique_process {
             return Err(nt_process::STATUS_INVALID_CID);
         }
+        let granted_access = self.authorize_ps_open(
+            ps_object_security::PsOpenTarget::Thread(client_id.unique_thread),
+            desired_access,
+            previous_mode,
+        )?;
         let handle = self.insert_process_handle(
             caller_pid,
             nt_process::HandleObject::Thread(client_id.unique_thread),
-            nt_process::map_thread_access(desired_access),
+            granted_access,
         )?;
         Ok((caller_pid, handle))
     }
@@ -15499,6 +15518,7 @@ impl ExecNtHandler {
         desired_access: u32,
         object_attributes: u64,
         client_id: u64,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
@@ -15527,7 +15547,12 @@ impl ExecNtHandler {
             Err(status) => return status,
         };
         let (owner, handle) =
-            match self.open_thread_captured(object_attributes, client_id, desired_access) {
+            match self.open_thread_captured(
+                object_attributes,
+                client_id,
+                desired_access,
+                previous_mode,
+            ) {
                 Ok(opened) => opened,
                 Err(status) => return status,
             };
@@ -19572,7 +19597,7 @@ impl ExecNtHandler {
                 pdo, owner, request, status.raw() as u32,
             ),
         };
-        match start.drive() {
+        match start.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             RawPdoStartProgress::Awaiting => {
                 self.pnp_start_device_calls.mark_pending(request)
                     .expect("parked raw START request lost its synchronous owner");
@@ -19779,7 +19804,7 @@ impl ExecNtHandler {
             spec,
             HostedPnpStartOptions::demand_start(),
         );
-        match batch.drive() {
+        match batch.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             OwnedHostedPnpStartProgress::AwaitingCompletion => {
                 self.pnp_start_device_calls
                     .mark_pending(request)
@@ -19846,7 +19871,7 @@ impl ExecNtHandler {
         };
 
         let mut batch = OwnedHostedPnpRebalance::new(device_id, driver_id, ready_for_pnp, spec);
-        match batch.drive() {
+        match batch.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             OwnedHostedPnpRebalanceProgress::AwaitingCompletion => {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Rebalance(batch),
@@ -19928,7 +19953,7 @@ impl ExecNtHandler {
         };
 
         let mut removal = OwnedHostedPnpRemoval::new(device_id, kind);
-        match removal.drive() {
+        match removal.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
             OwnedHostedPnpRemovalProgress::AwaitingCompletion => {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Removal(removal),
@@ -33351,10 +33376,22 @@ impl ExecNtHandler {
                 0
             }
             NativeService::NtOpenProcess => unsafe {
-                self.nt_open_process(args[0], nt_ulong_arg(args[1]), args[2], args[3])
+                self.nt_open_process(
+                    args[0],
+                    nt_ulong_arg(args[1]),
+                    args[2],
+                    args[3],
+                    ctx.previous_mode,
+                )
             },
             NativeService::NtOpenThread => unsafe {
-                self.nt_open_thread(args[0], nt_ulong_arg(args[1]), args[2], args[3])
+                self.nt_open_thread(
+                    args[0],
+                    nt_ulong_arg(args[1]),
+                    args[2],
+                    args[3],
+                    ctx.previous_mode,
+                )
             },
             NativeService::NtGetContextThread => unsafe { self.nt_get_context_thread(args) },
             NativeService::NtSetContextThread => unsafe { self.nt_set_context_thread(args) },

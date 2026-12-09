@@ -88,7 +88,9 @@ mod hosted_connect_work;
 mod hosted_connect_live;
 #[path = "hosted_connect_occupancy.rs"]
 mod hosted_connect_occupancy;
-pub(crate) use hosted_connect_live::{ParkedConnect, PendingConnectSubmit, SubmitRun};
+pub(crate) use hosted_connect_live::{
+    ConnectOccupancy, ParkedConnect, PendingConnectSubmit, QuarantinedConnect, SubmitRun,
+};
 #[path = "hosted_class_callback_lane.rs"]
 mod hosted_class_callback_lane;
 #[path = "hosted_class_callback_thunk.rs"]
@@ -79576,10 +79578,6 @@ pub(crate) fn unsettled_suspended_connect_pump() -> bool {
     hosted_connect_live::unsettled_suspended_connect_pump()
 }
 
-/// Any CONNECT row holds a pump, quarantined or not (#382 S3c).
-pub(crate) fn connect_pump_occupies() -> bool {
-    hosted_connect_live::connect_pump_occupies()
-}
 
 /// A quarantined CONNECT pump holds this exact port lane for good (#382 S3c).
 pub(crate) fn connect_port_lane_quarantined(
