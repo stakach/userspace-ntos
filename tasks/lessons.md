@@ -173,6 +173,15 @@
   and act on the ONE completion notification. Terminal markers: "microtest sentinel matched",
   "All specs passed", "ntos-exec summary", "terminating on signal" (timeout).
 
+- **Run the native frame gate on every PR that touches the executive.** Crate tests and
+  `cargo check` never measure stack frames; KVM's image build runs
+  `scripts/check_native_root_stack_frame.py` and fails before boot (#759: 368 bytes over the
+  top-16 budget from one field added to a batch that large root frames move by value). Build the
+  release ELF (`cargo +nightly build ... --target triplet.json --release` in
+  `components/ntos-executive`) and run the gate with `--elf
+  components/ntos-executive/target/triplet/release/ntos-executive`. Fix a growth by moving the
+  new state out of the moved value (box it once, keep it in place), never by raising the budget.
+
 ## seL4 invocation error-hiding
 - `SYS_SEND` invocations (page_map / paging_struct_map / untyped_retype / copy_cap /
   tcb_write_registers / tcb_set_space) HIDE all errors. When a failure would be silent (a thread

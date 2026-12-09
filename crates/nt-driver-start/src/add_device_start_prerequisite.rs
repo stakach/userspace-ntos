@@ -228,6 +228,99 @@ pub fn select_add_device_start_prerequisite<O: Copy + Eq>(
     }
 }
 
+/// A certain no-entry refusal kept by its parked AddDevice batch, with the one-use
+/// child observation it certifies, while that batch waits on the refused lane-idle
+/// epoch (#758). The root offers it on every batch drive, so the selection follows
+/// the current START candidates: a START on the refused route that becomes
+/// retryable or child-ready later in the same epoch is still found.
+#[must_use = "the no-entry observation stays with its AddDevice batch until spent or stale"]
+pub struct RetainedRefusal<S> {
+    step: S,
+    irp_id: u64,
+    route: PeerRoute,
+    epoch: u64,
+}
+
+/// What a retained refusal selects from the current START candidates. Offering only
+/// reads the refusal, so its owner keeps it in place until it is spent or stale.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefusalOffer {
+    /// One exact START was selected; spend the observation on it with `into_parts`.
+    Selected(AddDeviceStartPrerequisite),
+    /// No START is selectable now; the batch keeps the refusal for its next drive.
+    Retain,
+    /// The lane-idle epoch moved, so the refused child reruns and this observation
+    /// certifies nothing.
+    Stale,
+}
+
+impl<S> RetainedRefusal<S> {
+    /// Only a certain no-entry refusal of a real IRP can be retained.
+    pub fn new(step: S, refusal: RefusedFileChild) -> Result<Self, S> {
+        match refusal {
+            RefusedFileChild::NoEntry {
+                irp_id,
+                route,
+                epoch,
+            } if irp_id != 0 => Ok(Self {
+                step,
+                irp_id,
+                route,
+                epoch,
+            }),
+            _ => Err(step),
+        }
+    }
+
+    pub fn route(&self) -> PeerRoute {
+        self.route
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn refusal(&self) -> RefusedFileChild {
+        RefusedFileChild::NoEntry {
+            irp_id: self.irp_id,
+            route: self.route,
+            epoch: self.epoch,
+        }
+    }
+
+    /// Select from the candidates as they are now. Nothing selectable leaves the
+    /// refusal with its owner; an empty selection never consumes it.
+    pub fn offer<O: Copy + Eq>(
+        &self,
+        parked: O,
+        observed_owner: O,
+        exact_parked: bool,
+        epoch: u64,
+        starts: &[StartChildCandidate],
+    ) -> RefusalOffer {
+        if epoch != self.epoch {
+            return RefusalOffer::Stale;
+        }
+        match select_add_device_start_prerequisite(
+            parked,
+            observed_owner,
+            exact_parked,
+            epoch,
+            &[self.refusal()],
+            starts,
+        ) {
+            AddDeviceStartPrerequisite::AwaitLaneIdle => RefusalOffer::Retain,
+            selected => RefusalOffer::Selected(selected),
+        }
+    }
+
+    /// Spend the refusal: its one-use observation and the witness it certifies.
+    pub fn into_parts(self) -> (S, RefusedFileChild) {
+        let refusal = self.refusal();
+        (self.step, refusal)
+    }
+}
+
 /// A running lane may be owned by a retained START even while an unrelated AddDevice
 /// turn is parked. Select only one parent that can continue its own already-entered
 /// receive. This does not create a no-entry child observation or grant Reply authority;
