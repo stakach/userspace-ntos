@@ -2,6 +2,9 @@
 
 use super::shared_ingress::owner::runtime;
 use super::file_pump_diagnostic::{note_nested_progress, Stage, StageScope};
+use super::nested_root_progress::{
+    nested_root_progress_pass, NestedProgressHost, NestedRootProgress, NestedRootStop,
+};
 use super::*;
 use nt_component_suspension::{
     InlineIrqCheckpoint, InlineIrqCheckpointError, InlineIrqCheckpointMismatch,
@@ -1173,6 +1176,49 @@ unsafe fn receive_or_park(
     }
 }
 
+/// The pump as a nested root progress host: each global service call runs with this receive's
+/// exact parent parked, and a refused restore keeps its ticket for the pump's own refusal.
+struct PumpNestedHost<'a> {
+    ch: &'a PumpChannel,
+    route: PeerRoute,
+}
+
+impl NestedProgressHost for PumpNestedHost<'_> {
+    type StageGuard = Option<StageScope>;
+
+    unsafe fn enter_stage(&self, stage: Stage) -> Option<StageScope> {
+        StageScope::enter(self.ch, stage)
+    }
+
+    unsafe fn note_progress(&self, stage: Stage, progressed: bool) {
+        note_nested_progress(self.ch, stage, progressed);
+    }
+
+    unsafe fn bracket<R>(&self, service: impl FnOnce() -> R) -> Result<R, NestedRootStop> {
+        let mut parent = match runtime::nested::park_current() {
+            Ok(parent) => parent,
+            Err(_) => return Err(NestedRootStop::Wall),
+        };
+        let result = service();
+        if runtime::nested::restore_or_retain(&mut parent).is_err() {
+            return Err(NestedRootStop::RestoreRefused(runtime::nested::claim_refused(&mut parent)));
+        }
+        Ok(result)
+    }
+
+    unsafe fn trace_fold(&self, event: &'static [u8]) {
+        trace_ps_create_event(event, self.route, 0, 0);
+    }
+
+    unsafe fn scheduler_work_pending(&self) -> bool {
+        pump_scheduler_work_bits(self.ch, false) != 0
+    }
+
+    unsafe fn trace_background_holder(&self, gates: (bool, bool, bool, bool), serviced: usize) {
+        trace_background_holder_service(self.ch, gates, serviced);
+    }
+}
+
 pub(super) unsafe fn receive(
     ch: &PumpChannel, route: PeerRoute, retained_seh: bool, serviced_scheduler_yield: bool,
     retain_busy: bool,
@@ -1256,149 +1302,17 @@ pub(super) unsafe fn receive(
                 Err(_) => trace_ps_create_receive(ch, b"root-maintenance-refused", Some(route)),
             }
         }
-        // A native SYSTEM fold may finish its second physical slot while this IRP Receive
-        // retains the parent Call. Release its exact CM checkpoint and reserve before a
-        // dependent registry writer retries; the generic outer finalizer cannot run here.
-        let wal_ack_pending = {
-            let _stage = StageScope::enter(ch, Stage::WalAckReady);
-            crate::writable_fs::system_wal_fold_ack_pending()
-        };
-        if wal_ack_pending {
-            let _stage = StageScope::enter(ch, Stage::NestedWalAck);
-            let mut parent = match runtime::nested::park_current() {
-                Ok(parent) => parent,
-                Err(_) => return PumpMessage::transport_wall(),
-            };
-            let progressed = crate::writable_fs::redrive_retained_system_wal_fold_after_native_completion();
-            note_nested_progress(ch, Stage::NestedWalAck, progressed);
-            if runtime::nested::restore_or_retain(&mut parent).is_err() {
-                let ticket = runtime::nested::claim_refused(&mut parent);
+        // Root-global storage progress this receive's frame must drive while it retains its
+        // parent: one authoritative pass, with this pump parking its exact parent per step.
+        match nested_root_progress_pass(&PumpNestedHost { ch, route }) {
+            NestedRootProgress::Progressed => continue,
+            NestedRootProgress::Idle => {}
+            NestedRootProgress::Stopped(NestedRootStop::Wall) => {
+                return PumpMessage::transport_wall();
+            }
+            NestedRootProgress::Stopped(NestedRootStop::RestoreRefused(ticket)) => {
                 return nested_restore_refusal(ticket);
             }
-            if progressed { continue; }
-        }
-        // Timer delivery only records a due fold while the outer service loop is retained.
-        // Enter CM and native snapshot I/O here with the exact Receive parent parked; the
-        // cadence gate prevents a recursive CM call from admitting the same fold again.
-        let wal_fold_pending = {
-            let _stage = StageScope::enter(ch, Stage::WalFoldReady);
-            crate::service_sec_image::system_wal_fold_work_pending()
-        };
-        if wal_fold_pending {
-            let _stage = StageScope::enter(ch, Stage::NestedWalFold);
-            trace_ps_create_event(b"fold-enter", route, 0, 0);
-            let mut parent = match runtime::nested::park_current() {
-                Ok(parent) => parent,
-                Err(_) => return PumpMessage::transport_wall(),
-            };
-            let result = crate::service_sec_image::service_due_system_wal_fold();
-            trace_ps_create_event(b"fold-service-return", route, 0, 0);
-            if runtime::nested::restore_or_retain(&mut parent).is_err() {
-                let ticket = runtime::nested::claim_refused(&mut parent);
-                return nested_restore_refusal(ticket);
-            }
-            trace_ps_create_event(b"fold-restore-return", route, 0, 0);
-            match result {
-                Ok(true) => continue,
-                Ok(false) => {},
-                Err(_) => return PumpMessage::transport_wall(),
-            }
-        }
-        let registry_stage = StageScope::enter(ch, Stage::Registry);
-        let progressed = crate::registry_mutation_work::redrive_provider();
-        // A parked driver or win32k lane may wait on a mutable-hive edit (#424).
-        if crate::mutable_hive_mutation_work::redrive_nested() { drop(registry_stage); continue; }
-        drop(registry_stage);
-        // A retained CM mutation can use all sixteen steps and still have a local terminal
-        // phase to run. Take another fair, bounded pass before entering a blocking Receive.
-        // A stalled or ineligible owner returns false, so it cannot spin this pump.
-        if progressed && crate::registry_mutation_work::wake_due(crate::monotonic_time_100ns()) != 0 {
-            continue;
-        }
-        let header_recheck = {
-            let _stage = StageScope::enter(ch, Stage::RegistryHeaderReady);
-            crate::registry_mutation_work::pending_provider_header_recheck()
-        };
-        if let Some(id) = header_recheck {
-            let _stage = StageScope::enter(ch, Stage::NestedRegistryRecheck);
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            let mut parent = match runtime::nested::park_current() {
-                Ok(parent) => parent,
-                Err(_) => return PumpMessage::transport_wall(),
-            };
-            let serviced = crate::driver_launch::service_mounted_native_registry_recheck(id);
-            note_nested_progress(ch, Stage::NestedRegistryRecheck, serviced != 0);
-            if runtime::nested::restore_or_retain(&mut parent).is_err() {
-                let ticket = runtime::nested::claim_refused(&mut parent);
-                return nested_restore_refusal(ticket);
-            }
-            if serviced != 0 { continue; }
-        }
-        let registry_wal = {
-            let _stage = StageScope::enter(ch, Stage::RegistryWalReady);
-            crate::registry_mutation_work::pending_provider_native_wal_io()
-        };
-        if let Some(id) = registry_wal {
-            let _stage = StageScope::enter(ch, Stage::NestedRegistryWal);
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            let mut parent = match runtime::nested::park_current() {
-                Ok(parent) => parent,
-                Err(_) => return PumpMessage::transport_wall(),
-            };
-            let serviced = crate::driver_launch::service_mounted_native_registry_wal(id);
-            note_nested_progress(ch, Stage::NestedRegistryWal, serviced != 0);
-            if runtime::nested::restore_or_retain(&mut parent).is_err() {
-                let ticket = runtime::nested::claim_refused(&mut parent);
-                return nested_restore_refusal(ticket);
-            }
-            if serviced != 0 { continue; }
-        }
-        // The mutable-hive journal a parked provider's edit (or the hosted edit ahead of it)
-        // waits on: drive its exact commands here, as the SYSTEM WAL commands above (#424).
-        let hive_wal = {
-            let _stage = StageScope::enter(ch, Stage::RegistryWalReady);
-            crate::mutable_hive_mutation_work::pending_nested_hive_wal_io()
-        };
-        if let Some(id) = hive_wal {
-            let _stage = StageScope::enter(ch, Stage::NestedHiveWal);
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            let mut parent = match runtime::nested::park_current() {
-                Ok(parent) => parent,
-                Err(_) => return PumpMessage::transport_wall(),
-            };
-            let serviced = crate::driver_launch::service_mounted_native_mutable_hive_wal(id);
-            note_nested_progress(ch, Stage::NestedHiveWal, serviced != 0);
-            if runtime::nested::restore_or_retain(&mut parent).is_err() {
-                let ticket = runtime::nested::claim_refused(&mut parent);
-                return nested_restore_refusal(ticket);
-            }
-            if serviced != 0 { continue; }
-        }
-        // A background snapshot owner (lazy checkpoint or SYSTEM fold) holding the reserve can
-        // only otherwise progress from the outer loop, while foreground work in this frame (a
-        // provider registry write) waits on that reserve. Drive the holder here, with the exact
-        // parent parked, exactly as the registry recheck and WAL commands above are driven.
-        if crate::driver_launch::mounted_native_background_holder_ready() {
-            let _stage = StageScope::enter(ch, Stage::NestedBackgroundHolder);
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            let gates = (
-                pump_scheduler_work_bits(ch, false) != 0,
-                crate::driver_launch::mounted_native_block_nested_ready(),
-                crate::writable_fs::native_snapshot_io::background_outer_io_queued(),
-                crate::mounted_volume::mounted_sector_claimable() == Some(true),
-            );
-            let mut parent = match runtime::nested::park_current() {
-                Ok(parent) => parent,
-                Err(_) => return PumpMessage::transport_wall(),
-            };
-            let serviced = crate::driver_launch::service_mounted_native_background_holder();
-            note_nested_progress(ch, Stage::NestedBackgroundHolder, serviced != 0);
-            if runtime::nested::restore_or_retain(&mut parent).is_err() {
-                let ticket = runtime::nested::claim_refused(&mut parent);
-                return nested_restore_refusal(ticket);
-            }
-            trace_background_holder_service(ch, gates, serviced);
-            if serviced != 0 { continue; }
         }
         let nested_file_ready = {
             let _stage = StageScope::enter(ch, Stage::NestedFileReady);

@@ -6,6 +6,36 @@ mod native_route_publication;
 
 use native_route_publication::NativeRoutePublication;
 
+/// The pump Receive runs the nested root progress pass, where `owner` selects the exact work
+/// and `service` runs inside the host bracket; the pump's bracket parks the physical Receive
+/// parent before the service and restores that same parent after it.
+fn serviced_with_receive_parent_parked(owner: &str, service: &str) {
+    let receive = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
+    let pass = include_str!("../../../components/ntos-executive/src/nested_root_progress.rs");
+    let receive_body = &receive[receive.find("pub(super) unsafe fn receive(").unwrap()..
+        receive.find("unsafe fn autonomous_failure_diag(").unwrap()];
+    let call = receive_body.find("nested_root_progress_pass(&PumpNestedHost { ch, route })")
+        .expect("Receive must run the nested root progress pass");
+    let next_message = receive_body.find("runtime::next_message(route)")
+        .expect("blocking Receive frontier");
+    assert!(call < next_message);
+
+    let owner_at = pass.find(owner).unwrap_or_else(|| panic!("the pass discovers `{owner}`"));
+    let bracket = pass[owner_at..].find("host.bracket(")
+        .expect("the physical Receive parent must be parked before disk effects") + owner_at;
+    let service_at = pass[bracket..].find(service)
+        .unwrap_or_else(|| panic!("the pass services `{service}`")) + bracket;
+    assert!(owner_at < bracket && bracket < service_at);
+
+    let host = &receive[receive.find("    unsafe fn bracket<R>(").expect("pump bracket")..];
+    let host = &host[..host.find("\n    }\n").unwrap()];
+    let park = host.find("runtime::nested::park_current()").unwrap();
+    let run = host.find("service()").unwrap();
+    let restore = host.find("runtime::nested::restore_or_retain(&mut parent)")
+        .expect("the same Receive parent must be restored");
+    assert!(park < run && run < restore);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Route {
     mount: u64,
@@ -34,7 +64,6 @@ fn registry_header_recheck_needs_the_published_exact_native_route() {
 #[test]
 fn retained_registry_recheck_is_serviced_by_exact_owner_inside_parked_receive() {
     let registry = include_str!("../../../components/ntos-executive/src/registry_mutation_work.rs");
-    let receive = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
     let native = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
 
     // The provider mutation is already in Admitting. A numeric id by itself cannot authorize
@@ -46,17 +75,10 @@ fn retained_registry_recheck_is_serviced_by_exact_owner_inside_parked_receive() 
         && selector_body.contains("Phase::Admit")
         && selector_body.contains("admission_recheck_id()"));
 
-    let receive_body = &receive[receive.find("pub(super) unsafe fn receive(").unwrap()..
-        receive.find("unsafe fn autonomous_failure_diag(").unwrap()];
-    let owner = receive_body.find("registry_mutation_work::pending_provider_header_recheck()")
-        .expect("Receive must discover the exact retained registry recheck owner");
-    let park = receive_body[owner..].find("runtime::nested::park_current()")
-        .expect("the physical Receive parent must be parked before disk effects") + owner;
-    let service = receive_body[park..].find("service_mounted_native_registry_recheck(")
-        .expect("Receive must service the exact header recheck") + park;
-    let restore = receive_body[service..].find("runtime::nested::restore(&mut parent)")
-        .expect("the same Receive parent must be restored") + service;
-    assert!(owner < park && park < service && service < restore);
+    serviced_with_receive_parent_parked(
+        "registry_mutation_work::pending_provider_header_recheck()",
+        "service_mounted_native_registry_recheck(",
+    );
 
     let service_start = native.find("pub(super) unsafe fn service_registry_recheck(")
         .expect("native block service must admit an exact registry header recheck");
@@ -102,7 +124,6 @@ fn retained_registry_recheck_is_serviced_by_exact_owner_inside_parked_receive() 
 #[test]
 fn retained_registry_wal_prepare_is_serviced_inside_parked_receive() {
     let registry = include_str!("../../../components/ntos-executive/src/registry_mutation_work.rs");
-    let receive = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
     let native = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
     let snapshot = include_str!(
         "../../../components/ntos-executive/src/writable_fs/native_snapshot_io.rs"
@@ -120,17 +141,10 @@ fn retained_registry_wal_prepare_is_serviced_inside_parked_receive() {
         && selector_body.contains("ACTIVE"),
         "selection must come from a quiescent retained provider WAL row");
 
-    let receive_body = &receive[receive.find("pub(super) unsafe fn receive(").unwrap()..
-        receive.find("unsafe fn autonomous_failure_diag(").unwrap()];
-    let owner = receive_body.find("registry_mutation_work::pending_provider_native_wal_io()")
-        .expect("Receive must inspect the retained provider WAL owner");
-    let park = receive_body[owner..].find("runtime::nested::park_current()")
-        .expect("park the physical Receive parent before native WAL effects") + owner;
-    let service = receive_body[park..].find("service_mounted_native_registry_wal(")
-        .expect("service the exact retained WAL owner") + park;
-    let restore = receive_body[service..].find("runtime::nested::restore(&mut parent)")
-        .expect("restore the same Receive parent") + service;
-    assert!(owner < park && park < service && service < restore);
+    serviced_with_receive_parent_parked(
+        "registry_mutation_work::pending_provider_native_wal_io()",
+        "service_mounted_native_registry_wal(",
+    );
 
     let service_start = native.find("pub(super) unsafe fn service_registry_wal(")
         .expect("nested native service must admit the exact retained WAL owner");

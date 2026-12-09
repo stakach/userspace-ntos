@@ -4,14 +4,17 @@
 fn retained_provider_mutation_reschedules_after_a_progressing_bounded_sweep() {
     let work = include_str!("../../../components/ntos-executive/src/registry_mutation_work.rs");
     let pump = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
+    let pass = include_str!("../../../components/ntos-executive/src/nested_root_progress.rs");
 
     assert!(work.contains("pub(crate) unsafe fn redrive_provider() -> bool"));
     assert!(work.contains("let previous_phase = phase_progress_fingerprint(&work.phase)"));
     assert!(work.contains("immediate_progress = previous_phase != phase_progress_fingerprint(&work.phase)"));
     assert!(work.contains("if !completed && immediate_progress"));
-    assert!(pump.contains("let progressed = crate::registry_mutation_work::redrive_provider()"));
-    assert!(pump.contains("if progressed && crate::registry_mutation_work::wake_due("));
-    assert!(pump.contains("continue;"));
+    assert!(pass.contains("let progressed = crate::registry_mutation_work::redrive_provider()"));
+    let wake = pass.find("if progressed && crate::registry_mutation_work::wake_due(").unwrap();
+    assert!(pass[wake..].trim_start_matches(|c| c != '{')
+        .starts_with("{\n        return NestedRootProgress::Progressed;"));
+    assert!(pump.contains("NestedRootProgress::Progressed => continue,"));
 }
 
 #[test]

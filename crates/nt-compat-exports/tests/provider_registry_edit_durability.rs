@@ -22,6 +22,8 @@ const PROVIDER_CALLER: &str =
     include_str!("../../../components/ntos-executive/src/mutable_hive_provider_caller.rs");
 const SHARED_PUMP: &str =
     include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
+const NESTED_ROOT_PROGRESS: &str =
+    include_str!("../../../components/ntos-executive/src/nested_root_progress.rs");
 
 #[test]
 fn a_boot_route_edit_on_a_wal_volume_is_anchored_in_the_boot_wal() {
@@ -120,6 +122,7 @@ fn a_provider_lane_is_woken_only_after_publication_and_never_twice() {
 
 #[test]
 fn a_nested_provider_pump_drives_the_mutable_hive_work_and_its_journal() {
-    assert!(SHARED_PUMP.contains("mutable_hive_mutation_work::redrive_nested()"));
-    assert!(SHARED_PUMP.contains("service_mounted_native_mutable_hive_wal(id)"));
+    assert!(SHARED_PUMP.contains("match nested_root_progress_pass(&PumpNestedHost { ch, route })"));
+    assert!(NESTED_ROOT_PROGRESS.contains("mutable_hive_mutation_work::redrive_nested()"));
+    assert!(NESTED_ROOT_PROGRESS.contains("service_mounted_native_mutable_hive_wal(id)"));
 }

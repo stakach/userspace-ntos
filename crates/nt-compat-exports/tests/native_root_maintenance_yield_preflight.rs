@@ -66,7 +66,7 @@ fn maintenance_yields_after_existing_preflights_without_replaying_request() {
         .split("pub(super) unsafe fn receive(")
         .nth(1)
         .unwrap()
-        .split("// A native SYSTEM fold")
+        .split("match nested_root_progress_pass(")
         .next()
         .unwrap();
     let child = receive.find("prepare_receive_yield(ch)").unwrap();

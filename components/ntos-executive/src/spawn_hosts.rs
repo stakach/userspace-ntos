@@ -24,6 +24,8 @@ pub(crate) mod shared_ingress;
 mod shared_pump;
 #[path = "hosted_file_pump_diagnostic.rs"]
 mod file_pump_diagnostic;
+#[path = "nested_root_progress.rs"]
+mod nested_root_progress;
 #[path = "hosted_seh_pump.rs"]
 mod hosted_seh_pump;
 
