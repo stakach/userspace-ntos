@@ -6,7 +6,7 @@
 //! remainder. This is a stack and control step, not concurrency yet.
 
 const TURN: &str =
-    include_str!("../../../components/ntos-executive/src/executor/native_connect_turn.rs");
+    include_str!("../../../components/ntos-executive/src/executor/native_pump_turn.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const POOL: &str =
@@ -45,8 +45,8 @@ fn the_member_parks_at_the_receive_and_never_performs_it() {
             "local().turn_park.load(Ordering::Acquire)",
             "post_request(nonce, request)",
             "private_transport::reply_receive_turn(",
-            "CONNECT_PARKED_INFO",
-            "info != CONNECT_RESUME_INFO || next != nonce",
+            "PUMP_TURN_PARKED_INFO",
+            "info != PUMP_TURN_RESUME_INFO || next != nonce",
             "take_response(nonce)",
         ],
     );
@@ -117,20 +117,30 @@ fn root_handles_executive_events_and_delivers_only_pump_owned_arrivals_whole() {
 
 #[test]
 fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
-    let turn = body_of(TURN, "    pub(crate) unsafe fn run_connect_pump_turn(");
+    let connect = body_of(TURN, "    pub(crate) unsafe fn run_connect_pump_turn(");
+    ordered(
+        connect,
+        &[
+            "require_root(b\"connect-pump-turn\")",
+            "self.run_pump_turn(PumpTurnSelector::ConnectPump(selector))",
+            "PumpTurnProgress::ConnectPump(progress) => Ok(progress)",
+        ],
+    );
+    let turn = body_of(TURN, "    pub(crate) unsafe fn run_pump_turn(");
     ordered(
         turn,
         &[
-            "require_root(b\"connect-pump-turn\")",
+            "require_root(b\"pump-turn\")",
+            "let turn = selector.turn();",
             "self.driver_turn_pool.admit(&mut self.table, token, TurnNesting::TopLevel)",
             "self.table.bind_fault(&run, binding)",
-            "self.table.bind_turn_job(&run, endpoint_claim, RootTurn::ConnectPump)",
+            "self.table.bind_turn_job(&run, endpoint_claim, turn)",
             "post_selector(job.nonce(), selector)",
             "self.table.mark_turn_call_entered(&run, job, endpoint_claim)",
             "private_transport::call_turn(",
         ],
     );
-    let step = body_of(TURN, "    unsafe fn settle_connect_park(");
+    let step = body_of(TURN, "    unsafe fn settle_pump_park(");
     ordered(
         step,
         &[
@@ -138,7 +148,7 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
             "ExecutorWait::new(request.route, dispatch)",
             "TurnParked::acknowledged(",
             // The arrival's quarantine record is owned before root consumes the arrival.
-            "self.quarantined_connect_members.try_reserve(1)",
+            "self.quarantined_turn_members.try_reserve(1)",
             "self.table.accept_turn_parked(run, parked)",
             "receive_for_parked(&request)",
             "post_outcome(job.nonce(), outcome)",
@@ -148,18 +158,19 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
             "private_transport::call_turn(",
         ],
     );
-    let finish = body_of(TURN, "    unsafe fn settle_connect_terminal(");
+    let finish = body_of(TURN, "    unsafe fn settle_pump_terminal(");
     ordered(
         finish,
         &[
             "TurnTerminal::acknowledged(job, result, private_reply, rearm)",
             "self.table.accept_turn_terminal(run, terminal)",
             "take_progress(job.nonce())",
+            "progress.turn() != turn",
         ],
     );
     assert!(!finish.contains("accept_yield"));
-    // The member: a CONNECT request runs exactly the recorded pump step with its park point set.
-    let member = body_of(TURN, "pub(super) unsafe fn run_member_connect_turn(");
+    // The member: a CONNECT selector runs exactly the recorded pump step with its park point set.
+    let member = body_of(TURN, "pub(super) unsafe fn run_member_pump_turn(");
     ordered(
         member,
         &[
@@ -171,7 +182,7 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
         ],
     );
     let worker = body_of(POOL, "pub(super) fn worker_loop(");
-    assert!(worker.contains("CONNECT_REQUEST_INFO =>"));
+    assert!(worker.contains("PUMP_TURN_REQUEST_INFO =>"));
 }
 
 #[test]
@@ -250,7 +261,7 @@ fn every_ended_member_turn_observes_its_slots_stack_high_water() {
         census,
         &["self.table.accept_turn_terminal(run, terminal)", observe],
     );
-    let connect = body_of(TURN, "    unsafe fn settle_connect_terminal(");
+    let connect = body_of(TURN, "    unsafe fn settle_pump_terminal(");
     ordered(
         connect,
         &["self.table.accept_turn_terminal(run, terminal)", observe],
