@@ -23,6 +23,7 @@ pub enum DuplicateSecurity<D> {
     Thread(D),
     Directory(D),
     Section(D),
+    Job(D),
     /// Types with their own security procedure (`IopGetSetSecurityObject`): widening is refused.
     File,
     /// `CmpSecurityMethod`: widening is refused.
@@ -47,6 +48,7 @@ impl<D, E> DuplicateSecurity<Result<D, E>> {
             Self::Thread(descriptor) => DuplicateSecurity::Thread(descriptor?),
             Self::Directory(descriptor) => DuplicateSecurity::Directory(descriptor?),
             Self::Section(descriptor) => DuplicateSecurity::Section(descriptor?),
+            Self::Job(descriptor) => DuplicateSecurity::Job(descriptor?),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
             Self::Unassessed => DuplicateSecurity::Unassessed,
@@ -62,6 +64,7 @@ impl<D> DuplicateSecurity<D> {
             Self::Thread(descriptor) => DuplicateSecurity::Thread(convert(descriptor)),
             Self::Directory(descriptor) => DuplicateSecurity::Directory(convert(descriptor)),
             Self::Section(descriptor) => DuplicateSecurity::Section(convert(descriptor)),
+            Self::Job(descriptor) => DuplicateSecurity::Job(convert(descriptor)),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
             Self::Unassessed => DuplicateSecurity::Unassessed,
@@ -76,6 +79,7 @@ impl<D> DuplicateSecurity<D> {
             Self::Section(_) => Some(&crate::SECTION_GENERIC_MAPPING),
             Self::File => Some(&FILE_GENERIC_MAPPING),
             Self::Key => Some(&crate::KEY_GENERIC_MAPPING),
+            Self::Job(_) => Some(&crate::JOB_GENERIC_MAPPING),
             Self::Unassessed => None,
         }
     }
@@ -150,6 +154,9 @@ pub fn authorize_duplicate_widening<D: AsRef<[u8]>>(
         }
         DuplicateSecurity::Directory(descriptor) => {
             crate::authorize_directory_open(subject, descriptor.as_ref(), target, mode)
+        }
+        DuplicateSecurity::Job(descriptor) => {
+            crate::authorize_job_open(subject, descriptor.as_ref(), target, mode)
         }
         DuplicateSecurity::File | DuplicateSecurity::Key | DuplicateSecurity::Unassessed => {
             Ok(fixed_widening(security, target))

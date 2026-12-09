@@ -42,4 +42,14 @@ impl ProcessManager {
     pub fn thread_security(&self, tid: ThreadId) -> Option<&[u8]> {
         Some(&self.threads.get(&tid)?.security_descriptor)
     }
+
+    /// Install a job's creator-assigned descriptor before any handle or name publishes it.
+    pub fn insert_job_security(&mut self, id: job::JobId, descriptor: Vec<u8>) -> Result<(), u32> {
+        self.jobs.insert_security(id, descriptor)
+    }
+
+    /// A job object's stored descriptor; `None` for a missing job or one never inserted.
+    pub fn job_security(&self, id: job::JobId) -> Option<&[u8]> {
+        self.jobs.security(id)
+    }
 }

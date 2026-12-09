@@ -307,6 +307,8 @@ mod duplicate_object;
 pub(crate) use duplicate_object::print_duplicate_widened_census;
 #[path = "exec_ps_object_security.rs"]
 mod ps_object_security;
+#[path = "exec_job_object_security.rs"]
+mod job_object_security;
 #[path = "exec_token_object_security.rs"]
 mod token_object_security;
 
@@ -25848,20 +25850,14 @@ impl ExecNtHandler {
         }
     }
 
-    fn mint_job_handle(
-        &mut self,
-        id: nt_process::job::JobId,
-        desired_access: u32,
-    ) -> Result<u64, u32> {
+    /// Publish a handle to job `id` carrying exactly `access`: the creator's mapped request for
+    /// a new job, or the access an existing job's descriptor check granted.
+    fn mint_job_handle(&mut self, id: nt_process::job::JobId, access: u32) -> Result<u64, u32> {
         let owner = self
             .pm_pid_for_pi(self.pi)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        self.insert_process_handle(
-            owner,
-            nt_process::HandleObject::Job(id),
-            nt_process::job::map_job_access(desired_access),
-        )
-        .map(u64::from)
+        self.insert_process_handle(owner, nt_process::HandleObject::Job(id), access)
+            .map(u64::from)
     }
 
     fn drain_job_notifications(&mut self) {
@@ -26359,7 +26355,11 @@ impl ExecNtHandler {
         self.drain_job_destructions();
     }
 
-    unsafe fn nt_create_job_object(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_create_job_object(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
         const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
@@ -26405,7 +26405,13 @@ impl ExecNtHandler {
                     if !self.pm.job_exists(id) {
                         return nt_process::STATUS_INVALID_HANDLE;
                     }
-                    let handle = match self.mint_job_handle(id, desired_access) {
+                    // OPENIF of an existing job is an open: its descriptor is checked.
+                    let granted =
+                        match self.authorize_job_open(id, desired_access, previous_mode, path) {
+                            Ok(granted) => granted,
+                            Err(status) => return status,
+                        };
+                    let handle = match self.mint_job_handle(id, granted) {
                         Ok(handle) => handle,
                         Err(status) => return status,
                     };
@@ -26427,10 +26433,21 @@ impl ExecNtHandler {
             Some(process) => process.session_id,
             None => return nt_process::STATUS_INVALID_HANDLE,
         };
+        let creator_address = captured
+            .as_ref()
+            .map_or(0, |captured| captured.security_descriptor);
+        let descriptor =
+            match self.assign_created_job_security(creator_address, namespace, previous_mode) {
+                Ok(descriptor) => descriptor,
+                Err(status) => return status,
+            };
         let id = match self.pm.create_job(session_id) {
             Ok(id) => id,
             Err(status) => return status,
         };
+        self.pm
+            .insert_job_security(id, descriptor)
+            .expect("a newly created job accepts its assigned descriptor");
         let namespace_index = if let Some((root, path)) = namespace {
             let Some(index) = self.obj_create(path, root, OBJ_KIND_JOB, &[], permanent) else {
                 self.pm.discard_unreferenced_job(id);
@@ -26450,7 +26467,9 @@ impl ExecNtHandler {
         } else {
             None
         };
-        let handle = match self.mint_job_handle(id, desired_access) {
+        // ObInsertObject grants the creator its mapped request without an access check.
+        let handle = match self.mint_job_handle(id, nt_process::job::map_job_access(desired_access))
+        {
             Ok(handle) => handle,
             Err(status) => {
                 if permanent {
@@ -26476,7 +26495,11 @@ impl ExecNtHandler {
         0
     }
 
-    unsafe fn nt_open_job_object(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_open_job_object(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
         const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
@@ -26510,7 +26533,12 @@ impl ExecNtHandler {
         if !self.pm.job_exists(id) {
             return nt_process::STATUS_INVALID_HANDLE;
         }
-        let handle = match self.mint_job_handle(id, nt_ulong_arg(args[1])) {
+        let granted =
+            match self.authorize_job_open(id, nt_ulong_arg(args[1]), previous_mode, path) {
+                Ok(granted) => granted,
+                Err(status) => return status,
+            };
+        let handle = match self.mint_job_handle(id, granted) {
             Ok(handle) => handle,
             Err(status) => return status,
         };
@@ -33439,10 +33467,14 @@ impl ExecNtHandler {
                 )
             },
             NativeService::NtAssignProcessToJobObject => self.nt_assign_process_to_job_object(args),
-            NativeService::NtCreateJobObject => unsafe { self.nt_create_job_object(args) },
+            NativeService::NtCreateJobObject => unsafe {
+                self.nt_create_job_object(args, ctx.previous_mode)
+            },
             NativeService::NtCreateJobSet => unsafe { self.nt_create_job_set(args) },
             NativeService::NtIsProcessInJob => self.nt_is_process_in_job(args),
-            NativeService::NtOpenJobObject => unsafe { self.nt_open_job_object(args) },
+            NativeService::NtOpenJobObject => unsafe {
+                self.nt_open_job_object(args, ctx.previous_mode)
+            },
             NativeService::NtQueryInformationJobObject => unsafe {
                 self.nt_query_information_job_object(args)
             },

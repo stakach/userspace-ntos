@@ -16,6 +16,7 @@ pub(crate) enum DeniedObject {
     Key = 4,
     Process = 5,
     Thread = 6,
+    Job = 8,
 }
 
 impl DeniedObject {
@@ -27,6 +28,7 @@ impl DeniedObject {
             Self::Key => b"Key",
             Self::Process => b"Process",
             Self::Thread => b"Thread",
+            Self::Job => b"Job",
         }
     }
 }
