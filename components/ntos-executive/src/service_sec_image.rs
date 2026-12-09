@@ -4596,6 +4596,21 @@ unsafe fn drain_deferred_user_callback_returns(
                 | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {
                     let wait = RetainedCallbackWait::suspended(completion, deferred.reply_cap)
                         .expect("a suspended callback completion is a wait");
+                    if !effects_ok {
+                        // The caller's Ps identity was not published (#729). Admitting the
+                        // wait would resume the lane as if it had been, so the wait is never
+                        // admitted: this row keeps the lane's resume record and the caller's
+                        // Reply for good, like a hung NT thread.
+                        print_str(b"[user-callback] deferred wait quarantined: unpublished pi=");
+                        print_u64(deferred.pi as u64);
+                        print_str(b" tid=");
+                        print_u64(deferred.tid);
+                        print_str(b"\n");
+                        quarantine_deferred_user_callback_return(
+                            slot, deferred, Some(wait.transfer.context), Some(wait),
+                        );
+                        continue;
+                    }
                     if !admit_or_quarantine_deferred_callback_wait(nt_handler, slot, deferred, wait) {
                         continue;
                     }

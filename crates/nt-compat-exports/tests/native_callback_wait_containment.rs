@@ -87,3 +87,24 @@ fn an_unpublished_callback_wait_is_contained_with_its_continuation() {
     }
     assert_eq!(branch.matches("b\"callback-context-publication-uncertain-wait\"").count(), 1);
 }
+
+const SERVICE: &str =
+    include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+
+/// The deferred drain applies the same rule: a suspended wait whose caller's Ps identity was
+/// not published is never admitted. Its own deferred row keeps the wait record and the Reply.
+#[test]
+fn the_deferred_drain_never_admits_an_unpublished_callback_wait() {
+    let drain = between(SERVICE, "unsafe fn drain_deferred_user_callback_returns(", "\n}\n");
+    let arm = between(drain,
+        "| win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {",
+        "retained_reply = true;");
+    let guard = arm.find("if !effects_ok {").expect("the arm checks the publication first");
+    let quarantine = arm.find(
+        "quarantine_deferred_user_callback_return(\n                            slot, deferred, Some(wait.transfer.context), Some(wait),\n                        );")
+        .expect("an unpublished wait stays in its deferred row");
+    let admit = arm.find("admit_or_quarantine_deferred_callback_wait(").expect("admission");
+    assert!(guard < quarantine && quarantine < admit, "quarantine before any admission:\n{arm}");
+    let refused = &arm[guard..admit];
+    assert!(refused.contains("continue;"), "an unpublished wait is never admitted:\n{refused}");
+}
