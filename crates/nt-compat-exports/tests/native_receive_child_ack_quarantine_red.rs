@@ -1,0 +1,228 @@
+//! A refused Receive-child ACK must not panic the root (#727).
+//!
+//! A selected Receive child's fault is serviced and its ACK is refused before any effect (for
+//! example, its thread's binding retired first), or the send is indeterminate. The root
+//! quarantines the child's Reply, which leaves the child's CALLS row delivered and
+//! unacknowledged, then receives again with a fresh slot. That receive finds no outer
+//! boundary (the child was not acknowledged) and no deliverable Call (only the child may be
+//! delivered while it is pending), and must not reach the assertion that a pending child is
+//! never replaced: the loop is serving one child it can no longer settle.
+//!
+//! The fixture compiles the production `receive_after_reply` and `receive_waiting` from
+//! `executive_ingress.rs` against a world where exactly that child is pending.
+
+use std::process::Command;
+
+const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
+
+/// One item, from its attributes to its closing brace.
+fn item(source: &str, declaration: &str) -> String {
+    let found = source.find(declaration).unwrap_or_else(|| panic!("`{declaration}`"));
+    let mut start = source[..found].rfind('\n').map_or(0, |at| at + 1);
+    while let Some(above) = source[..start.saturating_sub(1)].rfind('\n') {
+        let line = source[above + 1..start - 1].trim_start();
+        if !(line.starts_with("///") || line.starts_with("#[")) {
+            break;
+        }
+        start = above + 1;
+    }
+    let end = source[start..].find("\n}\n").expect("end of item") + start + 3;
+    source[start..end].to_owned()
+}
+
+const WORLD: &str = r##"
+#![allow(dead_code, unused)]
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const CHILD_REPLY: u64 = 0x40;
+pub static REPLY_MAIN_SLOT: AtomicU64 = AtomicU64::new(CHILD_REPLY);
+pub const ROOT_THREAD_CAP: u64 = 1;
+
+thread_local! {
+    /// The selected Receive child is delivered and not acknowledged.
+    pub static CHILD_PENDING: Cell<bool> = const { Cell::new(true) };
+    pub static BLOCKING_RECEIVES: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn print_str(_: &[u8]) {}
+pub fn print_u64(_: u64) {}
+
+pub struct Gate;
+impl Gate {
+    pub fn admits_unrelated_work(&self) -> bool { true }
+}
+pub static mut HANDOFF_GATE: Gate = Gate;
+
+#[derive(Debug)]
+pub enum ReceiveOutcome {
+    Message((u64, u64, u64, u64, u64, u64)),
+    OuterBoundary(runtime::ReceiveSettlementBoundary),
+    PageBusy(runtime::ReceivePageBlocker),
+    RetainedFailure,
+    Empty,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostedReplyImport { Imported, RefusedNoEffect, Retained }
+pub unsafe fn install_hosted_reply(_: u64) -> HostedReplyImport { HostedReplyImport::Imported }
+
+#[derive(PartialEq, Eq)]
+pub enum ReplyBindingObservation { Free, Bound }
+pub enum IngressExecutionOwner { Idle }
+
+pub fn trace_boundary_refusal(_: &str, _: runtime::Refusal) {}
+pub unsafe fn readmit_after_refused_handoff(
+    _: runtime::HostedHandoffRefused,
+    _: Option<crate_paths::root_reply_park::RootSelectorObservation>,
+) -> bool { false }
+pub unsafe fn materialize(message: runtime::Message) -> (u64, u64, u64, u64, u64, u64) {
+    (message.0, 0, 0, 0, 0, 0)
+}
+
+pub mod runtime {
+    use super::*;
+    #[derive(Debug)]
+    pub struct ReceiveSettlementBoundary;
+    #[derive(Debug)]
+    pub struct ReceivePageBlocker;
+    pub struct Refusal;
+    pub struct HostedHandoffRefused;
+    #[derive(Clone, Copy)]
+    pub struct Message(pub u64);
+    impl Message {
+        pub fn badge(&self) -> u64 { self.0 }
+        pub fn info(&self) -> u64 { self.0 }
+    }
+    pub enum OuterBoundaryError {
+        PageBusy(ReceivePageBlocker),
+        Deferred(ReceivePageBlocker),
+        Refused(Refusal),
+    }
+    pub enum RootReplyImportOutcome { Imported, RefusedNoEffect, Retained }
+    #[derive(Debug)]
+    pub enum Error { Receive, Retain, UnknownPeer, Protocol, Other }
+    pub enum PhysicalSourceKind { SystemThread { id: u64 }, DispatchWorker { id: u64 }, Primary }
+    pub struct Physical { pub kind: PhysicalSourceKind }
+    pub struct Lane { pub index: u32, pub generation: u64 }
+    pub struct Route;
+    impl Route { pub fn badge(&self) -> u64 { 0 } }
+    pub struct Running { pub lane: Lane, pub route: Option<Route>, pub physical: Option<Physical> }
+    pub struct Hold { pub running: Option<Running> }
+    pub fn hold_snapshot() -> Hold { Hold { running: None } }
+    pub enum Arrival { Notification(Message), Hosted, Call { id: u64 } }
+
+    /// The child was not acknowledged, so it offers no outer boundary.
+    pub unsafe fn take_outer_boundary()
+        -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError> { Ok(None) }
+    pub unsafe fn owns_hosted_reply(reply: u64) -> bool { reply == CHILD_REPLY }
+    pub unsafe fn release_hosted_reply(_: u64) -> Result<(), ()> { Err(()) }
+    /// Only the bound child may be delivered while it is pending, and it already was.
+    pub unsafe fn take_hosted_with(
+        import: impl FnOnce(u64, &Message) -> RootReplyImportOutcome,
+    ) -> Result<Option<(u64, Message)>, HostedHandoffRefused> { Ok(None) }
+    pub unsafe fn receive_child_delivery_allowed(_: u64) -> bool { false }
+    pub unsafe fn receive_child_pending() -> bool { CHILD_PENDING.with(Cell::get) }
+    pub unsafe fn service_autonomous() -> Result<bool, Error> { Ok(false) }
+    pub unsafe fn trace_ifeo_root_receive() {}
+    /// A blocking receive with nothing else ready would wait for good; record and return a
+    /// notification so the fixture terminates.
+    pub unsafe fn receive(_: IngressExecutionOwner, _: u64, _: bool, _: bool)
+        -> Result<Arrival, Error>
+    {
+        BLOCKING_RECEIVES.with(|count| count.set(count.get() + 1));
+        Ok(Arrival::Notification(Message(7)))
+    }
+}
+
+pub mod crate_paths {
+    pub mod root_reply_park {
+        use super::super::*;
+        pub struct RootSelectorObservation;
+        pub unsafe fn observe_root_selector() -> RootSelectorObservation { RootSelectorObservation }
+        /// The child's pool record is Used and owned by its CALLS row: the quarantine succeeds.
+        pub unsafe fn quarantine_current_hosted_reply() -> bool {
+            REPLY_MAIN_SLOT.store(0, Ordering::Relaxed);
+            true
+        }
+    }
+    pub mod spawn_hosts {
+        pub unsafe fn query_component_reply_binding(_: u64, _: u64)
+            -> Result<super::super::ReplyBindingObservation, ()>
+        { Ok(super::super::ReplyBindingObservation::Free) }
+    }
+    pub mod native_image_pagein_work {
+        pub unsafe fn owns_receive_child() -> bool { false }
+    }
+    pub mod writable_fs {
+        pub mod volume_owner {
+            pub unsafe fn owns_volume() -> bool { false }
+        }
+    }
+    pub mod service_sec_image {
+        pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
+        pub unsafe fn parked_turn_snapshot() -> Snapshot {
+            Snapshot { add_device_exclusive: false, queued_callback_exclusive: false }
+        }
+        pub unsafe fn held_settlement_owner() -> Option<u32> { None }
+    }
+    pub mod driver_launch {
+        pub unsafe fn trace_primary_wait_before_root_idle() {}
+    }
+}
+"##;
+
+const CASES: &str = r##"
+/// Sub-cause A/B/C1: the ACK was not delivered and the child's Reply quarantine succeeded.
+/// The loop cannot settle that child; it must stop, not panic.
+#[test]
+fn a_quarantined_child_ack_stops_instead_of_panicking() {
+    let outcome = std::panic::catch_unwind(|| unsafe {
+        receive_after_reply(CHILD_REPLY, false, true)
+    });
+    let outcome = outcome.expect("the root panicked after quarantining the child's Reply");
+    assert!(matches!(outcome, ReceiveOutcome::RetainedFailure), "{outcome:?}");
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get), 0,
+        "the root must not wait behind a child it cannot settle");
+}
+
+/// The fixture is not vacuous: with no pending child, the same receive admits new work.
+#[test]
+fn with_no_pending_child_the_root_receives_again() {
+    CHILD_PENDING.with(|pending| pending.set(false));
+    REPLY_MAIN_SLOT.store(CHILD_REPLY, Ordering::Relaxed);
+    let outcome = unsafe { receive_after_reply(CHILD_REPLY, false, true) };
+    assert!(matches!(outcome, ReceiveOutcome::Message((7, ..))), "{outcome:?}");
+}
+"##;
+
+#[test]
+fn a_refused_receive_child_ack_does_not_panic_the_root() {
+    let functions = format!("{}\n{}",
+        item(INGRESS, "pub(crate) unsafe fn receive_waiting("),
+        item(INGRESS, "unsafe fn receive_after_reply("));
+    let functions = functions.replace("crate::", "crate::crate_paths::");
+    let fixture = format!("{WORLD}\n{functions}\n{CASES}");
+    let directory = std::env::temp_dir().join(format!(
+        "nt-receive-child-ack-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr));
+    let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
+        stdout, String::from_utf8_lossy(&run.stderr));
+    assert!(stdout.contains("test result: ok. 2 passed"), "every case ran:\n{stdout}");
+}
